@@ -4629,6 +4629,7 @@ fn fem_shared_domain_ir_for_magnetoelastic() -> ProblemIR {
                 },
             ],
         },
+        mechanics: None,
     };
     ir
 }
@@ -4703,6 +4704,7 @@ fn fem_quasistatic_magnetoelastic_is_explicitly_rejected_until_mechanics_solver_
                 every_seconds: 1e-12,
             }],
         },
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("quasistatic mechanics has no executable FEM solver yet");
@@ -4734,6 +4736,7 @@ fn fem_elastodynamic_magnetoelastic_is_explicitly_rejected_until_mechanics_solve
                 every_seconds: 1e-12,
             }],
         },
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("elastodynamic mechanics has no executable FEM solver yet");
@@ -4769,6 +4772,7 @@ fn fem_mechanics_observables_are_rejected_until_mechanics_solver_exists() {
                 },
             ],
         },
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("mechanics observables need an executable mechanics solver");
@@ -5063,6 +5067,9 @@ fn fem_static_time_domain_plans_exchange_only_periodic_mesh_pairs() {
         | fullmag_ir::StudyIR::Eigenmodes { sampling, .. }
         | fullmag_ir::StudyIR::FrequencyResponse { sampling, .. }
         | fullmag_ir::StudyIR::Hysteresis { sampling, .. }
+        | fullmag_ir::StudyIR::IvSweep { sampling, .. }
+        | fullmag_ir::StudyIR::BiasCurrentSweep { sampling, .. }
+        | fullmag_ir::StudyIR::RfFrequencySweep { sampling, .. }
         | fullmag_ir::StudyIR::AntennaFieldSolve { sampling, .. } => sampling,
     };
     sampling.outputs.push(fullmag_ir::OutputIR::Field {
@@ -7059,6 +7066,7 @@ fn inactive_term_output_is_rejected_for_execution() {
             stage_autosave: None,
             outputs,
         },
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("output requiring inactive term should be rejected");
@@ -7189,6 +7197,7 @@ fn fem_dmi_field_outputs_require_matching_dmi_terms() {
                 },
             ],
         },
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("DMI field outputs require active DMI terms");
@@ -7662,6 +7671,7 @@ fn fem_rotated_dmi_field_outputs_fail_until_materialized() {
                 every_seconds: 1e-12,
             }],
         },
+        mechanics: None,
     };
 
     let error = plan(&ir).expect_err("FEM rotated DMI field is not materialized");
@@ -7690,6 +7700,7 @@ fn fem_rotated_dmi_energy_output_is_allowed_without_rotated_field_materializatio
                 every_seconds: 1e-12,
             }],
         },
+        mechanics: None,
     };
 
     let planned = plan(&ir).expect(
@@ -7720,6 +7731,7 @@ fn rotated_dmi_energy_density_snapshot_is_rejected_until_scalar_field_scheduling
                 layer: None,
             }],
         },
+        mechanics: None,
     };
 
     let error = plan(&ir).expect_err(
@@ -7770,6 +7782,9 @@ fn rotated_interfacial_dmi_rejects_eigen_and_frequency_domain_execution() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
     let error = plan(&eigen).expect_err("eigen rotated DMI must fail closed");
     assert!(
@@ -7795,6 +7810,7 @@ fn rotated_interfacial_dmi_field_output_requires_active_term() {
                 every_seconds: 1e-12,
             }],
         },
+        mechanics: None,
     };
 
     let error = plan(&ir).expect_err("rotated DMI field requires active interaction");
@@ -7822,6 +7838,7 @@ fn fem_bulk_dmi_field_output_plans_when_bulk_dmi_is_active() {
                 every_seconds: 1e-12,
             }],
         },
+        mechanics: None,
     };
 
     let planned = plan(&ir).expect("active bulk DMI should allow H_dmi_bulk field output");
@@ -7854,6 +7871,7 @@ fn fem_material_dmi_constants_lower_to_native_plan() {
                 },
             ],
         },
+        mechanics: None,
     };
 
     let planned = plan(&ir).expect("material DMI constants should lower into FEM plan");
@@ -7878,6 +7896,7 @@ fn llg_overdamped_relaxation_lowers_to_relaxation_control() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let plan = plan(&ir).expect("llg_overdamped relaxation should be plannable");
@@ -7914,6 +7933,7 @@ fn fem_demag_relaxation_policy_ir(algorithm: fullmag_ir::RelaxationAlgorithmIR) 
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
     ir
 }
@@ -8025,6 +8045,7 @@ fn projected_gradient_bb_is_now_plannable() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let plan = plan(&ir).expect("projected_gradient_bb should now plan successfully");
@@ -8053,6 +8074,7 @@ fn nonlinear_cg_is_now_plannable() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let plan = plan(&ir).expect("nonlinear_cg should now plan successfully");
@@ -8081,6 +8103,7 @@ fn direct_minimizer_rejects_relaxation_time_stop_budget() {
             max_relaxation_time_s: Some(1e-9),
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("direct minimizers do not advance physical time");
@@ -8104,6 +8127,7 @@ fn direct_minimizer_rejects_dynamics_and_relaxation_time() {
             max_relaxation_time_s: Some(1e-9),
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("direct minimizers reject LLG dynamics and time budgets");
@@ -8136,6 +8160,7 @@ fn direct_minimizer_resolves_no_integrator() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let mut errors = Vec::new();
@@ -8159,6 +8184,7 @@ fn direct_minimizer_final_plan_has_no_integrator() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let planned = plan(&ir).expect("direct minimizer should plan");
@@ -8187,6 +8213,7 @@ fn relaxation_rejects_zhang_li_slonczewski_sot_and_thermal() {
                 max_relaxation_time_s: None,
             },
             sampling: ir.study.sampling().clone(),
+            mechanics: None,
         };
     };
 
@@ -8546,6 +8573,7 @@ fn relaxation_rejects_time_dependent_and_unpaired_oersted_sources() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
     ir.energy_terms.push(EnergyTermIR::OerstedCylinder {
         id: None,
@@ -8585,6 +8613,7 @@ fn strict_planner_rejects_tpi_and_extended_cpu_marks_development() {
             max_relaxation_time_s: None,
         },
         sampling: strict.study.sampling().clone(),
+        mechanics: None,
     };
     let err = plan(&strict).expect_err("strict TPI planning must reject development capability");
     assert!(err.reasons.iter().any(|reason| {
@@ -8633,6 +8662,7 @@ fn tangent_plane_implicit_is_now_plannable_for_fem() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let plan = plan(&ir).expect("tangent_plane_implicit should now plan on FEM");
@@ -8662,6 +8692,7 @@ fn tangent_plane_implicit_is_rejected_for_fdm() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("tangent_plane_implicit should be FEM-only");
@@ -11306,6 +11337,9 @@ fn fem_eigen_backend_with_mesh_asset_plans_successfully() {
             ],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
     let dispersion_validation = serde_json::json!({
         "kind": "thin_film_de_bv_low_k",
@@ -11472,6 +11506,9 @@ fn fem_eigen_carries_k0_kittel_validation_from_runtime_metadata() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
     let k0_kittel_validation = serde_json::json!({
         "kind": "k0_kittel_field_sweep",
@@ -11687,6 +11724,9 @@ fn fem_eigen_allows_k0_kittel_synthetic_demag_factor_floquet_path() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let planned = plan(&ir).expect("K0-3 synthetic demag-factor Floquet field sweep is k=0");
@@ -11872,6 +11912,9 @@ fn k0_periodic_airbox_fem_eigen_ir() -> ProblemIR {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     ir.pbc = Some(fullmag_ir::FdmPeriodicityIR {
@@ -12871,6 +12914,9 @@ fn fem_eigen_shared_domain_region_samples_equilibrium_once_per_object() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let planned = plan(&ir).expect("shared-domain region FEM eigen planning should succeed");
@@ -12976,6 +13022,9 @@ fn fem_eigen_backend_interfacial_dmi_defaults_interface_normal_to_z_in_strict_mo
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let plan =
@@ -13084,6 +13133,9 @@ fn fem_eigen_auto_demag_resolves_to_poisson_robin_on_shared_domain_mesh_with_air
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let plan = plan(&ir).expect("shared-domain FEM eigen mesh should now plan");
@@ -13189,6 +13241,9 @@ fn fem_eigen_periodic_bc_requires_periodic_node_pairs() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let err = plan(&ir).expect_err("periodic FEM eigen without pairing metadata must fail");
@@ -13288,6 +13343,9 @@ fn fem_eigen_periodic_bc_with_pairs_plans_successfully() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let plan = plan(&ir).expect("periodic FEM eigen with pairing metadata should plan");
@@ -13384,6 +13442,9 @@ fn fem_eigen_floquet_bc_with_pairs_and_k_sampling_plans_successfully() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let plan =
@@ -13506,6 +13567,9 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let err = plan(&ir).expect_err("Floquet FEM eigen with dynamic demag is unsupported");
@@ -13956,6 +14020,9 @@ fn fem_eigen_floquet_dynamic_demag_explicit_gpu_single_k_nearest_contract() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
     ir.problem_meta.runtime_metadata.insert(
         "runtime_selection".to_string(),
@@ -14108,6 +14175,9 @@ fn fem_eigen_surface_anisotropy_requires_positive_ks_and_axis() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let err = plan(&ir).expect_err("invalid surface anisotropy config must fail planning");
@@ -14997,6 +15067,9 @@ fn fem_frequency_response_mesh_asset_problem() -> ProblemIR {
                 observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
             }],
         },
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
     ir
 }
@@ -15124,6 +15197,9 @@ fn fdm_frequency_response_remains_explicitly_not_executable() {
                 observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
             }],
         },
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let err = plan(&ir).expect_err("FDM frequency response is not executable");
@@ -15186,6 +15262,9 @@ fn frequency_response_planner_controls_do_not_validate_time_integrator_settings(
                 observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
             }],
         },
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let mut errors = Vec::new();
@@ -15242,6 +15321,9 @@ fn frequency_response_planner_controls_ignore_invalid_time_integrator_alias() {
                 observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
             }],
         },
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let mut errors = Vec::new();
@@ -16335,6 +16417,7 @@ fn fdm_multilayer_xy_periodic_bb_problem() -> ProblemIR {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
     ir.pbc = Some(FdmPeriodicityIR {
         axes: [AxisBoundary::Periodic, AxisBoundary::Periodic, AxisBoundary::Open],
@@ -16696,6 +16779,9 @@ fn fdm_prescribed_zeeman_mask_antenna_plans_with_extra_geometry() {
         | StudyIR::Eigenmodes { sampling, .. }
         | StudyIR::FrequencyResponse { sampling, .. }
         | StudyIR::Hysteresis { sampling, .. }
+        | StudyIR::IvSweep { sampling, .. }
+        | StudyIR::BiasCurrentSweep { sampling, .. }
+        | StudyIR::RfFrequencySweep { sampling, .. }
         | StudyIR::AntennaFieldSolve { sampling, .. } => sampling.outputs.push(output),
     }
 
@@ -16745,6 +16831,9 @@ fn fdm_regional_field_drive_is_carried_as_canonical_plan_input() {
         | StudyIR::Eigenmodes { sampling, .. }
         | StudyIR::FrequencyResponse { sampling, .. }
         | StudyIR::Hysteresis { sampling, .. }
+        | StudyIR::IvSweep { sampling, .. }
+        | StudyIR::BiasCurrentSweep { sampling, .. }
+        | StudyIR::RfFrequencySweep { sampling, .. }
         | StudyIR::AntennaFieldSolve { sampling, .. } => {
             sampling.outputs.push(OutputIR::Field {
                 name: "H_drive".into(),
@@ -16838,6 +16927,7 @@ fn all_time_evolution_drive_is_planned_only_for_time_evolution() {
             max_relaxation_time_s: None,
         },
         sampling,
+        mechanics: None,
     };
     ir.field_drives.push(RegionalFieldDriveIR {
         id: "time-evolution-only".into(),
@@ -17363,6 +17453,7 @@ fn mixed_cpu_relaxation_ir(
             max_relaxation_time_s: None,
         },
         sampling,
+        mechanics: None,
     };
     ir.geometry_assets
         .as_mut()
@@ -18426,6 +18517,7 @@ fn fem_planner_accepts_mixed_p1_time_evolution_with_uniform_regional_drive() {
             mechanics: None,
         },
         sampling,
+        mechanics: None,
     };
     ir.field_drives.push(fullmag_ir::RegionalFieldDriveIR {
         id: "pulse".to_string(),
@@ -19863,6 +19955,7 @@ fn fem_cpu_relaxation_rejects_conflicting_nodal_and_element_ms_before_native_cre
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
     let error = plan(&ir)
         .expect_err("public CPU relaxation payload must reject conflicting Ms realizations");
@@ -20178,6 +20271,10 @@ fn minimal_hysteresis_study() -> StudyIR {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             table_autosave: None,
             stage_autosave: None,
@@ -21062,6 +21159,7 @@ fn fem_gpu_bb_policy_test_problem(policy: fullmag_ir::FemGpuBbPreconditionerIR) 
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
     ir
 }

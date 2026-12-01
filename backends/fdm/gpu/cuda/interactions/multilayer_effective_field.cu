@@ -43,6 +43,12 @@ __global__ void multilayer_effective_field_kernel(
     const Scalar *__restrict__ h_mel_x,
     const Scalar *__restrict__ h_mel_y,
     const Scalar *__restrict__ h_mel_z,
+    const Scalar *__restrict__ h_mtj_x,
+    const Scalar *__restrict__ h_mtj_y,
+    const Scalar *__restrict__ h_mtj_z,
+    const Scalar *__restrict__ h_oe_x,
+    const Scalar *__restrict__ h_oe_y,
+    const Scalar *__restrict__ h_oe_z,
     const uint8_t *__restrict__ active_mask,
     Scalar *__restrict__ h_eff_x,
     Scalar *__restrict__ h_eff_y,
@@ -68,19 +74,25 @@ __global__ void multilayer_effective_field_kernel(
                 h_dmi_x[idx] +
                 (h_rotated_dmi_x != nullptr ? h_rotated_dmi_x[idx] : static_cast<Scalar>(0)) +
                 h_ani_x[idx] +
-                (h_mel_x != nullptr ? h_mel_x[idx] : static_cast<Scalar>(0));
+                (h_mel_x != nullptr ? h_mel_x[idx] : static_cast<Scalar>(0)) +
+                (h_mtj_x != nullptr ? h_mtj_x[idx] : static_cast<Scalar>(0)) +
+                (h_oe_x != nullptr ? h_oe_x[idx] : static_cast<Scalar>(0));
     Scalar hy = h_ex_y[idx] +
                 h_demag_y[idx] +
                 h_dmi_y[idx] +
                 (h_rotated_dmi_y != nullptr ? h_rotated_dmi_y[idx] : static_cast<Scalar>(0)) +
                 h_ani_y[idx] +
-                (h_mel_y != nullptr ? h_mel_y[idx] : static_cast<Scalar>(0));
+                (h_mel_y != nullptr ? h_mel_y[idx] : static_cast<Scalar>(0)) +
+                (h_mtj_y != nullptr ? h_mtj_y[idx] : static_cast<Scalar>(0)) +
+                (h_oe_y != nullptr ? h_oe_y[idx] : static_cast<Scalar>(0));
     Scalar hz = h_ex_z[idx] +
                 h_demag_z[idx] +
                 h_dmi_z[idx] +
                 (h_rotated_dmi_z != nullptr ? h_rotated_dmi_z[idx] : static_cast<Scalar>(0)) +
                 h_ani_z[idx] +
-                (h_mel_z != nullptr ? h_mel_z[idx] : static_cast<Scalar>(0));
+                (h_mel_z != nullptr ? h_mel_z[idx] : static_cast<Scalar>(0)) +
+                (h_mtj_z != nullptr ? h_mtj_z[idx] : static_cast<Scalar>(0)) +
+                (h_oe_z != nullptr ? h_oe_z[idx] : static_cast<Scalar>(0));
 
     if (has_external_field) {
         hx += h_ext_x;
@@ -167,6 +179,12 @@ bool launch_multilayer_effective_field_impl(Context &ctx, const char *operation)
             h_mel_x,
             h_mel_y,
             h_mel_z,
+            ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.x) : nullptr,
+            ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.y) : nullptr,
+            ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.z) : nullptr,
+            ctx.mtj_oersted != nullptr ? static_cast<const Scalar *>(layer.h_oersted.x) : nullptr,
+            ctx.mtj_oersted != nullptr ? static_cast<const Scalar *>(layer.h_oersted.y) : nullptr,
+            ctx.mtj_oersted != nullptr ? static_cast<const Scalar *>(layer.h_oersted.z) : nullptr,
             layer.active_mask,
             static_cast<Scalar *>(layer.tmp.x),
             static_cast<Scalar *>(layer.tmp.y),

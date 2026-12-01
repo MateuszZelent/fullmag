@@ -11,7 +11,7 @@ import type { Selection } from "@/kernel/selection/selectionTypes";
 import { buildEigenBranchSelectionRef, buildEigenDispersionPointSelectionRef, eigenModeFieldAvailable, type EigenBranch } from "@/shared/domain/analysis/frequencyDomainChartModels";
 import type { EigenDispersionPoint } from "@/shared/domain/analysis/frequencyDomainChartModels";
 import { formatFrequencyHz } from "@/shared/domain/analysis/frequencyUnits";
-import { formatHybridizationIndex } from "@/modules/analysis-dispersion/hybridizationColorScale";
+import { formatHybridizationIndex } from "@/shared/domain/analysis/hybridizationColorScale";
 import { Button } from "@/shared/ui/Button";
 import { FrequencyDomainDispersionChart } from "../FrequencyDomainCharts";
 import { FrequencyDomainBranchTable } from "../FrequencyDomainTables";

@@ -1044,6 +1044,8 @@ mod tests {
                 facets: 0,
             },
             topology_fingerprint_v3: mesh.mixed_topology_fingerprint_v3().unwrap(),
+            interface_marker: None,
+            outer_marker: None,
         };
         reset_certificate_engine_probe();
 
@@ -1079,6 +1081,8 @@ mod tests {
                 facets: 0,
             },
             topology_fingerprint_v3: mesh.mixed_topology_fingerprint_v3().unwrap(),
+            interface_marker: None,
+            outer_marker: None,
         };
 
         let error = run_preflight(mesh, expected).unwrap_err();

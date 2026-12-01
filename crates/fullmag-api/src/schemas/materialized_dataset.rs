@@ -160,6 +160,32 @@ pub enum MaterializedDatasetQuantityResource {
     SigmaRot,
     #[serde(rename = "mode_hybridization_index")]
     ModeHybridizationIndex,
+    #[serde(rename = "mtj_resistance")]
+    MtjResistance,
+    #[serde(rename = "mtj_conductance")]
+    MtjConductance,
+    #[serde(rename = "mtj_voltage")]
+    MtjVoltage,
+    #[serde(rename = "mtj_current")]
+    MtjCurrent,
+    #[serde(rename = "mtj_tmr")]
+    MtjTmr,
+    #[serde(rename = "mtj_joule_power")]
+    MtjJoulePower,
+    #[serde(rename = "mtj_breakdown_ratio")]
+    MtjBreakdownRatio,
+    #[serde(rename = "spin_diode_rectified_voltage")]
+    SpinDiodeRectifiedVoltage,
+    #[serde(rename = "spin_diode_in_phase")]
+    SpinDiodeInPhase,
+    #[serde(rename = "spin_diode_quadrature")]
+    SpinDiodeQuadrature,
+    #[serde(rename = "spin_diode_sensitivity")]
+    SpinDiodeSensitivity,
+    #[serde(rename = "vortex_core_state")]
+    VortexCoreState,
+    #[serde(rename = "vortex_core_local_energy")]
+    VortexCoreLocalEnergy,
 }
 
 impl From<QuantityId> for MaterializedDatasetQuantityResource {
@@ -229,6 +255,19 @@ impl From<QuantityId> for MaterializedDatasetQuantityResource {
             QuantityId::OmegaRot => Self::OmegaRot,
             QuantityId::SigmaRot => Self::SigmaRot,
             QuantityId::ModeHybridizationIndex => Self::ModeHybridizationIndex,
+            QuantityId::MtjResistance => Self::MtjResistance,
+            QuantityId::MtjConductance => Self::MtjConductance,
+            QuantityId::MtjVoltage => Self::MtjVoltage,
+            QuantityId::MtjCurrent => Self::MtjCurrent,
+            QuantityId::MtjTmr => Self::MtjTmr,
+            QuantityId::MtjJoulePower => Self::MtjJoulePower,
+            QuantityId::MtjBreakdownRatio => Self::MtjBreakdownRatio,
+            QuantityId::SpinDiodeRectifiedVoltage => Self::SpinDiodeRectifiedVoltage,
+            QuantityId::SpinDiodeInPhase => Self::SpinDiodeInPhase,
+            QuantityId::SpinDiodeQuadrature => Self::SpinDiodeQuadrature,
+            QuantityId::SpinDiodeSensitivity => Self::SpinDiodeSensitivity,
+            QuantityId::VortexCoreState => Self::VortexCoreState,
+            QuantityId::VortexCoreLocalEnergy => Self::VortexCoreLocalEnergy,
         }
     }
 }

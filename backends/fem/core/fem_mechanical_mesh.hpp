@@ -11,6 +11,7 @@
 #include "core/fem_elastic_material_bond.hpp"
 #include "core/fem_mesh.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>

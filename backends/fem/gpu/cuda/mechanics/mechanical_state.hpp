@@ -317,7 +317,9 @@ struct FemGpuMechanicsRuntime {
 
     // Persistent CPU setup artifacts kept for optional AMG rebuilds / metadata
     std::unique_ptr<MechanicalSubMeshSpace> mesh_space;
+#if FULLMAG_HAS_MFEM_STACK
     std::unique_ptr<FemElasticOperators> cpu_ops;
+#endif
 
     // GPU-resident state vectors (length n_vdofs, pre-allocated BEFORE hot loop!)
     double *d_u = nullptr;

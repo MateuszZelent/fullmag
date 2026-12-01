@@ -2507,6 +2507,9 @@ mod tests {
                     scope: None,
                 }],
             },
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         assert_eq!(
             preferred_runtime_family_for_problem(&eigen, BackendTarget::Fem, "auto"),

@@ -20,8 +20,9 @@ pub const FULLMAG_FDM_CHECKPOINT_REALIZATION_CUDA_FDM: u32 = 1;
 pub const FULLMAG_FDM_FROZEN_SPINS_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_CAPABILITY_FROZEN_SPINS_V1: u64 = 1_u64 << 0;
 pub const FULLMAG_FDM_CAPABILITY_HOST_MULTIPLIER_DRIVES_V1: u64 = 1_u64 << 1;
+pub const FULLMAG_FDM_CAPABILITY_MTJ_TRANSPORT_CIRCUIT_V1: u64 = 1_u64 << 2;
 pub const FULLMAG_FDM_ELASTODYNAMICS_ABI_V1: u32 = 1;
-pub const FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1: u64 = 1_u64 << 2;
+pub const FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1: u64 = 1_u64 << 3;
 pub const FULLMAG_FDM_PLAN_DESC_ABI_V2: u32 = 2;
 pub const FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_LAYERS_ABI_V1: u32 = 1;
@@ -40,7 +41,9 @@ pub const FULLMAG_FDM_ERR_INTERNAL: i32 = -3;
 pub const FULLMAG_FDM_ERR_INTERRUPTED: i32 = -4;
 pub const FULLMAG_FDM_ERR_DT_MIN_EXHAUSTED: i32 = -5;
 pub const FULLMAG_FDM_ERR_ABI: i32 = -6;
-pub const FULLMAG_FDM_ERR_UNSUPPORTED: i32 = -7;
+pub const FULLMAG_FDM_ERR_MTJ_BREAKDOWN: i32 = -7;
+pub const FULLMAG_FDM_ERR_MTJ_NUMERICAL: i32 = -8;
+pub const FULLMAG_FDM_ERR_UNSUPPORTED: i32 = -9;
 
 // ── Enums ──
 
@@ -582,6 +585,389 @@ pub const FULLMAG_FDM_REGIONAL_FIELD_DRIVES_ABI_V3: u32 = 3;
 pub const FULLMAG_FDM_MAX_HOST_MULTIPLIER_DRIVES: u32 = 8;
 /// `FULLMAG_TIME_EXPRESSION_VERSION` of `native/include/fullmag_time_expression.h`.
 pub const FULLMAG_TIME_EXPRESSION_VERSION: u32 = 1;
+
+pub const FULLMAG_MTJ_ABI_V1: u32 = 1;
+pub const FULLMAG_FDM_MTJ_ABI_V1: u32 = 1;
+pub const FULLMAG_MTJ_STRUCT_VERSION_V1: u32 = 1;
+
+pub const FULLMAG_MTJ_POINTER_SPACE_HOST_READ_ONLY: u32 = 0;
+pub const FULLMAG_MTJ_POINTER_SPACE_DEVICE_READ_ONLY: u32 = 1;
+
+pub const FULLMAG_MTJ_AF_MODEL_STATIC_UNIDIRECTIONAL: u32 = 0;
+pub const FULLMAG_MTJ_AF_MODEL_MAURI_DOMAIN_WALL: u32 = 1;
+pub const FULLMAG_MTJ_AF_MODEL_GRANULAR_THERMAL_AF: u32 = 2;
+
+pub const FULLMAG_MTJ_BARRIER_BROKEN_H1_ROBIN: u32 = 0;
+pub const FULLMAG_MTJ_BARRIER_VOLUMETRIC_SIGMA: u32 = 1;
+
+pub const FULLMAG_MTJ_REFRESH_PER_RK_STAGE: u32 = 0;
+pub const FULLMAG_MTJ_REFRESH_UNIT_BIAS_LINEAR: u32 = 1;
+pub const FULLMAG_MTJ_REFRESH_MAG_THRESHOLD: u32 = 2;
+
+pub const FULLMAG_MTJ_BREAKDOWN_ABORT_STAGE: u32 = 0;
+pub const FULLMAG_MTJ_BREAKDOWN_WARN_AND_RECORD: u32 = 1;
+
+pub const FULLMAG_MTJ_CIRCUIT_FOUR_TERMINAL: u32 = 0;
+pub const FULLMAG_MTJ_CIRCUIT_TWO_TERMINAL_WITH_FL: u32 = 1;
+pub const FULLMAG_MTJ_CIRCUIT_SERIES_RECTENNA: u32 = 2;
+
+pub const FULLMAG_MTJ_DC_SOURCE_NONE: u32 = 0;
+pub const FULLMAG_MTJ_DC_SOURCE_CURRENT: u32 = 1;
+pub const FULLMAG_MTJ_DC_SOURCE_VOLTAGE: u32 = 2;
+
+pub const FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_NONE: u32 = 0;
+pub const FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z: u32 = 1;
+
+pub const FULLMAG_MTJ_OERSTED_KERNEL_VOLUME_3D: u32 = 0;
+pub const FULLMAG_MTJ_OERSTED_KERNEL_LEAD_BOTTOM_2D: u32 = 1;
+pub const FULLMAG_MTJ_OERSTED_KERNEL_LEAD_TOP_2D: u32 = 2;
+
+pub type fullmag_mtj_feature_bits_v1 = u64;
+pub const FULLMAG_MTJ_FEAT_STRICT_RESIDENCY: u64 = 1u64 << 0;
+pub const FULLMAG_MTJ_FEAT_INTERLAYER_EXCHANGE: u64 = 1u64 << 1;
+pub const FULLMAG_MTJ_FEAT_EXCHANGE_BIAS: u64 = 1u64 << 2;
+pub const FULLMAG_MTJ_FEAT_IPMA_VCMA: u64 = 1u64 << 3;
+pub const FULLMAG_MTJ_FEAT_TUNNEL_BARRIER_ROBIN: u64 = 1u64 << 4;
+pub const FULLMAG_MTJ_FEAT_DYNAMIC_RL_STT: u64 = 1u64 << 5;
+pub const FULLMAG_MTJ_FEAT_EXTERNAL_CIRCUIT_DAE: u64 = 1u64 << 6;
+pub const FULLMAG_MTJ_FEAT_MULTI_OERSTED_SUPER: u64 = 1u64 << 7;
+pub const FULLMAG_MTJ_FEAT_VORONOI_GRANULAR: u64 = 1u64 << 8;
+pub const FULLMAG_MTJ_FEAT_CHECKPOINT_V1: u64 = 1u64 << 9;
+pub const FULLMAG_MTJ_KNOWN_FEATURES_V1: u64 = (1u64 << 10) - 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct fullmag_abi_prefix_v1 {
+    pub abi_version: u32,
+    pub struct_version: u32,
+    pub struct_size: u32,
+    pub reserved_flags: u32,
+    pub required_features: u64,
+    pub reserved0: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_mtj_interlayer_exchange_desc_v1 {
+    pub prefix: fullmag_abi_prefix_v1,
+    pub pair_count: u32,
+    pub pointer_space: u32,
+    pub reserved1: u64,
+    pub lower_cell_or_node_ids: *const u32,
+    pub upper_cell_or_node_ids: *const u32,
+    pub face_area_m2: *const f64,
+    pub j1_j_per_m2: f64,
+    pub j2_j_per_m2: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_mtj_exchange_bias_desc_v1 {
+    pub prefix: fullmag_abi_prefix_v1,
+    pub af_model: u32,
+    pub face_count: u32,
+    pub pointer_space: u32,
+    pub reserved1: u32,
+    pub j_eb_j_per_m2: f64,
+    pub k_rot_j_per_m2: f64,
+    pub direction_unit: [f64; 3],
+    pub af_thickness_m: f64,
+    pub af_anisotropy_j_per_m3: f64,
+    pub target_cell_or_node_ids: *const u32,
+    pub face_area_m2: *const f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_mtj_interfacial_anisotropy_desc_v1 {
+    pub prefix: fullmag_abi_prefix_v1,
+    pub face_count: u32,
+    pub vcma_enabled: u32,
+    pub pointer_space: u32,
+    pub reserved1: u32,
+    pub k_s_j_per_m2: f64,
+    pub vcma_xi_j_per_v_m: f64,
+    pub barrier_thickness_m: f64,
+    pub normal_unit: [f64; 3],
+    pub target_cell_or_node_ids: *const u32,
+    pub face_area_m2: *const f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct fullmag_mtj_tunnel_barrier_desc_v1 {
+    pub prefix: fullmag_abi_prefix_v1,
+    pub barrier_formulation: u32,
+    pub refresh_mode: u32,
+    pub reaction_on_reference: u32,
+    pub breakdown_policy: u32,
+    pub g_p_s_per_m2: f64,
+    pub g_ap_s_per_m2: f64,
+    pub v_half_v: f64,
+    pub bdr_c1_p_per_v: f64,
+    pub bdr_c2_p_per_v2: f64,
+    pub bdr_c1_ap_per_v: f64,
+    pub bdr_c2_ap_per_v2: f64,
+    pub torkance_dl_a1: f64,
+    pub torkance_dl_a2: f64,
+    pub torkance_fl_b0: f64,
+    pub torkance_fl_b1: f64,
+    pub torkance_fl_b2: f64,
+    pub v_breakdown_v: f64,
+    pub refresh_epsilon_m: f64,
+    pub stack_normal_unit: [f64; 3],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct fullmag_mtj_circuit_desc_v1 {
+    pub prefix: fullmag_abi_prefix_v1,
+    pub topology: u32,
+    pub dc_source_kind: u32,
+    pub rf_enabled: u32,
+    pub has_r_load: u32,
+    pub z0_ohm: f64,
+    pub r_series_ohm: f64,
+    pub r_shunt_ohm: f64,
+    pub c_pad_f: f64,
+    pub l_field_line_h: f64,
+    pub bias_tee_c_f: f64,
+    pub bias_tee_l_h: f64,
+    pub r_load_ohm: f64,
+    pub dc_bias_si: f64,
+    pub rf_v_th_peak_v: f64,
+    pub rf_frequency_hz: f64,
+    pub rf_phase_rad: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct fullmag_mtj_circuit_stage_state_v1 {
+    pub prefix: fullmag_abi_prefix_v1,
+    pub time_s: f64,
+    pub v_c_pad_v: f64,
+    pub v_c_bias_tee_v: f64,
+    pub i_l_bias_tee_a: f64,
+    pub i_l_field_line_a: f64,
+    pub v_mtj_v: f64,
+    pub i_mtj_a: f64,
+    pub i_field_line_a: f64,
+    pub r_mtj_ohm: f64,
+    pub g_mtj_s: f64,
+    pub max_barrier_voltage_v: f64,
+    pub lockin_v_dc_acc: f64,
+    pub lockin_in_phase_acc: f64,
+    pub lockin_quad_acc: f64,
+    pub lockin_weight_s: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct fullmag_mtj_electrical_observables_v1 {
+    pub prefix: fullmag_abi_prefix_v1,
+    pub time_s: f64,
+    pub mtj_resistance_ohm: f64,
+    pub mtj_conductance_s: f64,
+    pub mtj_voltage_v: f64,
+    pub mtj_current_a: f64,
+    pub mtj_tmr_ratio: f64,
+    pub mtj_joule_power_w: f64,
+    pub mtj_breakdown_ratio: f64,
+    pub spin_diode_rectified_voltage_v: f64,
+    pub spin_diode_in_phase_v: f64,
+    pub spin_diode_quadrature_v: f64,
+    pub spin_diode_sensitivity_v_per_w: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct fullmag_vortex_core_state_v1 {
+    pub prefix: fullmag_abi_prefix_v1,
+    pub time_s: f64,
+    pub x_core_m: f64,
+    pub y_core_m: f64,
+    pub core_radius_m: f64,
+    pub core_local_energy_j: f64,
+    pub polarity: i32,
+    pub chirality: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_mtj_iec_desc_v1 {
+    pub base: fullmag_mtj_interlayer_exchange_desc_v1,
+    pub lower_layer_index: u32,
+    pub upper_layer_index: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_mtj_eb_desc_v1 {
+    pub base: fullmag_mtj_exchange_bias_desc_v1,
+    pub target_layer_index: u32,
+    pub reserved0: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_mtj_ipma_desc_v1 {
+    pub base: fullmag_mtj_interfacial_anisotropy_desc_v1,
+    pub target_layer_index: u32,
+    pub reserved0: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct fullmag_mtj_complex64_v1 {
+    pub re: f64,
+    pub im: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_mtj_charge_layer_desc_v1 {
+    pub is_magnetic_layer: u32,
+    pub magnetic_layer_index: u32,
+    pub nx: u32,
+    pub ny: u32,
+    pub nz: u32,
+    pub reserved0: u32,
+    pub dx_m: f64,
+    pub dy_m: f64,
+    pub dz_m: f64,
+    pub origin_z_m: f64,
+    pub sigma_scalar_spm: f64,
+    pub sigma_cell_spm: *const f64,
+    pub active_mask: *const u8,
+    pub cell_count: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_mtj_tunnel_barrier_desc_v1 {
+    pub base: fullmag_mtj_tunnel_barrier_desc_v1,
+    pub lower_charge_layer_index: u32,
+    pub upper_charge_layer_index: u32,
+    pub lower_mag_layer_index: u32,
+    pub upper_mag_layer_index: u32,
+    pub pair_count: u32,
+    pub pointer_space: u32,
+    pub enable_stt: u32,
+    pub reserved0: u32,
+    pub lower_cell_ids: *const u32,
+    pub upper_cell_ids: *const u32,
+    pub face_area_m2: *const f64,
+    pub barrier_thickness_m: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_mtj_vcma_binding_v1 {
+    pub ipma_index: u32,
+    pub tunnel_barrier_index: u32,
+    pub face_count: u32,
+    pub reserved0: u32,
+    pub ipma_to_barrier_face_map: *const u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_mtj_oersted_kernel_pair_v1 {
+    pub dst_mag_layer: u32,
+    pub src_cond_layer: u32,
+    pub dst_iz: u32,
+    pub src_iz: u32,
+    pub fft_nx: u32,
+    pub fft_ny: u32,
+    pub fft_nz: u32,
+    pub kernel_kind: u32,
+    pub gx: *const fullmag_mtj_complex64_v1,
+    pub gy: *const fullmag_mtj_complex64_v1,
+    pub gz: *const fullmag_mtj_complex64_v1,
+    pub kernel_len: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_mtj_transport_stack_desc_v1 {
+    pub prefix: fullmag_abi_prefix_v1,
+    pub charge_layers: *const fullmag_fdm_mtj_charge_layer_desc_v1,
+    pub charge_layer_count: u32,
+    pub barrier_count: u32,
+    pub barriers: *const fullmag_fdm_mtj_tunnel_barrier_desc_v1,
+    pub vcma_bindings: *const fullmag_fdm_mtj_vcma_binding_v1,
+    pub vcma_binding_count: u32,
+    pub bottom_terminal_layer_index: u32,
+    pub top_terminal_layer_index: u32,
+    pub bottom_terminal_cell_count: u32,
+    pub bottom_terminal_cells: *const u32,
+    pub top_terminal_cells: *const u32,
+    pub top_terminal_cell_count: u32,
+    pub cg_max_iters: u32,
+    pub interlayer_contact_resistance_ohm_m2: *const f64,
+    pub cg_rel_tol: f64,
+    pub flux_balance_tol: f64,
+    pub newton_max_iters: u32,
+    pub oersted_enabled: u32,
+    pub oersted_lead_closure: u32,
+    pub oersted_kernel_count: u32,
+    pub oersted_kernels: *const fullmag_fdm_mtj_oersted_kernel_pair_v1,
+    pub field_line_basis_xyz_per_mag_layer: *const *const f64,
+    pub field_line_basis_layer_count: u32,
+    pub reserved0: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_mtj_circuit_attach_desc_v1 {
+    pub base: fullmag_mtj_circuit_desc_v1,
+    pub tunnel_barrier_index: u32,
+    pub ideal_bias_tee: u32,
+    pub lockin_enabled: u32,
+    pub newton_max_iters: u32,
+    pub newton_tol_v: f64,
+    pub lockin_window_start_s: f64,
+    pub lockin_window_end_s: f64,
+    pub dc_envelope_program: *const f64,
+    pub dc_envelope_program_len: u64,
+    pub fl_ext_program: *const f64,
+    pub fl_ext_program_len: u64,
+    pub initial_state: *const fullmag_mtj_circuit_stage_state_v1,
+    pub fl_ext_current_a: f64,
+    pub v_dc_baseline_v: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct fullmag_fdm_mtj_breakdown_info_v1 {
+    pub prefix: fullmag_abi_prefix_v1,
+    pub triggered: u32,
+    pub barrier_index: u32,
+    pub peak_face_index: u32,
+    pub peak_lower_cell: u32,
+    pub peak_upper_cell: u32,
+    pub reserved0: u32,
+    pub time_s: f64,
+    pub peak_voltage_v: f64,
+    pub v_breakdown_v: f64,
+    pub breakdown_ratio: f64,
+}
+
+pub const FULLMAG_VORTEX_FLAG_MULTI_CORE_DETECTED: u32 = 1 << 0;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct fullmag_mtj_vortex_tracker_config_v1 {
+    pub prefix: fullmag_abi_prefix_v1,
+    pub target_layer_index: u32,
+    pub enabled: u32,
+    pub min_abs_mz: f64,
+    pub weight_power: f64,
+    pub chirality_r_in_m: f64,
+    pub local_energy_aperture_m: f64,
+    pub origin_x_m: f64,
+    pub origin_y_m: f64,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2056,6 +2442,64 @@ extern "C" {
     pub fn fullmag_fdm_backend_set_rotated_interfacial_dmi_layers_v1(
         handle: *mut fullmag_fdm_backend,
         descriptor: *const fullmag_fdm_rotated_interfacial_dmi_layers_desc_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_multilayer_mtj_v1(
+        handle: *mut fullmag_fdm_backend,
+        iecs: *const fullmag_fdm_mtj_iec_desc_v1,
+        iec_count: u32,
+        ebs: *const fullmag_fdm_mtj_eb_desc_v1,
+        eb_count: u32,
+        ipmas: *const fullmag_fdm_mtj_ipma_desc_v1,
+        ipma_count: u32,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_multilayer_mtj_transport_v1(
+        handle: *mut fullmag_fdm_backend,
+        desc: *const fullmag_fdm_mtj_transport_stack_desc_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_multilayer_mtj_circuit_v1(
+        handle: *mut fullmag_fdm_backend,
+        desc: *const fullmag_fdm_mtj_circuit_attach_desc_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_reconfigure_multilayer_mtj_circuit_v1(
+        handle: *mut fullmag_fdm_backend,
+        desc: *const fullmag_fdm_mtj_circuit_attach_desc_v1,
+        external_field_am_opt: *const f64,
+        reset_lockin: i32,
+        reset_reactive_state: i32,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_get_multilayer_mtj_electrical_v1(
+        handle: *mut fullmag_fdm_backend,
+        out_stage_state: *mut fullmag_mtj_circuit_stage_state_v1,
+        out_observables: *mut fullmag_mtj_electrical_observables_v1,
+        out_breakdown: *mut fullmag_fdm_mtj_breakdown_info_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_multilayer_mtj_circuit_state_v1(
+        handle: *mut fullmag_fdm_backend,
+        state: *const fullmag_mtj_circuit_stage_state_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_copy_layer_h_oersted_f64(
+        handle: *mut fullmag_fdm_backend,
+        layer_index: u32,
+        out_xyz: *mut f64,
+        out_len: u64,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_configure_mtj_observables_v1(
+        handle: *mut fullmag_fdm_backend,
+        config: *const fullmag_mtj_vortex_tracker_config_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_snapshot_mtj_observables_v1(
+        handle: *mut fullmag_fdm_backend,
+        out_electrical: *mut fullmag_mtj_electrical_observables_v1,
+        out_vortex: *mut fullmag_vortex_core_state_v1,
     ) -> i32;
 
     pub fn fullmag_fdm_backend_set_stats_policy_v1(
@@ -4329,5 +4773,245 @@ mod tests {
             *mut fullmag_fdm_backend,
             *const fullmag_fdm_hysteresis_stage_config_v1,
         ) -> i32 = fullmag_fdm_backend_reconfigure_hysteresis_stage_v1;
+    }
+
+    #[test]
+    fn mtj_multilayer_abi_v1_layouts_match_c() {
+        assert_eq!(FULLMAG_MTJ_ABI_V1, 1);
+        assert_eq!(FULLMAG_FDM_MTJ_ABI_V1, 1);
+        assert_eq!(FULLMAG_MTJ_STRUCT_VERSION_V1, 1);
+        assert_eq!(size_of::<fullmag_abi_prefix_v1>(), 32);
+        assert_eq!(align_of::<fullmag_abi_prefix_v1>(), 8);
+        assert_eq!(size_of::<fullmag_mtj_interlayer_exchange_desc_v1>(), 88);
+        assert_eq!(size_of::<fullmag_mtj_exchange_bias_desc_v1>(), 120);
+        assert_eq!(size_of::<fullmag_mtj_interfacial_anisotropy_desc_v1>(), 112);
+        assert_eq!(size_of::<fullmag_mtj_tunnel_barrier_desc_v1>(), 184);
+        assert_eq!(size_of::<fullmag_mtj_circuit_desc_v1>(), 144);
+        assert_eq!(size_of::<fullmag_mtj_circuit_stage_state_v1>(), 152);
+        assert_eq!(size_of::<fullmag_mtj_electrical_observables_v1>(), 128);
+        assert_eq!(size_of::<fullmag_vortex_core_state_v1>(), 80);
+        assert_eq!(size_of::<fullmag_fdm_mtj_iec_desc_v1>(), 96);
+        assert_eq!(size_of::<fullmag_fdm_mtj_eb_desc_v1>(), 128);
+        assert_eq!(size_of::<fullmag_fdm_mtj_ipma_desc_v1>(), 120);
+        assert_eq!(offset_of!(fullmag_fdm_mtj_iec_desc_v1, lower_layer_index), 88);
+        assert_eq!(offset_of!(fullmag_fdm_mtj_iec_desc_v1, upper_layer_index), 92);
+        assert_eq!(offset_of!(fullmag_fdm_mtj_eb_desc_v1, target_layer_index), 120);
+        assert_eq!(offset_of!(fullmag_fdm_mtj_ipma_desc_v1, target_layer_index), 112);
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_fdm_mtj_iec_desc_v1,
+            u32,
+            *const fullmag_fdm_mtj_eb_desc_v1,
+            u32,
+            *const fullmag_fdm_mtj_ipma_desc_v1,
+            u32,
+        ) -> i32 = fullmag_fdm_backend_set_multilayer_mtj_v1;
+    }
+
+    #[test]
+    fn mtj_m12_transport_circuit_abi_v1_layouts_match_c() {
+        assert_eq!(FULLMAG_FDM_ERR_MTJ_BREAKDOWN, -7);
+        assert_eq!(FULLMAG_FDM_ERR_MTJ_NUMERICAL, -8);
+        assert_eq!(FULLMAG_FDM_CAPABILITY_MTJ_TRANSPORT_CIRCUIT_V1, 1_u64 << 2);
+
+        assert_eq!(size_of::<fullmag_mtj_complex64_v1>(), 16);
+        assert_eq!(align_of::<fullmag_mtj_complex64_v1>(), 8);
+        assert_eq!(size_of::<fullmag_fdm_mtj_charge_layer_desc_v1>(), 88);
+        assert_eq!(align_of::<fullmag_fdm_mtj_charge_layer_desc_v1>(), 8);
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_charge_layer_desc_v1, dx_m),
+            24
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_charge_layer_desc_v1, sigma_cell_spm),
+            64
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_charge_layer_desc_v1, cell_count),
+            80
+        );
+
+        assert_eq!(size_of::<fullmag_fdm_mtj_tunnel_barrier_desc_v1>(), 248);
+        assert_eq!(align_of::<fullmag_fdm_mtj_tunnel_barrier_desc_v1>(), 8);
+        assert_eq!(
+            offset_of!(
+                fullmag_fdm_mtj_tunnel_barrier_desc_v1,
+                lower_charge_layer_index
+            ),
+            184
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_tunnel_barrier_desc_v1, lower_cell_ids),
+            216
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_tunnel_barrier_desc_v1, barrier_thickness_m),
+            240
+        );
+
+        assert_eq!(size_of::<fullmag_fdm_mtj_vcma_binding_v1>(), 24);
+        assert_eq!(align_of::<fullmag_fdm_mtj_vcma_binding_v1>(), 8);
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_vcma_binding_v1, ipma_to_barrier_face_map),
+            16
+        );
+
+        assert_eq!(size_of::<fullmag_fdm_mtj_oersted_kernel_pair_v1>(), 64);
+        assert_eq!(align_of::<fullmag_fdm_mtj_oersted_kernel_pair_v1>(), 8);
+        assert_eq!(offset_of!(fullmag_fdm_mtj_oersted_kernel_pair_v1, dst_iz), 8);
+        assert_eq!(offset_of!(fullmag_fdm_mtj_oersted_kernel_pair_v1, gx), 32);
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_oersted_kernel_pair_v1, kernel_len),
+            56
+        );
+
+        assert_eq!(size_of::<fullmag_fdm_mtj_transport_stack_desc_v1>(), 168);
+        assert_eq!(align_of::<fullmag_fdm_mtj_transport_stack_desc_v1>(), 8);
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_transport_stack_desc_v1, charge_layers),
+            32
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_transport_stack_desc_v1, barriers),
+            48
+        );
+        assert_eq!(
+            offset_of!(
+                fullmag_fdm_mtj_transport_stack_desc_v1,
+                bottom_terminal_cells
+            ),
+            80
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_transport_stack_desc_v1, cg_rel_tol),
+            112
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_transport_stack_desc_v1, oersted_kernels),
+            144
+        );
+        assert_eq!(
+            offset_of!(
+                fullmag_fdm_mtj_transport_stack_desc_v1,
+                field_line_basis_xyz_per_mag_layer
+            ),
+            152
+        );
+
+        assert_eq!(size_of::<fullmag_fdm_mtj_circuit_attach_desc_v1>(), 240);
+        assert_eq!(align_of::<fullmag_fdm_mtj_circuit_attach_desc_v1>(), 8);
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_circuit_attach_desc_v1, tunnel_barrier_index),
+            144
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_circuit_attach_desc_v1, newton_tol_v),
+            160
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_circuit_attach_desc_v1, dc_envelope_program),
+            184
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_circuit_attach_desc_v1, initial_state),
+            216
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_circuit_attach_desc_v1, fl_ext_current_a),
+            224
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_circuit_attach_desc_v1, v_dc_baseline_v),
+            232
+        );
+
+        assert_eq!(size_of::<fullmag_fdm_mtj_breakdown_info_v1>(), 88);
+        assert_eq!(align_of::<fullmag_fdm_mtj_breakdown_info_v1>(), 8);
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_breakdown_info_v1, triggered),
+            32
+        );
+        assert_eq!(offset_of!(fullmag_fdm_mtj_breakdown_info_v1, time_s), 56);
+        assert_eq!(
+            offset_of!(fullmag_fdm_mtj_breakdown_info_v1, breakdown_ratio),
+            80
+        );
+
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_fdm_mtj_transport_stack_desc_v1,
+        ) -> i32 = fullmag_fdm_backend_set_multilayer_mtj_transport_v1;
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_fdm_mtj_circuit_attach_desc_v1,
+        ) -> i32 = fullmag_fdm_backend_set_multilayer_mtj_circuit_v1;
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_fdm_mtj_circuit_attach_desc_v1,
+            *const f64,
+            i32,
+            i32,
+        ) -> i32 = fullmag_fdm_backend_reconfigure_multilayer_mtj_circuit_v1;
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *mut fullmag_mtj_circuit_stage_state_v1,
+            *mut fullmag_mtj_electrical_observables_v1,
+            *mut fullmag_fdm_mtj_breakdown_info_v1,
+        ) -> i32 = fullmag_fdm_backend_get_multilayer_mtj_electrical_v1;
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_mtj_circuit_stage_state_v1,
+        ) -> i32 = fullmag_fdm_backend_set_multilayer_mtj_circuit_state_v1;
+        assert_eq!(size_of::<fullmag_mtj_vortex_tracker_config_v1>(), 88);
+        assert_eq!(align_of::<fullmag_mtj_vortex_tracker_config_v1>(), 8);
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, target_layer_index),
+            32
+        );
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, enabled),
+            36
+        );
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, min_abs_mz),
+            40
+        );
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, weight_power),
+            48
+        );
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, chirality_r_in_m),
+            56
+        );
+        assert_eq!(
+            offset_of!(
+                fullmag_mtj_vortex_tracker_config_v1,
+                local_energy_aperture_m
+            ),
+            64
+        );
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, origin_x_m),
+            72
+        );
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, origin_y_m),
+            80
+        );
+        assert_eq!(FULLMAG_VORTEX_FLAG_MULTI_CORE_DETECTED, 1);
+
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_mtj_vortex_tracker_config_v1,
+        ) -> i32 = fullmag_fdm_backend_configure_mtj_observables_v1;
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *mut fullmag_mtj_electrical_observables_v1,
+            *mut fullmag_vortex_core_state_v1,
+        ) -> i32 = fullmag_fdm_backend_snapshot_mtj_observables_v1;
+
+        let _: unsafe extern "C" fn(*mut fullmag_fdm_backend, u32, *mut f64, u64) -> i32 =
+            fullmag_fdm_backend_copy_layer_h_oersted_f64;
     }
 }

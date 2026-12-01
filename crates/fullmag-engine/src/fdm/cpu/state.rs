@@ -1001,7 +1001,7 @@ impl SolverSession {
         } else {
             None
         };
-        let fft_ws = problem.create_workspace();
+        let fft_ws = problem.try_create_workspace()?;
         let bufs = problem.create_integrator_buffers();
         Ok(Self {
             problem,
@@ -1025,7 +1025,7 @@ impl SolverSession {
         } else {
             None
         };
-        let fft_ws = problem.create_workspace();
+        let fft_ws = problem.try_create_workspace()?;
         let bufs = problem.create_integrator_buffers();
         Ok(Self {
             problem,

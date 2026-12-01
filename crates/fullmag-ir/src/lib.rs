@@ -34,6 +34,15 @@ pub mod mixed_certificate;
 pub mod mixed_certificate_v2;
 pub mod native_indexed_geometry;
 pub mod model;
+pub mod mtj;
+pub use mtj::{
+    AxialCapSelectorIR, BoxFaceSelectorIR, ExchangeBiasAfModelIR, ExchangeBiasInterfaceIR,
+    ExternalCircuitIR, ExternalCircuitTopologyIR, InterfacialAnisotropyIR,
+    InterlayerExchangeCouplingIR, MultilayerAxisIR, ResolvedFdmExchangeBiasIR,
+    ResolvedFdmInterfacialAnisotropyIR, ResolvedFdmInterlayerCouplingIR, SurfaceSelectorIR,
+    TunnelBarrierFormulationIR, TunnelBarrierInterfaceIR, TunnelBreakdownPolicyIR,
+    TunnelRefreshModeIR, VoronoiAxisDistributionIR, VoronoiParameterFieldIR, MTJ_SCHEMA_VERSION,
+};
 pub mod output_storage;
 pub mod object_binding;
 pub mod physics_object;
@@ -563,6 +572,22 @@ pub struct ProblemIR {
     /// non-magnetic `Solid` objects with explicit `object_id != name`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub physics_objects: Vec<PhysicsObjectIR>,
+
+    /// Normative MTJ schema extension version ("1.0.0") when MTJ extensions are present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_schema_version: Option<String>,
+    /// Authored exchange-bias interfaces (§3.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exchange_bias_interfaces: Vec<ExchangeBiasInterfaceIR>,
+    /// Authored interfacial PMA / VCMA entries (§3.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfacial_anisotropies: Vec<InterfacialAnisotropyIR>,
+    /// Authored MTJ tunnel-barrier interfaces (§3.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnel_barriers: Vec<TunnelBarrierInterfaceIR>,
+    /// Authored MTJ external electrical circuits (§3.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_circuits: Vec<ExternalCircuitIR>,
 }
 
 impl<'de> Deserialize<'de> for ProblemIR {
@@ -669,6 +694,16 @@ impl<'de> Deserialize<'de> for ProblemIR {
             physics_graph: Option<serde_json::Value>,
             #[serde(default)]
             physics_objects: Vec<PhysicsObjectIR>,
+            #[serde(default)]
+            mtj_schema_version: Option<String>,
+            #[serde(default)]
+            exchange_bias_interfaces: Vec<ExchangeBiasInterfaceIR>,
+            #[serde(default)]
+            interfacial_anisotropies: Vec<InterfacialAnisotropyIR>,
+            #[serde(default)]
+            tunnel_barriers: Vec<TunnelBarrierInterfaceIR>,
+            #[serde(default)]
+            external_circuits: Vec<ExternalCircuitIR>,
         }
 
         let wire = ProblemIRWire::deserialize(value).map_err(D::Error::custom)?;
@@ -724,6 +759,11 @@ impl<'de> Deserialize<'de> for ProblemIR {
             mesh_semantics: wire.mesh_semantics,
             physics_graph: wire.physics_graph,
             physics_objects: wire.physics_objects,
+            mtj_schema_version: wire.mtj_schema_version,
+            exchange_bias_interfaces: wire.exchange_bias_interfaces,
+            interfacial_anisotropies: wire.interfacial_anisotropies,
+            tunnel_barriers: wire.tunnel_barriers,
+            external_circuits: wire.external_circuits,
         })
     }
 }
@@ -889,6 +929,11 @@ impl ProblemIR {
             mesh_semantics: None,
             physics_graph: None,
             physics_objects: Vec::new(),
+            mtj_schema_version: None,
+            exchange_bias_interfaces: vec![],
+            interfacial_anisotropies: vec![],
+            tunnel_barriers: vec![],
+            external_circuits: vec![],
         }
     }
 
@@ -1001,6 +1046,7 @@ impl ProblemIR {
         validate_spin_transport_modules(self, &mut errors);
         validate_magnetoelastic(self, &mut errors);
         validate_region_owned_semantics(self, &mut errors);
+        validate_mtj_problem_extensions(self, &mut errors);
         let field_only = matches!(self.study, StudyIR::FieldOnly { .. });
         let antenna_study = matches!(self.study, StudyIR::AntennaFieldSolve { .. });
         let source_only = field_only || antenna_study;
@@ -1027,7 +1073,19 @@ impl ProblemIR {
                 || material.kc2_field.is_some()
                 || material.kc3_field.is_some()
         });
-        if !no_magnet_mode && self.energy_terms.is_empty() && !has_material_anisotropy {
+        let has_mtj_interfaces = !self.exchange_bias_interfaces.is_empty()
+            || !self.interfacial_anisotropies.is_empty()
+            || !self.tunnel_barriers.is_empty()
+            || !self.external_circuits.is_empty()
+            || self
+                .couplings
+                .iter()
+                .any(|c| c.enabled && matches!(c.parameters, CouplingParametersIR::InterlayerExchange { .. }));
+        if !no_magnet_mode
+            && self.energy_terms.is_empty()
+            && !has_material_anisotropy
+            && !has_mtj_interfaces
+        {
             errors.push("at least one interaction or material anisotropy is required".to_string());
         }
         if field_only {
@@ -1040,6 +1098,10 @@ impl ProblemIR {
                 || !self.spin_torque_modules.is_empty() || !self.spin_transport_modules.is_empty()
                 || !self.magnetization_constraints.is_empty() || self.temperature.is_some()
                 || self.current_density.is_some() || !self.couplings.is_empty()
+                || !self.exchange_bias_interfaces.is_empty()
+                || !self.interfacial_anisotropies.is_empty()
+                || !self.tunnel_barriers.is_empty()
+                || !self.external_circuits.is_empty()
             {
                 errors.push("field_only cannot contain magnetic state, interactions, dynamics or torque".into());
             }
@@ -1144,6 +1206,11 @@ impl ProblemIR {
             match &self.study {
                 StudyIR::Hysteresis { .. } => {
                     errors.push("elastic_only does not support hysteresis studies".into());
+                }
+                StudyIR::IvSweep { .. }
+                | StudyIR::BiasCurrentSweep { .. }
+                | StudyIR::RfFrequencySweep { .. } => {
+                    errors.push("elastic_only does not support electrical/MTJ sweep studies".into());
                 }
                 StudyIR::FieldOnly { .. } | StudyIR::AntennaFieldSolve { .. } => {
                     errors.push("elastic_only does not support field_only or antenna_field_solve studies".into());
@@ -1909,10 +1976,17 @@ fn validate_region_owned_semantics(problem: &ProblemIR, errors: &mut Vec<String>
             (CouplingKindIR::Rkky, CouplingParametersIR::Rkky { j1 })
             | (
                 CouplingKindIR::InterlayerExchange,
-                CouplingParametersIR::InterlayerExchange { j1, .. },
+                CouplingParametersIR::InterlayerExchange { j1, j2: _ },
             ) => {
                 if !j1.is_finite() {
                     errors.push(format!("couplings[{index}] J1 must be finite"));
+                }
+                if let CouplingParametersIR::InterlayerExchange { j2: Some(j2), .. } =
+                    &coupling.parameters
+                {
+                    if !j2.is_finite() {
+                        errors.push(format!("couplings[{index}] J2 must be finite"));
+                    }
                 }
                 if !matches!(coupling.source, CouplingEndpointIR::Surface { .. })
                     || !matches!(coupling.target, CouplingEndpointIR::Surface { .. })
@@ -3077,15 +3151,18 @@ fn validate_coupling_endpoint(
             }
         }
         CouplingEndpointIR::Surface { selector, .. } => {
-            let normalized = selector.trim().to_ascii_lowercase();
+            let trimmed = selector.trim();
+            let normalized = trimmed.to_ascii_lowercase();
+            let marker_ok = normalized.starts_with("marker:") && trimmed.len() > "marker:".len();
             if normalized.is_empty() {
                 errors.push(format!("{path}.selector must not be empty"));
             } else if !matches!(
                 normalized.as_str(),
-                "top" | "bottom" | "left" | "right" | "front" | "back"
-            ) {
+                "top" | "bottom" | "left" | "right" | "front" | "back" | "auto_facing"
+            ) && !marker_ok
+            {
                 errors.push(format!(
-                    "{path}.selector '{}' is unsupported in v1; use top/bottom/left/right/front/back",
+                    "{path}.selector '{}' is unsupported; use top/bottom/left/right/front/back/auto_facing or marker:<name>",
                     selector
                 ));
             }
@@ -4642,8 +4719,19 @@ match &study {
         schedule_refinements,
         adaptive_refinement,
         minor_loops,
+        dc_bias_current,
+        circuit_id,
         ..
     } => {
+        if !dc_bias_current.is_finite() {
+            errors.push("study.stages[].hysteresis.dc_bias_current must be finite".to_string());
+        }
+        if circuit_id
+            .as_deref()
+            .is_some_and(|cid| cid.trim().is_empty())
+        {
+            errors.push("study.stages[].hysteresis.circuit_id must not be empty".to_string());
+        }
         if field_min_mT.is_some_and(|value| !value.is_finite()) {
             errors
                 .push("study.stages[].hysteresis.field_min_mT must be finite".to_string());
@@ -4809,6 +4897,125 @@ match &study {
             }
         }
     }
+    StudyIR::IvSweep {
+        schema_version,
+        schedule,
+        circuit_id,
+        settle_policy,
+        stop_on_breakdown_ratio,
+        ..
+    } => {
+        if schema_version != "mtj_iv_sweep_stage.v1" {
+            errors.push(format!(
+                "study.iv_sweep.schema_version must be 'mtj_iv_sweep_stage.v1', got '{}'",
+                schema_version
+            ));
+        }
+        if schedule.is_empty() || schedule.iter().any(|v| !v.is_finite()) {
+            errors.push("study.iv_sweep.schedule must be a non-empty list of finite values".to_string());
+        }
+        if circuit_id
+            .as_deref()
+            .is_some_and(|cid| cid.trim().is_empty())
+        {
+            errors.push("study.iv_sweep.circuit_id must not be empty".to_string());
+        }
+        if settle_policy != "damped_llg_steady_state" {
+            errors.push("study.iv_sweep.settle_policy must be 'damped_llg_steady_state'".to_string());
+        }
+        if !stop_on_breakdown_ratio.is_finite() || *stop_on_breakdown_ratio <= 0.0 {
+            errors.push("study.iv_sweep.stop_on_breakdown_ratio must be finite and > 0".to_string());
+        }
+    }
+    StudyIR::BiasCurrentSweep {
+        schema_version,
+        currents_a,
+        transient_discard_s,
+        window_duration_s,
+        circuit_id,
+        ..
+    } => {
+        if schema_version != "mtj_bias_current_sweep_stage.v1" {
+            errors.push(format!(
+                "study.bias_current_sweep.schema_version must be 'mtj_bias_current_sweep_stage.v1', got '{}'",
+                schema_version
+            ));
+        }
+        if currents_a.is_empty() || currents_a.iter().any(|v| !v.is_finite()) {
+            errors.push("study.bias_current_sweep.currents_a must be non-empty finite values".to_string());
+        }
+        if !transient_discard_s.is_finite() || *transient_discard_s < 0.0 {
+            errors.push("study.bias_current_sweep.transient_discard_s must be finite and >= 0".to_string());
+        }
+        if !window_duration_s.is_finite() || *window_duration_s <= 0.0 {
+            errors.push("study.bias_current_sweep.window_duration_s must be finite and > 0".to_string());
+        }
+        if circuit_id
+            .as_deref()
+            .is_some_and(|cid| cid.trim().is_empty())
+        {
+            errors.push("study.bias_current_sweep.circuit_id must not be empty".to_string());
+        }
+    }
+    StudyIR::RfFrequencySweep {
+        schema_version,
+        frequencies_hz,
+        rf_power_dbm,
+        circuit_id,
+        field_vector_t,
+        field_schedule_t,
+        dc_bias_current,
+        transient_cycles,
+        average_cycles,
+        ..
+    } => {
+        if schema_version != "mtj_rf_frequency_sweep_stage.v1" {
+            errors.push(format!(
+                "study.rf_frequency_sweep.schema_version must be 'mtj_rf_frequency_sweep_stage.v1', got '{}'",
+                schema_version
+            ));
+        }
+        if frequencies_hz.is_empty() || frequencies_hz.iter().any(|f| !f.is_finite() || *f <= 0.0) {
+            errors.push("study.rf_frequency_sweep.frequencies_hz must be non-empty finite positive values".to_string());
+        }
+        match rf_power_dbm {
+            RfPowerSpecIR::Scalar(p) => {
+                if !p.is_finite() {
+                    errors.push("study.rf_frequency_sweep.rf_power_dbm must be finite".to_string());
+                }
+            }
+            RfPowerSpecIR::List(ps) => {
+                if ps.is_empty() || ps.iter().any(|p| !p.is_finite()) {
+                    errors.push("study.rf_frequency_sweep.rf_power_dbm list must be non-empty finite values".to_string());
+                }
+            }
+        }
+        if field_vector_t.is_some() && field_schedule_t.is_some() {
+            errors.push("study.rf_frequency_sweep.field_vector_T and field_schedule_t are mutually exclusive".to_string());
+        }
+        if let Some(v) = field_vector_t {
+            if !vector_is_finite(v) {
+                errors.push("study.rf_frequency_sweep.field_vector_T must be finite".to_string());
+            }
+        }
+        if let Some(sched) = field_schedule_t {
+            if sched.is_empty() || sched.iter().any(|v| !vector_is_finite(v)) {
+                errors.push("study.rf_frequency_sweep.field_schedule_t must be non-empty finite vectors".to_string());
+            }
+        }
+        if !dc_bias_current.is_finite() {
+            errors.push("study.rf_frequency_sweep.dc_bias_current must be finite".to_string());
+        }
+        if *transient_cycles < 1 || *average_cycles < 1 {
+            errors.push("study.rf_frequency_sweep transient_cycles and average_cycles must be >= 1".to_string());
+        }
+        if circuit_id
+            .as_deref()
+            .is_some_and(|cid| cid.trim().is_empty())
+        {
+            errors.push("study.rf_frequency_sweep.circuit_id must not be empty".to_string());
+        }
+    }
 }
     errors
 }
@@ -4948,5 +5155,57 @@ fn validate_xy_periodic_open_z(
             errors.push(fully_periodic_message.to_string());
         }
         _ => errors.push(missing_xy_periodic_message.to_string()),
+    }
+}
+
+fn validate_mtj_problem_extensions(problem: &ProblemIR, errors: &mut Vec<String>) {
+    if let Some(version) = problem.mtj_schema_version.as_deref() {
+        if version != mtj::MTJ_SCHEMA_VERSION {
+            errors.push(format!(
+                "mtj_schema_version must be '{}', got '{}'",
+                mtj::MTJ_SCHEMA_VERSION,
+                version
+            ));
+        }
+    }
+    let mut eb_ids = std::collections::HashSet::new();
+    for (idx, eb) in problem.exchange_bias_interfaces.iter().enumerate() {
+        eb.validate(&format!("exchange_bias_interfaces[{idx}]"), errors);
+        if !eb_ids.insert(eb.id.as_str()) {
+            errors.push(format!(
+                "duplicate exchange_bias_interfaces id '{}'",
+                eb.id
+            ));
+        }
+    }
+    let mut ipma_ids = std::collections::HashSet::new();
+    for (idx, ipma) in problem.interfacial_anisotropies.iter().enumerate() {
+        ipma.validate(&format!("interfacial_anisotropies[{idx}]"), errors);
+        if !ipma_ids.insert(ipma.id.as_str()) {
+            errors.push(format!(
+                "duplicate interfacial_anisotropies id '{}'",
+                ipma.id
+            ));
+        }
+    }
+    let mut tb_ids = std::collections::HashSet::new();
+    for (idx, tb) in problem.tunnel_barriers.iter().enumerate() {
+        tb.validate(&format!("tunnel_barriers[{idx}]"), errors);
+        if !tb_ids.insert(tb.id.as_str()) {
+            errors.push(format!("duplicate tunnel_barriers id '{}'", tb.id));
+        }
+    }
+    let mut circ_ids = std::collections::HashSet::new();
+    for (idx, circ) in problem.external_circuits.iter().enumerate() {
+        circ.validate(&format!("external_circuits[{idx}]"), errors);
+        if !circ_ids.insert(circ.id.as_str()) {
+            errors.push(format!("duplicate external_circuits id '{}'", circ.id));
+        }
+        if !tb_ids.contains(circ.tunnel_barrier_id.as_str()) {
+            errors.push(format!(
+                "external_circuits[{idx}] references unknown tunnel_barrier_id '{}'",
+                circ.tunnel_barrier_id
+            ));
+        }
     }
 }

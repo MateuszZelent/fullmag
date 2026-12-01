@@ -1463,7 +1463,8 @@ pub fn try_compute_newell_kernels_shifted_pair(
 }
 
 /// Fold a finite XY image rectangle directly into the circular lateral grid.
-pub(crate) fn try_compute_periodic_xy_newell_kernels(
+/// Build centered real-space XY image sums with the standard open-Z padding.
+pub fn try_compute_periodic_xy_newell_kernels(
     [nx, ny, nz]: [usize; 3],
     cell_size: [f64; 3],
     z_shift: f64,

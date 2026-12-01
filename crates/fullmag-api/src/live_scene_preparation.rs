@@ -5455,6 +5455,11 @@ mod tests {
             fixed_timestep: Some(1e-13),
             field_refresh: None,
             relaxation: None,
+            interlayer_couplings: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
+            mtj_transport: None,
+            mtj_circuit: None,
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".into(),
                 selected_strategy: "multilayer_convolution".into(),
@@ -5466,6 +5471,7 @@ mod tests {
                 estimated_kernel_bytes: 0,
                 warnings: Vec::new(),
             },
+            elastodynamics: None,
         };
         let mut model = prepared_fem_read_model(true);
         model.requested_execution.backend = "fdm".into();

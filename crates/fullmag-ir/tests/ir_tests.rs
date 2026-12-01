@@ -382,6 +382,7 @@ fn table_autosave_step_cadence_round_trips_and_rejects_time_ambiguity() {
             max_relaxation_time_s: None,
         },
         sampling,
+        mechanics: None,
     };
     ir.study.sampling_mut().table_autosave = Some(step_cadence.clone());
     ir.validate()
@@ -475,6 +476,7 @@ fn stage_autosave_validation_accepts_matching_relax_and_run_clocks() {
             max_relaxation_time_s: None,
         },
         sampling,
+        mechanics: None,
     };
     relax.study.sampling_mut().stage_autosave = Some(
         serde_json::from_value(serde_json::json!({
@@ -574,6 +576,7 @@ fn stage_autosave_validation_rejects_study_clock_mismatches() {
             max_relaxation_time_s: None,
         },
         sampling,
+        mechanics: None,
     };
     relax.study.sampling_mut().stage_autosave = Some(
         serde_json::from_value(serde_json::json!({
@@ -2357,6 +2360,7 @@ fn active_stage_id_controls_minimizer_drive_validation() {
             max_relaxation_time_s: None,
         },
         sampling,
+        mechanics: None,
     };
     ir.field_drives.push(RegionalFieldDriveIR {
         id: "excite-only".into(),
@@ -2415,6 +2419,7 @@ fn all_time_evolution_drive_is_inactive_during_relaxation() {
             max_relaxation_time_s: None,
         },
         sampling,
+        mechanics: None,
     };
     ir.field_drives.push(RegionalFieldDriveIR {
         id: "time-evolution-only".into(),
@@ -2488,6 +2493,7 @@ fn direct_minimizer_rejects_dynamics_and_relaxation_time() {
             max_relaxation_time_s: Some(1e-9),
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let errors = ir
@@ -2514,6 +2520,7 @@ fn llg_relaxation_requires_dynamics() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let errors = ir
@@ -2582,6 +2589,10 @@ fn hysteresis_validation_accepts_field_unit_provenance() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2628,6 +2639,10 @@ fn hysteresis_validation_rejects_invalid_field_unit_provenance() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2692,6 +2707,10 @@ fn hysteresis_validation_rejects_invalid_piecewise_schedule() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2750,6 +2769,10 @@ fn hysteresis_validation_rejects_overlapping_dense_windows_without_priority() {
         ]),
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2798,6 +2821,10 @@ fn hysteresis_validation_accepts_major_with_minor_loops_branch_mode() {
             intermediate_fields_mT: Vec::new(),
             continuation_policy: "branch_only".to_string(),
         }]),
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Field {
                 name: "m".to_string(),
@@ -2852,6 +2879,10 @@ fn hysteresis_validation_accepts_replace_parent_minor_loop_continuation_policy()
             intermediate_fields_mT: Vec::new(),
             continuation_policy: "replace_parent".to_string(),
         }]),
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2895,6 +2926,10 @@ fn hysteresis_validation_accepts_minor_loop_intermediate_fields() {
             intermediate_fields_mT: vec![0.0],
             continuation_policy: "branch_only".to_string(),
         }]),
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2938,6 +2973,10 @@ fn hysteresis_validation_rejects_duplicate_minor_loop_intermediate_boundary() {
             intermediate_fields_mT: vec![50.0],
             continuation_policy: "branch_only".to_string(),
         }]),
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2987,6 +3026,10 @@ fn hysteresis_validation_rejects_unknown_minor_loop_continuation_policy() {
             intermediate_fields_mT: Vec::new(),
             continuation_policy: "teleport_parent".to_string(),
         }]),
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3048,6 +3091,10 @@ fn hysteresis_validation_rejects_run_next_algorithm_without_next_step() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3107,6 +3154,10 @@ fn hysteresis_validation_rejects_run_next_algorithm_tree_without_fallback_branch
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3168,6 +3219,10 @@ fn hysteresis_validation_rejects_retry_with_smaller_dt_without_scale() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3229,6 +3284,10 @@ fn hysteresis_validation_rejects_invalid_settle_step_selection_contract() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3290,6 +3349,10 @@ fn hysteresis_validation_rejects_direct_minimizer_physical_time_budget() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3402,6 +3465,10 @@ fn hysteresis_validation_rejects_dynamics_settle_stop_criteria() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3479,6 +3546,10 @@ fn hysteresis_validation_rejects_invalid_public_contract_values() {
             intermediate_fields_mT: Vec::new(),
             continuation_policy: "branch_only".to_string(),
         }]),
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3548,6 +3619,10 @@ fn hysteresis_validation_accepts_custom_measurement_axis_vector() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3588,6 +3663,10 @@ fn hysteresis_validation_accepts_checkpoint_with_initial_state_ref() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3628,6 +3707,10 @@ fn hysteresis_validation_rejects_checkpoint_without_initial_state_ref() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![],
             table_autosave: None,
@@ -3672,6 +3755,10 @@ fn hysteresis_validation_rejects_zero_custom_measurement_axis_vector() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![],
             table_autosave: None,
@@ -4532,6 +4619,7 @@ fn mechanics_requires_magnetoelastic_energy_term() {
             }),
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let errors = ir
@@ -4584,6 +4672,7 @@ fn llg_requires_supported_integrator() {
             mechanics: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let errors = ir
@@ -4634,6 +4723,7 @@ fn valid_adaptive_problem() -> ProblemIR {
         }))
         .unwrap(),
         sampling,
+        mechanics: None,
     };
     ir
 }
@@ -5147,6 +5237,9 @@ fn eigenmodes_with_spectrum_and_mode_outputs_validate() {
             ],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     assert!(ir.validate().is_ok());
@@ -5185,6 +5278,9 @@ fn unsampled_time_evolution_is_valid_but_eigenmodes_require_outputs() {
             outputs: vec![],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let errors = eigen_ir
@@ -5256,6 +5352,9 @@ fn eigenmodes_k0_kittel_validation_runtime_metadata_deserializes_to_typed_ir() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let metadata = ir
@@ -5356,6 +5455,9 @@ fn eigenmodes_closed_k_path_sample_count_and_segment_length_validate() {
             ],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     ir.validate()
@@ -5407,6 +5509,9 @@ fn eigenmodes_rejects_closed_k_path_with_open_segment_count() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let errors = ir
@@ -5458,6 +5563,9 @@ fn frequency_response_round_trips_as_first_class_study() {
                 observable: FrequencyResponseOutputIR::SusceptibilityTensor,
             }],
         },
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     ir.validate()
@@ -5535,6 +5643,9 @@ fn frequency_response_does_not_validate_time_integrator_alias() {
                 observable: FrequencyResponseOutputIR::SusceptibilityTensor,
             }],
         },
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     ir.validate().expect(
@@ -5575,6 +5686,9 @@ fn frequency_response_rejects_non_finite_excitation_phase() {
                 observable: FrequencyResponseOutputIR::SusceptibilityTensor,
             }],
         },
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let err = ir
@@ -5618,6 +5732,9 @@ fn frequency_response_output_is_first_class_sampling_request() {
                 observable: FrequencyResponseOutputIR::SusceptibilityTensor,
             }],
         },
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     ir.validate()
@@ -6387,6 +6504,9 @@ fn eigenmodes_accept_and_retain_diagnostics_only_and_mixed_outputs() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     ir.validate()
@@ -6598,6 +6718,9 @@ fn eigen_mode_branch_only_output_is_valid_and_empty_selector_is_rejected() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
     assert!(ir.validate().is_ok());
 

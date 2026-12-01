@@ -716,7 +716,7 @@ fn accuracy_problem(timestep_s: f64) -> ProblemIR {
         .expect("bootstrap FDM hints");
     hints.cell = [200e-9, 20e-9, 6e-9];
     hints.demag = None;
-    let StudyIR::TimeEvolution { dynamics, sampling } = &mut problem.study else {
+    let StudyIR::TimeEvolution { dynamics, sampling, .. } = &mut problem.study else {
         unreachable!("bootstrap fixture is time evolution");
     };
     let DynamicsIR::Llg {

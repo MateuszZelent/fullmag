@@ -37,6 +37,7 @@ mod material;
 mod material_transition;
 mod mechanics;
 mod mesh;
+pub mod mtj;
 mod oersted;
 mod physics_graph;
 pub mod preparation;
@@ -75,6 +76,10 @@ pub use antenna_validity::{
 pub use error::PlanError;
 pub use fem::damping_on_geometry_mesh;
 pub use material::validate_absorbing_region_boundary;
+pub use mtj::{
+    has_any_mtj_feature, has_mtj_m1_fdm_interfaces, resolve_fdm_multilayer_mtj_interfaces,
+    validate_mtj_problem_legality,
+};
 pub use fdm::{
     checked_multilayer_aggregate_memory_bytes, checked_multilayer_pair_kernel_footprint,
     fdm_multilayer_cuda_aligned_embedding_eligible, fdm_multilayer_cuda_aligned_embedding_error,
@@ -154,7 +159,9 @@ fn routes_to_fdm_multilayer(problem: &ProblemIR) -> bool {
         .and_then(|fdm| fdm.demag.as_ref())
         .map(|demag| demag.strategy.as_str())
         .unwrap_or("auto");
-    problem.magnets.len() > 1 || requested_demag_strategy == "multilayer_convolution"
+    problem.magnets.len() > 1
+        || requested_demag_strategy == "multilayer_convolution"
+        || mtj::has_mtj_m1_fdm_interfaces(problem)
 }
 
 /// Packs a shared-domain mesh realized from geometry alone (ADR 0074) into
@@ -296,6 +303,11 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
     if !errors.is_empty() {
         return Err(PlanError { reasons: errors });
     }
+    mtj::validate_mtj_problem_legality(
+        problem,
+        resolved_backend,
+        resolved_backend == BackendTarget::Fdm && routes_to_fdm_multilayer(problem),
+    )?;
 
     let mut execution_plan = match resolved_backend {
         BackendTarget::Fem => match &problem.study {

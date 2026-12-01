@@ -17,7 +17,7 @@ import {
   interpolateHybridizationColor,
   meanHybridizationIndex,
   type HybridizationColorStops,
-} from "@/modules/analysis-dispersion/hybridizationColorScale";
+} from "@/shared/domain/analysis/hybridizationColorScale";
 import { EmptyState } from "@/shared/ui/EmptyState";
 import { Slider } from "@/shared/ui/Slider";
 import { Switch } from "@/shared/ui/Switch";

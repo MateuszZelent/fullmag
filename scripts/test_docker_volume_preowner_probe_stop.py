@@ -7,7 +7,14 @@ import sys
 import tempfile
 import unittest
 from docker_build_control import BuildControlError, canonical
-from docker_volume_preowner_probe_stop import validate_origin, sha, require_apply_plan
+from docker_volume_preowner_probe_stop import (
+    DRAINED_PRESERVATION_PROBE,
+    WORKER_CGROUP_DEFERRED_REASON,
+    require_apply_plan,
+    sha,
+    validate_drained_diagnostic_evidence,
+    validate_origin,
+)
 
 
 class PreownerProbeStopTests(unittest.TestCase):
@@ -34,7 +41,41 @@ class PreownerProbeStopTests(unittest.TestCase):
         return validate_origin(self.development, self.resume, self.compose, self.scope)
 
     def test_accepts_failed_source_copy_then_failed_preowner_resume(self):
-        self.validate()
+        self.assertEqual(self.validate(), 'empty-gpu-probe')
+
+    def _configure_worker_cgroup_deferral(self):
+        backend_id = '1' * 64
+        self.development['backend_container'] = backend_id
+        self.resume['backend_container'] = backend_id
+        self.resume['error'] = 'Runtime startup failed; diagnostic API retained: ' + WORKER_CGROUP_DEFERRED_REASON
+        self.resume['worker_cgroup'] = {
+            'schema': 'fullmag.worker-cgroup-ready.v1',
+            'state': 'ready',
+            'compose_project': self.scope['project'],
+            'container_id': backend_id,
+            'image_id': self.development['inputs']['image_id'],
+            'root': '/opt/fullmag/worker-cgroup',
+        }
+
+    def test_accepts_worker_cgroup_deferral_with_matching_ready_delegation(self):
+        self._configure_worker_cgroup_deferral()
+        self.assertEqual(self.validate(), 'drained-worker-cgroup-deferred')
+
+    def test_rejects_worker_cgroup_deferral_with_missing_or_mismatched_delegation(self):
+        self._configure_worker_cgroup_deferral()
+        for mutate in (
+            lambda r: r.pop('worker_cgroup'),
+            lambda r: r['worker_cgroup'].update(state='starting'),
+            lambda r: r['worker_cgroup'].update(compose_project='foreign'),
+            lambda r: r['worker_cgroup'].update(image_id='sha256:' + 'e' * 64),
+            lambda r: r['worker_cgroup'].update(container_id='2' * 64),
+            lambda r: r['worker_cgroup'].update(root='/tmp/wrong'),
+        ):
+            saved = copy.deepcopy(self.resume)
+            mutate(self.resume)
+            with self.assertRaises(BuildControlError):
+                self.validate()
+            self.resume = saved
 
     def test_rejects_other_failure_or_session_activation(self):
         for change in ({'error': 'native owner failed'}, {'state': 'succeeded'},
@@ -117,6 +158,145 @@ class PreownerProbeShellTests(unittest.TestCase):
             result = self.dispatch(suffix)
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertEqual(result.stdout, '')
+
+
+class DrainedWorkerCgroupPreservationTests(unittest.TestCase):
+    def _build_fixture(self, root: Path):
+        control = root / 'runtime-control'
+        store = root / 'session-store'
+        ledger = root / 'ledger'
+        (control / 'runtime-services').mkdir(parents=True)
+        (control / 'runtime-service').mkdir(parents=True)
+        (store / 'runs').mkdir(parents=True)
+        (store / 'runtime-services').mkdir(parents=True)
+        ledger.mkdir(parents=True)
+        owner = {
+            'schema_version': 'runtime_service_owner.v1',
+            'owner_token': '11111111-2222-4333-8444-555555555555',
+            'process_start_token': '66666666-7777-4888-8999-aaaaaaaaaaaa',
+            'pid': 21015,
+            'host': 'fullmag-direct-backend-test',
+            'target_id': 'docker-all',
+            'protocol': 'stdin-v1',
+            'state': 'drained',
+            'acquired_at': '2026-11-29T15:26:22Z',
+            'heartbeat_at': '2026-11-29T15:37:48Z',
+            'compute_pool_generation': 2,
+            'preparation_pool_generation': 2,
+            'control_address': '127.0.0.1:46077',
+            'build_commit': '0' * 40,
+            'build_snapshot': '1' * 64,
+            'compute_pool_id': 'docker-all.compute',
+            'preparation_pool_id': 'docker-all.preparation',
+            'children': [
+                {'role': 'compute', 'pid': 21030, 'status': 'exited_success'},
+                {'role': 'preparation', 'pid': 21031, 'status': 'exited_success'},
+            ],
+        }
+        owner_bytes = json.dumps(owner, indent=2).encode('utf-8')
+        (control / 'runtime-services' / 'OWNER.json').write_bytes(owner_bytes)
+        (store / 'runtime-services' / 'OWNER.json').write_bytes(owner_bytes)
+        process = {
+            'schema': 'fullmag.docker-process-tree.v1',
+            'state': 'drained',
+            'accepted_store': str(store),
+            'terminal_service_owner': owner,
+        }
+        (control / 'runtime-service' / 'process-tree.json').write_text(json.dumps(process), encoding='utf-8')
+        config = {
+            'schema_version': 'runtime_service_config.v2',
+            'target_id': 'docker-all',
+            'store_root': str(store),
+            'host_execution': {'ledger_root': str(ledger)},
+        }
+        (control / 'runtime-service' / 'docker-all.json').write_text(json.dumps(config), encoding='utf-8')
+        fence = control / 'runtime-service' / ('api-failure-' + 'a' * 32 + '.json')
+        fence.write_text(json.dumps({
+            'schema': 'fullmag.api-runtime-failure-fence.v1',
+            'stage': 'runtime_startup',
+            'reason': WORKER_CGROUP_DEFERRED_REASON + '\nnative runtime service failed: current host probe changed',
+        }), encoding='utf-8')
+        (ledger / 'HOST_RESOURCE_LEDGER.json').write_text(json.dumps({
+            'schema_version': 'host_resource_ledger.v4',
+            'reservations': [],
+        }), encoding='utf-8')
+        return control, store, ledger, fence, owner, process
+
+    def _run_probe(self, fence, control, store, ledger):
+        namespace = {}
+        exec(compile(DRAINED_PRESERVATION_PROBE, 'drained_probe', 'exec'), namespace)
+        return namespace['preserved_drained'](str(fence), str(control), str(store), str(ledger))
+
+    def test_accepts_exact_drained_state_and_pins_digests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            control, store, ledger, fence, _, _ = self._build_fixture(Path(directory))
+            result = self._run_probe(fence, control, store, ledger)
+            self.assertTrue(result['historical_owner_drained'])
+            self.assertTrue(result['runs_empty'])
+            self.assertEqual(result['owner_pids'], [21015, 21030, 21031])
+            self.assertEqual(len(result['owner_sha256']), 64)
+            self.assertEqual(len(result['process_receipt_sha256']), 64)
+            self.assertEqual(len(result['fence_sha256']), 64)
+
+    def test_fails_closed_on_nondrained_owner_active_runs_or_active_reservations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            control, store, ledger, fence, owner, process = self._build_fixture(root)
+            # 1. Non-empty runs directory
+            (store / 'runs' / 'run-1').mkdir()
+            with self.assertRaisesRegex(RuntimeError, 'accepted run exists'):
+                self._run_probe(fence, control, store, ledger)
+            (store / 'runs' / 'run-1').rmdir()
+            # 2. Active ledger reservation
+            (ledger / 'HOST_RESOURCE_LEDGER.json').write_text(json.dumps({
+                'schema_version': 'host_resource_ledger.v4',
+                'reservations': [{'state': 'active'}],
+            }), encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'ledger is not empty'):
+                self._run_probe(fence, control, store, ledger)
+            (ledger / 'HOST_RESOURCE_LEDGER.json').write_text(json.dumps({
+                'schema_version': 'host_resource_ledger.v4',
+                'reservations': [],
+            }), encoding='utf-8')
+            # 3. Non-drained OWNER.json
+            bad_owner = copy.deepcopy(owner)
+            bad_owner['state'] = 'ready'
+            (control / 'runtime-services' / 'OWNER.json').write_text(json.dumps(bad_owner), encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'not a drained'):
+                self._run_probe(fence, control, store, ledger)
+            # 4. Mismatched process-tree terminal_service_owner
+            (control / 'runtime-services' / 'OWNER.json').write_text(json.dumps(owner), encoding='utf-8')
+            (store / 'runtime-services' / 'OWNER.json').write_text(json.dumps(owner), encoding='utf-8')
+            bad_process = copy.deepcopy(process)
+            bad_process['state'] = 'failed_outcome_retained'
+            (control / 'runtime-service' / 'process-tree.json').write_text(json.dumps(bad_process), encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'does not match drained owner'):
+                self._run_probe(fence, control, store, ledger)
+
+    def test_validate_drained_diagnostic_evidence_rejects_active_or_unpinned(self):
+        good = {
+            'schema': 'fullmag.pre-owner-drained-diagnostic-admission.v1',
+            'api_instance_id': '11111111-2222-4333-8444-555555555555',
+            'fence_sha256': 'a' * 64,
+            'owner_sha256': 'b' * 64,
+            'process_receipt_sha256': 'c' * 64,
+            'historical_owner_drained': True,
+            'native_processes': 0,
+            'active_reservations': 0,
+            'active_local_leases': 0,
+            'api_health': 'degraded',
+            'active_session': False,
+        }
+        self.assertEqual(validate_drained_diagnostic_evidence(good), good)
+        for bad_patch in (
+            {'active_session': True},
+            {'api_health': 'ok'},
+            {'native_processes': 1},
+            {'historical_owner_drained': False},
+            {'owner_sha256': 'short'},
+        ):
+            with self.assertRaises(BuildControlError):
+                validate_drained_diagnostic_evidence({**good, **bad_patch})
 
 
 if __name__ == '__main__':

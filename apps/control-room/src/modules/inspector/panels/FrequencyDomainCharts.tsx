@@ -20,7 +20,7 @@ import type {
   FrequencyResponsePoint,
 } from "@/shared/domain/analysis/frequencyDomainChartModels";
 import { eigenModeFieldAvailable } from "@/shared/domain/analysis/frequencyDomainChartModels";
-import { HYBRIDIZATION_GRADIENT_CSS } from "@/modules/analysis-dispersion/hybridizationColorScale";
+import { HYBRIDIZATION_GRADIENT_CSS } from "@/shared/domain/analysis/hybridizationColorScale";
 import { formatFrequencyHz } from "@/shared/domain/analysis/frequencyUnits";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";

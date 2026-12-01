@@ -678,6 +678,11 @@ mod tests {
             fixed_timestep: Some(1e-13),
             field_refresh: None,
             relaxation: None,
+            interlayer_couplings: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
+            mtj_transport: None,
+            mtj_circuit: None,
             planner_summary: FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),
@@ -689,6 +694,7 @@ mod tests {
                 estimated_kernel_bytes: 2_304,
                 warnings: Vec::new(),
             },
+            elastodynamics: None,
         };
         let topology_tokens = fullmag_ir::fdm_multilayer_topology_tokens(&plan.mode, &plan.layers);
         plan.grid_certificate = Some(

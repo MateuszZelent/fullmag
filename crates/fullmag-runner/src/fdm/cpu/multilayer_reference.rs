@@ -59,6 +59,21 @@ use std::time::{Duration, Instant};
 const MULTILAYER_ABM3_CHECKPOINT_SCHEMA: &str = "fullmag.fdm.cpu.multilayer.abm3-checkpoint.v1";
 const ABM3_DT_RELATIVE_TOLERANCE: f64 = 1.0e-12;
 
+#[derive(Debug, Clone, Default)]
+struct MultilayerMtjContextTerms {
+    interlayer_couplings: Vec<fullmag_ir::ResolvedFdmInterlayerCouplingIR>,
+    exchange_bias_interfaces: Vec<fullmag_ir::ResolvedFdmExchangeBiasIR>,
+    interfacial_anisotropies: Vec<fullmag_ir::ResolvedFdmInterfacialAnisotropyIR>,
+}
+
+impl MultilayerMtjContextTerms {
+    fn is_empty(&self) -> bool {
+        self.interlayer_couplings.is_empty()
+            && self.exchange_bias_interfaces.is_empty()
+            && self.interfacial_anisotropies.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LayerContext {
     magnet_name: String,
@@ -68,6 +83,7 @@ struct LayerContext {
     needs_transfer: bool,
     transfer_boundary_policy: TransferBoundaryPolicy,
     problem: ExchangeLlgProblem,
+    mtj_terms: std::sync::Arc<MultilayerMtjContextTerms>,
 }
 
 /// Persistent CPU multilayer ABM3 state.  The history is stored newest first
@@ -236,6 +252,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
 
     let (contexts, mut states) = build_contexts_and_states(plan, integrator, pure_damping_relax)?;
+    let mut mtj_driver = super::multilayer_mtj_driver::MultilayerMtjDriver::from_plan(plan)?;
     let demag_runtime = if plan.enable_demag {
         Some(build_multilayer_demag_runtime(plan)?)
     } else {
@@ -464,6 +481,12 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         .into_iter()
         .partition(|s| super::elastodynamics_driver::is_mechanical_field_name(&s.name));
     let default_scalar_trace = scalar_schedules.is_empty();
+    let track_vortex =
+        crate::fdm::multilayer::outputs_request_vortex_core(outputs) || artifacts.requests_vortex_core();
+    let vortex_tracker = artifacts
+        .vortex_tracker_params()
+        .cloned()
+        .unwrap_or_else(|| crate::fdm::multilayer::resolve_vortex_tracker_params(plan, None));
 
     let mut mech_coupled: Option<(
         FdmCpuElastodynamicsEngine,
@@ -629,13 +652,23 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         Ok(())
     };
 
+    if let Some(ref mut driver) = mtj_driver {
+        let layer_m_refs = states
+            .iter()
+            .map(ExchangeLlgState::magnetization)
+            .collect::<Vec<_>>();
+        let views = build_mtj_layer_views(&contexts, &layer_m_refs);
+        driver.initialize_consistent_state(&views, current_time(&states))?;
+    }
+
     let initial_mech = eval_ml_mech_summary_and_h_mel(&mut mech_coupled, &states)?;
     let initial_mech_summary = initial_mech.as_ref().map(|(s, _)| *s);
-    let initial_observables = observe_multilayer_with_extra(
+    let initial_observables = observe_multilayer_with_extra_and_mtj(
         &contexts,
         &states,
         demag_runtime.as_ref(),
         initial_mech.as_ref().map(|(_, h)| h.as_slice()),
+        mtj_driver.as_ref(),
     )?;
     let all_active_dofs_frozen = frozen_spins
         .as_ref()
@@ -649,6 +682,16 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             &initial_observables,
         );
         apply_mech_to_stats(&mut stats, initial_mech_summary);
+        attach_cpu_mtj_and_vortex_observables(
+            &mut stats,
+            plan,
+            &contexts,
+            &states,
+            &initial_observables,
+            mtj_driver.as_ref(),
+            track_vortex,
+            &vortex_tracker,
+        );
         artifacts.record_scalar(&stats)?;
         steps.push(stats);
     }
@@ -691,6 +734,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 frozen_spins.as_ref(),
                 abm3_history.as_mut(),
                 mech_coupled.as_mut(),
+                mtj_driver.as_mut(),
             )?;
             let wall_time_ns = wall_start.elapsed().as_nanos() as u64;
             step_count += 1;
@@ -710,11 +754,12 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
 
             let step_mech = eval_ml_mech_summary_and_h_mel(&mut mech_coupled, &states)?;
             let step_mech_summary = step_mech.as_ref().map(|(s, _)| *s);
-            let observables = observe_multilayer_with_extra(
+            let observables = observe_multilayer_with_extra_and_mtj(
                 &contexts,
                 &states,
                 demag_runtime.as_ref(),
                 step_mech.as_ref().map(|(_, h)| h.as_slice()),
+                mtj_driver.as_ref(),
             )?;
             let mut latest_stats = make_step_stats(
                 step_count,
@@ -724,6 +769,16 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 &observables,
             );
             apply_mech_to_stats(&mut latest_stats, step_mech_summary);
+            attach_cpu_mtj_and_vortex_observables(
+                &mut latest_stats,
+                plan,
+                &contexts,
+                &states,
+                &observables,
+                mtj_driver.as_ref(),
+                track_vortex,
+                &vortex_tracker,
+            );
 
             if default_scalar_trace
                 || scalar_schedules
@@ -877,8 +932,18 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             .iter()
             .any(|schedule| is_due(initial_time, schedule.next_time))
         {
-            let initial_stats =
+            let mut initial_stats =
                 make_step_stats(step_count, initial_time, 0.0, 0, &initial_observables);
+            attach_cpu_mtj_and_vortex_observables(
+                &mut initial_stats,
+                plan,
+                &contexts,
+                &states,
+                &initial_observables,
+                mtj_driver.as_ref(),
+                track_vortex,
+                &vortex_tracker,
+            );
             artifacts.record_scalar(&initial_stats)?;
             steps.push(initial_stats);
             advance_due_schedules(&mut scalar_schedules, initial_time);
@@ -899,9 +964,24 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             for state in &mut states {
                 state.time_seconds = next_time.min(until_seconds);
             }
-            let observables = observe_multilayer(&contexts, &states, demag_runtime.as_ref())?;
+            let observables = observe_multilayer_with_mtj(
+                &contexts,
+                &states,
+                demag_runtime.as_ref(),
+                mtj_driver.as_ref(),
+            )?;
             let time = current_time(&states);
-            let stats = make_step_stats(step_count, time, 0.0, 0, &observables);
+            let mut stats = make_step_stats(step_count, time, 0.0, 0, &observables);
+            attach_cpu_mtj_and_vortex_observables(
+                &mut stats,
+                plan,
+                &contexts,
+                &states,
+                &observables,
+                mtj_driver.as_ref(),
+                track_vortex,
+                &vortex_tracker,
+            );
             if scalar_schedules
                 .iter()
                 .any(|schedule| is_due(time, schedule.next_time))
@@ -940,11 +1020,12 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     };
     let final_mech = eval_ml_mech_summary_and_h_mel(&mut mech_coupled, &states)?;
     let final_mech_summary = final_mech.as_ref().map(|(s, _)| *s);
-    let final_observables = observe_multilayer_with_extra(
+    let final_observables = observe_multilayer_with_extra_and_mtj(
         &contexts,
         &states,
         demag_runtime.as_ref(),
         final_mech.as_ref().map(|(_, h)| h.as_slice()),
+        mtj_driver.as_ref(),
     )?;
     let mut final_stats = make_step_stats(
         step_count,
@@ -958,6 +1039,16 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         &final_observables,
     );
     apply_mech_to_stats(&mut final_stats, final_mech_summary);
+    attach_cpu_mtj_and_vortex_observables(
+        &mut final_stats,
+        plan,
+        &contexts,
+        &states,
+        &final_observables,
+        mtj_driver.as_ref(),
+        track_vortex,
+        &vortex_tracker,
+    );
     if !steps
         .iter()
         .any(|step| step.step == final_stats.step && (step.time - final_stats.time).abs() <= 1e-18)
@@ -973,7 +1064,11 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         {
             continue;
         }
-        let values = select_state_observable_field(&final_observables, &schedule.name, false)?;
+        let values = select_state_observable_field(
+            &final_observables,
+            &schedule.name,
+            !final_observables.oersted_field.is_empty(),
+        )?;
         artifacts.record_field_snapshot(FieldSnapshot {
             name: schedule.name.clone(),
             step: final_stats.step,
@@ -1103,6 +1198,18 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             })?,
         });
     }
+    if let Some(electrical) = mtj_driver
+        .as_ref()
+        .and_then(super::multilayer_mtj_driver::MultilayerMtjDriver::final_electrical_artifact)
+    {
+        auxiliary_artifacts.push(crate::types::AuxiliaryArtifact {
+            relative_path: super::multilayer_mtj_driver::MTJ_ELECTRICAL_FINAL_ARTIFACT_PATH
+                .to_string(),
+            bytes: serde_json::to_vec_pretty(&electrical).map_err(|error| RunError {
+                message: format!("serializing final MTJ electrical artifact: {error}"),
+            })?,
+        });
+    }
     let status = if paused {
         RunStatus::Paused
     } else if cancelled {
@@ -1153,6 +1260,482 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         auxiliary_artifacts,
         provenance,
     })
+}
+
+fn layer_cell_range(plan: &FdmMultilayerPlanIR, target_layer_index: usize) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    for (idx, layer) in plan.layers.iter().enumerate() {
+        let len = layer.initial_magnetization.len();
+        if idx == target_layer_index {
+            return Some((offset, offset + len));
+        }
+        offset += len;
+    }
+    None
+}
+
+fn evaluate_cpu_vortex_core_row(
+    plan: &FdmMultilayerPlanIR,
+    contexts: &[LayerContext],
+    states: &[ExchangeLlgState],
+    observables: &StateObservables,
+    tracker: &crate::fdm::multilayer::ResolvedVortexTrackerParams,
+    time_s: f64,
+) -> Option<fullmag_quantities::step_data::VortexCoreObservablesRow> {
+    let li = tracker.target_layer_index;
+    let layer = plan.layers.get(li)?;
+    let context = contexts.get(li)?;
+    let state = states.get(li)?;
+    let (start, end) = layer_cell_range(plan, li)?;
+    let h_ex_slice = (plan.enable_exchange && observables.exchange_field.len() >= end)
+        .then(|| &observables.exchange_field[start..end]);
+    let h_demag_slice = (plan.enable_demag && observables.demag_field.len() >= end)
+        .then(|| &observables.demag_field[start..end]);
+    let combined_dmi: Option<Vec<[f64; 3]>> = if plan.bulk_dmi.is_some()
+        && observables.dmi_field.len() >= end
+        && observables.bulk_dmi_field.len() >= end
+    {
+        Some(
+            observables.dmi_field[start..end]
+                .iter()
+                .zip(observables.bulk_dmi_field[start..end].iter())
+                .map(|(a, b)| [a[0] + b[0], a[1] + b[1], a[2] + b[2]])
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let h_dmi_slice = if let Some(ref combined) = combined_dmi {
+        Some(combined.as_slice())
+    } else if plan.interfacial_dmi.is_some() && observables.dmi_field.len() >= end {
+        Some(&observables.dmi_field[start..end])
+    } else {
+        None
+    };
+    let has_rot_dmi = plan.rotated_interfacial_dmi.is_some() || layer.rotated_interfacial_dmi.is_some();
+    let h_rot_dmi_slice = (has_rot_dmi && observables.rotated_dmi_field.len() >= end)
+        .then(|| &observables.rotated_dmi_field[start..end]);
+
+    let view = fullmag_engine::mtj_observables::VortexLayerFieldView {
+        grid: [
+            layer.native_grid[0] as usize,
+            layer.native_grid[1] as usize,
+            layer.native_grid[2] as usize,
+        ],
+        cell_size_m: layer.native_cell_size,
+        origin_xy_m: [layer.native_origin[0], layer.native_origin[1]],
+        ms_apm: context.problem.material.saturation_magnetisation,
+        m: state.magnetization(),
+        active_mask: context.problem.active_mask.as_deref(),
+        e_total_j_per_m3: None,
+        h_ex_apm: h_ex_slice,
+        h_demag_apm: h_demag_slice,
+        external_field_apm: context.problem.terms.external_field,
+        uniaxial_anisotropy: context.problem.terms.uniaxial_anisotropy.clone(),
+        cubic_anisotropy: context.problem.terms.cubic_anisotropy.clone(),
+        h_dmi_apm: h_dmi_slice,
+        h_rotated_dmi_apm: h_rot_dmi_slice,
+    };
+    let obs = fullmag_engine::mtj_observables::evaluate_vortex_core_observables(
+        &view,
+        &tracker.config,
+        time_s,
+    );
+    Some(crate::fdm::multilayer::vortex_core_row_from_engine(&obs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_cpu_mtj_and_vortex_observables(
+    stats: &mut StepStats,
+    plan: &FdmMultilayerPlanIR,
+    contexts: &[LayerContext],
+    states: &[ExchangeLlgState],
+    observables: &StateObservables,
+    mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
+    track_vortex: bool,
+    tracker: &crate::fdm::multilayer::ResolvedVortexTrackerParams,
+) {
+    if let Some(driver) = mtj_driver {
+        stats.mtj_electrical = driver.evaluate_electrical_observables();
+    }
+    if track_vortex {
+        stats.vortex_core =
+            evaluate_cpu_vortex_core_row(plan, contexts, states, observables, tracker, stats.time);
+    }
+}
+
+/// Atomic pre-point rollback snapshot for [`PersistentCpuMultilayerMtjSession`].
+pub(crate) struct PersistentCpuRollback {
+    layer_magnetizations: Vec<Vec<[f64; 3]>>,
+    times_s: Vec<f64>,
+    step_count: u64,
+    mtj_snapshot: Option<super::multilayer_mtj_driver::MultilayerMtjDriverRollback>,
+}
+
+/// Persistent CPU multilayer MTJ session reusing FFT demag plans, charge solver sparsity,
+/// and circuit DAE allocations across sweep/hysteresis points.
+pub(crate) struct PersistentCpuMultilayerMtjSession {
+    plan: FdmMultilayerPlanIR,
+    contexts: Vec<LayerContext>,
+    original_dampings: Vec<f64>,
+    states: Vec<ExchangeLlgState>,
+    demag_runtime: Option<MultilayerDemagRuntime>,
+    mtj_driver: Option<super::multilayer_mtj_driver::MultilayerMtjDriver>,
+    frozen_spins: Option<fullmag_engine::FrozenSpinsState>,
+    tracker: crate::fdm::multilayer::ResolvedVortexTrackerParams,
+    step_count: u64,
+    provenance: ExecutionProvenance,
+}
+
+impl PersistentCpuMultilayerMtjSession {
+    pub(crate) fn create(
+        plan: &FdmMultilayerPlanIR,
+        pure_damping_relax: bool,
+        tracker: crate::fdm::multilayer::ResolvedVortexTrackerParams,
+    ) -> Result<Self, RunError> {
+        let integrator = match plan.integrator {
+            IntegratorChoice::Heun => fullmag_engine::TimeIntegrator::Heun,
+            IntegratorChoice::Rk4 => fullmag_engine::TimeIntegrator::RK4,
+            IntegratorChoice::Rk23 => fullmag_engine::TimeIntegrator::RK23,
+            _ => fullmag_engine::TimeIntegrator::Heun,
+        };
+        let (contexts, states) = build_contexts_and_states(plan, integrator, pure_damping_relax)?;
+        let original_dampings = contexts
+            .iter()
+            .map(|c| c.problem.material.damping)
+            .collect();
+        let mut mtj_driver = super::multilayer_mtj_driver::MultilayerMtjDriver::from_plan(plan)?;
+        let demag_runtime = if plan.enable_demag {
+            Some(build_multilayer_demag_runtime(plan)?)
+        } else {
+            None
+        };
+        let active_mask = multilayer_active_mask(plan);
+        let frozen_spins = plan
+            .frozen_spins
+            .as_ref()
+            .map(|frozen_plan| {
+                fullmag_engine::FrozenSpinsState::capture_at_activation(
+                    frozen_plan,
+                    active_mask.as_deref(),
+                    &flatten_layers(
+                        &states
+                            .iter()
+                            .map(|state| state.magnetization().to_vec())
+                            .collect::<Vec<_>>(),
+                    ),
+                )
+                .map_err(|error| RunError {
+                    message: format!("persistent CPU multilayer Frozen Spins activation: {error}"),
+                })
+            })
+            .transpose()?;
+        if let Some(ref mut driver) = mtj_driver {
+            let layer_m_refs = states
+                .iter()
+                .map(ExchangeLlgState::magnetization)
+                .collect::<Vec<_>>();
+            let views = build_mtj_layer_views(&contexts, &layer_m_refs);
+            driver.initialize_consistent_state(&views, current_time(&states))?;
+        }
+        let fdm_fft_execution = super::reference::resolve_cpu_fft_execution_for_demag(
+            plan.enable_demag,
+            plan.fft.as_ref(),
+        )?;
+        let fft_backend = fdm_fft_execution
+            .as_ref()
+            .map(|execution| execution.executed_backend.clone());
+        let provenance = ExecutionProvenance {
+            execution_engine: "cpu_reference_multilayer".to_string(),
+            precision: "double".to_string(),
+            demag_operator_kind: plan
+                .enable_demag
+                .then(|| "multilayer_tensor_fft_newell".to_string()),
+            fft_backend,
+            fdm_fft_execution,
+            ..Default::default()
+        };
+        Ok(Self {
+            plan: plan.clone(),
+            contexts,
+            original_dampings,
+            states,
+            demag_runtime,
+            mtj_driver,
+            frozen_spins,
+            tracker,
+            step_count: 0,
+            provenance,
+        })
+    }
+
+    pub(crate) fn current_time(&self) -> f64 {
+        current_time(&self.states)
+    }
+
+    pub(crate) fn step_count(&self) -> u64 {
+        self.step_count
+    }
+
+    pub(crate) fn plan(&self) -> &FdmMultilayerPlanIR {
+        &self.plan
+    }
+
+    pub(crate) fn provenance(&self) -> ExecutionProvenance {
+        self.provenance.clone()
+    }
+
+    pub(crate) fn set_external_field(&mut self, h_ext_apm: Option<[f64; 3]>) {
+        self.plan.external_field = h_ext_apm;
+        for ctx in &mut self.contexts {
+            ctx.problem.terms.external_field = h_ext_apm;
+        }
+    }
+
+    pub(crate) fn set_precession_enabled(&mut self, enabled: bool) {
+        for ctx in &mut self.contexts {
+            ctx.problem.dynamics.precession_enabled = enabled;
+        }
+    }
+
+    pub(crate) fn set_damping_override(&mut self, alpha_override: Option<f64>) {
+        for (ctx, &orig) in self.contexts.iter_mut().zip(self.original_dampings.iter()) {
+            ctx.problem.material.damping = alpha_override.unwrap_or(orig);
+        }
+    }
+
+    pub(crate) fn set_flat_magnetization(&mut self, flat_m: &[[f64; 3]]) -> Result<(), RunError> {
+        let mut offset = 0usize;
+        for state in &mut self.states {
+            let count = state.magnetization().len();
+            let end = offset.checked_add(count).ok_or_else(|| RunError {
+                message: "persistent CPU multilayer magnetization slice overflow".to_string(),
+            })?;
+            let slice = flat_m.get(offset..end).ok_or_else(|| RunError {
+                message: format!(
+                    "persistent CPU multilayer magnetization length mismatch: expected at least {end}, got {}",
+                    flat_m.len()
+                ),
+            })?;
+            state
+                .set_magnetization(slice.to_vec())
+                .map_err(|error| RunError {
+                    message: format!("persistent CPU multilayer set_magnetization failed: {error}"),
+                })?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flat_magnetization(&self) -> Vec<[f64; 3]> {
+        flatten_layers(
+            &self
+                .states
+                .iter()
+                .map(|state| state.magnetization().to_vec())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    pub(crate) fn layer_magnetization(&self, layer_index: usize) -> Result<Vec<[f64; 3]>, RunError> {
+        self.states
+            .get(layer_index)
+            .map(|state| state.magnetization().to_vec())
+            .ok_or_else(|| RunError {
+                message: format!("layer_index {layer_index} out of range"),
+            })
+    }
+
+    pub(crate) fn per_layer_m_avg(&self) -> BTreeMap<String, [f64; 3]> {
+        let mut out = BTreeMap::new();
+        for (ctx, state) in self.contexts.iter().zip(self.states.iter()) {
+            let avg = crate::scalar_metrics::average_magnetization_components_with_active_mask(
+                state.magnetization(),
+                ctx.problem.active_mask.as_deref(),
+            );
+            out.insert(ctx.magnet_name.clone(), avg);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reconfigure_circuit(
+        &mut self,
+        circ: &fullmag_ir::mtj::ResolvedFdmExternalCircuitIR,
+        external_field_am: Option<[f64; 3]>,
+        reset_lockin: bool,
+        reset_reactive_state: bool,
+        lockin_window_start_s: f64,
+        lockin_window_end_s: Option<f64>,
+        v_dc_baseline_v: f64,
+    ) -> Result<(), RunError> {
+        if let Some(h) = external_field_am {
+            self.set_external_field(Some(h));
+        }
+        self.plan.mtj_circuit = Some(circ.clone());
+        let Some(ref mut driver) = self.mtj_driver else {
+            return Err(RunError {
+                message: "persistent CPU multilayer session has no MTJ transport driver".to_string(),
+            });
+        };
+        driver.reconfigure_circuit_with_window(
+            circ,
+            reset_lockin,
+            reset_reactive_state,
+            lockin_window_start_s,
+            lockin_window_end_s,
+            v_dc_baseline_v,
+        )?;
+        let layer_m_refs = self
+            .states
+            .iter()
+            .map(ExchangeLlgState::magnetization)
+            .collect::<Vec<_>>();
+        let views = build_mtj_layer_views(&self.contexts, &layer_m_refs);
+        driver.initialize_consistent_state(&views, current_time(&self.states))
+    }
+
+    pub(crate) fn capture_rollback(&self) -> PersistentCpuRollback {
+        PersistentCpuRollback {
+            layer_magnetizations: self
+                .states
+                .iter()
+                .map(|s| s.magnetization().to_vec())
+                .collect(),
+            times_s: self.states.iter().map(|s| s.time_seconds).collect(),
+            step_count: self.step_count,
+            mtj_snapshot: self
+                .mtj_driver
+                .as_ref()
+                .map(super::multilayer_mtj_driver::MultilayerMtjDriver::begin_step_snapshot),
+        }
+    }
+
+    pub(crate) fn restore_rollback(&mut self, snap: PersistentCpuRollback) -> Result<(), RunError> {
+        for ((state, m), t) in self
+            .states
+            .iter_mut()
+            .zip(snap.layer_magnetizations)
+            .zip(snap.times_s)
+        {
+            state.set_magnetization(m).map_err(|error| RunError {
+                message: format!("persistent CPU rollback set_magnetization failed: {error}"),
+            })?;
+            state.time_seconds = t;
+        }
+        self.step_count = snap.step_count;
+        if let (Some(driver), Some(mtj_snap)) = (self.mtj_driver.as_mut(), snap.mtj_snapshot) {
+            driver.rollback_step(mtj_snap);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        dt_s: f64,
+        integrator: IntegratorChoice,
+        include_vortex: bool,
+    ) -> Result<StepStats, RunError> {
+        let wall_start = Instant::now();
+        step_multilayer(
+            &self.contexts,
+            &mut self.states,
+            self.demag_runtime.as_ref(),
+            dt_s,
+            integrator,
+            self.frozen_spins.as_ref(),
+            None,
+            None,
+            self.mtj_driver.as_mut(),
+        )?;
+        let wall_time_ns = wall_start.elapsed().as_nanos() as u64;
+        self.step_count += 1;
+        let observables = observe_multilayer_with_mtj(
+            &self.contexts,
+            &self.states,
+            self.demag_runtime.as_ref(),
+            self.mtj_driver.as_ref(),
+        )?;
+        let mut stats = make_step_stats(
+            self.step_count,
+            current_time(&self.states),
+            dt_s,
+            wall_time_ns,
+            &observables,
+        );
+        attach_cpu_mtj_and_vortex_observables(
+            &mut stats,
+            &self.plan,
+            &self.contexts,
+            &self.states,
+            &observables,
+            self.mtj_driver.as_ref(),
+            include_vortex,
+            &self.tracker,
+        );
+        Ok(stats)
+    }
+
+    pub(crate) fn snapshot_observables(
+        &self,
+        include_vortex: bool,
+    ) -> Result<StepStats, RunError> {
+        let observables = observe_multilayer_with_mtj(
+            &self.contexts,
+            &self.states,
+            self.demag_runtime.as_ref(),
+            self.mtj_driver.as_ref(),
+        )?;
+        let mut stats = make_step_stats(
+            self.step_count,
+            current_time(&self.states),
+            0.0,
+            0,
+            &observables,
+        );
+        attach_cpu_mtj_and_vortex_observables(
+            &mut stats,
+            &self.plan,
+            &self.contexts,
+            &self.states,
+            &observables,
+            self.mtj_driver.as_ref(),
+            include_vortex,
+            &self.tracker,
+        );
+        Ok(stats)
+    }
+
+    pub(crate) fn evaluate_zero_bias_electrical(
+        &mut self,
+    ) -> Result<fullmag_quantities::step_data::MtjElectricalObservablesRow, RunError> {
+        let Some(ref mut driver) = self.mtj_driver else {
+            return Err(RunError {
+                message: "persistent CPU multilayer session has no MTJ transport driver".to_string(),
+            });
+        };
+        let layer_m_refs = self
+            .states
+            .iter()
+            .map(ExchangeLlgState::magnetization)
+            .collect::<Vec<_>>();
+        let views = build_mtj_layer_views(&self.contexts, &layer_m_refs);
+        driver.evaluate_zero_bias_probe(&views, current_time(&self.states))
+    }
+
+    pub(crate) fn electrical_detail(
+        &self,
+    ) -> Option<(
+        fullmag_engine::circuit::MtjCircuitStageState,
+        fullmag_engine::multilayer_mtj_transport::MtjBreakdownInfo,
+        f64,
+    )> {
+        let driver = self.mtj_driver.as_ref()?;
+        let state = driver.circuit_stage_state().unwrap_or_default();
+        let bd = driver.last_breakdown();
+        let r_p_ref = driver.r_p_ref_ohm();
+        Some((state, bd, r_p_ref))
+    }
 }
 
 fn validate_multilayer_bb_scope(plan: &FdmMultilayerPlanIR) -> Result<(), RunError> {
@@ -1771,7 +2354,16 @@ pub(crate) fn observe_accepted_state(
     } else {
         None
     };
-    observe_multilayer(&contexts, &states, demag_runtime.as_ref())
+    let mut mtj_driver = super::multilayer_mtj_driver::MultilayerMtjDriver::from_plan(plan)?;
+    if let Some(ref mut driver) = mtj_driver {
+        let layer_m_refs = states
+            .iter()
+            .map(ExchangeLlgState::magnetization)
+            .collect::<Vec<_>>();
+        let views = build_mtj_layer_views(&contexts, &layer_m_refs);
+        driver.initialize_consistent_state(&views, time_seconds)?;
+    }
+    observe_multilayer_with_mtj(&contexts, &states, demag_runtime.as_ref(), mtj_driver.as_ref())
 }
 
 fn snapshot_fields(
@@ -1803,7 +2395,21 @@ fn snapshot_fields(
     } else {
         None
     };
-    let observables = observe_multilayer(&contexts, &states, demag_runtime.as_ref())?;
+    let mut mtj_driver = super::multilayer_mtj_driver::MultilayerMtjDriver::from_plan(plan)?;
+    if let Some(ref mut driver) = mtj_driver {
+        let layer_m_refs = states
+            .iter()
+            .map(ExchangeLlgState::magnetization)
+            .collect::<Vec<_>>();
+        let views = build_mtj_layer_views(&contexts, &layer_m_refs);
+        driver.initialize_consistent_state(&views, current_time(&states))?;
+    }
+    let observables = observe_multilayer_with_mtj(
+        &contexts,
+        &states,
+        demag_runtime.as_ref(),
+        mtj_driver.as_ref(),
+    )?;
     snapshot_fields_from_observables(plan, &contexts, &states, &observables, quantities, request)
 }
 
@@ -2177,6 +2783,11 @@ fn build_contexts_and_states(
     let mut contexts = Vec::with_capacity(plan.layers.len());
     let mut states = Vec::with_capacity(plan.layers.len());
 
+    let mtj_terms = std::sync::Arc::new(MultilayerMtjContextTerms {
+        interlayer_couplings: plan.interlayer_couplings.clone(),
+        exchange_bias_interfaces: plan.exchange_bias_interfaces.clone(),
+        interfacial_anisotropies: plan.interfacial_anisotropies.clone(),
+    });
     for layer in &plan.layers {
         let grid = GridShape::new(
             layer.native_grid[0] as usize,
@@ -2322,6 +2933,7 @@ fn build_contexts_and_states(
                     .unwrap_or([false; 3]),
             ),
             problem,
+            mtj_terms: std::sync::Arc::clone(&mtj_terms),
         });
     }
 
@@ -2547,21 +3159,87 @@ fn build_multilayer_demag_runtime(
     })
 }
 
+fn build_mtj_layer_views<'a>(
+    contexts: &'a [LayerContext],
+    magnetizations: &[&'a [[f64; 3]]],
+) -> Vec<fullmag_engine::multilayer_mtj::MtjLayerView<'a>> {
+    contexts
+        .iter()
+        .zip(magnetizations.iter())
+        .map(|(context, m)| fullmag_engine::multilayer_mtj::MtjLayerView {
+            magnetization: m,
+            active_mask: context.problem.active_mask.as_deref(),
+            ms_scalar: context.problem.material.saturation_magnetisation,
+            ms_field: context.problem.ms_field.as_deref(),
+            cell_volume_m3: context.problem.cell_size.volume(),
+        })
+        .collect()
+}
+
+fn accumulate_multilayer_mtj_for_contexts_with_vcma(
+    contexts: &[LayerContext],
+    magnetizations: &[&[[f64; 3]]],
+    vcma_modulations: Option<&[super::multilayer_mtj_driver::OwnedVcmaBindingModulation]>,
+) -> Option<fullmag_engine::multilayer_mtj::MtjMultilayerAccumulation> {
+    let first = contexts.first()?;
+    if first.mtj_terms.is_empty() {
+        return None;
+    }
+    let views = build_mtj_layer_views(contexts, magnetizations);
+    let vcma_views = vcma_modulations.map(|mods| {
+        mods.iter()
+            .map(super::multilayer_mtj_driver::OwnedVcmaBindingModulation::as_view)
+            .collect::<Vec<_>>()
+    });
+    Some(
+        fullmag_engine::multilayer_mtj::accumulate_multilayer_mtj_fields_and_energies_with_vcma(
+            &views,
+            &first.mtj_terms.interlayer_couplings,
+            &first.mtj_terms.exchange_bias_interfaces,
+            &first.mtj_terms.interfacial_anisotropies,
+            vcma_views.as_deref(),
+        ),
+    )
+}
+
 fn observe_multilayer(
     contexts: &[LayerContext],
     states: &[ExchangeLlgState],
     demag_runtime: Option<&MultilayerDemagRuntime>,
 ) -> Result<StateObservables, RunError> {
-    observe_multilayer_with_extra(contexts, states, demag_runtime, None)
+    observe_multilayer_with_extra_and_mtj(contexts, states, demag_runtime, None, None)
 }
 
-fn observe_multilayer_with_extra(
+fn observe_multilayer_with_mtj(
+    contexts: &[LayerContext],
+    states: &[ExchangeLlgState],
+    demag_runtime: Option<&MultilayerDemagRuntime>,
+    mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
+) -> Result<StateObservables, RunError> {
+    observe_multilayer_with_extra_and_mtj(contexts, states, demag_runtime, None, mtj_driver)
+}
+
+fn observe_multilayer_with_extra_and_mtj(
     contexts: &[LayerContext],
     states: &[ExchangeLlgState],
     demag_runtime: Option<&MultilayerDemagRuntime>,
     extra_h_mel: Option<&[Vec<[f64; 3]>]>,
+    mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
 ) -> Result<StateObservables, RunError> {
     let mut layer_demag = compute_demag_fields(contexts, states, demag_runtime)?;
+    let layer_m_refs = states
+        .iter()
+        .map(ExchangeLlgState::magnetization)
+        .collect::<Vec<_>>();
+    let mtj_views = build_mtj_layer_views(contexts, &layer_m_refs);
+    let mtj_coupling = mtj_driver.and_then(|d| d.latest_observation_coupling(&mtj_views));
+    let mtj_acc = accumulate_multilayer_mtj_for_contexts_with_vcma(
+        contexts,
+        &layer_m_refs,
+        mtj_coupling
+            .as_ref()
+            .map(|c| c.vcma_modulations.as_slice()),
+    );
     let mut magnetization = Vec::new();
     let mut exchange_field = Vec::new();
     let mut demag_field = Vec::new();
@@ -2571,6 +3249,7 @@ fn observe_multilayer_with_extra(
     let mut dmi_field = Vec::new();
     let mut rotated_dmi_field = Vec::new();
     let mut bulk_dmi_field = Vec::new();
+    let mut oersted_field = Vec::new();
     let mut effective_field = Vec::new();
     let mut magnetoelastic_field = Vec::new();
     let mut exchange_energy = 0.0;
@@ -2587,6 +3266,10 @@ fn observe_multilayer_with_extra(
         String,
         std::collections::HashMap<String, f64>,
     > = std::collections::HashMap::new();
+
+    let has_oersted = mtj_coupling
+        .as_ref()
+        .is_some_and(|c| c.oersted_fields.is_some());
 
     for (index, context) in contexts.iter().enumerate() {
         let state = &states[index];
@@ -2623,9 +3306,23 @@ fn observe_multilayer_with_extra(
             context.problem.active_mask.as_deref(),
         );
         zero_outside_active(&mut local_bulk_dmi, context.problem.active_mask.as_deref());
+        let mut local_oersted = mtj_coupling
+            .as_ref()
+            .and_then(|c| c.oersted_fields.as_ref())
+            .and_then(|layers| layers.get(index))
+            .cloned();
+        if let Some(ref mut h_oe) = local_oersted {
+            zero_outside_active(h_oe, context.problem.active_mask.as_deref());
+        }
         let mut local_effective = local_observables.effective_field;
         for cell in 0..local_effective.len() {
             local_effective[cell] = add(local_effective[cell], local_demag[cell]);
+            if let Some(ref mtj) = mtj_acc {
+                local_effective[cell] = add(local_effective[cell], mtj.fields[index][cell]);
+            }
+            if let Some(ref h_oe) = local_oersted {
+                local_effective[cell] = add(local_effective[cell], h_oe[cell]);
+            }
         }
         if let Some(h_mel_layers) = extra_h_mel {
             if let Some(local_h_mel) = h_mel_layers.get(index) {
@@ -2636,10 +3333,24 @@ fn observe_multilayer_with_extra(
             }
         }
         zero_outside_active(&mut local_effective, context.problem.active_mask.as_deref());
-        let rhs = llg_rhs_for_layer(context, state.magnetization(), &local_effective);
+        let mut rhs = llg_rhs_for_layer(context, state.magnetization(), &local_effective);
+        if let Some(ref coupling) = mtj_coupling {
+            if let Some(layer_tg) = coupling.stt_gilbert_sources.get(index) {
+                add_stt_gilbert_sources_to_rhs(
+                    context,
+                    state.magnetization(),
+                    layer_tg,
+                    &mut rhs,
+                );
+                zero_outside_active(&mut rhs, context.problem.active_mask.as_deref());
+            }
+        }
 
         let layer_cell_volume = context.problem.cell_size.volume();
-        let local_exchange_energy = local_observables.exchange_energy_joules;
+        let local_exchange_energy = local_observables.exchange_energy_joules
+            + mtj_acc
+                .as_ref()
+                .map_or(0.0, |mtj| mtj.exchange_energy_delta_j[index]);
         let local_demag_energy = state
             .magnetization()
             .iter()
@@ -2658,7 +3369,10 @@ fn observe_multilayer_with_extra(
                 -MU0 * context.problem.ms_at(cell) * dot(*m, *h) * layer_cell_volume
             })
             .sum::<f64>();
-        let local_anisotropy_energy = local_observables.anisotropy_energy_joules;
+        let local_anisotropy_energy = local_observables.anisotropy_energy_joules
+            + mtj_acc
+                .as_ref()
+                .map_or(0.0, |mtj| mtj.anisotropy_energy_delta_j[index]);
         let local_dmi_energy = local_observables.dmi_energy_joules;
         let local_rotated_dmi_energy = context
             .problem
@@ -2730,6 +3444,13 @@ fn observe_multilayer_with_extra(
         dmi_field.extend(local_dmi);
         rotated_dmi_field.extend(local_rotated_dmi);
         bulk_dmi_field.extend(local_bulk_dmi);
+        if has_oersted {
+            if let Some(h_oe) = local_oersted {
+                oersted_field.extend(h_oe);
+            } else {
+                oersted_field.extend(zero_vectors(local_effective.len()));
+            }
+        }
         effective_field.extend(local_effective);
     }
 
@@ -2756,7 +3477,7 @@ fn observe_multilayer_with_extra(
         magnetoelastic_field,
         cubic_anisotropy_field,
         bulk_dmi_field,
-        oersted_field: Vec::new(),
+        oersted_field,
         thermal_field: Vec::new(),
         exchange_energy,
         demag_energy,
@@ -2793,11 +3514,17 @@ fn step_multilayer(
         StaggeredMechanicalState,
         MultilayerMagneticMapping,
     )>,
+    mtj_driver: Option<&mut super::multilayer_mtj_driver::MultilayerMtjDriver>,
 ) -> Result<(), RunError> {
     if integrator == IntegratorChoice::Abm3 {
         if mech_coupled.is_some() {
             return Err(RunError {
                 message: "IntegratorChoice::Abm3 is not supported for bidirectional multilayer FDM CPU elastodynamics".to_string(),
+            });
+        }
+        if mtj_driver.is_some() {
+            return Err(RunError {
+                message: "multilayer MTJ transport/circuit requires fixed-step heun, rk4, or rk23 (abm3 is unsupported)".to_string(),
             });
         }
         let history = abm3_history.ok_or_else(|| RunError {
@@ -2815,10 +3542,14 @@ fn step_multilayer(
         .iter()
         .map(|state| state.magnetization().to_vec())
         .collect::<Vec<_>>();
-
     // When bidirectional elastodynamics is active, synchronize mechanical stages directly inside
     // every magnetic RK stage (Heun, RK4, RK23+Hermite, DP45+Hermite)!
     if let Some((eng, mst, map)) = mech_coupled.as_deref_mut() {
+        if mtj_driver.is_some() {
+            return Err(RunError {
+                message: "combined multilayer elastodynamics + MTJ transport/circuit is unsupported in v1".to_string(),
+            });
+        }
         let eval_ml_rhs = |eng_in: &mut FdmCpuElastodynamicsEngine,
                            mst_in: &mut StaggeredMechanicalState,
                            m_layers: &[Vec<[f64; 3]>],
@@ -2842,11 +3573,12 @@ fn step_multilayer(
                         message: format!("multilayer H_mel stage evaluation failed: {e}"),
                     })?;
             }
-            let mut rhs = llg_rhs_multilayer_with_extra(
+            let mut rhs = llg_rhs_multilayer_with_extra_and_mtj(
                 contexts,
                 &constrained,
                 demag_runtime,
                 Some(&layer_h_mel),
+                None,
             )?;
             if let Some(frozen) = frozen_spins {
                 zero_frozen_rhs_by_layer_offsets(frozen, &mut rhs)?;
@@ -3054,27 +3786,87 @@ fn step_multilayer(
         return Ok(());
     }
 
-    let corrected = crate::fdm::multilayer::explicit_rk_step(&m0, dt, integrator, |m| {
-        let mut constrained = m.to_vec();
-        if let Some(frozen) = frozen_spins {
-            restore_frozen_reference_by_layer_offsets(frozen, &mut constrained)
+    let t0 = t_now;
+
+    let mut corrected = if let Some(driver) = mtj_driver {
+        let mtj_snap = driver.begin_step_snapshot();
+        let stage_result = crate::fdm::multilayer::explicit_rk_step_staged(
+            &m0,
+            t0,
+            dt,
+            integrator,
+            |_stage_idx, t_stage, dt_stage, m| {
+                let mut constrained = m.to_vec();
+                if let Some(frozen) = frozen_spins {
+                    restore_frozen_reference_by_layer_offsets(frozen, &mut constrained)
+                        .map_err(|error| error.message)?;
+                }
+                let layer_refs = constrained
+                    .iter()
+                    .map(Vec::as_slice)
+                    .collect::<Vec<_>>();
+                let views = build_mtj_layer_views(contexts, &layer_refs);
+                let coupling = driver
+                    .evaluate_stage(&views, t_stage, dt_stage)
+                    .map_err(|error| error.message)?;
+                let mut rhs = llg_rhs_multilayer_with_extra_and_mtj(
+                    contexts,
+                    &constrained,
+                    demag_runtime,
+                    None,
+                    Some(&coupling),
+                )
                 .map_err(|error| error.message)?;
-        }
-        let mut rhs = llg_rhs_multilayer_with_extra(contexts, &constrained, demag_runtime, None)
-            .map_err(|error| error.message)?;
+                if let Some(frozen) = frozen_spins {
+                    zero_frozen_rhs_by_layer_offsets(frozen, &mut rhs)
+                        .map_err(|error| error.message)?;
+                }
+                Ok(rhs)
+            },
+        );
+        let mut accepted = match stage_result {
+            Ok(next) => next,
+            Err(message) => {
+                driver.rollback_step(mtj_snap);
+                return Err(RunError { message });
+            }
+        };
         if let Some(frozen) = frozen_spins {
-            zero_frozen_rhs_by_layer_offsets(frozen, &mut rhs).map_err(|error| error.message)?;
+            if let Err(err) = restore_frozen_reference_by_layer_offsets(frozen, &mut accepted) {
+                driver.rollback_step(mtj_snap);
+                return Err(err);
+            }
         }
-        Ok(rhs)
-    })
-    .map_err(|message| RunError { message })?;
+        let next_refs = accepted.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let next_views = build_mtj_layer_views(contexts, &next_refs);
+        if let Err(err) = driver.commit_accepted_step(&next_views, t0 + dt, dt) {
+            driver.rollback_step(mtj_snap);
+            return Err(err);
+        }
+        accepted
+    } else {
+        let mut accepted = crate::fdm::multilayer::explicit_rk_step(&m0, dt, integrator, |m| {
+            let mut constrained = m.to_vec();
+            if let Some(frozen) = frozen_spins {
+                restore_frozen_reference_by_layer_offsets(frozen, &mut constrained)
+                    .map_err(|error| error.message)?;
+            }
+            let mut rhs = llg_rhs_multilayer(contexts, &constrained, demag_runtime)
+                .map_err(|error| error.message)?;
+            if let Some(frozen) = frozen_spins {
+                zero_frozen_rhs_by_layer_offsets(frozen, &mut rhs)
+                    .map_err(|error| error.message)?;
+            }
+            Ok(rhs)
+        })
+        .map_err(|message| RunError { message })?;
+        if let Some(frozen) = frozen_spins {
+            restore_frozen_reference_by_layer_offsets(frozen, &mut accepted)?;
+        }
+        accepted
+    };
 
-    let mut corrected = corrected;
-    if let Some(frozen) = frozen_spins {
-        restore_frozen_reference_by_layer_offsets(frozen, &mut corrected)?;
-    }
-
-    for (state, new_layer) in states.iter_mut().zip(corrected.into_iter()) {
+    for (state, new_layer) in states.iter_mut().zip(corrected.drain(..)) {
         state
             .set_magnetization(new_layer)
             .map_err(|error| RunError {
@@ -3521,14 +4313,15 @@ fn llg_rhs_multilayer(
     magnetizations: &[Vec<[f64; 3]>],
     demag_runtime: Option<&MultilayerDemagRuntime>,
 ) -> Result<Vec<Vec<[f64; 3]>>, RunError> {
-    llg_rhs_multilayer_with_extra(contexts, magnetizations, demag_runtime, None)
+    llg_rhs_multilayer_with_extra_and_mtj(contexts, magnetizations, demag_runtime, None, None)
 }
 
-fn llg_rhs_multilayer_with_extra(
+fn llg_rhs_multilayer_with_extra_and_mtj(
     contexts: &[LayerContext],
     magnetizations: &[Vec<[f64; 3]>],
     demag_runtime: Option<&MultilayerDemagRuntime>,
     extra_layer_fields: Option<&[Vec<[f64; 3]>]>,
+    mtj_coupling: Option<&super::multilayer_mtj_driver::MtjStageCoupling>,
 ) -> Result<Vec<Vec<[f64; 3]>>, RunError> {
     let mut states = Vec::with_capacity(contexts.len());
     for (context, magnetization) in contexts.iter().zip(magnetizations.iter()) {
@@ -3545,6 +4338,15 @@ fn llg_rhs_multilayer_with_extra(
         );
     }
     let mut layer_demag = compute_demag_fields(contexts, &states, demag_runtime)?;
+    let layer_m_refs = states
+        .iter()
+        .map(ExchangeLlgState::magnetization)
+        .collect::<Vec<_>>();
+    let mtj_acc = accumulate_multilayer_mtj_for_contexts_with_vcma(
+        contexts,
+        &layer_m_refs,
+        mtj_coupling.map(|c| c.vcma_modulations.as_slice()),
+    );
     let mut rhs_layers = Vec::with_capacity(contexts.len());
     for (index, context) in contexts.iter().enumerate() {
         let state = &states[index];
@@ -3560,20 +4362,58 @@ fn llg_rhs_multilayer_with_extra(
                 })?;
         let mut local_demag = layer_demag.remove(0);
         zero_outside_active(&mut local_demag, context.problem.active_mask.as_deref());
+        let local_oersted = mtj_coupling
+            .and_then(|c| c.oersted_fields.as_ref())
+            .and_then(|layers| layers.get(index));
         for cell in 0..local_effective.len() {
             local_effective[cell] = add(local_effective[cell], local_demag[cell]);
             if let Some(extra) = extra_layer_fields.and_then(|layers| layers.get(index)) {
                 local_effective[cell] = add(local_effective[cell], extra[cell]);
             }
+            if let Some(ref mtj) = mtj_acc {
+                local_effective[cell] = add(local_effective[cell], mtj.fields[index][cell]);
+            }
+            if let Some(h_oe) = local_oersted {
+                local_effective[cell] = add(local_effective[cell], h_oe[cell]);
+            }
         }
         zero_outside_active(&mut local_effective, context.problem.active_mask.as_deref());
-        rhs_layers.push(llg_rhs_for_layer(
-            context,
-            state.magnetization(),
-            &local_effective,
-        ));
+        let mut rhs = llg_rhs_for_layer(context, state.magnetization(), &local_effective);
+        if let Some(coupling) = mtj_coupling {
+            if let Some(layer_tg) = coupling.stt_gilbert_sources.get(index) {
+                add_stt_gilbert_sources_to_rhs(context, state.magnetization(), layer_tg, &mut rhs);
+                zero_outside_active(&mut rhs, context.problem.active_mask.as_deref());
+            }
+        }
+        rhs_layers.push(rhs);
     }
     Ok(rhs_layers)
+}
+
+fn add_stt_gilbert_sources_to_rhs(
+    context: &LayerContext,
+    magnetization: &[[f64; 3]],
+    t_g_layer: &[[f64; 3]],
+    rhs: &mut [[f64; 3]],
+) {
+    for (cell, ((m, tg), out)) in magnetization
+        .iter()
+        .zip(t_g_layer.iter())
+        .zip(rhs.iter_mut())
+        .enumerate()
+    {
+        if tg[0] == 0.0 && tg[1] == 0.0 && tg[2] == 0.0 {
+            continue;
+        }
+        let converted = fullmag_engine::multilayer_mtj_transport::apply_single_gilbert_conversion(
+            *m,
+            *tg,
+            context.problem.alpha_at(cell),
+        );
+        out[0] += converted[0];
+        out[1] += converted[1];
+        out[2] += converted[2];
+    }
 }
 
 fn compute_demag_fields(
@@ -3964,6 +4804,11 @@ mod tests {
                     max_relaxation_time_s: None,
                 },
             }),
+            interlayer_couplings: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
+            mtj_transport: None,
+            mtj_circuit: None,
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),
@@ -3975,6 +4820,7 @@ mod tests {
                 estimated_kernel_bytes: 0,
                 warnings: Vec::new(),
             },
+            elastodynamics: None,
         };
         let topology_tokens = fullmag_ir::fdm_multilayer_topology_tokens(&plan.mode, &plan.layers);
         plan.grid_certificate = Some(

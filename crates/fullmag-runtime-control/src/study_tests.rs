@@ -206,6 +206,9 @@ fn accepted_frequency_response_snapshot() -> super::AcceptedStudySnapshot {
                 observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
             }],
         },
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let study = StudyPlan::from_pipeline(
@@ -408,7 +411,7 @@ fn relaxation_worker_binds_the_previous_final_samples_or_the_explicit_authored_r
             json!({"device": "cpu", "precision": "double", "source": "qualification_fixture"}),
         );
         problem.energy_terms = vec![EnergyTermIR::Zeeman { b: field_tesla }];
-        let StudyIR::TimeEvolution { dynamics, mut sampling } = problem.study else {
+        let StudyIR::TimeEvolution { dynamics, mut sampling, .. } = problem.study else {
             panic!("expected the bootstrap dynamics fixture");
         };
         sampling.outputs.clear();
@@ -426,6 +429,7 @@ fn relaxation_worker_binds_the_previous_final_samples_or_the_explicit_authored_r
                 max_relaxation_time_s: None,
             },
             sampling,
+            mechanics: None,
         };
         let execution_plan = fullmag_plan::plan(&problem).unwrap();
         let receipt = materialize_fdm_preparation_from_problem(

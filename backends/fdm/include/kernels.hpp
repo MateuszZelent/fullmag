@@ -60,6 +60,12 @@ void launch_multilayer_demag_field_fp32(Context &ctx);
 void launch_multilayer_exchange_field_fp64(Context &ctx);
 void launch_multilayer_exchange_field_fp32(Context &ctx);
 
+// Native multilayer MTJ interface fields and exact energy reductions.
+bool launch_multilayer_mtj_field_fp64(Context &ctx);
+bool launch_multilayer_mtj_field_fp32(Context &ctx);
+bool launch_multilayer_mtj_energy_fp64(Context &ctx);
+bool launch_multilayer_mtj_energy_fp32(Context &ctx);
+
 // First native v2 timestep slice: Heun over staged multilayer layers with
 // demag and layer-local exchange fields. Other v2 integrators stay explicitly
 // rejected at the C API boundary.

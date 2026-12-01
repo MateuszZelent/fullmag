@@ -1734,5 +1734,256 @@ class ActivationFenceTests(unittest.TestCase):
             self.assertIsNone(module.assert_activation_allowed(FakeControl("iteration")))
 
 
+class ResumedDevelopmentOfflineTests(unittest.TestCase):
+    DEV_ATTEMPT = "1" * 32
+    RESUME_ATTEMPT = "7" * 32
+    FRONTEND_ID = "f" * 64
+
+    def _fixture(self, *, dev_state: str = "failed-confirmed", include_dev_containers: bool = True,
+                 include_resume: bool = True):
+        document = {
+            "name": "fullmag-demo",
+            "services": {
+                "backend": {"image": IMAGE},
+                "frontend": {"image": IMAGE, "ports": [{"published": 3198}]},
+            },
+        }
+        compose_raw = canonical(document) + b"\n"
+        config_sha = hashlib.sha256(canonical(document)).hexdigest()
+        volumes = {"build": "fullmag-demo-control", "control": "fullmag-demo-control", "package": "pkg-vol"}
+        dev = {
+            "schema": module.OPERATION_SCHEMA,
+            "phase": "development",
+            "state": dev_state,
+            "attempt": self.DEV_ATTEMPT,
+            "compose_project": "fullmag-demo",
+            "control_volume": "fullmag-demo-control",
+            "backend_volumes": volumes,
+            "frontend_volume": "fullmag-demo-control",
+            "state_root": "/runtime/fullmag/state",
+            "inputs": {
+                "source_root": "/selected",
+                "source_worktree_id": "demo-wt",
+                "image_id": IMAGE,
+            },
+        }
+        if dev_state == "succeeded":
+            dev["config_sha256"] = config_sha
+        if include_dev_containers:
+            dev["backend_container"] = CONTAINER
+            dev["frontend_container"] = self.FRONTEND_ID
+        dev_raw = canonical(dev) + b"\n"
+        records: dict[str, bytes] = {
+            "development/current.json": dev_raw,
+            f"development/attempts/{self.DEV_ATTEMPT}/receipt.json": dev_raw,
+            f"development/attempts/{self.DEV_ATTEMPT}/terminal.json": dev_raw,
+            f"development/attempts/{self.DEV_ATTEMPT}/compose.json": compose_raw,
+        }
+        resume = {
+            "schema": module.OPERATION_SCHEMA,
+            "phase": "resume",
+            "state": "succeeded",
+            "attempt": self.RESUME_ATTEMPT,
+            "compose_project": "fullmag-demo",
+            "control_volume": "fullmag-demo-control",
+            "config_sha256": config_sha,
+            "backend_container": CONTAINER,
+            "frontend_container": self.FRONTEND_ID,
+            "backend_volumes": volumes,
+            "frontend_volume": "fullmag-demo-control",
+            "state_root": "/runtime/fullmag/state",
+            "inputs": {
+                "attempt": self.DEV_ATTEMPT,
+                "config_sha256": config_sha,
+                "source_root": "/selected",
+                "image_id": IMAGE,
+            },
+        }
+        if include_resume:
+            resume_raw = canonical(resume) + b"\n"
+            records["resume/verified.json"] = resume_raw
+            records[f"resume/attempts/{self.RESUME_ATTEMPT}/receipt.json"] = resume_raw
+            records[f"resume/attempts/{self.RESUME_ATTEMPT}/terminal.json"] = resume_raw
+        return MemoryControl(records), dev, resume, document, config_sha
+
+    def _load(self, control: MemoryControl, config_sha: str):
+        return module._load_authenticated_development(
+            control,
+            development_attempt=self.DEV_ATTEMPT,
+            selected=Path("/selected"),
+            identity={"worktree_id": "demo-wt"},
+            config_sha256=config_sha,
+        )
+
+    def test_accepts_failed_confirmed_development_authenticated_by_verified_resume(self) -> None:
+        for include_dev_containers in (True, False):
+            with self.subTest(include_dev_containers=include_dev_containers):
+                control, _dev, _resume, document, config_sha = self._fixture(
+                    include_dev_containers=include_dev_containers
+                )
+                effective, loaded_doc, image_id, pins, verified_resume = self._load(control, config_sha)
+                self.assertEqual(loaded_doc, document)
+                self.assertEqual(image_id, IMAGE)
+                self.assertEqual(verified_resume, self.RESUME_ATTEMPT)
+                self.assertEqual(effective["attempt"], self.DEV_ATTEMPT)
+                self.assertEqual(effective["config_sha256"], config_sha)
+                self.assertEqual(effective["backend_container"], CONTAINER)
+                self.assertEqual(effective["frontend_container"], self.FRONTEND_ID)
+                self.assertIn("resume/verified.json", pins)
+                self.assertIn(f"resume/attempts/{self.RESUME_ATTEMPT}/receipt.json", pins)
+                self.assertIn(f"resume/attempts/{self.RESUME_ATTEMPT}/terminal.json", pins)
+
+    def test_succeeded_development_does_not_require_or_pin_resume(self) -> None:
+        control, _dev, _resume, _document, config_sha = self._fixture(
+            dev_state="succeeded", include_resume=False
+        )
+        effective, _doc, _img, pins, verified_resume = self._load(control, config_sha)
+        self.assertIsNone(verified_resume)
+        self.assertEqual(effective["state"], "succeeded")
+        self.assertNotIn("resume/verified.json", pins)
+
+    def test_rejects_failed_confirmed_development_without_verified_resume_or_non_terminal_dev(self) -> None:
+        control, _dev, _resume, _doc, config_sha = self._fixture(include_resume=False)
+        with self.assertRaisesRegex(BuildControlError, "verified successful resume"):
+            self._load(control, config_sha)
+        for bad_state in ("starting", "outcome-unknown-resources-retained"):
+            with self.subTest(dev_state=bad_state):
+                control, _dev, _resume, _doc, config_sha = self._fixture(dev_state=bad_state)
+                with self.assertRaises(BuildControlError):
+                    self._load(control, config_sha)
+
+    def test_rejects_mismatched_or_tampered_verified_resume(self) -> None:
+        mutations = (
+            ("state", "failed-confirmed"),
+            ("phase", "iteration"),
+            ("compose_project", "other-project"),
+            ("control_volume", "other-volume"),
+            ("config_sha256", "9" * 64),
+            ("backend_container", "9" * 64),
+            ("frontend_container", "8" * 64),
+            ("state_root", "/runtime/other/state"),
+            ("backend_volumes", {"build": "other"}),
+            ("frontend_volume", "other-frontend"),
+            ("inputs.attempt", "2" * 32),
+            ("inputs.config_sha256", "9" * 64),
+            ("inputs.source_root", "/other/source"),
+            ("inputs.image_id", "sha256:" + "9" * 64),
+            ("inputs.source_worktree_id", "other-wt"),
+        )
+        for field, value in mutations:
+            with self.subTest(field=field):
+                control, _dev, resume, _doc, config_sha = self._fixture()
+                mutated = json.loads(json.dumps(resume))
+                if field.startswith("inputs."):
+                    mutated["inputs"][field.split(".", 1)[1]] = value
+                else:
+                    mutated[field] = value
+                raw = canonical(mutated) + b"\n"
+                control.records["resume/verified.json"] = raw
+                control.records[f"resume/attempts/{self.RESUME_ATTEMPT}/receipt.json"] = raw
+                control.records[f"resume/attempts/{self.RESUME_ATTEMPT}/terminal.json"] = raw
+                with self.assertRaises(BuildControlError):
+                    self._load(control, config_sha)
+
+        # Tampering with resume/verified.json relative to its immutable terminal must fail closed.
+        control, _dev, _resume, _doc, config_sha = self._fixture()
+        control.records["resume/verified.json"] += b" "
+        with self.assertRaises(BuildControlError):
+            self._load(control, config_sha)
+
+    def test_collect_context_records_verified_resume_attempt_and_pins(self) -> None:
+        from unittest.mock import patch
+        control, _dev, _resume, document, config_sha = self._fixture()
+        iter_receipt = {
+            "schema": module.OPERATION_SCHEMA,
+            "phase": "iteration",
+            "state": "restarting-idle-backend",
+            "attempt": TOKEN,
+            "compose_project": "fullmag-demo",
+            "control_volume": "fullmag-demo-control",
+            "helper_container": "fullmag-control-" + TOKEN,
+            "backend_container": CONTAINER,
+            "backend_started_at": "2026-10-27T00:00:00Z",
+            "inputs": {
+                "attempt": self.DEV_ATTEMPT,
+                "source_root": "/selected",
+                "config_sha256": config_sha,
+                "image_id": IMAGE,
+            },
+        }
+        control.records["active"] = (TOKEN + "\n").encode()
+        control.records[f"iteration/attempts/{TOKEN}/receipt.json"] = canonical(iter_receipt) + b"\n"
+        control.records["runtime-control/runtime-services/OWNER.json"] = canonical(owner()) + b"\n"
+        control.records["runtime-control/runtime-service/process-tree.json"] = canonical(
+            {**process(), "accepted_store": "/state/runs/docker-all/session-store"}
+        ) + b"\n"
+        args = SimpleNamespace(
+            attempt=self.DEV_ATTEMPT,
+            operation_attempt=OPERATION,
+            config_sha256=config_sha,
+            port=3198,
+            stopped_ready_owner=False,
+        )
+        identity = {"project_id": "proj-1", "worktree_id": "demo-wt", "network_name": "fullmag-demo_fullmag"}
+        pair_obs = {
+            "containers": {
+                "backend": {"id": CONTAINER, "started_at": "2026-10-27T00:00:00Z"},
+                "frontend": {"id": self.FRONTEND_ID, "started_at": "2026-10-27T00:00:00Z"},
+            },
+            "network": {"name": "fullmag-demo_fullmag", "state": "owned-bridge"},
+        }
+        with patch.object(module, "_select_context",
+                          return_value=(Path("/repo"), Path("/selected"), {}, identity, control)), \
+                patch("docker_volume_activation_reconcile._probe_helper_absence", return_value="9" * 64), \
+                patch.object(module, "_resolve_state_root", return_value=Path("/runtime/fullmag/state")), \
+                patch.object(module, "_inventory_store", return_value={"runs": [], "file_count": 0}), \
+                patch.object(module, "_group_ledger_volume", return_value=("fullmag-demo-control", "mount")), \
+                patch.object(module, "_read_group_ledger", return_value=({"reservations": []}, b"{}")), \
+                patch.object(module, "docker_capture", return_value=SimpleNamespace(stdout=b"engine-1\n")), \
+                patch.object(module, "_compose_pair", return_value=(pair_obs, {}, [CONTAINER, self.FRONTEND_ID])):
+            ctx = module._collect_context(args)
+        plan = ctx["plan"]
+        self.assertEqual(plan["verified_resume_attempt"], self.RESUME_ATTEMPT)
+        self.assertIn("resume/verified.json", plan["control_pins"])
+        self.assertIn(f"resume/attempts/{self.RESUME_ATTEMPT}/receipt.json", plan["control_pins"])
+        self.assertIn(f"resume/attempts/{self.RESUME_ATTEMPT}/terminal.json", plan["control_pins"])
+
+    def test_recreation_resume_accepts_verified_resume_offline_proof_and_rejects_mismatch(self) -> None:
+        control, operation = recreation_resume_fixture()
+        dev_path = f"development/attempts/{self.DEV_ATTEMPT}/terminal.json"
+        dev = json.loads(control.records[dev_path])
+        dev["state"] = "failed-confirmed"
+        dev_raw = canonical(dev) + b"\n"
+        resume_terminal = {
+            **dev,
+            "phase": "resume",
+            "state": "succeeded",
+            "attempt": self.RESUME_ATTEMPT,
+            "inputs": {"attempt": self.DEV_ATTEMPT},
+        }
+        resume_raw = canonical(resume_terminal) + b"\n"
+        # Rebuild fixture with failed-confirmed development + verified_resume_attempt
+        proof = json.loads(control.records[module.CURRENT])["proof"]
+        proof.pop("plan_sha256")
+        proof["verified_resume_attempt"] = self.RESUME_ATTEMPT
+        proof["control_pins"]["development/current.json"] = hashlib.sha256(dev_raw).hexdigest()
+        proof["control_pins"][dev_path] = hashlib.sha256(dev_raw).hexdigest()
+        proof["control_pins"][f"resume/attempts/{self.RESUME_ATTEMPT}/terminal.json"] = hashlib.sha256(resume_raw).hexdigest()
+        proof["plan_sha256"] = hashlib.sha256(canonical(proof)).hexdigest()
+        intent, receipt = module._operation_records(proof)
+        control.records["development/current.json"] = dev_raw
+        control.records[dev_path] = dev_raw
+        control.records[f"resume/attempts/{self.RESUME_ATTEMPT}/terminal.json"] = resume_raw
+        control.records[f"offline-reconciliation/{OPERATION}/intent.json"] = canonical(intent) + b"\n"
+        control.records[f"offline-reconciliation/{OPERATION}/receipt.json"] = canonical(receipt) + b"\n"
+        control.records[module.CURRENT] = canonical(receipt) + b"\n"
+        self.assertTrue(module.validate_recreate_resume(control, operation, OPERATION))
+        # Mutating resume terminal state must fail closed.
+        bad_resume = {**resume_terminal, "state": "failed-confirmed"}
+        control.records[f"resume/attempts/{self.RESUME_ATTEMPT}/terminal.json"] = canonical(bad_resume) + b"\n"
+        with self.assertRaises(BuildControlError):
+            module.validate_recreate_resume(control, operation, OPERATION)
+
+
 if __name__ == "__main__":
     unittest.main()

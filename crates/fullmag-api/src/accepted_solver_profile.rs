@@ -175,10 +175,10 @@ mod tests {
             stage_kind: fullmag_authoring::StudyPrimitiveStageKind::Relax };
         study.steps[0].until_seconds = None;
         let mut problem = catalog.entries()[0].problem().clone();
-        let fullmag_ir::StudyIR::TimeEvolution { dynamics, sampling } = problem.study else { panic!("FEM Run fixture"); };
+        let fullmag_ir::StudyIR::TimeEvolution { dynamics, sampling, .. } = problem.study else { panic!("FEM Run fixture"); };
         problem.study = fullmag_ir::StudyIR::Relaxation { algorithm: fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped,
             dynamics: Some(dynamics), sampling, stop: fullmag_ir::RelaxStopIR {
-                torque_tolerance_apm: Some(1.0), energy_tolerance_j: None, max_steps: Some(10), max_relaxation_time_s: None } };
+                torque_tolerance_apm: Some(1.0), energy_tolerance_j: None, max_steps: Some(10), max_relaxation_time_s: None }, mechanics: None };
         let catalog = fullmag_plan::StudyProblemCatalog::from_entries(&study, vec![
             fullmag_plan::StudyProblemCatalogEntry::from_step(&study.steps[0], problem)]).unwrap();
         let parameters = request(serde_json::json!({"enabled": true, "persist_artifact": true}));

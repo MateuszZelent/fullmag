@@ -1560,7 +1560,12 @@ fn torque_display_mode(problem: &ProblemIR) -> Option<TorqueDisplayMode> {
         ),
         StudyIR::Eigenmodes { .. } => return None,
         StudyIR::FrequencyResponse { .. } => return None,
-        StudyIR::Hysteresis { .. } | StudyIR::FieldOnly { .. } | StudyIR::AntennaFieldSolve { .. } => return None,
+        StudyIR::Hysteresis { .. }
+        | StudyIR::IvSweep { .. }
+        | StudyIR::BiasCurrentSweep { .. }
+        | StudyIR::RfFrequencySweep { .. }
+        | StudyIR::FieldOnly { .. }
+        | StudyIR::AntennaFieldSolve { .. } => return None,
     };
     let damping = problem.materials.first()?.damping;
     Some(TorqueDisplayMode::FromDmdt {
@@ -15853,7 +15858,7 @@ mod tests {
     fn solved_antenna_attachment_skips_inactive_future_stage_without_asset() {
         let mut problem = ProblemIR::bootstrap_example();
         let (dynamics, sampling) = match &problem.study {
-            StudyIR::TimeEvolution { dynamics, sampling } => (dynamics.clone(), sampling.clone()),
+            StudyIR::TimeEvolution { dynamics, sampling, .. } => (dynamics.clone(), sampling.clone()),
             _ => unreachable!("bootstrap fixture is a time-evolution study"),
         };
         problem.study = StudyIR::Relaxation {
@@ -15866,6 +15871,7 @@ mod tests {
                 max_relaxation_time_s: None,
             },
             sampling,
+            mechanics: None,
         };
         problem
             .problem_meta
@@ -16024,7 +16030,7 @@ mod tests {
         .unwrap()];
         let mut relax = run.clone();
         let (dynamics, sampling) = match &relax.study {
-            StudyIR::TimeEvolution { dynamics, sampling } => (dynamics.clone(), sampling.clone()),
+            StudyIR::TimeEvolution { dynamics, sampling, .. } => (dynamics.clone(), sampling.clone()),
             _ => unreachable!("bootstrap fixture is a time-evolution study"),
         };
         relax.study = StudyIR::Relaxation {
@@ -16037,6 +16043,7 @@ mod tests {
                 max_relaxation_time_s: None,
             },
             sampling,
+            mechanics: None,
         };
         relax.problem_meta.runtime_metadata.insert(
             "active_stage_id".into(),
@@ -19833,6 +19840,7 @@ mod tests {
                     stage_autosave: None,
                     outputs: Vec::new(),
                 },
+                mechanics: None,
             },
             backend_policy: BackendPolicyIR {
                 requested_backend: BackendTarget::Fem,
@@ -19877,8 +19885,18 @@ mod tests {
             pbc: None,
             mesh_semantics: None,
             couplings: Vec::new(),
+            mtj_schema_version: None,
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
+            tunnel_barriers: Vec::new(),
+            external_circuits: Vec::new(),
             material_parameter_fields: Vec::new(),
             object_regions: Vec::new(),
+            elasticity_modules: Vec::new(),
+            magnetoelastic_modules: Vec::new(),
+            acoustic_drives: Vec::new(),
+            equilibrium_mechanical_state: None,
+            physics_objects: Vec::new(),
         }
     }
 
@@ -19916,6 +19934,9 @@ mod tests {
                 stage_autosave: None,
                 outputs: Vec::new(),
             },
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         ResolvedScriptStage::solver(problem, 0.0, "flat_frequency_response")
     }
@@ -20905,6 +20926,10 @@ mod tests {
             k0_kittel_validation: None,
             solver_policy: None,
             magnetostatic_bc: Default::default(),
+            include_mechanics: false,
+            mechanical_plan: None,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         let backend = BackendPlanIR::FemEigen(target);
         let completion = stage_completion(fullmag_ir::StageStopReason::Torque);

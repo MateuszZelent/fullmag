@@ -1901,7 +1901,10 @@ pub(crate) fn build_interactive_command_stage(
                 | fullmag_ir::StudyIR::AntennaFieldSolve { .. }
                 | fullmag_ir::StudyIR::Eigenmodes { .. }
                 | fullmag_ir::StudyIR::FrequencyResponse { .. }
-                | fullmag_ir::StudyIR::Hysteresis { .. } => {
+                | fullmag_ir::StudyIR::Hysteresis { .. }
+                | fullmag_ir::StudyIR::IvSweep { .. }
+                | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+                | fullmag_ir::StudyIR::RfFrequencySweep { .. } => {
                     anyhow::bail!("interactive 'solve' is not supported for this study kind")
                 }
             };
@@ -3452,6 +3455,9 @@ mod tests {
             magnetostatic_bc: fullmag_ir::MagnetostaticBoundaryConditionIR::default(),
             mode_tracking: None,
             sampling,
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
 
         let stage = materialize_pipeline_eigenmodes(&base, &BTreeMap::new())
@@ -3960,6 +3966,7 @@ mod tests {
                 max_relaxation_time_s: None,
             },
             sampling: sampling.clone(),
+            mechanics: None,
         };
         let mut eigen_ir = base.clone();
         eigen_ir.problem_meta.entrypoint_kind = "flat_eigenmodes".to_string();
@@ -3980,6 +3987,9 @@ mod tests {
             magnetostatic_bc: fullmag_ir::MagnetostaticBoundaryConditionIR::default(),
             mode_tracking: None,
             sampling: sampling.clone(),
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         let mut frequency_ir = base.clone();
         frequency_ir.problem_meta.entrypoint_kind = "flat_frequency_response".to_string();
@@ -4010,6 +4020,9 @@ mod tests {
                     observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
                 }],
             },
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
 
         let stages = materialize_script_stages(ScriptExecutionConfig {
@@ -4085,6 +4098,7 @@ mod tests {
                 max_relaxation_time_s: None,
             },
             sampling: sampling.clone(),
+            mechanics: None,
         };
 
         let mut change_device_ir = base.clone();
@@ -4128,6 +4142,9 @@ mod tests {
                     observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
                 }],
             },
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
 
         let stages = materialize_script_stages(ScriptExecutionConfig {
@@ -4278,6 +4295,7 @@ mod tests {
                 max_relaxation_time_s: None,
             },
             sampling,
+            mechanics: None,
         };
         let payload = serde_json::from_value(json!({
             "relax_algorithm": "projected_gradient_bb",
@@ -6749,6 +6767,9 @@ mod tests {
             magnetostatic_bc: fullmag_ir::MagnetostaticBoundaryConditionIR::default(),
             mode_tracking: None,
             sampling,
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         let fem_m = vec![[1.0, 0.0, 0.0]; source_mesh.nodes.len()];
         let source = ContinuationSource::Fem(source_mesh);
@@ -6928,6 +6949,9 @@ mod tests {
             magnetostatic_bc: fullmag_ir::MagnetostaticBoundaryConditionIR::default(),
             mode_tracking: None,
             sampling,
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         let eigen_plan = fullmag_plan::plan(&eigen_ir).expect("FEM eigen plan");
         let BackendPlanIR::FemEigen(expected_eigen) = &eigen_plan.backend_plan else {
@@ -7091,6 +7115,7 @@ mod tests {
         base.study = fullmag_ir::StudyIR::TimeEvolution {
             dynamics: dynamics.clone(),
             sampling: sampling.clone(),
+            mechanics: None,
         };
         let mut relax_ir = base.clone();
         relax_ir.study = fullmag_ir::StudyIR::Relaxation {
@@ -7103,6 +7128,7 @@ mod tests {
                 max_relaxation_time_s: None,
             },
             sampling: sampling.clone(),
+            mechanics: None,
         };
         let mut eigen_ir = base.clone();
         eigen_ir.study = fullmag_ir::StudyIR::Eigenmodes {
@@ -7122,6 +7148,9 @@ mod tests {
             magnetostatic_bc: fullmag_ir::MagnetostaticBoundaryConditionIR::default(),
             sampling,
             mode_tracking: None,
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         let stages = materialize_script_stages(ScriptExecutionConfig {
             antenna_inventory: Default::default(),

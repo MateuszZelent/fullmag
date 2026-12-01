@@ -25,6 +25,7 @@ fn cargo_makeflags_for_unix_makefiles(
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     generate_plan_desc_layout_assertions();
     generate_execution_receipt_layout_assertions();
     generate_execution_receipt_value_assertions();
@@ -574,9 +575,9 @@ fn generate_elastodynamics_abi_v1_assertions() {
 
     let mut generated = String::from(
         "const _: () = {\n\
-         \x20   assert!(FULLMAG_FDM_ERR_UNSUPPORTED == -7);\n\
+         \x20   assert!(FULLMAG_FDM_ERR_UNSUPPORTED == -9);\n\
          \x20   assert!(FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 == 1);\n\
-         \x20   assert!(FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 == (1_u64 << 2));\n\
+         \x20   assert!(FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 == (1_u64 << 3));\n\
          \x20   assert!(FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_VERLET == (1_u64 << 19));\n\
          \x20   assert!(FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_IMEX_Z == (1_u64 << 20));\n\
          \x20   assert!(FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE == (1_u64 << 21));\n\

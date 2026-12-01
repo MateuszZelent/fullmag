@@ -75,6 +75,7 @@ relaxation::EnergyDifference direct_energy_difference(
     accumulate_residual(
         current_stats.dmi_energy_joules,
         trial_stats.dmi_energy_joules);
+#if FULLMAG_HAS_MFEM_STACK
     if (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active &&
         ctx.cpu_mechanics->mode == kFemMechModeQuasistatic) {
         double delta_mech = 0.0;
@@ -89,7 +90,9 @@ relaxation::EnergyDifference direct_energy_difference(
         residual_operand_abs += operand_mech +
             std::abs(current_stats.magnetoelastic_energy_joules) +
             std::abs(trial_stats.magnetoelastic_energy_joules);
-    } else {
+    } else
+#endif
+    {
         accumulate_residual(
             current_stats.magnetoelastic_energy_joules,
             trial_stats.magnetoelastic_energy_joules);

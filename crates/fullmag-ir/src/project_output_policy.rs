@@ -129,6 +129,7 @@ mod tests {
                 max_relaxation_time_s: None,
             },
             sampling,
+            mechanics: None,
         };
 
         configure_project_autosave_policy(&mut problem, OutputDataFormatIR::Hdf5, 4.0)

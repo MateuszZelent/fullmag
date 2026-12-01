@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <new>
 #include <type_traits>
 #include <vector>
@@ -49,6 +50,8 @@ extern bool launch_multilayer_anisotropy_field_fp64(Context &ctx);
 extern bool launch_multilayer_anisotropy_field_fp32(Context &ctx);
 extern void launch_multilayer_exchange_field_fp64(Context &ctx);
 extern void launch_multilayer_exchange_field_fp32(Context &ctx);
+extern bool launch_multilayer_mtj_field_fp64(Context &ctx);
+extern bool launch_multilayer_mtj_field_fp32(Context &ctx);
 extern bool launch_multilayer_effective_field_fp64(Context &ctx);
 extern bool launch_multilayer_effective_field_fp32(Context &ctx);
 extern bool launch_energy_density_observable(
@@ -2417,7 +2420,93 @@ static bool upload_tensor_kernel_component_r2c(
     return upload_tensor_kernel_component(ctx, dst, half.data(), half_kernel_len, label);
 }
 
+template <typename Ptr>
+static bool free_tracked_mtj_ptr(Context &ctx, Ptr *&ptr) {
+    if (ptr == nullptr) {
+        return true;
+    }
+    if (context_gpu_workspace_cuda_free(ctx, const_cast<void *>(reinterpret_cast<const void *>(ptr))) ==
+        cudaSuccess) {
+        ptr = nullptr;
+        return true;
+    }
+    ctx.gpu_workspace_accounting_valid = false;
+    return false;
+}
+
+static bool free_multilayer_mtj(Context &ctx) {
+    bool released = true;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_layer_mx) && released;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_layer_my) && released;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_layer_mz) && released;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_layer_active_mask) && released;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_energy_partials) && released;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_layer_e_ex) && released;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_layer_e_ani) && released;
+    ctx.mtj_energy_partial_capacity = 0;
+
+    for (DeviceMultilayerMtjIecInterface &iec : ctx.mtj_iec_interfaces) {
+        released = free_tracked_mtj_ptr(ctx, iec.lower_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, iec.upper_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, iec.face_areas) && released;
+    }
+    for (DeviceMultilayerMtjEbInterface &eb : ctx.mtj_eb_interfaces) {
+        released = free_tracked_mtj_ptr(ctx, eb.target_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, eb.face_areas) && released;
+    }
+    for (DeviceMultilayerMtjIpmaInterface &ipma : ctx.mtj_ipma_interfaces) {
+        released = free_tracked_mtj_ptr(ctx, ipma.target_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, ipma.face_areas) && released;
+        released = free_tracked_mtj_ptr(ctx, ipma.vcma_barrier_face_map) && released;
+    }
+    if (released) {
+        ctx.mtj_iec_interfaces.clear();
+        ctx.mtj_eb_interfaces.clear();
+        ctx.mtj_ipma_interfaces.clear();
+    }
+
+    for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
+        released = free_tracked_vector_field(ctx, layer.h_mtj) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_target_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_row_offsets) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_partner_layers) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_partner_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_areas) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_j1) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_j2) && released;
+        layer.mtj_iec_row_count = 0;
+
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_target_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_row_offsets) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_areas) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_jeb) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_krot) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_dir_x) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_dir_y) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_dir_z) && released;
+        layer.mtj_eb_row_count = 0;
+
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_target_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_row_offsets) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_areas) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_ks) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_norm_x) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_norm_y) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_norm_z) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_vcma_coeff) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_vcma_barrier_idx) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_vcma_barrier_face) && released;
+        layer.mtj_ipma_csr_src_ipma_index.clear();
+        layer.mtj_ipma_csr_src_face_index.clear();
+        layer.mtj_ipma_row_count = 0;
+    }
+    ctx.has_multilayer_mtj = false;
+    return released;
+}
+
 static bool free_multilayer_plan_v2(Context &ctx) {
+    context_destroy_multilayer_mtj_observables(ctx);
+    context_destroy_multilayer_mtj_transport_and_circuit(ctx);
     if (ctx.multilayer_bb_partials) cudaFree(ctx.multilayer_bb_partials);
     if (ctx.multilayer_bb_scalars) cudaFree(ctx.multilayer_bb_scalars);
     if (ctx.multilayer_bb_host_pinned) cudaFreeHost(ctx.multilayer_bb_host_pinned);
@@ -2439,7 +2528,7 @@ static bool free_multilayer_plan_v2(Context &ctx) {
     ctx.multilayer_scalar_partial_capacity = 0;
     ctx.multilayer_scalar_layer_capacity = 0;
     free_multilayer_fft_workspaces(ctx);
-    bool rotated_dmi_released = true;
+    bool rotated_dmi_released = free_multilayer_mtj(ctx);
     for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
         free_vector_field(layer.m);
         free_vector_field(layer.pre_step_m);
@@ -3601,6 +3690,10 @@ bool context_capture_pre_step_state(Context &ctx) {
                 return false;
             }
         }
+        if (!context_capture_multilayer_mtj_pre_step_state(ctx)) {
+            ctx.step_transaction_accounting_valid = false;
+            return false;
+        }
         // Multilayer integrators use the same compute stream.  Keeping the
         // snapshot asynchronous preserves ordering without adding a hot-loop
         // synchronization; the receipt or rollback boundary observes errors.
@@ -3707,6 +3800,10 @@ bool context_rollback_pre_step_state(Context &ctx) {
                 ctx.last_error = "failed to restore multilayer pre-step magnetization";
                 return false;
             }
+        }
+        if (!context_rollback_multilayer_mtj_pre_step_state(ctx)) {
+            context_discard_step_transaction_rollback_sample(ctx);
+            return false;
         }
         if (cudaStreamSynchronize(stream) != cudaSuccess) {
             context_discard_step_transaction_rollback_sample(ctx);
@@ -4651,6 +4748,547 @@ bool context_ensure_rotated_dmi_workspace(Context &ctx) {
         }
     }
     return valid;
+}
+
+template <typename T>
+static bool alloc_and_upload_mtj_vec(
+    Context &ctx,
+    T *&dst,
+    const std::vector<T> &host_data,
+    const char *label)
+{
+    if (host_data.empty()) {
+        dst = nullptr;
+        return true;
+    }
+    const size_t bytes = host_data.size() * sizeof(T);
+    const cudaError_t alloc_err = context_gpu_workspace_cuda_malloc(ctx, &dst, bytes);
+    if (alloc_err != cudaSuccess) {
+        set_cuda_error(ctx, label, alloc_err);
+        return false;
+    }
+    const cudaError_t copy_err = fullmag_fdm_receipt_cuda_memcpy(
+        ctx,
+        const_cast<void *>(reinterpret_cast<const void *>(dst)),
+        reinterpret_cast<const void *>(host_data.data()),
+        bytes,
+        cudaMemcpyHostToDevice);
+    if (copy_err != cudaSuccess) {
+        set_cuda_error(ctx, label, copy_err);
+        return false;
+    }
+    return true;
+}
+
+static bool validate_mtj_prefix_v1(
+    const fullmag_abi_prefix_v1 &prefix,
+    uint32_t expected_min_size,
+    std::string &error)
+{
+    if (prefix.abi_version != FULLMAG_MTJ_ABI_V1 ||
+        prefix.struct_version != FULLMAG_MTJ_STRUCT_VERSION_V1 ||
+        prefix.struct_size < expected_min_size ||
+        prefix.reserved_flags != 0 ||
+        prefix.reserved0 != 0 ||
+        (prefix.required_features & ~FULLMAG_MTJ_KNOWN_FEATURES_V1) != 0) {
+        error = "mtj_multilayer_v1_abi_mismatch";
+        return false;
+    }
+    return true;
+}
+
+bool context_configure_multilayer_mtj_v1(
+    Context &ctx,
+    const fullmag_fdm_mtj_iec_desc_v1 *iecs,
+    uint32_t iec_count,
+    const fullmag_fdm_mtj_eb_desc_v1 *ebs,
+    uint32_t eb_count,
+    const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
+    uint32_t ipma_count,
+    bool &out_abi_error)
+{
+    out_abi_error = false;
+    if (!ctx.has_multilayer_plan_v2 || ctx.multilayer_layers.empty()) {
+        ctx.last_error = "mtj_multilayer_v1 requires a prepared multilayer v2 handle";
+        return false;
+    }
+    if ((iec_count != 0 && iecs == nullptr) ||
+        (eb_count != 0 && ebs == nullptr) ||
+        (ipma_count != 0 && ipmas == nullptr)) {
+        out_abi_error = true;
+        ctx.last_error = "mtj_multilayer_v1_abi_mismatch";
+        return false;
+    }
+
+    const size_t layer_count = ctx.multilayer_layers.size();
+    std::string abi_err;
+    for (uint32_t i = 0; i < iec_count; ++i) {
+        const auto &d = iecs[i];
+        if (!validate_mtj_prefix_v1(
+                d.base.prefix,
+                static_cast<uint32_t>(sizeof(fullmag_mtj_interlayer_exchange_desc_v1)),
+                abi_err) ||
+            d.base.pointer_space != FULLMAG_MTJ_POINTER_SPACE_HOST_READ_ONLY ||
+            d.base.reserved1 != 0) {
+            out_abi_error = true;
+            ctx.last_error = abi_err.empty() ? "mtj_multilayer_v1_abi_mismatch" : abi_err;
+            return false;
+        }
+        if (d.lower_layer_index >= layer_count || d.upper_layer_index >= layer_count ||
+            d.lower_layer_index == d.upper_layer_index) {
+            ctx.last_error = "mtj_multilayer_v1 IEC layer indices invalid";
+            return false;
+        }
+        if (!std::isfinite(d.base.j1_j_per_m2) || !std::isfinite(d.base.j2_j_per_m2)) {
+            ctx.last_error = "mtj_multilayer_v1 IEC J1/J2 must be finite";
+            return false;
+        }
+        if (d.base.pair_count > 0 &&
+            (!d.base.lower_cell_or_node_ids || !d.base.upper_cell_or_node_ids ||
+             !d.base.face_area_m2)) {
+            out_abi_error = true;
+            ctx.last_error = "mtj_multilayer_v1 IEC arrays must be non-null when pair_count > 0";
+            return false;
+        }
+        const uint64_t l_cells = ctx.multilayer_layers[d.lower_layer_index].cell_count;
+        const uint64_t u_cells = ctx.multilayer_layers[d.upper_layer_index].cell_count;
+        for (uint32_t p = 0; p < d.base.pair_count; ++p) {
+            const uint32_t cl = d.base.lower_cell_or_node_ids[p];
+            const uint32_t cu = d.base.upper_cell_or_node_ids[p];
+            const double area = d.base.face_area_m2[p];
+            if (cl >= l_cells || cu >= u_cells || !std::isfinite(area) || area < 0.0) {
+                ctx.last_error = "mtj_multilayer_v1 IEC cell index or area out of range";
+                return false;
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < eb_count; ++i) {
+        const auto &d = ebs[i];
+        if (!validate_mtj_prefix_v1(
+                d.base.prefix,
+                static_cast<uint32_t>(sizeof(fullmag_mtj_exchange_bias_desc_v1)),
+                abi_err) ||
+            d.base.pointer_space != FULLMAG_MTJ_POINTER_SPACE_HOST_READ_ONLY ||
+            d.base.reserved1 != 0 ||
+            d.reserved0 != 0) {
+            out_abi_error = true;
+            ctx.last_error = abi_err.empty() ? "mtj_multilayer_v1_abi_mismatch" : abi_err;
+            return false;
+        }
+        if (d.base.af_model != FULLMAG_MTJ_AF_MODEL_STATIC_UNIDIRECTIONAL) {
+            ctx.last_error = "mtj_multilayer_v1 Slice M1.1 supports only static_unidirectional EB";
+            return false;
+        }
+        if (d.target_layer_index >= layer_count ||
+            !std::isfinite(d.base.j_eb_j_per_m2) || d.base.j_eb_j_per_m2 < 0.0 ||
+            !std::isfinite(d.base.k_rot_j_per_m2) || d.base.k_rot_j_per_m2 < 0.0) {
+            ctx.last_error = "mtj_multilayer_v1 EB target layer or constants invalid";
+            return false;
+        }
+        const double norm = std::sqrt(
+            d.base.direction_unit[0] * d.base.direction_unit[0] +
+            d.base.direction_unit[1] * d.base.direction_unit[1] +
+            d.base.direction_unit[2] * d.base.direction_unit[2]);
+        if (!std::isfinite(norm) || norm <= 1.0e-12) {
+            ctx.last_error = "mtj_multilayer_v1 EB direction_unit must be non-zero";
+            return false;
+        }
+        if (d.base.face_count > 0 &&
+            (!d.base.target_cell_or_node_ids || !d.base.face_area_m2)) {
+            out_abi_error = true;
+            ctx.last_error = "mtj_multilayer_v1 EB arrays must be non-null when face_count > 0";
+            return false;
+        }
+        const uint64_t t_cells = ctx.multilayer_layers[d.target_layer_index].cell_count;
+        for (uint32_t f = 0; f < d.base.face_count; ++f) {
+            const uint32_t tc = d.base.target_cell_or_node_ids[f];
+            const double area = d.base.face_area_m2[f];
+            if (tc >= t_cells || !std::isfinite(area) || area < 0.0) {
+                ctx.last_error = "mtj_multilayer_v1 EB cell index or area out of range";
+                return false;
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < ipma_count; ++i) {
+        const auto &d = ipmas[i];
+        if (!validate_mtj_prefix_v1(
+                d.base.prefix,
+                static_cast<uint32_t>(sizeof(fullmag_mtj_interfacial_anisotropy_desc_v1)),
+                abi_err) ||
+            d.base.pointer_space != FULLMAG_MTJ_POINTER_SPACE_HOST_READ_ONLY ||
+            d.base.reserved1 != 0 ||
+            d.reserved0 != 0) {
+            out_abi_error = true;
+            ctx.last_error = abi_err.empty() ? "mtj_multilayer_v1_abi_mismatch" : abi_err;
+            return false;
+        }
+        if (d.base.vcma_enabled > 1) {
+            out_abi_error = true;
+            ctx.last_error = "mtj_multilayer_v1 iPMA vcma_enabled must be 0 or 1";
+            return false;
+        }
+        if (d.base.vcma_enabled != 0) {
+            if (!std::isfinite(d.base.vcma_xi_j_per_v_m) ||
+                !std::isfinite(d.base.barrier_thickness_m) ||
+                !(d.base.barrier_thickness_m > 0.0)) {
+                ctx.last_error = "mtj_multilayer_v1 iPMA VCMA requires finite vcma_xi and positive barrier_thickness_m";
+                return false;
+            }
+        } else if (d.base.vcma_xi_j_per_v_m != 0.0) {
+            ctx.last_error = "mtj_multilayer_v1 iPMA nonzero vcma_xi requires vcma_enabled=1";
+            return false;
+        }
+        if (d.target_layer_index >= layer_count || !std::isfinite(d.base.k_s_j_per_m2)) {
+            ctx.last_error = "mtj_multilayer_v1 iPMA target layer or k_s invalid";
+            return false;
+        }
+        const double norm = std::sqrt(
+            d.base.normal_unit[0] * d.base.normal_unit[0] +
+            d.base.normal_unit[1] * d.base.normal_unit[1] +
+            d.base.normal_unit[2] * d.base.normal_unit[2]);
+        if (!std::isfinite(norm) || norm <= 1.0e-12) {
+            ctx.last_error = "mtj_multilayer_v1 iPMA normal_unit must be non-zero";
+            return false;
+        }
+        if (d.base.face_count > 0 &&
+            (!d.base.target_cell_or_node_ids || !d.base.face_area_m2)) {
+            out_abi_error = true;
+            ctx.last_error = "mtj_multilayer_v1 iPMA arrays must be non-null when face_count > 0";
+            return false;
+        }
+        const uint64_t t_cells = ctx.multilayer_layers[d.target_layer_index].cell_count;
+        for (uint32_t f = 0; f < d.base.face_count; ++f) {
+            const uint32_t tc = d.base.target_cell_or_node_ids[f];
+            const double area = d.base.face_area_m2[f];
+            if (tc >= t_cells || !std::isfinite(area) || area < 0.0) {
+                ctx.last_error = "mtj_multilayer_v1 iPMA cell index or area out of range";
+                return false;
+            }
+        }
+    }
+
+    if (iec_count == 0 && eb_count == 0 && ipma_count == 0) {
+        ctx.last_error.clear();
+        return true;
+    }
+
+    struct IecEntry {
+        uint32_t partner_layer;
+        uint32_t partner_cell;
+        double area;
+        double j1;
+        double j2;
+    };
+    struct EbEntry {
+        double area;
+        double j_eb;
+        double k_rot;
+        double dir[3];
+    };
+    struct IpmaEntry {
+        double area;
+        double k_s;
+        double norm[3];
+        double vcma_coeff;
+        uint32_t src_ipma_index;
+        uint32_t src_face_index;
+    };
+    std::vector<std::map<uint32_t, std::vector<IecEntry>>> iec_csr(layer_count);
+    std::vector<std::map<uint32_t, std::vector<EbEntry>>> eb_csr(layer_count);
+    std::vector<std::map<uint32_t, std::vector<IpmaEntry>>> ipma_csr(layer_count);
+
+    for (uint32_t i = 0; i < iec_count; ++i) {
+        const auto &d = iecs[i];
+        if (d.base.j1_j_per_m2 == 0.0 && d.base.j2_j_per_m2 == 0.0) {
+            continue;
+        }
+        for (uint32_t p = 0; p < d.base.pair_count; ++p) {
+            const uint32_t cl = d.base.lower_cell_or_node_ids[p];
+            const uint32_t cu = d.base.upper_cell_or_node_ids[p];
+            const double area = d.base.face_area_m2[p];
+            iec_csr[d.lower_layer_index][cl].push_back(
+                {d.upper_layer_index, cu, area, d.base.j1_j_per_m2, d.base.j2_j_per_m2});
+            iec_csr[d.upper_layer_index][cu].push_back(
+                {d.lower_layer_index, cl, area, d.base.j1_j_per_m2, d.base.j2_j_per_m2});
+        }
+    }
+    for (uint32_t i = 0; i < eb_count; ++i) {
+        const auto &d = ebs[i];
+        if (d.base.j_eb_j_per_m2 == 0.0 && d.base.k_rot_j_per_m2 == 0.0) {
+            continue;
+        }
+        const double norm = std::sqrt(
+            d.base.direction_unit[0] * d.base.direction_unit[0] +
+            d.base.direction_unit[1] * d.base.direction_unit[1] +
+            d.base.direction_unit[2] * d.base.direction_unit[2]);
+        const double dx = d.base.direction_unit[0] / norm;
+        const double dy = d.base.direction_unit[1] / norm;
+        const double dz = d.base.direction_unit[2] / norm;
+        for (uint32_t f = 0; f < d.base.face_count; ++f) {
+            eb_csr[d.target_layer_index][d.base.target_cell_or_node_ids[f]].push_back(
+                {d.base.face_area_m2[f], d.base.j_eb_j_per_m2, d.base.k_rot_j_per_m2, {dx, dy, dz}});
+        }
+    }
+    for (uint32_t i = 0; i < ipma_count; ++i) {
+        const auto &d = ipmas[i];
+        const bool vcma_active = (d.base.vcma_enabled != 0 && d.base.vcma_xi_j_per_v_m != 0.0);
+        if (d.base.k_s_j_per_m2 == 0.0 && !vcma_active) {
+            continue;
+        }
+        const double norm = std::sqrt(
+            d.base.normal_unit[0] * d.base.normal_unit[0] +
+            d.base.normal_unit[1] * d.base.normal_unit[1] +
+            d.base.normal_unit[2] * d.base.normal_unit[2]);
+        const double nx = d.base.normal_unit[0] / norm;
+        const double ny = d.base.normal_unit[1] / norm;
+        const double nz = d.base.normal_unit[2] / norm;
+        const double vcma_coeff = vcma_active
+            ? (d.base.vcma_xi_j_per_v_m / d.base.barrier_thickness_m)
+            : 0.0;
+        for (uint32_t f = 0; f < d.base.face_count; ++f) {
+            ipma_csr[d.target_layer_index][d.base.target_cell_or_node_ids[f]].push_back(
+                {d.base.face_area_m2[f], d.base.k_s_j_per_m2, {nx, ny, nz}, vcma_coeff, i, f});
+        }
+    }
+
+    auto rollback_mtj = [&]() {
+        if (free_multilayer_mtj(ctx)) {
+            reset_rotated_dmi_workspace_extension_baseline(ctx);
+        }
+        return false;
+    };
+
+    std::vector<void *> h_mx(layer_count, nullptr);
+    std::vector<void *> h_my(layer_count, nullptr);
+    std::vector<void *> h_mz(layer_count, nullptr);
+    std::vector<const uint8_t *> h_masks(layer_count, nullptr);
+    for (size_t li = 0; li < layer_count; ++li) {
+        DeviceMultilayerLayer &layer = ctx.multilayer_layers[li];
+        h_mx[li] = layer.m.x;
+        h_my[li] = layer.m.y;
+        h_mz[li] = layer.m.z;
+        h_masks[li] = layer.active_mask;
+        if (!alloc_vector_field_cells(ctx, layer.h_mtj, layer.cell_count, "multilayer_h_mtj") ||
+            !zero_vector_field(ctx, layer.h_mtj, layer.cell_count, "multilayer_h_mtj")) {
+            return rollback_mtj();
+        }
+    }
+
+    if (!alloc_and_upload_mtj_vec(ctx, ctx.mtj_layer_mx, h_mx, "mtj_layer_mx") ||
+        !alloc_and_upload_mtj_vec(ctx, ctx.mtj_layer_my, h_my, "mtj_layer_my") ||
+        !alloc_and_upload_mtj_vec(ctx, ctx.mtj_layer_mz, h_mz, "mtj_layer_mz") ||
+        !alloc_and_upload_mtj_vec(ctx, ctx.mtj_layer_active_mask, h_masks, "mtj_layer_active_mask")) {
+        return rollback_mtj();
+    }
+
+    constexpr uint64_t MTJ_ENERGY_PARTIALS_CAP = 1024;
+    if (context_gpu_workspace_cuda_malloc(
+            ctx, &ctx.mtj_energy_partials, MTJ_ENERGY_PARTIALS_CAP * sizeof(double)) !=
+        cudaSuccess) {
+        set_cuda_error(ctx, "cudaMalloc(mtj_energy_partials)", cudaGetLastError());
+        return rollback_mtj();
+    }
+    ctx.mtj_energy_partial_capacity = MTJ_ENERGY_PARTIALS_CAP;
+    if (context_gpu_workspace_cuda_malloc(
+            ctx, &ctx.mtj_layer_e_ex, layer_count * sizeof(double)) != cudaSuccess ||
+        context_gpu_workspace_cuda_malloc(
+            ctx, &ctx.mtj_layer_e_ani, layer_count * sizeof(double)) != cudaSuccess) {
+        set_cuda_error(ctx, "cudaMalloc(mtj_layer_energies)", cudaGetLastError());
+        return rollback_mtj();
+    }
+
+    for (size_t li = 0; li < layer_count; ++li) {
+        DeviceMultilayerLayer &layer = ctx.multilayer_layers[li];
+        if (!iec_csr[li].empty()) {
+            std::vector<uint32_t> tcells;
+            std::vector<uint32_t> roff(1, 0);
+            std::vector<uint32_t> players;
+            std::vector<uint32_t> pcells;
+            std::vector<double> areas;
+            std::vector<double> j1s;
+            std::vector<double> j2s;
+            for (const auto &kv : iec_csr[li]) {
+                tcells.push_back(kv.first);
+                for (const IecEntry &e : kv.second) {
+                    players.push_back(e.partner_layer);
+                    pcells.push_back(e.partner_cell);
+                    areas.push_back(e.area);
+                    j1s.push_back(e.j1);
+                    j2s.push_back(e.j2);
+                }
+                roff.push_back(static_cast<uint32_t>(players.size()));
+            }
+            layer.mtj_iec_row_count = tcells.size();
+            if (!alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_target_cells, tcells, "mtj_iec_t") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_row_offsets, roff, "mtj_iec_off") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_partner_layers, players, "mtj_iec_pl") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_partner_cells, pcells, "mtj_iec_pc") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_areas, areas, "mtj_iec_area") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_j1, j1s, "mtj_iec_j1") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_j2, j2s, "mtj_iec_j2")) {
+                return rollback_mtj();
+            }
+        }
+        if (!eb_csr[li].empty()) {
+            std::vector<uint32_t> tcells;
+            std::vector<uint32_t> roff(1, 0);
+            std::vector<double> areas, jebs, krots, dx, dy, dz;
+            for (const auto &kv : eb_csr[li]) {
+                tcells.push_back(kv.first);
+                for (const EbEntry &e : kv.second) {
+                    areas.push_back(e.area);
+                    jebs.push_back(e.j_eb);
+                    krots.push_back(e.k_rot);
+                    dx.push_back(e.dir[0]);
+                    dy.push_back(e.dir[1]);
+                    dz.push_back(e.dir[2]);
+                }
+                roff.push_back(static_cast<uint32_t>(areas.size()));
+            }
+            layer.mtj_eb_row_count = tcells.size();
+            if (!alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_target_cells, tcells, "mtj_eb_t") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_row_offsets, roff, "mtj_eb_off") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_areas, areas, "mtj_eb_area") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_jeb, jebs, "mtj_eb_jeb") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_krot, krots, "mtj_eb_krot") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_dir_x, dx, "mtj_eb_dx") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_dir_y, dy, "mtj_eb_dy") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_dir_z, dz, "mtj_eb_dz")) {
+                return rollback_mtj();
+            }
+        }
+        if (!ipma_csr[li].empty()) {
+            std::vector<uint32_t> tcells;
+            std::vector<uint32_t> roff(1, 0);
+            std::vector<double> areas, kss, nx, ny, nz, vcma_coeffs;
+            std::vector<int32_t> vcma_bidx;
+            std::vector<uint32_t> vcma_bface;
+            layer.mtj_ipma_csr_src_ipma_index.clear();
+            layer.mtj_ipma_csr_src_face_index.clear();
+            for (const auto &kv : ipma_csr[li]) {
+                tcells.push_back(kv.first);
+                for (const IpmaEntry &e : kv.second) {
+                    areas.push_back(e.area);
+                    kss.push_back(e.k_s);
+                    nx.push_back(e.norm[0]);
+                    ny.push_back(e.norm[1]);
+                    nz.push_back(e.norm[2]);
+                    vcma_coeffs.push_back(e.vcma_coeff);
+                    vcma_bidx.push_back(-1);
+                    vcma_bface.push_back(0u);
+                    layer.mtj_ipma_csr_src_ipma_index.push_back(e.src_ipma_index);
+                    layer.mtj_ipma_csr_src_face_index.push_back(e.src_face_index);
+                }
+                roff.push_back(static_cast<uint32_t>(areas.size()));
+            }
+            layer.mtj_ipma_row_count = tcells.size();
+            if (!alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_target_cells, tcells, "mtj_ipma_t") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_row_offsets, roff, "mtj_ipma_off") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_areas, areas, "mtj_ipma_area") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_ks, kss, "mtj_ipma_ks") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_norm_x, nx, "mtj_ipma_nx") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_norm_y, ny, "mtj_ipma_ny") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_norm_z, nz, "mtj_ipma_nz") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_vcma_coeff, vcma_coeffs, "mtj_ipma_vc") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_vcma_barrier_idx, vcma_bidx, "mtj_ipma_vbi") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_vcma_barrier_face, vcma_bface, "mtj_ipma_vbf")) {
+                return rollback_mtj();
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < iec_count; ++i) {
+        const auto &d = iecs[i];
+        DeviceMultilayerMtjIecInterface dev;
+        dev.lower_layer_index = d.lower_layer_index;
+        dev.upper_layer_index = d.upper_layer_index;
+        dev.pair_count = d.base.pair_count;
+        dev.j1 = d.base.j1_j_per_m2;
+        dev.j2 = d.base.j2_j_per_m2;
+        std::vector<uint32_t> lc(
+            d.base.lower_cell_or_node_ids,
+            d.base.lower_cell_or_node_ids + d.base.pair_count);
+        std::vector<uint32_t> uc(
+            d.base.upper_cell_or_node_ids,
+            d.base.upper_cell_or_node_ids + d.base.pair_count);
+        std::vector<double> areas(d.base.face_area_m2, d.base.face_area_m2 + d.base.pair_count);
+        if (!alloc_and_upload_mtj_vec(ctx, dev.lower_cells, lc, "mtj_if_iec_l") ||
+            !alloc_and_upload_mtj_vec(ctx, dev.upper_cells, uc, "mtj_if_iec_u") ||
+            !alloc_and_upload_mtj_vec(ctx, dev.face_areas, areas, "mtj_if_iec_area")) {
+            ctx.mtj_iec_interfaces.push_back(dev);
+            return rollback_mtj();
+        }
+        ctx.mtj_iec_interfaces.push_back(dev);
+    }
+
+    for (uint32_t i = 0; i < eb_count; ++i) {
+        const auto &d = ebs[i];
+        DeviceMultilayerMtjEbInterface dev;
+        dev.target_layer_index = d.target_layer_index;
+        dev.face_count = d.base.face_count;
+        dev.j_eb = d.base.j_eb_j_per_m2;
+        dev.k_rot = d.base.k_rot_j_per_m2;
+        const double norm = std::sqrt(
+            d.base.direction_unit[0] * d.base.direction_unit[0] +
+            d.base.direction_unit[1] * d.base.direction_unit[1] +
+            d.base.direction_unit[2] * d.base.direction_unit[2]);
+        dev.dir[0] = d.base.direction_unit[0] / norm;
+        dev.dir[1] = d.base.direction_unit[1] / norm;
+        dev.dir[2] = d.base.direction_unit[2] / norm;
+        std::vector<uint32_t> tc(
+            d.base.target_cell_or_node_ids,
+            d.base.target_cell_or_node_ids + d.base.face_count);
+        std::vector<double> areas(d.base.face_area_m2, d.base.face_area_m2 + d.base.face_count);
+        if (!alloc_and_upload_mtj_vec(ctx, dev.target_cells, tc, "mtj_if_eb_t") ||
+            !alloc_and_upload_mtj_vec(ctx, dev.face_areas, areas, "mtj_if_eb_area")) {
+            ctx.mtj_eb_interfaces.push_back(dev);
+            return rollback_mtj();
+        }
+        ctx.mtj_eb_interfaces.push_back(dev);
+    }
+
+    for (uint32_t i = 0; i < ipma_count; ++i) {
+        const auto &d = ipmas[i];
+        DeviceMultilayerMtjIpmaInterface dev;
+        dev.target_layer_index = d.target_layer_index;
+        dev.face_count = d.base.face_count;
+        dev.k_s = d.base.k_s_j_per_m2;
+        dev.vcma_enabled = (d.base.vcma_enabled != 0);
+        dev.vcma_xi = d.base.vcma_xi_j_per_v_m;
+        dev.barrier_thickness_m = d.base.barrier_thickness_m;
+        dev.vcma_barrier_index = -1;
+        dev.vcma_barrier_face_map = nullptr;
+        const double norm = std::sqrt(
+            d.base.normal_unit[0] * d.base.normal_unit[0] +
+            d.base.normal_unit[1] * d.base.normal_unit[1] +
+            d.base.normal_unit[2] * d.base.normal_unit[2]);
+        dev.normal[0] = d.base.normal_unit[0] / norm;
+        dev.normal[1] = d.base.normal_unit[1] / norm;
+        dev.normal[2] = d.base.normal_unit[2] / norm;
+        std::vector<uint32_t> tc(
+            d.base.target_cell_or_node_ids,
+            d.base.target_cell_or_node_ids + d.base.face_count);
+        std::vector<double> areas(d.base.face_area_m2, d.base.face_area_m2 + d.base.face_count);
+        if (!alloc_and_upload_mtj_vec(ctx, dev.target_cells, tc, "mtj_if_ipma_t") ||
+            !alloc_and_upload_mtj_vec(ctx, dev.face_areas, areas, "mtj_if_ipma_area")) {
+            ctx.mtj_ipma_interfaces.push_back(dev);
+            return rollback_mtj();
+        }
+        ctx.mtj_ipma_interfaces.push_back(dev);
+    }
+
+    ctx.has_multilayer_mtj = true;
+    if (ctx.gpu_workspace_setup_complete) {
+        ctx.gpu_workspace_setup_device_allocation_count =
+            ctx.gpu_workspace_total_device_allocation_count;
+        ctx.gpu_workspace_setup_device_allocation_bytes =
+            ctx.gpu_workspace_total_device_allocation_bytes;
+    }
+    context_invalidate_observables(ctx);
+    ctx.last_error.clear();
+    return true;
 }
 
 bool context_prepare_multilayer_fft_workspace_v2(Context &ctx) {
@@ -6245,6 +6883,20 @@ static bool context_download_layer_field_impl(
             return false;
         }
     }
+    if (observable == FULLMAG_FDM_OBSERVABLE_H_OE) {
+        if (ctx.mtj_oersted == nullptr || layer.h_oersted.x == nullptr ||
+            layer.h_oersted.y == nullptr || layer.h_oersted.z == nullptr) {
+            std::fill(out_xyz, out_xyz + (layer.cell_count * 3u), static_cast<HostScalar>(0.0));
+            return true;
+        }
+        if (ctx.step_count == 0 && ctx.mtj_transport != nullptr &&
+            ctx.mtj_circuit != nullptr && ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+            if (!launch_multilayer_mtj_stage_eval_fp64(ctx, ctx.current_time, 0.0, 0u) ||
+                !launch_multilayer_oersted_fp64(ctx)) {
+                return false;
+            }
+        }
+    }
     if (observable == FULLMAG_FDM_OBSERVABLE_H_EFF) {
         if (!context_refresh_multilayer_exchange_observable(ctx)) {
             return false;
@@ -6260,6 +6912,23 @@ static bool context_download_layer_field_impl(
             : launch_multilayer_anisotropy_field_fp32(ctx);
         if (!anisotropy_ok) {
             return false;
+        }
+        if (ctx.mtj_transport != nullptr && ctx.mtj_circuit != nullptr &&
+            ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE && ctx.step_count == 0) {
+            if (!launch_multilayer_mtj_stage_eval_fp64(ctx, ctx.current_time, 0.0, 0u)) {
+                return false;
+            }
+            if (ctx.mtj_oersted != nullptr && !launch_multilayer_oersted_fp64(ctx)) {
+                return false;
+            }
+        }
+        if (ctx.has_multilayer_mtj) {
+            const bool mtj_ok = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
+                ? launch_multilayer_mtj_field_fp64(ctx)
+                : launch_multilayer_mtj_field_fp32(ctx);
+            if (!mtj_ok) {
+                return false;
+            }
         }
         const bool effective_ok = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
             ? launch_multilayer_effective_field_fp64(ctx)
@@ -6318,6 +6987,9 @@ static bool context_download_layer_field_impl(
             break;
         case FULLMAG_FDM_OBSERVABLE_H_ANI:
             field = &layer.h_ani;
+            break;
+        case FULLMAG_FDM_OBSERVABLE_H_OE:
+            field = &layer.h_oersted;
             break;
         case FULLMAG_FDM_OBSERVABLE_H_EFF:
             field = &layer.tmp;

@@ -862,6 +862,158 @@ def _development_paths(attempt: str) -> tuple[str, str, str]:
     return root + "/receipt.json", root + "/terminal.json", root + "/compose.json"
 
 
+def _resume_paths(attempt: str) -> tuple[str, str]:
+    root = "resume/attempts/" + attempt
+    return root + "/receipt.json", root + "/terminal.json"
+
+
+def _load_verified_resume(
+    control,
+    *,
+    development_attempt: str,
+    development_terminal: Mapping[str, Any],
+    selected_source: str,
+    worktree_id: object,
+    config_sha256: str,
+    image_id: str,
+    expected_resume_attempt: str | None = None,
+) -> tuple[str, dict[str, Any], dict[str, str]]:
+    """Authenticate ``resume/verified.json`` for a failed-confirmed base development."""
+    resume_verified, resume_verified_raw = _control_json(control, "resume/verified.json", optional=True)
+    if resume_verified is None or resume_verified_raw is None:
+        raise _fail("Selected development attempt is failed-confirmed without a verified successful resume")
+    resume_attempt = _attempt(resume_verified.get("attempt"), "verified resume attempt")
+    if expected_resume_attempt is not None and resume_attempt != expected_resume_attempt:
+        raise _fail("Verified resume attempt differs from the pinned offline proof")
+    resume_receipt_path, resume_terminal_path = _resume_paths(resume_attempt)
+    resume_receipt, resume_receipt_raw = _control_json(control, resume_receipt_path)
+    resume_terminal, resume_terminal_raw = _control_json(control, resume_terminal_path)
+    if (resume_receipt != resume_terminal or resume_verified != resume_terminal
+            or resume_receipt_raw != resume_terminal_raw
+            or resume_verified_raw != resume_terminal_raw):
+        raise _fail("Verified resume receipt/terminal/pointer are not the same successful record")
+    if (resume_terminal.get("schema") != OPERATION_SCHEMA
+            or resume_terminal.get("phase") != "resume"
+            or resume_terminal.get("state") != "succeeded"
+            or resume_terminal.get("attempt") != resume_attempt
+            or resume_terminal.get("compose_project") != control.project
+            or resume_terminal.get("control_volume") != control.volume
+            or resume_terminal.get("config_sha256") != config_sha256):
+        raise _fail("Verified resume terminal identity/config differs from the selected group")
+    resume_inputs = resume_terminal.get("inputs")
+    if (not isinstance(resume_inputs, Mapping)
+            or resume_inputs.get("attempt") != development_attempt
+            or resume_inputs.get("config_sha256") != config_sha256
+            or resume_inputs.get("source_root") != selected_source
+            or resume_inputs.get("image_id") != image_id
+            or (resume_inputs.get("source_worktree_id") is not None
+                and resume_inputs.get("source_worktree_id") != worktree_id)):
+        raise _fail("Verified resume inputs differ from the selected development attempt")
+    resume_backend_id = _container_id(resume_terminal.get("backend_container"), "verified resume backend")
+    resume_frontend_id = _container_id(resume_terminal.get("frontend_container"), "verified resume frontend")
+    if (development_terminal.get("backend_container") is not None
+            and development_terminal.get("backend_container") != resume_backend_id):
+        raise _fail("Verified resume backend container differs from the development receipt")
+    if (development_terminal.get("frontend_container") is not None
+            and development_terminal.get("frontend_container") != resume_frontend_id):
+        raise _fail("Verified resume frontend container differs from the development receipt")
+    resume_state_root = resume_terminal.get("state_root")
+    if (not isinstance(resume_state_root, str) or not resume_state_root
+            or (development_terminal.get("state_root") is not None
+                and development_terminal.get("state_root") != resume_state_root)):
+        raise _fail("Verified resume state root differs from the development receipt")
+    resume_backend_volumes = resume_terminal.get("backend_volumes")
+    resume_frontend_volume = resume_terminal.get("frontend_volume")
+    if (not isinstance(resume_backend_volumes, Mapping) or not resume_backend_volumes
+            or not isinstance(resume_frontend_volume, str) or not resume_frontend_volume
+            or (development_terminal.get("backend_volumes") is not None
+                and development_terminal.get("backend_volumes") != resume_backend_volumes)
+            or (development_terminal.get("frontend_volume") is not None
+                and development_terminal.get("frontend_volume") != resume_frontend_volume)):
+        raise _fail("Verified resume volume pins differ from the development receipt")
+    resume_pins = {
+        "resume/verified.json": _sha256(resume_verified_raw),
+        resume_receipt_path: _sha256(resume_receipt_raw),
+        resume_terminal_path: _sha256(resume_terminal_raw),
+    }
+    effective_development = {
+        **development_terminal,
+        "config_sha256": config_sha256,
+        "backend_container": resume_backend_id,
+        "frontend_container": resume_frontend_id,
+        "backend_volumes": dict(resume_backend_volumes),
+        "frontend_volume": resume_frontend_volume,
+        "state_root": resume_state_root,
+    }
+    return resume_attempt, effective_development, resume_pins
+
+
+def _load_authenticated_development(
+    control,
+    *,
+    development_attempt: str,
+    selected: Path,
+    identity: Mapping[str, str],
+    config_sha256: str,
+) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, str], str | None]:
+    """Authenticate either a succeeded base development or one succeeded via verified resume."""
+    development_current, development_current_raw = _control_json(control, "development/current.json")
+    current_state = development_current.get("state")
+    if (development_current.get("attempt") != development_attempt
+            or current_state not in {"succeeded", "failed-confirmed"}
+            or development_current.get("compose_project") != control.project
+            or development_current.get("control_volume") != control.volume):
+        raise _fail("Selected development attempt is not the current successful group attempt")
+    receipt_path, terminal_path, compose_path = _development_paths(development_attempt)
+    development_receipt, development_receipt_raw = _control_json(control, receipt_path)
+    development_terminal, development_terminal_raw = _control_json(control, terminal_path)
+    document, compose_raw = _control_json(control, compose_path)
+    if (development_receipt != development_terminal or development_current != development_terminal
+            or development_receipt_raw != development_terminal_raw
+            or development_current_raw != development_terminal_raw):
+        raise _fail("Development current/receipt/terminal are not the same successful record")
+    if (development_terminal.get("schema") != OPERATION_SCHEMA
+            or development_terminal.get("phase") != "development"
+            or development_terminal.get("state") != current_state
+            or development_terminal.get("attempt") != development_attempt
+            or development_terminal.get("compose_project") != control.project
+            or development_terminal.get("control_volume") != control.volume
+            or not isinstance(document, Mapping)
+            or document.get("name") != control.project):
+        raise _fail("Retained development terminal/Compose identity differs")
+    if _sha256(canonical(document)) != config_sha256:
+        raise _fail("Selected Compose configuration digest differs from the successful attempt")
+    inputs = development_terminal.get("inputs")
+    if (not isinstance(inputs, Mapping) or inputs.get("source_root") != str(selected)
+            or inputs.get("source_worktree_id") != identity.get("worktree_id")):
+        raise _fail("Selected source checkout differs from the successful attempt")
+    image_id = _image_id(inputs.get("image_id"), "development backend image")
+    pins = {
+        "development/current.json": _sha256(development_current_raw),
+        receipt_path: _sha256(development_receipt_raw),
+        terminal_path: _sha256(development_terminal_raw),
+        compose_path: _sha256(compose_raw),
+    }
+    if current_state == "succeeded":
+        if development_terminal.get("config_sha256") != config_sha256:
+            raise _fail("Selected Compose configuration digest differs from the successful attempt")
+        return development_terminal, document, image_id, pins, None
+    if (development_terminal.get("config_sha256") is not None
+            and development_terminal.get("config_sha256") != config_sha256):
+        raise _fail("Selected Compose configuration digest differs from the failed development attempt")
+    resume_attempt, effective_development, resume_pins = _load_verified_resume(
+        control,
+        development_attempt=development_attempt,
+        development_terminal=development_terminal,
+        selected_source=str(selected),
+        worktree_id=identity.get("worktree_id"),
+        config_sha256=config_sha256,
+        image_id=image_id,
+    )
+    pins.update(resume_pins)
+    return effective_development, document, image_id, pins, resume_attempt
+
+
 def _record_sha(raw: bytes | None) -> str | None:
     return None if raw is None else _sha256(raw)
 
@@ -1258,36 +1410,15 @@ def _collect_context(args) -> dict[str, Any]:
     if type(port) is not int or not 1 <= port <= 65535:
         raise _fail("Selected frontend port is invalid")
 
-    development_current, development_current_raw = _control_json(control, "development/current.json")
-    if (development_current.get("attempt") != development_attempt
-            or development_current.get("state") != "succeeded"
-            or development_current.get("compose_project") != control.project
-            or development_current.get("control_volume") != control.volume):
-        raise _fail("Selected development attempt is not the current successful group attempt")
-    receipt_path, terminal_path, compose_path = _development_paths(development_attempt)
-    development_receipt, development_receipt_raw = _control_json(control, receipt_path)
-    development_terminal, development_terminal_raw = _control_json(control, terminal_path)
-    document, compose_raw = _control_json(control, compose_path)
-    if (development_receipt != development_terminal or development_current != development_terminal
-            or development_receipt_raw != development_terminal_raw
-            or development_current_raw != development_terminal_raw):
-        raise _fail("Development current/receipt/terminal are not the same successful record")
-    if (development_terminal.get("schema") != OPERATION_SCHEMA
-            or development_terminal.get("phase") != "development"
-            or development_terminal.get("state") != "succeeded"
-            or development_terminal.get("attempt") != development_attempt
-            or development_terminal.get("compose_project") != control.project
-            or development_terminal.get("control_volume") != control.volume
-            or not isinstance(document, Mapping)
-            or document.get("name") != control.project):
-        raise _fail("Retained development terminal/Compose identity differs")
-    if _sha256(canonical(document)) != config_sha256 or development_terminal.get("config_sha256") != config_sha256:
-        raise _fail("Selected Compose configuration digest differs from the successful attempt")
-    inputs = development_terminal.get("inputs")
-    if (not isinstance(inputs, Mapping) or inputs.get("source_root") != str(selected)
-            or inputs.get("source_worktree_id") != identity.get("worktree_id")):
-        raise _fail("Selected source checkout differs from the successful attempt")
-    image_id = _image_id(inputs.get("image_id"), "development backend image")
+    development_terminal, document, image_id, development_pins, verified_resume_attempt = (
+        _load_authenticated_development(
+            control,
+            development_attempt=development_attempt,
+            selected=selected,
+            identity=identity,
+            config_sha256=config_sha256,
+        )
+    )
     if port != _document_port(document):
         raise _fail("Requested frontend port differs from the retained Compose group")
 
@@ -1324,10 +1455,7 @@ def _collect_context(args) -> dict[str, Any]:
     operation_receipt_path = original_path
     pins: dict[str, str | None] = {
         "active": _sha256(active_raw),
-        "development/current.json": _sha256(development_current_raw),
-        receipt_path: _sha256(development_receipt_raw),
-        terminal_path: _sha256(development_terminal_raw),
-        compose_path: _sha256(compose_raw),
+        **development_pins,
         original_path: _sha256(_control_raw(control, original_path)),
         phase_terminal_path: None,
         previous_phase_current: _record_sha(previous_phase_current_raw),
@@ -1399,6 +1527,8 @@ def _collect_context(args) -> dict[str, Any]:
         "allow_old_request_replay": False,
         "repair_scope": "control-lease-only",
     }
+    if verified_resume_attempt is not None:
+        plan["verified_resume_attempt"] = verified_resume_attempt
     if abrupt_proof is not None:
         plan["abrupt_stop_proof"] = abrupt_proof
     plan_sha256 = _sha256(canonical(plan))
@@ -2036,8 +2166,20 @@ def validate_recreate_resume(control, operation, expected_offline_attempt: str) 
     development = _read_selected_control(
         control, "development/attempts/" + development_attempt + "/terminal.json",
     )
-    if (persisted.get("retained_volumes") != development.get("backend_volumes")
-            or persisted.get("retained_frontend_volume") != development.get("frontend_volume")):
+    retained_source = development
+    verified_resume_attempt = proof.get("verified_resume_attempt")
+    if verified_resume_attempt is not None:
+        resume_attempt = _attempt(verified_resume_attempt, "offline proof verified resume attempt")
+        resume_terminal = _read_selected_control(
+            control, "resume/attempts/" + resume_attempt + "/terminal.json",
+        )
+        if (development.get("state") != "failed-confirmed"
+                or resume_terminal.get("state") != "succeeded"
+                or resume_terminal.get("inputs", {}).get("attempt") != development_attempt):
+            raise _fail("Recreation resume verified-resume chain differs from offline proof")
+        retained_source = resume_terminal
+    if (persisted.get("retained_volumes") != retained_source.get("backend_volumes")
+            or persisted.get("retained_frontend_volume") != retained_source.get("frontend_volume")):
         raise _fail("Recreation resume retained-volume pins differ from the prior development receipt")
     stopped_pair = proof.get("stopped_pair")
     proof_containers = stopped_pair.get("containers") if isinstance(stopped_pair, Mapping) else None
@@ -2208,15 +2350,40 @@ def _revalidate_for_recreate(control, receipt: Mapping[str, Any], previous: Mapp
     if not isinstance(previous, Mapping):
         raise _fail("Offline proof has no previous development receipt")
     previous_inputs = previous.get("inputs")
-    if (previous.get("attempt") != proof.get("development_attempt")
-            or previous.get("state") != "succeeded"
-            or not isinstance(previous_inputs, Mapping)
-            or previous_inputs.get("source_root") != proof.get("source_root")
-            or previous_inputs.get("image_id") != proof.get("image_id")
-            or previous.get("config_sha256") != config_sha256):
-        raise _fail("Offline proof previous development attempt/source/image/config differs")
-    if previous.get("backend_container") != proof["stopped_pair"]["containers"]["backend"]["id"]:
-        raise _fail("Offline proof backend ID differs from the previous development receipt")
+    verified_resume_attempt = proof.get("verified_resume_attempt")
+    effective_previous: Mapping[str, Any] = previous
+    if verified_resume_attempt is None:
+        if (previous.get("attempt") != proof.get("development_attempt")
+                or previous.get("state") != "succeeded"
+                or not isinstance(previous_inputs, Mapping)
+                or previous_inputs.get("source_root") != proof.get("source_root")
+                or previous_inputs.get("image_id") != proof.get("image_id")
+                or previous.get("config_sha256") != config_sha256):
+            raise _fail("Offline proof previous development attempt/source/image/config differs")
+        if previous.get("backend_container") != proof["stopped_pair"]["containers"]["backend"]["id"]:
+            raise _fail("Offline proof backend ID differs from the previous development receipt")
+    else:
+        resume_attempt = _attempt(verified_resume_attempt, "offline proof verified resume attempt")
+        if (previous.get("attempt") != proof.get("development_attempt")
+                or previous.get("state") != "failed-confirmed"
+                or not isinstance(previous_inputs, Mapping)
+                or previous_inputs.get("source_root") != proof.get("source_root")
+                or previous_inputs.get("image_id") != proof.get("image_id")
+                or (previous.get("config_sha256") is not None
+                    and previous.get("config_sha256") != config_sha256)):
+            raise _fail("Offline proof previous failed development attempt/source/image/config differs")
+        _, effective_previous, _ = _load_verified_resume(
+            control,
+            development_attempt=str(proof["development_attempt"]),
+            development_terminal=previous,
+            selected_source=str(proof["source_root"]),
+            worktree_id=proof.get("source_worktree_id"),
+            config_sha256=config_sha256,
+            image_id=str(proof["image_id"]),
+            expected_resume_attempt=resume_attempt,
+        )
+        if effective_previous.get("backend_container") != proof["stopped_pair"]["containers"]["backend"]["id"]:
+            raise _fail("Offline proof backend ID differs from the verified resume receipt")
 
     retained = _read_selected_control(
         control, "development/attempts/" + str(proof["development_attempt"]) + "/compose.json"
@@ -2224,10 +2391,17 @@ def _revalidate_for_recreate(control, receipt: Mapping[str, Any], previous: Mapp
     if retained != dict(document):
         raise _fail("Recreation Compose differs from the pinned development Compose")
     current = _read_selected_control(control, "development/current.json")
-    if (current.get("attempt") != proof.get("development_attempt")
-            or current.get("state") != "succeeded"
-            or current.get("config_sha256") != config_sha256):
-        raise _fail("Development current receipt changed after offline repair")
+    if verified_resume_attempt is None:
+        if (current.get("attempt") != proof.get("development_attempt")
+                or current.get("state") != "succeeded"
+                or current.get("config_sha256") != config_sha256):
+            raise _fail("Development current receipt changed after offline repair")
+    else:
+        if (current.get("attempt") != proof.get("development_attempt")
+                or current.get("state") != "failed-confirmed"
+                or (current.get("config_sha256") is not None
+                    and current.get("config_sha256") != config_sha256)):
+            raise _fail("Development current receipt changed after offline repair")
 
     process_raw = _control_raw(control, "runtime-control/runtime-service/process-tree.json")
     owner_raw = _control_raw(control, "runtime-control/runtime-services/OWNER.json")
@@ -2268,7 +2442,7 @@ def _revalidate_for_recreate(control, receipt: Mapping[str, Any], previous: Mapp
         raise _fail("Current actual stopped backend/frontend incarnation differs from offline proof")
     # Re-observe daemon state and every consumer before consuming the proof.
     live_pair, _, inventory_ids = _compose_pair(
-        document, control.identity, control, previous,
+        document, control.identity, control, effective_previous,
         state_root=state_root, ledger_volume=ledger_volume,
         helper_name=(current_operation.get("helper_name") if current_operation is not None else None),
         helper_id=(current_operation.get("helper_id") if current_operation is not None else None),

@@ -1,4 +1,5 @@
 // ── Existing sub-crate modules ────────────────────────────────────────
+pub mod circuit;
 pub mod distributed;
 pub mod fem;
 pub mod fem_afem_loop;
@@ -14,6 +15,10 @@ pub mod fem_sparse;
 pub mod hpc_runtime;
 pub mod magnetoelastic;
 pub mod multilayer;
+pub mod multilayer_mtj;
+pub mod multilayer_mtj_oersted;
+pub mod multilayer_mtj_transport;
+pub mod mtj_observables;
 pub mod newell;
 pub mod periodic;
 pub mod studies;
@@ -48,7 +53,8 @@ pub use fdm::{
 };
 pub use fdm::{
     compute_newell_kernel_spectra, compute_newell_kernel_spectra_thin_film_2d,
-    compute_periodic_newell_kernel_spectra, run_reference_exchange_demo, Abm3CheckpointHistoryV1,
+    compute_periodic_newell_kernel_spectra, run_reference_exchange_demo,
+    try_compute_periodic_newell_kernel_spectra, Abm3CheckpointHistoryV1,
     Abm3StepTelemetry, AbmHistory, AbmHistorySoA, AdaptiveAttemptDecision, AdaptiveAttemptReason,
     AdaptiveAttemptRecord, AdaptiveStepConfig, AdaptiveStepController, AdaptiveStepDecision,
     AxisBoundary, CellSize, CoupledImexArk2Stage, CoupledImexArk2Tableau, CubicAnisotropyConfig,

@@ -379,16 +379,7 @@ impl FftWorkspace {
 
         checked_workspace_budget([nx, ny, nz], [pbc_x, pbc_y, pbc_z], image_counts)?;
 
-        Ok(Self::new_with_boundary_unchecked(
-            nx,
-            ny,
-            nz,
-            dx,
-            dy,
-            dz,
-            boundary,
-            image_counts,
-        ))
+        Self::try_new_with_boundary_unchecked(nx, ny, nz, dx, dy, dz, boundary, image_counts)
     }
 
     /// Construct a workspace only when the planner-resolved workspace
@@ -438,19 +429,10 @@ impl FftWorkspace {
                 expected.estimated_bytes, resolved.estimated_bytes
             ));
         }
-        Ok(Self::new_with_boundary_unchecked(
-            nx,
-            ny,
-            nz,
-            dx,
-            dy,
-            dz,
-            boundary,
-            image_counts,
-        ))
+        Self::try_new_with_boundary_unchecked(nx, ny, nz, dx, dy, dz, boundary, image_counts)
     }
 
-    fn new_with_boundary_unchecked(
+    fn try_new_with_boundary_unchecked(
         nx: usize,
         ny: usize,
         nz: usize,
@@ -459,7 +441,7 @@ impl FftWorkspace {
         dz: f64,
         boundary: &FdmBoundaryPolicy,
         image_counts: [u32; 3],
-    ) -> Self {
+    ) -> Result<Self, String> {
         let pbc_x = matches!(boundary.x, AxisBoundary::Periodic);
         let pbc_y = matches!(boundary.y, AxisBoundary::Periodic);
         let pbc_z = matches!(boundary.z, AxisBoundary::Periodic);
@@ -472,8 +454,8 @@ impl FftWorkspace {
             dz,
             [pbc_x, pbc_y, pbc_z],
             image_counts,
-        );
-        Self::from_real_kernels(
+        )?;
+        Ok(Self::from_real_kernels(
             nx,
             ny,
             nz,
@@ -483,7 +465,7 @@ impl FftWorkspace {
             kernels,
             [pbc_x, pbc_y, pbc_z],
             image_counts,
-        )
+        ))
     }
 
     fn allocated_buffer_bytes(&self) -> u64 {
@@ -720,6 +702,21 @@ pub fn compute_periodic_newell_kernel_spectra(
     periodic: [bool; 3],
     image_counts: [u32; 3],
 ) -> DemagKernelSpectra {
+    try_compute_periodic_newell_kernel_spectra(nx, ny, nz, dx, dy, dz, periodic, image_counts)
+        .unwrap_or_else(|reason| panic!("FDM periodic FFT workspace rejected: {reason}"))
+}
+
+/// Build host periodic spectra with errors returned to the calling runtime.
+pub fn try_compute_periodic_newell_kernel_spectra(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    periodic: [bool; 3],
+    image_counts: [u32; 3],
+) -> Result<DemagKernelSpectra, String> {
     let boundary = FdmBoundaryPolicy {
         x: if periodic[0] {
             AxisBoundary::Periodic
@@ -738,7 +735,7 @@ pub fn compute_periodic_newell_kernel_spectra(
         },
     };
     let workspace =
-        FftWorkspace::new_with_boundary(nx, ny, nz, dx, dy, dz, &boundary, image_counts);
+        FftWorkspace::try_new_with_boundary(nx, ny, nz, dx, dy, dz, &boundary, image_counts)?;
     let flatten = |values| {
         flatten_full_spectrum(
             values,
@@ -749,7 +746,7 @@ pub fn compute_periodic_newell_kernel_spectra(
         )
     };
 
-    DemagKernelSpectra {
+    Ok(DemagKernelSpectra {
         px: workspace.px,
         py: workspace.py,
         pz: workspace.pz,
@@ -759,7 +756,7 @@ pub fn compute_periodic_newell_kernel_spectra(
         n_xy: flatten(&workspace.kern_xy),
         n_xz: flatten(&workspace.kern_xz),
         n_yz: flatten(&workspace.kern_yz),
-    }
+    })
 }
 
 pub fn compute_newell_kernel_spectra_thin_film_2d(
@@ -1275,7 +1272,7 @@ fn compute_periodic_newell_kernels_cached(
     dz: f64,
     periodic: [bool; 3],
     images: [u32; 3],
-) -> newell::NewellKernels {
+) -> Result<newell::NewellKernels, String> {
     let cells = [nx, ny, nz];
     if periodic == [false; 3] || periodic_newell_kernel_cache_bytes(cells, periodic).is_none() {
         return compute_periodic_newell_kernels(nx, ny, nz, dx, dy, dz, periodic, images);
@@ -1293,19 +1290,19 @@ fn compute_periodic_newell_kernels_cached(
         .and_then(|(cached_key, kernels)| (*cached_key == key).then(|| Arc::clone(kernels)));
     drop(cache);
     if let Some(kernels) = cached_kernels {
-        return clone_periodic_newell_kernels(&kernels);
+        return Ok(clone_periodic_newell_kernels(&kernels));
     }
 
     let kernels = Arc::new(compute_periodic_newell_kernels(
         nx, ny, nz, dx, dy, dz, periodic, images,
-    ));
+    )?);
     let previous = match periodic_newell_kernel_cache().lock() {
         Ok(mut cache) => cache.replace((key, Arc::clone(&kernels))),
         Err(_) => None,
     };
     drop(previous);
 
-    clone_periodic_newell_kernels(&kernels)
+    Ok(clone_periodic_newell_kernels(&kernels))
 }
 
 /// Compute PBC Newell kernels via truncated images.
@@ -1315,8 +1312,8 @@ fn compute_periodic_newell_kernels_cached(
 /// where the sum runs over `n_α ∈ {-I_α, ..., I_α}` for periodic axes
 /// and `n_α = 0` for open axes.
 ///
-/// We compute the open-boundary kernel on a large grid that covers
-/// all images, then fold contributions back.
+/// Single-layer films fold images directly into the FFT domain.
+/// The general path folds an extended open-boundary tensor.
 fn compute_periodic_newell_kernels(
     nx: usize,
     ny: usize,
@@ -1326,13 +1323,27 @@ fn compute_periodic_newell_kernels(
     dz: f64,
     periodic: [bool; 3],
     images: [u32; 3],
-) -> newell::NewellKernels {
-    if nz == 1 && !periodic[2] && periodic[0] != periodic[1] {
-        let periodic_x = periodic[0];
-        let image_count = if periodic_x { images[0] } else { images[1] };
-        return fullmag_fdm_demag::newell::compute_single_layer_mixed_newell_kernels(
-            nx, ny, [dx, dy, dz], periodic_x, image_count,
-        );
+) -> Result<newell::NewellKernels, String> {
+    if nz == 1 && !periodic[2] {
+        match (periodic[0], periodic[1]) {
+            (true, true) => {
+                return newell::try_compute_periodic_xy_newell_kernels(
+                    [nx, ny, nz],
+                    [dx, dy, dz],
+                    0.0,
+                    [images[0], images[1]],
+                )
+                .map_err(|error| error.to_string());
+            }
+            (true, false) | (false, true) => {
+                let periodic_x = periodic[0];
+                let image_count = if periodic_x { images[0] } else { images[1] };
+                return Ok(newell::compute_single_layer_mixed_newell_kernels(
+                    nx, ny, [dx, dy, dz], periodic_x, image_count,
+                ));
+            }
+            (false, false) => {}
+        }
     }
 
     let px = if periodic[0] { nx } else { 2 * nx };
@@ -1410,7 +1421,7 @@ fn compute_periodic_newell_kernels(
         }
     }
 
-    newell::NewellKernels {
+    Ok(newell::NewellKernels {
         n_xx,
         n_yy,
         n_zz,
@@ -1420,7 +1431,7 @@ fn compute_periodic_newell_kernels(
         px,
         py,
         pz,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1446,10 +1457,12 @@ mod periodic_newell_kernel_cache_tests {
         let expected_zz = 1.0 / 3.0 + image_tail / (2.0 * std::f64::consts::PI);
         let x = compute_periodic_newell_kernels(
             500, 2, 1, h, h, h, [true, false, false], [images, 0, 0],
-        );
+        )
+        .unwrap();
         let y = compute_periodic_newell_kernels(
             2, 500, 1, h, h, h, [false, true, false], [0, images, 0],
-        );
+        )
+        .unwrap();
 
         assert_eq!([x.px, x.py, x.pz], [500, 4, 2]);
         assert_eq!([y.px, y.py, y.pz], [4, 500, 2]);
@@ -1472,14 +1485,84 @@ mod periodic_newell_kernel_cache_tests {
         assert_eq!(y.n_xy[5], -y.n_xy[1997]);
     }
 
+    #[test]
+    fn one_layer_xy_periodic_images_preserve_tensor_reciprocity() {
+        let (nx, ny) = (3, 4);
+        let kernel = compute_periodic_newell_kernels(
+            nx, ny, 1, 1.0, 1.25, 0.75, [true, true, false], [2, 3, 0],
+        )
+        .unwrap();
+        assert_eq!([kernel.px, kernel.py, kernel.pz], [nx, ny, 2]);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let index = ix + nx * iy;
+                let opposite_x = (nx - ix) % nx + nx * iy;
+                let opposite_y = ix + nx * ((ny - iy) % ny);
+                for diagonal in [&kernel.n_xx, &kernel.n_yy, &kernel.n_zz] {
+                    assert_eq!(diagonal[index], diagonal[opposite_x]);
+                    assert_eq!(diagonal[index], diagonal[opposite_y]);
+                }
+                assert_eq!(kernel.n_xy[index], -kernel.n_xy[opposite_x]);
+                assert_eq!(kernel.n_xy[index], -kernel.n_xy[opposite_y]);
+            }
+        }
+    }
+
+    #[test]
+    fn one_layer_xy_periodic_images_match_uniform_film_cell_average() {
+        let kernel = compute_periodic_newell_kernels(
+            3, 5, 1, 1.0, 1.25, 0.75, [true, true, false], [2, 3, 0],
+        )
+        .unwrap();
+        // Cell-average solid angle for a centered prism with half-edges
+        // (7.5, 21.875, 0.375). Four- and eight-point Gauss rules agree to 8e-14.
+        let expected = 0.966_355_710_135_058_6;
+        let uniform: f64 = kernel.n_zz[..15].iter().sum();
+        assert!(
+            (uniform - expected).abs() < 2e-10,
+            "uniform film Nzz: got {uniform:.16e}, expected {expected:.16e}"
+        );
+    }
+
+    #[test]
+    fn one_layer_xy_periodic_images_report_unsupported_cpu_geometry() {
+        use crate::{
+            AxisBoundary, CellSize, EngineErrorCode, ExchangeLlgProblem, ExchangeLlgState,
+            FdmBoundaryPolicy, FdmDemagBoundary, GridShape, LlgConfig, MaterialParameters,
+            TimeIntegrator,
+        };
+
+        let grid = GridShape::new(3, 5, 1).unwrap();
+        let mut problem = ExchangeLlgProblem::new(
+            grid,
+            CellSize::new(1.0, 1e-200, 1e-200).unwrap(),
+            MaterialParameters::new(140e3, 3.5e-12, 0.01).unwrap(),
+            LlgConfig::new(2.211e5, TimeIntegrator::RK4).unwrap(),
+        );
+        problem.terms.demag = true;
+        problem.boundary_policy = FdmBoundaryPolicy {
+            x: AxisBoundary::Periodic,
+            y: AxisBoundary::Periodic,
+            z: AxisBoundary::Open,
+        };
+        problem.set_demag_boundary(FdmDemagBoundary::PeriodicTruncatedImages {
+            image_counts: [2, 3, 0],
+        });
+        let state = ExchangeLlgState::uniform(grid, [0.0, 0.0, 1.0]).unwrap();
+
+        let error = problem.observable_demag_field(&state).unwrap_err();
+        assert_eq!(error.code(), EngineErrorCode::InvalidInput);
+        assert!(error.to_string().contains("geometry cannot be represented in cell units"));
+    }
+
     fn cached(parameters: Parameters) -> crate::newell::NewellKernels {
         let ([nx, ny, nz], [dx, dy, dz], periodic, images) = parameters;
-        compute_periodic_newell_kernels_cached(nx, ny, nz, dx, dy, dz, periodic, images)
+        compute_periodic_newell_kernels_cached(nx, ny, nz, dx, dy, dz, periodic, images).unwrap()
     }
 
     fn uncached(parameters: Parameters) -> crate::newell::NewellKernels {
         let ([nx, ny, nz], [dx, dy, dz], periodic, images) = parameters;
-        compute_periodic_newell_kernels(nx, ny, nz, dx, dy, dz, periodic, images)
+        compute_periodic_newell_kernels(nx, ny, nz, dx, dy, dz, periodic, images).unwrap()
     }
 
     fn arrays(kernels: &crate::newell::NewellKernels) -> [&[f64]; 6] {

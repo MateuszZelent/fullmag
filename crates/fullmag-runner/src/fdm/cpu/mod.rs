@@ -1,5 +1,6 @@
 pub(crate) mod airbox_observation;
 pub(crate) mod elastodynamics_driver;
+pub(crate) mod multilayer_mtj_driver;
 pub(crate) mod multilayer_reference;
 pub(crate) mod native_hpc;
 #[cfg(feature = "fdm-native-cpu")]

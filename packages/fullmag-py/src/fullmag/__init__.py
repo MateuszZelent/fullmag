@@ -43,6 +43,15 @@ from .model import (
     AntennaSpectrumRequest,
     EquilibriumStageOutputRef,
     EquilibriumArtifactRef,
+    ExchangeBiasInterface,
+    ExternalCircuit,
+    InterfacialAnisotropy,
+    InterlayerExchangeCoupling,
+    IvSweep,
+    BiasCurrentSweep,
+    RfFrequencySweep,
+    SurfaceSelector,
+    TunnelBarrierInterface,
     AntennaSpectrumSamplingPlane,
     AntennaTargetProjection,
     ArchWaveguide,
@@ -328,6 +337,14 @@ from .model.compute_resources import (
     MemoryReservation,
 )
 from .shapes import affine, disk, rotate, scale
+from .analysis import (
+    CoreLocalEnergyResult,
+    SpatialFftModeMapResult,
+    VortexCoreStateResult,
+    compute_core_local_energy,
+    compute_spatial_fft_mode_map,
+    extract_vortex_core_state,
+)
 from .runtime import BackendTarget, Result, Simulation, load_problem_from_script
 from ._material_versions import materials
 from .meshing import (
@@ -971,6 +988,21 @@ __all__ = [
     "E_dmi",
     "E_rotated_dmi",
     "E_total",
+    "SurfaceSelector",
+    "InterlayerExchangeCoupling",
+    "ExchangeBiasInterface",
+    "InterfacialAnisotropy",
+    "TunnelBarrierInterface",
+    "ExternalCircuit",
+    "IvSweep",
+    "BiasCurrentSweep",
+    "RfFrequencySweep",
+    "CoreLocalEnergyResult",
+    "SpatialFftModeMapResult",
+    "VortexCoreStateResult",
+    "compute_core_local_energy",
+    "compute_spatial_fft_mode_map",
+    "extract_vortex_core_state",
     "mx",
     "my",
     "mz",

@@ -251,13 +251,13 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
         fdm_sys = _read("crates/fullmag-fdm-sys/src/lib.rs")
         fdm_build = _read("crates/fullmag-fdm-sys/build.rs")
 
-        self.assertIn("#define FULLMAG_FDM_ERR_UNSUPPORTED -7", fdm_header)
+        self.assertIn("#define FULLMAG_FDM_ERR_UNSUPPORTED -9", fdm_header)
         self.assertIn("#define FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 UINT32_C(1)", fdm_header)
-        self.assertIn("#define FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 (UINT64_C(1) << 2)", fdm_header)
+        self.assertIn("#define FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 (UINT64_C(1) << 3)", fdm_header)
 
-        self.assertIn("pub const FULLMAG_FDM_ERR_UNSUPPORTED: i32 = -7;", fdm_sys)
+        self.assertIn("pub const FULLMAG_FDM_ERR_UNSUPPORTED: i32 = -9;", fdm_sys)
         self.assertIn("pub const FULLMAG_FDM_ELASTODYNAMICS_ABI_V1: u32 = 1;", fdm_sys)
-        self.assertIn("pub const FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1: u64 = 1_u64 << 2;", fdm_sys)
+        self.assertIn("pub const FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1: u64 = 1_u64 << 3;", fdm_sys)
 
         expected_enums = [
             "fullmag_fdm_mech_mode",
