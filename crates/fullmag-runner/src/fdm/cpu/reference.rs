@@ -2045,8 +2045,12 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
     let mut scalar_schedules = collect_scalar_schedules(outputs)?;
     let mut field_schedules = collect_field_schedules(outputs)?;
     if spin_transport.is_some() {
+        let origin = plan.time_stage.start_time_s;
         for schedule in scalar_schedules.iter_mut().chain(field_schedules.iter_mut()) {
-            schedule.next_time = plan.time_stage.start_time_s;
+            schedule.next_time = origin;
+        }
+        if origin != 0.0 && !field_schedules.is_empty() {
+            artifacts.set_field_schedule_origin(origin)?;
         }
     }
     let mut time_events = crate::time_events::build_resolved_stage_event_schedule_with_origin(

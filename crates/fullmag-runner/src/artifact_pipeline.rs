@@ -299,6 +299,7 @@ fn adaptive_attempt_reason_name(reason: AdaptiveAttemptReason) -> &'static str {
 }
 
 enum ArtifactJob {
+    FieldScheduleOrigin(f64),
     TerminalHistory(serde_json::Value),
     ScalarRow(StepStats),
     #[cfg_attr(
@@ -307,11 +308,13 @@ enum ArtifactJob {
     )]
     StageAutosaveScalarRow(StepStats),
     FieldSnapshot {
+        schedule_time_s: f64,
         snapshot: FieldSnapshot,
         provenance: ExecutionProvenance,
     },
     #[cfg(feature = "cuda")]
     NativeFieldSnapshot {
+        schedule_time_s: f64,
         snapshot: NativeFdmFieldSnapshot,
         provenance: ExecutionProvenance,
     },
@@ -349,6 +352,7 @@ enum ArtifactJob {
 impl ArtifactJob {
     fn estimated_bytes(&self) -> u64 {
         match self {
+            ArtifactJob::FieldScheduleOrigin(_) => std::mem::size_of::<f64>() as u64,
             ArtifactJob::TerminalHistory(value) => value.to_string().len() as u64,
             ArtifactJob::ScalarRow(_) | ArtifactJob::StageAutosaveScalarRow(_) => {
                 std::mem::size_of::<StepStats>() as u64
@@ -1221,12 +1225,17 @@ impl StageAutosaveRuntime {
         Ok(())
     }
 
-    fn append_field(&mut self, snapshot: &FieldSnapshot) -> Result<(), String> {
+    fn append_field(
+        &mut self,
+        snapshot: &FieldSnapshot,
+        schedule_time_s: f64,
+    ) -> Result<(), String> {
         self.append_field_values(
             &snapshot.name,
             snapshot.step,
             snapshot.time,
             snapshot.solver_dt,
+            schedule_time_s,
             &snapshot.values,
         )
     }
@@ -1245,6 +1254,7 @@ impl StageAutosaveRuntime {
         step: u64,
         time: f64,
         solver_dt: f64,
+        schedule_time_s: f64,
         values: &[f64],
     ) -> Result<(), String> {
         let Some(cadence) = self.fields.get_mut(name) else {
@@ -1253,7 +1263,8 @@ impl StageAutosaveRuntime {
         let due = if cadence.every_steps.is_some() {
             true
         } else if let Some(every_seconds) = cadence.every_seconds {
-            let due_through = time + crate::schedules::autosave_time_tolerance(every_seconds);
+            let due_through =
+                schedule_time_s + crate::schedules::autosave_time_tolerance(every_seconds);
             if due_through < cadence.next_time_s {
                 false
             } else {
@@ -1628,13 +1639,31 @@ impl ArtifactRecorder {
         self.pipeline.is_some()
     }
 
+    /// Queue the same first deadline that the producer sets before emitting any fields.
+    pub(crate) fn set_field_schedule_origin(&self, origin_s: f64) -> Result<(), RunError> {
+        if let Some(pipeline) = self.pipeline.as_ref() {
+            pipeline.push(ArtifactJob::FieldScheduleOrigin(origin_s))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn record_field_snapshot(
         &mut self,
+        snapshot: FieldSnapshot,
+    ) -> Result<ArtifactEnqueueMetrics, RunError> {
+        self.record_field_snapshot_at_schedule_time(snapshot.time, snapshot)
+    }
+
+    /// The producer may use a stage-local output clock and publish an absolute timestamp.
+    pub(crate) fn record_field_snapshot_at_schedule_time(
+        &mut self,
+        schedule_time_s: f64,
         snapshot: FieldSnapshot,
     ) -> Result<ArtifactEnqueueMetrics, RunError> {
         let mut metrics = ArtifactEnqueueMetrics::default();
         if let Some(pipeline) = self.pipeline.as_ref() {
             metrics = pipeline.push(ArtifactJob::FieldSnapshot {
+                schedule_time_s,
                 snapshot,
                 provenance: self.provenance.clone(),
             })?;
@@ -1657,6 +1686,7 @@ impl ArtifactRecorder {
     #[cfg(feature = "cuda")]
     pub(crate) fn record_native_field_snapshot(
         &mut self,
+        schedule_time_s: f64,
         snapshot: NativeFdmFieldSnapshot,
     ) -> Result<ArtifactEnqueueMetrics, RunError> {
         let Some(pipeline) = self.pipeline.as_ref() else {
@@ -1666,6 +1696,7 @@ impl ArtifactRecorder {
             });
         };
         let metrics = pipeline.push(ArtifactJob::NativeFieldSnapshot {
+            schedule_time_s,
             snapshot,
             provenance: self.provenance.clone(),
         })?;
@@ -2315,6 +2346,13 @@ fn writer_loop(
             Ordering::Relaxed,
         );
         match job {
+            ArtifactJob::FieldScheduleOrigin(origin_s) => {
+                if let Some(runtime) = stage_autosave.as_mut() {
+                    for cadence in runtime.fields.values_mut() {
+                        cadence.next_time_s = origin_s;
+                    }
+                }
+            }
             ArtifactJob::TerminalHistory(mut value) => {
                 if value.get("kind").and_then(serde_json::Value::as_str) == Some("cause") {
                     let ordinal = match value.get("collection").and_then(serde_json::Value::as_str) {
@@ -2411,6 +2449,7 @@ fn writer_loop(
                 );
             }
             ArtifactJob::FieldSnapshot {
+                schedule_time_s,
                 snapshot,
                 provenance,
             } => {
@@ -2503,7 +2542,7 @@ fn writer_loop(
                 }
                 if let Some(runtime) = stage_autosave.as_mut() {
                     match field_storage {
-                        FieldArtifactStorage::Json => runtime.append_field(&snapshot)?,
+                        FieldArtifactStorage::Json => runtime.append_field(&snapshot, schedule_time_s)?,
                         FieldArtifactStorage::Zarr => {
                             #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
                             if let Some(writer) = zarr_writers.get(&snapshot.name) {
@@ -2513,6 +2552,7 @@ fn writer_loop(
                                     snapshot.step,
                                     snapshot.time,
                                     snapshot.solver_dt,
+                                    schedule_time_s,
                                     &values,
                                 )?;
                             }
@@ -2529,6 +2569,7 @@ fn writer_loop(
             }
             #[cfg(feature = "cuda")]
             ArtifactJob::NativeFieldSnapshot {
+                schedule_time_s,
                 mut snapshot,
                 provenance,
             } => {
@@ -2563,6 +2604,7 @@ fn writer_loop(
                         snapshot.step,
                         snapshot.time,
                         snapshot.solver_dt,
+                        schedule_time_s,
                         &values,
                     )?;
                 }
@@ -2641,6 +2683,7 @@ fn writer_loop(
                         snapshot.step,
                         snapshot.time,
                         snapshot.solver_dt,
+                        snapshot.time,
                         &values,
                     )?;
                 }
@@ -3060,6 +3103,7 @@ mod tests {
     #[test]
     fn flat_field_snapshot_estimate_counts_each_stored_scalar_once() {
         let job = ArtifactJob::FieldSnapshot {
+            schedule_time_s: 0.0,
             snapshot: FieldSnapshot::new(
                 "spin_current_tensor",
                 0,
@@ -3810,6 +3854,7 @@ mod tests {
                     )
                     .expect("valid snapshot");
                     tx.send(ArtifactJob::FieldSnapshot {
+                        schedule_time_s: snapshot.time,
                         snapshot,
                         provenance: ExecutionProvenance::default(),
                     })
@@ -4031,12 +4076,8 @@ mod tests {
         fs::remove_dir_all(output_dir).expect("remove exact physics fixture");
     }
 
-    #[test]
-    fn field_autosave_preserves_snapshots_admitted_by_the_output_clock() {
-        let output = tempfile::tempdir().expect("temporary field autosave");
-        let period = 10e-12;
-        let tolerance = crate::schedules::OUTPUT_TIME_TOLERANCE;
-        let config = StageAutosavePipelineConfig {
+    fn physical_field_autosave_config(period: f64) -> StageAutosavePipelineConfig {
+        StageAutosavePipelineConfig {
             stage_id: "run".into(),
             policy: fullmag_ir::StageAutosaveIR {
                 kind: "stage_autosave".into(),
@@ -4052,8 +4093,16 @@ mod tests {
                     every_steps: None,
                 }],
             },
-        };
-        let mut runtime = StageAutosaveRuntime::new(output.path(), config).expect("start autosave");
+        }
+    }
+
+    #[test]
+    fn field_autosave_preserves_snapshots_admitted_by_the_output_clock() {
+        let output = tempfile::tempdir().expect("temporary field autosave");
+        let period = 10e-12;
+        let tolerance = crate::schedules::OUTPUT_TIME_TOLERANCE;
+        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
+            .expect("start autosave");
         let dt = 0.4e-12;
         let early = period - 2.0 * tolerance;
         let admitted = period - 0.5 * tolerance;
@@ -4067,7 +4116,7 @@ mod tests {
             (50, 2.0 * period),
         ] {
             runtime
-                .append_field_values("m", step, time, dt, &[0.0, 0.0, 1.0])
+                .append_field_values("m", step, time, dt, time, &[0.0, 0.0, 1.0])
                 .expect("record field snapshot");
         }
         runtime.finish().expect("finish field autosave");
@@ -4083,6 +4132,77 @@ mod tests {
         assert_eq!(times.len(), 3);
         for (actual, expected) in times.iter().zip([dt, admitted, 2.0 * period]) {
             assert!((actual - expected).abs() <= period * 1e-14);
+        }
+    }
+
+    #[test]
+    fn field_autosave_filters_on_the_producer_clock_and_publishes_physical_time() {
+        let period = 10e-12;
+        let tolerance = crate::schedules::OUTPUT_TIME_TOLERANCE;
+        let origin = period - 0.75 * tolerance;
+        let early = period - 2.0 * tolerance;
+        let due = period - 0.5 * tolerance;
+        for (storage, absolute_schedule) in [
+            (FieldArtifactStorage::Json, false),
+            (FieldArtifactStorage::Zarr, false),
+            (FieldArtifactStorage::Json, true),
+            (FieldArtifactStorage::Zarr, true),
+        ] {
+            let output = tempfile::tempdir().expect("temporary field output");
+            let recording = tempfile::tempdir().expect("temporary stage recording");
+            let context = FieldArtifactContext {
+                problem_name: "offset-field-clock".into(),
+                ir_version: "v0".into(),
+                source_hash: None,
+                execution_mode: fullmag_ir::ExecutionMode::Strict,
+                layout: serde_json::json!({"kind": "fdm", "grid_cells": [1, 1, 1]}),
+                magnetization_field_semantics: Ok(None),
+                execution_resolution: None,
+            };
+            let mut pipeline = ArtifactPipeline::start_with_stage_autosave_roots_and_identity_and_field_storage(
+                output.path().into(),
+                recording.path().into(),
+                context,
+                2,
+                Some(physical_field_autosave_config(period)),
+                None,
+                Some("run".into()),
+                storage,
+            )
+            .expect("start field writer");
+            let mut recorder =
+                ArtifactRecorder::streaming(ExecutionProvenance::default(), pipeline.sender());
+            if absolute_schedule {
+                recorder.set_field_schedule_origin(origin).expect("initialize field schedule");
+            }
+            for (step, local) in [(0, 0.0), (24, early), (25, due), (50, 2.0 * period)] {
+                let snapshot = FieldSnapshot::new(
+                    "m", step, origin + local, 0.4e-12, 3, "xyz", "sample", "full",
+                    step + 1, vec![0.0, 0.0, 1.0],
+                )
+                .expect("valid field");
+                if absolute_schedule {
+                    recorder.record_field_snapshot(snapshot)
+                } else {
+                    recorder.record_field_snapshot_at_schedule_time(local, snapshot)
+                }
+                .expect("enqueue field");
+            }
+            drop(recorder);
+            pipeline.finish().expect("drain field writer");
+            let index = fs::read_to_string(recording.path().join("state.zarr/continuous/index.jsonl"))
+                .expect("read stage coordinates");
+            let times: Vec<_> = index
+                .lines()
+                .map(|line| {
+                    let row: serde_json::Value = serde_json::from_str(line).expect("decode index row");
+                    row["coordinate"]["time_s"].as_f64().expect("physical time")
+                })
+                .collect();
+            assert_eq!(times.len(), 3);
+            for (time, local) in times.iter().zip([0.0, due, 2.0 * period]) {
+                assert!((*time - (origin + local)).abs() < 1e-25);
+            }
         }
     }
 
