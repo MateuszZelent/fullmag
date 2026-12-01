@@ -51,6 +51,7 @@ export interface Viewport3DLiveFemDomainRefreshers {
   domainManifest: () => void;
   domainMeta: () => void;
   magneticPartFields: () => void;
+  mechanicalWarpField?: () => void;
   targetQuantityFields: () => void;
   topology: () => void;
 }
@@ -60,6 +61,7 @@ export function refreshViewport3DLiveFemDomainResources({
   domainManifest,
   domainMeta,
   magneticPartFields,
+  mechanicalWarpField,
   targetQuantityFields,
   topology,
 }: Viewport3DLiveFemDomainRefreshers): void {
@@ -67,6 +69,7 @@ export function refreshViewport3DLiveFemDomainResources({
   domainManifest();
   topology();
   magneticPartFields();
+  mechanicalWarpField?.();
   targetQuantityFields();
   airboxFieldVectors();
 }

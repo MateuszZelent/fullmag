@@ -1222,34 +1222,45 @@ struct FdmPreparationEvidence<'a> {
 }
 
 impl<'a> FdmPreparationEvidence<'a> {
+    fn from_single_grid_plan(
+        fdm: &'a fullmag_ir::FdmPlanIR,
+        mode: &str,
+    ) -> Result<Self, PreparationPlanError> {
+        let certificate = fdm.grid_certificate.as_ref().ok_or_else(|| {
+            PreparationPlanError::Contract(
+                "FDM execution plan is missing its grid certificate".into(),
+            )
+        })?;
+        certificate
+            .validate_against_masks(fdm.active_mask.as_deref(), &fdm.region_mask)
+            .map_err(|error| {
+                PreparationPlanError::Contract(format!(
+                    "FDM grid certificate does not match the resolved plan: {error}"
+                ))
+            })?;
+        let marker_ids = collect_active_region_marker_ids(
+            fdm.region_mask.as_slice(),
+            fdm.active_mask.as_deref(),
+        )?;
+        Self::new(
+            certificate,
+            marker_ids,
+            fdm.region_mask.as_slice(),
+            fdm.active_mask.as_deref(),
+            mode,
+        )
+    }
+
     fn from_execution_plan(
         execution_plan: &'a ExecutionPlanIR,
     ) -> Result<Self, PreparationPlanError> {
         match &execution_plan.backend_plan {
-            BackendPlanIR::Fdm(fdm) => {
-                let certificate = fdm.grid_certificate.as_ref().ok_or_else(|| {
-                    PreparationPlanError::Contract(
-                        "FDM execution plan is missing its grid certificate".into(),
-                    )
-                })?;
-                certificate
-                    .validate_against_masks(fdm.active_mask.as_deref(), &fdm.region_mask)
-                    .map_err(|error| {
-                        PreparationPlanError::Contract(format!(
-                            "FDM grid certificate does not match the resolved plan: {error}"
-                        ))
-                    })?;
-                let marker_ids = collect_active_region_marker_ids(
-                    fdm.region_mask.as_slice(),
-                    fdm.active_mask.as_deref(),
-                )?;
-                Self::new(
-                    certificate,
-                    marker_ids,
-                    fdm.region_mask.as_slice(),
-                    fdm.active_mask.as_deref(),
-                    "single_grid",
-                )
+            BackendPlanIR::Fdm(fdm) => Self::from_single_grid_plan(fdm, "single_grid"),
+            BackendPlanIR::FdmEigen(eigen) => {
+                Self::from_single_grid_plan(&eigen.fdm_base, "fdm_eigen")
+            }
+            BackendPlanIR::FdmFrequencyResponse(response) => {
+                Self::from_single_grid_plan(&response.fdm_base, "fdm_frequency_response")
             }
             BackendPlanIR::FdmMultilayer(multilayer) => {
                 let certificate = multilayer.grid_certificate.as_ref().ok_or_else(|| {
@@ -1304,12 +1315,6 @@ impl<'a> FdmPreparationEvidence<'a> {
                     None,
                     &multilayer.mode,
                 )
-            }
-            BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
-                Err(PreparationPlanError::Contract(
-                    "UnsupportedCapability(\"fdm_coupled_spectral_pending_task14\"): coupled FDM eigenmodes/frequency_response preparation is pending Task 14"
-                        .into(),
-                ))
             }
             _ => Err(PreparationPlanError::Contract(
                 "preparation materialization currently supports FDM execution plans only; FEM requires native space evidence".into(),
@@ -2942,6 +2947,116 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("missing its grid certificate"));
+    }
+
+    #[test]
+    fn fdm_materialization_accepts_fdm_eigen_and_frequency_response_plans() {
+        let base_plan = fdm_execution_plan_fixture();
+        let fullmag_ir::BackendPlanIR::Fdm(fdm_base) = base_plan.backend_plan else {
+            panic!("expected single-grid FDM fixture");
+        };
+
+        let eigen_plan = fullmag_ir::ExecutionPlanIR {
+            common: base_plan.common.clone(),
+            backend_plan: fullmag_ir::BackendPlanIR::FdmEigen(fullmag_ir::FdmEigenPlanIR {
+                fdm_base: fdm_base.clone(),
+                elastodynamics: None,
+                operator: fullmag_ir::EigenOperatorConfigIR {
+                    kind: fullmag_ir::EigenOperatorIR::LinearizedLlg,
+                    include_demag: false,
+                },
+                count: 4,
+                target: fullmag_ir::EigenTargetIR::Lowest,
+                equilibrium: fullmag_ir::EquilibriumSourceIR::Provided,
+                equilibrium_mechanics: None,
+                k_sampling: None,
+                normalization: fullmag_ir::EigenNormalizationIR::UnitL2,
+                damping_policy: fullmag_ir::EigenDampingPolicyIR::Ignore,
+                mechanical_damping_policy: None,
+                spin_wave_bc: fullmag_ir::SpinWaveBoundaryConditionIR::default(),
+            }),
+            output_plan: base_plan.output_plan.clone(),
+            provenance: base_plan.provenance.clone(),
+        };
+        let eigen_materialized = PreparationMaterialization::from_fdm_execution_plan(
+            fingerprint('a'),
+            7,
+            fullmag_ir::BackendTarget::Auto,
+            &eigen_plan,
+            fingerprint('b'),
+            fingerprint('c'),
+        )
+        .expect("executable FdmEigen plan should materialize FDM preparation evidence");
+        assert_eq!(eigen_materialized.plan.resolved_backend, BackendTarget::Fdm);
+        assert!(eigen_materialized
+            .certificates
+            .iter()
+            .all(|certificate| certificate.validate_for(&eigen_materialized.plan).is_ok()));
+
+        let fr_plan = fullmag_ir::ExecutionPlanIR {
+            common: base_plan.common.clone(),
+            backend_plan: fullmag_ir::BackendPlanIR::FdmFrequencyResponse(
+                fullmag_ir::FdmFrequencyResponsePlanIR {
+                    fdm_base: fdm_base.clone(),
+                    elastodynamics: None,
+                    operator: fullmag_ir::EigenOperatorConfigIR {
+                        kind: fullmag_ir::EigenOperatorIR::LinearizedLlg,
+                        include_demag: false,
+                    },
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::Provided,
+                    equilibrium_mechanics: None,
+                    k_sampling: None,
+                    normalization: fullmag_ir::FrequencyResponseNormalizationIR::UnitL2,
+                    damping_policy: fullmag_ir::EigenDampingPolicyIR::Include,
+                    mechanical_damping_policy: None,
+                    spin_wave_bc: fullmag_ir::SpinWaveBoundaryConditionIR::default(),
+                    excitation: fullmag_ir::FrequencyExcitationIR {
+                        field_au_per_m: [1.0, 0.0, 0.0],
+                        phase_rad: 0.0,
+                    },
+                    acoustic_drives: Vec::new(),
+                    frequencies_hz: fullmag_ir::FrequencySweepIR {
+                        values_hz: vec![5.0e9],
+                    },
+                    solver_policy: None,
+                },
+            ),
+            output_plan: base_plan.output_plan.clone(),
+            provenance: base_plan.provenance.clone(),
+        };
+        let fr_materialized = PreparationMaterialization::from_fdm_execution_plan(
+            fingerprint('a'),
+            7,
+            fullmag_ir::BackendTarget::Auto,
+            &fr_plan,
+            fingerprint('b'),
+            fingerprint('c'),
+        )
+        .expect("executable FdmFrequencyResponse plan should materialize FDM preparation evidence");
+        assert_eq!(fr_materialized.plan.resolved_backend, BackendTarget::Fdm);
+        assert!(fr_materialized
+            .certificates
+            .iter()
+            .all(|certificate| certificate.validate_for(&fr_materialized.plan).is_ok()));
+        assert_ne!(
+            eigen_materialized.plan.mesh.output_fingerprint,
+            fr_materialized.plan.mesh.output_fingerprint
+        );
+
+        let mut missing_cert_eigen = eigen_plan;
+        if let fullmag_ir::BackendPlanIR::FdmEigen(plan) = &mut missing_cert_eigen.backend_plan {
+            plan.fdm_base.grid_certificate = None;
+        }
+        let missing_err = PreparationMaterialization::from_fdm_execution_plan(
+            fingerprint('a'),
+            7,
+            fullmag_ir::BackendTarget::Auto,
+            &missing_cert_eigen,
+            fingerprint('b'),
+            fingerprint('c'),
+        )
+        .unwrap_err();
+        assert!(missing_err.to_string().contains("missing its grid certificate"));
     }
 
     #[test]

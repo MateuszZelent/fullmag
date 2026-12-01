@@ -347,11 +347,14 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
         self.assertNotIn("2_000_000", virieux_fn)
         self.assertNotIn("RollerSymmetry", virieux_fn)
 
-        # Important #3: preparation.rs explicitly rejects FdmEigen/FdmFrequencyResponse with pending_task14
+        # Task 14 / PR review fix: preparation.rs materializes FdmEigen & FdmFrequencyResponse from fdm_base
         prep_rs = read_text("crates/fullmag-plan/src/preparation.rs")
         prep_fn = prep_rs.split("impl<'a> FdmPreparationEvidence<'a>")[1].split("fn new(")[0]
-        self.assertIn("BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_)", prep_fn)
-        self.assertIn("fdm_coupled_spectral_pending_task14", prep_fn)
+        self.assertIn("BackendPlanIR::FdmEigen(eigen)", prep_fn)
+        self.assertIn("BackendPlanIR::FdmFrequencyResponse(response)", prep_fn)
+        self.assertIn("Self::from_single_grid_plan(&eigen.fdm_base", prep_fn)
+        self.assertIn("Self::from_single_grid_plan(&response.fdm_base", prep_fn)
+        self.assertNotIn("fdm_coupled_spectral_pending_task14", prep_fn)
 
         # Important #4: lattice_torque_density must be +(m x grad_m e_ani), NOT -(m x grad_m e_ani)
         torque_fn = mech_rs.split("fn lattice_torque_density(")[1].split("fn rotational_hessian(")[0]
