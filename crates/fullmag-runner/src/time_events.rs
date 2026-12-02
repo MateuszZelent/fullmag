@@ -194,23 +194,66 @@ pub(crate) fn extend_absolute_time_expression_events(
 pub(crate) fn build_native_fem_stage_event_schedule(
     drives: &[RegionalFieldDriveIR],
     solved_bases: &[ResolvedSolvedAntennaDriveBasisIR],
-    stage_start_s: f64,
-    stage_end_s: f64,
+    stage: &TimeStageContextIR,
+    duration_s: f64,
     outputs: &[OutputIR],
-    tolerance_s: f64,
     physical_time_events_required: bool,
 ) -> Option<TimeEventSchedule> {
     physical_time_events_required.then(|| {
         build_resolved_stage_event_schedule_with_origin(
             drives,
             solved_bases,
-            stage_start_s,
-            stage_start_s,
-            stage_end_s,
+            stage.start_time_s,
+            stage.waveform_origin_time_s(),
+            stage.start_time_s + duration_s,
             outputs,
-            tolerance_s,
+            0.0,
         )
     })
+}
+
+/// Select the duration of a real native step ending at or before the next physical event.
+/// The native adaptive controller rejects attempts outside its configured timestep bounds.
+#[cfg(any(feature = "fem-gpu", feature = "fem-native", test))]
+pub(crate) fn native_fem_physical_event_dt(
+    current_s: f64,
+    proposed_dt_s: f64,
+    events: &[f64],
+    adaptive_bounds: Option<(f64, f64)>,
+) -> Result<f64, String> {
+    let next_index = events.partition_point(|&time| time <= current_s);
+    let Some(&next_s) = events.get(next_index) else {
+        return Ok(proposed_dt_s);
+    };
+    let remaining_s = next_s - current_s;
+    let mut dt = if current_s + proposed_dt_s > next_s {
+        remaining_s
+    } else {
+        proposed_dt_s
+    };
+    if let Some((dt_min, dt_max)) = adaptive_bounds {
+        let candidate_end = current_s + dt;
+        if candidate_end < next_s && next_s - candidate_end < dt_min {
+            // Avoid leaving a remainder that the controller cannot integrate.
+            // If two legal steps do not fit, attempt the event in one step.
+            let half = 0.5 * remaining_s;
+            dt = if half >= dt_min { half } else { remaining_s };
+        }
+        let bounded = dt.clamp(dt_min, dt_max);
+        if bounded != dt && current_s + bounded != next_s {
+            return Err(format!(
+                "native FEM cannot reach physical event {next_s:e} s from {current_s:e} s within adaptive timestep bounds [{dt_min:e}, {dt_max:e}] s"
+            ));
+        }
+        dt = bounded;
+    }
+    let end_s = current_s + dt;
+    if end_s <= current_s || end_s > next_s {
+        return Err(format!(
+            "native FEM cannot advance from {current_s:e} s toward physical event {next_s:e} s with dt {dt:e} s"
+        ));
+    }
+    Ok(dt)
 }
 
 pub(crate) fn resolved_stage_drive_discontinuities_with_origin(
@@ -581,13 +624,39 @@ mod tests {
         let schedule = build_native_fem_stage_event_schedule(
             &[],
             &[],
-            0.0,
+            &TimeStageContextIR::default(),
             1.0,
             &outputs,
-            crate::schedules::OUTPUT_TIME_TOLERANCE,
             false,
         );
         assert!(schedule.is_none());
+    }
+
+    #[test]
+    fn native_fem_events_use_run_start_for_outputs_and_waveform_origin_for_drives() {
+        let stage = TimeStageContextIR {
+            start_time_s: 10.0,
+            waveform_origin_time_s: Some(9.25),
+            ..Default::default()
+        };
+        let drives = [pulse(
+            FieldTimeOriginIR::StageLocal,
+            DriveActivationIR::AllTimeEvolution {},
+        )];
+        let outputs = [OutputIR::Scalar {
+            name: "my".into(),
+            every_seconds: 0.75,
+        }];
+        let schedule = build_native_fem_stage_event_schedule(
+            &drives,
+            &[],
+            &stage,
+            2.0,
+            &outputs,
+            true,
+        )
+        .expect("native FEM Run has a physical event schedule");
+        assert_eq!(schedule.times_s, [10.0, 10.25, 10.75, 11.25, 11.5, 12.0]);
     }
 
     #[test]
@@ -600,10 +669,9 @@ mod tests {
         let schedule = build_native_fem_stage_event_schedule(
             &[],
             &[],
-            0.0,
+            &TimeStageContextIR::default(),
             f64::INFINITY,
             &outputs,
-            crate::schedules::OUTPUT_TIME_TOLERANCE,
             true,
         )
         .expect("LLG relaxation keeps a finite event schedule");

@@ -1,5 +1,7 @@
 //! Bounded, unit-aware time-domain spin-wave response analysis.
 
+use std::collections::BTreeSet;
+
 use fullmag_ir::{
     BackendPlanIR, ExecutionPlanIR, FieldSpatialProfileIR, FieldTargetIR, FieldTimeOriginIR,
     ProblemIR,
@@ -8,7 +10,7 @@ use num_complex::Complex64;
 use rustfft::FftPlanner;
 use serde::{Deserialize, Serialize};
 
-use crate::types::{AuxiliaryArtifact, ExecutedRun, RunError};
+use crate::types::{AuxiliaryArtifact, ExecutedRun, RunError, RunStatus, StepStats};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpectrumPeak {
@@ -252,6 +254,7 @@ pub(crate) fn append_requested_spin_wave_artifacts(
     problem: &ProblemIR,
     plan: &ExecutionPlanIR,
     executed: &mut ExecutedRun,
+    duration_s: f64,
 ) -> Result<(), RunError> {
     let Some(request) = problem
         .problem_meta
@@ -260,7 +263,9 @@ pub(crate) fn append_requested_spin_wave_artifacts(
     else {
         return Ok(());
     };
-    if request.get("analysis").and_then(serde_json::Value::as_str) != Some("gamma") {
+    if request.get("analysis").and_then(serde_json::Value::as_str) != Some("gamma")
+        || executed.result.status != RunStatus::Completed
+    {
         return Ok(());
     }
     let has_active_antenna = match &plan.backend_plan {
@@ -287,18 +292,18 @@ pub(crate) fn append_requested_spin_wave_artifacts(
         value => return Err(run_error(format!("unsupported Γ response_component '{value}'; expected my or mz so S_Gamma uses both transverse components"))),
     };
     let secondary_component = if component == 1 { 2 } else { 1 };
-    let (drives, time_stage, reference_m0, reference_m0_secondary) = match &plan.backend_plan {
+    let (drives, time_stage, reference_state, weights) = match &plan.backend_plan {
         BackendPlanIR::Fem(fem) => (
             fem.field_drives.as_slice(),
             &fem.time_stage,
-            fem_initial_component(fem, component)?,
-            fem_initial_component(fem, secondary_component)?,
+            &fem.initial_magnetization,
+            fem_moment_weights(fem)?,
         ),
         BackendPlanIR::Fdm(fdm) => (
             fdm.field_drives.as_slice(),
             &fdm.time_stage,
-            fdm_initial_component(fdm, component)?,
-            fdm_initial_component(fdm, secondary_component)?,
+            &fdm.initial_magnetization,
+            fdm_moment_weights(fdm),
         ),
         _ => {
             return Err(run_error(
@@ -321,33 +326,46 @@ pub(crate) fn append_requested_spin_wave_artifacts(
             "Γ analysis currently requires global targets with uniform spatial profiles; use finite-k analysis for localized sources",
         ));
     }
-    let time_s = executed
-        .result
-        .steps
-        .iter()
-        .map(|step| step.time)
-        .collect::<Vec<_>>();
-    let raw_response = executed
-        .result
-        .steps
-        .iter()
-        .map(|step| [step.mx, step.my, step.mz][component])
-        .collect::<Vec<_>>();
-    if raw_response.len() < 4 {
+    let reference_m0 =
+        moment_weighted_component(reference_state, &weights, component).map_err(run_error)?;
+    let reference_m0_secondary =
+        moment_weighted_component(reference_state, &weights, secondary_component).map_err(run_error)?;
+    let steps = &executed.result.steps;
+    let mut time_s = Vec::new();
+    let mut response = Vec::new();
+    let mut secondary_response = Vec::new();
+    let mut observe = |time, my, mz| {
+        let moments = [my, mz];
+        time_s.push(time);
+        response.push(moments[component - 1] - reference_m0);
+        secondary_response.push(moments[secondary_component - 1] - reference_m0_secondary);
+    };
+    if let Some(period_s) = crate::physical_table_sample_period_s(problem) {
+        let start_s = time_stage.start_time_s;
+        let observed_rows = gamma_table_rows(steps, start_s, duration_s, period_s)?;
+        let first = steps.iter().find(|row| row.is_physical_observation());
+        if let Some(origin) = first.filter(|row| row.time == start_s) {
+            observe(origin.time, origin.my, origin.mz);
+        } else {
+            // Native FEM keeps the initialized field separately from its first accepted RK step.
+            let initial = &executed.initial_magnetization;
+            let my = moment_weighted_component(initial, &weights, 1).map_err(run_error)?;
+            let mz = moment_weighted_component(initial, &weights, 2).map_err(run_error)?;
+            observe(start_s, my, mz);
+        }
+        for row in observed_rows {
+            observe(row.time, row.my, row.mz);
+        }
+    } else {
+        for row in steps {
+            observe(row.time, row.my, row.mz);
+        }
+    }
+    if time_s.len() < 4 {
         return Err(run_error(
             "Γ analysis requires at least four accepted time samples",
         ));
     }
-    let response = raw_response
-        .iter()
-        .map(|value| value - reference_m0)
-        .collect::<Vec<_>>();
-    let secondary_response = executed
-        .result
-        .steps
-        .iter()
-        .map(|step| [step.mx, step.my, step.mz][secondary_component] - reference_m0_secondary)
-        .collect::<Vec<_>>();
     let source = time_s
         .iter()
         .map(|time| {
@@ -402,37 +420,116 @@ pub(crate) fn append_requested_spin_wave_artifacts(
     Ok(())
 }
 
-fn fem_initial_component(plan: &fullmag_ir::FemPlanIR, component: usize) -> Result<f64, RunError> {
-    let nodal_volumes = fem_lumped_node_volumes(&plan.mesh);
-    let weights = nodal_volumes
-        .iter()
-        .enumerate()
-        .map(|(node, volume)| {
-            volume
-                * plan
-                    .material
-                    .ms_field
-                    .as_ref()
-                    .map_or(plan.material.saturation_magnetisation, |field| field[node])
-        })
-        .collect::<Vec<_>>();
-    moment_weighted_component(&plan.initial_magnetization, &weights, component).map_err(run_error)
+/// Select recorded states for t_start + n * period inside the half-open Run.
+/// The caller supplies the initialized state at n = 0 separately.
+fn gamma_table_rows(
+    steps: &[StepStats],
+    start_s: f64,
+    duration_s: f64,
+    period_s: f64,
+) -> Result<Vec<&StepStats>, RunError> {
+    let end_s = start_s + duration_s;
+    if !end_s.is_finite() || end_s <= start_s {
+        return Err(run_error(
+            "Γ response requires a finite positive sampling window",
+        ));
+    }
+    if start_s + 3.0 * period_s >= end_s {
+        return Err(run_error(
+            "Γ analysis requires at least four observations on the table clock",
+        ));
+    }
+
+    let physical = steps.iter().filter(|row| row.is_physical_observation());
+    let mut last_time = None;
+    for row in physical.clone() {
+        if !row.time.is_finite() || row.time < start_s || last_time.is_some_and(|t| t >= row.time) {
+            return Err(run_error(
+                "Γ response observations must have finite, increasing physical times in this Run",
+            ));
+        }
+        last_time = Some(row.time);
+    }
+    let mut rows = physical.take_while(|row| row.time < end_s).peekable();
+    let mut before = None;
+    let mut selected = Vec::new();
+    let mut previous_time = start_s;
+    let mut first_interval = None;
+    // The FFT validator checks actual interval uniformity to one part in 1e9.
+    let relative_tolerance = 1e-9;
+    let tolerance = crate::schedules::OUTPUT_TIME_TOLERANCE.min(relative_tolerance * period_s);
+    for index in 1_usize.. {
+        let target = start_s + index as f64 * period_s;
+        if target >= end_s {
+            break;
+        }
+        while rows.peek().is_some_and(|row| row.time < target) {
+            before = rows.next();
+        }
+        let distance = |row: &StepStats| (row.time - target).abs();
+        let nearest = before
+            .into_iter()
+            .chain(rows.peek().copied())
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            .filter(|row| row.time > previous_time && distance(row) <= tolerance)
+            .ok_or_else(|| {
+                run_error(format!(
+                    "Γ response is missing table observation {index} at {target:e} s (period {period_s:e} s)"
+                ))
+            })?;
+        let interval = nearest.time - previous_time;
+        let dt = *first_interval.get_or_insert(interval);
+        if (interval - dt).abs() > relative_tolerance * dt
+            || (dt - period_s).abs() > relative_tolerance * period_s
+        {
+            return Err(run_error(format!(
+                "Γ response table observation {index} is not uniformly sampled at period {period_s:e} s"
+            )));
+        }
+        previous_time = nearest.time;
+        selected.push(nearest);
+    }
+    Ok(selected)
 }
 
-fn fem_lumped_node_volumes(mesh: &fullmag_ir::MeshIR) -> Vec<f64> {
-    let mut nodal_volumes = vec![0.0; mesh.nodes.len()];
-    let elements = mesh.require_tet4_elements().expect(
-        "finite-k FEM response requires tet4 cells; mixed-cell runtime support is unavailable",
-    );
+fn fem_moment_weights(plan: &fullmag_ir::FemPlanIR) -> Result<Vec<f64>, RunError> {
+    let element_ms = plan.ms_element_field.as_deref();
+    let nonmagnetic = crate::dispatch::non_magnetic_solid_element_markers(plan);
+    let mut weights = fem_lumped_weights(&plan.mesh, element_ms, &nonmagnetic)?;
+    if element_ms.is_none() {
+        if let Some(nodal_ms) = &plan.material.ms_field {
+            if nodal_ms.len() != weights.len() {
+                return Err(run_error("Γ response nodal Ms does not match the FEM mesh"));
+            }
+            for (weight, ms) in weights.iter_mut().zip(nodal_ms) {
+                *weight *= ms;
+            }
+        } else {
+            for weight in &mut weights {
+                *weight *= plan.material.saturation_magnetisation;
+            }
+        }
+    }
+    Ok(weights)
+}
+
+fn fem_lumped_weights(
+    mesh: &fullmag_ir::MeshIR,
+    element_ms: Option<&[f64]>,
+    nonmagnetic: &BTreeSet<u32>,
+) -> Result<Vec<f64>, RunError> {
+    let mut weights = vec![0.0; mesh.nodes.len()];
+    let elements = mesh
+        .require_tet4_elements()
+        .map_err(|error| run_error(format!("Γ response requires P1 tetrahedra: {error}")))?;
+    if element_ms.is_some_and(|ms| ms.len() != elements.len()) {
+        return Err(run_error(
+            "Γ response element Ms does not match the FEM mesh",
+        ));
+    }
     for (element_index, element) in elements.iter().enumerate() {
-        if !mesh.element_markers.is_empty()
-            && mesh
-                .element_markers
-                .get(element_index)
-                .copied()
-                .unwrap_or(0)
-                == 0
-        {
+        let marker = mesh.element_markers[element_index];
+        if marker == 0 || nonmagnetic.contains(&marker) {
             continue;
         }
         let [a, b, c, d] = element.map(|node| mesh.nodes[node as usize]);
@@ -444,16 +541,17 @@ fn fem_lumped_node_volumes(mesh: &fullmag_ir::MeshIR) -> Vec<f64> {
             + ab[2] * (ac[0] * ad[1] - ac[1] * ad[0]))
             .abs()
             / 6.0;
+        // For DG0 Ms the moment is integrated on each element before nodal accumulation.
+        let lumped = volume / 4.0 * element_ms.map_or(1.0, |ms| ms[element_index]);
         for node in element {
-            nodal_volumes[*node as usize] += volume / 4.0;
+            weights[*node as usize] += lumped;
         }
     }
-    nodal_volumes
+    Ok(weights)
 }
 
-fn fdm_initial_component(plan: &fullmag_ir::FdmPlanIR, component: usize) -> Result<f64, RunError> {
-    let weights = plan
-        .initial_magnetization
+fn fdm_moment_weights(plan: &fullmag_ir::FdmPlanIR) -> Vec<f64> {
+    plan.initial_magnetization
         .iter()
         .enumerate()
         .map(|(index, _)| {
@@ -466,8 +564,7 @@ fn fdm_initial_component(plan: &fullmag_ir::FdmPlanIR, component: usize) -> Resu
                     .map_or(plan.material.saturation_magnetisation, |field| field[index])
             }
         })
-        .collect::<Vec<_>>();
-    moment_weighted_component(&plan.initial_magnetization, &weights, component).map_err(run_error)
+        .collect()
 }
 
 fn run_error(message: impl Into<String>) -> RunError {
@@ -587,7 +684,7 @@ mod tests {
 
     #[test]
     fn p1_lumped_volume_excludes_air_elements() {
-        let mesh = fullmag_ir::MeshIR {
+        let mut mesh = fullmag_ir::MeshIR {
             mesh_name: "two-tetra".into(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -604,11 +701,27 @@ mod tests {
             periodic_node_pairs: vec![],
             per_domain_quality: std::collections::HashMap::new(),
         };
-        let weights = fem_lumped_node_volumes(&mesh);
+        let weights = fem_lumped_weights(&mesh, None, &BTreeSet::new()).unwrap();
         for weight in &weights[..4] {
             assert!((*weight - 1.0 / 24.0).abs() < 1e-15);
         }
         assert_eq!(weights[4], 0.0);
+        mesh.element_markers[1] = 2;
+        assert_eq!(
+            fem_lumped_weights(&mesh, None, &BTreeSet::from([2])).unwrap(),
+            weights
+        );
+        let weights = fem_lumped_weights(&mesh, Some(&[2.0, 4.0]), &BTreeSet::new()).unwrap();
+        let expected = [5.0 / 12.0, 5.0 / 12.0, 5.0 / 12.0, 1.0 / 12.0, 1.0 / 3.0];
+        for (weight, expected) in weights.iter().zip(expected) {
+            assert!((*weight - expected).abs() < 1e-15);
+        }
+        mesh.cells.types[1] = fullmag_ir::FemCellTypeIR::Pyramid5;
+        mesh.cells.nodes.truncate(4);
+        mesh.cells.nodes.extend([0, 1, 3, 2, 4]);
+        mesh.cells.offsets[2] = 9;
+        let error = fem_lumped_weights(&mesh, None, &BTreeSet::new()).unwrap_err();
+        assert!(error.message.contains("Γ response requires P1 tetrahedra"));
     }
 
     #[test]

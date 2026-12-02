@@ -6,13 +6,11 @@ This is the time-domain continuation of
 antenna and all sampling actions are therefore absent during relaxation and
 become active only for the final time-domain run.
 
-Sampling contract:
-    - integration step: 0.1 ps,
-    - table and magnetisation sample step: 0.5 ps,
-    - simulated response window: 2 ns,
-    - half-open response clock: 4000 samples,
-    - Nyquist frequency: 1 THz,
-    - FFT-bin spacing: 0.5 GHz.
+The adaptive RK45 integrator starts at 1 fs and its maximum step is 10 fs.
+The 3 GHz sinc cutoff sets the automatic table and magnetisation sampling
+period to 1 / 7.8 GHz (about 128.205 ps). The half-open 0.5 ns Run contains
+four response samples, with a Nyquist frequency of 3.9 GHz and FFT bins
+1.95 GHz apart.
 
 Run with:
     fullmag --dev -i examples/fem_periodic_antidot_relax_exchange_coupled_time_domain_k0.py
