@@ -2099,6 +2099,13 @@ int fullmag_fdm_multilayer_snapshot_scalars_v1(
     fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
     uint32_t                                 layer_count);
 
+/** Also write each layer's magnetoelastic energy in J to out_e_mel[0..layer_count). */
+int fullmag_fdm_multilayer_snapshot_scalars_v2(
+    fullmag_fdm_backend                     *handle,
+    fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
+    uint32_t                                 layer_count,
+    double                                  *out_e_mel);
+
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_EVALUATE 0u
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_CAPTURE  1u
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL    2u

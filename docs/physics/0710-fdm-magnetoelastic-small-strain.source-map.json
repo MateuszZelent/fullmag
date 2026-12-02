@@ -251,6 +251,12 @@
       "responsibility": "Evaluate the native-device fixed-deformation quadratic and its magnetization derivative in single- and double-precision loops."
     },
     {
+      "id": "source-fdm-gpu-layer-energy-reduction",
+      "path": "backends/fdm/gpu/cuda/runtime/multilayer_bb.cu",
+      "symbol": "multilayer_layer_scalars_kernel",
+      "responsibility": "Integrates prescribed magnetoelastic energy in J for each native magnetic layer on the existing CUDA scalar reduction stream."
+    },
+    {
       "id": "source-fdm-magnetic-overlap",
       "path": "backends/fdm/core/magnetic_overlap.hpp",
       "symbol": "evaluate_magnetic_cell",

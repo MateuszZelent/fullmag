@@ -2766,6 +2766,13 @@ extern "C" {
         layer_count: u32,
     ) -> i32;
 
+    pub fn fullmag_fdm_multilayer_snapshot_scalars_v2(
+        handle: *mut fullmag_fdm_backend,
+        out_layers: *mut fullmag_fdm_multilayer_layer_scalars_v1,
+        layer_count: u32,
+        out_e_mel: *mut f64,
+    ) -> i32;
+
     pub fn fullmag_fdm_backend_single_layer_bb_v1(
         handle: *mut fullmag_fdm_backend, op: u32, lambda: f64,
         out_scalars: *mut f64, scalar_count: u64,
@@ -4856,6 +4863,9 @@ mod tests {
             *mut fullmag_fdm_multilayer_layer_scalars_v1,
             u32,
         ) -> i32 = fullmag_fdm_multilayer_snapshot_scalars_v1;
+        let _with_mel: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend, *mut fullmag_fdm_multilayer_layer_scalars_v1, u32, *mut f64,
+        ) -> i32 = fullmag_fdm_multilayer_snapshot_scalars_v2;
     }
 
     #[test]

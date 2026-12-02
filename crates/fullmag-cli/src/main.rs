@@ -1138,6 +1138,7 @@ fn direct_run_summary(
         "final_energy": result.steps.last().map(|step| step.e_ex),
         "final_total_energy": result.steps.last().map(|step| step.e_total),
         "final_e_mel": result.steps.last().map(|step| step.e_mel),
+        "final_per_object_scalars": result.steps.last().map(|step| &step.per_object_scalars),
         "final_e_el": result.steps.last().map(|step| step.e_el),
         "final_e_kin_el": result.steps.last().map(|step| step.e_kin_el),
         "final_step": result.steps.last().map(|step| step.step),

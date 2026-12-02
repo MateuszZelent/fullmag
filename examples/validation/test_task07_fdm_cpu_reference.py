@@ -1098,7 +1098,7 @@ def check_v2_prescribed_field_and_energy(device: str, precision: str) -> None:
     np.testing.assert_allclose(summary["final_total_energy"], density.sum()*a**3, rtol=tol)
 
 
-def check_v2_prescribed_bilayer(device: str, precision: str) -> None:
+def check_v2_prescribed_bilayer(device: str, precision: str, *, compare_scalar_only: bool = False) -> None:
     fm.reset()
     study = fm.study(f"v2_bilayer_{device}_{precision}")
     study.engine("fdm")
@@ -1139,6 +1139,20 @@ def check_v2_prescribed_bilayer(device: str, precision: str) -> None:
         np.testing.assert_allclose(e,expected_e,rtol=tol)
     for name in ("final_e_mel", "final_total_energy"):
         np.testing.assert_allclose(summary[name], expected_e.sum()*a**3, rtol=tol, atol=0.)
+
+    if compare_scalar_only:
+        ir["study"]["sampling"]["outputs"] = [
+            {"kind": "scalar", "name": "E_total", "every_seconds": 1e-13}]
+        scalar, _ = expect_run_ok("two prescribed layers, scalar-only", ir, until=1e-13)
+        for key in ("final_e_mel", "final_total_energy"):
+            np.testing.assert_allclose(scalar[key], summary[key], rtol=tol, atol=0.)
+        by_layer = expected_e.reshape(2, 8).sum(axis=1) * a**3
+        for label, expected in zip(("one", "two"), by_layer):
+            for key in ("e_mel", "e_total"):
+                from_fields = summary["final_per_object_scalars"][label][key]
+                from_scalars = scalar["final_per_object_scalars"][label][key]
+                np.testing.assert_allclose(from_fields, expected, rtol=tol, atol=0.)
+                np.testing.assert_allclose(from_scalars, from_fields, rtol=tol, atol=0.)
 
 
 def test_reference_thermal_stress_covariance() -> None:

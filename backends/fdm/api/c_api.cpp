@@ -4204,10 +4204,11 @@ int fullmag_fdm_backend_refresh_multilayer_demag(
 #endif
 }
 
-int fullmag_fdm_multilayer_snapshot_scalars_v1(
+static int snapshot_multilayer_scalars(
     fullmag_fdm_backend *handle,
     fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
-    uint32_t layer_count)
+    uint32_t layer_count,
+    double *out_e_mel)
 {
 #if FULLMAG_HAS_CUDA
     if (!handle || !out_layers || layer_count == 0) {
@@ -4258,7 +4259,7 @@ int fullmag_fdm_multilayer_snapshot_scalars_v1(
         }
     }
 
-    if (!context_snapshot_multilayer_scalars_v1(*ctx, out_layers, layer_count)) {
+    if (!context_snapshot_multilayer_scalars_v1(*ctx, out_layers, layer_count, out_e_mel)) {
         return FULLMAG_FDM_ERR_CUDA;
     }
     snapshot_guard.commit();
@@ -4266,9 +4267,27 @@ int fullmag_fdm_multilayer_snapshot_scalars_v1(
 #else
     (void)handle;
     (void)out_layers;
+    (void)out_e_mel;
     (void)layer_count;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
+}
+
+int fullmag_fdm_multilayer_snapshot_scalars_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
+    uint32_t layer_count)
+{
+    return snapshot_multilayer_scalars(handle, out_layers, layer_count, nullptr);
+}
+
+int fullmag_fdm_multilayer_snapshot_scalars_v2(
+    fullmag_fdm_backend *handle,
+    fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
+    uint32_t layer_count, double *out_e_mel)
+{
+    if (!out_e_mel) return FULLMAG_FDM_ERR_INVALID;
+    return snapshot_multilayer_scalars(handle, out_layers, layer_count, out_e_mel);
 }
 
 int fullmag_fdm_backend_refresh_observables(

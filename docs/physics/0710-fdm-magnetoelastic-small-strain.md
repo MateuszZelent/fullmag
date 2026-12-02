@@ -223,7 +223,6 @@ unconditionally stable stiff $\mathcal{O}(\Delta t)$ convergence when $\Delta t\
 
 ---
 
-(fdm-mel-symbols-and-si-units)=
 ### 2.4 Quasistatic rotational curvature on rigid motions
 
 Let $Q_s$ contain the orthonormal, boundary-compatible translations and rotations of
@@ -241,6 +240,7 @@ equilibrium. For a cube with $C_{11}=200$ GPa and $K_{u1}=1$ J/m$^3$, a
 uniaxial easy-axis spin leaves four rigid modes and a hard-axis spin gives a
 negative mode. At $K_{u1}=0$ all six modes remain.
 
+(fdm-mel-symbols-and-si-units)=
 ## 3. Symbols and SI units
 
 | Token | Meaning | SI unit |
@@ -430,6 +430,10 @@ native cell $i$ in A/m uses
 $H_i=-\sum_c V_{ci}\partial e_{ci}/\partial m_i /(\mu_0 M_{s,i} V_i)$.
 Evaluate the constitutive law with each individual spin, the elastic material of
 $c$, and the magnetic anisotropy of $i$. Empty intersections contribute zero.
+For fixed deformation on a native magnetic layer, reduce the local quadratic energy
+over its active cells with their native cell volume. Each layer contributes the
+same energy in J to its reported `e_mel`, its `e_total` and the global total at
+the accepted time, independent of the field-output cadence.
 The native CPU and CUDA kernels evaluate the same second-order Melcher polynomial.
 The partial-fill test uses two antiparallel spins occupying one quarter of a
 mechanical cell each and differentiates the energy with respect to the six

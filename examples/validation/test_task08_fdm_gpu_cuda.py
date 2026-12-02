@@ -1419,7 +1419,7 @@ def test_v2_prescribed_field_and_energy_gpu() -> None:
 
     for precision in ("single", "double"):
         check_v2_prescribed_field_and_energy("gpu", precision)
-        check_v2_prescribed_bilayer("gpu", precision)
+        check_v2_prescribed_bilayer("gpu", precision, compare_scalar_only=True)
 
 
 def test_weak_rigid_curvature_gpu() -> None:

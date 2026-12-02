@@ -32,7 +32,7 @@ use crate::derived_fields::{compute_torque_field, max_torque_residual_apm_from_f
 use crate::fdm::artifacts::select_state_observable_field;
 use crate::fdm::cpu::multilayer_mtj_driver::MTJ_ELECTRICAL_FINAL_ARTIFACT_PATH;
 use crate::fdm::gpu::cuda::native::{
-    is_cuda_available, reject_cuda_multilayer_containment, DeviceInfo, NativeFdmBackend,
+    is_cuda_available, reject_cuda_multilayer_containment, DeviceInfo, NativeFdmBackend, NativeLayerScalarSnapshot,
 };
 use crate::fdm::multilayer::make_multilayer_step_stats as make_step_stats;
 use crate::fdm::schedules::record_due_fields;
@@ -1924,11 +1924,6 @@ fn execute_native_device_resident_cuda_multilayer(
         );
         (initial_stats, None)
     };
-    if !initial_field_output_due && prescribed_mode(plan) {
-        let energy = backend.get_mech_scalars()?.2;
-        initial_stats.e_mel = energy;
-        initial_stats.e_total += energy;
-    }
     if configure_mtj_obs {
         let (mtj_elec, vortex_core) =
             backend.snapshot_mtj_observables_v1(can_snapshot_electrical, track_vortex)?;
@@ -2019,11 +2014,6 @@ fn execute_native_device_resident_cuda_multilayer(
         } else {
             native_stats.clone()
         };
-        if observables.is_none() && scalar_due && prescribed_mode(plan) {
-            let energy = backend.get_mech_scalars()?.2;
-            stats.e_mel = energy;
-            stats.e_total += energy;
-        }
         if configure_mtj_obs && (observables.is_some() || scalar_due) {
             let (mtj_elec, vortex_core) =
                 backend.snapshot_mtj_observables_v1(can_snapshot_electrical, track_vortex)?;
@@ -2194,11 +2184,6 @@ fn execute_native_device_resident_cuda_multilayer(
             backend.snapshot_mtj_observables_v1(can_snapshot_electrical, track_vortex)?;
         final_stats.mtj_electrical = mtj_elec;
         final_stats.vortex_core = vortex_core;
-    }
-    if prescribed_mode(plan) {
-        let energy = backend.get_mech_scalars()?.2;
-        final_stats.e_total += energy - final_stats.e_mel;
-        final_stats.e_mel = energy;
     }
     let final_magnetization = match final_observables.as_ref() {
         Some(observables) => observables.magnetization.clone(),
@@ -2570,7 +2555,7 @@ impl PersistentCudaMultilayerMtjSession {
     pub(crate) fn per_layer_m_avg(&mut self) -> Result<std::collections::BTreeMap<String, [f64; 3]>, RunError> {
         let layer_scalars = self.backend.snapshot_multilayer_scalars(self.plan.layers.len())?;
         let mut map = std::collections::BTreeMap::new();
-        for (name, layer) in self.magnet_names.iter().zip(layer_scalars.iter()) {
+        for (name, layer) in self.magnet_names.iter().zip(layer_scalars.rows.iter()) {
             map.insert(name.clone(), [layer.mx, layer.my, layer.mz]);
         }
         Ok(map)
@@ -2835,7 +2820,7 @@ fn snapshot_native_multilayer_observables(
         // Use the canonical local energy functionals without recomputing fields,
         // or the GPU-reduced layer e_ani when live VCMA is active.
         let local_anisotropy_energy = if let Some(ref scalars) = gpu_vcma_layer_scalars {
-            scalars[layer_index].e_ani
+            scalars.rows[layer_index].e_ani
         } else {
             context
                 .problem
@@ -5159,7 +5144,7 @@ fn make_step_stats_from_gpu_layer_scalars(
     wall_time_ns: u64,
     dt_suggested: Option<f64>,
     magnet_names: &[&str],
-    layer_scalars: &[fullmag_fdm_sys::fullmag_fdm_multilayer_layer_scalars_v1],
+    layer_scalars: &NativeLayerScalarSnapshot,
     include_m_weight: bool,
 ) -> StepStats {
     let mut e_ex = 0.0;
@@ -5167,6 +5152,7 @@ fn make_step_stats_from_gpu_layer_scalars(
     let mut e_ext = 0.0;
     let mut e_ani = 0.0;
     let mut e_dmi = 0.0;
+    let mut e_mel = 0.0;
     let mut e_rotated_dmi = 0.0;
     let mut max_dm_dt = 0.0_f64;
     let mut max_h_eff = 0.0_f64;
@@ -5181,8 +5167,9 @@ fn make_step_stats_from_gpu_layer_scalars(
     let mut count_weighted_mz = 0.0;
     let mut total_active_cells = 0u64;
 
-    let mut per_object_scalars = std::collections::HashMap::with_capacity(layer_scalars.len());
-    for (magnet_name, layer) in magnet_names.iter().zip(layer_scalars.iter()) {
+    let mut per_object_scalars = std::collections::HashMap::with_capacity(layer_scalars.rows.len());
+    for ((magnet_name, layer), &layer_mel) in magnet_names.iter().zip(&layer_scalars.rows).zip(&layer_scalars.e_mel) {
+        e_mel += layer_mel;
         e_ex += layer.e_ex;
         e_demag += layer.e_demag;
         e_ext += layer.e_ext;
@@ -5216,6 +5203,7 @@ fn make_step_stats_from_gpu_layer_scalars(
             ("e_dmi".to_string(), layer.e_dmi),
             ("e_rotated_dmi".to_string(), layer.e_rotated_dmi),
             ("e_total".to_string(), layer.e_total),
+            ("e_mel".to_string(), layer_mel),
             ("mx".to_string(), layer.mx),
             ("my".to_string(), layer.my),
             ("mz".to_string(), layer.mz),
@@ -5249,7 +5237,7 @@ fn make_step_stats_from_gpu_layer_scalars(
         [0.0, 0.0, 0.0]
     };
 
-    let e_total = e_ex + e_demag + e_ext + e_ani + e_dmi;
+    let e_total = e_ex + e_demag + e_ext + e_ani + e_dmi + e_mel;
     let mut stats = StepStats {
         step,
         time,
@@ -5259,6 +5247,7 @@ fn make_step_stats_from_gpu_layer_scalars(
         e_ext,
         e_ani,
         e_total,
+        e_mel,
         mx,
         my,
         mz,
@@ -8967,6 +8956,7 @@ mod tests {
                 active_cell_count: 8,
             },
         ];
+        let layer_scalars = NativeLayerScalarSnapshot { e_mel: vec![0.0; layer_scalars.len()], rows: layer_scalars.to_vec() };
 
         let stats = make_step_stats_from_gpu_layer_scalars(
             7,
@@ -9130,6 +9120,7 @@ mod tests {
                 active_cell_count: 8,
             },
         ];
+        let gpu_scalars = NativeLayerScalarSnapshot { e_mel: vec![0.0; gpu_scalars.len()], rows: gpu_scalars.to_vec() };
         let gpu_stats = make_step_stats_from_gpu_layer_scalars(
             0,
             0.0,

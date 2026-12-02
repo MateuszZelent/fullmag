@@ -3521,7 +3521,8 @@ bool context_prepare_multilayer_scalar_workspace(
 bool context_snapshot_multilayer_scalars_v1(
     Context &ctx,
     fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
-    uint32_t layer_count);
+    uint32_t layer_count,
+    double *out_e_mel);
 bool launch_rotated_interfacial_dmi_field_fp64(Context &ctx);
 bool launch_rotated_interfacial_dmi_field_fp32(Context &ctx);
 // Single-layer PG-BB: op 0 evaluates, 1 captures accepted m/g/H, 2 retracts a

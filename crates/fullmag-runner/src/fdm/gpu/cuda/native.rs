@@ -1060,6 +1060,12 @@ pub(crate) const SINGLE_LAYER_BB_OP_RESTORE: u32 = ffi::FULLMAG_FDM_SINGLE_LAYER
 pub(crate) const SINGLE_LAYER_BB_SCALAR_COUNT: usize =
     ffi::FULLMAG_FDM_SINGLE_LAYER_BB_SCALAR_COUNT_V1 as usize;
 
+#[cfg(feature = "cuda")]
+pub(crate) struct NativeLayerScalarSnapshot {
+    pub rows: Vec<ffi::fullmag_fdm_multilayer_layer_scalars_v1>,
+    pub e_mel: Vec<f64>,
+}
+
 /// Safe wrapper around the native FDM backend handle.
 #[cfg(feature = "cuda")]
 pub(crate) struct NativeFdmBackend {
@@ -4431,7 +4437,7 @@ impl NativeFdmBackend {
     pub(crate) fn snapshot_multilayer_scalars(
         &self,
         layer_count: usize,
-    ) -> Result<Vec<ffi::fullmag_fdm_multilayer_layer_scalars_v1>, RunError> {
+    ) -> Result<NativeLayerScalarSnapshot, RunError> {
         let layer_count_u32 = u32::try_from(layer_count).map_err(|_| RunError {
             message: "CUDA multilayer scalar snapshot layer count exceeds u32".to_string(),
         })?;
@@ -4440,32 +4446,11 @@ impl NativeFdmBackend {
                 message: "CUDA multilayer scalar snapshot requires at least one layer".to_string(),
             });
         }
-        let mut out = vec![
-            ffi::fullmag_fdm_multilayer_layer_scalars_v1 {
-                e_ex: 0.0,
-                e_demag: 0.0,
-                e_ext: 0.0,
-                e_ani: 0.0,
-                e_dmi: 0.0,
-                e_rotated_dmi: 0.0,
-                e_total: 0.0,
-                mx: 0.0,
-                my: 0.0,
-                mz: 0.0,
-                m_weight: 0.0,
-                max_torque_apm: 0.0,
-                max_rhs_per_s: 0.0,
-                max_h_eff: 0.0,
-                max_h_demag: 0.0,
-                active_cell_count: 0,
-            };
-            layer_count
-        ];
+        let mut rows = vec![ffi::fullmag_fdm_multilayer_layer_scalars_v1::default(); layer_count];
+        let mut e_mel = vec![0.0; layer_count];
         let rc = unsafe {
-            ffi::fullmag_fdm_multilayer_snapshot_scalars_v1(
-                self.handle,
-                out.as_mut_ptr(),
-                layer_count_u32,
+            ffi::fullmag_fdm_multilayer_snapshot_scalars_v2(
+                self.handle, rows.as_mut_ptr(), layer_count_u32, e_mel.as_mut_ptr(),
             )
         };
         if rc == ffi::FULLMAG_FDM_ERR_MTJ_BREAKDOWN {
@@ -4482,7 +4467,7 @@ impl NativeFdmBackend {
         if rc != ffi::FULLMAG_FDM_OK {
             return Err(self.last_error_or("snapshot_multilayer_scalars failed"));
         }
-        Ok(out)
+        Ok(NativeLayerScalarSnapshot { rows, e_mel })
     }
 
     pub fn refresh_observables(&mut self) -> Result<(), RunError> {
