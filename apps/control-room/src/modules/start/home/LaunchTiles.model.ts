@@ -81,7 +81,7 @@ export const LAUNCH_TILES: readonly LaunchTile[] = [
     foot: "Microlab · HTTPS · Bearer",
     icon: Globe,
     id: "remote",
-    name: "Connect remote backend",
+    name: "Remote backend",
     tone: "remote",
   },
 ];

@@ -76,11 +76,12 @@ export function NewProblemDialog({
   const projectDocument = useProjectDocumentSnapshot();
   const [timestamp] = useState(() => simulationTimestamp(new Date()));
   const [backend, setBackend] = useState<NewProblemBackend>(initialBackend);
+  const [device, setDevice] = useState<"cpu" | "gpu">("cpu");
   const [name, setName] = useState(() => `Simulation ${timestamp.replace("_", " ")}`);
   const [folderOverride, setFolderOverride] = useState<string | null>(null);
   const [overrides, setOverrides] = useState<Partial<OutputStorageDefaultsRequest>>({});
   const [remember, setRemember] = useState(true);
-  const [sessionMode, setSessionMode] = useState<"replace" | "concurrent">("replace");
+  const [sessionMode, setSessionMode] = useState<"replace" | "concurrent">("concurrent");
   const [replaceConfirmed, setReplaceConfirmed] = useState(false);
   const [pending, setPending] = useState(false);
   const [browsing, setBrowsing] = useState(false);
@@ -157,7 +158,7 @@ export function NewProblemDialog({
     setError(null);
     try {
       const outcome = await createProblemWithPendingFormGuard(kernel.api.sessions, kernel.pendingForms, {
-        backend, device: "cpu", name: name.trim(), precision: "double",
+        backend, device, name: name.trim(), precision: "double",
         create_new_slot: !replaceCurrent, replace_current: replaceCurrent, output_storage: storage,
       }, () => kernel.authoringHistory?.clear());
       // The ACK is final. Subsequent archive/defaults errors must never enable
@@ -214,7 +215,9 @@ export function NewProblemDialog({
             <DialogTitle>New simulation</DialogTitle>
             <DialogDescription>Set up your model and choose where its results will live.</DialogDescription>
           </div>
-          <span className="fm-new-problem__profile">Preparation preview · CPU · Double precision</span>
+          <span className="fm-new-problem__profile">
+            Preparation preview · {device.toUpperCase()} · Double precision
+          </span>
         </DialogHeader>
         <form className="fm-new-problem__form" onSubmit={(event) => { event.preventDefault(); void create(); }}>
           <div className="fm-dialog__body fm-new-problem__body">
@@ -234,6 +237,22 @@ export function NewProblemDialog({
                   <p className="fm-new-problem__hint">{backend === "fdm"
                     ? "A regular grid for finite difference simulations. Configure Universe bounds and grid settings now or later; automatic bounds are derived after geometry is added."
                     : "A mesh for finite element simulations. Configure Universe domain policy now or later; automatic bounds are derived after geometry is added."}</p>
+                </div>
+                <div className="fm-new-problem__field">
+                  <span>Compute device</span>
+                  <SegmentedControl
+                    aria-label="Compute device"
+                    disabled={disabled}
+                    options={[
+                      { label: "CPU", value: "cpu" },
+                      { label: "GPU (CUDA)", value: "gpu" },
+                    ]}
+                    value={device}
+                    onValueChange={(value) => setDevice(value as "cpu" | "gpu")}
+                  />
+                  <p className="fm-new-problem__hint">
+                    Choose the initial execution device for this simulation. You can also adjust it per run in Study → Execution.
+                  </p>
                 </div>
                 <div className="fm-new-problem__field">
                   <span>Domain setup</span>

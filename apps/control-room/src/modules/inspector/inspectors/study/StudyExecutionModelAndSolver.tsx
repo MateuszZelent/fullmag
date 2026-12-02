@@ -27,6 +27,8 @@ import {
 } from "./studyShared";
 export function buildHydratedStudyExecutionBaseline({
   globalDraft,
+  gpuTelemetry,
+  platformCapabilities,
   requestedDiscretization,
   runtimeStatus,
   sceneData,
@@ -34,6 +36,17 @@ export function buildHydratedStudyExecutionBaseline({
   stageDrafts,
 }: {
   globalDraft: StudyGlobalDraft;
+  gpuTelemetry?: {
+    available?: boolean;
+    devices?: readonly { name?: string | null }[];
+  } | null;
+  platformCapabilities?: {
+    lanes?: readonly {
+      backend?: string;
+      device?: string;
+      status?: string;
+    }[];
+  } | null;
   requestedDiscretization: string | null;
   runtimeStatus: {
     capabilities?: {
@@ -54,12 +67,27 @@ export function buildHydratedStudyExecutionBaseline({
     const devicesAvailable = Array.isArray(capRecord.devices_available)
       ? (capRecord.devices_available as string[])
       : [];
-    const cudaAvailable =
+    const telemetryHasGpu =
+      gpuTelemetry?.available === true ||
+      (Array.isArray(gpuTelemetry?.devices) && gpuTelemetry.devices.length > 0);
+    const platformHasGpuLane =
+      Array.isArray(platformCapabilities?.lanes) &&
+      platformCapabilities.lanes.some(
+        (lane) =>
+          lane.device?.toLowerCase() === "gpu" &&
+          lane.status?.toLowerCase() === "available",
+      );
+    const capCudaAvailable =
       typeof capRecord.cuda_available === "boolean"
         ? capRecord.cuda_available
         : devicesAvailable.some((d) => d === "gpu" || d.startsWith("cuda")) ||
           resolvedDev === "gpu" ||
           resolvedDev.startsWith("cuda");
+    const cudaAvailable = capCudaAvailable || telemetryHasGpu || platformHasGpuLane;
+    const detectedGpuName =
+      (typeof capRecord.gpu_name === "string" && capRecord.gpu_name) ||
+      gpuTelemetry?.devices?.find((d) => typeof d?.name === "string" && d.name.trim())?.name ||
+      null;
     const rawDev = globalDraft.requestedDevice.toLowerCase();
     const requestedDevice: StudyExecutionDraft["requestedDevice"] =
       rawDev === "gpu" || rawDev.startsWith("cuda")
@@ -230,11 +258,7 @@ export function buildHydratedStudyExecutionBaseline({
       advancedSolverJson: "{}",
       cudaAvailable,
       gpuName:
-        typeof capRecord.gpu_name === "string" && capRecord.gpu_name
-          ? capRecord.gpu_name
-          : cudaAvailable
-            ? "CUDA GPU"
-            : null,
+        detectedGpuName ?? (cudaAvailable ? "CUDA GPU" : null),
       cpuThreadCap:
         typeof capRecord.cpu_thread_count === "number"
           ? capRecord.cpu_thread_count

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 
 import { SESSIONS_PATH } from "../api/apiPaths";
 import type { SessionListResource } from "../api/apiTypes";
@@ -72,6 +72,20 @@ export function useSessionCollection(): {
     resolveRevision: () => null,
     resourceKey: SESSIONS_PATH,
   });
+  const refetch = resource.refetch;
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const handleRefresh = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refetch();
+    };
+    window.addEventListener("focus", handleRefresh);
+    document.addEventListener("visibilitychange", handleRefresh);
+    return () => {
+      window.removeEventListener("focus", handleRefresh);
+      document.removeEventListener("visibilitychange", handleRefresh);
+    };
+  }, [refetch]);
   const state = resolveSessionCollectionResourceState(resource, activeSessionId);
 
   return { resource, state };

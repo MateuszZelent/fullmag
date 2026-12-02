@@ -14,6 +14,8 @@ import {
   runFdmGridRefreshOperation,
 } from "@/kernel/authoring/geometryLifecycleCommandContributions";
 import { KernelContext } from "@/kernel/KernelContext";
+import { usePlatformCapabilitiesResource } from "@/kernel/resources/runtimeExplorerResources";
+import { useGpuTelemetryResource } from "@/kernel/resources/studyRuntimeResources";
 
 import type { InspectorPanelProps } from "../../inspectorTypes";
 import type { InspectorFact, InspectorNotice, InspectorSpec } from "../../template";
@@ -93,10 +95,17 @@ function ConnectedStudyExecutionInspectorPanel({
     stageDrafts,
   } = useKernelStudyAuthoring(selection);
 
+  const gpuTelemetry = useGpuTelemetryResource();
+  const platformCapabilities = usePlatformCapabilitiesResource();
+
   const hydratedBaseline = useMemo<StudyExecutionDraft>(
     () =>
       buildHydratedStudyExecutionBaseline({
         globalDraft,
+        gpuTelemetry: gpuTelemetry.data,
+        platformCapabilities: platformCapabilities.data as
+          | { lanes?: readonly { backend?: string; device?: string; status?: string }[] }
+          | null,
         requestedDiscretization,
         runtimeStatus,
         sceneData,
@@ -105,6 +114,8 @@ function ConnectedStudyExecutionInspectorPanel({
       }),
     [
       globalDraft,
+      gpuTelemetry.data,
+      platformCapabilities.data,
       requestedDiscretization,
       runtimeStatus,
       sceneData,
