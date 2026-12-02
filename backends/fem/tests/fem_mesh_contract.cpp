@@ -79,12 +79,14 @@ static_assert(sizeof(fullmag_fem_plan_desc_v4) == 1672u, "canonical marker v4 AB
 
 namespace {
 
-void check(bool condition, const char *message) {
-    if (!condition) {
-        std::fprintf(stderr, "FAIL: %s\n", message);
-        std::exit(1);
-    }
-}
+// Validators can reallocate the error string. Evaluate the message only after the call.
+#define check(condition, message) \
+    do { \
+        if (!(condition)) { \
+            std::fprintf(stderr, "FAIL %s:%d: %s: %s\n", __FILE__, __LINE__, #condition, (message)); \
+            std::exit(1); \
+        } \
+    } while (false)
 
 struct MeshBuffers {
     std::vector<double> nodes_xyz{
@@ -621,7 +623,7 @@ void native_mixed_body_certificate_preserves_legacy_multibody_tet_lane() {
     source.cell_nodes = {
         0u, 1u, 2u, 3u,
         4u, 5u, 6u, 7u,
-        10u, 11u, 12u, 13u,
+        10u, 11u, 12u, 14u,  // use the pyramid apex for the air tet
     };
     source.cell_global_ordinals = {100u, 101u, 102u};
     source.cell_markers = {7u, 11u, 0u};
@@ -646,6 +648,12 @@ void native_mixed_body_certificate_preserves_legacy_multibody_tet_lane() {
     check(
         fullmag::fem::validate_mixed_body_certificate_v2(plan, nullptr, error),
         error.c_str());
+
+    source.cell_nodes.back() = 13u;  // the four base vertices are coplanar
+    plan.mesh = source.desc();
+    check(!fullmag::fem::validate_mixed_body_certificate_v2(plan, nullptr, error),
+          "a flat air tetrahedron must still fail mesh validation");
+    check(error.find("non-positive Jacobian") != std::string::npos, error.c_str());
 }
 
 void native_mixed_body_certificate_rejects_shared_nodes_bridges_and_contact() {
@@ -1063,6 +1071,8 @@ void element_family_tables_cover_all_supported_cells() {
     exact(topology.edges, {0,2,4,6,8,10,12,14,16,18,20,22,24}, {0,1,1,2,2,3,3,0,4,5,5,6,6,7,7,4,0,4,1,5,2,6,3,7}, "hex edge orientation");
     check(!fullmag::fem::element_topology(99u, topology), "unknown cell topology rejects");
 }
+
+#undef check
 
 } // namespace
 
