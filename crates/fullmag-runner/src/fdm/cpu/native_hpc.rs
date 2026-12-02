@@ -1493,7 +1493,7 @@ mod native_impl {
     }
 
     fn is_due(time: f64, next_time: f64) -> bool {
-        time + 1.0e-15 * time.abs().max(1.0) >= next_time
+        crate::schedules::mechanical_due_through(time) >= next_time
     }
 
     fn compute_llg_rhs(
@@ -2225,6 +2225,7 @@ mod native_impl {
         let mut m = initial_magnetization.clone();
         let start_time = state.time_seconds;
         let mut field_schedules = collect_field_schedules(outputs, start_time);
+        artifacts.start_field_schedule(start_time, crate::schedules::FieldScheduleClock::CpuMechanics)?;
         let mut steps: Vec<StepStats> = Vec::new();
         let mut step_count = 0u64;
         let mut last_dt = 0.0_f64;
@@ -3055,9 +3056,7 @@ mod native_impl {
                         due.push(sched.name.clone());
                         sched.last_sampled_step = Some(step_count);
                         if sched.every_seconds > 0.0 {
-                            while sched.next_time
-                                <= state.time_seconds
-                                    + 1.0e-15 * state.time_seconds.abs().max(1.0)
+                            while sched.next_time <= crate::schedules::mechanical_due_through(state.time_seconds)
                             {
                                 sched.next_time += sched.every_seconds;
                             }
@@ -3392,6 +3391,7 @@ mod native_impl {
             ArtifactRecorder::in_memory(initial_provenance)
         };
         let mut field_schedules = collect_field_schedules(outputs, start_time);
+        artifacts.start_field_schedule(start_time, crate::schedules::FieldScheduleClock::CpuMechanics)?;
         let mut steps: Vec<StepStats> = Vec::new();
         let mut step_count = 0u64;
         let mut last_dt = 0.0_f64;
@@ -4055,7 +4055,7 @@ mod native_impl {
                     due.push(sched.name.clone());
                     sched.last_sampled_step = Some(step_count);
                     if sched.every_seconds > 0.0 {
-                        while sched.next_time <= cur_time + 1.0e-15 * cur_time.abs().max(1.0) {
+                        while sched.next_time <= crate::schedules::mechanical_due_through(cur_time) {
                             sched.next_time += sched.every_seconds;
                         }
                     } else {
