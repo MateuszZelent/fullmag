@@ -167,7 +167,6 @@ export const AnalysisTableSurface = memo(function AnalysisTableSurface({
           : undefined,
         presentation,
         primary: "Ready",
-        trust: "unknown",
       }}
       title={xAxisId}
       toolbar={<ChartDisplayUnitControls displayUnits={displayUnits ?? {}} onDisplayUnitsChange={onDisplayUnitsChange} series={chartSeries} />}

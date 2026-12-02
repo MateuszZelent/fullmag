@@ -13,6 +13,7 @@ import { buildRuntimeDiagnosticTree } from "./diagnosticExplorerNodes";
 import { buildRuntimeJobTree } from "./jobExplorerNodes";
 import { buildRuntimeResourceTree } from "./resourceExplorerNodes";
 import { buildStudyNodes } from "./study/studyExplorerNodes";
+import { buildModelResultsShortcutsNode } from "./modelResultsShortcuts";
 import { buildPhysicsGraphTree, withMaskAntennaModules } from "./physicsGraphTree";
 import {
   buildAirboxPresentationNode,
@@ -156,7 +157,8 @@ export function buildModelTree(
       : domainLane === "fem"
         ? buildMeshPolicyNode(snapshot?.mesh ?? null)
         : buildUnresolvedMeshPolicyNode(snapshot?.domainPresentationStatus),
-    buildStudyNodes(snapshot?.study ?? null),
+    buildStudyNodes(snapshot?.study ?? null, resources),
+    buildModelResultsShortcutsNode(snapshot, resources),
   );
 
   return [buildSessionRootNode(sessionChildren)];
@@ -235,7 +237,7 @@ export function buildExplorerTree(
     );
   }
   if (tabId === "jobs") return buildRuntimeJobTree(runtime?.jobs);
-  if (tabId === "helper" || tabId === "errors") return [];
+  if (tabId === "live-charts" || tabId === "helper" || tabId === "errors") return [];
 
   return buildRuntimeDiagnosticTree(runtime?.diagnostics);
 }

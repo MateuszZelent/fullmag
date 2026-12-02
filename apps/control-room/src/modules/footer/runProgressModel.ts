@@ -662,3 +662,97 @@ export function formatClockTime(ms: number | null): string {
   if (ms === null) return "";
   return new Date(ms).toLocaleTimeString("en-GB", { hour12: false });
 }
+
+export type RunActivityToneFilter = "all" | "attention" | "danger" | "warning";
+
+export interface RunActivityFilters {
+  query: string;
+  tone: RunActivityToneFilter;
+}
+
+export function filterRunActivityRows(
+  rows: readonly RunActivityRow[],
+  filters: RunActivityFilters,
+): RunActivityRow[] {
+  const query = filters.query.trim().toLowerCase();
+  return rows.filter((row) => {
+    if (filters.tone === "attention" && row.tone !== "danger" && row.tone !== "warning") {
+      return false;
+    }
+    if (filters.tone === "danger" && row.tone !== "danger") return false;
+    if (filters.tone === "warning" && row.tone !== "warning") return false;
+    if (!query) return true;
+    const haystack = [
+      row.source,
+      row.text,
+      row.status ?? "",
+      row.detail ?? "",
+      row.operationId ?? "",
+    ].join(" ").toLowerCase();
+    return haystack.includes(query);
+  });
+}
+
+export function serializeRunActivityRows(rows: readonly RunActivityRow[]): string {
+  return rows
+    .map((row) => {
+      const time = formatClockTime(row.atMs) || "--:--:--";
+      const status = row.status ? ` [${row.status}]` : "";
+      const duration = row.durationMs !== null ? ` (${formatRunDuration(row.durationMs)})` : "";
+      const detail = row.detail ? ` — ${row.detail}` : "";
+      return `[${time}] ${row.source}${status} ${row.text}${duration}${detail}`;
+    })
+    .join("\n");
+}
+
+export function serializeRunProgressSummary(
+  model: RunProgressModel,
+  nowMs: number | null,
+): string {
+  const lines: string[] = [];
+  const headerParts = [
+    `Operations: ${model.headline}`,
+    model.runId ? `run ${model.runId}` : null,
+    model.overallPercent !== null ? `${model.overallPercent}%` : null,
+  ].filter(Boolean);
+  lines.push(headerParts.join(" · "));
+
+  if (model.focus) lines.push(`Focus: ${model.focus}`);
+  const runEnd = model.endedAtMs ?? (model.phase === "preparing" || model.phase === "running" ? nowMs : null);
+  if (model.startedAtMs !== null && runEnd !== null) {
+    lines.push(`Elapsed: ${formatRunDuration(Math.max(0, runEnd - model.startedAtMs))}`);
+  }
+  if (model.failure) lines.push(`Failure: ${model.failure}`);
+  if (model.gaps.length > 0) lines.push(`Projection gaps: ${model.gaps.join("; ")}`);
+
+  if (model.steps.length > 0) {
+    lines.push("");
+    lines.push("Steps:");
+    for (const step of model.steps) {
+      const name = step.ordinal !== null ? `${step.ordinal}. ${step.title}` : step.title;
+      const pct = step.percent !== null ? ` ${Math.round(step.percent)}%` : "";
+      const elapsed = runStepElapsedMs(step, nowMs);
+      const duration = elapsed !== null ? ` (${formatRunDuration(elapsed)})` : "";
+      const metric = step.metric
+        ? ` · ${step.metric.label}: ${step.metric.value}${step.metric.target ? ` (target ${step.metric.target})` : ""}`
+        : "";
+      const msg = step.message ? ` · ${step.message}` : "";
+      lines.push(`- [${step.state}] ${name}${pct}${duration}${metric}${msg}`);
+    }
+  }
+
+  if (model.activity.length > 0) {
+    lines.push("");
+    lines.push(`Activity (${model.activity.length} entries):`);
+    lines.push(serializeRunActivityRows(model.activity.slice(0, 20)));
+  }
+
+  return lines.join("\n");
+}
+
+export function isActivityScrolledToTop(
+  element: Pick<HTMLElement, "scrollTop">,
+  tolerancePx = 4,
+): boolean {
+  return element.scrollTop <= tolerancePx;
+}

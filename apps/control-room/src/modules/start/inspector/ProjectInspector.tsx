@@ -1,4 +1,4 @@
-import { BookOpen, Box, GraduationCap, Import, Info, LayoutGrid, Settings, type LucideIcon } from "lucide-react";
+import { BookOpen, Box, ChartSpline, GraduationCap, Import, Info, LayoutGrid, Settings, type LucideIcon } from "lucide-react";
 
 import type { ScriptSaver } from "../model/scriptOpen";
 import type { ProjectCreator } from "../model/scriptProject";
@@ -36,6 +36,11 @@ const INSPECTOR_HINTS: Readonly<Record<StartSection, InspectorHint>> = {
     icon: Import,
     title: "Nothing staged",
     body: "Choose a file and Fullmag reports what maps cleanly and what needs a decision before anything is written. A translated .mx3 is saved as a Python script.",
+  },
+  analyze: {
+    icon: ChartSpline,
+    title: "Offline postprocessing",
+    body: "Launch an empty Analyze Studio session, inspect an external simulation or multi-run sweep folder, or open a standalone .zarr / .h5 trajectory without starting a solver.",
   },
   docs: {
     icon: BookOpen,

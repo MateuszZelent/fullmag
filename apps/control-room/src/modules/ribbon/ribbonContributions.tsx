@@ -18,6 +18,7 @@ import {
   Eye,
   FlaskConical,
   Focus,
+  FolderOpen,
   FunctionSquare,
   Grid3X3,
   Hammer,
@@ -43,6 +44,7 @@ import {
   Scissors,
   Sigma,
   SkipForward,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Target,
@@ -81,8 +83,9 @@ import {
   normalizeQuantityIdOrDefault,
   sameQuantityId,
 } from "@/kernel/api/quantityIds";
+import type { AnalyzeModuleId } from "@/kernel/analysis";
 import type { CommandRegistry } from "@/kernel/commands/CommandRegistry";
-import type { CommandContext } from "@/kernel/commands/commandTypes";
+import type { CommandContext, CommandContribution } from "@/kernel/commands/commandTypes";
 import type { CommandFeedbackNotice } from "@/kernel/commands/CommandFeedbackController";
 import { SESSION_STATUS_RESOURCE_KEY } from "@/kernel/resources/useSessionStatus";
 import { resolveSessionDiscretization } from "@/kernel/resources/sessionDiscretization";
@@ -156,6 +159,19 @@ import {
   RIBBON_PHYSICS_CREATE_FROZEN_SPINS_COMMAND,
   RIBBON_PHYSICS_CREATE_SPIN_INTERFACE_COMMAND,
   RIBBON_PHYSICS_CREATE_SPIN_TRANSPORT_COMMAND,
+  RIBBON_RESULTS_COMPARE_MODES_AB_COMMAND,
+  RIBBON_RESULTS_COMPARE_RUNS_COMMAND,
+  RIBBON_RESULTS_COPY_PYTHON_COMMAND,
+  RIBBON_RESULTS_EXPORT_DATA_COMMAND,
+  RIBBON_RESULTS_EXPORT_FIGURE_COMMAND,
+  RIBBON_RESULTS_LAYOUT_2D_COMMAND,
+  RIBBON_RESULTS_LAYOUT_3D_COMMAND,
+  RIBBON_RESULTS_LAYOUT_CHARTS_COMMAND,
+  RIBBON_RESULTS_LAYOUT_SPLIT_2D_COMMAND,
+  RIBBON_RESULTS_LAYOUT_SPLIT_3D_COMMAND,
+  RIBBON_RESULTS_OPEN_ANALYZE_COMMAND,
+  RIBBON_RESULTS_OPEN_FOLDER_BATCH_COMMAND,
+  RIBBON_RESULTS_OPEN_POSTPROCESS_COMMAND,
   RIBBON_SELECTION_FOCUS_AIRBOX_COMMAND,
   RIBBON_VISUALIZATION_APPLY_GLOBAL_QUANTITY_COMMAND,
   RIBBON_VISUALIZATION_PATCH_AIRBOX_COMMAND,
@@ -799,71 +815,162 @@ const resultsTab: RibbonTabContent = {
   tabId: "results",
   groups: [
     {
-      id: "quantity",
-      title: "Quantity",
-      subtitle: "resources",
-      tone: "neutral",
+      id: "results-analyze",
+      title: "Analyze",
+      subtitle: "studio",
+      tone: "compose",
       actions: [
-        { id: "res-m",          icon: icon(Magnet),    label: "M",         active: true, iconColor: "text-pink-400",    menu: radioMenu("results-quantity", "Result quantity", "m", [["m", "Magnetization / m"], ["H_eff", "H_eff"], ["H_demag", "H_demag"], ["H_ex", "H_ex"], ["H_ani", "H_ani"], ["H_ant", "H_ant"], ["torque", "torque"], ["eden_total", "ε_total"], ["eden_ex", "ε_ex"], ["eden_demag", "ε_demag"], ["eden_ext", "ε_ext"], ["eden_ani", "ε_ani"], ["eden_dmi", "ε_dmi"], ["mat_ms", "M_sat"], ["mat_aex", "A_ex"], ["mat_alpha", "α"], ["mat_dind", "D_ind"], ["mat_dbulk", "D_bulk"]]) },
-        { id: "res-heff",       icon: icon(Zap),       label: "H_eff",                   iconColor: "text-yellow-400" },
-        { id: "res-demag",      icon: icon(Sigma),     label: "H_demag",                 iconColor: "text-violet-300" },
-        { id: "res-exchange",   icon: icon(Zap),       label: "H_ex",                    iconColor: "text-amber-400" },
-        { id: "res-anis",       icon: icon(Target),    label: "H_anis",                  iconColor: "text-rose-400" },
-        { id: "res-torque",     icon: icon(Activity),  label: "Torque",                  iconColor: "text-cyan-300" },
-        { id: "res-energy",     icon: icon(BarChart3), label: "Energy",                  iconColor: "text-teal-400" },
+        {
+          id: "results-open-analyze",
+          icon: icon(Sparkles),
+          label: "Open in Analyze",
+          commandId: RIBBON_RESULTS_OPEN_ANALYZE_COMMAND,
+          iconColor: C.mauve,
+          size: "large",
+          splitButton: true,
+          tooltip: "Open the active study, saved run, or folder in Mauve Analyze Studio",
+          menu: [
+            { type: "label", id: "results-open-analyze:label", label: "Analyze Studio" },
+            {
+              type: "item",
+              id: "results-open-analyze:studio",
+              label: "Open Analyze Studio",
+              commandId: RIBBON_RESULTS_OPEN_ANALYZE_COMMAND,
+            },
+            {
+              type: "item",
+              id: "results-open-analyze:postprocess",
+              label: "Postprocess .zarr / .h5",
+              commandId: RIBBON_RESULTS_OPEN_POSTPROCESS_COMMAND,
+            },
+            {
+              type: "item",
+              id: "results-open-analyze:folder-batch",
+              label: "Open Folder / Batch",
+              commandId: RIBBON_RESULTS_OPEN_FOLDER_BATCH_COMMAND,
+            },
+          ],
+        },
+        {
+          id: "results-postprocess",
+          icon: icon(SlidersHorizontal),
+          label: "Postprocess .zarr / .h5",
+          commandId: RIBBON_RESULTS_OPEN_POSTPROCESS_COMMAND,
+          iconColor: C.lavender,
+          tooltip: "Launch trajectory FFT, dispersion S(k,f), STFT, and core tracking for .zarr / .h5 files",
+        },
+        {
+          id: "results-open-folder-batch",
+          icon: icon(FolderOpen),
+          label: "Open Folder / Batch",
+          commandId: RIBBON_RESULTS_OPEN_FOLDER_BATCH_COMMAND,
+          iconColor: C.teal,
+          tooltip: "Browse and open a single FDM/FEM simulation folder or multi-run sweep directory",
+        },
       ],
     },
     {
-      id: "plot-tools",
-      title: "Plot",
-      subtitle: "charts",
-      tone: "neutral",
+      id: "results-compare",
+      title: "Compare",
+      subtitle: "runs · modes",
+      tone: "selection",
       actions: [
-        { id: "results-chart",    icon: icon(BarChart3), label: "Chart",    preview: true, disabled: true, iconColor: "text-emerald-400", menu: menu("results-chart",   "Chart",    ["Magnetization vs time", "Energy vs time", "Spectrum", "Dispersion", "Mode map"]) },
-        { id: "results-snapshot", icon: icon(Camera),    label: "Snapshot", preview: true, disabled: true, iconColor: "text-violet-400" },
+        {
+          id: "results-compare-runs",
+          icon: icon(Layers3),
+          label: "Compare Runs",
+          commandId: RIBBON_RESULTS_COMPARE_RUNS_COMMAND,
+          iconColor: C.blue,
+          tooltip: "Pin up to 4 runs or folders for side-by-side comparison in Analyze Studio",
+        },
+        {
+          id: "results-compare-modes-ab",
+          icon: icon(Columns2),
+          label: "Mode A vs B",
+          commandId: RIBBON_RESULTS_COMPARE_MODES_AB_COMMAND,
+          iconColor: C.mauve,
+          tooltip: "Compare two spatial eigenmodes or response fields side by side in Analyze Studio",
+        },
+      ],
+    },
+    {
+      id: "results-layout",
+      title: "Layout",
+      subtitle: "analyze surface",
+      tone: "compute",
+      actions: [
+        {
+          id: "results-layout-charts",
+          icon: icon(BarChart3),
+          label: "Charts",
+          commandId: RIBBON_RESULTS_LAYOUT_CHARTS_COMMAND,
+          iconColor: C.sky,
+          tooltip: "Show Analyze Studio charts surface",
+        },
+        {
+          id: "results-layout-2d",
+          icon: icon(Grid3X3),
+          label: "Analyze 2D",
+          commandId: RIBBON_RESULTS_LAYOUT_2D_COMMAND,
+          iconColor: C.teal,
+          tooltip: "Show 2D spatial mode / field slice surface inside Analyze Studio",
+        },
+        {
+          id: "results-layout-3d",
+          icon: icon(Box),
+          label: "Analyze 3D",
+          commandId: RIBBON_RESULTS_LAYOUT_3D_COMMAND,
+          iconColor: C.mauve,
+          tooltip: "Show Canvas2D 3D spatial mode / field surface inside Analyze Studio",
+        },
+        {
+          id: "results-layout-split-2d",
+          icon: icon(Columns2),
+          label: "Split +2D",
+          commandId: RIBBON_RESULTS_LAYOUT_SPLIT_2D_COMMAND,
+          iconColor: C.teal,
+          tooltip: "Split Analyze Studio between active physics charts and Analyze 2D",
+        },
+        {
+          id: "results-layout-split-3d",
+          icon: icon(Move3D),
+          label: "Split +3D",
+          commandId: RIBBON_RESULTS_LAYOUT_SPLIT_3D_COMMAND,
+          iconColor: C.lavender,
+          tooltip: "Split Analyze Studio between active physics charts and Analyze 3D",
+        },
       ],
     },
     {
       id: "results-export",
       title: "Export",
-      subtitle: "artifacts",
+      subtitle: "publication",
       tone: "sync",
       actions: [
-        { id: "export-vtk",   icon: icon(Download), label: "VTK",   commandId: "study.save-vtk", iconColor: "text-blue-400",    menu: menu("results-export", "Export data", ["Field buffer", "Scalar table", "VTK file"]) },
-        { id: "export-state",icon: icon(Save),      label: "Save State", commandId: "study.save-state", iconColor: "text-emerald-400" },
-      ],
-    },
-    {
-      id: "analyze",
-      title: "Analyze",
-      subtitle: "post-process",
-      tone: "compose",
-      actions: [
-        { id: "results-spectrum",     icon: icon(BarChart3), label: "Spectrum",      preview: true, disabled: true, iconColor: "text-violet-400" },
-        { id: "results-vortex-add",   icon: icon(Circle),    label: "Vortex",        preview: true, disabled: true, iconColor: "text-cyan-400" },
-        { id: "results-add-spectrum", icon: icon(Plus),      label: "Add Spectrum",  preview: true, disabled: true, iconColor: "text-violet-400" },
-        { id: "results-dispersion",   icon: icon(BarChart3), label: "Add Dispersion", preview: true, disabled: true, iconColor: "text-sky-400" },
-        { id: "results-modes",        icon: icon(Sigma),     label: "Add Modes",     preview: true, disabled: true, iconColor: "text-teal-400" },
-      ],
-    },
-    {
-      id: "results-vortex",
-      title: "Time Domain",
-      subtitle: "traces",
-      actions: [
-        { id: "add-time-traces",icon: icon(BarChart3),  label: "Add Time Traces",  preview: true, disabled: true, iconColor: "text-rose-400" },
-        { id: "add-fft",        icon: icon(FunctionSquare), label: "Add FFT / PSD", preview: true, disabled: true, iconColor: "text-violet-400" },
-        { id: "add-trajectory", icon: icon(Move3D),     label: "Add Trajectory",   preview: true, disabled: true, iconColor: "text-fuchsia-300" },
-        { id: "add-orbit",      icon: icon(Circle),     label: "Add Orbit",       preview: true, disabled: true, iconColor: "text-sky-400" },
-      ],
-    },
-    {
-      id: "results-workspaces",
-      title: "Workspaces",
-      subtitle: "tables",
-      actions: [
-        { id: "add-quantity-ws", icon: icon(Plus), label: "Add Quantity", preview: true, disabled: true, iconColor: "text-teal-400" },
-        { id: "add-table-ws",    icon: icon(ListChecks), label: "Add Table", preview: true, disabled: true, iconColor: "text-sky-400" },
+        {
+          id: "results-export-figure",
+          icon: icon(Camera),
+          label: "Publication Figure",
+          commandId: RIBBON_RESULTS_EXPORT_FIGURE_COMMAND,
+          iconColor: C.peach,
+          tooltip: "Export a publication-ready SVG / PNG figure from Analyze Studio",
+        },
+        {
+          id: "results-copy-python",
+          icon: icon(FunctionSquare),
+          label: "Copy Python",
+          commandId: RIBBON_RESULTS_COPY_PYTHON_COMMAND,
+          iconColor: C.green,
+          tooltip: "Copy a reproducible Python analysis script for the active source",
+        },
+        {
+          id: "results-export-data",
+          icon: icon(Download),
+          label: "Export Data",
+          commandId: RIBBON_RESULTS_EXPORT_DATA_COMMAND,
+          iconColor: C.blue,
+          tooltip: "Export curves, spectra, mode data, or provenance metadata",
+        },
       ],
     },
   ],
@@ -898,9 +1005,19 @@ type RibbonSessionStatus = {
   >;
 };
 
+export interface RibbonActiveAnalyzeModuleContext {
+  readonly id: AnalyzeModuleId;
+  readonly label: string;
+  readonly commands: readonly CommandContribution[];
+}
+
 export interface RibbonBuildContext {
   /** Mode or response field currently shown as the viewport quantity, if any. */
   activeAnalysisField?: { fieldId: string; label: string } | null;
+  /** Active Mauve Analyze Studio plugin commands surfaced when in Analyze. */
+  activeAnalyzeModule?: RibbonActiveAnalyzeModuleContext | null;
+  /** True when the main viewport is currently displaying Analyze Studio (`analysis-plots`). */
+  isAnalyzeViewportActive?: boolean;
   api?: { visualization: RibbonVisualizationApi };
   commandContext?: CommandContext;
   commandFeedback?: readonly CommandFeedbackNotice[];
@@ -1189,78 +1306,56 @@ export function resolveRibbonVisualizationTarget({
   return resolved;
 }
 
-function resultsQuantityCommandInput(quantityId: string) {
-  return globalQuantityCommandInput(quantityId, true);
+function buildActiveAnalyzePluginCommandsGroup(
+  activeModule: RibbonActiveAnalyzeModuleContext | null | undefined,
+  context: RibbonBuildContext,
+): RibbonTabContent["groups"][number] | null {
+  if (!activeModule || activeModule.commands.length === 0) return null;
+  return {
+    id: `results-module:${activeModule.id}`,
+    title: activeModule.label,
+    subtitle: "module actions",
+    tone: "compose",
+    actions: activeModule.commands.map((command) => {
+      const enabled =
+        context.commandContext && command.isEnabled
+          ? command.isEnabled(context.commandContext)
+          : true;
+      const active =
+        context.commandContext && command.isActive
+          ? command.isActive(context.commandContext)
+          : false;
+      const disabledReason =
+        !enabled && context.commandContext && command.disabledReason
+          ? command.disabledReason(context.commandContext)
+          : null;
+      return {
+        id: command.id,
+        commandId: command.id,
+        icon: command.icon ?? icon(Sparkles),
+        label: command.title,
+        iconColor: C.mauve,
+        active,
+        disabled: !enabled,
+        ...(command.shortcut ? { shortcut: command.shortcut } : {}),
+        ...(disabledReason ? { tooltip: disabledReason } : {}),
+      };
+    }),
+  };
 }
 
-function buildResultsQuantityGroup(
-  group: RibbonTabContent["groups"][number],
+function buildResultsTabContent(
+  content: RibbonTabContent,
   context: RibbonBuildContext,
-): RibbonTabContent["groups"][number] {
-  const activeQuantityId = normalizeQuantityIdOrDefault(
-    context.visualizationState?.quantity?.active_quantity_id ??
-      context.visualizationState?.active_quantity_id,
-  );
-  const resultQuantityIds = new Map([
-    ["res-m", "m"],
-    ["res-heff", "H_eff"],
-    ["res-demag", "H_demag"],
-    ["res-exchange", "H_ex"],
-    ["res-anis", "H_ani"],
-    ["res-torque", "torque"],
-    ["res-energy", "eden_total"],
-  ]);
-
-  // While a mode field is shown it is the active quantity, so no model
-  // quantity is marked active and the mode appears as its own entry.
-  const analysisField = context.activeAnalysisField ?? null;
-  const modeActions: RibbonTabContent["groups"][number]["actions"] = analysisField
-    ? [
-        {
-          id: "res-analysis-field",
-          icon: icon(Waves),
-          label: "Mode",
-          active: true,
-          iconColor: "text-sky-300",
-          // Toggle semantics: pressing the active mode returns to the model quantity.
-          commandId: "analysis.frequency-domain.clear-3d-overlay",
-          tooltip: `${analysisField.label} — click or choose another quantity to leave the mode view`,
-        },
-      ]
-    : [];
-
+): RibbonTabContent {
+  const pluginGroup =
+    context.isAnalyzeViewportActive !== false
+      ? buildActiveAnalyzePluginCommandsGroup(context.activeAnalyzeModule, context)
+      : null;
+  if (!pluginGroup) return content;
   return {
-    ...group,
-    actions: [...group.actions.map((action) => {
-      const quantityId = resultQuantityIds.get(action.id);
-      if (!quantityId) return action;
-      return {
-        ...action,
-        active: !analysisField && sameQuantityId(activeQuantityId, quantityId),
-        commandId: action.menu
-          ? action.commandId
-          : RIBBON_VISUALIZATION_APPLY_GLOBAL_QUANTITY_COMMAND,
-        commandInput: action.menu
-          ? action.commandInput
-          : resultsQuantityCommandInput(quantityId),
-        menu: action.menu?.map((node) =>
-          node.type === "radio-group" && node.id === "results-quantity:radio"
-            ? {
-                ...node,
-                value: activeQuantityId,
-                commandId: RIBBON_VISUALIZATION_APPLY_GLOBAL_QUANTITY_COMMAND,
-                items: node.items.map((item) => ({
-                  ...item,
-                  preview: false,
-                  disabled: false,
-                })),
-                commandInput: (value: string) =>
-                  resultsQuantityCommandInput(value),
-              }
-            : node,
-        ),
-      };
-    }), ...modeActions],
+    ...content,
+    groups: [...content.groups, pluginGroup],
   };
 }
 
@@ -1329,12 +1424,7 @@ export function buildRibbonTabContent(
   }
 
   if (tabId === "results" && context) {
-    resolvedContent = {
-      ...content,
-      groups: content.groups.map((group) =>
-        group.id === "quantity" ? buildResultsQuantityGroup(group, context) : group,
-      ),
-    };
+    resolvedContent = buildResultsTabContent(content, context);
   }
 
   if (tabId === "mesh" && context) {
@@ -1355,30 +1445,36 @@ export function buildRibbonTabContent(
  * shown mode field.
  */
 export function buildAnalysisContextTabContent(context?: RibbonBuildContext): RibbonTabContent {
+  const pluginGroup = context
+    ? buildActiveAnalyzePluginCommandsGroup(context.activeAnalyzeModule, context)
+    : null;
   const content: RibbonTabContent = {
     tabId: "results",
     groups: [
       {
         id: "analysis-view",
-        title: "View",
-        subtitle: "chart · field",
+        title: "Layout",
+        subtitle: "analyze surface",
         tone: "compute",
         actions: [
-          { id: "analysis-show-chart", icon: icon(BarChart3), label: "Chart", iconColor: "text-sky-300", commandId: RIBBON_ANALYSIS_SHOW_CHART_COMMAND },
-          { id: "analysis-show-field", icon: icon(Box), label: "3D field", iconColor: "text-teal-400", commandId: RIBBON_ANALYSIS_SHOW_FIELD_COMMAND },
-          { id: "analysis-show-chart-and-field", icon: icon(Columns2), label: "Chart + 3D", iconColor: "text-sky-300", commandId: RIBBON_ANALYSIS_SHOW_CHART_AND_FIELD_COMMAND },
+          { id: "analysis-show-chart", icon: icon(BarChart3), label: "Charts", iconColor: C.sky, commandId: RIBBON_ANALYSIS_SHOW_CHART_COMMAND },
+          { id: "analysis-show-2d", icon: icon(Grid3X3), label: "Analyze 2D", iconColor: C.teal, commandId: RIBBON_RESULTS_LAYOUT_2D_COMMAND },
+          { id: "analysis-show-field", icon: icon(Box), label: "Analyze 3D", iconColor: C.mauve, commandId: RIBBON_ANALYSIS_SHOW_FIELD_COMMAND },
+          { id: "analysis-show-chart-and-field", icon: icon(Columns2), label: "Split +3D", iconColor: C.lavender, commandId: RIBBON_ANALYSIS_SHOW_CHART_AND_FIELD_COMMAND },
+          { id: "analysis-compare-ab", icon: icon(Columns2), label: "Mode A vs B", iconColor: C.mauve, commandId: RIBBON_RESULTS_COMPARE_MODES_AB_COMMAND },
         ],
       },
       {
         id: "analysis-mode-field",
         title: "Mode field",
-        subtitle: "viewport quantity",
+        subtitle: "harmonic phase",
         tone: "neutral",
         actions: [
           { id: "analysis-stop-animation", icon: icon(Pause), label: "Stop animation", commandId: "analysis.frequency-domain.stop-3d-animation" },
-          { id: "analysis-clear-field", icon: icon(Trash2), label: "Leave mode view", commandId: "analysis.frequency-domain.clear-3d-overlay" },
+          { id: "analysis-clear-field", icon: icon(Trash2), label: "Clear active mode", commandId: "analysis.frequency-domain.clear-3d-overlay" },
         ],
       },
+      ...(pluginGroup ? [pluginGroup] : []),
     ],
   };
   const withCommandState = context?.commands ? applyCommandState(content, context) : content;

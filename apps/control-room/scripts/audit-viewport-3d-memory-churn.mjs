@@ -2268,6 +2268,10 @@ async function installFdmFixtureApi(page, fixture, requests) {
       await fulfillJson(route, fdmFieldCatalogFixture());
       return;
     }
+    if (path === "/v2/sessions/current/data/artifacts") {
+      await fulfillJson(route, []);
+      return;
+    }
     if (path === "/v2/sessions/current/data/domain/topology") {
       await fulfillEmpty(route, 204);
       return;

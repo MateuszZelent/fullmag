@@ -12,10 +12,12 @@ import { EChartsCanvasSurface } from "./EChartsCanvasSurface";
 import type { ChartRenderModel } from "./chartRenderer";
 
 const echarts = vi.hoisted(() => ({
+  connect: vi.fn(),
   init: vi.fn(() => ({
     dispatchAction: vi.fn(),
     dispose: vi.fn(),
     getDataURL: vi.fn(() => "data:image/png;base64,"),
+    group: "",
     off: vi.fn(),
     on: vi.fn(),
     resize: vi.fn(),
@@ -26,6 +28,7 @@ const echarts = vi.hoisted(() => ({
 vi.mock("echarts", () => echarts);
 
 afterEach(() => {
+  echarts.connect.mockClear();
   echarts.init.mockClear();
 });
 
@@ -275,6 +278,52 @@ describe("EChartsCanvasSurface", () => {
     expect(instance?.dispatchAction).toHaveBeenCalledTimes(1);
 
     await act(async () => root.unmount());
+    dom.restore();
+  });
+
+  it("connects syncGroupId via echarts.connect on mount and emits real physical point payloads on click", async () => {
+    const dom = installSimulationPreparationTestDom();
+    globalThis.getComputedStyle = (() => ({
+      direction: "ltr",
+      getPropertyValue: () => "",
+    })) as unknown as typeof getComputedStyle;
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const onPointClick = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <EChartsCanvasSurface
+          model={dummyModel}
+          onPointClick={onPointClick}
+          syncGroupId="live-charts-sync"
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const instance = echarts.init.mock.results.at(-1)?.value;
+    expect(instance?.group).toBe("live-charts-sync");
+    expect(echarts.connect).toHaveBeenCalledWith("live-charts-sync");
+
+    const clickCall = instance?.on.mock.calls.find(([name]: [string]) => name === "click");
+    const clickListener = clickCall?.[1] as ((event: unknown) => void) | undefined;
+    clickListener?.({ seriesId: "s1", data: [1, 2, 1], dataIndex: 1 });
+    expect(onPointClick).toHaveBeenCalledWith({
+      pointIndex: 1,
+      rowIndex: 1,
+      seriesId: "s1",
+      seriesLabel: "Series 1",
+      stageLabel: null,
+      unit: "m",
+      xSI: 1,
+      xUnit: "s",
+      ySI: 2,
+    });
+
+    await act(async () => root.unmount());
+    expect(instance?.group).toBe("");
     dom.restore();
   });
 });

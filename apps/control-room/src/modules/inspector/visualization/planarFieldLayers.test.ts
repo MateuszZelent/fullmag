@@ -42,11 +42,22 @@ describe("planar field layers", () => {
     expect(layer.vectors_visible).toBe(false);
   });
 
-  it("derives stable ids and scopes for objects and the Airbox", () => {
+  it("derives stable ids and scopes for objects, regions, mesh parts, FDM layers, and the Airbox", () => {
+    const part = { id: "part:tetrahedra", kind: "part" as const, label: "Tetrahedra" };
+    const region = { id: "region:film:core", kind: "region" as const, label: "film / core" };
+    const fdmLayer = { id: "fdm-native-layer:layer-0", kind: "fdm-native-layer" as const, label: "Bottom layer" };
+
     expect(layerIdForTarget("all")).toBe("all");
     expect(layerIdForTarget(film)).toBe("object:film");
     expect(layerIdForTarget(airbox)).toBe("airbox");
+    expect(layerIdForTarget(part)).toBe("part:tetrahedra");
+    expect(layerIdForTarget(region)).toBe("region:film:core");
+    expect(layerIdForTarget(fdmLayer)).toBe("layer:layer-0");
+
     expect(createFieldLayer(film).view_scope).toEqual({ kind: "object", scope_id: "film" });
+    expect(createFieldLayer(part).view_scope).toEqual({ kind: "mesh_part", scope_id: "tetrahedra" });
+    expect(createFieldLayer(region).view_scope).toEqual({ kind: "region", scope_id: "film", region_id: "core" });
+    expect(createFieldLayer(fdmLayer).view_scope).toEqual({ kind: "layer", scope_id: "layer-0" });
     expect(createFieldLayer(airbox)).toMatchObject({
       id: "airbox",
       quantity_id: "H_demag",

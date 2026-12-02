@@ -11,6 +11,7 @@ export function icon(Icon: typeof Play, props?: Record<string, unknown>) {
 export const C = {
   blue: "var(--fm-category-runtime)",
   lavender: "var(--fm-category-magnetization)",
+  mauve: "var(--fm-analyze-accent, var(--fm-chart-mauve))",
   pink: "var(--fm-category-magnetization)",
   red: "var(--fm-danger)",
   peach: "var(--fm-category-energy)",

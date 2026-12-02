@@ -1,11 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { AlertTriangle } from "lucide-react";
 
 import { SavedFieldMap } from "./SavedFieldMap";
 import { useSavedFieldPresentation } from "@/kernel/visualization/useObjectVisualization";
 
 import { useKernel } from "@/kernel/KernelContext";
+import { useLayoutSelector } from "@/kernel/layout/useLayout";
+import { createCommandContext } from "@/kernel/commands/commandContext";
 import { decodeFieldVector } from "@/kernel/api/codecs";
 import { normalizeTensorProjection } from "@/kernel/api/tensorFieldProjection";
 import {
@@ -54,6 +57,7 @@ import {
   resolvePlanarComponentDerivation,
 } from "./model/planarComponentDerivation";
 import {
+  formatSectionLength,
   objectSectionLayers,
   planarSectionAxes,
   resolvePlanarSectionGeometryFromMeta,
@@ -67,7 +71,11 @@ import {
 import { formatValueWithUnit } from "@/shared/domain/physics/displayUnits";
 import { isDirectionColormap } from "@/shared/visualization/directionColor";
 import { FieldMapAuxiliaryDiagnostics } from "./components/FieldMapAuxiliaryDiagnostics";
-import { PlanarColorLegend } from "./components/PlanarColorLegend";
+import {
+  PlanarColorLegend,
+  type PlanarColorRangeMode,
+  type PlanarColorRangeUpdate,
+} from "./components/PlanarColorLegend";
 import { PlanarCompositionSurface } from "./components/PlanarCompositionSurface";
 import { registerFieldMapCapture } from "./fieldMapCaptureRegistry";
 import { captureVisibleFieldMapPng } from "./fieldMapPngCapture";
@@ -78,6 +86,18 @@ import { PlanarNodeInspector } from "./components/PlanarNodeReadout";
 import type { PlanarFieldLayerRuntime } from "./hooks/usePlanarNodeProbes";
 import type { PlanarCompositionFrame } from "./model/planarCompositionFrame";
 import { withStalePlanarCropCleared } from "./model/planarCropPatch";
+import {
+  applyActivePlanarLayerUpdate,
+  buildActivePlanarLayerUpdate,
+  resolveActivePlanarFieldSpec,
+} from "./model/activePlanarLayer";
+import {
+  fieldMapDisplayStore,
+  useFieldMapDisplayOptions,
+  useFieldMapMeshTruncated,
+} from "./model/fieldMapDisplayStore";
+import { localProbe } from "./model/fieldMapProbe";
+import { renderQuantitySymbol } from "./model/planarQuantitySymbol";
 import { layerVisible, multisliceLayer } from "@/modules/inspector/public";
 import { PlanarProfileChart } from "./components/PlanarProfileChart";
 import { PlanarStatusBar } from "./components/PlanarStatusBar";
@@ -130,13 +150,20 @@ function planarLayerSettled(requested: boolean, status: ResourceStatus): boolean
 }
 
 function useFieldMapModuleController() {
-  const { layout, visualizationSync } = useKernel();
+  const kernel = useKernel();
+  const { visualizationSync } = kernel;
+  const displayOptions = useFieldMapDisplayOptions();
+  const meshTruncated = useFieldMapMeshTruncated();
   const { resourceKey: sessionFrameKey, sessionIdentity } = useSessionScopedResourceKey("planar-render-frame");
   const [pinned, setPinned] = useState<PlanarCursorUv | null>(null);
   const [compositionFrame, setCompositionFrame] = useState<PlanarCompositionFrame | null>(null);
   const [renderEvidence, setRenderEvidence] =
     useState<PlanarRenderEvidence | null>(null);
-  const active = layout.get().activeViewportMainModuleId === "field-map";
+  const active = useLayoutSelector(
+    (layoutState) =>
+      layoutState.activeViewportMainModuleId === "field-map" ||
+      layoutState.viewportCompanion?.moduleId === "field-map",
+  );
   const visualization = useVisualizationStateResource({ enabled: active });
   const canonicalPlanar = visualization.data?.planar;
   const presentationBase = useMemo(
@@ -729,9 +756,9 @@ function useFieldMapModuleController() {
     presentationPlanar,
     usingAuthoredFallback,
   ]);
-  // F6 B1: a line profile is a derived resource of the current sample. The
-  // segment belongs to one view identity, so a new source, plane or quantity
-  // drops it, while a layer step re-evaluates it on the new sample.
+  // F6 B1 & 2D-06: line profile always reads the active visible overlay layer
+  // in `planar.field_overlays` (shifting the segment into the layer's own UV
+  // frame), falling back safely to the base sample when no overlays exist.
   const [profileSegment, setProfileSegment] = useState<{
     key: string | null;
     segment: PlanarProfileSegment;
@@ -744,23 +771,78 @@ function useFieldMapModuleController() {
       setProfileSegment(segment ? { key: planarViewIdentityKey, segment } : null),
     [planarViewIdentityKey],
   );
-  const profile = usePlanarProfileResource(
+  const multislice = plan.source.kind === "default" && presentationPlanar?.multislice?.enabled
+    ? presentationPlanar.multislice
+    : null;
+  const compositionActive = !usingAuthoredFallback && !multislice && Boolean(presentationPlanar?.field_overlays?.length) && sample !== null;
+  const activeOverlayForProfile = useMemo(() => {
+    if (!compositionActive || !compositionFrame || compositionFrame.overlays.length === 0) return null;
+    const preferred = displayOptions.activeLayerId
+      ? compositionFrame.overlays.find((entry) => entry.id === displayOptions.activeLayerId)
+      : null;
+    return preferred ?? compositionFrame.overlays[compositionFrame.overlays.length - 1] ?? null;
+  }, [compositionActive, compositionFrame, displayOptions.activeLayerId]);
+  const profileSourceInfo = useMemo(() => {
+    if (activeOverlayForProfile) {
+      const parsed = planarFieldQueryFromMeta(
+        activeOverlayForProfile.meta.quantity_id,
+        plan.source,
+        activeOverlayForProfile.meta,
+      );
+      if (parsed.ok) {
+        const ownBounds = activeOverlayForProfile.meta.frame.bounds_uv_m;
+        const placedBounds = activeOverlayForProfile.model.bounds;
+        const shiftU = placedBounds[0] - (ownBounds[0] ?? 0);
+        const shiftV = placedBounds[2] - (ownBounds[2] ?? 0);
+        return {
+          display: activeOverlayForProfile.model.display,
+          layerKey: activeOverlayForProfile.id,
+          quantityId: activeOverlayForProfile.meta.quantity_id,
+          query: activeProfileSegment
+            ? buildFieldMapProfileQuery(
+                parsed.query,
+                {
+                  u0: activeProfileSegment.u0 - shiftU,
+                  u1: activeProfileSegment.u1 - shiftU,
+                  v0: activeProfileSegment.v0 - shiftV,
+                  v1: activeProfileSegment.v1 - shiftV,
+                },
+                PROFILE_SAMPLES,
+              )
+            : null,
+        };
+      }
+    }
+    return {
+      display: renderModel?.display ?? { axisUnit: "m" as const, legendUnit: "", probeScale: 1 },
+      layerKey: "base",
+      quantityId: plan.quantityId,
+      query: activeProfileSegment && canonicalSampleReady
+        ? buildFieldMapProfileQuery(dataQuery, activeProfileSegment, PROFILE_SAMPLES)
+        : null,
+    };
+  }, [
+    activeOverlayForProfile,
+    activeProfileSegment,
+    canonicalSampleReady,
+    dataQuery,
     plan.quantityId,
     plan.source,
-    activeProfileSegment && canonicalSampleReady
-      ? buildFieldMapProfileQuery(dataQuery, activeProfileSegment, PROFILE_SAMPLES)
-      : null,
+    renderModel?.display,
+  ]);
+  const profile = usePlanarProfileResource(
+    profileSourceInfo.quantityId,
+    plan.source,
+    profileSourceInfo.query,
     { enabled: plan.enabled },
   );
   // Keep the last profile of the same segment while a live refresh resamples it.
   const retainedProfile = useRetainedPlanarFrame(
-    activeProfileSegment ? `${planarViewIdentityKey}|${JSON.stringify(activeProfileSegment)}` : null,
+    activeProfileSegment
+      ? `${planarViewIdentityKey}|${profileSourceInfo.layerKey}|${JSON.stringify(activeProfileSegment)}`
+      : null,
     profile.data ?? null,
   );
-  // Multislice panels (F6 B2) replace the single surface for the Default source.
-  const multislice = plan.source.kind === "default" && presentationPlanar?.multislice?.enabled
-    ? presentationPlanar.multislice
-    : null;
   const profileLengthUnit = useMemo(() => activeProfileSegment && renderModel?.frame
     ? resolvePlanarAxes(
         {
@@ -805,9 +887,10 @@ function useFieldMapModuleController() {
       ? resolvePlanarSectionGeometryFromMeta(
           metaSection,
           canonicalPlanar.default_slice.plane,
+          domain.data,
         )
       : null,
-    [canonicalPlanar, metaSection],
+    [canonicalPlanar, domain.data, metaSection],
   );
   // Publish derived facts for keyboard commands and the Inspector (one owner).
   useEffect(() => {
@@ -818,6 +901,8 @@ function useFieldMapModuleController() {
   useEffect(() => () => {
     fieldMapStore.reset();
     planarToolStore.reset();
+    fieldMapDisplayStore.setMeshTruncated(null);
+    fieldMapDisplayStore.setProfileCursorFraction(null);
   }, []);
   const onSectionStep = useCallback((direction: -1 | 1) => {
     if (!sectionDefaultSlice) return;
@@ -861,7 +946,161 @@ function useFieldMapModuleController() {
     () => Object.fromEntries((visualization.data?.targets?.objects ?? []).map((target) => [`object:${target.scope_id}`, target.label])) as Record<string, string>,
     [visualization.data?.targets?.objects],
   );
-  const compositionActive = !usingAuthoredFallback && !multislice && Boolean(presentationPlanar?.field_overlays?.length) && sample !== null;
+  // 0 ms live cursor value directly from the decoded in-memory raster (`localProbe`, 2D-11).
+  const sampleCursorValue = useMemo(() => {
+    const activeModel = activeOverlayForProfile?.model ?? (!effectiveMetaOnlyBase ? renderModel : null);
+    if (
+      !activeModel ||
+      !activeModel.scalar ||
+      !activeModel.bounds ||
+      !activeModel.resolution ||
+      activeModel.resolution[0] <= 0 ||
+      activeModel.resolution[1] <= 0
+    ) {
+      return undefined;
+    }
+    return (cursor: PlanarCursorUv): string | null => {
+      const [uMin, uMax, vMin, vMax] = activeModel.bounds;
+      if (cursor.u_m < uMin || cursor.u_m > uMax || cursor.v_m < vMin || cursor.v_m > vMax) {
+        return null;
+      }
+      const probe = localProbe(
+        cursor.u_m,
+        cursor.v_m,
+        activeModel.bounds,
+        activeModel.resolution,
+        activeModel.scalar,
+        activeModel.mask ?? undefined,
+      );
+      if (probe.value === null) return null;
+      const scale = activeModel.display.probeScale;
+      const unit = activeModel.display.legendUnit;
+      if (activeModel.directionVectors && isDirectionColormap(activeModel.colormap)) {
+        const offset = probe.index * 3;
+        const vx = (activeModel.directionVectors[offset] ?? 0) * scale;
+        const vy = (activeModel.directionVectors[offset + 1] ?? 0) * scale;
+        const vz = (activeModel.directionVectors[offset + 2] ?? 0) * scale;
+        return `(${vx.toFixed(2)}, ${vy.toFixed(2)}, ${vz.toFixed(2)})${unit && unit !== "1" ? ` ${unit}` : ""}`;
+      }
+      return formatValueWithUnit(probe.value * scale, unit);
+    };
+  }, [activeOverlayForProfile, effectiveMetaOnlyBase, renderModel]);
+
+  const onLayerRangeChange = useCallback((layerId: string, nextRange: PlanarColorRangeUpdate) => {
+    if (!canonicalPlanar?.field_overlays?.length) return;
+    const nextOverlays = canonicalPlanar.field_overlays.map((entry) =>
+      entry.id === layerId ? { ...entry, range: nextRange } : entry,
+    );
+    applyActivePlanarLayerUpdate(
+      visualizationSync,
+      { patch: { planar: { field_overlays: nextOverlays } }, touchedLayerId: layerId },
+    );
+  }, [canonicalPlanar, visualizationSync]);
+
+  const onLayerColormapChange = useCallback((layerId: string, colormap: string) => {
+    if (!canonicalPlanar?.field_overlays?.length) return;
+    const nextOverlays = canonicalPlanar.field_overlays.map((entry) =>
+      entry.id === layerId ? { ...entry, colormap } : entry,
+    );
+    applyActivePlanarLayerUpdate(
+      visualizationSync,
+      { patch: { planar: { field_overlays: nextOverlays } }, touchedLayerId: layerId },
+    );
+  }, [canonicalPlanar, visualizationSync]);
+
+  const onBaseRangeChange = useCallback((nextRange: PlanarColorRangeUpdate) => {
+    if (!canonicalPlanar) return;
+    const update = buildActivePlanarLayerUpdate(
+      canonicalPlanar,
+      { range: nextRange },
+      displayOptions.activeLayerId,
+    );
+    applyActivePlanarLayerUpdate(visualizationSync, update);
+  }, [canonicalPlanar, displayOptions.activeLayerId, visualizationSync]);
+
+  const onBaseColormapChange = useCallback((colormap: string) => {
+    if (!canonicalPlanar) return;
+    const update = buildActivePlanarLayerUpdate(
+      canonicalPlanar,
+      { colormap },
+      displayOptions.activeLayerId,
+    );
+    applyActivePlanarLayerUpdate(visualizationSync, update);
+  }, [canonicalPlanar, displayOptions.activeLayerId, visualizationSync]);
+
+  const onOperatorChange = useCallback((
+    nextOperator: SectionDefaultSlice["operator"],
+    nextFraction?: number,
+  ) => {
+    if (!sectionDefaultSlice) return;
+    onSectionChange({
+      ...sectionDefaultSlice,
+      operator: nextOperator,
+      ...(nextFraction !== undefined ? { position_fraction: nextFraction } : {}),
+    });
+  }, [onSectionChange, sectionDefaultSlice]);
+
+  const presentationMultislice = presentationPlanar?.multislice;
+  const onSelectMultislice = useCallback((fraction: number) => {
+    if (!sectionDefaultSlice || !presentationMultislice) return;
+    visualizationSync.queuePatch({
+      planar: {
+        ...withStalePlanarCropCleared(canonicalPlanar, {
+          default_slice: { ...sectionDefaultSlice, position_fraction: fraction },
+        }),
+        multislice: { ...presentationMultislice, enabled: false },
+      },
+    });
+    void visualizationSync.flushNow?.();
+  }, [canonicalPlanar, presentationMultislice, sectionDefaultSlice, visualizationSync]);
+
+  const onShowMonitorIn3D = useCallback(() => {
+    if (!canonicalSourceMonitorId) return;
+    void kernel.commands?.execute?.(
+      "planar-monitor.show-frame-3d",
+      createCommandContext("ribbon", kernel, { sourceDetail: "field-map-statusbar" }),
+      { monitorId: canonicalSourceMonitorId },
+    );
+  }, [canonicalSourceMonitorId, kernel]);
+
+  const onSnapProfileDirection = useCallback((direction: "horizontal" | "vertical") => {
+    if (!renderModel?.viewport) return;
+    const [uMin, uMax, vMin, vMax] = renderModel.viewport;
+    if (direction === "horizontal") {
+      const midV = (vMin + vMax) / 2;
+      onProfileSegment({ u0: uMin, u1: uMax, v0: midV, v1: midV });
+    } else {
+      const midU = (uMin + uMax) / 2;
+      onProfileSegment({ u0: midU, u1: midU, v0: vMin, v1: vMax });
+    }
+  }, [onProfileSegment, renderModel]);
+
+  const discretization = domain.data?.discretization ?? runtime ?? effectiveMeta?.field_backend ?? null;
+  const activeFieldSpec = presentationPlanar
+    ? resolveActivePlanarFieldSpec(presentationPlanar, displayOptions.activeLayerId)
+    : null;
+  const contextMeta = useMemo(() => {
+    const normalizedDisc = discretization?.trim().toLowerCase();
+    const discTag = normalizedDisc === "fem" ? "FEM" : normalizedDisc === "fdm" ? "FDM" : null;
+    let detail: string | null = null;
+    if (discTag === "FDM" && domain.data?.grid?.shape?.length === 3) {
+      const [nx, ny, nz] = domain.data.grid.shape;
+      const dx = domain.data.grid.spacing?.[0];
+      detail = `${nx}×${ny}×${nz}${typeof dx === "number" && Number.isFinite(dx) ? ` · ${formatSectionLength(dx)}` : ""}`;
+    } else if (discTag === "FEM") {
+      const codec = effectiveMeta?.mesh_overlay_descriptor?.codec === "fmcs.v4"
+        ? "FMCS v4"
+        : effectiveMeta?.mesh_overlay_descriptor?.codec === "fmcs.v3"
+          ? "FMCS v3"
+          : null;
+      const cutCount = metaSection?.cut_element_count;
+      detail = [
+        codec,
+        typeof cutCount === "number" ? `${cutCount.toLocaleString("en-US")} cut el.` : null,
+      ].filter(Boolean).join(" · ") || null;
+    }
+    return { detail, discTag };
+  }, [discretization, domain.data?.grid, effectiveMeta?.mesh_overlay_descriptor?.codec, metaSection?.cut_element_count]);
   // The inspect tool probes the layers on screen, top of the list first; a
   // legacy base field is drawn under the field layers, so it comes last.
   const probeLayers = useMemo((): PlanarFieldLayerRuntime[] => {
@@ -990,6 +1229,22 @@ function useFieldMapModuleController() {
 
   return {
     active,
+    activeFieldSpec,
+    canonicalSourceMonitorId,
+    contextMeta,
+    discretization,
+    domain: domain.data ?? null,
+    meshTruncated,
+    onBaseColormapChange,
+    onBaseRangeChange,
+    onLayerColormapChange,
+    onLayerRangeChange,
+    onOperatorChange,
+    onSelectMultislice,
+    onShowMonitorIn3D,
+    onSnapProfileDirection,
+    profileSourceInfo,
+    sampleCursorValue,
     sessionScopeKey: sessionRequestScopeKey(sessionIdentity),
     sampleMeta: effectiveSample?.meta ?? null,
     canonicalPlanar,
@@ -1046,6 +1301,22 @@ function LiveFieldMapModule() {
   const captureRootRef = useRef<HTMLElement | null>(null);
   const {
     active,
+    activeFieldSpec,
+    canonicalSourceMonitorId,
+    contextMeta,
+    discretization,
+    domain,
+    meshTruncated,
+    onBaseColormapChange,
+    onBaseRangeChange,
+    onLayerColormapChange,
+    onLayerRangeChange,
+    onOperatorChange,
+    onSelectMultislice,
+    onShowMonitorIn3D,
+    onSnapProfileDirection,
+    profileSourceInfo,
+    sampleCursorValue,
     sessionScopeKey,
     sampleMeta,
     canonicalPlanar,
@@ -1101,21 +1372,26 @@ function LiveFieldMapModule() {
   const statusBar = presentationPlanar ? (
     <PlanarStatusBar
       crop={crop}
+      domain={domain}
       formatCrop={readoutFormat?.crop}
       formatCursor={readoutFormat?.cursor}
+      monitorId={canonicalSourceMonitorId ?? null}
       objectLayers={objectLayers}
       operator={sectionDefaultSlice?.operator}
       planeLabel={sectionDefaultSlice
         ? sectionDefaultSlice.plane.toUpperCase() as "XY" | "XZ" | "YZ"
         : null}
       positionFraction={sectionDefaultSlice?.position_fraction ?? 0}
+      sampleCursorValue={sampleCursorValue}
       section={metaSection}
       shownCoordinateM={shownCoordinateM}
       zoom={presentationPlanar.interaction?.zoom ?? 1}
       onClearCrop={onClearCrop}
+      onOperatorChange={onOperatorChange}
       onPositionCommit={(fraction) => {
         if (sectionDefaultSlice) onSectionChange({ ...sectionDefaultSlice, position_fraction: fraction });
       }}
+      onShowMonitorIn3D={canonicalSourceMonitorId ? onShowMonitorIn3D : undefined}
       onStep={onSectionStep}
     />
   ) : null;
@@ -1195,6 +1471,20 @@ function LiveFieldMapModule() {
     pinnedOpen: activePinned !== null,
   };
 
+  const baseRangeMode: PlanarColorRangeMode =
+    presentationPlanar.range?.mode === "manual" || presentationPlanar.range?.mode === "symmetric"
+      ? presentationPlanar.range.mode
+      : "auto";
+  const activeContextLabel = activeFieldSpec
+    ? activeFieldSpec.viewScope?.kind === "airbox"
+      ? "Airbox"
+      : activeFieldSpec.viewScope?.kind === "object"
+        ? targetLabels[`object:${activeFieldSpec.viewScope.scope_id}`] ?? activeFieldSpec.viewScope.scope_id
+        : activeFieldSpec.viewScope?.kind === "monitor_target"
+          ? "All objects"
+          : activeFieldSpec.viewScope?.scope_id ?? "2D field"
+    : null;
+
   return (
     <section ref={captureRootRef} className={activeProfileSegment ? "fm-field-map fm-field-map--with-profile" : "fm-field-map"}>
       <output
@@ -1237,139 +1527,186 @@ function LiveFieldMapModule() {
         data-planar-quantity-id={evidence.quantityId}
         hidden
       />
-      <header className="fm-field-map__toolbar">{toolbar}</header>
-      <div className="fm-field-map__subbar">
-        <PlanarSnapshotNavigator status={evidence.status} />
-        {ambiguousSurfaceMeta ? (
-          <span className="fm-field-map__diagnostic" role="status">
-            Ambiguous surface: {ambiguousSurfaceMeta.overlap_count} overlaps,{" "}
-            {ambiguousSurfaceMeta.fold_count} folds
-          </span>
-        ) : null}
-      </div>
-      <div className="fm-field-map__stage">
-        {multislice ? (
-          <PlanarMultisliceGrid
-            // ADR 0080 W7: in the layer model the panels draw the first visible layer.
-            {...(metaOnlyBase ? { fieldLayer: multisliceFieldLayer } : {})}
-            baseQuery={plan.query}
-            clientComponent={multisliceClientComponent}
-            colorByDirection={renderModel.directionVectors !== null}
-            colormap={renderModel.colormap ?? presentationPlanar.colormap}
-            positionFractions={multislice.position_fractions}
-            quantityId={plan.quantityId}
-            range={normalizePlanarColorRange(presentationPlanar.range)}
-            rasterOpacity={presentationPlanar.raster_opacity ?? 1}
-            renderLegend={(range, panelUnit) => {
-              if (presentationPlanar.viewport_colorbar_visible === false) return null;
-              // Layers model: the panels draw a layer, so its unit comes from the panel meta.
-              const legendLayer = metaOnlyBase ? multisliceFieldLayer : null;
-              const legend = multisliceLegendUnit(legendLayer !== null, panelUnit, renderModel.display);
-              return (
-                <PlanarColorLegend
-                  colormap={legendLayer?.colormap ?? renderModel.colormap ?? presentationPlanar.colormap}
-                  component={legendLayer?.component ?? presentationPlanar.component}
-                  legendUnit={legend.legendUnit}
-                  probeScale={legend.probeScale}
-                  quantityId={legendLayer?.quantity_id ?? plan.quantityId}
-                  range={range}
-                  rangeState={range ? "current" : "pending"}
-                />
-              );
-            }}
-            requestVectors={plan.requestVectors}
-            source={plan.source}
-          />
-        ) : (
-        (!usingAuthoredFallback && presentationPlanar.field_overlays?.length && sampleMeta ? (
-        <PlanarCompositionSurface
-          {...toolProps}
-          model={renderModel}
-          active={active}
-          baseMeta={sampleMeta}
-          baseQuery={plan.query}
-          source={plan.source}
-          profiles={visibleFieldLayers}
-          targetLabels={targetLabels}
-          vectorBudget={canonicalPlanar?.resolution.vector_budget ?? 2000}
-          onCompositionFrame={setCompositionFrame}
-          legendsVisible={presentationPlanar.viewport_colorbar_visible !== false}
-          viewMasks={presentationPlanar.layers}
-          renderBaseLegend={(shownModel, shownMeta) => presentationPlanar.viewport_colorbar_visible !== false && !metaOnlyBase ? (
-            <PlanarColorLegend targetLabel={shownMeta.scope_kind === "airbox" ? "Airbox" : undefined} colormap={shownModel.colormap} component={shownModel.component}
-              legendUnit={shownModel.display.legendUnit} probeScale={shownModel.display.probeScale}
-              quantityId={shownMeta.quantity_id} range={shownModel.range}
-              rangeState={shownModel.range ? "current" : "unavailable"} />
+      <div className="fm-field-map__viewport">
+        <header className="fm-field-map__toolbar">{toolbar}</header>
+        <div className="fm-field-map__subbar">
+          {contextMeta.discTag && activeFieldSpec?.quantityId ? (
+            <div className="fm-field-map__context-pill" data-planar-discretization={contextMeta.discTag.toLowerCase()}>
+              <span className={`fm-field-map__disc-tag fm-field-map__disc-tag--${contextMeta.discTag.toLowerCase()}`}>
+                {contextMeta.discTag}
+              </span>
+              <span className="fm-field-map__context-scope">
+                {activeContextLabel} · {renderQuantitySymbol(activeFieldSpec.quantityId)}
+              </span>
+              {contextMeta.detail ? (
+                <span className="fm-field-map__context-detail">{contextMeta.detail}</span>
+              ) : null}
+            </div>
           ) : null}
-          onInteraction={onInteraction}
-          onProfileSegment={onProfileSegment}
-          onRenderEvidence={onRenderEvidence}
-          profileSegment={activeProfileSegment}
-          probeOverlay={nodeInspector}
-        />
-        ) : (
-        <PlanarSurface
-          {...toolProps}
-          model={renderModel}
-          onInteraction={onInteraction}
-          onProfileSegment={onProfileSegment}
-          onRenderEvidence={onRenderEvidence}
-          profileSegment={activeProfileSegment}
-          probeOverlay={nodeInspector}
-        />
-        ))
-        )}
-        {presentationPlanar.viewport_colorbar_visible !== false && !multislice && (usingAuthoredFallback || (!metaOnlyBase && !presentationPlanar.field_overlays?.length)) ? (
-          <PlanarColorLegend
-            // A legacy base field covers all objects unless scoped to the Airbox.
-            targetLabel={presentationPlanar.view_scope.kind === "airbox" ? "Airbox" : "All objects"}
-            colormap={renderModel.colormap ?? presentationPlanar.colormap}
-            component={renderModel.component ?? presentationPlanar.component}
-            legendUnit={renderModel.display.legendUnit}
-            probeScale={renderModel.display.probeScale}
-            quantityId={usingAuthoredFallback ? "m" : plan.quantityId}
-            range={renderModel.range}
-            rangeState={
-              renderModel.range
-                ? evidence.status === "ready"
-                  ? "current"
-                  : "stale-compatible"
-                : evidence.status === "loading"
-                  ? "pending"
-                  : "unavailable"
-            }
-          />
+          {meshTruncated ? (
+            <span
+              className="fm-field-map__truncation-badge"
+              data-planar-mesh-truncated="true"
+              role="status"
+              title={`Mesh overlay capped at ${meshTruncated.cap.toLocaleString("en-US")} segments to preserve interactive frame rate.`}
+            >
+              <AlertTriangle aria-hidden="true" size={12} />
+              {`Mesh truncated (${meshTruncated.cap.toLocaleString("en-US")} / ${meshTruncated.segmentCount.toLocaleString("en-US")} seg.)`}
+            </span>
+          ) : null}
+          <PlanarSnapshotNavigator status={evidence.status} />
+          {ambiguousSurfaceMeta ? (
+            <span className="fm-field-map__diagnostic" role="status">
+              Ambiguous surface: {ambiguousSurfaceMeta.overlap_count} overlaps,{" "}
+              {ambiguousSurfaceMeta.fold_count} folds
+            </span>
+          ) : null}
+        </div>
+        <div className="fm-field-map__stage">
+          {multislice ? (
+            <PlanarMultisliceGrid
+              // ADR 0080 W7: in the layer model the panels draw the first visible layer.
+              {...(metaOnlyBase ? { fieldLayer: multisliceFieldLayer } : {})}
+              activeFraction={sectionDefaultSlice?.position_fraction ?? null}
+              baseQuery={plan.query}
+              clientComponent={multisliceClientComponent}
+              colorByDirection={renderModel.directionVectors !== null}
+              colormap={renderModel.colormap ?? presentationPlanar.colormap}
+              discretization={discretization}
+              positionFractions={multislice.position_fractions}
+              quantityId={plan.quantityId}
+              range={normalizePlanarColorRange(presentationPlanar.range)}
+              rasterOpacity={presentationPlanar.raster_opacity ?? 1}
+              onSelectSlice={onSelectMultislice}
+              renderLegend={(range, panelUnit) => {
+                if (presentationPlanar.viewport_colorbar_visible === false) return null;
+                const legendLayer = metaOnlyBase ? multisliceFieldLayer : null;
+                const legend = multisliceLegendUnit(legendLayer !== null, panelUnit, renderModel.display);
+                return (
+                  <PlanarColorLegend
+                    colormap={legendLayer?.colormap ?? renderModel.colormap ?? presentationPlanar.colormap}
+                    component={legendLayer?.component ?? presentationPlanar.component}
+                    legendUnit={legend.legendUnit}
+                    probeScale={legend.probeScale}
+                    quantityId={legendLayer?.quantity_id ?? plan.quantityId}
+                    range={range}
+                    rangeMode={baseRangeMode}
+                    rangeState={range ? "current" : "pending"}
+                    onColormapChange={onBaseColormapChange}
+                    onRangeChange={onBaseRangeChange}
+                  />
+                );
+              }}
+              requestVectors={plan.requestVectors}
+              source={plan.source}
+            />
+          ) : (
+            (!usingAuthoredFallback && presentationPlanar.field_overlays?.length && sampleMeta ? (
+              <PlanarCompositionSurface
+                {...toolProps}
+                model={renderModel}
+                active={active}
+                baseMeta={sampleMeta}
+                baseQuery={plan.query}
+                source={plan.source}
+                profiles={visibleFieldLayers}
+                targetLabels={targetLabels}
+                vectorBudget={canonicalPlanar?.resolution.vector_budget ?? 2000}
+                onCompositionFrame={setCompositionFrame}
+                onLayerColormapChange={onLayerColormapChange}
+                onLayerRangeChange={onLayerRangeChange}
+                legendsVisible={presentationPlanar.viewport_colorbar_visible !== false}
+                viewMasks={presentationPlanar.layers}
+                renderBaseLegend={(shownModel, shownMeta) => presentationPlanar.viewport_colorbar_visible !== false && !metaOnlyBase ? (
+                  <PlanarColorLegend
+                    colormap={shownModel.colormap}
+                    component={shownModel.component}
+                    legendUnit={shownModel.display.legendUnit}
+                    probeScale={shownModel.display.probeScale}
+                    quantityId={shownMeta.quantity_id}
+                    range={shownModel.range}
+                    rangeMode={baseRangeMode}
+                    rangeState={shownModel.range ? "current" : "unavailable"}
+                    targetLabel={shownMeta.scope_kind === "airbox" ? "Airbox" : undefined}
+                    onColormapChange={onBaseColormapChange}
+                    onRangeChange={onBaseRangeChange}
+                  />
+                ) : null}
+                onInteraction={onInteraction}
+                onProfileSegment={onProfileSegment}
+                onRenderEvidence={onRenderEvidence}
+                profileSegment={activeProfileSegment}
+                probeOverlay={nodeInspector}
+              />
+            ) : (
+              <PlanarSurface
+                {...toolProps}
+                model={renderModel}
+                onInteraction={onInteraction}
+                onProfileSegment={onProfileSegment}
+                onRenderEvidence={onRenderEvidence}
+                profileSegment={activeProfileSegment}
+                probeOverlay={nodeInspector}
+              />
+            ))
+          )}
+          {presentationPlanar.viewport_colorbar_visible !== false && !multislice && (usingAuthoredFallback || (!metaOnlyBase && !presentationPlanar.field_overlays?.length)) ? (
+            <div className="fm-field-map__single-legend">
+              <PlanarColorLegend
+                targetLabel={presentationPlanar.view_scope?.kind === "airbox" ? "Airbox" : "All objects"}
+                colormap={renderModel.colormap ?? presentationPlanar.colormap}
+                component={renderModel.component ?? presentationPlanar.component}
+                legendUnit={renderModel.display.legendUnit}
+                probeScale={renderModel.display.probeScale}
+                quantityId={usingAuthoredFallback ? "m" : plan.quantityId}
+                range={renderModel.range}
+                rangeMode={baseRangeMode}
+                rangeState={
+                  renderModel.range
+                    ? evidence.status === "ready"
+                      ? "current"
+                      : "stale-compatible"
+                    : evidence.status === "loading"
+                      ? "pending"
+                      : "unavailable"
+                }
+                onColormapChange={onBaseColormapChange}
+                onRangeChange={onBaseRangeChange}
+              />
+            </div>
+          ) : null}
+        </div>
+        <div className="fm-field-map__bottom-dock">{statusBar}</div>
+        {/* In the layers model the base sample only carries frame and section
+            meta; its presentation diagnostics describe nothing that is drawn. */}
+        {!metaOnlyBase && renderModel.diagnostics.length ? (
+          <div className="fm-field-map__diagnostics" role="status" aria-label="Planar presentation diagnostics">
+            {[...new Set(renderModel.diagnostics)].map((message) => <p key={message}>{message}</p>)}
+          </div>
         ) : null}
+        <FieldMapAuxiliaryDiagnostics
+          layers={usingAuthoredFallback ? [] : [
+            { label: "Occupancy mask", requested: plan.requestMask, resource: mask },
+            { label: "Vector overlay", requested: plan.requestVectors, resource: vectors },
+            { label: "Mesh overlay", requested: plan.requestMesh, resource: meshOverlay },
+          ]}
+        />
       </div>
-      {statusBar}
       {activeProfileSegment ? (
         <PlanarProfileChart
           display={{
             lengthScale: profileLengthUnit?.scale ?? 1,
             lengthUnit: profileLengthUnit?.symbol ?? "m",
-            legendUnit: renderModel.display.legendUnit,
-            probeScale: renderModel.display.probeScale,
+            legendUnit: profileSourceInfo.display.legendUnit,
+            probeScale: profileSourceInfo.display.probeScale,
           }}
           onClear={() => onProfileSegment(null)}
+          onSnapDirection={onSnapProfileDirection}
           profile={retainedProfile}
-          quantityLabel={quantityDisplayName(plan.quantityId)}
+          quantityLabel={quantityDisplayName(profileSourceInfo.quantityId)}
           status={profile.status === "error" ? `unavailable: ${String((profile.error as Error | null)?.message ?? "error")}` : "loading"}
         />
       ) : null}
-      {/* In the layers model the base sample only carries frame and section
-          meta; its presentation diagnostics describe nothing that is drawn. */}
-      {!metaOnlyBase && renderModel.diagnostics.length ? (
-        <div className="fm-field-map__diagnostics" role="status" aria-label="Planar presentation diagnostics">
-          {[...new Set(renderModel.diagnostics)].map((message) => <p key={message}>{message}</p>)}
-        </div>
-      ) : null}
-      <FieldMapAuxiliaryDiagnostics
-        layers={usingAuthoredFallback ? [] : [
-          { label: "Occupancy mask", requested: plan.requestMask, resource: mask },
-          { label: "Vector overlay", requested: plan.requestVectors, resource: vectors },
-          { label: "Mesh overlay", requested: plan.requestMesh, resource: meshOverlay },
-        ]}
-      />
     </section>
   );
 }
@@ -1410,9 +1747,11 @@ function FieldMapStatus({
   if (!toolbar) return status;
   return (
     <section className="fm-field-map">
-      <header className="fm-field-map__toolbar">{toolbar}</header>
-      {status}
-      {statusBar}
+      <div className="fm-field-map__viewport">
+        <header className="fm-field-map__toolbar">{toolbar}</header>
+        {status}
+        {statusBar ? <div className="fm-field-map__bottom-dock">{statusBar}</div> : null}
+      </div>
     </section>
   );
 }

@@ -4,9 +4,8 @@ import type { ModuleManifest } from "../types";
  * Resolves the module mounted in a layout slot.
  *
  * ExplorerModule is the single canonical owner of `panel-left` across all
- * Ribbon tabs (including `results`, which switches Explorer's active tab to
- * the Physics-First Results tree rather than unmounting ExplorerModule for
- * legacy `results-navigator`).
+ * Ribbon tabs and shell modes (`results-navigator` has been retired and
+ * absorbed into the `analysis-runs` plugin).
  */
 export function resolveSlotModuleManifest(
   registered: readonly ModuleManifest[],

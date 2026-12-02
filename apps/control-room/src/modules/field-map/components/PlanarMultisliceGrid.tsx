@@ -3,7 +3,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 
 import { decodeFieldVector } from "@/kernel/api/codecs";
-
 import {
   planarFieldQueryFromMeta,
   usePlanarFieldMetaResource,
@@ -11,23 +10,123 @@ import {
   usePlanarScalarResource,
   usePlanarVectorResource,
 } from "@/kernel/resources/planarFieldResources";
+import {
+  formatSectionLength,
+  resolveEffectiveRasterSmoothing,
+  resolvePlanarAspectFactor,
+} from "@/kernel/visualization/planarSectionModel";
 
+import { useFieldMapDisplayOptions } from "../model/fieldMapDisplayStore";
 import {
   derivePlanarComponentScalar,
   isClientDerivablePlanarComponent,
 } from "../model/planarComponentDerivation";
 import { resolvePlanarDisplayRange } from "../model/fieldMapRenderModel";
-import { createPlanarColorizer } from "../renderer/planarColorizer";
+import { clonePlanarMaskForWorker, clonePlanarValuesForWorker } from "../renderer/planarColorizer";
 import { createPlanarRenderer, type PlanarRenderer } from "../renderer/planarRenderer";
+import type { PlanarColorizeRequest, PlanarColorizeResponse } from "../renderer/planarRendererProtocol";
 import { resolveMultisliceRange } from "../model/planarMultislice";
 import { useRetainedPlanarFrame } from "../hooks/useRetainedPlanarFrame";
 import { describePlanarError, isSupersededPlanarError } from "../model/planarErrorCopy";
-import { createMultisliceExtents, type PlanarMultisliceGridProps, multisliceLayerProps } from "./PlanarMultisliceGrid.model";
+import {
+  createMultisliceExtents,
+  multisliceLayerProps,
+  type PlanarMultisliceGridProps,
+} from "./PlanarMultisliceGrid.model";
+
+interface SharedMultisliceColorizer {
+  colorize(
+    panelKey: string,
+    values: Float32Array | Float64Array,
+    range: { max: number; min: number },
+    mask: Uint8Array | undefined,
+    options: {
+      colormap: string;
+      directionVectors?: Float32Array | Float64Array | null;
+      height: number;
+      opacity: number;
+      width: number;
+    },
+    onResult: (response: PlanarColorizeResponse) => void,
+  ): void;
+  cancelPanel(panelKey: string): void;
+  dispose(): void;
+}
 
 /**
- * Multislice panels of the Default source (F6 B2, note 0970 § Multislice
- * panels). Every panel is its own sample; quantity, component, palette and the
- * colour range are shared, the auto range being the union of panel extrema.
+ * Multiplexes all multislice panels onto ONE Web Worker instead of spawning a
+ * dedicated worker per panel (2D-11), dropping stale replies per panel key.
+ */
+function createSharedMultisliceColorizer(): SharedMultisliceColorizer {
+  let worker: Worker | null = null;
+  let nextId = 0;
+  const latestByPanel = new Map<string, number>();
+  const pending = new Map<number, { panelKey: string; callback: (response: PlanarColorizeResponse) => void }>();
+
+  const ensureWorker = () => {
+    if (worker) return worker;
+    const instance = new Worker(new URL("../renderer/planarRendererWorker.ts", import.meta.url), {
+      type: "module",
+    });
+    instance.onmessage = (event: MessageEvent<PlanarColorizeResponse>) => {
+      const entry = pending.get(event.data.id);
+      if (!entry) return;
+      pending.delete(event.data.id);
+      if (latestByPanel.get(entry.panelKey) !== event.data.id) return;
+      entry.callback(event.data);
+    };
+    worker = instance;
+    return instance;
+  };
+
+  return {
+    colorize(panelKey, values, range, mask, options, onResult) {
+      const id = ++nextId;
+      latestByPanel.set(panelKey, id);
+      pending.set(id, { callback: onResult, panelKey });
+      const workerValues = clonePlanarValuesForWorker(values);
+      const workerMask = clonePlanarMaskForWorker(mask);
+      const workerDirection = options.directionVectors
+        ? clonePlanarValuesForWorker(options.directionVectors)
+        : undefined;
+      const request: PlanarColorizeRequest = {
+        colormap: options.colormap,
+        contours: { enabled: false, level: (range.min + range.max) / 2 },
+        directionVectors: workerDirection,
+        height: options.height,
+        id,
+        kind: "colorize",
+        mask: workerMask,
+        opacity: options.opacity,
+        range,
+        values: workerValues,
+        width: options.width,
+      };
+      const transfers: Transferable[] = [workerValues.buffer];
+      if (workerMask) transfers.push(workerMask.buffer);
+      if (workerDirection) transfers.push(workerDirection.buffer);
+      ensureWorker().postMessage(request, transfers);
+    },
+    cancelPanel(panelKey) {
+      latestByPanel.delete(panelKey);
+    },
+    dispose() {
+      latestByPanel.clear();
+      pending.clear();
+      if (worker) {
+        worker.onmessage = null;
+        worker.terminate();
+        worker = null;
+      }
+    },
+  };
+}
+
+/**
+ * Interactive Multislice comparison grid (2D-11): shares one colorizer worker
+ * across panels, formats coordinates with adaptive SI (`nm / µm / mm / m`),
+ * respects thin-film Aspect & raster smoothing, and lets users click any tile
+ * to jump directly to that slice.
  */
 export function PlanarMultisliceGrid(props: PlanarMultisliceGridProps) {
   if (props.fieldLayer === null) {
@@ -42,12 +141,12 @@ export function PlanarMultisliceGrid(props: PlanarMultisliceGridProps) {
 
 function PlanarMultislicePanels(props: PlanarMultisliceGridProps) {
   const [extentStore] = useState(createMultisliceExtents);
+  const [sharedColorizer] = useState(createSharedMultisliceColorizer);
   const extents = useSyncExternalStore(extentStore.subscribe, extentStore.getSnapshot, extentStore.getServerSnapshot);
-  // One panel per distinct position: a repeated fraction is the same sample.
+  useEffect(() => () => sharedColorizer.dispose(), [sharedColorizer]);
+
   const fractions = useMemo(() => [...new Set(props.positionFractions)], [props.positionFractions]);
   const count = fractions.length;
-  // Every panel samples the same quantity, so the first panel's metadata (the
-  // same resource the panel itself loads) names the legend unit.
   const firstQuery = useMemo(
     () => ({ ...props.baseQuery, position_fraction: fractions[0] }),
     [fractions, props.baseQuery],
@@ -69,6 +168,7 @@ function PlanarMultislicePanels(props: PlanarMultisliceGridProps) {
             key={fraction}
             fraction={fraction}
             extentStore={extentStore}
+            sharedColorizer={sharedColorizer}
             sharedRange={sharedRange}
             {...props}
           />
@@ -80,22 +180,28 @@ function PlanarMultislicePanels(props: PlanarMultisliceGridProps) {
 }
 
 function PlanarMultislicePanel({
+  activeFraction,
   baseQuery,
   clientComponent,
   colorByDirection,
   colormap,
+  discretization,
   fraction,
   extentStore,
+  onSelectSlice,
   quantityId,
   rasterOpacity,
   requestVectors,
+  sharedColorizer,
   sharedRange,
   source,
 }: PlanarMultisliceGridProps & {
   fraction: number;
   extentStore: ReturnType<typeof createMultisliceExtents>;
+  sharedColorizer: SharedMultisliceColorizer;
   sharedRange: { max: number; min: number } | null;
 }) {
+  const displayOptions = useFieldMapDisplayOptions();
   const query = useMemo(() => ({ ...baseQuery, position_fraction: fraction }), [baseQuery, fraction]);
   const metadata = usePlanarFieldMetaResource(quantityId, source, query, { enabled: true });
   const canonical = useMemo(
@@ -120,20 +226,19 @@ function PlanarMultislicePanel({
     [clientComponent, scalar.data, worldVectors],
   );
   const maskValues = useMemo(() => (mask.data ? new Uint8Array(mask.data) : null), [mask.data]);
-  // Colour a panel only once its mask and vectors match the scalar, so a live
-  // refresh never draws an unmasked or direction-less intermediate frame.
   const layersSettled =
     ["ready", "stale", "error"].includes(mask.status) &&
     (!requestVectors || ["ready", "stale", "error"].includes(vectors.status));
   const resolution = metadata.data?.resolution;
   const width = resolution?.[0] ?? 0;
   const height = resolution?.[1] ?? 0;
-  // Keep the panel's bounds while its metadata reloads so the aspect does not jump.
   const bounds = useRetainedPlanarFrame(String(fraction), metadata.data?.frame.bounds_uv_m ?? null);
   const [uMin, uMax, vMin, vMax] = (bounds ?? []) as (number | undefined)[];
+  const effectiveSmooth = resolveEffectiveRasterSmoothing(
+    displayOptions.rasterSmoothing,
+    discretization ?? metadata.data?.field_backend ?? null,
+  ) === "smooth";
 
-  // While a live refresh resamples the panel, keep its last extent so the
-  // shared range and legend do not fall back to "pending" on every revision.
   useEffect(() => {
     if (!values) return;
     extentStore.update(fraction, resolvePlanarDisplayRange(values, maskValues ?? undefined, { mode: "auto" }));
@@ -142,17 +247,14 @@ function PlanarMultislicePanel({
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<PlanarRenderer | null>(null);
-  const colorizerRef = useRef<ReturnType<typeof createPlanarColorizer> | null>(null);
   const sizeRef = useRef({ height: 0, width: 0 });
+  const panelKey = String(fraction);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const renderer = createPlanarRenderer(canvas);
     rendererRef.current = renderer;
-    colorizerRef.current = createPlanarColorizer(
-      new Worker(new URL("../renderer/planarRendererWorker.ts", import.meta.url), { type: "module" }),
-      ({ pixels }) => rendererRef.current?.draw(pixels, sizeRef.current.width, sizeRef.current.height),
-    );
     const observer = new ResizeObserver(([entry]) => {
       if (!entry) return;
       renderer.resize(entry.contentRect.width, entry.contentRect.height, window.devicePixelRatio || 1);
@@ -160,32 +262,60 @@ function PlanarMultislicePanel({
     observer.observe(canvas);
     return () => {
       observer.disconnect();
-      colorizerRef.current?.dispose();
-      colorizerRef.current = null;
+      sharedColorizer.cancelPanel(panelKey);
       renderer.dispose();
       rendererRef.current = null;
     };
-  }, []);
+  }, [panelKey, sharedColorizer]);
+
+  useEffect(() => {
+    rendererRef.current?.setSmoothing?.(effectiveSmooth);
+  }, [effectiveSmooth]);
+
   const rangeMin = sharedRange?.min;
   const rangeMax = sharedRange?.max;
   useEffect(() => {
-    const colorizer = colorizerRef.current;
-    if (!colorizer || !values || !layersSettled || width < 1 || height < 1) return;
+    if (!values || !layersSettled || width < 1 || height < 1) return;
     if (rangeMin === undefined || rangeMax === undefined) return;
     if (uMin === undefined || uMax === undefined || vMin === undefined || vMax === undefined) return;
     sizeRef.current = { height, width };
-    const bounds = [uMin, uMax, vMin, vMax] as const;
-    rendererRef.current?.setViewport(bounds, bounds);
-    colorizer.colorize(values, { max: rangeMax, min: rangeMin }, maskValues ?? undefined, {
-      colormap,
-      contours: false,
-      directionVectors: colorByDirection ? worldVectors : null,
-      height,
-      level: (rangeMin + rangeMax) / 2,
-      opacity: rasterOpacity,
-      width,
-    });
-  }, [colorByDirection, colormap, height, layersSettled, maskValues, rangeMax, rangeMin, rasterOpacity, uMax, uMin, vMax, vMin, values, width, worldVectors]);
+    const panelBounds = [uMin, uMax, vMin, vMax] as const;
+    rendererRef.current?.setSmoothing?.(effectiveSmooth);
+    rendererRef.current?.setViewport(panelBounds, panelBounds);
+    sharedColorizer.colorize(
+      panelKey,
+      values,
+      { max: rangeMax, min: rangeMin },
+      maskValues ?? undefined,
+      {
+        colormap,
+        directionVectors: colorByDirection ? worldVectors : null,
+        height,
+        opacity: rasterOpacity,
+        width,
+      },
+      ({ pixels }) => rendererRef.current?.draw(pixels, sizeRef.current.width, sizeRef.current.height),
+    );
+  }, [
+    colorByDirection,
+    colormap,
+    effectiveSmooth,
+    height,
+    layersSettled,
+    maskValues,
+    panelKey,
+    rangeMax,
+    rangeMin,
+    rasterOpacity,
+    sharedColorizer,
+    uMax,
+    uMin,
+    vMax,
+    vMin,
+    values,
+    width,
+    worldVectors,
+  ]);
 
   const coordinate = useRetainedPlanarFrame(
     String(fraction),
@@ -198,36 +328,67 @@ function PlanarMultislicePanel({
       : scalar.status === "error" ? scalar.error : null;
   const error = failure && !isSupersededPlanarError(failure) ? describePlanarError(failure) : null;
   const state = error ? "error" : values && sharedRange ? "ready" : "loading";
+  const isActive = typeof activeFraction === "number" && Math.abs(activeFraction - fraction) < 1e-4;
+  const naturalAspect =
+    uMin !== undefined && uMax !== undefined && vMin !== undefined && vMax !== undefined && vMax > vMin
+      ? (uMax - uMin) / (vMax - vMin)
+      : null;
+  const effectiveAspect = naturalAspect !== null
+    ? resolvePlanarAspectFactor(displayOptions.aspectMode, naturalAspect)
+    : null;
+  const axisName = metadata.data?.section?.normal_axis ?? "n";
+  const coordLabel = coordinate === undefined ? "…" : formatSectionLength(coordinate);
+
   return (
     <figure
-      className="fm-field-map__multislice-panel"
+      className={[
+        "fm-field-map__multislice-panel",
+        onSelectSlice ? "fm-field-map__multislice-panel--interactive" : null,
+        isActive ? "fm-field-map__multislice-panel--active" : null,
+      ].filter(Boolean).join(" ")}
+      data-multislice-active={isActive ? "true" : undefined}
       data-multislice-fraction={fraction}
       data-multislice-sample-token={metadata.data?.sample_token ?? ""}
       data-multislice-state={state}
+      role={onSelectSlice ? "button" : undefined}
+      tabIndex={onSelectSlice ? 0 : undefined}
+      title={onSelectSlice ? `Click to focus slice ${axisName} = ${coordLabel}` : undefined}
+      onClick={onSelectSlice ? () => onSelectSlice(fraction) : undefined}
+      onKeyDown={onSelectSlice ? (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onSelectSlice(fraction);
+        }
+      } : undefined}
     >
+      <figcaption className="fm-field-map__multislice-caption">
+        <span className="fm-field-map__multislice-coord">
+          <span className="fm-sym">{axisName}</span> = {coordLabel}
+        </span>
+        <span className="fm-field-map__multislice-pct">
+          {`${Math.round(fraction * 100)}%`}
+        </span>
+        {error ? (
+          <span className="fm-field-map__multislice-error" title={error.technical}> — {error.message}</span>
+        ) : null}
+      </figcaption>
       <div className="fm-field-map__multislice-plot">
         <div
-          className="fm-field-map__multislice-stack"
-          // Keep the physical u:v aspect of the sample, as the single view does.
-          style={uMin !== undefined && uMax !== undefined && vMin !== undefined && vMax !== undefined && vMax > vMin
-            ? ({ "--fm-planar-aspect": String((uMax - uMin) / (vMax - vMin)) } as CSSProperties)
-            : undefined}
+          className={displayOptions.aspectMode === "fill"
+            ? "fm-field-map__multislice-stack fm-field-map__multislice-stack--fill"
+            : "fm-field-map__multislice-stack"}
+          style={displayOptions.aspectMode === "fill" || effectiveAspect === null
+            ? undefined
+            : ({ "--fm-planar-aspect": String(effectiveAspect) } as CSSProperties)}
         >
           <canvas
-            aria-label={`Slice at ${(fraction * 100).toFixed(1)}% of the domain`}
+            aria-label={`Slice at ${(fraction * 100).toFixed(1)}% of the domain (${axisName} = ${coordLabel})`}
             className="fm-field-map__multislice-canvas"
             ref={canvasRef}
             role="img"
           />
         </div>
       </div>
-      <figcaption className="fm-field-map__multislice-caption">
-        {metadata.data?.section?.normal_axis ?? "n"} ={" "}
-        {coordinate === undefined ? "…" : `${(coordinate * 1e9).toFixed(2)} nm`}
-        {error ? (
-          <span className="fm-field-map__multislice-error" title={error.technical}> — {error.message}</span>
-        ) : null}
-      </figcaption>
     </figure>
   );
 }

@@ -1,11 +1,35 @@
-import { describe, expect, it } from "vitest";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { describe, expect, it, vi } from "vitest";
 
 import type {
   CpuTelemetryResource,
+  EngineLogResource,
+  GpuTelemetryResource,
+  RunPerformanceResource,
   SolverProfileResource,
 } from "@/kernel/api/apiTypes";
+import { installSimulationPreparationTestDom } from "@/kernel/layout/simulationPreparationTestDom.test-support";
 
-import { buildCpuTelemetryPanelModel, buildSolverProfilePanelModel, buildSolverTracePanelModel, buildTimestepQualificationPanelModel, serializeSolverProfileRows } from "./FooterDiagnostics.model";
+import type { RunPerformanceResourceState } from "./AutomaticPerformancePanel";
+import { FooterDiagnosticsView } from "./FooterDiagnostics";
+import {
+  buildCpuHardwareCardModel,
+  buildCpuTelemetryPanelModel,
+  buildEngineLogRows,
+  buildGpuHardwareCardModel,
+  buildSolverProfilePanelModel,
+  buildSolverTracePanelModel,
+  buildTimestepQualificationPanelModel,
+  countEngineLogLevels,
+  filterEngineLogRows,
+  isEngineLogPinnedToBottom,
+  resolveEngineSecondaryPanels,
+  resolveUtilizationTone,
+  serializeEngineDiagnosticsSnapshot,
+  serializeEngineLogRows,
+  serializeSolverProfileRows,
+} from "./FooterDiagnostics.model";
 
 const PROFILE_SAMPLE_TIME_MS = new Date(2026, 0, 2, 3, 4, 5, 123).getTime();
 type SolverTraceResource = NonNullable<
@@ -698,5 +722,535 @@ describe("FooterDiagnostics", () => {
     expect(model.previewModeSummary).toBe("Preview mode pending");
     expect(model.windowPhaseSummary).toBe("Window phases pending");
     expect(model.hasSingleThreadWarning).toBe(false);
+  });
+
+  it("builds hardware card models with visual utilization meters, tones, and compact units", () => {
+    const cpu: CpuTelemetryResource = {
+      load_average_15m: 1.25,
+      load_average_1m: 2.5,
+      load_average_5m: 1.8,
+      logical_cpus: 48,
+      memory_total_mb: 201_285,
+      memory_used_mb: 76_931,
+      model_name: "AMD Ryzen Threadripper 3960X 24-Core Processor",
+      process_cpu_percent: 12.4,
+      process_rss_mb: 23_072,
+      process_threads: 44,
+      sample_time_unix_ms: 1000,
+      status: "available",
+      utilization_cpu_percent: 78.2,
+    };
+    const gpu: GpuTelemetryResource = {
+      devices: [
+        {
+          index: 0,
+          memory_total_mb: 16_376,
+          memory_used_mb: 6_028,
+          name: "NVIDIA GeForce RTX 4080 SUPER",
+          temperature_c: 64.4,
+          utilization_gpu_percent: 95,
+          utilization_memory_percent: 42,
+        },
+      ],
+      sample_time_unix_ms: 1000,
+      status: "available",
+    };
+
+    const cpuCard = buildCpuHardwareCardModel(cpu);
+    expect(cpuCard).toMatchObject({
+      available: true,
+      hostUtilizationLabel: "78%",
+      hostUtilizationPercent: 78,
+      hostUtilizationTone: "warning",
+      loadAverageLabel: "2.50 / 1.80 / 1.25",
+      memoryCompactLabel: "75.1 / 196.6 GiB",
+      memoryExactLabel: "76931 / 201285 MB",
+      memoryPercent: 38,
+      memoryTone: "accent",
+      modelName: "AMD Ryzen Threadripper 3960X 24-Core Processor",
+      processCpuLabel: "12%",
+      processRssCompactLabel: "22.5 GiB RSS",
+      processRssExactLabel: "23072 MB RSS",
+      statusTone: "success",
+      threadsLabel: "44 / 48",
+    });
+
+    const gpuCard = buildGpuHardwareCardModel(gpu);
+    expect(gpuCard.available).toBe(true);
+    expect(gpuCard.statusTone).toBe("success");
+    expect(gpuCard.devices[0]).toMatchObject({
+      memoryCompactLabel: "5.9 / 16.0 GiB",
+      memoryControllerLabel: "42%",
+      memoryExactLabel: "6028 / 16376 MB",
+      memoryPercent: 37,
+      memoryTone: "accent",
+      name: "NVIDIA GeForce RTX 4080 SUPER",
+      temperatureLabel: "64 °C",
+      utilizationLabel: "95%",
+      utilizationPercent: 95,
+      utilizationTone: "danger",
+    });
+
+    expect(resolveUtilizationTone(40)).toBe("accent");
+    expect(resolveUtilizationTone(75)).toBe("warning");
+    expect(resolveUtilizationTone(90)).toBe("danger");
+  });
+
+  it("keeps Engine Log and Profiler collapsed in compact dock by default and auto-promotes in tall dock when populated", () => {
+    // Compact dock: both stay collapsed by default even when logs or profiler data exist.
+    expect(
+      resolveEngineSecondaryPanels({
+        hasTimestepWarning: false,
+        isTallDock: false,
+        logEntryCount: 0,
+        profilerActive: false,
+        profilerSampleCount: 0,
+        userLogOverride: null,
+        userProfilerOverride: null,
+      }),
+    ).toEqual({
+      logExpanded: false,
+      logHasContent: false,
+      openCount: 0,
+      profilerExpanded: false,
+      profilerHasContent: false,
+    });
+
+    expect(
+      resolveEngineSecondaryPanels({
+        hasTimestepWarning: true,
+        isTallDock: false,
+        logEntryCount: 5,
+        profilerActive: true,
+        profilerSampleCount: 12,
+        userLogOverride: null,
+        userProfilerOverride: null,
+      }),
+    ).toEqual({
+      logExpanded: false,
+      logHasContent: true,
+      openCount: 0,
+      profilerExpanded: false,
+      profilerHasContent: true,
+    });
+
+    // Tall dock: auto-promotes populated sections while respecting explicit user overrides.
+    expect(
+      resolveEngineSecondaryPanels({
+        hasTimestepWarning: false,
+        isTallDock: true,
+        logEntryCount: 3,
+        profilerActive: false,
+        profilerSampleCount: 0,
+        userLogOverride: null,
+        userProfilerOverride: null,
+      }),
+    ).toMatchObject({
+      logExpanded: true,
+      logHasContent: true,
+      openCount: 1,
+      profilerExpanded: false,
+    });
+
+    expect(
+      resolveEngineSecondaryPanels({
+        hasTimestepWarning: true,
+        isTallDock: true,
+        logEntryCount: 3,
+        profilerActive: false,
+        profilerSampleCount: 0,
+        userLogOverride: false,
+        userProfilerOverride: null,
+      }),
+    ).toMatchObject({
+      logExpanded: false,
+      openCount: 1,
+      profilerExpanded: true,
+      profilerHasContent: true,
+    });
+
+    // Explicit user open overrides work in compact dock too.
+    expect(
+      resolveEngineSecondaryPanels({
+        hasTimestepWarning: false,
+        isTallDock: false,
+        logEntryCount: 0,
+        profilerActive: false,
+        profilerSampleCount: 0,
+        userLogOverride: true,
+        userProfilerOverride: true,
+      }),
+    ).toMatchObject({
+      logExpanded: true,
+      openCount: 2,
+      profilerExpanded: true,
+    });
+  });
+
+  it("filters, counts, clears, auto-scroll checks, and serializes engine log entries", () => {
+    const entries: EngineLogResource["entries"] = [
+      {
+        level: "info",
+        message: "Solver initialized on GPU",
+        phase_id: "init",
+        source: "solver",
+        timestamp_unix_ms: Date.UTC(2026, 0, 2, 10, 0, 1),
+      },
+      {
+        level: "warning",
+        message: "Timestep reduced near saturation",
+        phase_id: "llg",
+        source: "rk45",
+        timestamp_unix_ms: Date.UTC(2026, 0, 2, 10, 0, 2),
+      },
+      {
+        level: "error",
+        message: "HYPRE preconditioner diverged",
+        phase_id: "demag",
+        source: "hypre",
+        timestamp_unix_ms: Date.UTC(2026, 0, 2, 10, 0, 3),
+      },
+    ];
+
+    const rows = buildEngineLogRows(entries);
+    expect(countEngineLogLevels(rows)).toEqual({
+      debug: 0,
+      error: 1,
+      info: 1,
+      total: 3,
+      warn: 1,
+    });
+
+    expect(filterEngineLogRows(rows, { level: "warn", query: "" })).toHaveLength(1);
+    expect(
+      filterEngineLogRows(rows, { level: "all", query: "hypre" }).map(
+        (row) => row.message,
+      ),
+    ).toEqual(["HYPRE preconditioner diverged"]);
+
+    const afterClear = buildEngineLogRows(entries, 2);
+    expect(afterClear.map((row) => row.message)).toEqual([
+      "HYPRE preconditioner diverged",
+    ]);
+    // Resets baseline automatically if a new session starts with fewer entries.
+    expect(buildEngineLogRows(entries.slice(0, 1), 2)).toHaveLength(1);
+
+    expect(serializeEngineLogRows(rows.slice(0, 2))).toBe(
+      "[10:00:01 UTC] INFO (solver/init) Solver initialized on GPU\n[10:00:02 UTC] WARNING (rk45/llg) Timestep reduced near saturation",
+    );
+
+    expect(
+      isEngineLogPinnedToBottom({
+        clientHeight: 120,
+        scrollHeight: 400,
+        scrollTop: 274,
+      }),
+    ).toBe(true);
+    expect(
+      isEngineLogPinnedToBottom({
+        clientHeight: 120,
+        scrollHeight: 400,
+        scrollTop: 180,
+      }),
+    ).toBe(false);
+  });
+
+  it("serializes a unified Engine diagnostics snapshot combining performance, CPU, GPU, profiler, and logs", () => {
+    const perf: RunPerformanceResource = {
+      attempt_id: "attempt-1",
+      collection_overhead_ns: 50_000,
+      elapsed_monotonic_ns: 10_000_000_000,
+      first_step_index: 0,
+      gpu_scope: "whole_device",
+      gpu_unavailable_reason: null,
+      latest_evaluate_host_wall_ns: 200_000,
+      latest_rejected_attempts: 0,
+      latest_step_wall_ns: 5_000_000,
+      ownership_epoch: 1,
+      points: [
+        {
+          cpu_percent: 220,
+          elapsed_monotonic_ns: 10_000_000_000,
+          gpu_memory_bytes: 6 * 1024 * 1024 * 1024,
+          gpu_percent: 95,
+          gpu_power_watts: 210,
+          rss_bytes: 2 * 1024 * 1024 * 1024,
+          step_index: 100,
+        },
+      ],
+      reason: null,
+      revision: "perf:1",
+      rows_dropped: 0,
+      run_id: "run-1",
+      sample_sequence: 10,
+      state: "running",
+      step_id: "stage-1",
+      step_index: 100,
+      task_id: "task-1",
+      unique_step_callback_records: 100,
+    };
+
+    const snapshot = serializeEngineDiagnosticsSnapshot({
+      cpu: {
+        logical_cpus: 24,
+        memory_total_mb: 65_536,
+        memory_used_mb: 16_384,
+        model_name: "AMD EPYC",
+        process_cpu_percent: 15,
+        process_rss_mb: 2048,
+        process_threads: 16,
+        sample_time_unix_ms: 1,
+        status: "available",
+        utilization_cpu_percent: 55,
+      },
+      engineLogRows: buildEngineLogRows([
+        {
+          level: "error",
+          message: "Sample failure",
+          timestamp_unix_ms: Date.UTC(2026, 0, 2, 10, 0, 0),
+        },
+      ]),
+      gpu: {
+        devices: [
+          {
+            index: 0,
+            memory_total_mb: 16_384,
+            memory_used_mb: 8_192,
+            name: "RTX 4080 SUPER",
+            temperature_c: 62,
+            utilization_gpu_percent: 92,
+            utilization_memory_percent: 50,
+          },
+        ],
+        sample_time_unix_ms: 1,
+        status: "available",
+      },
+      performance: perf,
+      performanceStatusLabel: "Running",
+      profile,
+    });
+
+    expect(snapshot).toContain("=== Fullmag Engine Diagnostics Snapshot ===");
+    expect(snapshot).toContain("Automatic Performance (Running)");
+    expect(snapshot).toContain("CPU (Available): AMD EPYC");
+    expect(snapshot).toContain("RTX 4080 SUPER: 92% load");
+    expect(snapshot).toContain("Profiler: Enabled | 1 samples");
+    expect(snapshot).toContain("Engine Log: 1 entries (1 errors, 0 warnings, 0 info, 0 debug)");
+  });
+
+  it("renders dynamic compact layout, interactive drawers, filtering, profiler toggle, and clipboard copy", async () => {
+    const writeText = vi.fn(async () => undefined);
+    const dom = installSimulationPreparationTestDom({
+      clipboard: { writeText },
+    });
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+
+    const onToggleProfiler = vi.fn(async () => "Solver profiler enabled.");
+    const runPerformance = {
+      data: {
+        attempt_id: "a1",
+        collection_overhead_ns: 100_000,
+        elapsed_monotonic_ns: 2_000_000_000,
+        first_step_index: 0,
+        gpu_scope: "whole_device",
+        gpu_unavailable_reason: null,
+        latest_evaluate_host_wall_ns: 100_000,
+        latest_rejected_attempts: 0,
+        latest_step_wall_ns: 1_000_000,
+        ownership_epoch: 1,
+        points: [],
+        reason: null,
+        revision: "perf:1",
+        rows_dropped: 0,
+        run_id: "run-1",
+        sample_sequence: 1,
+        state: "running",
+        step_id: "stage-1",
+        step_index: 20,
+        task_id: "task-1",
+        unique_step_callback_records: 20,
+      },
+      error: null,
+      refreshError: null,
+      status: "ready",
+    } as unknown as RunPerformanceResourceState;
+
+    const cpuData: CpuTelemetryResource = {
+      logical_cpus: 48,
+      memory_total_mb: 201_285,
+      memory_used_mb: 76_931,
+      model_name: "AMD Ryzen Threadripper 3960X",
+      process_cpu_percent: 4,
+      process_rss_mb: 23_072,
+      process_threads: 32,
+      sample_time_unix_ms: 1,
+      status: "available",
+      utilization_cpu_percent: 66,
+    };
+
+    const gpuData: GpuTelemetryResource = {
+      devices: [
+        {
+          index: 0,
+          memory_total_mb: 16_376,
+          memory_used_mb: 6_028,
+          name: "NVIDIA GeForce RTX 4080 SUPER",
+          temperature_c: 61,
+          utilization_gpu_percent: 95,
+          utilization_memory_percent: 40,
+        },
+      ],
+      sample_time_unix_ms: 1,
+      status: "available",
+    };
+
+    const root = createRoot(container as unknown as Element);
+    try {
+      // 1. Default compact state: empty log & inactive profiler stay collapsed to tray pills.
+      await act(async () => {
+        root.render(
+          createElement(FooterDiagnosticsView, {
+            canToggleProfiler: true,
+            cpuData,
+            engineLogData: { entries: [], revision: 0, total: 0 },
+            gpuData,
+            onToggleProfiler,
+            profilerDisabledReason: null,
+            runPerformance,
+            solverProfileData: {
+              ...profile,
+              aggregates: { ...profile.aggregates, sample_count: 0 },
+              config: { ...profile.config, enabled: false },
+              latest_samples: [],
+              state: "disabled",
+            },
+          }),
+        );
+      });
+
+      const host = container.querySelector(".fm-footer-diagnostics");
+      expect(host?.getAttribute("data-secondary-count")).toBe("0");
+      expect(container.querySelector('[id="fm-engine-log-panel"]')).toBeNull();
+      expect(container.querySelector('[id="fm-engine-profiler-panel"]')).toBeNull();
+      expect(container.querySelectorAll('[role="progressbar"]').length).toBe(4);
+      expect(container.textContent).toContain("AMD Ryzen Threadripper 3960X");
+      expect(container.textContent).toContain("NVIDIA GeForce RTX 4080 SUPER");
+
+      // Automatic performance History toggle works in compact mode.
+      const historyToggle = container.querySelector<HTMLButtonElement>(
+        ".fm-auto-performance__history-toggle",
+      );
+      expect(historyToggle?.getAttribute("aria-pressed")).toBe("false");
+      await act(async () => historyToggle?.click());
+      expect(historyToggle?.getAttribute("aria-pressed")).toBe("true");
+      expect(container.textContent).toContain("Recent history");
+      await act(async () => historyToggle?.click());
+      expect(historyToggle?.getAttribute("aria-pressed")).toBe("false");
+
+      // 2. Clicking tray Engine Log pill opens it on demand with compact empty strip.
+      const logTrayBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-controls="fm-engine-log-panel"]',
+      );
+      expect(logTrayBtn?.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => logTrayBtn?.click());
+      expect(logTrayBtn?.getAttribute("aria-expanded")).toBe("true");
+      expect(
+        container.querySelector('[id="fm-engine-log-panel"]')?.textContent,
+      ).toContain("No engine log entries.");
+
+      // 3. Clicking Enable profiler invokes command and expands Profiler drawer.
+      const profilerToggleBtn = container.querySelector<HTMLButtonElement>(
+        ".fm-footer-diagnostics__profiler-toggle",
+      );
+      await act(async () => profilerToggleBtn?.click());
+      expect(onToggleProfiler).toHaveBeenCalledTimes(1);
+      expect(
+        container.querySelector('[id="fm-engine-profiler-panel"]'),
+      ).not.toBeNull();
+
+      // 4. Clicking Copy snapshot writes unified snapshot to clipboard.
+      const copySnapshotBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Copy engine diagnostics snapshot"]',
+      );
+      expect(copySnapshotBtn?.hasAttribute("aria-pressed")).toBe(false);
+      await act(async () => copySnapshotBtn?.click());
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText.mock.calls[0]?.[0]).toContain(
+        "=== Fullmag Engine Diagnostics Snapshot ===",
+      );
+
+      // 5. Populated Engine Log + Profiler: filtering, clearing, restoring, and keyboard-scrollable tables.
+      await act(async () => {
+        root.render(
+          createElement(FooterDiagnosticsView, {
+            canToggleProfiler: true,
+            cpuData,
+            engineLogData: {
+              entries: [
+                {
+                  level: "info",
+                  message: "Warmup completed",
+                  source: "solver",
+                  timestamp_unix_ms: Date.UTC(2026, 0, 2, 12, 0, 0),
+                },
+                {
+                  level: "error",
+                  message: "Divergence detected",
+                  source: "hypre",
+                  timestamp_unix_ms: Date.UTC(2026, 0, 2, 12, 0, 1),
+                },
+              ],
+              revision: 2,
+              total: 2,
+            },
+            gpuData,
+            onToggleProfiler,
+            profilerDisabledReason: null,
+            runPerformance,
+            solverProfileData: profile,
+          }),
+        );
+      });
+
+      const logRegion = container.querySelector(
+        '[aria-label="Engine log entries"]',
+      );
+      expect(logRegion?.getAttribute("role")).toBe("region");
+      expect(logRegion?.getAttribute("tabindex")).toBe("0");
+      expect(container.textContent).toContain("Warmup completed");
+      expect(container.textContent).toContain("Divergence detected");
+
+      // Filter to Error only.
+      const errorChip = container.querySelector<HTMLButtonElement>(
+        'button[data-level="error"]',
+      );
+      await act(async () => errorChip?.click());
+      expect(errorChip?.getAttribute("aria-pressed")).toBe("true");
+      expect(container.textContent).not.toContain("Warmup completed");
+      expect(container.textContent).toContain("Divergence detected");
+
+      // Clear log view and restore.
+      const clearBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Clear engine log view"]',
+      );
+      await act(async () => clearBtn?.click());
+      expect(container.textContent).toContain("View cleared");
+      const restoreBtn = Array.from(
+        container.querySelectorAll<HTMLButtonElement>("button"),
+      ).find((button) => button.textContent?.includes("Restore entries"));
+      await act(async () => restoreBtn?.click());
+      expect(container.textContent).toContain("Warmup completed");
+
+      // Verify profiler keyboard-scrollable table region.
+      const profilerTableRegion = container.querySelector(
+        '[aria-label="Last-step profiler phases"]',
+      );
+      expect(profilerTableRegion?.getAttribute("role")).toBe("region");
+      expect(profilerTableRegion?.getAttribute("tabindex")).toBe("0");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
   });
 });

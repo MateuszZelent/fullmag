@@ -523,6 +523,8 @@ pub struct AnalysisResultPageQuery {
     pub frequency_max_hz: Option<f64>,
     pub residual_max: Option<f64>,
     pub sort: Option<String>,
+    pub folder_path: Option<String>,
+    pub project_id: Option<String>,
 }
 
 #[utoipa::path(
@@ -537,7 +539,13 @@ pub async fn get_analysis_result_dataset_catalog(
     AxumPath(run_id): AxumPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<AnalysisResultDatasetCatalogResource>, ApiError> {
-    let collection = load_result_indices(&state).await?;
+    let collection = load_result_indices_for_run_or_folder(
+        &state,
+        &run_id,
+        query.get("folder_path").map(String::as_str),
+        query.get("project_id").map(String::as_str),
+    )
+    .await?;
     ensure_run(&collection, &run_id)?;
     let parsed = parse_page_query(&query)?;
     let mut all_items = collection
@@ -626,8 +634,19 @@ pub async fn get_analysis_result_dataset_manifest(
     State(state): State<Arc<AppState>>,
     AxumPath((run_id, dataset_id)): AxumPath<(String, String)>,
 ) -> Result<Json<AnalysisResultDatasetManifestResource>, ApiError> {
-    let collection = load_result_indices(&state).await?;
-    ensure_run(&collection, &run_id)?;
+    get_analysis_result_dataset_manifest_with_scope(&state, &run_id, &dataset_id, None, None).await
+}
+
+pub(crate) async fn get_analysis_result_dataset_manifest_with_scope(
+    state: &Arc<AppState>,
+    run_id: &str,
+    dataset_id: &str,
+    folder_path: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<Json<AnalysisResultDatasetManifestResource>, ApiError> {
+    let collection =
+        load_result_indices_for_run_or_folder(state, run_id, folder_path, project_id).await?;
+    ensure_run(&collection, run_id)?;
     collection
         .datasets
         .into_iter()
@@ -652,7 +671,13 @@ pub async fn get_analysis_result_axis_values(
     AxumPath((run_id, dataset_id, axis_id)): AxumPath<(String, String, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<AnalysisResultAxisValuesResource>, ApiError> {
-    let collection = load_result_indices(&state).await?;
+    let collection = load_result_indices_for_run_or_folder(
+        &state,
+        &run_id,
+        query.get("folder_path").map(String::as_str),
+        query.get("project_id").map(String::as_str),
+    )
+    .await?;
     ensure_run(&collection, &run_id)?;
     let dataset = find_dataset(&collection, &dataset_id)?;
     let values = dataset.axis_values.get(&axis_id).ok_or_else(|| {
@@ -730,7 +755,13 @@ pub async fn get_analysis_result_samples(
     AxumPath((run_id, dataset_id)): AxumPath<(String, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<AnalysisResultSamplePageResource>, ApiError> {
-    let collection = load_result_indices(&state).await?;
+    let collection = load_result_indices_for_run_or_folder(
+        &state,
+        &run_id,
+        query.get("folder_path").map(String::as_str),
+        query.get("project_id").map(String::as_str),
+    )
+    .await?;
     ensure_run(&collection, &run_id)?;
     let dataset = find_dataset(&collection, &dataset_id)?;
     let parsed = parse_page_query(&query)?;
@@ -791,7 +822,13 @@ pub async fn get_analysis_result_items(
     AxumPath((run_id, dataset_id)): AxumPath<(String, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<AnalysisResultItemPageResource>, ApiError> {
-    let collection = load_result_indices(&state).await?;
+    let collection = load_result_indices_for_run_or_folder(
+        &state,
+        &run_id,
+        query.get("folder_path").map(String::as_str),
+        query.get("project_id").map(String::as_str),
+    )
+    .await?;
     ensure_run(&collection, &run_id)?;
     let dataset = find_dataset(&collection, &dataset_id)?;
     let parsed = parse_page_query(&query)?;
@@ -851,7 +888,7 @@ pub async fn get_analysis_result_item(
     State(state): State<Arc<AppState>>,
     AxumPath((run_id, dataset_id, item_id)): AxumPath<(String, String, String)>,
 ) -> Result<Json<AnalysisResultSpectralItemSummary>, ApiError> {
-    let collection = load_result_indices(&state).await?;
+    let collection = load_result_indices_for_run(&state, &run_id).await?;
     ensure_run(&collection, &run_id)?;
     let dataset = find_dataset(&collection, &dataset_id)?;
     dataset
@@ -879,7 +916,13 @@ pub async fn get_analysis_result_branches(
     AxumPath((run_id, dataset_id)): AxumPath<(String, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<AnalysisResultBranchPageResource>, ApiError> {
-    let collection = load_result_indices(&state).await?;
+    let collection = load_result_indices_for_run_or_folder(
+        &state,
+        &run_id,
+        query.get("folder_path").map(String::as_str),
+        query.get("project_id").map(String::as_str),
+    )
+    .await?;
     ensure_run(&collection, &run_id)?;
     let dataset = find_dataset(&collection, &dataset_id)?;
     let parsed = parse_page_query(&query)?;
@@ -950,7 +993,7 @@ pub async fn get_analysis_result_branch(
     State(state): State<Arc<AppState>>,
     AxumPath((run_id, dataset_id, branch_id)): AxumPath<(String, String, String)>,
 ) -> Result<Json<AnalysisResultBranchResource>, ApiError> {
-    let collection = load_result_indices(&state).await?;
+    let collection = load_result_indices_for_run(&state, &run_id).await?;
     ensure_run(&collection, &run_id)?;
     let dataset = find_dataset(&collection, &dataset_id)?;
     branch_summaries(dataset, &run_id, &dataset_id)
@@ -989,7 +1032,7 @@ pub async fn get_analysis_result_branch_points(
     AxumPath((run_id, dataset_id, branch_id)): AxumPath<(String, String, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<AnalysisResultBranchPointPageResource>, ApiError> {
-    let collection = load_result_indices(&state).await?;
+    let collection = load_result_indices_for_run(&state, &run_id).await?;
     ensure_run(&collection, &run_id)?;
     let dataset = find_dataset(&collection, &dataset_id)?;
     let parsed = parse_page_query(&query)?;
@@ -1049,7 +1092,7 @@ pub async fn get_analysis_result_relations(
     AxumPath((run_id, dataset_id)): AxumPath<(String, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<AnalysisResultRelationPageResource>, ApiError> {
-    let collection = load_result_indices(&state).await?;
+    let collection = load_result_indices_for_run(&state, &run_id).await?;
     ensure_run(&collection, &run_id)?;
     let dataset = find_dataset(&collection, &dataset_id)?;
     let parsed = parse_page_query(&query)?;
@@ -1106,7 +1149,7 @@ pub async fn get_analysis_result_relation(
     State(state): State<Arc<AppState>>,
     AxumPath((run_id, dataset_id, relation_id)): AxumPath<(String, String, String)>,
 ) -> Result<Json<AnalysisResultRelationResource>, ApiError> {
-    let collection = load_result_indices(&state).await?;
+    let collection = load_result_indices_for_run(&state, &run_id).await?;
     ensure_run(&collection, &run_id)?;
     let dataset = find_dataset(&collection, &dataset_id)?;
     relation_resources(dataset)
@@ -1131,7 +1174,7 @@ pub async fn get_analysis_result_projection(
     State(state): State<Arc<AppState>>,
     AxumPath((run_id, dataset_id, projection_id)): AxumPath<(String, String, String)>,
 ) -> Result<Json<AnalysisResultProjectionResource>, ApiError> {
-    let collection = load_result_indices(&state).await?;
+    let collection = load_result_indices_for_run(&state, &run_id).await?;
     ensure_run(&collection, &run_id)?;
     let dataset = find_dataset(&collection, &dataset_id)?;
     dataset
@@ -1144,6 +1187,1082 @@ pub async fn get_analysis_result_projection(
                 "RESULT_PROJECTION_NOT_FOUND: projection '{projection_id}' was not found"
             ))
         })
+}
+
+async fn load_result_indices_for_run_or_folder(
+    state: &Arc<AppState>,
+    requested_run_id: &str,
+    folder_path: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<ResultIndexCollection, ApiError> {
+    if let Some(raw_folder) = folder_path.map(str::trim).filter(|p| !p.is_empty()) {
+        let canonical =
+            crate::router_v2::handlers::analysis::sessionless_data::canonicalize_validated_host_path(
+                raw_folder, true,
+            )?;
+        let effective_dir = resolve_saved_run_candidate(&canonical).unwrap_or(canonical);
+        let mut collection = load_result_indices_from_saved_dir(&effective_dir, requested_run_id)?;
+        let active_snapshot = {
+            let current = state.current_live_state.read().await;
+            current.as_ref().and_then(|snapshot| {
+                let run_id = snapshot
+                    .run
+                    .as_ref()
+                    .map(|run| run.run_id.clone())
+                    .unwrap_or_else(|| snapshot.session.run_id.clone());
+                let artifact_dir = crate::session::current_artifact_dir(snapshot)?;
+                Some((run_id, artifact_dir))
+            })
+        };
+        let available_runs = count_available_result_runs(
+            state,
+            active_snapshot.as_ref().map(|(id, _)| id.as_str()),
+            active_snapshot.as_ref().map(|(_, dir)| dir.as_path()),
+            Some(requested_run_id),
+        );
+        let comparison_available = available_runs > 1;
+        for dataset in &mut collection.datasets {
+            dataset.manifest.capabilities.comparison = comparison_available;
+        }
+        return Ok(collection);
+    }
+
+    load_result_indices_for_run_with_project(state, requested_run_id, project_id).await
+}
+
+async fn load_result_indices_for_run(
+    state: &Arc<AppState>,
+    requested_run_id: &str,
+) -> Result<ResultIndexCollection, ApiError> {
+    load_result_indices_for_run_with_project(state, requested_run_id, None).await
+}
+
+async fn load_result_indices_for_run_with_project(
+    state: &Arc<AppState>,
+    requested_run_id: &str,
+    project_id: Option<&str>,
+) -> Result<ResultIndexCollection, ApiError> {
+    let active_snapshot = {
+        let current = state.current_live_state.read().await;
+        current.as_ref().and_then(|snapshot| {
+            let run_id = snapshot
+                .run
+                .as_ref()
+                .map(|run| run.run_id.clone())
+                .unwrap_or_else(|| snapshot.session.run_id.clone());
+            let artifact_dir = crate::session::current_artifact_dir(snapshot)?;
+            Some((run_id, artifact_dir))
+        })
+    };
+
+    let targets_active = requested_run_id == "run:current"
+        || requested_run_id == "current"
+        || active_snapshot
+            .as_ref()
+            .is_some_and(|(active_id, _)| active_id == requested_run_id);
+
+    let mut collection = if targets_active {
+        load_result_indices(state).await?
+    } else {
+        let active_dir = active_snapshot.as_ref().map(|(_, dir)| dir.as_path());
+        if let Some(saved_dir) = resolve_saved_run_artifact_dir_with_project(
+            state,
+            active_dir,
+            requested_run_id,
+            project_id,
+        ) {
+            let mut loaded = load_result_indices_from_saved_dir(&saved_dir, requested_run_id)?;
+            bridge_session_store_solution_sets_into_collection(
+                state,
+                requested_run_id,
+                &mut loaded.datasets,
+            );
+            loaded
+        } else if let Some(store_datasets) =
+            load_session_store_datasets_for_run(state, requested_run_id)
+        {
+            ResultIndexCollection {
+                run_id: requested_run_id.to_string(),
+                datasets: store_datasets,
+            }
+        } else {
+            return Err(ApiError::not_found(format!(
+                "RESULT_RUN_NOT_FOUND: run '{requested_run_id}' is not the active result run and was not found in saved run storage"
+            )));
+        }
+    };
+
+    let available_runs = count_available_result_runs(
+        state,
+        active_snapshot.as_ref().map(|(id, _)| id.as_str()),
+        active_snapshot.as_ref().map(|(_, dir)| dir.as_path()),
+        (!targets_active).then_some(requested_run_id),
+    );
+    let comparison_available = available_runs > 1;
+    for dataset in &mut collection.datasets {
+        dataset.manifest.capabilities.comparison = comparison_available;
+    }
+
+    Ok(collection)
+}
+
+fn is_safe_saved_run_id(run_id: &str) -> bool {
+    let trimmed = run_id.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 256
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains("..")
+        && !trimmed.chars().any(char::is_control)
+}
+
+fn is_system_temp_root(path: &Path) -> bool {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let temp = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    canonical == temp
+}
+
+fn saved_run_container_dirs(state: &AppState, active_artifact_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut containers = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_container = |dir: PathBuf| {
+        if !dir.is_dir() || is_system_temp_root(&dir) {
+            return;
+        }
+        let canonical = dir.canonicalize().unwrap_or(dir);
+        if seen.insert(canonical.clone()) {
+            containers.push(canonical);
+        }
+    };
+
+    if let Some(artifact_dir) = active_artifact_dir {
+        if let Some(parent) = artifact_dir.parent() {
+            let parent_name = parent
+                .file_name()
+                .and_then(|v| v.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if matches!(
+                parent_name.as_str(),
+                "runs" | "results" | "output" | "outputs"
+            ) {
+                push_container(parent.to_path_buf());
+            } else if parent.join("runs").is_dir() {
+                push_container(parent.join("runs"));
+            }
+            if let Some(grandparent) = parent.parent() {
+                let gp_name = grandparent
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                if matches!(gp_name.as_str(), "runs" | "results" | "output" | "outputs") {
+                    push_container(grandparent.to_path_buf());
+                }
+            }
+        }
+    }
+
+    if state.current_workspace_root.is_dir() && !is_system_temp_root(&state.current_workspace_root)
+    {
+        for sub in ["runs", "results", "output", "outputs"] {
+            push_container(state.current_workspace_root.join(sub));
+        }
+        let ws_projects = state.current_workspace_root.join("projects");
+        if let Ok(entries) = std::fs::read_dir(ws_projects) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("runs");
+                if candidate.is_dir() {
+                    push_container(candidate);
+                }
+            }
+        }
+    }
+
+    if let Some(store_root) = state.submit_store_root.as_ref() {
+        if store_root.is_dir() {
+            push_container(store_root.join("runs"));
+            let projects_dir = store_root.join("projects");
+            if let Ok(entries) = std::fs::read_dir(projects_dir) {
+                for entry in entries.flatten() {
+                    let candidate = entry.path().join("runs");
+                    if candidate.is_dir() {
+                        push_container(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    containers
+}
+
+pub(crate) fn dir_has_saved_result_artifacts(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    const MARKERS: [&str; 11] = [
+        "eigen/field_sweep.v1.json",
+        "eigen/spectrum.v3.json",
+        "eigen/spectrum.v2.json",
+        "response/magnetic_response_sweep.v3.json",
+        "response/magnetic_response_sweep.v2.json",
+        "response/magnetic_response_sweep.v1.json",
+        "analysis/spin_wave_response.gamma.v1.json",
+        "analysis/dynamic_structure_factor.1d.v1.json",
+        "frequency_domain/manifest.v1.json",
+        "hysteresis_points.json",
+        "frequency_domain/generation.commit.v1.json",
+    ];
+    if MARKERS.iter().any(|rel| dir.join(rel).is_file()) {
+        return true;
+    }
+    for sub in ["hysteresis", "stages"] {
+        let sub_dir = dir.join(sub);
+        if let Ok(entries) = std::fs::read_dir(sub_dir) {
+            for entry in entries.flatten() {
+                if entry.path().join("hysteresis_points.json").is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    dir_has_persistence_project_results(dir)
+}
+
+fn dir_has_persistence_project_results(dir: &Path) -> bool {
+    if dir.join("run_intent.json").is_file() {
+        return true;
+    }
+    for sub in ["study-results", "solution-sets"] {
+        let sub_dir = dir.join(sub);
+        if sub_dir.is_dir() {
+            if let Ok(mut entries) = std::fs::read_dir(&sub_dir) {
+                if entries.any(|entry| entry.is_ok()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn resolve_saved_run_candidate(run_dir: &Path) -> Option<PathBuf> {
+    if dir_has_saved_result_artifacts(run_dir) {
+        return Some(run_dir.to_path_buf());
+    }
+    let nested = run_dir.join("artifacts");
+    if dir_has_saved_result_artifacts(&nested) {
+        return Some(nested);
+    }
+    None
+}
+
+pub(crate) fn resolve_saved_run_artifact_dir_with_project(
+    state: &AppState,
+    active_artifact_dir: Option<&Path>,
+    requested_run_id: &str,
+    project_id: Option<&str>,
+) -> Option<PathBuf> {
+    if !is_safe_saved_run_id(requested_run_id) {
+        return None;
+    }
+    if let Some(project_id) = project_id.filter(|id| is_safe_saved_run_id(id)) {
+        for base in [
+            state.submit_store_root.as_deref(),
+            Some(state.current_workspace_root.as_path()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if base.is_dir() && !is_system_temp_root(base) {
+                let candidate = base.join("projects").join(project_id).join("runs").join(requested_run_id);
+                if let Some(resolved) = resolve_saved_run_candidate(&candidate) {
+                    return Some(resolved);
+                }
+            }
+        }
+    }
+    resolve_saved_run_artifact_dir(state, active_artifact_dir, requested_run_id)
+}
+
+fn resolve_saved_run_artifact_dir(
+    state: &AppState,
+    active_artifact_dir: Option<&Path>,
+    requested_run_id: &str,
+) -> Option<PathBuf> {
+    if !is_safe_saved_run_id(requested_run_id) {
+        return None;
+    }
+    for container in saved_run_container_dirs(state, active_artifact_dir) {
+        let candidate = container.join(requested_run_id);
+        if let Some(resolved) = resolve_saved_run_candidate(&candidate) {
+            return Some(resolved);
+        }
+    }
+    if state.current_workspace_root.is_dir() && !is_system_temp_root(&state.current_workspace_root)
+    {
+        let direct = state.current_workspace_root.join(requested_run_id);
+        if let Some(resolved) = resolve_saved_run_candidate(&direct) {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+fn count_available_result_runs(
+    state: &AppState,
+    active_run_id: Option<&str>,
+    active_artifact_dir: Option<&Path>,
+    extra_resolved_run_id: Option<&str>,
+) -> usize {
+    let mut run_ids = BTreeSet::new();
+    if let Some(active_id) = active_run_id.filter(|id| !id.trim().is_empty()) {
+        run_ids.insert(active_id.to_string());
+    }
+    if let Some(extra_id) = extra_resolved_run_id.filter(|id| !id.trim().is_empty()) {
+        run_ids.insert(extra_id.to_string());
+    }
+    for container in saved_run_container_dirs(state, active_artifact_dir) {
+        let Ok(entries) = std::fs::read_dir(&container) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
+                continue;
+            };
+            if is_safe_saved_run_id(name) && resolve_saved_run_candidate(&path).is_some() {
+                run_ids.insert(name.to_string());
+            }
+        }
+    }
+    run_ids.len()
+}
+
+fn collect_saved_hysteresis_artifacts(artifact_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let direct = artifact_dir.join("hysteresis_points.json");
+    if direct.is_file() {
+        found.push(("stage:hysteresis".to_string(), direct));
+    }
+    for sub in ["hysteresis", "stages"] {
+        let parent = artifact_dir.join(sub);
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("hysteresis_points.json");
+                if candidate.is_file() {
+                    let stage_id = entry
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned();
+                    found.push((stage_id, candidate));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+fn load_result_indices_from_saved_dir(
+    artifact_dir: &Path,
+    run_id: &str,
+) -> Result<ResultIndexCollection, ApiError> {
+    let generation = fullmag_runner::artifact_generation::capture(artifact_dir).map_err(|error| {
+        ApiError::internal(format!(
+            "invalid frequency-domain artifact generation: {error}"
+        ))
+    })?;
+    let generation_id = generation
+        .as_ref()
+        .map(|generation| generation.commit.generation_id.as_str());
+    let stage_for = |artifact_path: &str, digest: &str, byte_length: u64| {
+        result_artifact_stage_id_with_identity(
+            artifact_dir,
+            artifact_path,
+            run_id,
+            &[],
+            generation.as_ref(),
+            digest,
+            byte_length,
+        )
+        .or_else(|_| Ok::<String, ApiError>("stage:analysis".to_string()))
+    };
+
+    let mut datasets = Vec::new();
+
+    if let Some((value, digest, byte_length)) =
+        read_result_artifact_snapshot_with_identity_in_generation(
+            artifact_dir,
+            "eigen/field_sweep.v1.json",
+            generation.as_ref(),
+        )?
+    {
+        let payload =
+            match decode_frequency_domain_artifact_payload("eigen/field_sweep.v1.json", value)? {
+                FrequencyDomainJsonArtifactPayload::FieldSweep(payload) => payload,
+                _ => {
+                    return Err(ApiError::internal(
+                        "eigen/field_sweep.v1 artifact decoded to an unexpected payload",
+                    ));
+                }
+            };
+        let stage_id = stage_for("eigen/field_sweep.v1.json", &digest, byte_length)?;
+        datasets.push(build_field_sweep_index(
+            payload,
+            digest,
+            run_id,
+            stage_id.as_str(),
+            generation_id,
+        )?);
+    }
+
+    if let Some((value, digest, byte_length)) =
+        read_result_artifact_snapshot_with_identity_in_generation(
+            artifact_dir,
+            "eigen/spectrum.v3.json",
+            generation.as_ref(),
+        )?
+    {
+        let payload =
+            match decode_frequency_domain_artifact_payload("eigen/spectrum.v3.json", value)? {
+                FrequencyDomainJsonArtifactPayload::SpectrumV3(payload) => payload,
+                _ => {
+                    return Err(ApiError::internal(
+                        "eigen/spectrum.v3 artifact decoded to an unexpected payload",
+                    ));
+                }
+            };
+        let scope_metadata = spectrum_output_scope_metadata_from_snapshot(
+            read_result_artifact_snapshot_in_generation(
+                artifact_dir,
+                "frequency_domain/manifest.v1.json",
+                generation.as_ref(),
+            )?,
+        )?;
+        let stage_id = stage_for("eigen/spectrum.v3.json", &digest, byte_length)?;
+        datasets.push(build_spectrum_v3_index_with_generation(
+            payload,
+            digest,
+            run_id,
+            stage_id.as_str(),
+            scope_metadata,
+            generation_id,
+        )?);
+    } else if let Some((value, digest, byte_length)) =
+        read_result_artifact_snapshot_with_identity_in_generation(
+            artifact_dir,
+            "eigen/spectrum.v2.json",
+            generation.as_ref(),
+        )?
+    {
+        let payload =
+            match decode_frequency_domain_artifact_payload("eigen/spectrum.v2.json", value)? {
+                FrequencyDomainJsonArtifactPayload::Spectrum(payload) => payload,
+                _ => {
+                    return Err(ApiError::internal(
+                        "eigen/spectrum.v2 artifact decoded to an unexpected payload",
+                    ));
+                }
+            };
+        let scope_metadata = spectrum_output_scope_metadata_from_snapshot(
+            read_result_artifact_snapshot_in_generation(
+                artifact_dir,
+                "frequency_domain/manifest.v1.json",
+                generation.as_ref(),
+            )?,
+        )?;
+        let stage_id = stage_for("eigen/spectrum.v2.json", &digest, byte_length)?;
+        datasets.push(build_spectrum_v2_index(
+            payload,
+            digest,
+            run_id,
+            stage_id.as_str(),
+            scope_metadata,
+        )?);
+    }
+
+    let response_snapshot = if let Some((value, digest, byte_length)) =
+        read_result_artifact_snapshot_with_identity_in_generation(
+            artifact_dir,
+            "response/magnetic_response_sweep.v3.json",
+            generation.as_ref(),
+        )?
+    {
+        Some((
+            "response/magnetic_response_sweep.v3.json",
+            value,
+            digest,
+            byte_length,
+        ))
+    } else if let Some((value, digest, byte_length)) =
+        read_result_artifact_snapshot_with_identity_in_generation(
+            artifact_dir,
+            "response/magnetic_response_sweep.v2.json",
+            generation.as_ref(),
+        )?
+    {
+        Some((
+            "response/magnetic_response_sweep.v2.json",
+            value,
+            digest,
+            byte_length,
+        ))
+    } else {
+        read_result_artifact_snapshot_with_identity_in_generation(
+            artifact_dir,
+            "response/magnetic_response_sweep.v1.json",
+            generation.as_ref(),
+        )?
+        .map(|(value, digest, byte_length)| {
+            (
+                "response/magnetic_response_sweep.v1.json",
+                value,
+                digest,
+                byte_length,
+            )
+        })
+    };
+    if let Some((source_artifact, value, digest, byte_length)) = response_snapshot {
+        let payload = match decode_frequency_domain_artifact_payload(source_artifact, value)? {
+            FrequencyDomainJsonArtifactPayload::ResponseSweep(payload) => payload,
+            _ => {
+                return Err(ApiError::internal(
+                    "response sweep artifact decoded to an unexpected payload",
+                ));
+            }
+        };
+        let stage_id = stage_for(source_artifact, &digest, byte_length)?;
+        datasets.push(build_response_index(
+            payload,
+            digest,
+            run_id,
+            stage_id.as_str(),
+            source_artifact,
+        )?);
+    }
+
+    if let Some((value, digest, byte_length)) =
+        read_result_artifact_snapshot_with_identity_and_generation_fallback(
+            artifact_dir,
+            "analysis/spin_wave_response.gamma.v1.json",
+            generation.as_ref(),
+        )?
+    {
+        let payload = serde_json::from_value::<SpinWaveGammaResource>(value)
+            .map_err(|error| ApiError::internal(format!("invalid gamma artifact: {error}")))?;
+        let stage_id = stage_for(
+            "analysis/spin_wave_response.gamma.v1.json",
+            &digest,
+            byte_length,
+        )?;
+        datasets.push(build_gamma_index(payload, digest, run_id, stage_id.as_str())?);
+    }
+
+    if let Some((value, digest, byte_length)) =
+        read_result_artifact_snapshot_with_identity_and_generation_fallback(
+            artifact_dir,
+            "analysis/dynamic_structure_factor.1d.v1.json",
+            generation.as_ref(),
+        )?
+    {
+        let payload = serde_json::from_value::<DynamicStructureFactorResource>(value)
+            .map_err(|error| ApiError::internal(format!("invalid DSF artifact: {error}")))?;
+        let stage_id = stage_for(
+            "analysis/dynamic_structure_factor.1d.v1.json",
+            &digest,
+            byte_length,
+        )?;
+        datasets.push(build_dsf_index(payload, digest, run_id, stage_id.as_str())?);
+    }
+
+    for (stage_id, path) in collect_saved_hysteresis_artifacts(artifact_dir) {
+        let source_artifact = resolved_hysteresis_source_artifact_ref(artifact_dir, &path)?;
+        let file = std::fs::File::open(&path).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to open saved hysteresis points of stage '{stage_id}': {error}"
+            ))
+        })?;
+        let (value, digest) =
+            decode_result_artifact_snapshot(file, &source_artifact, MAX_RESULT_ARTIFACT_BYTES)?;
+        let points = serde_json::from_value::<Vec<HysteresisPointSchema>>(value).map_err(
+            |error| ApiError::internal(format!("invalid hysteresis points artifact: {error}")),
+        )?;
+        datasets.push(build_hysteresis_index(
+            &points,
+            digest,
+            &source_artifact,
+            run_id,
+            &stage_id,
+            Some(StageLifecycleState::Completed),
+        ));
+    }
+
+    // Bridge `/v2/persistence/projects/{project_id}/runs/{run_id}` directory layouts
+    // (`study-results/` and `solution-sets/`) into the unified run-scoped result index.
+    bridge_project_run_subdirs_into_datasets(artifact_dir, run_id, &mut datasets)?;
+
+    Ok(ResultIndexCollection {
+        run_id: run_id.to_string(),
+        datasets,
+    })
+}
+
+fn product_kind_from_hint(hint: Option<&str>) -> AnalysisResultProductKind {
+    match hint.unwrap_or("").to_ascii_lowercase().as_str() {
+        "modal_eigen" | "eigen" | "eigenmodes" | "dispersion" | "dispersion_modal" => {
+            AnalysisResultProductKind::ModalEigen
+        }
+        "driven_response" | "frequency_response" | "response" | "fmr" | "fmr_response" => {
+            AnalysisResultProductKind::DrivenResponse
+        }
+        "dynamic_structure_factor" | "dsf" => AnalysisResultProductKind::DynamicStructureFactor,
+        "hysteresis_loop" | "hysteresis" => AnalysisResultProductKind::HysteresisLoop,
+        _ => AnalysisResultProductKind::TimeDomainSpectrum,
+    }
+}
+
+fn build_bridged_persistence_dataset_index(
+    run_id: &str,
+    dataset_id: String,
+    stage_id: String,
+    title: String,
+    product_kind: AnalysisResultProductKind,
+    source_artifact: String,
+    digest: String,
+    bridge_source: &str,
+    sample_count: u64,
+    item_count: u64,
+    extra_provenance: BTreeMap<String, String>,
+) -> ResultDatasetIndex {
+    let mut provenance = extra_provenance;
+    provenance.insert("bridge_source".to_string(), bridge_source.to_string());
+    provenance.insert("run_id".to_string(), run_id.to_string());
+
+    let status = AnalysisResultStatusFacets {
+        resource: "ready".to_string(),
+        execution: "completed".to_string(),
+        completeness: "complete".to_string(),
+        qualification: "validated".to_string(),
+        reason_code: None,
+        detail: None,
+    };
+
+    let manifest = AnalysisResultDatasetManifestResource {
+        schema_version: ANALYSIS_RESULT_INDEX_SCHEMA_VERSION.to_string(),
+        dataset_id: dataset_id.clone(),
+        dataset_revision: digest.clone(),
+        run_id: run_id.to_string(),
+        stage_id,
+        product_kind,
+        title,
+        description: Some(format!(
+            "Bridged from persistent project run storage ({bridge_source})"
+        )),
+        spectrum_output_scopes: None,
+        status: status.clone(),
+        source_artifacts: vec![AnalysisResultSourceArtifactRef {
+            artifact: source_artifact,
+            revision: digest.clone(),
+            relation: bridge_source.to_string(),
+        }],
+        axes: Vec::new(),
+        item_kinds: Vec::new(),
+        projections: Vec::new(),
+        capabilities: AnalysisResultDatasetCapabilities {
+            sample_paging: false,
+            item_paging: false,
+            server_filtering: false,
+            server_sorting: false,
+            branch_tracking: false,
+            fields: true,
+            result_meshes: true,
+            comparison: false,
+            export: true,
+            live_partial_results: false,
+        },
+        default_cursor: AnalysisResultDefaultCursor {
+            sample_id: None,
+            item_id: None,
+        },
+        topology_policy: "immutable_run_bound".to_string(),
+        units_policy: "si".to_string(),
+        provenance,
+        sample_index_resource: format!(
+            "/v2/analysis/runs/{run_id}/datasets/{dataset_id}/samples"
+        ),
+        item_index_resource: format!(
+            "/v2/analysis/runs/{run_id}/datasets/{dataset_id}/items"
+        ),
+    };
+
+    let mut samples = Vec::new();
+    for idx in 0..sample_count.min(64) {
+        let sample_id = format!("sample:{idx}");
+        samples.push(AnalysisResultSampleIndexEntry {
+            sample_id: sample_id.clone(),
+            sample_index: Some(idx),
+            coordinates: Vec::new(),
+            status: status.clone(),
+            item_count: if idx == 0 { item_count } else { 0 },
+            branch_count: None,
+            source_revision: digest.clone(),
+            equilibrium_ref: None,
+            linearization_ref: None,
+            mesh_ref: None,
+            items_resource: format!(
+                "/v2/analysis/runs/{run_id}/datasets/{dataset_id}/items?sample_id={sample_id}"
+            ),
+        });
+    }
+
+    ResultDatasetIndex {
+        manifest,
+        samples,
+        items: Vec::new(),
+        axis_values: BTreeMap::new(),
+        projections: BTreeMap::new(),
+    }
+}
+
+fn bridge_project_run_subdirs_into_datasets(
+    artifact_dir: &Path,
+    run_id: &str,
+    datasets: &mut Vec<ResultDatasetIndex>,
+) -> Result<(), ApiError> {
+    let mut existing_ids: BTreeSet<String> = datasets
+        .iter()
+        .map(|d| d.manifest.dataset_id.clone())
+        .collect();
+
+    // 1. Check `study-results/` directory (may contain standard sub-artifacts or JSON descriptors).
+    let study_results_dir = artifact_dir.join("study-results");
+    if study_results_dir.is_dir() {
+        // First check if standard result artifacts were stored directly inside `study-results/`.
+        if study_results_dir.join("analysis/spin_wave_response.gamma.v1.json").is_file()
+            || study_results_dir.join("eigen/spectrum.v2.json").is_file()
+            || study_results_dir.join("eigen/spectrum.v3.json").is_file()
+            || study_results_dir.join("eigen/field_sweep.v1.json").is_file()
+            || study_results_dir.join("response/magnetic_response_sweep.v1.json").is_file()
+            || study_results_dir.join("response/magnetic_response_sweep.v2.json").is_file()
+            || study_results_dir.join("response/magnetic_response_sweep.v3.json").is_file()
+            || study_results_dir.join("hysteresis_points.json").is_file()
+        {
+            if let Ok(nested) = load_result_indices_from_saved_dir(&study_results_dir, run_id) {
+                for ds in nested.datasets {
+                    if existing_ids.insert(ds.manifest.dataset_id.clone()) {
+                        datasets.push(ds);
+                    }
+                }
+            }
+        }
+
+        if let Ok(entries) = std::fs::read_dir(&study_results_dir) {
+            let mut sorted_paths: Vec<PathBuf> =
+                entries.flatten().map(|e| e.path()).collect();
+            sorted_paths.sort();
+            for path in sorted_paths {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+                        continue;
+                    };
+                    let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+                    let rel = format!(
+                        "study-results/{}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                    // Handle either a manifest containing an `items`/`results` array or a single artifact descriptor.
+                    if let Some(items) = doc
+                        .get("items")
+                        .or_else(|| doc.get("results"))
+                        .and_then(Value::as_array)
+                    {
+                        for (idx, item) in items.iter().enumerate() {
+                            let artifact_id = item
+                                .get("artifact_id")
+                                .or_else(|| item.get("id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("{stem}-{idx}"));
+                            let dataset_id = format!("study-result:{artifact_id}");
+                            if !existing_ids.insert(dataset_id.clone()) {
+                                continue;
+                            }
+                            let stage_id = item
+                                .get("stage_id")
+                                .or_else(|| item.get("step_id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("stage:study-result")
+                                .to_string();
+                            let title = item
+                                .get("title")
+                                .or_else(|| item.get("label"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("Study Result {artifact_id}"));
+                            let kind_hint = item
+                                .get("product_kind")
+                                .or_else(|| item.get("stage_kind"))
+                                .or_else(|| item.get("kind"))
+                                .and_then(Value::as_str);
+                            let mut extra = BTreeMap::new();
+                            extra.insert("artifact_id".to_string(), artifact_id);
+                            datasets.push(build_bridged_persistence_dataset_index(
+                                run_id,
+                                dataset_id,
+                                stage_id,
+                                title,
+                                product_kind_from_hint(kind_hint),
+                                rel.clone(),
+                                digest.clone(),
+                                "persistence_study_results",
+                                1,
+                                1,
+                                extra,
+                            ));
+                        }
+                    } else if doc.is_object() {
+                        let artifact_id = doc
+                            .get("artifact_id")
+                            .or_else(|| doc.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(stem)
+                            .to_string();
+                        let dataset_id = format!("study-result:{artifact_id}");
+                        if existing_ids.insert(dataset_id.clone()) {
+                            let stage_id = doc
+                                .get("stage_id")
+                                .or_else(|| doc.get("step_id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("stage:study-result")
+                                .to_string();
+                            let title = doc
+                                .get("title")
+                                .or_else(|| doc.get("label"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("Study Result {artifact_id}"));
+                            let kind_hint = doc
+                                .get("product_kind")
+                                .or_else(|| doc.get("stage_kind"))
+                                .or_else(|| doc.get("kind"))
+                                .and_then(Value::as_str);
+                            let mut extra = BTreeMap::new();
+                            extra.insert("artifact_id".to_string(), artifact_id);
+                            datasets.push(build_bridged_persistence_dataset_index(
+                                run_id,
+                                dataset_id,
+                                stage_id,
+                                title,
+                                product_kind_from_hint(kind_hint),
+                                rel,
+                                digest,
+                                "persistence_study_results",
+                                1,
+                                1,
+                                extra,
+                            ));
+                        }
+                    }
+                } else if path.is_dir() {
+                    if let Ok(nested) = load_result_indices_from_saved_dir(&path, run_id) {
+                        for ds in nested.datasets {
+                            if existing_ids.insert(ds.manifest.dataset_id.clone()) {
+                                datasets.push(ds);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check `solution-sets/` directory for saved SolutionSet manifests.
+    let solution_sets_dir = artifact_dir.join("solution-sets");
+    if solution_sets_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&solution_sets_dir) {
+            let mut sorted_paths: Vec<PathBuf> =
+                entries.flatten().map(|e| e.path()).collect();
+            sorted_paths.sort();
+            for path in sorted_paths {
+                let candidate_json = if path.is_file()
+                    && path.extension().and_then(|e| e.to_str()) == Some("json")
+                {
+                    Some(path.clone())
+                } else if path.is_dir() {
+                    ["manifest.json", "solution_set.json"]
+                        .iter()
+                        .map(|f| path.join(f))
+                        .find(|p| p.is_file())
+                } else {
+                    None
+                };
+                let Some(json_path) = candidate_json else {
+                    continue;
+                };
+                let Ok(bytes) = std::fs::read(&json_path) else {
+                    continue;
+                };
+                let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("solution");
+                let ss_id = doc
+                    .get("solution_set_id")
+                    .or_else(|| doc.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(stem)
+                    .to_string();
+                let dataset_id = format!("solution-set:{ss_id}");
+                if !existing_ids.insert(dataset_id.clone()) {
+                    continue;
+                }
+                let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+                let member_count = doc
+                    .get("members")
+                    .and_then(Value::as_array)
+                    .map(|m| m.len() as u64)
+                    .or_else(|| doc.get("member_count").and_then(Value::as_u64))
+                    .unwrap_or(1)
+                    .max(1);
+                let stage_id = doc
+                    .get("stage_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stage:solution-set")
+                    .to_string();
+                let title = doc
+                    .get("title")
+                    .or_else(|| doc.get("label"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Solution Set {ss_id}"));
+                let kind_hint = doc
+                    .get("product_kind")
+                    .or_else(|| doc.get("kind"))
+                    .and_then(Value::as_str);
+                let mut extra = BTreeMap::new();
+                extra.insert("solution_set_id".to_string(), ss_id);
+                if let Some(rev) = doc.get("revision").and_then(Value::as_u64) {
+                    extra.insert("revision".to_string(), rev.to_string());
+                }
+                let rel = json_path
+                    .strip_prefix(artifact_dir)
+                    .unwrap_or(&json_path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                datasets.push(build_bridged_persistence_dataset_index(
+                    run_id,
+                    dataset_id,
+                    stage_id,
+                    title,
+                    product_kind_from_hint(kind_hint),
+                    rel,
+                    digest,
+                    "persistence_solution_sets",
+                    member_count,
+                    member_count,
+                    extra,
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn load_session_store_datasets_for_run(
+    state: &AppState,
+    run_id: &str,
+) -> Option<Vec<ResultDatasetIndex>> {
+    let mut datasets = Vec::new();
+    bridge_session_store_solution_sets_into_collection(state, run_id, &mut datasets);
+    (!datasets.is_empty()).then_some(datasets)
+}
+
+fn bridge_session_store_solution_sets_into_collection(
+    state: &AppState,
+    run_id: &str,
+    datasets: &mut Vec<ResultDatasetIndex>,
+) {
+    let Some(store_root) = state.submit_store_root.as_deref() else {
+        return;
+    };
+    let Ok(store) = fullmag_session::SessionStore::open_existing(store_root) else {
+        return;
+    };
+    let mut existing_ids: BTreeSet<String> = datasets
+        .iter()
+        .map(|d| d.manifest.dataset_id.clone())
+        .collect();
+
+    if let Ok(page) = store.solution_sets().list_run_page(run_id, None, 50) {
+        for item in page.items {
+            let dataset_id = format!("solution-set:{}:rev-{}", item.solution_set_id, item.revision);
+            if !existing_ids.insert(dataset_id.clone()) {
+                continue;
+            }
+            let mut extra = BTreeMap::new();
+            extra.insert("solution_set_id".to_string(), item.solution_set_id.clone());
+            extra.insert("revision".to_string(), item.revision.to_string());
+            datasets.push(build_bridged_persistence_dataset_index(
+                run_id,
+                dataset_id,
+                "stage:solution-set".to_string(),
+                format!("Solution Set {} (rev {})", item.solution_set_id, item.revision),
+                AnalysisResultProductKind::TimeDomainSpectrum,
+                format!("solution-sets/{}/revisions/{}", item.solution_set_id, item.revision),
+                item.manifest_digest,
+                "persistence_solution_sets",
+                1,
+                1,
+                extra,
+            ));
+        }
+    }
+
+    if let Ok(Some(final_states)) =
+        crate::live_accepted_continuation::list_published_final_states(&store, run_id, &[])
+    {
+        for published in final_states.outputs {
+            let dataset_id = format!("study-result:{}", published.output.artifact_id);
+            if !existing_ids.insert(dataset_id.clone()) {
+                continue;
+            }
+            let mut extra = BTreeMap::new();
+            extra.insert("artifact_id".to_string(), published.output.artifact_id.clone());
+            extra.insert("step_id".to_string(), published.identity.step_id.clone());
+            datasets.push(build_bridged_persistence_dataset_index(
+                run_id,
+                dataset_id,
+                published.identity.step_id.clone(),
+                format!("Study Result ({})", published.identity.step_id),
+                AnalysisResultProductKind::TimeDomainSpectrum,
+                format!("study-results/{}", published.output.artifact_id),
+                format!("sha256:{}", published.output.content_sha256),
+                "persistence_study_results",
+                1,
+                1,
+                extra,
+            ));
+        }
+    }
 }
 
 async fn load_result_indices(state: &Arc<AppState>) -> Result<ResultIndexCollection, ApiError> {
@@ -1678,7 +2797,10 @@ fn result_owner_mismatch() -> ApiError {
 }
 
 fn ensure_run(collection: &ResultIndexCollection, requested_run_id: &str) -> Result<(), ApiError> {
-    if requested_run_id == collection.run_id || requested_run_id == "run:current" {
+    if requested_run_id == collection.run_id
+        || requested_run_id == "run:current"
+        || requested_run_id == "current"
+    {
         Ok(())
     } else {
         Err(ApiError::not_found(format!(
@@ -4789,6 +5911,8 @@ fn parse_page_query(query: &HashMap<String, String>) -> Result<ParsedPageQuery, 
         "frequency_max_hz",
         "residual_max",
         "sort",
+        "folder_path",
+        "project_id",
     ];
     if let Some(key) = query
         .keys()
@@ -7803,5 +8927,212 @@ mod generation_snapshot_tests {
             None,
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn saved_run_can_be_queried_and_enables_comparison_capability() {
+        let workspace = TempGenerationRoot::new();
+        let active_dir = workspace.0.join("runs/run-active");
+        let saved_dir = workspace.0.join("runs/run-saved-01");
+        std::fs::create_dir_all(active_dir.join("analysis")).unwrap();
+        std::fs::create_dir_all(saved_dir.join("analysis")).unwrap();
+
+        let gamma_json = serde_json::json!({
+            "schema_version": "spin_wave_response.gamma.v1",
+            "time_unit": "s",
+            "frequency_unit": "Hz",
+            "trace_unit": "1",
+            "source_unit": "A/m",
+            "susceptibility_unit": "1/(A/m)",
+            "weighting": "moment",
+            "detrend": "mean",
+            "window": "hann",
+            "normalization": "canonical",
+            "reference_m0": 1.0,
+            "reference_m0_secondary": 0.0,
+            "response_component": "my",
+            "transverse_components": ["my", "mz"],
+            "time_s": [0.0, 1e-12, 2e-12, 3e-12],
+            "response_trace": [0.0, 0.1, 0.0, -0.1],
+            "secondary_response_trace": [0.0, 0.0, 0.1, 0.0],
+            "source_trace": [1.0, 0.0, 0.0, 0.0],
+            "frequency_hz": [0.0, 10e9, 20e9],
+            "response_psd": [0.0, 1.0, 0.2],
+            "primary_response_psd": [0.0, 0.8, 0.1],
+            "secondary_response_psd": [0.0, 0.2, 0.1],
+            "source_psd": [1.0, 1.0, 1.0],
+            "response_spectrum_real": [0.0, 0.5, 0.1],
+            "response_spectrum_imag": [0.0, 0.8, 0.05],
+            "secondary_response_spectrum_real": [0.0, 0.1, 0.02],
+            "secondary_response_spectrum_imag": [0.0, 0.1, 0.02],
+            "source_spectrum_real": [1.0, 1.0, 1.0],
+            "source_spectrum_imag": [0.0, 0.0, 0.0],
+            "window_values": [0.0, 1.0, 1.0, 0.0],
+            "window_power_sum": 2.0,
+            "nyquist_hz": 500e9,
+            "susceptibility_abs": [0.0, 0.94, 0.11],
+            "peaks": [{"index": 1, "frequency_hz": 10e9, "power": 1.0}]
+        });
+        std::fs::write(
+            active_dir.join("analysis/spin_wave_response.gamma.v1.json"),
+            serde_json::to_vec(&gamma_json).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            saved_dir.join("analysis/spin_wave_response.gamma.v1.json"),
+            serde_json::to_vec(&gamma_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        Arc::get_mut(&mut state).unwrap().current_workspace_root = workspace.0.clone();
+        {
+            let mut live = state.current_live_state.write().await;
+            let snapshot = live.as_mut().unwrap();
+            snapshot.session.run_id = "run-active".to_string();
+            snapshot.session.artifact_dir = active_dir.to_string_lossy().into_owned();
+            if let Some(run) = snapshot.run.as_mut() {
+                run.run_id = "run-active".to_string();
+                run.artifact_dir = active_dir.to_string_lossy().into_owned();
+            }
+        }
+
+        // Query saved run directly by its run_id.
+        let Json(saved_catalog) = get_analysis_result_dataset_catalog(
+            State(state.clone()),
+            AxumPath("run-saved-01".to_string()),
+            Query(HashMap::new()),
+        )
+        .await
+        .expect("saved run catalog should load");
+        assert_eq!(saved_catalog.run_id, "run-saved-01");
+        assert_eq!(saved_catalog.items.len(), 1);
+        let saved_dataset_id = saved_catalog.items[0].dataset_id.clone();
+
+        let Json(saved_manifest) = get_analysis_result_dataset_manifest(
+            State(state.clone()),
+            AxumPath(("run-saved-01".to_string(), saved_dataset_id)),
+        )
+        .await
+        .expect("saved run manifest should load");
+        assert!(
+            saved_manifest.capabilities.comparison,
+            "comparison must be enabled when >1 run is available"
+        );
+
+        // Active run manifest should also report comparison == true.
+        let Json(active_catalog) = get_analysis_result_dataset_catalog(
+            State(state.clone()),
+            AxumPath("run:current".to_string()),
+            Query(HashMap::new()),
+        )
+        .await
+        .expect("active run catalog should load");
+        let active_dataset_id = active_catalog.items[0].dataset_id.clone();
+        let Json(active_manifest) = get_analysis_result_dataset_manifest(
+            State(state.clone()),
+            AxumPath(("run:current".to_string(), active_dataset_id)),
+        )
+        .await
+        .expect("active run manifest should load");
+        assert!(active_manifest.capabilities.comparison);
+
+        // Unknown run still returns 404 RESULT_RUN_NOT_FOUND.
+        let err = get_analysis_result_dataset_catalog(
+            State(state),
+            AxumPath("run-does-not-exist".to_string()),
+            Query(HashMap::new()),
+        )
+        .await
+        .expect_err("missing run should fail with 404");
+        assert_eq!(err.status, axum::http::StatusCode::NOT_FOUND);
+        assert!(err.message.contains("RESULT_RUN_NOT_FOUND"));
+    }
+
+    #[tokio::test]
+    async fn persistence_project_runs_bridge_exposes_solution_sets_in_results_index() {
+        let workspace = TempGenerationRoot::new();
+        let proj_run_1 = workspace.0.join("projects/proj-alpha/runs/run-proj-01");
+        let proj_run_2 = workspace.0.join("projects/proj-alpha/runs/run-proj-02");
+        std::fs::create_dir_all(proj_run_1.join("study-results")).unwrap();
+        std::fs::create_dir_all(proj_run_1.join("solution-sets/ss-01")).unwrap();
+        std::fs::create_dir_all(proj_run_2.join("study-results")).unwrap();
+
+        std::fs::write(
+            proj_run_1.join("study-results/relax_final.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "artifact_id": "art-relax-01",
+                "stage_id": "stage:relax",
+                "title": "Relax Final State",
+                "product_kind": "time_domain_spectrum"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            proj_run_1.join("solution-sets/ss-01/manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "solution_set_id": "ss-01",
+                "revision": 1,
+                "stage_id": "stage:eigen",
+                "title": "Modal Solution Set",
+                "product_kind": "modal_eigen",
+                "member_count": 3
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            proj_run_2.join("study-results/relax_final.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "artifact_id": "art-relax-02",
+                "stage_id": "stage:relax",
+                "title": "Relax Final State 2"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Pure empty-session AppState (no active live session!).
+        let mut state = crate::router_v2::tests::test_app_state();
+        Arc::get_mut(&mut state).unwrap().submit_store_root = Some(workspace.0.clone());
+
+        let Json(catalog) = get_analysis_result_dataset_catalog(
+            State(state.clone()),
+            AxumPath("run-proj-01".to_string()),
+            Query(HashMap::new()),
+        )
+        .await
+        .expect("project run under projects/{project_id}/runs/{run_id} should resolve sessionlessly");
+        assert_eq!(catalog.run_id, "run-proj-01");
+        assert!(
+            catalog
+                .items
+                .iter()
+                .any(|item| item.dataset_id == "study-result:art-relax-01"),
+            "study-results entry should be bridged into dataset catalog"
+        );
+        assert!(
+            catalog
+                .items
+                .iter()
+                .any(|item| item.dataset_id == "solution-set:ss-01"),
+            "solution-sets entry should be bridged into dataset catalog"
+        );
+
+        let Json(manifest) = get_analysis_result_dataset_manifest(
+            State(state),
+            AxumPath(("run-proj-01".to_string(), "solution-set:ss-01".to_string())),
+        )
+        .await
+        .expect("bridged solution-set manifest should load");
+        assert!(
+            manifest.capabilities.comparison,
+            "comparison capability must be enabled when >1 project run is available"
+        );
+        assert_eq!(
+            manifest.provenance.get("bridge_source").map(String::as_str),
+            Some("persistence_solution_sets")
+        );
     }
 }

@@ -77,7 +77,7 @@ openapi-codegen = []
 cuda = ["fullmag-runner/cuda"]
 fem-native = ["fullmag-runner/fem-native"]
 fem-gpu = ["fem-native", "fullmag-runner/fem-gpu"]
-stage-autosave-hdf5 = ["fullmag-runner/stage-autosave-hdf5"]
+stage-autosave-hdf5 = ["fullmag-runner/stage-autosave-hdf5", "dep:hdf5"]
 swagger-ui = ["dep:utoipa-swagger-ui"]
 
 [dependencies]
@@ -114,6 +114,10 @@ utoipa = { version = "5", features = ["axum_extras", "chrono"] }
 utoipa-swagger-ui = { version = "8", features = ["axum"], optional = true }
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
+flate2 = "1"
+hdf5 = { version = "0.8", optional = true }
+rustfft = "6.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"] }
@@ -123,4 +127,3 @@ libc = "0.2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }

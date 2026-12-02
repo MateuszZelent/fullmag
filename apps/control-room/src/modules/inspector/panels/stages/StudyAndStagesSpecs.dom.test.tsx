@@ -2185,7 +2185,7 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
       }),
     );
 
-    // Switch to Live & Results tab and verify compare-point, bookmark-point, and export-point-csv receive { point, stageId }
+    // Switch to Live & Results tab and verify canonical summary + Analyze Studio / loop actions
     const liveTab = findElements(
       container,
       (el) => el.getAttribute("role") === "tab",
@@ -2195,41 +2195,54 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
     });
     executeCommand.mockClear();
 
-    const compareBtn = findElement(
+    const openAnalyzeBtn = findElement(
       container,
-      (el) => el.getAttribute("aria-label") === "Compare point 7",
+      (el) =>
+        el.tagName === "BUTTON" &&
+        (el.textContent ?? "").includes("Open in Analyze → Hysteresis"),
     );
-    const bookmarkBtn = findElement(
+    const exportLoopBtn = findElement(
       container,
-      (el) => el.getAttribute("aria-label") === "Bookmark point 7",
+      (el) =>
+        el.tagName === "BUTTON" &&
+        (el.textContent ?? "").includes("Export loop CSV"),
     );
-    const exportPtBtn = findElement(
+    const continueBtn = findElement(
       container,
-      (el) => el.getAttribute("aria-label") === "Export point 7 CSV",
+      (el) =>
+        el.tagName === "BUTTON" &&
+        (el.textContent ?? "").includes("Continue to next stage"),
     );
-    expect(compareBtn).not.toBeNull();
-    expect(bookmarkBtn).not.toBeNull();
-    expect(exportPtBtn).not.toBeNull();
+    const returnToLiveBtn = findElement(
+      container,
+      (el) =>
+        el.tagName === "BUTTON" &&
+        (el.textContent ?? "").includes("Return to live"),
+    );
+    expect(openAnalyzeBtn).not.toBeNull();
+    expect(exportLoopBtn).not.toBeNull();
+    expect(continueBtn).not.toBeNull();
+    expect(returnToLiveBtn).not.toBeNull();
 
     await act(async () => {
-      compareBtn?.dispatchEvent(new TestEvent("click", { bubbles: true }));
-      bookmarkBtn?.dispatchEvent(new TestEvent("click", { bubbles: true }));
-      exportPtBtn?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      exportLoopBtn?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      continueBtn?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      returnToLiveBtn?.dispatchEvent(new TestEvent("click", { bubbles: true }));
     });
     expect(executeCommand).toHaveBeenCalledWith(
-      "hysteresis.compare-point",
+      "hysteresis.export-loop-csv",
       expect.anything(),
-      { point: hystPoint, stageId: "hyst_1" },
+      { points: [hystPoint], stageId: "hyst_1" },
     );
     expect(executeCommand).toHaveBeenCalledWith(
-      "hysteresis.bookmark-point",
+      "hysteresis.continue-to-next-stage",
       expect.anything(),
-      { point: hystPoint, stageId: "hyst_1" },
+      { stageId: "hyst_1" },
     );
     expect(executeCommand).toHaveBeenCalledWith(
-      "hysteresis.export-point-csv",
+      "hysteresis.return-to-live",
       expect.anything(),
-      { point: hystPoint, stageId: "hyst_1" },
+      { stageId: "hyst_1" },
     );
 
     await act(async () => {

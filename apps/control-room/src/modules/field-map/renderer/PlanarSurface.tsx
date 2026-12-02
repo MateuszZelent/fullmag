@@ -13,12 +13,22 @@ import {
 } from "react";
 
 import {
+  formatPlanarAspectModeLabel,
+  resolvePlanarAspectFactor,
+  shouldSuggestThinFilmAspect,
+} from "@/kernel/visualization/planarSectionModel";
+import {
   planarToolStore,
   usePlanarActiveTool,
   type PlanarUvRect,
 } from "@/kernel/visualization/planarToolStore";
 import { formatValueWithUnit } from "@/shared/domain/physics/displayUnits";
 
+import {
+  fieldMapDisplayStore,
+  useFieldMapDisplayOptions,
+  useFieldMapProfileCursorFraction,
+} from "../model/fieldMapDisplayStore";
 import type { PlanarRenderEvidence } from "../model/fieldMapEvidence";
 import type { FieldMapRenderModel } from "../model/fieldMapRenderModel";
 import { resolvePlanarAxes } from "../model/planarAxisModel";
@@ -103,6 +113,8 @@ export function PlanarSurface({
   onClosePinned,
 }: PlanarSurfaceProps) {
   const activeTool = usePlanarActiveTool();
+  const displayOptions = useFieldMapDisplayOptions();
+  const profileCursorFraction = useFieldMapProfileCursorFraction();
   const segmentDragRef = useRef<{ pointerId: number; u0: number; v0: number } | null>(null);
   const toolDragRef = useRef<{
     tool: PlanarDragTool;
@@ -133,7 +145,10 @@ export function PlanarSurface({
     overlayRef,
     plotSize,
     renderStateRef,
-  } = usePlanarSurfaceRenderer(model, onRenderEvidence, verticalExaggeration);
+  } = usePlanarSurfaceRenderer(model, onRenderEvidence, {
+    reportMeshTruncation: true,
+    verticalExaggeration,
+  });
   const axisFrame = useMemo(() => ({
     normal: model.frame.normal,
     origin: model.frame.origin,
@@ -171,9 +186,30 @@ export function PlanarSurface({
     drawOverlayRef.current();
   }, [drawOverlayRef, model.layers.probes, renderStateRef]);
 
-  // Keep physical u:v proportions unless the user explicitly expands v.
-  // Only the canvas aspect and displayed arrow angles change.
-  const aspect = (Math.abs((model.bounds[1] - model.bounds[0]) / (model.bounds[3] - model.bounds[2])) || 1) / verticalExaggeration;
+  // 2D-03: thin-film aspect exaggeration removes rigid sliver clipping on XZ/YZ.
+  // Explicit `verticalExaggeration` (saved antenna section §5.1) keeps physical
+  // bounds and samples unchanged and expands only the displayed vertical axis.
+  const naturalAspect = Math.abs((model.bounds[1] - model.bounds[0]) / (model.bounds[3] - model.bounds[2])) || 1;
+  const aspectMode = verticalExaggeration === 1 ? displayOptions.aspectMode : "1:1";
+  const effectiveAspect = verticalExaggeration === 1
+    ? resolvePlanarAspectFactor(aspectMode, naturalAspect)
+    : naturalAspect / verticalExaggeration;
+  const thinFilmRatio = naturalAspect >= 1 ? naturalAspect : 1 / naturalAspect;
+  const suggestThinFilmStretch =
+    verticalExaggeration === 1 &&
+    aspectMode === "1:1" &&
+    shouldSuggestThinFilmAspect(naturalAspect);
+  const profileCursorPoint = shownSegment && profileCursorFraction !== null
+    ? {
+        u: shownSegment.u0 + profileCursorFraction * (shownSegment.u1 - shownSegment.u0),
+        v: shownSegment.v0 + profileCursorFraction * (shownSegment.v1 - shownSegment.v0),
+      }
+    : null;
+  const scalebarLengthM = axes.horizontal.stepMetres;
+  const scalebarSpanM = Math.max(1e-18, Math.abs(model.viewport[1] - model.viewport[0]));
+  const scalebarPx = plotSize.width > 0
+    ? Math.max(28, Math.min(120, (scalebarLengthM / scalebarSpanM) * plotSize.width))
+    : 0;
   const summaryId = useId();
   const length = (metres: number) =>
     formatValueWithUnit(metres * axes.displayLengthUnit.scale, axes.displayLengthUnit.symbol);
@@ -209,10 +245,15 @@ export function PlanarSurface({
     "Arrow keys pan, plus and minus zoom, 0 fits, Enter pins a probe or applies a crop, Shift and drag draws a line profile, Escape cancels the current tool.",
   ].join("; ");
   return (
-    <div className="fm-field-map__plot-area">
+    <div className="fm-field-map__plot-area" data-planar-tool={activeTool}>
       <div
-        className="fm-field-map__canvas-stack"
-        style={{ "--fm-planar-aspect": String(aspect) } as CSSProperties}
+        className={aspectMode === "fill"
+          ? "fm-field-map__canvas-stack fm-field-map__canvas-stack--fill"
+          : "fm-field-map__canvas-stack"}
+        data-planar-aspect-mode={aspectMode}
+        style={aspectMode === "fill"
+          ? undefined
+          : ({ "--fm-planar-aspect": String(effectiveAspect) } as CSSProperties)}
       >
         <PlanarAxes
           bounds={model.bounds}
@@ -521,6 +562,17 @@ export function PlanarSurface({
             />
           </svg>
         ) : null}
+        {profileCursorPoint ? (
+          <span
+            aria-hidden="true"
+            className="fm-field-map__profile-cursor"
+            data-planar-profile-cursor=""
+            style={{
+              left: `${viewportX(profileCursorPoint.u, model.viewport)}%`,
+              top: `${viewportY(profileCursorPoint.v, model.viewport)}%`,
+            }}
+          />
+        ) : null}
         <PlanarToolOverlay
           axisLabels={{ horizontal: axes.horizontal.label, vertical: axes.vertical.label }}
           cropDisabledReason={cropCommit.disabledReason}
@@ -533,6 +585,58 @@ export function PlanarSurface({
         <p className="fm-visually-hidden" id={summaryId}>{summary}</p>
         {probeOverlay}
       </div>
+      {/* Axis scale & thin-film suggestion indicator (2D-03) */}
+      {aspectMode !== "1:1" ? (
+        <div className="fm-field-map__aspect-badge" data-planar-aspect-indicator="" role="status">
+          <span>
+            {aspectMode === "fill"
+              ? `Aspect: Fill (${axes.horizontal.label}:${axes.vertical.label} non-isotropic)`
+              : `Axis scale: ${naturalAspect >= 1 ? axes.vertical.label : axes.horizontal.label} ${formatPlanarAspectModeLabel(aspectMode)}`}
+          </span>
+          <button
+            className="fm-field-map__aspect-reset"
+            type="button"
+            onClick={() => fieldMapDisplayStore.setAspectMode("1:1")}
+          >
+            1:1
+          </button>
+        </div>
+      ) : suggestThinFilmStretch ? (
+        <div className="fm-field-map__aspect-badge fm-field-map__aspect-badge--hint" data-planar-thin-film-hint="" role="status">
+          <span>{`Thin film ${Math.round(thinFilmRatio)}:1`}</span>
+          <button
+            className="fm-field-map__aspect-reset"
+            type="button"
+            onClick={() => fieldMapDisplayStore.setAspectMode("8x")}
+          >
+            Stretch 8×
+          </button>
+          <button
+            className="fm-field-map__aspect-reset"
+            type="button"
+            onClick={() => fieldMapDisplayStore.setAspectMode("fill")}
+          >
+            Fill
+          </button>
+        </div>
+      ) : null}
+      {/* Physical canvas-overlaid scalebar + axis triad (2D-02) */}
+      {scalebarPx > 0 ? (
+        <div aria-hidden="true" className="fm-field-map__hud-scale">
+          <div className="fm-field-map__triad">
+            <span className="fm-field-map__triad-axis fm-field-map__triad-axis--v">
+              <span className="fm-field-map__triad-label">{axes.vertical.label}</span>
+            </span>
+            <span className="fm-field-map__triad-axis fm-field-map__triad-axis--h">
+              <span className="fm-field-map__triad-label">{axes.horizontal.label}</span>
+            </span>
+          </div>
+          <div className="fm-field-map__scalebar">
+            <span className="fm-field-map__scalebar-bar" style={{ width: `${Math.round(scalebarPx)}px` }} />
+            <span className="fm-field-map__scalebar-label">{length(scalebarLengthM)}</span>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

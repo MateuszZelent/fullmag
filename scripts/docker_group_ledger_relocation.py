@@ -345,6 +345,15 @@ def admit_migrated_ledger(control, operation, daemon_id_sha256, *, fresh_generat
             "Previous group development attempt is not pinned")
     predecessor = control.read("development/attempts/" + attempt + "/group-ledger.json", optional=True)
     if predecessor is None:
+        if (getattr(control, "namespace", "") != ""
+                and control.read("development/verified.json", optional=True) is None
+                and previous.get("state") == "failed-confirmed"
+                and previous.get("private_group_storage") == "group-volume-v1"
+                and previous.get("group_ledger_relocation") is None
+                and previous.get("backend_container") is None
+                and previous.get("frontend_container") is None
+                and control.read("group-ledger-relocation/current.json", optional=True) is None):
+            return
         require(previous.get("ledger_profile") != "group-ledger-v1", "Previous group ledger record is missing")
         return
     require(isinstance(predecessor, dict) and predecessor.get("schema") == "fullmag.docker-group-ledger.v1"
@@ -352,6 +361,13 @@ def admit_migrated_ledger(control, operation, daemon_id_sha256, *, fresh_generat
             and predecessor.get("daemon_id_sha256") == daemon_id_sha256,
             "Previous ledger owner or daemon differs")
     already_private = predecessor.get("volume_name") == control.volume
+    if already_private and getattr(control, "namespace", "") != "":
+        # Namespaced fresh private groups never perform legacy external-volume relocation.
+        require(previous.get("group_ledger_relocation") is None,
+                "Namespaced group carries an unsupported legacy ledger relocation receipt")
+        require(control.read("group-ledger-relocation/current.json", optional=True) is None,
+                "Ledger relocation publication requires its original root namespace")
+        return
     pointer = read_relocation_pointer(control)
     if already_private and pointer is None:
         # Fresh private groups retain their existing first-admission lifecycle.

@@ -15,6 +15,7 @@ import {
 } from "@/kernel/api/apiPaths";
 import type { ModuleProps } from "@/kernel/types";
 import { createCommandContext } from "@/kernel/commands/commandContext";
+import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
 import { useLayoutActions, useLayoutSelector } from "@/kernel/layout/useLayout";
 import { WorkspaceRenderProfiler } from "@/kernel/performance/reactRenderProfiler";
 import {
@@ -54,7 +55,11 @@ import { resolveSessionDiscretization } from "@/kernel/resources/sessionDiscreti
 import { useSelectionSelector } from "@/kernel/selection/useSelection";
 import { useAnalysisFieldOverlay } from "@/kernel/visualization/AnalysisFieldOverlayController";
 
-import { ANALYSIS_FEATURE_MANIFESTS } from "@/kernel/analysis-modules/analysisModuleManifests";
+import {
+  ANALYZE_MODULE_REGISTRY,
+  ANALYZE_VIEWPORT_MODULE_ID,
+  useAnalysisContextSelector,
+} from "@/kernel/analysis";
 import {
   EMPTY_OBJECT_VISUALIZATION_SNAPSHOT,
   useObjectVisualizationController,
@@ -109,7 +114,15 @@ import {
   type RibbonStripTabDef,
   type RibbonStripTabId,
 } from "./ribbonTypes";
-import { selectRibbonRuntimeStatus, ribbonRuntimeStatusEquals, contextualAnalysisModuleIdForSelection, type ContextualTabDismissalState, contextualTabDismissalForModuleChange, contextualRibbonTabIsActive } from "./RibbonModule.model";
+import {
+  selectRibbonRuntimeStatus,
+  ribbonRuntimeStatusEquals,
+  contextualAnalysisModuleIdForSelection,
+  resolveContextualAnalyzeModuleTitle,
+  type ContextualTabDismissalState,
+  contextualTabDismissalForModuleChange,
+  contextualRibbonTabIsActive,
+} from "./RibbonModule.model";
 
 const EMPTY_COMMAND_FEEDBACK_NOTICES: readonly CommandFeedbackNotice[] =
   Object.freeze([]);
@@ -416,15 +429,53 @@ export default function RibbonModule({ kernel }: ModuleProps) {
     [activeAnalysisFieldId, activeAnalysisFieldLabel],
   );
 
-  // Contextual tab of the analysis module that owns the selected Results node
-  // (ADR 0054). It is shown, and active, whenever such a node is selected;
-  // choosing another tab dismisses it until a different module's node is selected.
-  // Read independently of `selection`, which is only populated on the View and
-  // Geometry tabs; the contextual tab must follow every Results selection.
-  const contextModuleId = useSelectionSelector(contextualAnalysisModuleIdForSelection);
-  const contextModuleTitle = contextModuleId
-    ? ANALYSIS_FEATURE_MANIFESTS.find((manifest) => manifest.id === contextModuleId)?.title ?? null
-    : null;
+  const isAnalyzeViewportActive = activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID;
+  const activeAnalyzeModuleId = useAnalysisContextSelector(
+    (state) => state.activeModuleId,
+    { store: kernel.analysisContext },
+  );
+  const activeAnalyzeSource = useAnalysisContextSelector(
+    (state) => state.activeSource,
+    { store: kernel.analysisContext },
+  );
+  const analyzeViewSurface = useAnalysisContextSelector(
+    (state) => state.viewSurface,
+    { store: kernel.analysisContext },
+  );
+  const analyzeSplitMode = useAnalysisContextSelector(
+    (state) => state.splitMode,
+    { store: kernel.analysisContext },
+  );
+  const loadedAnalyzePlugin = useSyncExternalStore(
+    (listener) => ANALYZE_MODULE_REGISTRY.subscribe(listener),
+    () => ANALYZE_MODULE_REGISTRY.getLoadedPlugin(activeAnalyzeModuleId) ?? null,
+    () => null,
+  );
+  const activeAnalyzeModule = useMemo(() => {
+    if (!isAnalyzeViewportActive) return null;
+    const manifest = ANALYZE_MODULE_REGISTRY.getManifest(activeAnalyzeModuleId);
+    return {
+      id: activeAnalyzeModuleId,
+      label: loadedAnalyzePlugin?.label ?? manifest?.label ?? activeAnalyzeModuleId,
+      commands: loadedAnalyzePlugin?.commands ?? [],
+    };
+  }, [activeAnalyzeModuleId, isAnalyzeViewportActive, loadedAnalyzePlugin]);
+
+  // Contextual tab of the active Analyze module or selected Results node.
+  // In the default live-session Analyze Runs workbench (`activeSource === null`),
+  // selecting a Results Explorer leaf drives the scientific surface directly, so
+  // the contextual tab must follow that selection's owning analysis module.
+  const selectionContextModuleId = useSelectionSelector(contextualAnalysisModuleIdForSelection);
+  const isLiveSessionAnalyzeRuns =
+    isAnalyzeViewportActive &&
+    activeAnalyzeModuleId === "analysis.runs" &&
+    activeAnalyzeSource === null;
+  const contextModuleId = isAnalyzeViewportActive
+    ? isLiveSessionAnalyzeRuns && selectionContextModuleId
+      ? selectionContextModuleId
+      : activeAnalyzeModuleId
+    : selectionContextModuleId;
+  const contextModuleTitle = resolveContextualAnalyzeModuleTitle(contextModuleId);
   const [contextualTabDismissal, setContextualTabDismissal] =
     useState<ContextualTabDismissalState>(() => ({
       contextModuleId,
@@ -461,8 +512,23 @@ export default function RibbonModule({ kernel }: ModuleProps) {
         dismissed: contextModuleId !== null,
       });
       setActiveTab(tabId);
+      if (tabId === "results") {
+        kernel.layout.setPanelVisible("left", true);
+        analyzeShellState.setLeftDrawerView("explorer");
+        if (kernel.commands.get("explorer.activate-tab")) {
+          void kernel.commands.execute(
+            "explorer.activate-tab",
+            createCommandContext("ribbon", kernel, { input: { tab: "results" } }),
+          );
+        } else {
+          kernel.bus.emit("explorer:tab-requested", {
+            source: "ribbon",
+            tab: "results",
+          });
+        }
+      }
     },
-    [contextModuleId, setActiveTab],
+    [contextModuleId, kernel, setActiveTab],
   );
 
   const tabContent = useMemo(
@@ -473,8 +539,12 @@ export default function RibbonModule({ kernel }: ModuleProps) {
       // These narrow subscriptions invalidate this memo when the composition changes.
       void activeViewportMainModuleId;
       void viewportCompanion;
+      void analyzeViewSurface;
+      void analyzeSplitMode;
       const buildContext = {
         activeAnalysisField,
+        activeAnalyzeModule,
+        isAnalyzeViewportActive,
         api: kernel.api,
         commandContext,
         commandFeedback: commandFeedbackNotices,
@@ -504,13 +574,17 @@ export default function RibbonModule({ kernel }: ModuleProps) {
     },
     [
       activeAnalysisField,
+      activeAnalyzeModule,
       activeViewportMainModuleId,
       activeTab,
+      analyzeSplitMode,
+      analyzeViewSurface,
       commandFeedbackNotices,
       commandQueue.data,
       contextTabActive,
       commandContext,
       commandVersion,
+      isAnalyzeViewportActive,
       objectMoveToolState,
       fdmMultilayerLayout.data,
       fieldCatalog.data,
@@ -543,6 +617,19 @@ export default function RibbonModule({ kernel }: ModuleProps) {
     ) {
       setPendingGlobalQuantity(input);
       return;
+    }
+    if (!kernel.commands.get(actionId) && activeAnalyzeModule) {
+      const pluginCommand = activeAnalyzeModule.commands.find(
+        (command) => command.id === actionId,
+      );
+      if (pluginCommand) {
+        const pluginContext =
+          input !== undefined ? { ...commandContext, input } : commandContext;
+        if (!pluginCommand.isEnabled || pluginCommand.isEnabled(pluginContext)) {
+          void pluginCommand.run(pluginContext);
+        }
+        return;
+      }
     }
     void kernel.commands.execute(actionId, commandContext, input);
   }

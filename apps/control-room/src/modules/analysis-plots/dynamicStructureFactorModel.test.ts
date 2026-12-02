@@ -223,7 +223,7 @@ describe("dynamicStructureFactorModel", () => {
     });
   });
 
-  it("renders bounded DSF cells with stable keyboard selection targets", () => {
+  it("renders bounded DSF heatmap on a single Canvas2D surface with stable keyboard selection identity", () => {
     const resource = {
       frequency_count: 1,
       frequency_hz: [1e9],
@@ -246,11 +246,11 @@ describe("dynamicStructureFactorModel", () => {
 
     const html = renderToStaticMarkup(createElement(DynamicStructureFactorView, { onPointSelect: () => undefined, resource, status: "ready" }));
 
+    expect(html).toContain("<canvas");
+    expect(html).not.toContain("fm-analysis-plots__heatmap-cell");
     expect(html).toContain('data-result-item-id="legacy:dsf:0:0"');
     expect(html).not.toContain('data-result-item-id="legacy:dsf:0:1"');
-    expect(html).toContain('aria-disabled="true"');
     expect(html).toContain('tabindex="0"');
-    expect(html).toContain('tabindex="-1"');
     expect(html).toContain("decimated projection");
     expect(html).toContain("not the full JSON payload");
     expect(html).toContain("Response S(k,f)");
@@ -376,18 +376,16 @@ describe("dynamicStructureFactorModel", () => {
           status: "ready",
         }));
       });
-      const cells = findElements(container, (element) => element.getAttribute("role") === "gridcell");
-      const validCell = cells.find((cell) => cell.getAttribute("data-result-item-id") === "legacy:dsf:0:0");
-      const invalidCell = cells.find((cell) => cell.getAttribute("aria-disabled") === "true");
-      expect(validCell?.getAttribute("aria-label")).toContain("Select Response S(k,f)");
-      expect(validCell?.getAttribute("tabindex")).toBe("0");
-      expect(invalidCell?.getAttribute("data-result-item-id")).toBeNull();
-      expect(invalidCell?.getAttribute("tabindex")).toBe("-1");
+      const grids = findElements(container, (element) => element.getAttribute("role") === "grid");
+      const heatmap = grids[0];
+      expect(heatmap?.getAttribute("data-result-item-id")).toBe("legacy:dsf:0:0");
+      expect(heatmap?.getAttribute("aria-label")).toContain("Select Response S(k,f)");
+      expect(heatmap?.getAttribute("tabindex")).toBe("0");
 
-      await act(async () => validCell?.click());
+      await act(async () => heatmap?.click());
       for (const key of ["Enter", " "]) {
         const event = new TestEvent("keydown", { bubbles: true, key });
-        await act(async () => validCell?.dispatchEvent(event));
+        await act(async () => heatmap?.dispatchEvent(event));
         expect(event.defaultPrevented).toBe(true);
       }
       expect(onPointSelect).toHaveBeenCalledTimes(3);
@@ -397,9 +395,12 @@ describe("dynamicStructureFactorModel", () => {
         "legacy:dsf:0:0",
       ]);
 
-      await act(async () => invalidCell?.click());
+      // Move via ArrowRight onto invalid probe cell (0:1) — must expose aria-disabled and reject Enter/Space
+      await act(async () => heatmap?.dispatchEvent(new TestEvent("keydown", { bubbles: true, key: "ArrowRight" })));
+      expect(heatmap?.getAttribute("data-result-item-id")).toBeNull();
+      expect(heatmap?.getAttribute("aria-disabled")).toBe("true");
       for (const key of ["Enter", " "]) {
-        await act(async () => invalidCell?.dispatchEvent(new TestEvent("keydown", { bubbles: true, key })));
+        await act(async () => heatmap?.dispatchEvent(new TestEvent("keydown", { bubbles: true, key })));
       }
       expect(onPointSelect).toHaveBeenCalledTimes(3);
     } finally {

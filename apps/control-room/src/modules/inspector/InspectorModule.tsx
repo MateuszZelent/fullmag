@@ -1,16 +1,40 @@
 "use client";
 
-import { useCallback, useLayoutEffect, useMemo } from "react";
+import {
+  Component,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ErrorInfo,
+  type ReactNode,
+} from "react";
 import { PanelRightClose } from "lucide-react";
 
-import { Button } from "@/shared/ui/Button";
-import { DropdownMenuItem } from "@/shared/ui/DropdownMenu";
-import { PanelChrome, usePanelChromeControls } from "@/shared/ui/PanelFrame";
+import {
+  ANALYZE_MODULE_REGISTRY,
+  ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
+  derivedDatasetRegistry,
+  useAnalysisContextSelector,
+  type AnalyzeModuleId,
+  type AnalyzeModulePlugin,
+} from "@/kernel/analysis";
 import { useKernel } from "@/kernel/KernelContext";
 import { createCommandContext } from "@/kernel/commands/commandContext";
-import { useWorkspaceContentScope } from "@/kernel/layout/WorkspaceContentScope";
+import {
+  analyzeShellState,
+  useAnalyzeShellState,
+} from "@/kernel/layout/analyzeShellState";
+import { useLayoutSelector } from "@/kernel/layout/useLayout";
+import { isAnalyzeViewportModule } from "@/kernel/layout/ViewportTabHost.model";
+import {
+  useWorkspaceContentScope,
+  useWorkspaceSessionMode,
+} from "@/kernel/layout/WorkspaceContentScope";
 import { WorkspaceRenderProfiler } from "@/kernel/performance/reactRenderProfiler";
-import { useSavedResultsPlaybackSelection } from "@/kernel/saved-results/useSavedResultsPlayback";
 import { EMPTY_SELECTION, type Selection } from "@/kernel/selection/selectionTypes";
 import {
   selectionSnapshotEquals,
@@ -24,8 +48,14 @@ import {
   useViewport3DInspectorContext,
   useViewport3DInspectorVisited,
 } from "@/modules/viewport-3d/public";
+import { Button } from "@/shared/ui/Button";
+import { DropdownMenuItem } from "@/shared/ui/DropdownMenu";
+import { PanelChrome, usePanelChromeControls } from "@/shared/ui/PanelFrame";
 
-import { InspectorContexts } from "./InspectorContexts";
+import {
+  InspectorContexts,
+  type InspectorContextMode,
+} from "./InspectorContexts";
 import { InspectorDirtySelectionGuard } from "./InspectorDirtySelectionGuard";
 import {
   InspectorEditSessionProvider,
@@ -36,13 +66,16 @@ import { resolveInspectorDescriptor } from "./inspectorDescriptor";
 import { inspectorFitCommandId } from "./inspectorFitCommand";
 import { resolveInspectorPanel } from "./inspectorRegistry";
 import { resolveUnknownInspectorRoute } from "./inspectorRouteCatalog";
-import { publishInspectorStagedDirtyCount, publishInspectorTabs } from "./InspectorTabState";
-import { SavedResultsPlaybackInspector } from "./panels/SavedResultsPlaybackInspector";
+import {
+  publishInspectorStagedDirtyCount,
+  publishInspectorTabs,
+} from "./InspectorTabState";
 import {
   InspectorHostProvider,
   type InspectorHostBreadcrumbSelection,
   type InspectorHostContextValue,
 } from "./template/InspectorHostContext";
+import { AnalyzeSpatialVisualizationInspector } from "./visualization/AnalyzeSpatialVisualizationInspector";
 
 function PendingFormBridge() {
   const { pendingForms } = useKernel();
@@ -83,16 +116,58 @@ export default function InspectorModule() {
 
 function TopLevelGuardedInspector() {
   const kernel = useKernel();
-  const context = useViewport3DInspectorContext();
+  const liveContext = useViewport3DInspectorContext();
   const viewVisited = useViewport3DInspectorVisited();
   const exportVisited = useViewport3DExportVisited();
-  const savedPlayback = useSavedResultsPlaybackSelection();
+  const activeViewportId = useLayoutSelector(
+    (layout) => layout.activeViewportMainModuleId,
+  );
+  const isAnalyze = isAnalyzeViewportModule(activeViewportId);
+  const rightAnalyzeToolActive = useAnalyzeShellState(
+    (s) => s.rightAnalyzeToolActive,
+  );
+  const analyzeModuleId = useAnalysisContextSelector((s) => s.activeModuleId, {
+    store: kernel.analysisContext,
+  });
+  const analyzeViewSurface = useAnalysisContextSelector((s) => s.viewSurface, {
+    store: kernel.analysisContext,
+  });
+  const analyzeSplitMode = useAnalysisContextSelector((s) => s.splitMode, {
+    store: kernel.analysisContext,
+  });
+  const spatialVisualMode: "2d" | "3d" | null =
+    isAnalyze &&
+    (analyzeViewSurface === "analyze-3d" || analyzeSplitMode === "split-3d")
+      ? "3d"
+      : isAnalyze &&
+          (analyzeViewSurface === "analyze-2d" ||
+            analyzeSplitMode === "split-2d" ||
+            analyzeSplitMode === "compare-ab")
+        ? "2d"
+        : null;
+
+  // Automatically open the constrained 2D/3D Visualization Inspector in the right dock
+  // whenever the user opens a 2D or 3D spatial view in Analyze Studio.
+  const prevSpatialModeRef = useRef<"2d" | "3d" | null>(null);
+  useEffect(() => {
+    const prev = prevSpatialModeRef.current;
+    prevSpatialModeRef.current = spatialVisualMode;
+    if (spatialVisualMode && prev !== spatialVisualMode) {
+      kernel.analysisContext?.setActiveRightToolId(
+        analyzeModuleId,
+        ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
+      );
+      analyzeShellState.setRightAnalyzeToolActive(true);
+    }
+  }, [analyzeModuleId, kernel.analysisContext, spatialVisualMode]);
   const dirtyFieldCount = useStagedDirtyFieldCount();
   useLayoutEffect(() => {
     publishInspectorStagedDirtyCount(dirtyFieldCount);
     return () => publishInspectorStagedDirtyCount(0);
   }, [dirtyFieldCount]);
+
   const projectOnly = useWorkspaceContentScope() === "project";
+  const sessionMode = useWorkspaceSessionMode();
   const selection = useSelectionSelector((state) => state, {
     isEqual: selectionSnapshotEquals,
   });
@@ -103,10 +178,22 @@ function TopLevelGuardedInspector() {
       : selection;
 
   const restoreSelectionTab = useCallback(() => {
+    analyzeShellState.setRightAnalyzeToolActive(false);
     setViewport3DInspectorContext("selection");
   }, []);
 
-  const showSavedPlayback = Boolean(savedPlayback && !savedPlayback.studyResult);
+  const effectiveContext: InspectorContextMode =
+    isAnalyze && rightAnalyzeToolActive ? "analyze-tool" : liveContext;
+
+  const handleContextChange = useCallback((next: InspectorContextMode) => {
+    if (next === "analyze-tool") {
+      analyzeShellState.setRightAnalyzeToolActive(true);
+      return;
+    }
+    analyzeShellState.setRightAnalyzeToolActive(false);
+    setViewport3DInspectorContext(next);
+  }, []);
+
   const hasViewport3D = Boolean(kernel.modules.get("viewport-3d"));
 
   return (
@@ -115,41 +202,235 @@ function TopLevelGuardedInspector() {
       selection={effectiveSelection}
       onRestoreSelectionTab={restoreSelectionTab}
     >
-      {(guardedSelection) => {
-        const selectionSubtree = (
-          <>
-            {showSavedPlayback ? <SavedResultsPlaybackInspector /> : null}
-            <div
-              className="fm-inspector__selection-host"
-              hidden={showSavedPlayback}
-              inert={showSavedPlayback ? true : undefined}
-            >
-              <SelectionInspectorOutlet
-                guardedSelection={guardedSelection}
-                projectOnly={projectOnly}
-              />
-            </div>
-          </>
-        );
-
-        if (!hasViewport3D) {
-          return selectionSubtree;
-        }
-
-        return (
-          <InspectorContexts
-            context={context}
-            dirtyFieldCount={dirtyFieldCount}
-            exportPanel={exportVisited ? <ExportInspectorPanel /> : null}
-            onContextChange={setViewport3DInspectorContext}
-            view={viewVisited ? <ViewInspectorPanel /> : null}
-            viewActions={<ViewInspectorActions />}
-          >
-            {selectionSubtree}
-          </InspectorContexts>
-        );
-      }}
+      {(guardedSelection) => (
+        <InspectorContexts
+          analyzeToolPanel={isAnalyze ? <AnalyzeRightToolOutlet /> : null}
+          context={effectiveContext}
+          dirtyFieldCount={dirtyFieldCount}
+          exportPanel={
+            hasViewport3D && exportVisited ? <ExportInspectorPanel /> : null
+          }
+          onContextChange={handleContextChange}
+          view={hasViewport3D && viewVisited ? <ViewInspectorPanel /> : null}
+          viewActions={<ViewInspectorActions />}
+        >
+          <div className="fm-inspector__selection-host">
+            <SelectionInspectorOutlet
+              guardedSelection={guardedSelection}
+              projectOnly={projectOnly}
+              nonLiveMode={sessionMode !== "live-session"}
+            />
+          </div>
+        </InspectorContexts>
+      )}
     </InspectorDirtySelectionGuard>
+  );
+}
+
+interface RightToolBoundaryProps {
+  readonly panelKey: string;
+  readonly children: ReactNode;
+}
+
+interface RightToolBoundaryState {
+  readonly errorMessage: string | null;
+}
+
+class AnalyzeRightToolBoundary extends Component<
+  RightToolBoundaryProps,
+  RightToolBoundaryState
+> {
+  state: RightToolBoundaryState = { errorMessage: null };
+
+  static getDerivedStateFromError(error: unknown): RightToolBoundaryState {
+    return {
+      errorMessage:
+        error instanceof Error
+          ? error.message
+          : "Analyze tool panel failed to render.",
+    };
+  }
+
+  componentDidCatch(_error: unknown, _info: ErrorInfo): void {
+    // Isolate plugin errors so Selection Inspector & shell remain responsive.
+  }
+
+  componentDidUpdate(prevProps: RightToolBoundaryProps): void {
+    if (prevProps.panelKey !== this.props.panelKey && this.state.errorMessage) {
+      this.setState({ errorMessage: null });
+    }
+  }
+
+  render(): ReactNode {
+    if (this.state.errorMessage) {
+      return (
+        <div
+          className="p-3 text-fm-xs text-fm-danger"
+          data-analyze-right-tool-error="true"
+          role="alert"
+        >
+          Analyze tool panel error: {this.state.errorMessage}
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function useRegistryVersion(): number {
+  const versionRef = useRef(0);
+  return useSyncExternalStore(
+    (onStoreChange) =>
+      ANALYZE_MODULE_REGISTRY.subscribe(() => {
+        versionRef.current += 1;
+        onStoreChange();
+      }),
+    () => versionRef.current,
+    () => 0,
+  );
+}
+
+export function AnalyzeRightToolOutlet() {
+  const kernel = useKernel();
+  const activeModuleId = useAnalysisContextSelector((s) => s.activeModuleId, {
+    store: kernel.analysisContext,
+  });
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource, {
+    store: kernel.analysisContext,
+  });
+  const activeToolId = useAnalysisContextSelector(
+    (s) => s.activeRightToolIdByModule[s.activeModuleId] ?? null,
+    { store: kernel.analysisContext },
+  );
+  const viewSurface = useAnalysisContextSelector((s) => s.viewSurface, {
+    store: kernel.analysisContext,
+  });
+  const splitMode = useAnalysisContextSelector((s) => s.splitMode, {
+    store: kernel.analysisContext,
+  });
+  const spatialVisualMode: "2d" | "3d" | null =
+    viewSurface === "analyze-3d" || splitMode === "split-3d"
+      ? "3d"
+      : viewSurface === "analyze-2d" ||
+          splitMode === "split-2d" ||
+          splitMode === "compare-ab"
+        ? "2d"
+        : null;
+  const registryVersion = useRegistryVersion();
+  const cachedPlugin = useMemo(() => {
+    void registryVersion;
+    return ANALYZE_MODULE_REGISTRY.getLoadedPlugin(activeModuleId) ?? null;
+  }, [activeModuleId, registryVersion]);
+  const [asyncState, setAsyncState] = useState<{
+    moduleId: AnalyzeModuleId;
+    plugin: AnalyzeModulePlugin | null;
+    error: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (cachedPlugin) return;
+    let cancelled = false;
+    void ANALYZE_MODULE_REGISTRY.loadPlugin(activeModuleId)
+      .then((plugin) => {
+        if (!cancelled) {
+          setAsyncState({ moduleId: activeModuleId, plugin, error: null });
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setAsyncState({
+            moduleId: activeModuleId,
+            plugin: null,
+            error:
+              error instanceof Error
+                ? error.message
+                : `Could not load ${activeModuleId} tools.`,
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeModuleId, cachedPlugin]);
+
+  const loadedPlugin =
+    cachedPlugin ?? (asyncState?.moduleId === activeModuleId ? asyncState.plugin : null);
+  const loadError =
+    cachedPlugin ? null : asyncState?.moduleId === activeModuleId ? asyncState.error : null;
+
+  const datasetKinds = useMemo(() => {
+    if (!activeSource) return [];
+    return derivedDatasetRegistry
+      .listForSource(activeSource.id)
+      .map((item) => item.datasetKind);
+  }, [activeSource]);
+
+  const availablePanels = useMemo(() => {
+    if (!loadedPlugin) return [];
+    return loadedPlugin.RightToolPanels.filter((panel) =>
+      panel.availableWhen
+        ? panel.availableWhen({ source: activeSource, datasetKinds })
+        : true,
+    );
+  }, [activeSource, datasetKinds, loadedPlugin]);
+
+  const showingSpatialInspector =
+    spatialVisualMode !== null &&
+    (activeToolId === ANALYZE_SPATIAL_INSPECTOR_TOOL_ID || activeToolId === null);
+
+  const activePanel =
+    availablePanels.find((panel) => panel.id === activeToolId) ??
+    availablePanels[0] ??
+    null;
+
+  const PanelComponent = activePanel?.Component ?? null;
+
+  return (
+    <section
+      aria-label={
+        showingSpatialInspector
+          ? `${spatialVisualMode === "3d" ? "3D" : "2D"} Visualization Analyze tool`
+          : activePanel
+            ? `${activePanel.label} Analyze tool`
+            : "Analyze tool inspector"
+      }
+      className="fm-inspector-view fm-analyze-left-drawer"
+      data-analyze-module-id={activeModuleId}
+      data-analyze-right-tool-id={
+        showingSpatialInspector
+          ? ANALYZE_SPATIAL_INSPECTOR_TOOL_ID
+          : (activePanel?.id ?? "none")
+      }
+    >
+      {showingSpatialInspector && spatialVisualMode ? (
+        <AnalyzeRightToolBoundary
+          panelKey={`${activeModuleId}:${ANALYZE_SPATIAL_INSPECTOR_TOOL_ID}:${spatialVisualMode}`}
+        >
+          <AnalyzeSpatialVisualizationInspector
+            mode={spatialVisualMode}
+            store={kernel.analysisContext}
+          />
+        </AnalyzeRightToolBoundary>
+      ) : loadError ? (
+        <div className="p-3 text-fm-xs text-fm-danger" role="alert">
+          {loadError}
+        </div>
+      ) : PanelComponent && activePanel ? (
+        <AnalyzeRightToolBoundary
+          panelKey={`${activeModuleId}:${activePanel.id}`}
+        >
+          <PanelComponent moduleId={activeModuleId as AnalyzeModuleId} />
+        </AnalyzeRightToolBoundary>
+      ) : loadedPlugin ? (
+        <div className="p-3 text-fm-xs text-fm-muted" role="status">
+          No right tool panel is available for {loadedPlugin.label}.
+        </div>
+      ) : (
+        <div className="p-3 text-fm-xs text-fm-muted" role="status">
+          Loading Analyze tools…
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -189,9 +470,11 @@ function ViewInspectorActions() {
 
 function SelectionInspectorOutlet({
   guardedSelection,
+  nonLiveMode,
   projectOnly,
 }: {
   guardedSelection: Selection;
+  nonLiveMode: boolean;
   projectOnly: boolean;
 }) {
   const kernel = useKernel();
@@ -203,7 +486,7 @@ function SelectionInspectorOutlet({
   }, []);
 
   const handleFocus = useCallback(() => {
-    if (projectOnly) return;
+    if (projectOnly || nonLiveMode) return;
     const commandId = inspectorFitCommandId(
       kernel.layout.get().activeViewportMainModuleId,
     );
@@ -220,7 +503,7 @@ function SelectionInspectorOutlet({
       selection: kernel.selection,
       source: "inspector",
     });
-  }, [kernel, projectOnly]);
+  }, [kernel, nonLiveMode, projectOnly]);
 
   const handleToggleVisibility = useCallback(() => {
     void kernel.commands.execute(
@@ -258,7 +541,7 @@ function SelectionInspectorOutlet({
   const hostValue = useMemo<InspectorHostContextValue>(
     () => ({
       descriptor,
-      focusDisabled: projectOnly,
+      focusDisabled: projectOnly || nonLiveMode,
       onFocus: handleFocus,
       onSelectBreadcrumb: handleSelectBreadcrumb,
       onToggleVisibility: handleToggleVisibility,
@@ -268,6 +551,7 @@ function SelectionInspectorOutlet({
       handleFocus,
       handleSelectBreadcrumb,
       handleToggleVisibility,
+      nonLiveMode,
       projectOnly,
     ],
   );
@@ -301,15 +585,17 @@ function SelectionInspectorOutlet({
           type="button"
           variant="ghost"
           onClick={() =>
-            chrome ? chrome.hideWith(handleToggleVisibility) : handleToggleVisibility()
+            chrome
+              ? chrome.hideWith(handleToggleVisibility)
+              : handleToggleVisibility()
           }
         >
           <PanelRightClose aria-hidden="true" size={16} />
         </Button>
       </PanelChrome>
       <div className="fm-inspector__empty">
-        {projectOnly
-          ? "Select a saved project result. Simulation editing requires an active session."
+        {nonLiveMode
+          ? "Select an Analyze tool on the right rail or open a run/dataset to inspect details."
           : "Select an explorer node."}
       </div>
     </section>

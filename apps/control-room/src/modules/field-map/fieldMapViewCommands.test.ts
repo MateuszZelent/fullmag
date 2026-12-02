@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { VISUALIZATION_STATE_PATH } from "@/kernel/api/apiPaths";
 import { fieldMapSurfaceStore } from "@/kernel/visualization/fieldMapSurfaceStore";
+import { fieldMapDisplayStore } from "./model/fieldMapDisplayStore";
 import { fieldMapViewCommands } from "./fieldMapViewCommands";
 
 async function run(id: string, component: string, vectors = false) {
@@ -19,7 +20,10 @@ async function run(id: string, component: string, vectors = false) {
 }
 
 describe("field-map tensor shortcuts", () => {
-  afterEach(() => fieldMapSurfaceStore.reset());
+  afterEach(() => {
+    fieldMapSurfaceStore.reset();
+    fieldMapDisplayStore.reset();
+  });
 
   it.each(["direction", "x", "y", "z", "magnitude"])("refuses the %s vector preset for a tensor", async (preset) => {
     for (const projection of ["frobenius", "c4", "spin_flow_z"]) {
@@ -73,5 +77,78 @@ describe("field-map tensor shortcuts", () => {
     for (const request of [meta, scalar, emptyMask]) {
       expect(request).toHaveBeenCalledWith("m", { kind: "default" }, expect.objectContaining(window), undefined);
     }
+  });
+
+  it("targets the active field_overlays layer for component shortcuts and CSV export (2D-06)", async () => {
+    const queuePatch = vi.fn();
+    const queuePlanarFieldOverlayPatch = vi.fn();
+    const overlays = [
+      {
+        id: "object:film",
+        quantity_id: "H_demag",
+        component: "magnitude",
+        colormap: "viridis",
+        range: { mode: "auto", min: null, max: null },
+        raster_opacity: 1,
+        raster_visible: true,
+        vectors_visible: false,
+        vector_style: { color_mode: "orientation", length_mode: "uniform", monochrome_color: "#ffffff", opacity: 1, scale: 1, thickness: 1 },
+        view_scope: { kind: "object", scope_id: "film" },
+        visible: true,
+      },
+    ];
+    const componentCmd = fieldMapViewCommands.find((entry) => entry.id === "field-map.component-z")!;
+    const res = await componentCmd.run({
+      source: "test",
+      resourceData: {
+        [VISUALIZATION_STATE_PATH]: {
+          planar: {
+            component: "magnitude",
+            quantity_id: "m",
+            colormap: "viridis",
+            range: { mode: "auto" },
+            layers: { vectors: false, mesh: false },
+            field_overlays: overlays,
+            view_scope: { kind: "monitor_target" },
+          },
+        },
+      },
+      visualizationSync: { queuePatch, queuePlanarFieldOverlayPatch } as never,
+    });
+    expect(res?.status).toBe("completed");
+    expect(queuePlanarFieldOverlayPatch).toHaveBeenCalledWith(
+      {
+        planar: {
+          field_overlays: [expect.objectContaining({ id: "object:film", component: "z", colormap: "coolwarm" })],
+        },
+      },
+      "object:film",
+    );
+
+    const state = vi.fn().mockResolvedValue({
+      planar: {
+        component: "magnitude",
+        default_slice: { plane: "xy" },
+        field_overlays: overlays,
+        quantity_id: "m",
+        resolution: { height: 64, width: 64 },
+        source: { kind: "default" },
+        view_scope: { kind: "monitor_target" },
+      },
+    });
+    const meta = vi.fn().mockResolvedValue({});
+    const scalar = vi.fn().mockResolvedValue({ status: "not-modified" });
+    const emptyMask = vi.fn().mockResolvedValue({ status: "not-modified" });
+    const exportCmd = fieldMapViewCommands.find((entry) => entry.id === "field-map.export-data")!;
+    await exportCmd.run({
+      api: { data: { fields: { planar: { emptyMask, meta, scalar } } }, visualization: { state } } as never,
+      source: "test",
+    });
+    expect(meta).toHaveBeenCalledWith(
+      "H_demag",
+      { kind: "default" },
+      expect.objectContaining({ scope_kind: "object", scope_id: "film" }),
+      undefined,
+    );
   });
 });

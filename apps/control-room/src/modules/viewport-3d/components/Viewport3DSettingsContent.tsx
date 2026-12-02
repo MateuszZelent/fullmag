@@ -13,15 +13,12 @@ import { Input } from "@/shared/ui/Input";
 import { Slider } from "@/shared/ui/Slider";
 import { TabsContent } from "@/shared/ui/Tabs";
 import {
-  VIEWPORT_3D_CAPTURE_PROFILE_DESCRIPTION,
-  VIEWPORT_3D_QUALITY_PROFILE_DESCRIPTIONS,
   VIEWPORT_3D_QUALITY_PROFILE_LABELS,
-  VIEWPORT_3D_QUALITY_PROFILE_OPTIONS,
-  type Viewport3DQualityProfileId,
 } from "@/shared/viewport3dQualityLabels";
 import { normalizeViewport3DFdmCellBudget } from "../viewport3dAppearancePreferences";
 
 import { Viewport3DInspectorTemplateShell } from "./Viewport3DSettingsAndExportSpecs";
+import { Viewport3DQualityControl } from "./Viewport3DQualityControl";
 import {
   Choice,
   SettingsGroup,
@@ -65,12 +62,6 @@ export function Viewport3DSettingsContent({
   const currentQualityLabel = selectedQuality === "capture"
     ? "Capture"
     : VIEWPORT_3D_QUALITY_PROFILE_LABELS[selectedQuality];
-  const qualityDescription = selectedQuality === "capture"
-    ? VIEWPORT_3D_CAPTURE_PROFILE_DESCRIPTION
-    : VIEWPORT_3D_QUALITY_PROFILE_DESCRIPTIONS[selectedQuality as Viewport3DQualityProfileId];
-  const qualityOptions = selectedQuality === "capture"
-    ? [...VIEWPORT_3D_QUALITY_PROFILE_OPTIONS, ["capture", "Capture"] as const]
-    : VIEWPORT_3D_QUALITY_PROFILE_OPTIONS;
   const renderModeLabel = appearance.renderMode === "presentation"
     ? "Presentation"
     : "Scientific";
@@ -328,25 +319,11 @@ export function Viewport3DSettingsContent({
 
           <TabsContent forceMount hidden={activeSection !== "quality"} className="fm-viewport-3d-settings__panel pb-16" value="quality">
             <SettingsGroup title="Quality and effects">
-              <Choice
-                describedBy="fm-view-quality-help fm-view-quality-description"
-                id="fm-view-quality"
-                label="Quality profile"
-                onChange={(value) => viewport3dStore.setVisualProfile(value as typeof selectedQuality)}
-                options={qualityOptions}
+              <Viewport3DQualityControl
+                isTemporaryCapture={isTemporaryCapture}
+                onChange={(value) => viewport3dStore.setVisualProfile(value)}
                 value={selectedQuality}
               />
-              <p className="fm-viewport-3d-settings__help" id="fm-view-quality-help">
-                Quality controls render detail and GPU cost. Scientific preserves exact field colors.
-              </p>
-              <p className="fm-viewport-3d-settings__help" id="fm-view-quality-description">
-                {qualityDescription}
-              </p>
-              <p className="fm-viewport-3d-settings__status" id="fm-view-quality-status" role="status">
-                {isTemporaryCapture
-                  ? `Active quality: ${currentQualityLabel}. Exporting PNG.`
-                  : `Active quality: ${currentQualityLabel}.`}
-              </p>
 
               <TogglePreference
                 description="Smooth polygon boundaries within the selected quality profile."

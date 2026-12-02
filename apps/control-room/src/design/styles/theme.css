@@ -44,6 +44,15 @@
   --fm-accent-strong: #b4befe;
   --fm-accent-soft: #2a2d52;
 
+  /* Analyze Studio domain accent (Catppuccin Mocha Mauve; WCAG AA text via --fm-mauve-text) */
+  --fm-analyze-accent: var(--fm-chart-mauve);
+  --fm-analyze-accent-text: var(--fm-mauve-text);
+  --fm-analyze-accent-soft: #2f2445;
+  --fm-workspace-surface: live;
+  --fm-surface-accent: var(--fm-accent);
+  --fm-surface-accent-text: var(--fm-accent-text);
+  --fm-surface-accent-soft: var(--fm-accent-soft);
+
   --fm-chart-blue:    #89b4fa;
   --fm-surface-magnetic: var(--fm-chart-blue);
   --fm-chart-green:   #a6e3a1;
@@ -225,6 +234,15 @@
   --fm-accent: #1e66f5;
   --fm-accent-strong: #7287fd;
   --fm-accent-soft: #d3e5fd;
+
+  /* Analyze Studio domain accent (Catppuccin Latte Mauve; WCAG AA text via --fm-mauve-text #7218df) */
+  --fm-analyze-accent: var(--fm-chart-mauve);
+  --fm-analyze-accent-text: var(--fm-mauve-text);
+  --fm-analyze-accent-soft: #ede0fe;
+  --fm-workspace-surface: live;
+  --fm-surface-accent: var(--fm-accent);
+  --fm-surface-accent-text: var(--fm-accent-text);
+  --fm-surface-accent-soft: var(--fm-accent-soft);
 
   --fm-chart-blue:    #1e66f5;
   --fm-surface-magnetic: var(--fm-chart-blue);

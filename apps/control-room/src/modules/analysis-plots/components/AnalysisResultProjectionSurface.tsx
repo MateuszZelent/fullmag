@@ -73,7 +73,7 @@ export function AnalysisResultProjectionSurface({
       : null;
   const projectionStatus = resource?.unsupported_reason ? "unsupported" : status;
   const subtitle = resource
-    ? `${resource.dataset_id} Â· revision ${resource.projection_revision}`
+    ? `${resource.dataset_id} · revision ${resource.projection_revision}`
     : "Run-scoped result projection";
   const selectedLabel = useMemo(() => {
     if (!resource || selectedOrdinal == null) return null;
@@ -151,7 +151,6 @@ export function AnalysisResultProjectionSurface({
           ? `${modelExportSeries.reduce((count, series) => count + series.points.length, 0)} projection rows`
           : undefined,
         revision: resource?.projection_revision ?? null,
-        trust: "unknown",
       }}
       subtitle={subtitle}
       title={resultProjectionTitle(productKind, resource?.projection_id)}
@@ -220,7 +219,7 @@ export function AnalysisResultProjectionSurface({
         </div>
       ) : model.series.length === 0 || !hasProjectionPoints ? (
         <div className="fm-analysis-plots__empty" role="status">
-          {resource ? projectionEmptyMessage(model) : "Loading result projectionâ€¦"}
+          {resource ? projectionEmptyMessage(model) : "Loading result projection…"}
         </div>
       ) : resource ? (
         <div
@@ -260,7 +259,7 @@ export function AnalysisResultProjectionSurface({
         >
           Fixed coordinates: {resource.fixed_coordinates
             .map((coordinate) => `${coordinate.axis_id}=${coordinate.label ?? coordinate.token}`)
-            .join(" Â· ")}
+            .join(" · ")}
         </div>
       ) : null}
     </ChartSection>
@@ -309,7 +308,7 @@ function spectrumScopeCaption(
   const requested = model.requestedSpectrumOutputScopes ?? null;
   const scopeView = model.scopeView ?? { kind: "unknown" as const, sampleId: null };
   const requestedLabel = requested === null
-    ? "unknown (not recorded)"
+    ? "not recorded"
     : requested.length === 0
       ? "none"
       : requested.join(", ");

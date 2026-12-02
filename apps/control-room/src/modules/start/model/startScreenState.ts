@@ -7,6 +7,7 @@ export type StartSection =
   | "home"
   | "templates"
   | "import"
+  | "analyze"
   | "learn"
   | "docs"
   | "settings"

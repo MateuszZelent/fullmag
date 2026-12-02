@@ -13,7 +13,10 @@ export type ExplorerModelRuntimeStatus = {
     Partial<
       Pick<
         LiveStatusResource["resources"],
-        "domain_generation_id" | "topology_revision"
+        | "artifact_revision"
+        | "artifacts_revision"
+        | "domain_generation_id"
+        | "topology_revision"
       >
     >;
 };
@@ -50,6 +53,10 @@ export function explorerModelRuntimeStatusEquals(
     previous.domain.discretization === next.domain.discretization &&
     previous.domain.cell_count === next.domain.cell_count &&
     previous.domain.generation_id === next.domain.generation_id &&
+    previous.resources.artifact_revision ===
+      next.resources.artifact_revision &&
+    previous.resources.artifacts_revision ===
+      next.resources.artifacts_revision &&
     previous.resources.domain_generation_id ===
       next.resources.domain_generation_id &&
     previous.resources.mesh_build_revision ===
