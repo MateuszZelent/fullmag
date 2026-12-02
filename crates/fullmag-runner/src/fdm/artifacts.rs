@@ -465,6 +465,7 @@ fn select_base_field(
         "H_ani" => observables.anisotropy_field.clone(),
         "H_dmi" => observables.dmi_field.clone(),
         "H_rotated_dmi" => observables.rotated_dmi_field.clone(),
+        "H_mel" if !observables.magnetoelastic_field.is_empty() => observables.magnetoelastic_field.clone(),
         "H_eff" => observables.effective_field.clone(),
         "torque" => observables.torque_field.clone(),
         "H_OE" if include_oersted => observables.oersted_field.clone(),

@@ -4,7 +4,7 @@ use super::{zero_vectors, ExchangeLlgProblem, Vector3, VectorFieldSoA};
 use crate::magnetoelastic;
 
 impl ExchangeLlgProblem {
-    pub(crate) fn magnetoelastic_field(&self, magnetization: &[Vector3]) -> Vec<Vector3> {
+    pub fn magnetoelastic_field(&self, magnetization: &[Vector3]) -> Vec<Vector3> {
         match &self.terms.magnetoelastic {
             Some(config) => magnetoelastic::h_mel_field(
                 magnetization,
@@ -32,7 +32,7 @@ impl ExchangeLlgProblem {
         }
     }
 
-    pub(crate) fn magnetoelastic_energy(&self, magnetization: &[Vector3]) -> f64 {
+    pub fn magnetoelastic_energy(&self, magnetization: &[Vector3]) -> f64 {
         match &self.terms.magnetoelastic {
             Some(config) => {
                 let cell_volume = self.cell_size.dx * self.cell_size.dy * self.cell_size.dz;

@@ -1108,6 +1108,9 @@ pub(crate) fn copy_cuda_mechanical_field_snapshot(
             "mech_grid",
             mech_cells,
         ),
+        "eden_mel" if elasto.mode == FdmMechanicalModeIR::PrescribedStrain => (
+            ffi::FULLMAG_FDM_MECH_FIELD_EDEN_MEL, 1usize, "scalar", "sample", "full", mag_cell_count,
+        ),
         "eden_mel" => (
             ffi::FULLMAG_FDM_MECH_FIELD_EDEN_MEL,
             1usize,

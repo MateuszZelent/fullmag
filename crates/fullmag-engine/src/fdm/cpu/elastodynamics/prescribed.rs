@@ -73,8 +73,10 @@ fn material_forms(plan: &FdmElastodynamicsPlanIR) -> Result<Vec<Form>, EngineErr
 }
 
 fn compress(forms: &mut Vec<Form>) {
-    if let Some(first) = forms.first() {
-        if forms.iter().all(|f| f == first) { forms.truncate(1); }
+    if let Some(&first) = forms.first() {
+        if forms.len() > 1 && forms.iter().all(|&f| f == first) {
+            *forms = vec![first];
+        }
     }
 }
 
@@ -88,21 +90,47 @@ pub fn single_forms(plan: &FdmPlanIR) -> Result<Option<Vec<Form>>, EngineError> 
     if ox+nx > mx || oy+ny > my || oz+nz > mz {
         return Err(EngineError::new("prescribed strain magnetic grid lies outside the mechanical grid"));
     }
-    let mut forms = Vec::with_capacity(nx*ny*nz);
+    let mut uniform = None;
+    let mut forms = Vec::new();
     for z in oz..oz+nz {
         for y in oy..oy+ny {
             for x in ox..ox+nx {
                 let id = mech.material_id_mask[(z*my+y)*mx+x] as usize;
                 let i = ((z-oz)*ny + y-oy)*nx + x-ox;
                 let nonmagnetic = plan.material.ms_field.as_ref().is_some_and(|ms| ms[i] <= 0.0);
-                forms.push(if nonmagnetic { [0.0; 7] } else {
+                let form = if nonmagnetic { [0.0; 7] } else {
                     *palette.get(id).ok_or_else(|| EngineError::new("unknown prescribed-strain material"))?
-                });
+                };
+                let first = *uniform.get_or_insert(form);
+                if !forms.is_empty() {
+                    forms.push(form);
+                } else if form != first {
+                    forms.reserve_exact(nx*ny*nz);
+                    forms.resize(i, first);
+                    forms.push(form);
+                }
             }
         }
     }
-    compress(&mut forms);
+    if forms.is_empty() { forms.extend(uniform); }
     Ok(Some(forms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_layer_releases_its_native_grid_allocation() {
+        let form = [2.0; 7];
+        let mut layer = vec![form; 4096];
+        compress(&mut layer);
+        assert_eq!(layer.as_slice(), &[form]);
+        assert_eq!(layer.capacity(), 1);
+        let mut mixed = vec![form, [3.0; 7], form];
+        compress(&mut mixed);
+        assert_eq!(mixed, vec![form, [3.0; 7], form]);
+    }
 }
 
 pub fn multilayer_forms(plan: &FdmMultilayerPlanIR) -> Result<Option<Vec<Vec<Form>>>, EngineError> {

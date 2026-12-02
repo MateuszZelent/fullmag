@@ -1371,10 +1371,11 @@ def test_group4_fix_round1_physics_solvers_and_fail_closed() -> None:
 
 
 def test_v2_prescribed_field_and_energy_gpu() -> None:
-    from test_task07_fdm_cpu_reference import check_v2_prescribed_field_and_energy
+    from test_task07_fdm_cpu_reference import check_v2_prescribed_bilayer, check_v2_prescribed_field_and_energy
 
     for precision in ("single", "double"):
         check_v2_prescribed_field_and_energy("gpu", precision)
+        check_v2_prescribed_bilayer("gpu", precision)
 
 
 def main() -> int:

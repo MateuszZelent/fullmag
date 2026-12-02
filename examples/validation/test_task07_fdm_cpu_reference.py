@@ -1081,9 +1081,9 @@ def check_v2_prescribed_field_and_energy(device: str, precision: str) -> None:
     ir = study.to_ir(stage_index=0, include_geometry_assets=False)
     ir["mechanical_loads"] = [{"kind": "prescribed_strain", "strain": [strain_xx, 0, 0, 0, 0, 0]}]
     ir["study"]["sampling"]["outputs"] = [
-        {"kind": "field", "name": name, "every_seconds": 1e-13} for name in ("H_eff", "eden_total")
+        {"kind": "field", "name": name, "every_seconds": 1e-13} for name in ("H_eff", "H_mel", "eden_mel", "eden_total")
     ]
-    _, directory = expect_run_ok("v2 object prescribed strain", ir, until=1.0e-13)
+    summary, directory = expect_run_ok("v2 object prescribed strain", ir, until=1.0e-13)
     h = field_array(load_latest_field(directory, "H_eff")).reshape(-1, 3)
     density = np.asarray(load_latest_field(directory, "eden_total")["values"]).reshape(-1)
     assert h.shape == (64, 3) and density.shape == (64,)
@@ -1092,10 +1092,58 @@ def check_v2_prescribed_field_and_energy(device: str, precision: str) -> None:
     np.testing.assert_allclose(h[:, 0], expected, rtol=tol)
     np.testing.assert_allclose(h[:, 1:], 0, atol=tol*abs(expected))
     np.testing.assert_allclose(density, (2.0/3)*b1*strain_xx, rtol=tol)
+    np.testing.assert_allclose(field_array(load_latest_field(directory, "H_mel")), h, rtol=tol)
+    np.testing.assert_allclose(field_array(load_latest_field(directory, "eden_mel")), density, rtol=tol)
+    np.testing.assert_allclose(summary["final_e_mel"], density.sum()*a**3, rtol=tol)
+    np.testing.assert_allclose(summary["final_total_energy"], density.sum()*a**3, rtol=tol)
+
+
+def check_v2_prescribed_bilayer(device: str, precision: str) -> None:
+    fm.reset()
+    study = fm.study(f"v2_bilayer_{device}_{precision}")
+    study.engine("fdm")
+    study.device(device, precision=precision)
+    study.mode("strict")
+    a, ms, eps = 1e-8, 140e3, 0.002
+    study.cell(a, a, a)
+    law = dict(symmetry="cubic", C11=269e9, C12=107e9, C44=76e9, rho=5170.)
+    for label, z, direction, b1 in [("one", -a, 1, -3e6), ("two", a, -1, 1.5e6)]:
+        layer = study.geometry(fm.Box(2*a, 2*a, 2*a).translate((0,0,z)), name=label, object_id=label)
+        layer.Ms, layer.Aex, layer.alpha = ms, 3.7e-12, 0.05
+        layer.m = fm.texture.uniform(direction,0,0)
+        layer.elasticity = fm.Elasticity(**law)
+        layer.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=b1, B2=2e6,
+            include_rotation=False, anisotropy_reference="clamped")
+    sub = study.solid(fm.Box(2*a,2*a,2*a).translate((0,0,-3*a)), name="sub", object_id="sub")
+    sub.elasticity = fm.Elasticity(**law)
+    study.exchange()
+    study.disable_demag()
+    study.solver(integrator="heun", fix_dt=1e-13)
+    study.stages.add_run(1e-13, mechanics="prescribed_strain")
+    ir = study.to_ir(stage_index=0, include_geometry_assets=False)
+    ir["mechanical_loads"] = [{"kind":"prescribed_strain", "strain":[eps,0,0,0,0,0]}]
+    ir["study"]["sampling"]["outputs"] = [{"kind":"field", "name":n, "every_seconds":1e-13}
+        for n in ("H_mel", "H_eff", "eden_mel", "eden_total")]
+    summary, out = expect_run_ok("two prescribed layers and a substrate", ir, until=1e-13)
+    tol = 2e-6 if precision == "single" else 2e-10
+    expected_e = np.repeat(np.array([-3e6, 1.5e6])*eps*(2.0/3),8)
+    expected_h = np.repeat(np.array([3e6, 1.5e6])*2*eps/(4e-7*math.pi*ms),8)
+    for n in ("H_mel", "H_eff"):
+        h = field_array(load_latest_field(out,n))
+        assert h.shape == (16,3)
+        np.testing.assert_allclose(h[:,0], expected_h, rtol=tol)
+        np.testing.assert_allclose(h[:,1:], 0, atol=tol*max(expected_h))
+    for n in ("eden_mel", "eden_total"):
+        e = field_array(load_latest_field(out,n))
+        assert e.shape == (16,)
+        np.testing.assert_allclose(e,expected_e,rtol=tol)
+    for name in ("final_e_mel", "final_total_energy"):
+        np.testing.assert_allclose(summary[name], expected_e.sum()*a**3, rtol=tol, atol=0.)
 
 
 def test_v2_prescribed_field_and_energy() -> None:
     check_v2_prescribed_field_and_energy("cpu", "double")
+    check_v2_prescribed_bilayer("cpu", "double")
 
 
 def test_free_bilayer_rejects_net_quasistatic_traction() -> None:

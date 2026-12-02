@@ -4828,7 +4828,9 @@ fn observe_state_with_antenna_field(
         // observable and remains part of `H_eff` assembled by the engine.
         dmi_field: conventional_dmi_field,
         rotated_dmi_field,
-        magnetoelastic_field: Vec::new(),
+        magnetoelastic_field: if problem.terms.magnetoelastic.is_some() {
+            problem.magnetoelastic_field(state.magnetization())
+        } else { Vec::new() },
         cubic_anisotropy_field: Vec::new(),
         bulk_dmi_field: Vec::new(),
         oersted_field,
@@ -4946,6 +4948,7 @@ fn make_step_stats_from_report(
         e_ext: report.external_energy_joules,
         e_drive: drive_energy,
         e_ani: report.anisotropy_energy_joules,
+        e_mel: problem.magnetoelastic_energy(magnetization),
         e_total: report.total_energy_joules,
         max_dm_dt: report.max_rhs_amplitude,
         max_rhs_norm_per_s: report.max_rhs_amplitude,
@@ -5045,6 +5048,7 @@ fn make_step_stats(
         e_ext: observables.external_energy,
         e_drive: observables.drive_energy,
         e_ani: observables.anisotropy_energy,
+        e_mel: problem.magnetoelastic_energy(&observables.magnetization),
         e_total: observables.total_energy,
         max_dm_dt: observables.max_dm_dt,
         max_rhs_norm_per_s: observables.max_dm_dt,
@@ -5090,6 +5094,7 @@ fn direct_field_values_available(name: &str) -> bool {
             | "H_ani"
             | "H_dmi"
             | "H_rotated_dmi"
+            | "H_mel"
             | "H_oe"
             | "H_OE"
             | "H_ant"
@@ -5109,6 +5114,7 @@ fn direct_scalar_values_available(name: &str) -> bool {
             | "eden_ani"
             | "eden_dmi"
             | "eden_rotated_dmi"
+            | "eden_mel"
             | "eden_total"
             | "mat_ms"
             | "mat_aex"
@@ -5127,6 +5133,7 @@ struct DirectFieldSnapshotCache<'a> {
     anisotropy_field: Option<Vec<Vector3>>,
     dmi_field: Option<Vec<Vector3>>,
     rotated_dmi_field: Option<Vec<Vector3>>,
+    magnetoelastic_field: Option<Vec<Vector3>>,
     oersted_field: Option<Vec<Vector3>>,
     antenna_field_cache: Option<Vec<Vector3>>,
     drive_field: Option<Vec<Vector3>>,
@@ -5160,6 +5167,7 @@ impl<'a> DirectFieldSnapshotCache<'a> {
             anisotropy_field: None,
             dmi_field: None,
             rotated_dmi_field: None,
+            magnetoelastic_field: None,
             oersted_field: None,
             antenna_field_cache: None,
             drive_field: None,
@@ -5229,6 +5237,7 @@ impl<'a> DirectFieldSnapshotCache<'a> {
                 .map_err(|error| RunError {
                     message: format!("CPU FDM snapshot '{}': DMI energy density: {}", name, error),
                 }),
+            "eden_mel" => Ok(self.problem.magnetoelastic_energy_density_from_vectors(self.state.magnetization())),
             "eden_rotated_dmi" => Ok(self
                 .problem
                 .rotated_interfacial_dmi_energy_density_from_vectors(self.state.magnetization())),
@@ -5340,6 +5349,10 @@ impl<'a> DirectFieldSnapshotCache<'a> {
                     ));
                 }
                 Ok(self.dmi_field.as_deref().expect("cached DMI field"))
+            }
+            "H_mel" => {
+                Ok(self.magnetoelastic_field.get_or_insert_with(||
+                    self.problem.magnetoelastic_field(self.state.magnetization())).as_slice())
             }
             "H_rotated_dmi" => {
                 if self.rotated_dmi_field.is_none() {

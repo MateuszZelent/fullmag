@@ -479,7 +479,8 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     let all_field_schedules = collect_field_schedules(outputs)?;
     let (mut mech_field_schedules, mut field_schedules): (Vec<_>, Vec<_>) = all_field_schedules
         .into_iter()
-        .partition(|s| super::elastodynamics_driver::is_mechanical_field_name(&s.name));
+        .partition(|s| super::elastodynamics_driver::is_mechanical_field_name(&s.name) ||
+            (s.name == "eden_total" && plan.elastodynamics.as_ref().is_some_and(|p| p.mode == fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)));
     let default_scalar_trace = scalar_schedules.is_empty();
     let track_vortex =
         crate::fdm::multilayer::outputs_request_vortex_core(outputs) || artifacts.requests_vortex_core();
@@ -581,6 +582,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         MultilayerMagneticMapping,
     )>,
                                  cur_states: &[ExchangeLlgState],
+                                 observables: &StateObservables,
                                  step: u64,
                                  time: f64,
                                  solver_dt: f64,
@@ -607,6 +609,36 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             return Ok(());
         }
         let Some((eng, mst, map)) = mech.as_mut() else {
+            if plan.elastodynamics.as_ref().is_some_and(|p| p.mode == fullmag_ir::FdmMechanicalModeIR::PrescribedStrain) {
+                for &idx in &due_indices {
+                    let name = schedules[idx].name.as_str();
+                    let vector = name == "H_mel";
+                    if name == "eden_total" {
+                        let mut fields = build_multilayer_scalar_fields(plan, &contexts, cur_states, observables, &["eden_total"])?;
+                        artifacts.record_field_snapshot(FieldSnapshot { name: name.into(), step, time, solver_dt,
+                            component_count: 1, component_order: "scalar".into(), location: "sample".into(), scope: "full".into(),
+                            revision: step.saturating_add(1), values: fields.remove("eden_total").unwrap_or_default() })?;
+                        schedules[idx].last_sampled_time = Some(time);
+                        continue;
+                    }
+                    if !vector && name != "eden_mel" {
+                        return Err(RunError { message: format!("prescribed strain does not evolve '{name}'") });
+                    }
+                    let mut values = Vec::new();
+                    for (context, state) in contexts.iter().zip(cur_states) {
+                        if vector {
+                            values.extend(context.problem.magnetoelastic_field(state.magnetization()).into_iter().flatten());
+                        } else {
+                            values.extend(context.problem.magnetoelastic_energy_density_from_vectors(state.magnetization()));
+                        }
+                    }
+                    artifacts.record_field_snapshot(FieldSnapshot { name: name.into(), step, time, solver_dt,
+                        component_count: if vector { 3 } else { 1 }, component_order: if vector { "xyz" } else { "scalar" }.into(),
+                        location: "sample".into(), scope: "full".into(), revision: step.saturating_add(1), values })?;
+                    schedules[idx].last_sampled_time = Some(time);
+                }
+                if !force_all { advance_due_schedules(schedules, time); }
+            }
             return Ok(());
         };
         let layer_ms: Vec<&[[f64; 3]]> = cur_states.iter().map(|s| s.magnetization()).collect();
@@ -706,6 +738,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     record_ml_mech_fields(
         &mut mech_coupled,
         &states,
+        &initial_observables,
         step_count,
         current_time(&states),
         0.0,
@@ -801,6 +834,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             record_ml_mech_fields(
                 &mut mech_coupled,
                 &states,
+                &observables,
                 latest_stats.step,
                 latest_stats.time,
                 latest_stats.dt,
@@ -1085,6 +1119,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     record_ml_mech_fields(
         &mut mech_coupled,
         &states,
+        &final_observables,
         final_stats.step,
         final_stats.time,
         final_stats.dt,
@@ -2691,6 +2726,13 @@ fn build_multilayer_scalar_fields(
                 field.extend_from_slice(&values);
             }
         }
+        if fields.contains_key("eden_mel") || (need_total && context.problem.terms.magnetoelastic.is_some()) {
+            let values = context.problem.magnetoelastic_energy_density_from_vectors(m);
+            if let Some(field) = fields.get_mut("eden_mel") { field.extend_from_slice(&values); }
+            if let Some(total) = total.as_mut() {
+                for (sum, value) in total.iter_mut().zip(values) { *sum += value; }
+            }
+        }
         if fields.contains_key("eden_demag") || need_total {
             let values = context
                 .problem
@@ -3267,6 +3309,7 @@ fn observe_multilayer_with_extra_and_mtj(
     let mut anisotropy_energy = 0.0;
     let mut dmi_energy = 0.0;
     let mut rotated_dmi_energy = 0.0;
+    let mut prescribed_energy = 0.0;
     let mut max_dm_dt: f64 = 0.0;
     let mut max_h_eff: f64 = 0.0;
     let mut max_h_demag: f64 = 0.0;
@@ -3355,6 +3398,11 @@ fn observe_multilayer_with_extra_and_mtj(
             }
         }
 
+        let local_mel = context.problem.magnetoelastic_energy(state.magnetization());
+        prescribed_energy += local_mel;
+        if context.problem.terms.magnetoelastic.is_some() {
+            magnetoelastic_field.extend(context.problem.magnetoelastic_field(state.magnetization()));
+        }
         let layer_cell_volume = context.problem.cell_size.volume();
         let local_exchange_energy = local_observables.exchange_energy_joules
             + mtj_acc
@@ -3429,13 +3477,14 @@ fn observe_multilayer_with_extra_and_mtj(
                 ("e_ani".to_string(), local_anisotropy_energy),
                 ("e_dmi".to_string(), local_dmi_energy),
                 ("e_rotated_dmi".to_string(), local_rotated_dmi_energy),
+                ("e_mel".to_string(), local_mel),
                 (
                     "e_total".to_string(),
                     local_exchange_energy
                         + local_demag_energy
                         + local_external_energy
                         + local_anisotropy_energy
-                        + local_dmi_energy,
+                        + local_dmi_energy + local_mel,
                 ),
                 ("mx".to_string(), mx),
                 ("my".to_string(), my),
@@ -3499,7 +3548,7 @@ fn observe_multilayer_with_extra_and_mtj(
             + demag_energy
             + external_energy
             + anisotropy_energy
-            + dmi_energy,
+            + dmi_energy + prescribed_energy,
         max_dm_dt,
         max_rhs_all_norm_per_s: max_dm_dt,
         max_h_eff,

@@ -528,6 +528,7 @@ pub(crate) fn execute_cuda_fdm_multilayer_with_live(
     // are not yet device-resident qualified (FP32, RK23/RK4, or push/pull).
     // Production recipes reject the assisted provenance; ordinary execution
     // retains it until the corresponding native lane is qualified.
+    if prescribed_mode(plan) { validate_device_resident_cuda_multilayer_lane(plan)?; }
     if validate_device_resident_cuda_multilayer_lane(plan).is_ok() {
         return execute_native_device_resident_cuda_multilayer(
             plan,
@@ -663,6 +664,13 @@ fn validate_device_resident_cuda_multilayer_lane(
         return Err(RunError {
             message: "fdm_cuda_device_resident_multilayer_frozen_spins_unqualified: v2 multilayer ABI does not carry Frozen Spins mask/reference; use the staged or native single-grid lane".to_string(),
         });
+    }
+    // The local CUDA field operator needs no demag embedding. Both native floating
+    // types support fixed Heun/RK4/RK23; preserve the other device admission gates.
+    if prescribed_mode(plan) && !plan.enable_demag && !plan_has_mtj_interfaces(plan)
+        && !plan.layers.is_empty() && plan.fixed_timestep.is_some_and(|dt| dt.is_finite() && dt > 0.0)
+        && matches!(plan.integrator, IntegratorChoice::Heun | IntegratorChoice::Rk4 | IntegratorChoice::Rk23) {
+        return Ok(());
     }
     if plan_has_mtj_interfaces(plan) {
         if (plan.mtj_transport.is_some() || plan.mtj_circuit.is_some())
@@ -936,6 +944,9 @@ fn build_contexts_and_states(
     let mut contexts = Vec::with_capacity(plan.layers.len());
     let mut states = Vec::with_capacity(plan.layers.len());
 
+    let fixed_forms = fullmag_engine::fdm::cpu::elastodynamics::prescribed::multilayer_forms(plan)
+        .map_err(|e| RunError { message: format!("FDM multilayer prescribed magnetoelasticity: {e}") })?;
+    let mut fixed_forms = fixed_forms.map(Vec::into_iter);
     for layer in &plan.layers {
         let grid = GridShape::new(
             layer.native_grid[0] as usize,
@@ -979,7 +990,13 @@ fn build_contexts_and_states(
                 demag: false,
                 external_field: plan.external_field,
                 per_node_field: None,
-                magnetoelastic: None,
+                magnetoelastic: fixed_forms.as_mut().and_then(Iterator::next).map(|forms|
+                    fullmag_engine::MagnetoelasticTermConfig {
+                        params: fullmag_engine::magnetoelastic::MagnetoelasticParams {
+                            b1: 0.0, b2: 0.0, ms: layer.material.saturation_magnetisation,
+                        },
+                        strain: fullmag_engine::magnetoelastic::PrescribedStrainField::Quadratic(forms),
+                    }),
                 uniaxial_anisotropy: (layer.material.uniaxial_anisotropy_ku1.is_some()
                     || layer.material.uniaxial_anisotropy_ku2.is_some())
                 .then(|| {
@@ -1754,6 +1771,38 @@ fn execute_cuda_assisted_multilayer_single(
     })
 }
 
+fn prescribed_mode(plan: &FdmMultilayerPlanIR) -> bool {
+    plan.elastodynamics.as_ref().is_some_and(|p| p.mode == fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
+}
+
+fn prescribed_multilayer_output(plan: &FdmMultilayerPlanIR, contexts: &[LayerContext], backend: &NativeFdmBackend,
+    observables: &StateObservables, name: &str, step: u64, time: f64, dt: f64) -> Result<Option<FieldSnapshot>, RunError> {
+    if matches!(name, "H_mel" | "eden_mel") {
+        return super::elastodynamics_binding::copy_cuda_mechanical_field_snapshot(backend,
+            plan.elastodynamics.as_ref().expect("prescribed plan"), observables.magnetization.len(), name, step, time, dt).map(Some);
+    }
+    if name != "eden_total" { return Ok(None); }
+    Ok(Some(FieldSnapshot { name: name.into(), step, time, solver_dt: dt, component_count: 1,
+        component_order: "scalar".into(), location: "sample".into(), scope: "full".into(),
+        revision: step.saturating_add(1), values: accepted_multilayer_scalar_field(plan, contexts, observables, name)? }))
+}
+
+fn record_native_prescribed_due_fields(plan: &FdmMultilayerPlanIR, contexts: &[LayerContext], backend: &NativeFdmBackend,
+    observables: &StateObservables, step: u64, time: f64, dt: f64, schedules: &mut [crate::schedules::OutputSchedule],
+    artifacts: &mut ArtifactRecorder) -> Result<(), RunError> {
+    if !prescribed_mode(plan) { return record_due_fields(observables, step, time, dt, schedules, artifacts); }
+    for schedule in schedules {
+        if !is_due(time, schedule.next_time) { continue; }
+        if let Some(snap) = prescribed_multilayer_output(plan, contexts, backend, observables, &schedule.name, step, time, dt)? {
+            artifacts.record_field_snapshot(snap)?;
+            advance_due_schedules(std::slice::from_mut(schedule), time);
+        } else {
+            record_due_fields(observables, step, time, dt, std::slice::from_mut(schedule), artifacts)?;
+        }
+    }
+    Ok(())
+}
+
 fn execute_native_device_resident_cuda_multilayer(
     plan: &FdmMultilayerPlanIR,
     until_seconds: f64,
@@ -1843,7 +1892,7 @@ fn execute_native_device_resident_cuda_multilayer(
             &mut transfer_counters,
         )?;
         let initial_stats = make_step_stats(0, 0.0, 0.0, 0, &initial_observables);
-        record_due_fields(
+        record_native_prescribed_due_fields(plan, &contexts, &backend,
             &initial_observables,
             0,
             0.0,
@@ -1875,6 +1924,11 @@ fn execute_native_device_resident_cuda_multilayer(
         );
         (initial_stats, None)
     };
+    if !initial_field_output_due && prescribed_mode(plan) {
+        let energy = backend.get_mech_scalars()?.2;
+        initial_stats.e_mel = energy;
+        initial_stats.e_total += energy;
+    }
     if configure_mtj_obs {
         let (mtj_elec, vortex_core) =
             backend.snapshot_mtj_observables_v1(can_snapshot_electrical, track_vortex)?;
@@ -1965,6 +2019,11 @@ fn execute_native_device_resident_cuda_multilayer(
         } else {
             native_stats.clone()
         };
+        if observables.is_none() && scalar_due && prescribed_mode(plan) {
+            let energy = backend.get_mech_scalars()?.2;
+            stats.e_mel = energy;
+            stats.e_total += energy;
+        }
         if configure_mtj_obs && (observables.is_some() || scalar_due) {
             let (mtj_elec, vortex_core) =
                 backend.snapshot_mtj_observables_v1(can_snapshot_electrical, track_vortex)?;
@@ -1982,7 +2041,7 @@ fn execute_native_device_resident_cuda_multilayer(
             advance_due_schedules(&mut scalar_schedules, stats.time);
         }
         if let Some(observables) = observables.as_ref() {
-            record_due_fields(
+            record_native_prescribed_due_fields(plan, &contexts, &backend,
                 observables,
                 stats.step,
                 stats.time,
@@ -2136,6 +2195,11 @@ fn execute_native_device_resident_cuda_multilayer(
         final_stats.mtj_electrical = mtj_elec;
         final_stats.vortex_core = vortex_core;
     }
+    if prescribed_mode(plan) {
+        let energy = backend.get_mech_scalars()?.2;
+        final_stats.e_total += energy - final_stats.e_mel;
+        final_stats.e_mel = energy;
+    }
     let final_magnetization = match final_observables.as_ref() {
         Some(observables) => observables.magnetization.clone(),
         None => copy_native_multilayer_m(&backend, plan)?,
@@ -2170,6 +2234,15 @@ fn execute_native_device_resident_cuda_multilayer(
             .is_some_and(|time| same_time(time, final_stats.time))
         {
             continue;
+        }
+        if prescribed_mode(plan) {
+            if let Some(obs) = final_observables.as_ref() {
+                if let Some(snap) = prescribed_multilayer_output(plan, &contexts, &backend, obs, &schedule.name, final_stats.step, final_stats.time, final_stats.dt)? {
+                    artifacts.record_field_snapshot(snap)?;
+                    schedule.last_sampled_time = Some(final_stats.time);
+                    continue;
+                }
+            }
         }
         artifacts.record_field_snapshot(FieldSnapshot {
             name: schedule.name.clone(),
@@ -2585,6 +2658,7 @@ fn snapshot_native_multilayer_observables(
         None
     };
 
+    let mut fixed_field = Vec::new();
     let mut layer_m = Vec::with_capacity(plan.layers.len());
     for (layer_index, layer) in plan.layers.iter().enumerate() {
         let cell_count = layer.initial_magnetization.len();
@@ -2792,7 +2866,11 @@ fn snapshot_native_multilayer_observables(
             .unwrap_or(cell_count) as f64
             * cell_volume
             * ms;
-        let local_total = local_exchange_energy
+        let local_mel = context.problem.magnetoelastic_energy(&m);
+        if context.problem.terms.magnetoelastic.is_some() {
+            fixed_field.extend(context.problem.magnetoelastic_field(&m));
+        }
+        let local_total = local_mel + local_exchange_energy
             + local_demag_energy
             + local_external_energy
             + local_anisotropy_energy
@@ -2807,6 +2885,7 @@ fn snapshot_native_multilayer_observables(
                 ("e_dmi".to_string(), local_dmi_energy),
                 ("e_rotated_dmi".to_string(), local_rotated_dmi_energy),
                 ("e_total".to_string(), local_total),
+                ("e_mel".to_string(), local_mel),
                 ("mx".to_string(), mx),
                 ("my".to_string(), my),
                 ("mz".to_string(), mz),
@@ -2867,7 +2946,7 @@ fn snapshot_native_multilayer_observables(
         anisotropy_field,
         dmi_field,
         rotated_dmi_field,
-        magnetoelastic_field: Vec::new(),
+        magnetoelastic_field: fixed_field,
         cubic_anisotropy_field: Vec::new(),
         bulk_dmi_field: Vec::new(),
         oersted_field,
@@ -3697,6 +3776,7 @@ fn accepted_multilayer_scalar_field(
             message: "accepted CUDA multilayer scalar M is shorter than its layer map".into(),
         })?;
         let density = match quantity {
+            "eden_mel" => context.problem.magnetoelastic_energy_density_from_vectors(m),
             "mat_ms" => (0..count).map(|i| context.problem.ms_at(i)).collect(),
             "mat_aex" => (0..count).map(|i| context.problem.a_at(i)).collect(),
             "mat_alpha" => (0..count).map(|i| context.problem.alpha_at(i)).collect(),
@@ -3777,6 +3857,9 @@ fn accepted_multilayer_scalar_field(
                     context.problem.dmi_energy_density_from_vectors(m),
                     quantity,
                 )?;
+                if context.problem.terms.magnetoelastic.is_some() {
+                    add_multilayer_energy_density(&mut total, context.problem.magnetoelastic_energy_density_from_vectors(m), quantity)?;
+                }
                 total
             }
             other => {
