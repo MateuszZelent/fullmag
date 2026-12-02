@@ -2127,6 +2127,8 @@ pub(crate) struct SessionCommand {
     pub frozen_spins_runtime_plan_binding: Option<fullmag_ir::FrozenSpinsRuntimePlanBindingIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub field_materialization_requirements: Vec<FieldMaterializationRequirement>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_canonical_scene_fallback: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

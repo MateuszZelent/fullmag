@@ -7462,6 +7462,7 @@ mod tests {
             profile: None,
             frozen_spins_runtime_plan_binding: None,
             field_materialization_requirements: Vec::new(),
+            allow_canonical_scene_fallback: false,
         }
     }
 

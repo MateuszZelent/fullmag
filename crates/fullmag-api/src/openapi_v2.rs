@@ -1653,6 +1653,20 @@ mod tests {
             );
         }
         assert!(schemas["RuntimeCommandIntent"]["properties"].get("initial_state").is_some());
+        assert!(
+            schemas["RuntimeCommandIntent"]["properties"]
+                .get("allow_canonical_scene_fallback")
+                .is_some(),
+            "RuntimeCommandIntent.allow_canonical_scene_fallback must be exported"
+        );
+        assert!(
+            !schemas["RuntimeCommandIntent"]["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|required| required == "allow_canonical_scene_fallback"),
+            "Legacy clients must be able to omit allow_canonical_scene_fallback"
+        );
         assert!(schemas["RuntimeAuthoredInitialStateSource"].to_string().contains("publication_id"));
         assert!(schemas["CommandResponse"]["properties"].get("execution_binding").is_some());
 

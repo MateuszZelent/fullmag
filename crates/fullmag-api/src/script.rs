@@ -1591,6 +1591,231 @@ pub(crate) fn scene_document_to_study_execution_inputs_with_asset_root_and_progr
     study_execution_inputs_from_stages(&stages, scene_document, study)
 }
 
+/// Execute verified `S2_applied` Python source bytes directly through
+/// `python -m fullmag.runtime.helper export-run-config --script <logical> --source-snapshot <tmp>`
+/// without regenerating from `SceneDocument` or touching the user's file on disk (ADR 0090 Option 1A).
+/// Preserves `asset_root` for relative imports and STL assets with `fullmag-py/src` ordered
+/// before `asset_root` on `PYTHONPATH`, and verifies exact SHA-256 identity before and after execution.
+pub(crate) fn applied_script_source_to_study_execution_inputs(
+    repo_root: &Path,
+    workspace_root: &Path,
+    logical_script_path: &Path,
+    asset_root: Option<&Path>,
+    source_bytes: &[u8],
+    expected_source_sha256: &str,
+    scene_document: &SceneDocument,
+    requested_execution: &fullmag_application::RequestedExecution,
+    study: &StudyPlan,
+    progress_sender: Option<&tokio::sync::mpsc::Sender<PythonHelperProgress>>,
+) -> Result<
+    (
+        Vec<fullmag_application::StudyStepExecutionInput>,
+        fullmag_application::script_stage_contract::ScriptExecutionConfig,
+    ),
+    ApiError,
+> {
+    requested_execution
+        .validate()
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let initial_sha = sha256_hex(source_bytes);
+    if initial_sha != expected_source_sha256 {
+        return Err(ApiError::conflict_with_code(
+            "accepted_script_source_changed",
+            format!(
+                "applied script bytes hash ({initial_sha}) does not match expected source_sha256 ({expected_source_sha256})"
+            ),
+        ));
+    }
+
+    fs::create_dir_all(workspace_root).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to prepare applied-script compute workspace: {error}"
+        ))
+    })?;
+    let private_dir = workspace_root.join(format!(".fullmag-applied-compute-{}", uuid_v4_hex()));
+    fs::create_dir(&private_dir).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to create private applied-script compute directory: {error}"
+        ))
+    })?;
+    let _guard = PrivateHelperDirGuard(private_dir.clone());
+    let snapshot_path = private_dir.join("source_snapshot.py");
+    fs::write(&snapshot_path, source_bytes).map_err(|error| {
+        ApiError::internal(format!("failed to stage applied script snapshot: {error}"))
+    })?;
+    let staged_sha = fs::read(&snapshot_path)
+        .map(|bytes| sha256_hex(&bytes))
+        .map_err(|error| {
+            ApiError::internal(format!("failed to verify staged applied script snapshot: {error}"))
+        })?;
+    if staged_sha != expected_source_sha256 {
+        return Err(ApiError::conflict_with_code(
+            "accepted_script_source_changed",
+            "staged applied script snapshot hash drifted before execution",
+        ));
+    }
+
+    let mut helper_args = vec![
+        "-m".to_string(),
+        "fullmag.runtime.helper".to_string(),
+        "export-run-config".to_string(),
+        "--script".to_string(),
+        logical_script_path.display().to_string(),
+        "--source-snapshot".to_string(),
+        snapshot_path.display().to_string(),
+        "--backend".to_string(),
+        requested_execution.backend.clone(),
+        "--mode".to_string(),
+        requested_execution.mode.clone(),
+        "--precision".to_string(),
+        requested_execution.precision.clone(),
+    ];
+    let normalized_device = requested_execution.device.trim().to_ascii_lowercase();
+    if matches!(normalized_device.as_str(), "cpu" | "gpu") {
+        helper_args.push("--runtime-device".to_string());
+        helper_args.push(normalized_device);
+    }
+
+    let extra_pythonpath = asset_root
+        .or_else(|| logical_script_path.parent())
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+    let policy = match progress_sender {
+        Some(sender) => PythonHelperOutputPolicy::Progress { sender },
+        None => PythonHelperOutputPolicy::Bounded {
+            workspace_root: &private_dir,
+        },
+    };
+    let output = run_python_helper_with_policy_and_extra_pythonpath(
+        repo_root,
+        &helper_args,
+        policy,
+        extra_pythonpath,
+    )?;
+
+    let post_sha = fs::read(&snapshot_path)
+        .map(|bytes| sha256_hex(&bytes))
+        .map_err(|error| {
+            ApiError::internal(format!(
+                "failed to re-verify staged applied script snapshot after execution: {error}"
+            ))
+        })?;
+    if post_sha != expected_source_sha256 {
+        return Err(ApiError::conflict_with_code(
+            "accepted_script_source_changed",
+            "staged applied script snapshot changed during execution",
+        ));
+    }
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(ApiError::unprocessable_with_code(
+            "applied_script_execution_failed",
+            format!("direct S2_applied export-run-config failed: {}", stderr.trim()),
+        ));
+    }
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let json_line = stdout_str
+        .lines()
+        .rev()
+        .find(|line| {
+            let trimmed = line.trim();
+            trimmed.starts_with('{') && trimmed.ends_with('}')
+        })
+        .ok_or_else(|| {
+            ApiError::internal("direct S2_applied export-run-config produced no JSON payload")
+        })?;
+    let mut config: fullmag_application::script_stage_contract::ScriptExecutionConfig =
+        serde_json::from_str(json_line).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to deserialize direct S2_applied ScriptExecutionConfig: {error}"
+            ))
+        })?;
+    config.ir.problem_meta.source_hash = Some(expected_source_sha256.to_string());
+    for stage in &mut config.stages {
+        stage.ir.problem_meta.source_hash = Some(expected_source_sha256.to_string());
+    }
+    let stages = materialize_scene_document_stages(config.clone())?;
+    let mut inputs = study_execution_inputs_from_direct_script_stages(&stages, scene_document, study)?;
+    for input in &mut inputs {
+        input.problem.problem_meta.source_hash = Some(expected_source_sha256.to_string());
+    }
+    Ok((inputs, config))
+}
+
+/// Match solver stages exported directly from `S2_applied` (`export-run-config`)
+/// against `StudyPlan` steps. Unlike `export-scene-config`, direct script export
+/// identifies authored stages via `runtime_metadata["active_stage_id"]` even when
+/// `study.source_pipeline_version` is `"study_pipeline.v1"`.
+fn study_execution_inputs_from_direct_script_stages(
+    stages: &[fullmag_application::script_stage_contract::ResolvedScriptStage],
+    scene_document: &SceneDocument,
+    study: &StudyPlan,
+) -> Result<Vec<fullmag_application::StudyStepExecutionInput>, ApiError> {
+    let enabled_steps = study.steps.iter().filter(|step| step.enabled);
+    let single_solver_stage = if enabled_steps.clone().count() == 1 {
+        let solver_stages: Vec<_> = stages
+            .iter()
+            .filter(|stage| stage.action.is_none())
+            .collect();
+        if solver_stages.len() == 1 {
+            Some(solver_stages[0])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    enabled_steps
+        .map(|step| {
+            let matches = stages
+                .iter()
+                .filter(|stage| stage.action.is_none())
+                .filter(|stage| {
+                    if let Some(provenance) = &stage.provenance {
+                        provenance.authored_step_id == step.step_id
+                    } else {
+                        stage
+                            .ir
+                            .problem_meta
+                            .runtime_metadata
+                            .get("active_stage_id")
+                            .and_then(Value::as_str)
+                            == Some(step.step_id.as_str())
+                    }
+                })
+                .collect::<Vec<_>>();
+            let stage = if matches.len() == 1 {
+                matches[0]
+            } else if matches.is_empty() {
+                single_solver_stage.ok_or_else(|| {
+                    ApiError::unprocessable(format!(
+                        "accepted study step `{}` has no authored solver stage in direct S2_applied export",
+                        step.step_id
+                    ))
+                })?
+            } else {
+                return Err(ApiError::unprocessable(format!(
+                    "accepted study step `{}` expands to multiple solver stages in direct S2_applied export",
+                    step.step_id
+                )));
+            };
+            stage.ir.validate_before_execution_profile_binding().map_err(|errors| {
+                ApiError::unprocessable(format!(
+                    "accepted study step `{}` produced invalid ProblemIR: {}",
+                    step.step_id,
+                    errors.join("; ")
+                ))
+            })?;
+            Ok(fullmag_application::StudyStepExecutionInput {
+                step_id: step.step_id.clone(),
+                problem: stage.ir.clone(),
+                layers: scene_document.study.execution_layers.clone(),
+            })
+        })
+        .collect()
+}
+
 /// Keep the authored tree available for sequential materialization. Its
 /// configuration nodes have already taken effect in each resulting ProblemIR
 /// by the time a worker sees that physical input.
