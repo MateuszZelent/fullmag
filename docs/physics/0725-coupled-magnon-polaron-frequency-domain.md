@@ -361,6 +361,19 @@ acoustic directional power ratios $b_{\text{ac},2}/a_{\text{ac},1}$ ($Z_{\text{a
 ---
 
 (mp-fd-discrete-realization)=
+### Published FEM branch assignments
+
+The modal sweep compares displacement and tangent magnetization on their assembled reduced
+degrees of freedom. At adjacent samples $a,b$ it stores $q_a^H M_G q_b$ and
+$u_a^H M_{uu}u_b$, together with both sector norms. These products include consistent
+off-diagonal element masses, spatial material weighting and periodic identification.
+The common angular frequency is the arithmetic mean of the positive modal frequencies
+in the sweep. The normalized modulus of $q_a^H M_G q_b + \omega_{\rm ref}u_a^H M_{uu}u_b$
+determines the descending one-to-one assignment, with indices breaking exact score ties.
+Unmatched samples receive fresh labels. The spectrum and dispersion CSV publish the
+same labels. The eigen solver diagnostics record the metric and angular frequency.
+The native postprocessor operates on the reduced CPU or CUDA eigenvectors after the solve.
+
 ### Lowest positive frequency
 
 `Lowest` selects eigenvalues in ascending order of $\operatorname{Re}\omega>0$, with multiplicity.

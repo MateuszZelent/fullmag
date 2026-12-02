@@ -3768,6 +3768,8 @@ pub(crate) struct NativeCoupledMagnonPolaronResponse {
     pub disp_amplitude_m: Vec<f64>,
     pub mean_delta_u_re_im: Vec<f64>,
     pub modes_q_u_re_im: Vec<f64>,
+    pub branch_ids: Vec<u32>,
+    pub tracking_omega_ref_rad_s: f64,
     pub stride_doubles: usize,
     pub mode_count_found: u32,
     pub measured_cudss_pivots: Option<u32>,
@@ -6088,9 +6090,17 @@ impl NativeFemBackend {
         };
 
         let mut max_pivots = -2;
+        let mut branch_ids = if is_driven { Vec::new() } else { vec![u32::MAX; n_items] };
+        let mut tracking_omega_ref_rad_s = 0.0;
         let rc = unsafe {
-            ffi::fullmag_fem_solve_coupled_magnon_polaron_diagnostics_v1(
-                &mp_desc, &mp_ext, &mut mp_out, &mut max_pivots,
+            ffi::fullmag_fem_solve_coupled_magnon_polaron_tracked_v1(
+                &mp_desc,
+                &mp_ext,
+                &mut mp_out,
+                &mut max_pivots,
+                if is_driven { std::ptr::null_mut() } else { branch_ids.as_mut_ptr() },
+                branch_ids.len() as u64,
+                if is_driven { std::ptr::null_mut() } else { &mut tracking_omega_ref_rad_s },
             )
         };
         if rc != ffi::FULLMAG_FEM_OK {
@@ -6105,6 +6115,8 @@ impl NativeFemBackend {
             disp_amplitude_m: out_disp_amp,
             mean_delta_u_re_im: out_mean_u,
             modes_q_u_re_im: out_modes_q_u,
+            branch_ids,
+            tracking_omega_ref_rad_s,
             stride_doubles,
             mode_count_found: out_mode_count_found,
             measured_cudss_pivots: u32::try_from(max_pivots).ok(),

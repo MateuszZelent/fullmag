@@ -4440,6 +4440,15 @@ extern "C" {
         out: *mut fullmag_fem_magnon_polaron_result_v1,
         out_max_cudss_pivots: *mut i32,
     ) -> i32;
+    pub fn fullmag_fem_solve_coupled_magnon_polaron_tracked_v1(
+        desc: *const fullmag_fem_magnon_polaron_desc_v1,
+        ext: *const fullmag_fem_magnon_polaron_ext_v1,
+        out: *mut fullmag_fem_magnon_polaron_result_v1,
+        out_max_cudss_pivots: *mut i32,
+        out_branch_ids: *mut u32,
+        branch_id_capacity: u64,
+        out_tracking_omega_ref_rad_s: *mut f64,
+    ) -> i32;
     pub fn fullmag_fem_magnon_polaron_probe_v1(
         case_name: *const c_char,
         out_json: *mut c_char,

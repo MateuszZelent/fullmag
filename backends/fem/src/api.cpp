@@ -8726,6 +8726,16 @@ int fullmag_fem_solve_coupled_magnon_polaron_diagnostics_v1(
     fullmag_fem_magnon_polaron_result_v1 *out,
     int32_t *out_max_cudss_pivots
 ) {
+    return fullmag_fem_solve_coupled_magnon_polaron_tracked_v1(desc, ext, out, out_max_cudss_pivots, nullptr, 0, nullptr);
+}
+
+int fullmag_fem_solve_coupled_magnon_polaron_tracked_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids, uint64_t branch_id_capacity, double *out_tracking_omega_ref_rad_s
+) {
     if (desc == nullptr || out == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_solve_coupled_magnon_polaron_ext_v1 received null desc or out");
@@ -8762,6 +8772,13 @@ int fullmag_fem_solve_coupled_magnon_polaron_diagnostics_v1(
         fullmag_fem_set_handle_error(
             desc->backend_handle,
             "fullmag_fem_solve_coupled_magnon_polaron_ext_v1 received null required output buffer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const uint64_t branch_slots = uint64_t{std::max(1u, desc->k_point_count)} * std::max(1u, desc->requested_mode_count);
+    if ((out_branch_ids && (desc->freq_count || branch_id_capacity < branch_slots ||
+            branch_slots > std::numeric_limits<size_t>::max() / sizeof(uint32_t))) ||
+        (!out_branch_ids && (branch_id_capacity || out_tracking_omega_ref_rad_s))) {
+        fullmag_fem_set_handle_error(desc->backend_handle, "invalid coupled magnon-polaron branch output buffer");
         return FULLMAG_FEM_ERR_INVALID;
     }
     if (ext != nullptr) {
@@ -8807,7 +8824,7 @@ int fullmag_fem_solve_coupled_magnon_polaron_diagnostics_v1(
             ext != nullptr ? ext->out_mean_delta_u_re_im : nullptr,
             ext != nullptr ? ext->out_disp_amplitude_m : nullptr,
             ext != nullptr ? ext->out_mode_count_found : nullptr,
-            error, out_max_cudss_pivots)) {
+            error, out_max_cudss_pivots, out_branch_ids, out_tracking_omega_ref_rad_s)) {
         fullmag_fem_set_handle_error(desc->backend_handle, error);
         return FULLMAG_FEM_ERR_INVALID;
     }

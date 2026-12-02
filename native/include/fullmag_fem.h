@@ -5091,6 +5091,20 @@ FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_diagnostics_v1(
     int32_t *out_max_cudss_pivots
 );
 
+/* Optional k-major labels from assembled magnetic and mechanical mass products.
+ * branch_id_capacity counts uint32_t slots (k points times requested modes).
+ * Missing modes receive UINT32_MAX. The fixed sweep reference is in rad/s.
+ * Pass null label/reference outputs for driven response. Existing v1 layouts remain valid. */
+FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_tracked_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids,
+    uint64_t branch_id_capacity,
+    double *out_tracking_omega_ref_rad_s
+);
+
 FULLMAG_FEM_API int fullmag_fem_magnon_polaron_probe_v1(
     const char *case_name,
     char *out_json,

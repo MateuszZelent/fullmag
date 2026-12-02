@@ -2,7 +2,7 @@
 //!
 //! Connects `FemEigenPlanIR` and `FemFrequencyResponsePlanIR` (with `include_mechanics == true`)
 //! to the native congruently-scaled FEM magnon-polaron C ABI
-//! (`fullmag_fem_solve_coupled_magnon_polaron_ext_v1`) on both FEM CPU
+//! (`fullmag_fem_solve_coupled_magnon_polaron_tracked_v1`) on both FEM CPU
 //! (`SLEPc EPS_GNHEP` / `oneMKL PARDISO mtype=13` / parallel `MUMPS` Sylvester inertia)
 //! and FEM GPU (complex `cuDSS` `CUDSS_C_64F` Block-Ritz / driven sweep), while enforcing
 //! strict fail-closed `EquilibriumMechanicalStateIR` certification.
@@ -483,147 +483,6 @@ fn validate_coupled_spectral_feature_support(
         }
     }
     Ok(())
-}
-
-/// Dimensionally homogeneous M_track(omega_ref) [J] branch tracking across multi-k E2E eigenmodes.
-/// Returns `branch_ids[ki][mi]` for each mode slot at sample `ki`.
-fn track_e2e_branches_m_track(
-    n_k: usize,
-    n_req: usize,
-    n_parent: usize,
-    ms_ref: f64,
-    rho_ref: f64,
-    gamma0: f64,
-    omega_re_rad_s: &[f64],
-    modes_q_u_re_im: &[f64],
-    stride_doubles: usize,
-) -> Vec<Vec<usize>> {
-    let mut branch_ids = vec![vec![0usize; n_req]; n_k];
-    if n_k == 0 || n_req == 0 {
-        return branch_ids;
-    }
-    for mi in 0..n_req {
-        branch_ids[0][mi] = mi;
-    }
-    if n_k == 1 || stride_doubles < 10 * n_parent {
-        return branch_ids;
-    }
-
-    let mu0 = 4.0e-7 * std::f64::consts::PI;
-    let ms_use = if ms_ref > 0.0 { ms_ref } else { 140.0e3 };
-    let rho_use = if rho_ref > 0.0 { rho_ref } else { 5170.0 };
-    let gamma_use = if gamma0 > 0.0 { gamma0 } else { 2.211e5 };
-
-    // Characteristic angular frequency omega_ref across the spectrum [rad/s]
-    let mut sum_w = 0.0;
-    let mut cnt_w = 0usize;
-    for &w in omega_re_rad_s {
-        if w > 0.0 && w.is_finite() {
-            sum_w += w;
-            cnt_w += 1;
-        }
-    }
-    let omega_ref = if cnt_w > 0 {
-        sum_w / (cnt_w as f64)
-    } else {
-        2.0 * std::f64::consts::PI * 5.0e9
-    };
-
-    // Dimensionally homogeneous sector weights [J/m^3] (02 §6.4):
-    //   w_mag = (mu0 * Ms / gamma0) * omega_ref   [J/m^3 per unit |q|^2]
-    //   w_ph  = rho * omega_ref^2                  [J/m^3 per unit |u|^2]
-    let w_mag = (mu0 * ms_use / gamma_use) * omega_ref;
-    let w_ph = rho_use * omega_ref * omega_ref;
-
-    let m_track_overlap = |flat_a: usize, flat_b: usize| -> f64 {
-        let base_a = flat_a * stride_doubles;
-        let base_b = flat_b * stride_doubles;
-        if base_a + 10 * n_parent > modes_q_u_re_im.len()
-            || base_b + 10 * n_parent > modes_q_u_re_im.len()
-        {
-            return 0.0;
-        }
-        let mut inner_re = 0.0_f64;
-        let mut inner_im = 0.0_f64;
-        let mut norm_a = 0.0_f64;
-        let mut norm_b = 0.0_f64;
-
-        // Magnetic q block: 2 * n_parent complex pairs
-        for j in 0..(2 * n_parent) {
-            let ar = modes_q_u_re_im[base_a + 2 * j];
-            let ai = modes_q_u_re_im[base_a + 2 * j + 1];
-            let br = modes_q_u_re_im[base_b + 2 * j];
-            let bi = modes_q_u_re_im[base_b + 2 * j + 1];
-            inner_re += w_mag * (ar * br + ai * bi);
-            inner_im += w_mag * (ar * bi - ai * br);
-            norm_a += w_mag * (ar * ar + ai * ai);
-            norm_b += w_mag * (br * br + bi * bi);
-        }
-        // Mechanical u block: 3 * n_parent complex pairs
-        let u_off_a = base_a + 4 * n_parent;
-        let u_off_b = base_b + 4 * n_parent;
-        for j in 0..(3 * n_parent) {
-            let ar = modes_q_u_re_im[u_off_a + 2 * j];
-            let ai = modes_q_u_re_im[u_off_a + 2 * j + 1];
-            let br = modes_q_u_re_im[u_off_b + 2 * j];
-            let bi = modes_q_u_re_im[u_off_b + 2 * j + 1];
-            inner_re += w_ph * (ar * br + ai * bi);
-            inner_im += w_ph * (ar * bi - ai * br);
-            norm_a += w_ph * (ar * ar + ai * ai);
-            norm_b += w_ph * (br * br + bi * bi);
-        }
-        let denom = (norm_a * norm_b).sqrt();
-        if denom > 1.0e-30 {
-            ((inner_re * inner_re + inner_im * inner_im).sqrt() / denom).clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    };
-
-    for ki in 1..n_k {
-        let mut pairs: Vec<(f64, usize, usize)> = Vec::with_capacity(n_req * n_req);
-        for prev_mi in 0..n_req {
-            let flat_prev = (ki - 1) * n_req + prev_mi;
-            if !(omega_re_rad_s[flat_prev] > 0.0) {
-                continue;
-            }
-            for cur_mi in 0..n_req {
-                let flat_cur = ki * n_req + cur_mi;
-                if !(omega_re_rad_s[flat_cur] > 0.0) {
-                    continue;
-                }
-                let ov = m_track_overlap(flat_prev, flat_cur);
-                pairs.push((ov, prev_mi, cur_mi));
-            }
-        }
-        pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        let mut used_prev = vec![false; n_req];
-        let mut used_cur = vec![false; n_req];
-        for (_ov, prev_mi, cur_mi) in pairs {
-            if !used_prev[prev_mi] && !used_cur[cur_mi] {
-                branch_ids[ki][cur_mi] = branch_ids[ki - 1][prev_mi];
-                used_prev[prev_mi] = true;
-                used_cur[cur_mi] = true;
-            }
-        }
-        // Assign any unmatched slots cleanly to remaining unused branch IDs
-        let mut next_unused = 0usize;
-        for cur_mi in 0..n_req {
-            if !used_cur[cur_mi] {
-                while next_unused < n_req && used_prev[next_unused] {
-                    next_unused += 1;
-                }
-                branch_ids[ki][cur_mi] = if next_unused < n_req {
-                    let b = branch_ids[ki - 1][next_unused];
-                    used_prev[next_unused] = true;
-                    b
-                } else {
-                    cur_mi
-                };
-            }
-        }
-    }
-    branch_ids
 }
 
 fn expand_k_sampling(k_sampling: Option<&KSamplingIR>) -> Vec<[f64; 3]> {
@@ -1415,23 +1274,6 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
             "fem_eigen_cpu_baseline"
         };
 
-        let rho_ref = mech
-            .materials_voigt_lab
-            .first()
-            .map(|m| m.density_kg_m3)
-            .unwrap_or(mech.elastic_material.density);
-        let branch_ids = track_e2e_branches_m_track(
-            k_vecs.len(),
-            n_req as usize,
-            n_parent,
-            plan.material.saturation_magnetisation,
-            rho_ref,
-            plan.gyromagnetic_ratio,
-            &resp.omega_re_rad_s,
-            &resp.modes_q_u_re_im,
-            resp.stride_doubles,
-        );
-
         let mut all_modes = Vec::new();
         let mut samples_json = Vec::with_capacity(k_vecs.len());
         let mut dispersion_csv = String::from(
@@ -1452,7 +1294,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                 let freq_hz = w_re / two_pi;
                 let chi_ph = resp.hybridization_chi_ph[flat].clamp(0.0, 1.0);
                 let max_res = resp.max_block_residual[flat];
-                let b_id = branch_ids[ki][mi];
+                let b_id = resp.branch_ids[flat];
                 let (pol_x, pol_y, pol_z) = if resp.stride_doubles >= 10 * n_parent {
                     let u_base = flat * resp.stride_doubles + 4 * n_parent;
                     let mut ex = 0.0_f64;
@@ -1533,6 +1375,8 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
         });
         let solver_diag = serde_json::json!({
             "schema_version": "eigen_solver_diagnostics.v1",
+            "branch_tracking_metric": "assembled_magnetic_and_mechanical_mass",
+            "branch_tracking_omega_ref_rad_s": resp.tracking_omega_ref_rad_s,
             "status": "ready",
             "backend_engine_id": engine_id,
             "cudss_npivots_max": resp.measured_cudss_pivots,

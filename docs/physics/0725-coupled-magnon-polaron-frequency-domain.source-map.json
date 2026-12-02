@@ -64,6 +64,7 @@
       "sources": [
         "source-fem-mp-unscale-chi",
         "source-fem-mp-m-track",
+        "source-fem-actual-branch-mass",
         "source-fem-mp-runner-runtime",
         "source-fdm-floquet-1d-cpu",
         "source-fdm-spectral-runner",
@@ -139,6 +140,12 @@
       "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
       "symbol": "unscale_and_certify_mode",
       "responsibility": "Post-unscaling Psi = S * Psi_tilde evaluation of physical phonon participation ratio chi_ph in [0, 1] and original-descriptor block residuals max(eps_q, eps_phi, eps_u)."
+    },
+    {
+      "id": "source-fem-actual-branch-mass",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_branch_tracking.cpp",
+      "symbol": "MTrackSweep::append",
+      "responsibility": "Builds reduced magnetic and mechanical mass products of adjacent physical modes for published FEM branch IDs."
     },
     {
       "id": "source-fem-mp-m-track",

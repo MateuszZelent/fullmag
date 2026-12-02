@@ -1312,6 +1312,9 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     _, _, out_mk, _ = run_problem_direct(ir_mk, until_s=1.0e-12)
     spec_mk = json.loads(sorted(out_mk.rglob("eigen/spectrum.v2.json"))[-1].read_text())
     csv_mk = sorted(out_mk.rglob("eigen/dispersion.csv"))[-1].read_text()
+    diagnostics = json.loads(sorted(out_mk.rglob("eigen/diagnostics/solver.v1.json"))[-1].read_text())
+    assert diagnostics["branch_tracking_metric"] == "assembled_magnetic_and_mechanical_mass", diagnostics
+    assert diagnostics["branch_tracking_omega_ref_rad_s"] > 0.0, diagnostics
     assert "branch_id" in csv_mk.splitlines()[0], f"Missing branch_id CSV column: {csv_mk.splitlines()[0]}"
     assert len(spec_mk["samples"]) == 3, f"Expected 3 k-samples, got {len(spec_mk['samples'])}"
     for smp in spec_mk["samples"]:

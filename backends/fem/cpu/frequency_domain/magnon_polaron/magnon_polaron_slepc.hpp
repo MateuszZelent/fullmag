@@ -185,7 +185,8 @@ bool execute_coupled_magnon_polaron_api(
     double *out_mean_delta_u_re_im,
     double *out_disp_amplitude_m,
     uint32_t *out_mode_count_found,
-    std::string &error, int32_t *out_max_cudss_pivots = nullptr);
+    std::string &error, int32_t *out_max_cudss_pivots = nullptr,
+    uint32_t *out_branch_ids = nullptr, double *out_tracking_omega_ref_rad_s = nullptr);
 
 /// Run Task 13 kernel & physics verification probes returning JSON.
 bool run_fem_magnon_polaron_probe_json(

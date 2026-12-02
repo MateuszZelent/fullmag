@@ -1247,7 +1247,51 @@ bool probe_hbar_sylvester_inertia(bool use_gpu, std::string &out_json, std::stri
 // Probe 3: 2.5D Cross-Section Waveguide along Canonical z & M_track [J]
 // ----------------------------------------------------------------------------
 
+// Consistent, heterogeneous three-DOF mass. Counting nodal amplitudes would
+// select the off-diagonal assignment (maximum 0.60927); this mass selects
+// the diagonal (maximum 0.91709), also after a complex phase or rescaling.
+bool probe_assembled_branch_metric(std::string &error) {
+    CoupledMagnonPolaronPencil p;
+    p.n_q = 0;
+    p.n_u = 3;
+    ComplexCsrBuilder mass(3, 3);
+    const double m[3][3] = {{12, 2, 0}, {2, 2, 0.4}, {0, 0.4, 1}};
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) mass.add(i, j, m[i][j]);
+    p.M_uu = mass.finalize();
+    std::vector<UnscaledModeCertification> prev(2), curr(2);
+    prev[0].u = {3., 1., 2.}; prev[1].u = {1., -1., -2.};
+    curr[0].u = {3., 2., -3.}; curr[1].u = {2., -3., 2.};
+    for (auto &x : curr[0].u) x *= Complex{0.0, 4.0};
+    for (auto *sample : {&prev, &curr})
+        for (size_t i = 0; i < sample->size(); ++i) (*sample)[i].omega_rad_s = kTwoPi * (2.0 + i);
+    MTrackSweep tracker;
+    if (!tracker.append(p, prev, 2, error) || !tracker.append(p, curr, 2, error)) return false;
+    std::vector<std::vector<uint32_t>> ids;
+    double ref = 0.0;
+    if (!tracker.finish(0.0, ids, ref, error)) return false;
+    const auto test = evaluate_m_track_overlap(p, ref, prev[0], curr[0]);
+    if (ids.size() != 2 || ids[0] != std::vector<uint32_t>{0, 1} || ids[1] != ids[0] ||
+        std::abs(ref / kTwoPi - 2.5) > 1e-12 || std::abs(test.normalized_overlap - 0.9170909609616293) > 1e-12) {
+        error = "Assembled branch metric failed the heterogeneous mass reference"; return false;
+    }
+    p.n_q = 2;
+    ComplexCsrBuilder g(2, 2);
+    g.add(0, 0, 4.0); g.add(1, 1, 1.0); g.add(0, 1, 1.0); g.add(1, 0, 1.0);
+    p.M_G_qq = g.finalize();
+    prev[0].q = curr[0].q = {1., 0.}; prev[1].q = curr[1].q = {0., 1.};
+    prev[0].u = curr[1].u = {1., 0., 0.}; prev[1].u = curr[0].u = {0., 1., 0.};
+    MTrackSweep mixed;
+    if (!mixed.append(p, prev, 2, error) || !mixed.append(p, curr, 2, error) ||
+        !mixed.finish(0.01, ids, ref, error) || ids[1] != std::vector<uint32_t>{0, 1} ||
+        !mixed.finish(100.0, ids, ref, error) || ids[1] != std::vector<uint32_t>{1, 0}) {
+        error = "M_track did not combine magnetic and mechanical masses at the common reference";
+        return false;
+    }
+    return true;
+}
+
 bool probe_waveguide_2p5d_and_branch_tracking(std::string &out_json, std::string &error) {
+    if (!probe_assembled_branch_metric(error)) return false;
     // 2D 2x2 quad cross-section in xy-plane (L = 40 nm, periodic in x & y), canonical propagation along z
     const double L = 40.0e-9;
     mfem::Mesh mesh2d = mfem::Mesh::MakeCartesian2D(2, 2, mfem::Element::QUADRILATERAL, false, L, L, false);
@@ -2615,7 +2659,8 @@ bool execute_coupled_magnon_polaron_api(
     double *out_mean_delta_u_re_im,
     double *out_disp_amplitude_m,
     uint32_t *out_mode_count_found,
-    std::string &error, int32_t *out_max_cudss_pivots)
+    std::string &error, int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids, double *out_tracking_omega_ref_rad_s)
 {
     error.clear();
     if (out_max_cudss_pivots) *out_max_cudss_pivots = -2;
@@ -3018,6 +3063,7 @@ bool execute_coupled_magnon_polaron_api(
     const size_t n_mech = static_cast<size_t>(mech_space.n_mech_vertices);
     const size_t mode_stride = 10u * n_parent;
 
+    MTrackSweep tracking;
     uint32_t total_written = 0u;
     for (uint32_t ki = 0; ki < n_k; ++ki) {
         MagnonPolaron3DAssemblyOptions opts = base_opts;
@@ -3093,6 +3139,7 @@ bool execute_coupled_magnon_polaron_api(
         }
 
         const uint32_t m_avail = std::min<uint32_t>(n_req, static_cast<uint32_t>(eres.modes.size()));
+        if (out_branch_ids && !tracking.append(pencil, eres.modes, m_avail, error)) return false;
         for (uint32_t mi = 0; mi < n_req; ++mi) {
             const size_t flat = static_cast<size_t>(ki) * n_req + mi;
             if (mi < m_avail) {
@@ -3135,6 +3182,17 @@ bool execute_coupled_magnon_polaron_api(
         }
     }
 
+    if (out_branch_ids) {
+        std::vector<std::vector<uint32_t>> ids;
+        double omega_ref = 0.0;
+        if (!tracking.finish(0.0, ids, omega_ref, error)) return false;
+        for (size_t k = 0; k < ids.size(); ++k) {
+            uint32_t *row = out_branch_ids + k * n_req;
+            std::copy(ids[k].begin(), ids[k].end(), row);
+            std::fill(row + ids[k].size(), row + n_req, UINT32_MAX);
+        }
+        if (out_tracking_omega_ref_rad_s) *out_tracking_omega_ref_rad_s = omega_ref;
+    }
     if (out_mode_count_found != nullptr) {
         *out_mode_count_found = total_written;
     }

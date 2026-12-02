@@ -1147,7 +1147,7 @@ BranchTrackingMetrics evaluate_m_track_overlap(
     m.mag_norm_j = std::max(0.0, mag_a);
     m.ph_norm_j = std::max(0.0, ph_a);
     m.total_norm_j = na;
-    m.normalized_overlap = (na > 0.0 && nb > 0.0) ? std::min(1.0, std::abs(ab) / std::sqrt(na * nb)) : 0.0;
+    m.normalized_overlap = (na > 0.0 && nb > 0.0) ? std::min(1.0, std::abs(ab) / std::sqrt(na) / std::sqrt(nb)) : 0.0;
     return m;
 }
 
@@ -1176,37 +1176,17 @@ std::vector<std::vector<int>> track_branches_m_track(
             continue;
         }
 
-        // Compute M_track(omega_ref) overlap matrix S_{ij} = |<prev_i, curr_j>_{M_track}|
-        struct PairScore {
-            double score;
-            size_t i_prev;
-            size_t j_curr;
-        };
-        std::vector<PairScore> pairs;
-        pairs.reserve(prev.size() * curr.size());
-        for (size_t i = 0; i < prev.size(); ++i) {
-            for (size_t j = 0; j < curr.size(); ++j) {
-                const auto ov = evaluate_m_track_overlap(*pencil, omega_ref_rad_s, prev[i], curr[j]);
-                pairs.push_back({ov.normalized_overlap, i, j});
-            }
-        }
-        std::sort(pairs.begin(), pairs.end(), [](const PairScore &a, const PairScore &b) {
-            return a.score > b.score;
-        });
-
-        std::vector<bool> prev_used(prev.size(), false);
-        std::vector<bool> curr_used(curr.size(), false);
-        for (const auto &p : pairs) {
-            if (!prev_used[p.i_prev] && !curr_used[p.j_curr]) {
-                prev_used[p.i_prev] = true;
-                curr_used[p.j_curr] = true;
-                branch_ids[k][p.j_curr] = branch_ids[k - 1][p.i_prev];
-            }
-        }
+        MTrackSweep pair;
+        std::string error;
+        std::vector<std::vector<uint32_t>> local;
+        double used_reference = 0.0;
+        if (!pair.append(*pencil, prev, prev.size(), error) ||
+            !pair.append(*pencil, curr, curr.size(), error) ||
+            !pair.finish(omega_ref_rad_s > 0 ? omega_ref_rad_s : pencil->scales.omega_ref_rad_s,
+                         local, used_reference, error)) return {};
         for (size_t j = 0; j < curr.size(); ++j) {
-            if (branch_ids[k][j] < 0) {
-                branch_ids[k][j] = next_branch_id++;
-            }
+            const size_t match = local.back()[j];
+            branch_ids[k][j] = match < prev.size() ? branch_ids[k - 1][match] : next_branch_id++;
         }
     }
     return branch_ids;

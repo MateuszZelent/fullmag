@@ -330,6 +330,27 @@ BranchTrackingMetrics evaluate_m_track_overlap(
     const UnscaledModeCertification &mode_a,
     const UnscaledModeCertification &mode_b);
 
+/// Retain neighboring sector inner products on the reduced spaces; the sweep
+/// can then use one reference frequency for every pair without storing all modes.
+class MTrackSweep {
+public:
+    bool append(const CoupledMagnonPolaronPencil &, const std::vector<UnscaledModeCertification> &,
+                size_t valid_mode_count, std::string &error);
+    bool finish(double fixed_reference, std::vector<std::vector<uint32_t>> &branch_ids,
+                double &omega_ref_rad_s, std::string &error) const;
+private:
+    struct PhysicalMode { std::vector<Complex> q, u; };
+    struct Sample {
+        std::vector<std::array<double, 2>> previous_norms, current_norms;
+        std::vector<std::array<Complex, 2>> products;
+    };
+    std::vector<int> q_map_, u_map_;
+    std::vector<PhysicalMode> previous_;
+    std::vector<Sample> samples_;
+    uint64_t mode_count_ = 0;
+    double mean_omega_ = 0.0;
+};
+
 /// Track continuous branches across consecutive k-points using M_track(omega_ref).
 /// Returns permutation branch_ids[k_idx][mode_idx].
 std::vector<std::vector<int>> track_branches_m_track(
