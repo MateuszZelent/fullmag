@@ -698,7 +698,7 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
             for (int k = 0; k < 3; ++k) gu[c][k] += u[dof + c] * grad[k];
             if (project_maps) {
                 const double vc = v[dof + c];
-                velocity[c] += vc * grid.d_u_shape[grad0 + j - j0];
+                velocity[c] += vc * grid.d_u_shape[grad0 + (j - j0)];
                 if (mat.viscous_stress) {
                     for (int k = 0; k < 3; ++k) gv[c][k] += vc * grad[k];
                 }
@@ -755,7 +755,7 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
     for (int a = v0; a < grid.d_elem_vert_offsets[e + 1]; ++a) {
         const double wa = w * psi[a - v0];
         if (project_maps) {
-            const int mv = grid.d_mech_vertices[a];
+            const size_t mv = grid.d_mech_vertices[a];
             const double scale = wa * grid.d_vertex_inv_volume[mv];
             for (int c = 0; c < 6; ++c) {
                 atomicAdd(maps.d_out_eps6 + 6 * mv + c, scale * (c < 3 ? eps[c] : 0.5 * eps[c]));
@@ -802,6 +802,11 @@ __global__ void sum_scalar_array_kernel(int n, const double *__restrict__ arr, d
 // 3. GPU K_rot(m) Assembly, Roller Transform & Acoustic Drives
 // ─────────────────────────────────────────────────────────────────────────────
 
+__host__ __device__ constexpr size_t rotation_scatter_offset(int element, int stride) {
+    return static_cast<size_t>(element) * stride * stride;
+}
+static_assert(rotation_scatter_offset(327311, 81) == 2147487471ULL);
+
 __global__ void assemble_krot_csr_kernel(
     int n_fm_elems, int max_elem_dofs, const int *rot_elems, MelQuadratureView grid,
     const double *__restrict__ roller_Q9_opt,
@@ -821,8 +826,8 @@ __global__ void assemble_krot_csr_kernel(
     const int nd = grid.d_elem_dof_offsets[element + 1] - d0;
     const int *sdofs = grid.d_scalar_dofs + d0;
     const int stride3 = 3 * max_elem_dofs;
-    const int *lower_map = (elem_lower_csr_idx != nullptr) ? (elem_lower_csr_idx + e * stride3 * stride3) : nullptr;
-    const int *full_map = (elem_full_csr_idx != nullptr) ? (elem_full_csr_idx + e * stride3 * stride3) : nullptr;
+    const int *lower_map = (elem_lower_csr_idx != nullptr) ? (elem_lower_csr_idx + rotation_scatter_offset(e, stride3)) : nullptr;
+    const int *full_map = (elem_full_csr_idx != nullptr) ? (elem_full_csr_idx + rotation_scatter_offset(e, stride3)) : nullptr;
 
     for (int q = grid.d_elem_q_offsets[element]; q < grid.d_elem_q_offsets[element + 1]; ++q) {
         const double *dsh = grid.d_grad_xyz + size_t(3) * grid.d_q_grad_offsets[q];
@@ -846,7 +851,7 @@ __global__ void assemble_krot_csr_kernel(
             };
             double Ca[3][3];
             if (roller_Q9_opt != nullptr) {
-                const double *Qa = roller_Q9_opt + sdofs[a] * 9;
+                const double *Qa = roller_Q9_opt + static_cast<size_t>(sdofs[a]) * 9;
                 for (int r = 0; r < 3; ++r) {
                     for (int i = 0; i < 3; ++i) {
                         Ca[r][i] = Qa[r * 3 + 0] * Ca_lab[0][i] +
@@ -876,7 +881,7 @@ __global__ void assemble_krot_csr_kernel(
                 };
                 double Cb[3][3];
                 if (roller_Q9_opt != nullptr) {
-                    const double *Qb = roller_Q9_opt + sdofs[b] * 9;
+                    const double *Qb = roller_Q9_opt + static_cast<size_t>(sdofs[b]) * 9;
                     for (int r = 0; r < 3; ++r) {
                         for (int i = 0; i < 3; ++i) {
                             Cb[r][i] = Qb[r * 3 + 0] * Cb_lab[0][i] +
@@ -1044,11 +1049,11 @@ __global__ void pml_rhs_stress_corr_kernel(
     const int nd = elem_ndofs[e];
     const int q0 = elem_q_offset[e];
     const int nq = elem_nq[e];
-    const int *vd = elem_vdofs + e * max_elem_dofs * 3;
-    const double *C = elem_C21 + e * 21;
+    const int *vd = elem_vdofs + static_cast<size_t>(e) * max_elem_dofs * 3;
+    const double *C = elem_C21 + static_cast<size_t>(e) * 21;
 
     for (int q = 0; q < nq; ++q) {
-        const int qi = q0 + q;
+        const size_t qi = static_cast<size_t>(q0) + q;
         const double *dsh = q_dshape + qi * max_elem_dofs * 3;
         const double wJ = q_w_detJ[qi];
         const double *kap = q_kappa + qi * 3;
@@ -1129,10 +1134,10 @@ __global__ void pml_advance_psi_kernel(
     const int nd = elem_ndofs[e];
     const int q0 = elem_q_offset[e];
     const int nq = elem_nq[e];
-    const int *vd = elem_vdofs + e * max_elem_dofs * 3;
+    const int *vd = elem_vdofs + static_cast<size_t>(e) * max_elem_dofs * 3;
 
     for (int q = 0; q < nq; ++q) {
-        const int qi = q0 + q;
+        const size_t qi = static_cast<size_t>(q0) + q;
         const double *dsh = q_dshape + qi * max_elem_dofs * 3;
         const double *dv = q_d + qi * 3;
         const double *kv = q_kappa + qi * 3;
@@ -1212,10 +1217,10 @@ __global__ void philox_fdt_noise_kernel(
     const int nd = elem_ndofs[e];
     const int q0 = elem_q_offset[e];
     const int nq = elem_nq[e];
-    const int *vd = elem_vdofs + e * max_elem_dofs * 3;
+    const int *vd = elem_vdofs + static_cast<size_t>(e) * max_elem_dofs * 3;
     const double m_coeff = elem_mass_coeff[e];
     const bool has_kv = (elem_has_kv[e] != 0u);
-    const double *L = elem_L_kv + e * 36;
+    const double *L = elem_L_kv + static_cast<size_t>(e) * 36;
 
     // Unique disjoint 2^64-length Philox subsequence per (step_counter, element):
     // mathematically ZERO stream overlap for ANY quadrature point count (Hex8, Tet10, Prism15, Hex27)!
@@ -1226,7 +1231,7 @@ __global__ void philox_fdt_noise_kernel(
     curand_init(rng_seed, seq, 0ull, &rng);
 
     for (int q = 0; q < nq; ++q) {
-        const int qi = q0 + q;
+        const size_t qi = static_cast<size_t>(q0) + q;
         const double wJ = q_w_detJ[qi];
         if (!(wJ > 0.0)) continue;
         const double sqrt_wJ = sqrt(wJ);

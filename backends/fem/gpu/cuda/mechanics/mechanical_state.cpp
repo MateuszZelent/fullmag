@@ -950,6 +950,10 @@ bool build_device_pml_data(
     int max_d = 0, total_q = 0;
     for (const auto &record : pml_elems) {
         max_d = std::max(max_d, u_fes.GetFE(record.elem_idx)->GetDof());
+        if (record.n_q > std::numeric_limits<int>::max() - total_q) {
+            error = "FEM PML quadrature exceeds 32-bit row offsets";
+            return false;
+        }
         total_q += record.n_q;
     }
 
@@ -1018,9 +1022,9 @@ bool build_device_pml_data(
             const auto &profile = record.q_profiles[q];
             double d_alpha = 0.0;
             for (int j = 0; j < 3; ++j) {
-                h_q_d[3*q_cursor+j] = profile.d[j];
-                h_q_k[3*q_cursor+j] = profile.kappa[j];
-                h_q_a[3*q_cursor+j] = profile.alpha[j];
+                h_q_d[3 * static_cast<size_t>(q_cursor) + j] = profile.d[j];
+                h_q_k[3 * static_cast<size_t>(q_cursor) + j] = profile.kappa[j];
+                h_q_a[3 * static_cast<size_t>(q_cursor) + j] = profile.alpha[j];
                 d_alpha += profile.d[j] * profile.alpha[j];
             }
             h_inertia[q_cursor] = mat->density_kg_m3 * d_alpha;
@@ -1070,7 +1074,12 @@ bool build_device_philox_fdt_data(
     for (int e = 0; e < ne; ++e) {
         const mfem::FiniteElement *fe = u_fes.GetFE(e);
         max_d = std::max(max_d, fe->GetDof());
-        total_q += mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder()).GetNPoints();
+        const int nq = mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder()).GetNPoints();
+        if (nq > std::numeric_limits<int>::max() - total_q) {
+            error = "FEM thermal quadrature exceeds 32-bit row offsets";
+            return false;
+        }
+        total_q += nq;
     }
 
     out.enabled = true;
