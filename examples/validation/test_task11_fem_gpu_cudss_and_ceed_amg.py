@@ -654,6 +654,7 @@ def test_2_ceed_pa_and_hypre_gpu_dual_path() -> None:
     assert res["path2_qs_1body_rbm_count"] == 6, res
     assert res["path2_qs_roller_rbm_count"] == 3, res
     assert res["path2_qs_roller_normal_leak"] < 1e-12, res
+    assert np.isfinite(res["path2_qs_roller_load_work_j"]) and res["path2_qs_roller_load_work_j"] > 0.0, res
     assert res["path2_qs_amg_coarse_relax_type"] == 18, res
     assert res["path2_qs_hot_loop_h2d_bytes"] == 0, res
     assert res["path2_qs_hot_loop_d2h_bytes"] == 0, res

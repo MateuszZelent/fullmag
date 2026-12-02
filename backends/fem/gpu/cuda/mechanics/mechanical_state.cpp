@@ -4476,6 +4476,7 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
     // (a) 2 disconnected free bodies -> 12 RBMs (> 96 DOFs so true multi-level AMG migrates to GPU!)
     int p2_2body_rbm = 0, p2_1body_rbm = 0, p2_roller_rbm = 0, path2_relax = 0;
     double p2_2body_parity = 0.0, p2_2body_orth = 0.0, p2_roller_leak = 0.0;
+    double roller_load_work = 0.0;
     double measured_residual = 0.0, independent_residual = 0.0;
     bool rejects_unbalanced_direct = false, rejects_unbalanced_amg = false;
     uint64_t p2_h2d = 0, p2_d2h = 0, p2_sync = 0;
@@ -4639,7 +4640,19 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
         build_union_csr_from_mfem(ops.mass_matrix(), ops.damping_matrix(), ops.stiffness_matrix(), nullptr, &rQ, r_lower, r_full);
         const int n = ops.n_vdofs();
         std::vector<double> h_b_lab(static_cast<size_t>(n), 0.0);
-        for (int i = 0; i < n; ++i) h_b_lab[static_cast<size_t>(i)] = std::sin(0.31 * (i + 1)) * 1.0e-7;
+        // A collinear force pair has zero resultant and moment about any origin.
+        mfem::Array<int> vertices, a_dofs, b_dofs;
+        ms.submesh->GetElementVertices(0, vertices);
+        const double *a = ms.submesh->GetVertex(vertices[0]);
+        const double *b = ms.submesh->GetVertex(vertices[1]);
+        const double length = std::hypot(b[0]-a[0], b[1]-a[1], b[2]-a[2]);
+        ops.u_fespace().GetVertexDofs(vertices[0], a_dofs);
+        ops.u_fespace().GetVertexDofs(vertices[1], b_dofs);
+        for (int c = 0; c < 3; ++c) {
+            const double force = 1.0e-7 * (b[c] - a[c]) / length;
+            h_b_lab[ops.u_fespace().DofToVDof(a_dofs[0], c)] = -force;
+            h_b_lab[ops.u_fespace().DofToVDof(b_dofs[0], c)] = force;
+        }
         double *d_bl = nullptr, *d_br = nullptr, *d_xr = nullptr, *d_xl = nullptr, *d_Q = nullptr;
         gpu_upload_vector(h_b_lab, &d_bl, "bl", error);
         gpu_upload_vector(rQ, &d_Q, "rQ", error);
@@ -4666,7 +4679,13 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
 
         double u_norm = 0.0;
         for (double v : h_xl) u_norm += v * v;
-        u_norm = std::max(std::sqrt(u_norm), 1.0e-30);
+        u_norm = std::sqrt(u_norm);
+        roller_load_work = std::inner_product(h_xl.begin(), h_xl.end(), h_b_lab.begin(), 0.0);
+        if (!(u_norm > 0.0) || !(roller_load_work > 0.0) || !std::isfinite(roller_load_work)) {
+            error = "Oblique-roller probe expected positive elastic work from the balanced force pair";
+            cudaStreamDestroy(stream);
+            return false;
+        }
         p2_roller_leak = 0.0;
         for (int sd = 0; sd < ops.n_scalar_dofs(); ++sd) {
             if (r_ess[static_cast<size_t>(3 * sd + 0)] != 0u) {
@@ -4708,6 +4727,7 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
        << ",\"path2_qs_1body_rbm_count\":" << p2_1body_rbm
        << ",\"path2_qs_roller_rbm_count\":" << p2_roller_rbm
        << ",\"path2_qs_roller_normal_leak\":" << p2_roller_leak
+       << ",\"path2_qs_roller_load_work_j\":" << roller_load_work
        << ",\"path2_qs_amg_coarse_relax_type\":" << path2_relax
        << ",\"path2_qs_hot_loop_h2d_bytes\":" << p2_h2d
        << ",\"path2_qs_hot_loop_d2h_bytes\":" << p2_d2h
