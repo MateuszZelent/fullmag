@@ -219,7 +219,10 @@ struct CoupledMagnonPolaronPencil {
     // Mapping between reduced/free DOFs and full nodal DOFs for mode export & drive assembly.
     std::vector<int> full_fm_node_to_reduced;  // [n_parent_nodes] -> reduced FM node or -1
     std::vector<int> full_u_dof_to_free;       // [n_mech_vdofs] -> free u index or -1
-    std::vector<int> free_u_dof_to_full;       // [n_u] -> full mech vdof
+    Complex displacement_envelope_at(const std::vector<Complex> &reduced, size_t full_dof) const {
+        const int index = full_u_dof_to_free[full_dof];
+        return index >= 0 ? reduced[static_cast<size_t>(index)] : Complex{};
+    }
     std::vector<NodalTangentFrame> tangent_frames; // [n_parent_nodes]
     double fm_volume_m3 = 0.0;
     double ms_ref_a_m = 140.0e3;
@@ -425,7 +428,6 @@ struct Waveguide2p5DTemplate {
     ComplexCsrMatrix D_qq;
     ComplexCsrMatrix M_G_qq;
     std::vector<int> full_u_dof_to_free;
-    std::vector<int> free_u_dof_to_full;
     std::vector<NodalTangentFrame> tangent_frames;
 
     /// Materialize the congruently-scaled CoupledMagnonPolaronPencil at wavenumber k_z [rad/m].

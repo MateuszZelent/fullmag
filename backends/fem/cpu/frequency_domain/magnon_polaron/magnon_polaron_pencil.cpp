@@ -1105,12 +1105,9 @@ UnscaledDrivenResponsePoint unscale_and_certify_driven_point(
     }
 
     // Scatter free mechanical DOFs back to full mechanical vector space
-    pt.u_full.assign(pencil.full_u_dof_to_free.size(), {0.0, 0.0});
-    for (int f = 0; f < pencil.n_u && f < static_cast<int>(pencil.free_u_dof_to_full.size()); ++f) {
-        const int full_idx = pencil.free_u_dof_to_full[static_cast<size_t>(f)];
-        if (full_idx >= 0 && full_idx < static_cast<int>(pt.u_full.size())) {
-            pt.u_full[static_cast<size_t>(full_idx)] = pt.u[static_cast<size_t>(f)];
-        }
+    pt.u_full.resize(pencil.full_u_dof_to_free.size());
+    for (size_t full = 0; full < pt.u_full.size(); ++full) {
+        pt.u_full[full] = pencil.displacement_envelope_at(pt.u, full);
     }
 
     constexpr double eps_min = 1.0e-30;
@@ -1442,7 +1439,6 @@ bool assemble_coupled_magnon_polaron_3d(
     std::vector<std::array<int, 3>> pcls_to_u_free(
         static_cast<size_t>(n_parent_periodic), {-1, -1, -1});
     out_pencil.full_u_dof_to_free.assign(static_cast<size_t>(n_mech_vdofs), -1);
-    out_pencil.free_u_dof_to_full.clear();
     int n_u_free = 0;
     for (uint32_t mv = 0; mv < n_mech_nodes; ++mv) {
         const uint32_t pv = mech_space.mech_vertex_to_parent[mv];
@@ -1456,7 +1452,6 @@ bool assemble_coupled_magnon_polaron_3d(
             if (fd < 0) {
                 fd = n_u_free++;
                 pcls_to_u_free[static_cast<size_t>(pcls)][static_cast<size_t>(c)] = fd;
-                out_pencil.free_u_dof_to_full.push_back(full_d);
             }
             out_pencil.full_u_dof_to_free[static_cast<size_t>(full_d)] = fd;
         }
@@ -2436,7 +2431,6 @@ bool assemble_waveguide_2p5d_template(
     }
     std::vector<std::array<int, 3>> pcls_to_u(static_cast<size_t>(n_pcls), {-1, -1, -1});
     out_template.full_u_dof_to_free.assign(static_cast<size_t>(n_vdofs), -1);
-    out_template.free_u_dof_to_full.clear();
     int n_u_free = 0;
     for (int v = 0; v < n_verts; ++v) {
         const int pc = v_to_pcls[static_cast<size_t>(v)];
@@ -2446,7 +2440,6 @@ bool assemble_waveguide_2p5d_template(
             if (fd < 0) {
                 fd = n_u_free++;
                 pcls_to_u[static_cast<size_t>(pc)][static_cast<size_t>(c)] = fd;
-                out_template.free_u_dof_to_full.push_back(3 * v + c);
             }
             out_template.full_u_dof_to_free[static_cast<size_t>(3 * v + c)] = fd;
         }
@@ -2801,7 +2794,6 @@ CoupledMagnonPolaronPencil Waveguide2p5DTemplate::materialize_at_kz(
     p.ms_ref_a_m = ms_ref_a_m;
     p.rho_ref_kg_m3 = rho_ref_kg_m3;
     p.full_u_dof_to_free = full_u_dof_to_free;
-    p.free_u_dof_to_full = free_u_dof_to_full;
     p.tangent_frames = tangent_frames;
 
     const double kz = k_z_rad_per_m;

@@ -676,14 +676,19 @@ void eval_demag_1d_kernel_block(
     Complex I_odd((n > 0 ? +1.0 : (n < 0 ? -1.0 : 0.0)) * i0, 0.0);
 
     if (periodic_z) {
-        const double qLz = q * static_cast<double>(nz) * dz;
-        const double kzLz = kz * static_cast<double>(nz) * dz;
-        const Complex r_plus = std::exp(Complex(-qLz, -kzLz));
-        const Complex r_minus = std::exp(Complex(-qLz, +kzLz));
+        const double qLz = x * nz;
+        const double angle = std::remainder(kz * (static_cast<double>(nz) * dz), kTwoPi);
+        const double decay = std::exp(-qLz);
+        const Complex phase(std::cos(angle), -std::sin(angle));
+        const double sin_half = std::sin(0.5 * angle);
+        const Complex denominator(-std::expm1(-qLz) + 2.0 * decay * sin_half * sin_half,
+                                  -decay * phase.imag());
+        const Complex images = phase / denominator;
         const double one_m_e = -std::expm1(-x);
-        const double pref = 0.5 * (one_m_e * one_m_e) / x;
-        const Complex S_minus = pref * std::exp(static_cast<double>(n + 1) * x) * (r_plus / (Complex(1.0, 0.0) - r_plus));
-        const Complex S_plus = pref * std::exp(static_cast<double>(-(n - 1)) * x) * (r_minus / (Complex(1.0, 0.0) - r_minus));
+        const double pref = 0.5 * one_m_e * one_m_e / x;
+        // Both combined exponents are nonpositive for |n| <= nz-1, including the seam.
+        const Complex S_minus = pref * std::exp((static_cast<double>(n) + 1.0 - nz) * x) * images;
+        const Complex S_plus = pref * std::exp((1.0 - static_cast<double>(n) - nz) * x) * std::conj(images);
         I_even += S_plus + S_minus;
         I_odd += S_plus - S_minus;
     }
@@ -2784,6 +2789,23 @@ bool run_probe_pma_goldstone_and_demag(bool use_gpu, std::string &out_json, std:
     double herr1 = 0.0, herr2 = 0.0;
     const double nzz_01 = eval_thin_film_nzz(0.1, herr1);
     const double nzz_10 = eval_thin_film_nzz(1.0, herr2);
+    // At q*dz=3 the open separation is 255 layers, but the nearest periodic image is adjacent.
+    double seam_error = 0.0;
+    for (double phase : {0.0, 0.75, -0.75}) {
+        Complex forward[3][3], reverse[3][3];
+        eval_demag_1d_kernel_block(255, 0, 256, 1.0, true, 3.0, 0.0, phase / 256, forward);
+        eval_demag_1d_kernel_block(0, 255, 256, 1.0, true, 3.0, 0.0, phase / 256, reverse);
+        const Complex image = (std::pow(-std::expm1(-3.0), 2) / 6.0) * std::polar(1.0, -phase);
+        for (const Complex difference : {forward[0][0] - image, reverse[0][0] - std::conj(image),
+                                         forward[0][2] - Complex(0, 1) * image,
+                                         reverse[0][2] - std::conj(forward[2][0])}) {
+            if (!std::isfinite(std::abs(difference))) {
+                err_out = "non-finite periodic demagnetizing tensor at the stack seam";
+                return false;
+            }
+            seam_error = std::max(seam_error, std::abs(difference));
+        }
+    }
 
     std::ostringstream oss;
     oss << std::setprecision(16)
@@ -2797,6 +2819,7 @@ bool run_probe_pma_goldstone_and_demag(bool use_gpu, std::string &out_json, std:
         << ",\"helical_goldstone_omega_rad_s\":" << hel_min
         << ",\"helical_fmr_scale_rad_s\":" << hel_max
         << ",\"demag_nzz_qd_0p1\":" << nzz_01
+        << ",\"periodic_demag_seam_error\":" << seam_error
         << ",\"demag_nzz_qd_1p0\":" << nzz_10
         << ",\"demag_hermitian_rel_err\":" << std::max(herr1, herr2)
         << "}";

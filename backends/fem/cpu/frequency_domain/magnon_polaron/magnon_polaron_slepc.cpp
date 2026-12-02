@@ -2964,16 +2964,13 @@ bool execute_coupled_magnon_polaron_api(
                         dst[2u * (2u * pv + 1u) + 1u] = q2.imag();
                     }
                     double *dst_u = dst + 4u * n_parent;
-                    for (int fu = 0; fu < pencil.n_u && fu < static_cast<int>(m.u.size()); ++fu) {
-                        const int full_dof = pencil.free_u_dof_to_full[static_cast<size_t>(fu)];
-                        if (full_dof >= 0 && full_dof < static_cast<int>(3u * n_mech)) {
-                            const size_t mv = static_cast<size_t>(full_dof / 3);
-                            const size_t c = static_cast<size_t>(full_dof % 3);
-                            const size_t pv = static_cast<size_t>(mech_space.mech_vertex_to_parent[mv]);
-                            if (pv < n_parent) {
-                                dst_u[2u * (3u * pv + c) + 0u] = m.u[static_cast<size_t>(fu)].real();
-                                dst_u[2u * (3u * pv + c) + 1u] = m.u[static_cast<size_t>(fu)].imag();
-                            }
+                    for (size_t mv = 0; mv < n_mech; ++mv) {
+                        const size_t pv = mech_space.mech_vertex_to_parent[mv];
+                        for (size_t component = 0; component < 3; ++component) {
+                            const Complex u = pencil.displacement_envelope_at(m.u, 3 * mv + component);
+                            const size_t offset = 2 * (3 * pv + component);
+                            dst_u[offset] = u.real();
+                            dst_u[offset + 1] = u.imag();
                         }
                     }
                 }
@@ -3283,6 +3280,26 @@ bool probe_fix_round1_audit_checks(std::string &out_json, std::string &error) {
             box, space, {yig}, bcs, m0_soa.data(), u0_zero.data(), p3opts, p3_ok, error)) {
         return false;
     }
+    bool seam_roundtrip = true;
+    for (double kx : {0.0, 0.5 / L}) {
+        auto seam_opts = p3opts;
+        seam_opts.k_rad_per_m = {kx, 0.0, 0.0};
+        CoupledMagnonPolaronPencil seam;
+        if (!assemble_coupled_magnon_polaron_3d(
+                box, space, {yig}, bcs, m0_soa.data(), u0_zero.data(), seam_opts, seam, error)) return false;
+        // A complex constant periodic envelope exercises both components on every seam copy.
+        std::vector<Complex> q(seam.n_q), phi(seam.n_phi), u(seam.n_u, Complex(1.0, -0.5));
+        std::vector<Complex> f_q(seam.n_q), f_u(seam.n_u);
+        const auto point = unscale_and_certify_driven_point(seam, omega_star, q, phi, u, f_q, f_u);
+        int free_copies = 0;
+        for (size_t full = 0; full < point.u_full.size(); ++full) {
+            const bool free = seam.full_u_dof_to_free[full] >= 0;
+            const Complex expected = free ? seam.scales.u_ref_m * Complex(1.0, -0.5) : Complex{};
+            seam_roundtrip = seam_roundtrip && point.u_full[full] == expected;
+            free_copies += free;
+        }
+        seam_roundtrip = seam_roundtrip && free_copies > seam.n_u;
+    }
     MagnonPolaronEigenOptions p3eopts{};
     p3eopts.requested_mode_count = 1;
     p3eopts.target_omega_rad_s = std::min(0.01 * p3_ok.scales.omega_ref_rad_s, kTwoPi * 1.0e6);
@@ -3316,6 +3333,7 @@ bool probe_fix_round1_audit_checks(std::string &out_json, std::string &error) {
         << "\"nb3_sphere_mode0_freq_hz\":" << seres.modes[0].frequency_hz << ","
         << "\"nb3_sphere_mode0_res\":" << seres.modes[0].max_block_residual << ","
         << "\"nb3_sphere_unmatched_rejected_fail_closed\":" << (sphere_nomatch_rejected ? "true" : "false") << ","
+        << "\"periodic_displacement_envelope_roundtrip\":" << (seam_roundtrip ? "true" : "false") << ","
         << "\"nb3_periodic3d_outer_facets\":" << p3_ok.assembled_airbox_outer_facets << ","
         << "\"nb3_periodic3d_gauge_pin_applied\":" << (p3_ok.phi_gauge_pin_applied ? "true" : "false") << ","
         << "\"nb3_periodic3d_mode0_freq_hz\":" << p3res.modes[0].frequency_hz << ","

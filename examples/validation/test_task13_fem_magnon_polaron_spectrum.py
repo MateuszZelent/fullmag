@@ -1037,6 +1037,7 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     #     C3 non-uniform helical curvature & fail-closed guards, I6 multi-k branch_id)!
     fr1 = run_magnon_polaron_probe("fix_round1_audit_checks", mpi_np=1)
     assert fr1["ok"] is True, fr1
+    assert fr1["periodic_displacement_envelope_roundtrip"], fr1
     # C2: corrupting a weak mechanical block by 50% MUST report O(1) eps_u (> 0.1) and FAIL <= 1e-8!
     assert float(fr1["c2_clean_eps_u"]) <= 1.0e-8, fr1
     assert float(fr1["c2_corrupted_weak_block_eps_u"]) > 0.1, (

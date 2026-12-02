@@ -115,6 +115,13 @@ A_{\phi q} & 0 & P
   $N_{\text{aug}} = 2N_{\text{FM}} + N_\phi + 3N_{\text{mech}}$ while preserving exact Hermiticity
   (after scaling row $\phi$ by $-\mu_0$) in the lossless limit $\alpha = 0, D_{uu} = 0$.
 
+The FEM nodal field stored by the native ABI is the periodic complex displacement envelope.
+Every member of a periodic equivalence class receives the same reduced amplitude. The physical
+Bloch phasor at node $x$ is the envelope multiplied by $\exp(-i k\cdot x)$.
+For the periodic FDM demagnetizing image sum, combine the numerator decay across the stack
+with the layer-separation exponent before exponentiation. The nearest image on the opposite
+side of a thick periodic stack has a finite contribution even when $\exp(-qL_z)$ underflows.
+
 ### 2.3 Mandatory diagonal congruence scaling ($S_L^{\mathsf{T}}, S$)
 
 In raw SI units at GHz frequencies, $\|K_{uu}\| / \|M_{uu}\| \sim \omega^2 \approx 10^{21}\,\mathrm{s^{-2}}$

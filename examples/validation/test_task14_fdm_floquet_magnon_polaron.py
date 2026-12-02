@@ -359,6 +359,7 @@ def test_1_pma_goldstone_krot_ablation_and_thin_film_demag() -> None:
         assert pr["ok"] is True, pr
         # Local (q1, omega_xz) rotational Hessian Goldstone eigenvalue == 0 to machine precision
         assert abs(float(pr["pma_rot_hessian_eig_zero"])) < 1.0e-12 * float(pr["pma_rot_hessian_eig_optical"]), pr
+        assert 0.0 <= float(pr["periodic_demag_seam_error"]) < 1e-13, pr
         # Full PMA film Goldstone mode at k->0 with K_uu^rot enabled vs disabled
         assert float(pr["pma_with_krot_max_abs_imag_rad_s"]) < 1.0e-1, pr
         # 3-point (k^2, k^4) Richardson extrapolation to k->0 vanishes to < 1e-8 of PMA FMR (~5e12 rad/s)
