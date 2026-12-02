@@ -545,6 +545,7 @@ def run_self_check(
     precision_code: int,
     integrator_heun: int,
     stats_none: int,
+    stats_full: int,
     exch_harmonic: int,
     obs_h_demag: int,
     parity_ref: dict[str, Any],
@@ -655,7 +656,7 @@ def run_self_check(
         dz=dz,
         precision_code=precision_code,
         integrator_heun=integrator_heun,
-        stats_none=stats_none,
+        stats_none=stats_full,
         exch_harmonic=exch_harmonic,
         m0=m2,
         spectra=spec2,
@@ -877,6 +878,7 @@ def run_benchmark(
         "double": enum_value(text, "FULLMAG_FDM_PRECISION_DOUBLE"),
     }
     integrator_heun = enum_value(text, "FULLMAG_FDM_INTEGRATOR_HEUN")
+    stats_full = enum_value(text, "FULLMAG_FDM_STATS_FULL")
     stats_none = enum_value(text, "FULLMAG_FDM_STATS_NONE")
     exch_harmonic = enum_value(text, "FULLMAG_FDM_EXCHANGE_PAIR_HARMONIC_MEAN")
     obs_h_demag = enum_value(text, "FULLMAG_FDM_OBSERVABLE_H_DEMAG")
@@ -939,6 +941,7 @@ def run_benchmark(
         precision_code=prec_enum[precision],
         integrator_heun=integrator_heun,
         stats_none=stats_none,
+        stats_full=stats_full,
         exch_harmonic=exch_harmonic,
         obs_h_demag=obs_h_demag,
         parity_ref=parity_ref,
