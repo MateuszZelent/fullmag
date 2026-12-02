@@ -917,7 +917,7 @@ void test_mechanical_subcycles_preserve_rk_endpoints() {
 int main() {
     if (!fullmag_fdm_is_available()) {
         std::puts("SKIP: CUDA device unavailable");
-        return 0;
+        return 77;
     }
     test_stats_none_mask_is_zero();
     test_mechanical_subcycles_preserve_rk_endpoints();

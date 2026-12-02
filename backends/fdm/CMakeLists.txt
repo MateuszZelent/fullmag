@@ -1082,6 +1082,7 @@ if(FULLMAG_ENABLE_CUDA)
         FULLMAG_HAS_CUDA=1)
     add_test(NAME fdm_p0_audit_regression_cuda_runtime
         COMMAND fdm_p0_audit_regression_cuda_runtime)
+    set_tests_properties(fdm_p0_audit_regression_cuda_runtime PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(local_pipeline_fusion_cuda_contract
         tests/local_pipeline_fusion_cuda_contract.cu)
