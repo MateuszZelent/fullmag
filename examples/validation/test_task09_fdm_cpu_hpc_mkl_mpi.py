@@ -1488,7 +1488,14 @@ def test_thermal_kelvin_voigt_hpc_capability() -> None:
         expect_substring="fdm_native_kelvin_voigt_thermal_noise_unsupported")
 
 
+def test_weak_rigid_curvature_cpu() -> None:
+    from test_task07_fdm_cpu_reference import check_weak_rigid_curvature
+
+    check_weak_rigid_curvature("cpu", run_problem_direct, {"FULLMAG_FDM_EXECUTION": "fdm_cpu_native_hpc"})
+
+
 def main() -> None:
+    test_weak_rigid_curvature_cpu()
     test_thermal_kelvin_voigt_hpc_capability()
     test_group0_c_abi_cpu_hpc_lifecycle()
     test_group1_mkl_pardiso_parity_maps_provenance_p01()

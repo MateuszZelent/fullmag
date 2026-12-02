@@ -158,7 +158,7 @@
       "id": "source-fdm-quasistatic-rbm",
       "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/quasistatic.rs",
       "symbol": "solve_quasistatic_equilibrium",
-      "responsibility": "Multi-component quasistatic PCG solver with exact per-component RBM nullspace projection, 3-2-1 pinning, and Fredholm compatibility check (FDM CPU)."
+      "responsibility": "Per-component geometric rigid modes, spin-dependent condensed curvature, quasistatic PCG, 3-2-1 gauge pins, and Fredholm compatibility (FDM CPU reference)."
     },
     {
       "id": "source-fdm-pml-drives-fdt",
@@ -218,7 +218,7 @@
       "id": "source-fdm-gpu-cudss",
       "path": "backends/fdm/gpu/cuda/elastodynamics/elastic_cudss_solver.cu",
       "symbol": "elasto_cudss_solve",
-      "responsibility": "FdmElasticCudssSolver (CUDSS_MTYPE_SPD, CUDSS_MVIEW_LOWER) with multi-component RBM nullspace projection, 3-2-1 pinning, Morton Z-order, and fail-closed VRAM budget guard (FDM GPU)."
+      "responsibility": "FdmElasticCudssSolver (CUDSS_MTYPE_SPD, CUDSS_MVIEW_LOWER) with spin-dependent rigid curvature, per-component Fredholm projection, 3-2-1 pinning, Morton Z-order, and fail-closed VRAM budget guard (FDM GPU)."
     },
     {
       "id": "source-fdm-gpu-gmg-spectral",
@@ -272,7 +272,7 @@
       "id": "source-fdm-cpu-hpc-mkl-pardiso",
       "path": "backends/fdm/cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp",
       "symbol": "MklPardisoElasticSolver",
-      "responsibility": "Intel oneMKL PARDISO (Fullmag::MklGnuThread, GNU libgomp.so only) sparse direct solver supporting SPD mtype=2 (iparm[23]=1, iparm[24]=2), symmetric indefinite mtype=-2/6/-4, complex general mtype=13 (iparm[23]=10), NVMe OOC iparm[59]=2 (iparm[23]=iparm[24]=0), multi-component 3-2-1 RBM pinning, and live /proc/self/maps hygiene verification (FDM CPU HPC)."
+      "responsibility": "Intel oneMKL PARDISO (Fullmag::MklGnuThread, GNU libgomp.so only) sparse direct solver supporting SPD mtype=2 (iparm[23]=1, iparm[24]=2), symmetric indefinite mtype=-2/6/-4, complex general mtype=13 (iparm[23]=10), NVMe OOC iparm[59]=2 (iparm[23]=iparm[24]=0), component-local rotational curvature, 3-2-1 RBM pinning, and live /proc/self/maps hygiene verification (FDM CPU HPC)."
     },
     {
       "id": "source-fdm-cpu-hpc-mpi-halo",

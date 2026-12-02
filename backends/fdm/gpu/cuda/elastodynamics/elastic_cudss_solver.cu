@@ -325,18 +325,20 @@ constexpr uint32_t kRbmThreads = 256;
 // Independent tiles keep a large single body parallel and confine each reduction to its component.
 __global__ void rbm_dots_kernel(const RbmComponentBasis *components, const RbmTile *tiles,
     const uint32_t *dofs, const double *basis, const double *vec,
-    uint32_t total_modes, bool include_norm, double *out)
+    uint32_t total_modes, bool include_norm, double *out, const double *reference)
 {
     __shared__ double sums[kRbmThreads];
     const RbmTile tile = tiles[blockIdx.x];
     const RbmComponentBasis comp = components[tile.component];
     const uint32_t i = tile.first_local_dof + threadIdx.x;
-    const double v = i < comp.n_dofs ? vec[dofs[comp.first_dof + i]] : 0.0;
+    const uint32_t dof = i < comp.n_dofs ? dofs[comp.first_dof + i] : 0;
+    const double base = reference && i < comp.n_dofs ? reference[dof] : 0.0;
+    const double v = i < comp.n_dofs ? vec[dof] - base : 0.0;
     for (uint32_t m = 0; m < comp.n_modes + uint32_t(include_norm); ++m) {
         const bool norm = m == comp.n_modes;
         double term = 0.0;
         if (i < comp.n_dofs) {
-            term = norm ? v * v : v * basis[comp.basis_offset + uint64_t(m) * comp.n_dofs + i];
+            term = norm ? v * v + base * base : v * basis[comp.basis_offset + uint64_t(m) * comp.n_dofs + i];
         }
         sums[threadIdx.x] = term;
         __syncthreads();
@@ -375,14 +377,19 @@ __global__ void rbm_column_kernel(const RbmComponentBasis *components, const Rbm
 }
 
 __global__ void rbm_gram_column_kernel(const RbmComponentBasis *components, uint32_t count,
-    const double *dots, uint32_t k, double *gram)
+    const double *dots, uint32_t total_modes, uint32_t k, double *gram)
 {
     const uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
     if (s >= count) return;
     const auto c = components[s];
+    double &scale = gram[size_t(count) * 36 + s];
+    if (k == 0) scale = 0.0;
     if (k >= c.n_modes) return;
+    const double column_norm = sqrt(dots[total_modes + s]);
+    if (!isfinite(column_norm)) scale = column_norm;
+    else if (isfinite(scale)) scale = fmax(scale, column_norm);
     for (uint32_t j = 0; j < c.n_modes; ++j)
-        gram[size_t(s)*36 + 6*j+k] = dots[c.first_mode+j] / c.stiffness_scale;
+        gram[size_t(s)*36 + 6*j+k] = dots[c.first_mode+j];
 }
 
 __global__ void rbm_classify_curvature_kernel(const RbmComponentBasis *components, uint32_t count,
@@ -394,17 +401,23 @@ __global__ void rbm_classify_curvature_kernel(const RbmComponentBasis *component
     const int n = int(c.n_modes);
     double g[6][6]{}, values[6]{}, axes[6][6]{};
     const size_t start = size_t(s) * 36;
-    for (int j = 0; j < n; ++j) for (int k = 0; k < n; ++k)
-        g[j][k] = 0.5 * (gram[start+6*j+k] + gram[start+6*k+j]);
+    const double scale = gram[size_t(count) * 36 + s];
+    const double tol = 128.0 * n * 2.2204460492503131e-16;
+    if (!isfinite(scale)) { atomicMax(negative, c.comp_id); return; }
+    for (int j = 0; j < n; ++j) for (int k = 0; k < n; ++k) {
+        const double a = gram[start+6*j+k], b = gram[start+6*k+j];
+        if (!isfinite(a) || !isfinite(b)) { atomicMax(negative, c.comp_id); return; }
+        g[j][k] = scale > 0.0 ? 0.5 * (a / scale + b / scale) : 0.0;
+    }
     symmetric_eigen_6x6(g, n, values, axes);
     for (int k = 0; k < n; ++k)
-        if (!isfinite(values[k]) || values[k] < -1e-9) atomicMax(negative, c.comp_id);
+        if (!isfinite(values[k]) || values[k] < -tol) atomicMax(negative, c.comp_id);
     for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) {
         double p = 0.0, inv = 0.0;
         for (int k = 0; k < n; ++k) {
             const double ij = axes[i][k] * axes[j][k];
-            if (fabs(values[k]) <= 1e-9) p += ij;
-            if (values[k] > 1e-9) inv += ij / (values[k] * c.stiffness_scale);
+            if (fabs(values[k]) <= tol) p += ij;
+            if (values[k] > tol) inv += ij / (values[k] * scale);
         }
         null_projector[start + 6*i + j] = p;
         stiff_inverse[start + 6*i + j] = inv;
@@ -767,19 +780,8 @@ bool elasto_rbm_build(Context &ctx) {
         const uint32_t nc = static_cast<uint32_t>(cnt);
         const uint32_t nm = static_cast<uint32_t>(modes.size());
         const uint32_t c = static_cast<uint32_t>(components.size());
-        double modulus = 0.0;
-        for (uint32_t d : indices_s) {
-            const uint8_t axis = ws->h_dof_axis[d];
-            const auto &faces = axis == 0 ? ws->h_faces_x : (axis == 1 ? ws->h_faces_y : ws->h_faces_z);
-            const auto &face = faces[ws->h_dof_face_idx[d]];
-            for (int cell : {face.c_minus, face.c_plus}) if (cell >= 0) {
-                const auto &mat = ws->h_materials[ws->h_material_id_mask[cell]];
-                for (int j = 0; j < 6; ++j) modulus = std::max(modulus, mat.c_voigt[j][j]);
-            }
-        }
-        const double stiffness_scale = std::max(modulus * ws->vc / (h_min*h_min), 1e-300);
         components.push_back({comp, static_cast<uint32_t>(indices.size()), nc,
-                              rbm.total_modes, nm, static_cast<uint64_t>(packed.size()), stiffness_scale});
+                              rbm.total_modes, nm, static_cast<uint64_t>(packed.size())});
         rbm.total_modes += nm;
         indices.insert(indices.end(), indices_s.begin(), indices_s.end());
         for (size_t j = 0; j < cnt; j += kRbmThreads) {
@@ -821,7 +823,7 @@ bool elasto_rbm_build(Context &ctx) {
         const size_t small_bytes = components.size() * 36 * sizeof(double);
         if (!alloc(&rbm.d_mode, size_t(ws->n_dof) * sizeof(double)) ||
             !alloc(&rbm.d_action, size_t(ws->n_dof) * sizeof(double)) ||
-            !alloc(&rbm.d_gram, small_bytes) || !alloc(&rbm.d_null_projector, small_bytes) ||
+            !alloc(&rbm.d_gram, small_bytes + components.size() * sizeof(double)) || !alloc(&rbm.d_null_projector, small_bytes) ||
             !alloc(&rbm.d_stiff_inverse, small_bytes) || !alloc(&rbm.d_negative_curvature, sizeof(int))) return false;
         const auto err = cudaMemset(rbm.d_mode, 0, size_t(ws->n_dof) * sizeof(double));
         if (err != cudaSuccess) { set_cudss_cuda_error(ctx, "rbm.mode", err); return false; }
@@ -849,13 +851,14 @@ void elasto_rbm_free(Context &ctx) {
     r = DeviceRbmNullspace{};
 }
 
-static bool rbm_dots(Context &ctx, const double *vec, bool include_norm, cudaStream_t stream) {
+static bool rbm_dots(Context &ctx, const double *vec, bool include_norm, cudaStream_t stream,
+                     const double *reference = nullptr) {
     auto &r = ctx.elasto_ws->rbm;
     const size_t count = size_t(r.total_modes) + (include_norm ? r.n_components : 0u);
     auto err = cudaMemsetAsync(r.d_dots, 0, count * sizeof(double), stream);
     if (err == cudaSuccess) {
         rbm_dots_kernel<<<r.n_tiles, kRbmThreads, 0, stream>>>(r.d_components, r.d_tiles,
-            r.d_dofs, r.d_basis, vec, r.total_modes, include_norm, r.d_dots);
+            r.d_dofs, r.d_basis, vec, r.total_modes, include_norm, r.d_dots, reference);
         err = cudaGetLastError();
     }
     if (err != cudaSuccess) set_cudss_cuda_error(ctx, "rbm.dots", err);
@@ -871,9 +874,13 @@ bool elasto_rbm_update_curvature(Context &ctx, cudaStream_t stream) {
     for (uint32_t k = 0; k < 6; ++k) {
         rbm_column_kernel<<<r.n_tiles,kRbmThreads,0,stream>>>(r.d_components, r.d_tiles,
             r.d_dofs, r.d_basis, k, r.d_mode);
-        if (!elasto_apply_stiffness_matvec(ctx, r.d_mode, r.d_action, stream) ||
-            !rbm_dots(ctx, r.d_action, false, stream)) return false;
-        rbm_gram_column_kernel<<<blocks,128,0,stream>>>(r.d_components, r.n_components, r.d_dots, k, r.d_gram);
+        // The input is consumed by the scatter before the final gather on this stream,
+        // so the active action can replace its column. No third DOF buffer is needed.
+        if (!elasto_apply_stiffness_matvec_ex(ctx, r.d_mode, r.d_action, 0.0, stream, false) ||
+            !elasto_apply_stiffness_matvec(ctx, r.d_mode, r.d_mode, stream) ||
+            !rbm_dots(ctx, r.d_mode, true, stream, r.d_action)) return false;
+        rbm_gram_column_kernel<<<blocks,128,0,stream>>>(r.d_components, r.n_components, r.d_dots,
+            r.total_modes, k, r.d_gram);
     }
     rbm_classify_curvature_kernel<<<blocks,128,0,stream>>>(r.d_components, r.n_components, r.d_gram,
         r.d_null_projector, r.d_stiff_inverse, r.d_negative_curvature);

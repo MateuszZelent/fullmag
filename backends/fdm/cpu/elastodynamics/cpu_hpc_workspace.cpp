@@ -3194,6 +3194,7 @@ void cpu_hpc_build_rbm_nullspace(CpuHpcWorkspace &ws) {
         double eigs[6]{}, evecs[6][6]{};
         symmetric_eigen_6x6_cpu(g_mat, n_cands, eigs, evecs);
 
+        const size_t first_mode = all_modes.size();
         for (int k = 0; k < n_cands; ++k) {
             if (std::fabs(eigs[k]) <= zero_tol) {
                 std::vector<double> mode(ws.n_dof, 0.0);
@@ -3220,6 +3221,7 @@ void cpu_hpc_build_rbm_nullspace(CpuHpcWorkspace &ws) {
                 }
             }
         }
+        if (all_modes.size() > first_mode) ws.rbm.component_ends.push_back(all_modes.size());
     }
 
     ws.rbm.total_modes = static_cast<uint32_t>(all_modes.size());

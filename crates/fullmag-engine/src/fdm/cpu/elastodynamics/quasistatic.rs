@@ -124,6 +124,72 @@ fn symmetric_eigen_small(mut a: [[f64; 6]; 6], n: usize) -> ([f64; 6], [[f64; 6]
     (eigs, v)
 }
 
+/// On a boundary-compatible rigid basis, the elastic response vanishes analytically.
+/// Subtract its computed action before projecting the condensed magnetic stiffness.
+fn classify_rigid_curvature(
+    grid: &StaggeredVirieuxGrid,
+    basis: &[RbmMode],
+    mag_src: MechanicalMagneticSource<'_>,
+    scratch: &mut ForceEvalScratch,
+    ghost: &mut Vec<f64>,
+    kx: &mut [f64],
+    ky: &mut [f64],
+    kz: &mut [f64],
+) -> Result<Vec<RbmMode>, EngineError> {
+    let n = basis.len();
+    let mut gram = [[0.0; 6]; 6];
+    let (mut bx, mut by, mut bz) = (vec![0.0; kx.len()], vec![0.0; ky.len()], vec![0.0; kz.len()]);
+    let mut scale = 0.0_f64;
+    for (col, q) in basis.iter().enumerate() {
+        apply_linear_stiffness_viscous_action_src(grid, &q.ux, &q.uy, &q.uz, 1.0, 0.0,
+            MechanicalMagneticSource::None, scratch, ghost, &mut bx, &mut by, &mut bz)?;
+        apply_linear_stiffness_viscous_action_src(grid, &q.ux, &q.uy, &q.uz, 1.0, 0.0,
+            mag_src, scratch, ghost, kx, ky, kz)?;
+        for (v, base) in kx.iter_mut().zip(&bx).chain(ky.iter_mut().zip(&by)).chain(kz.iter_mut().zip(&bz)) {
+            *v -= base;
+        }
+        let column_scale = norm3(&bx, &by, &bz).hypot(norm3(kx, ky, kz));
+        if !column_scale.is_finite() {
+            return Err(EngineError::new("non-finite rigid curvature action"));
+        }
+        scale = scale.max(column_scale);
+        for (row, t) in basis.iter().enumerate() {
+            gram[row][col] = dot3(&t.ux, &t.uy, &t.uz, kx, ky, kz);
+        }
+    }
+    if scale == 0.0 { return Ok(basis.to_vec()); }
+    for i in 0..n {
+        for j in i..n {
+            let value = 0.5 * (gram[i][j] / scale + gram[j][i] / scale);
+            gram[i][j] = value;
+            gram[j][i] = value;
+        }
+    }
+    let (eigs, axes) = symmetric_eigen_small(gram, n);
+    let tol = 128.0 * n as f64 * f64::EPSILON;
+    let mut null = Vec::new();
+    for (k, &ev) in eigs[..n].iter().enumerate() {
+        if !ev.is_finite() || ev < -tol {
+            return Err(EngineError::new(format!(
+                "quasistatic rotational instability on component {}: rigid curvature {:.3e} N/m",
+                basis[0].component_id, ev * scale)));
+        }
+        if ev.abs() <= tol {
+            let mut mode = RbmMode { component_id: basis[0].component_id,
+                ux: vec![0.0; kx.len()], uy: vec![0.0; ky.len()], uz: vec![0.0; kz.len()] };
+            for (j, q) in basis.iter().enumerate() {
+                let w = axes[j][k];
+                for (v, x) in mode.ux.iter_mut().zip(&q.ux).chain(mode.uy.iter_mut().zip(&q.uy))
+                    .chain(mode.uz.iter_mut().zip(&q.uz)) {
+                    *v += w * x;
+                }
+            }
+            null.push(mode);
+        }
+    }
+    Ok(null)
+}
+
 /// Discover the exact orthonormal per-component RBM nullspace basis `Q_rbm` of
 /// `K_stat = K_FDM + K_rot(m)` and validate positive semi-definiteness (detecting
 /// hard-axis Melcher rotational instability in strict mode, `03:796`).
@@ -151,7 +217,7 @@ pub fn build_rbm_nullspace_src(
     let nfz = grid.n_fz;
     let is_ps2d = grid.layout == FdmMechanicalLayoutIR::PlaneStress2D;
 
-    // Characteristic stiffness scale for nullspace eigenvalue tolerance.
+    // Identify only geometric constraints with the elastic, spin-independent stiffness.
     let c_max = grid
         .materials
         .iter()
@@ -159,8 +225,7 @@ pub fn build_rbm_nullspace_src(
         .fold(1.0_f64, f64::max);
     let h_min = grid.cell_m[0].min(grid.cell_m[1]).min(grid.cell_m[2]).max(1.0e-30);
     let k_scale = c_max * grid.vc / (h_min * h_min);
-    let zero_eig_tol = 1.0e-9 * k_scale;
-    let neg_eig_tol = -zero_eig_tol;
+    let geometric_tol = 1.0e-9;
 
     // Map each face to its connected component (usize::MAX if air or Dirichlet).
     let face_comp = |info: &super::staggered_grid::FaceDofInfo| free_face_component(grid, info);
@@ -318,7 +383,9 @@ pub fn build_rbm_nullspace_src(
             continue;
         }
 
-        // Compute exact Rayleigh matrix G_{ab} = b_a^T (K_FDM + K_rot) b_b.
+        // Some trial rotations intersect constraints or wrap across a periodic seam.
+        // Discover the geometrically admissible subspace before applying lattice rotation.
+        let first = modes.len();
         let mut g_mat = [[0.0_f64; 6]; 6];
         for b in 0..m_dim {
             apply_linear_stiffness_viscous_action_src(
@@ -328,7 +395,7 @@ pub fn build_rbm_nullspace_src(
                 &basis[b].2,
                 1.0,
                 0.0,
-                mag_src,
+                MechanicalMagneticSource::None,
                 scratch,
                 &mut ghost_tmp,
                 &mut kx,
@@ -337,22 +404,17 @@ pub fn build_rbm_nullspace_src(
             )?;
             for a in 0..=b {
                 let val = dot3(&basis[a].0, &basis[a].1, &basis[a].2, &kx, &ky, &kz);
-                g_mat[a][b] = val;
-                g_mat[b][a] = val;
+                g_mat[a][b] = val / k_scale;
+                g_mat[b][a] = val / k_scale;
             }
         }
 
         let (eigs, evecs) = symmetric_eigen_small(g_mat, m_dim);
         for k in 0..m_dim {
-            if eigs[k] < neg_eig_tol {
-                return Err(EngineError::new(format!(
-                    "quasistatic rotational instability on free component {comp}: \
-                     K_FDM + K_rot has negative rigid-body eigenvalue {:.3e} (scale {:.3e}); \
-                     constrain rotations with a Dirichlet BC or switch to elastodynamics",
-                    eigs[k], k_scale
-                )));
+            if !eigs[k].is_finite() || eigs[k] < -geometric_tol {
+                return Err(EngineError::new(format!("invalid elastic rigid-mode stiffness on component {comp}")));
             }
-            if eigs[k].abs() <= zero_eig_tol {
+            if eigs[k].abs() <= geometric_tol {
                 // Combine basis vectors using eigenvector column `k`.
                 let mut mx = vec![0.0_f64; nfx];
                 let mut my = vec![0.0_f64; nfy];
@@ -392,6 +454,11 @@ pub fn build_rbm_nullspace_src(
                     });
                 }
             }
+        }
+        if grid.include_lattice_rotation && mag_src.is_some() && modes.len() > first {
+            let geometric = modes.split_off(first);
+            modes.extend(classify_rigid_curvature(grid, &geometric, mag_src, scratch,
+                &mut ghost_tmp, &mut kx, &mut ky, &mut kz)?);
         }
     }
 

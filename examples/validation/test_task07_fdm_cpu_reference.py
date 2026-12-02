@@ -1192,7 +1192,46 @@ def test_free_bilayer_rejects_net_quasistatic_traction() -> None:
     assert rc != 0 and "quasistatic_unbalanced_external_load_on_free_component" in diagnostic, diagnostic
 
 
+def check_weak_rigid_curvature(device, run_problem, extra_env=None):
+    """The stationary magnetic spin can still be mechanically unstable to a lattice rotation."""
+    for ku, direction, stable in [(0., (0., 0., 1.), True),
+                                  (1e-3, (0., 0., 1.), True),
+                                  (1e-3, (1., 0., 0.), False)]:
+        fm.reset()
+        study = fm.study("weak_rigid_curvature")
+        study.engine("fdm")
+        study.device(device, precision="double")
+        study.mode("strict")
+        h = 1e-8
+        study.cell(h, h, h)
+        cube = study.geometry(fm.Box(4*h, 4*h, 4*h), name="cube", object_id="cube")
+        cube.Ms, cube.Aex, cube.alpha = 8e5, 1.3e-11, 0.05
+        cube.Ku1, cube.anisU = ku, (0., 0., 1.)
+        cube.m = fm.texture.uniform(*direction)
+        cube.elasticity = fm.Elasticity(symmetry="cubic", C11=200e9, C12=100e9, C44=50e9, rho=7800.)
+        cube.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0., B2=0.,
+            include_rotation=True, anisotropy_reference="clamped")
+        study.exchange()
+        study.disable_demag()
+        # Align the one-tesla laboratory field with m. Both magnetic torques vanish;
+        # Zeeman energy has no mechanical curvature for a rotation of the lattice alone.
+        study.b_ext(*direction)
+        study.solver(integrator="rk4", fix_dt=1e-13)
+        study.stages.add_run(1e-13, mechanics="quasistatic", mechanical_solver="auto")
+        ir = study.to_ir(stage_index=0, include_geometry_assets=False)
+        rc, _, _, output = run_problem(ir, until=1e-13, **({"extra_env": extra_env} if extra_env else {}))
+        if stable:
+            assert rc == 0, output
+        else:
+            assert rc != 0 and "quasistatic rotational instability" in output.lower(), output
+
+
+def test_weak_rigid_curvature_reference():
+    check_weak_rigid_curvature("cpu", run_problem_direct)
+
+
 def main() -> int:
+    test_weak_rigid_curvature_reference()
     test_reference_thermal_stress_covariance()
     test_v2_prescribed_field_and_energy()
     test_free_bilayer_rejects_net_quasistatic_traction()

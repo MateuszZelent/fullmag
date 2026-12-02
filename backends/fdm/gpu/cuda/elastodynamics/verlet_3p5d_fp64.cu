@@ -2396,7 +2396,8 @@ bool elasto_apply_stiffness_matvec_ex(
     const double *d_x_dof,
     double *d_y_dof,
     double linear_viscous_ratio,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool with_rotation)
 {
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr || ws->n_dof == 0u) return true;
@@ -2405,7 +2406,8 @@ bool elasto_apply_stiffness_matvec_ex(
     const uint32_t tb = (ws->n_dof + threads - 1u) / threads;
     const uint32_t cb = static_cast<uint32_t>((ws->n_cells + threads - 1u) / threads);
     const bool use_visc = ws->has_any_kv && linear_viscous_ratio > 0.0;
-    const double *m_rot_ptr = ws->include_rotation ? ws->d_cell_m_mech : nullptr;
+    const bool use_rotation = with_rotation && ws->include_rotation;
+    const double *m_rot_ptr = use_rotation ? ws->d_cell_m_mech : nullptr;
 
     /* 1. Scatter x_dof into dedicated u_matvec_scratch (homogeneous Dirichlet = 0) */
     cudaMemsetAsync(ws->u_matvec_scratch.x, 0, ws->padded_fx_count * sizeof(double), stream);
@@ -2434,19 +2436,19 @@ bool elasto_apply_stiffness_matvec_ex(
     launch_kinematics_pass(
         *ws, dims, ws->u_matvec_scratch.x, ws->u_matvec_scratch.y, ws->u_matvec_scratch.z,
         ws->d_bdy_ghost_gamma_scratch, true,
-        e_eps_arr, ws->include_rotation ? e_omg_arr : nullptr,
-        ws->d_cell_eps_voigt, ws->include_rotation ? ws->d_cell_omega : nullptr,
+        e_eps_arr, use_rotation ? e_omg_arr : nullptr,
+        ws->d_cell_eps_voigt, use_rotation ? ws->d_cell_omega : nullptr,
         nullptr, stream);
 
     /* 4. Linear homogeneous cell & edge stresses */
     compute_cell_stresses_fp64_kernel<<<cb, threads, 0, stream>>>(
         ws->n_cells, ws->d_material_id_mask, ws->d_materials, ws->d_theta_cell,
-        ws->d_cell_eps_voigt, nullptr, ws->include_rotation ? ws->d_cell_omega : nullptr,
+        ws->d_cell_eps_voigt, nullptr, use_rotation ? ws->d_cell_omega : nullptr,
         m_rot_ptr, ws->magnetic_quadrature(), nullptr, nullptr,
         ws->plane_stress_2d, use_visc, false,
         /*linear_homogeneous_only=*/true, use_visc ? linear_viscous_ratio : 0.0,
         false,
-        ws->d_cell_sigma_norm, ws->d_cell_anis_shear, ws->include_rotation ? ws->d_cell_mel_rot : nullptr);
+        ws->d_cell_sigma_norm, ws->d_cell_anis_shear, use_rotation ? ws->d_cell_mel_rot : nullptr);
 
     for (int fam = 0; fam < 3; ++fam) {
         if (ws->n_edges[fam] == 0u) continue;
@@ -2454,7 +2456,7 @@ bool elasto_apply_stiffness_matvec_ex(
         compute_edge_stresses_from_cells_fp64_kernel<<<eb, threads, 0, stream>>>(
             ws->d_edges[fam], ws->n_edges[fam],
             ws->d_edge_eps[fam], nullptr,
-            ws->d_cell_anis_shear, ws->include_rotation ? ws->d_cell_mel_rot : nullptr,
+            ws->d_cell_anis_shear, use_rotation ? ws->d_cell_mel_rot : nullptr,
             use_visc, false, use_visc ? linear_viscous_ratio : 0.0,
             ws->d_edge_sigma_sym[fam], ws->d_edge_sigma_rot[fam]);
     }

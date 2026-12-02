@@ -3044,6 +3044,60 @@ fn probe_lysmer_kuhlemeyer_and_tabulated_envelope() -> Result<String, EngineErro
 }
 
 #[cfg(test)]
+mod rigid_curvature_tests {
+    use super::*;
+    use super::super::quasistatic::{build_rbm_nullspace, build_rbm_nullspace_src};
+
+    #[test]
+    fn weak_physical_rotation_and_true_nullspace_are_distinct() {
+        let c = cubic_mat6(200e9, 100e9, 50e9);
+        let mat = make_material_plan(1, "cube", true, 7800., &c, MechanicalDampingIR::None,
+            None, true, false);
+        let mut plan = make_base_plan([4; 3], [1e-8; 3], FdmMechanicalLayoutIR::VirieuxSplitAnis,
+            FdmMechanicalModeIR::Quasistatic, vec![mat], vec![1; 64]);
+        plan.include_lattice_rotation = true;
+        let grid = StaggeredVirieuxGrid::build(&plan, [false; 3]).unwrap();
+        let classify = |ku1, m| {
+            let ani = CellMagneticAnisotropy { ms: 8e5, ku1, anis_u: [0., 0., 1.],
+                ..CellMagneticAnisotropy::default() };
+            build_rbm_nullspace(&grid, Some(&[m; 64]), Some(&[ani; 64]),
+                &mut ForceEvalScratch::default()).map(|(basis, pins)| (basis.len(), pins.len()))
+        };
+        assert_eq!(classify(0., [0., 0., 1.]).unwrap(), (6, 6));
+        for ku in [1.0, 1e-6] {
+            assert_eq!(classify(ku, [0., 0., 1.]).unwrap(), (4, 4));
+            let err = classify(ku, [1., 0., 0.]).unwrap_err();
+            assert!(err.to_string().contains("rotational instability"), "{err}");
+        }
+
+        let cubic = CellMagneticAnisotropy { ms: 8e5, kc1: 1.0,
+            cubic_rot: CellMagneticAnisotropy::identity_axes(), ..CellMagneticAnisotropy::default() };
+        let ranks = build_rbm_nullspace(&grid, Some(&[[0., 0., 1.]; 64]), Some(&[cubic; 64]),
+            &mut ForceEvalScratch::default()).unwrap();
+        assert_eq!((ranks.0.len(), ranks.1.len()), (4, 4));
+
+        // Two overlapping easy-axis phases stiffen distinct pairs of rotations.
+        let z = [0., 0., 1.];
+        let x = [1., 0., 0.];
+        let anis = |axis| CellMagneticAnisotropy { ms: 8e5, ku1: 1.0, anis_u: axis,
+            ..CellMagneticAnisotropy::default() };
+        let table = MultilayerOverlapTable {
+            cell_overlaps: (0..64).map(|c| vec![
+                MultilayerCellOverlap { layer: 0, native_idx: c, overlap_vol: 0.75 * grid.vc },
+                MultilayerCellOverlap { layer: 1, native_idx: c, overlap_vol: 0.25 * grid.vc },
+            ]).collect(),
+            layer_anis: vec![vec![anis(z); 64], vec![anis(x); 64]],
+            layer_native_volumes: vec![0.75 * grid.vc, 0.25 * grid.vc],
+        };
+        let (mz, mx) = ([z; 64], [x; 64]);
+        let layers = [mz.as_slice(), mx.as_slice()];
+        let src = MechanicalMagneticSource::Multilayer { table: &table, layer_ms: &layers };
+        let (basis, pins) = build_rbm_nullspace_src(&grid, src, &mut ForceEvalScratch::default()).unwrap();
+        assert_eq!((basis.len(), pins.len()), (3, 3));
+    }
+}
+
+#[cfg(test)]
 mod plane_stress_relaxation_tests {
     use super::*;
     use rustfft::num_complex::Complex64;

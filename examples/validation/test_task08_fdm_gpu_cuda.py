@@ -1422,7 +1422,14 @@ def test_v2_prescribed_field_and_energy_gpu() -> None:
         check_v2_prescribed_bilayer("gpu", precision)
 
 
+def test_weak_rigid_curvature_gpu() -> None:
+    from test_task07_fdm_cpu_reference import check_weak_rigid_curvature
+
+    check_weak_rigid_curvature("gpu", run_problem_direct)
+
+
 def main() -> int:
+    test_weak_rigid_curvature_gpu()
     test_thermal_kelvin_voigt_gpu_capability()
     test_v2_prescribed_field_and_energy_gpu()
     test_group1_thin_bilayer_imex_z()

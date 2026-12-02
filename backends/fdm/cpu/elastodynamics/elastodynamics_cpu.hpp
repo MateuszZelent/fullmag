@@ -428,6 +428,7 @@ struct CpuAcousticDrives {
 struct CpuRbmNullspace {
     uint32_t total_modes = 0;
     std::vector<std::vector<double>> basis; /* [mode][n_dof] orthonormal */
+    std::vector<size_t> component_ends;       /* exclusive basis ends, one per nonempty component */
     std::vector<int32_t> pinned_dofs;       /* 3-2-1 isostatic pins */
     bool has_any = false;
 };

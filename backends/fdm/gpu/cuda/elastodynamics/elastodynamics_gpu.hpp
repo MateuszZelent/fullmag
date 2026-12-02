@@ -365,7 +365,6 @@ struct RbmComponentBasis {
     int32_t comp_id;
     uint32_t first_dof, n_dofs, first_mode, n_modes;
     uint64_t basis_offset;
-    double stiffness_scale;
 };
 
 struct RbmTile {
@@ -1146,7 +1145,8 @@ bool elasto_apply_stiffness_matvec_ex(
     const double *d_x_dof,
     double *d_y_dof,
     double linear_viscous_ratio,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool with_rotation = true);
 bool elasto_assemble_quasistatic_rhs(
     Context &ctx,
     const double *d_m_mech,

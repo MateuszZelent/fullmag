@@ -224,6 +224,23 @@ unconditionally stable stiff $\mathcal{O}(\Delta t)$ convergence when $\Delta t\
 ---
 
 (fdm-mel-symbols-and-si-units)=
+### 2.4 Quasistatic rotational curvature on rigid motions
+
+Let $Q_s$ contain the orthonormal, boundary-compatible translations and rotations of
+component $s$. Let $S(m)$ and $S_0$ denote the discrete stiffnesses after homogeneous
+ghost elimination with and without lattice rotation. On this geometric nullspace
+$S_0 Q_s=0$ in exact arithmetic. Classify the eigenvalues of
+$G_s=Q_s^T [S(m)-S_0]Q_s$ in N/m. Subtract the stiffness actions before
+projecting so that floating-point elastic strain in a sampled rigid motion does
+not set the scale of magnetic curvature. Use the same present spin, magnetic
+intersection weights and anisotropy as the production stiffness. Scale each
+component separately using the computed stiffness actions on its normalized
+modes. Only the numerical kernel enters the Fredholm test. A positive eigenvalue
+gives a physical restoring torque and negative rigid curvature excludes static
+equilibrium. For a cube with $C_{11}=200$ GPa and $K_{u1}=1$ J/m$^3$, a
+uniaxial easy-axis spin leaves four rigid modes and a hard-axis spin gives a
+negative mode. At $K_{u1}=0$ all six modes remain.
+
 ## 3. Symbols and SI units
 
 | Token | Meaning | SI unit |
