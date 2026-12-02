@@ -29,6 +29,9 @@ describe("explorer store subscription performance contracts", () => {
     expect(explorerModuleSource).toContain("const modelHasRuntimeResults =");
     expect(explorerModuleSource).toContain("modelHasRuntimeResults");
     expect(explorerModuleSource).not.toContain(
+      "modelHasArtifacts ||\n      (sessionStatusData?.resources.stages_revision ?? 0) > 0",
+    );
+    expect(explorerModuleSource).not.toContain(
       "enabled: frequencyDomainTabActive || modelTabActive",
     );
     expect(explorerModuleSource).not.toContain(

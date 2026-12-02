@@ -55,7 +55,7 @@ describe("frequency render models", () => {
       data: [9.5, 1, 4],
       seriesName: "Modes [a.u.]",
       value: [9.5, 1, 4],
-    }])).toContain("frequency = 9.5 GHz");
+    }])).toContain("frequency: 9.5 GHz");
   });
 
   it("preserves the normalized 501-point Lorentzian envelope", () => {

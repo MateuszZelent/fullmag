@@ -461,10 +461,9 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     modelTabActive &&
     ((sessionStatusData?.resources.artifacts_revision ?? 0) > 0 ||
       (sessionStatusData?.resources.artifact_revision ?? 0) > 0);
-  const modelHasRuntimeResults =
-    modelTabActive &&
-    (modelHasArtifacts ||
-      (sessionStatusData?.resources.stages_revision ?? 0) > 0);
+  // Only fetch runtime result/artifact summaries on the Model tab when published
+  // artifacts actually exist; `stages_revision` bumps on pure model authoring edits.
+  const modelHasRuntimeResults = modelHasArtifacts;
   const frequencyDomainManifest = useFrequencyDomainManifestResource({
     enabled:
       frequencyDomainTabActive ||

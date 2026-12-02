@@ -3423,7 +3423,8 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
       assert(
         after.ribbonContextual === "true" &&
           after.ribbonSelected === "true" &&
-          after.ribbonLabel === "Resonance & FMR",
+          (after.ribbonLabel === "FMR & Resonance" ||
+            after.ribbonLabel === "Resonance & FMR"),
         `${resultCase.label}: Analysis Ribbon context is incorrect: ${JSON.stringify(after)}`,
       );
       assert(
@@ -5176,8 +5177,8 @@ async function installInspectorFixtureApi(page, fixture) {
       return fulfillJson(route, { items: [], outcome: { state: "ready" } });
     }
     if (
-      (path === "/v2/analysis/trajectories/list" ||
-        path === "/v2/sessions/current/analysis/trajectories/list") &&
+      (path === "/v2/analysis/postprocessing/trajectories/list" ||
+        path === "/v2/sessions/current/analysis/postprocessing/trajectories/list") &&
       request.method() === "GET"
     ) {
       return fulfillJson(route, { trajectories: [], scanned_roots: [] });
@@ -7370,9 +7371,12 @@ async function qualifyFirstRunGuideRouting(page, inspector, screenshotFiles, fix
   await assertHealthyViewportCanvas(page, "Collapsed first-run guide");
 }
 
-/** Opens the collapsible "2D view" Inspector group that holds the field layer list (spec 23 §5). */
+/** Opens the collapsible "Field layers" (or legacy "2D view") Inspector group that holds the field layer list (spec 23 §5). */
 async function openPlanarViewGroup(scope) {
-  const trigger = scope.locator('[data-slot="inspector-group-trigger"]').filter({ hasText: /^2D view/ }).first();
+  const trigger = scope
+    .locator('[data-slot="inspector-group-trigger"]')
+    .filter({ hasText: /^(?:Field layers|2D view)/ })
+    .first();
   await trigger.waitFor({ state: "visible", timeout: 30_000 });
   if ((await trigger.getAttribute("aria-expanded")) !== "true") await trigger.click();
 }

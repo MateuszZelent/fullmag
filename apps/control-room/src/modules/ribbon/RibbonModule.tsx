@@ -434,6 +434,10 @@ export default function RibbonModule({ kernel }: ModuleProps) {
     (state) => state.activeModuleId,
     { store: kernel.analysisContext },
   );
+  const activeAnalyzeSource = useAnalysisContextSelector(
+    (state) => state.activeSource,
+    { store: kernel.analysisContext },
+  );
   const analyzeViewSurface = useAnalysisContextSelector(
     (state) => state.viewSurface,
     { store: kernel.analysisContext },
@@ -458,9 +462,18 @@ export default function RibbonModule({ kernel }: ModuleProps) {
   }, [activeAnalyzeModuleId, isAnalyzeViewportActive, loadedAnalyzePlugin]);
 
   // Contextual tab of the active Analyze module or selected Results node.
+  // In the default live-session Analyze Runs workbench (`activeSource === null`),
+  // selecting a Results Explorer leaf drives the scientific surface directly, so
+  // the contextual tab must follow that selection's owning analysis module.
   const selectionContextModuleId = useSelectionSelector(contextualAnalysisModuleIdForSelection);
+  const isLiveSessionAnalyzeRuns =
+    isAnalyzeViewportActive &&
+    activeAnalyzeModuleId === "analysis.runs" &&
+    activeAnalyzeSource === null;
   const contextModuleId = isAnalyzeViewportActive
-    ? activeAnalyzeModuleId
+    ? isLiveSessionAnalyzeRuns && selectionContextModuleId
+      ? selectionContextModuleId
+      : activeAnalyzeModuleId
     : selectionContextModuleId;
   const contextModuleTitle = resolveContextualAnalyzeModuleTitle(contextModuleId);
   const [contextualTabDismissal, setContextualTabDismissal] =

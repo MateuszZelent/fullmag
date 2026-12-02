@@ -325,8 +325,7 @@ function FooterModuleContent({ kernel }: ModuleProps) {
             }
           }}
         >
-          <TabsTrigger
-            value="logs"
+          <TabsTrigger value="logs"
             className="fm-footer__tab"
             aria-label="Logs"
             title={
@@ -347,8 +346,7 @@ function FooterModuleContent({ kernel }: ModuleProps) {
               </span>
             ) : null}
           </TabsTrigger>
-          <TabsTrigger
-            value="telemetry"
+          <TabsTrigger value="telemetry"
             className="fm-footer__tab"
             aria-label="Telemetry"
             title={
@@ -360,8 +358,7 @@ function FooterModuleContent({ kernel }: ModuleProps) {
             <Gauge size={14} aria-hidden="true" />
             <span className="fm-footer__tab-label">Telemetry</span>
           </TabsTrigger>
-          <TabsTrigger
-            value="diagnostics"
+          <TabsTrigger value="diagnostics"
             className="fm-footer__tab"
             aria-label="Diagnostics"
             title={
@@ -386,8 +383,7 @@ function FooterModuleContent({ kernel }: ModuleProps) {
               <span className="fm-footer__tab-dot" data-tone="live" aria-hidden="true" />
             ) : null}
           </TabsTrigger>
-          <TabsTrigger
-            value="engine"
+          <TabsTrigger value="engine"
             className="fm-footer__tab"
             aria-label="Engine"
             title={
@@ -402,8 +398,7 @@ function FooterModuleContent({ kernel }: ModuleProps) {
               <span className="fm-footer__tab-dot" data-tone="danger" aria-hidden="true" />
             ) : null}
           </TabsTrigger>
-          <TabsTrigger
-            value="operations"
+          <TabsTrigger value="operations"
             className="fm-footer__tab"
             aria-label="Operations"
             title={
@@ -424,8 +419,7 @@ function FooterModuleContent({ kernel }: ModuleProps) {
               />
             ) : null}
           </TabsTrigger>
-          <TabsTrigger
-            value="problems"
+          <TabsTrigger value="problems"
             className="fm-footer__tab"
             aria-label="Problems"
             title={
@@ -450,8 +444,7 @@ function FooterModuleContent({ kernel }: ModuleProps) {
               </span>
             ) : null}
           </TabsTrigger>
-          <TabsTrigger
-            value="quick-chart"
+          <TabsTrigger value="quick-chart"
             className="fm-footer__tab"
             aria-label="Quick Chart"
             title={

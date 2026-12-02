@@ -2298,7 +2298,21 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
     });
   });
 
-  await page.route("**/v2/analysis/trajectories/list*", async (route) => {
+  await page.route("**/v2/analysis/postprocessing/trajectories/list*", async (route) => {
+    const cors = {
+      "access-control-expose-headers": "x-api-contract-version",
+      "access-control-allow-origin": "*",
+      "x-api-contract-version": "1.0.0",
+    };
+    await route.fulfill({
+      body: JSON.stringify({ trajectories: [], scanned_roots: [] }),
+      contentType: "application/json",
+      headers: cors,
+      status: 200,
+    });
+  });
+
+  await page.route("**/v2/sessions/*/analysis/postprocessing/trajectories/list*", async (route) => {
     const cors = {
       "access-control-expose-headers": "x-api-contract-version",
       "access-control-allow-origin": "*",

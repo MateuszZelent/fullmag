@@ -510,4 +510,85 @@ describe("RibbonModule layout-driven active actions", () => {
       dom.restore();
     }
   });
+
+  it("activates the selection contextual tab in live-session Analyze Runs after clicking Results", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const restoreToolbarQuerySelectorAll =
+      installRibbonToolbarQuerySelectorAll();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    layout.setActiveViewportMainModule("analysis-plots");
+    const selection = new SelectionController(bus);
+    const commands = new CommandRegistry();
+    const kernel = {
+      api: { visualization: {} },
+      analysisFieldOverlay: {},
+      bus,
+      commands,
+      layout,
+      objectMoveTool: {
+        getSnapshot: () => null,
+        subscribe: () => () => undefined,
+      },
+      resources: {},
+      selection,
+      visualization: {},
+    } as unknown as KernelApi;
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      analysisContextStore.reset();
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <RibbonModule
+              config={{}}
+              kernel={kernel}
+              moduleId="ribbon"
+              setConfig={() => undefined}
+              slotId="ribbon"
+            />
+          </KernelContext.Provider>,
+        );
+      });
+
+      const resultsTab = findElement(
+        container,
+        (element) => element.getAttribute("id") === "fm-ribbon-tab-results",
+        "Results ribbon tab",
+      );
+      await act(async () => {
+        resultsTab.click();
+      });
+
+      await act(async () => {
+        selection.set(
+          {
+            kind: "results.resonance.modal.mode",
+            label: "Mode 3",
+            nodeId: "results:run:r1:resonance:stage:s1:modal_eigen:modes:modal:mode-3",
+            ref: null,
+          },
+          "ribbon-layout-test",
+        );
+      });
+
+      const contextTab = findElement(
+        container,
+        (element) => element.getAttribute("id") === "fm-ribbon-tab-analysis-context",
+        "Analysis contextual ribbon tab",
+      );
+      expect(contextTab.getAttribute("data-contextual")).toBe("true");
+      expect(contextTab.getAttribute("aria-selected")).toBe("true");
+      expect(contextTab.textContent?.trim()).toBe("FMR & Resonance");
+    } finally {
+      analysisContextStore.reset();
+      await act(async () => root.unmount());
+      restoreToolbarQuerySelectorAll();
+      dom.restore();
+    }
+  });
 });
