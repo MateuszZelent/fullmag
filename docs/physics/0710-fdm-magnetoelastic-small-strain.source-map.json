@@ -212,6 +212,18 @@
       "responsibility": "Pure AVX-512 8-column vectorized vertical Thomas and Sherman-Morrison cyclic-Thomas solvers for viscous IMEX-z HEVI PC2 (FDM CPU HPC)."
     },
     {
+      "id": "source-fdm-prescribed-v2-quadrature",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/prescribed.rs",
+      "symbol": "material_form",
+      "responsibility": "Resolve each fixed-strain or fixed-stress v2 constitutive tensor and volume-weight the lab-frame magnetic quadratic form."
+    },
+    {
+      "id": "source-fdm-prescribed-v2-cuda",
+      "path": "backends/fdm/gpu/cuda/interactions/prescribed_mel.cuh",
+      "symbol": "add_prescribed_mel_field",
+      "responsibility": "Evaluate the native-device fixed-deformation quadratic and its magnetization derivative in single- and double-precision loops."
+    },
+    {
       "id": "source-fdm-magnetic-overlap",
       "path": "backends/fdm/core/magnetic_overlap.hpp",
       "symbol": "evaluate_magnetic_cell",

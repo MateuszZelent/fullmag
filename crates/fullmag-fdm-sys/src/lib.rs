@@ -3296,6 +3296,9 @@ pub struct fullmag_fdm_elastodynamics_magnetic_ext_v2 {
 
 
 extern "C" {
+    pub fn fullmag_fdm_context_set_prescribed_mel_v2(
+        handle: *mut fullmag_fdm_backend, layer: u32, coefficients: *const f64, count: u64,
+    ) -> i32;
     pub fn fullmag_fdm_context_bind_elastodynamics_ext_v1(
         handle: *mut fullmag_fdm_backend,
         desc: *const fullmag_fdm_elastodynamics_desc_v1,

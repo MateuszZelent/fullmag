@@ -225,7 +225,14 @@ unconditionally stable stiff $\mathcal{O}(\Delta t)$ convergence when $\Delta t\
    stabilization that would corrupt $Q > 10^4$ YIG/GGG resonators).
 4. **Mode 1 legacy compatibility:** Existing FDM CPU AoS/SoA prescribed-strain kernels evaluate
    the legacy $e_{\text{mel}}^{\text{legacy}}$ density (`0700` §2.3) and remain bitwise equivalent
-   between AoS and SoA hot paths.
+   between AoS and SoA hot paths. For an object-declared v2 law, Mode 1 resolves the
+   laboratory engineering strain in each assigned material, including $C^{-1}\sigma$
+   for prescribed physical stress. Its fixed-deformation energy is
+   $e_0+\mathbf m^T Q\mathbf m$ in J/m³ and its field is
+   $-2Q\mathbf m/(\mu_0 M_s)$ in A/m. The constant $e_0$ includes the cubic trace
+   offset. On independent magnetic grids each native coefficient is the sum of
+   intersection coefficients times $V_{ci}/V_i$. CPU and CUDA magnetic stages
+   evaluate this fixed form and its derivative without a displacement solve.
 
 ---
 

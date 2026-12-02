@@ -168,7 +168,14 @@ struct DeviceMultilayerPullMap {
     double *weights = nullptr;
 };
 
+// Lab-frame fixed-strain energy coefficients [J/m3], ordered xx,yy,zz,yz,xz,xy,constant.
+struct DevicePrescribedMagneticEnergy {
+    double *coefficients = nullptr;
+    uint64_t count = 0;
+};
+
 struct DeviceMultilayerLayer {
+    DevicePrescribedMagneticEnergy prescribed_mel;
     fullmag_fdm_grid_desc native_grid{};
     fullmag_fdm_grid_desc convolution_grid{};
     fullmag_fdm_transfer_kind transfer_kind = FULLMAG_FDM_TRANSFER_IDENTITY;
@@ -565,6 +572,9 @@ struct Context {
 
     // Magnetoelastic coupling (prescribed strain, B1/B2 model)
     bool has_magnetoelastic = false;
+    DevicePrescribedMagneticEnergy prescribed_mel;
+    double *prescribed_mel_scratch = nullptr;
+    uint64_t prescribed_mel_scratch_len = 0;
     double mel_b1 = 0.0;          // B1 coupling constant [Pa]
     double mel_b2 = 0.0;          // B2 coupling constant [Pa]
     double mel_strain[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};  // Voigt: [e11,e22,e33,2e23,2e13,2e12]
@@ -3362,6 +3372,9 @@ bool context_upload_exchange_faces(
     uint64_t len);
 
 /// Upload optional cellwise Ms and alpha (host f64[cell_count]; null keeps the scalar).
+bool context_prescribed_mel_observables(Context &ctx, unsigned field_id, double *out, uint64_t len, double &energy);
+bool context_upload_prescribed_mel(Context &ctx, uint32_t layer, const double *forms, uint64_t count);
+
 bool context_upload_material_fields(
     Context &ctx,
     const double *ms_field,

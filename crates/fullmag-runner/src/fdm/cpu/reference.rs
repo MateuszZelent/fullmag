@@ -272,7 +272,18 @@ fn increment_direct_h_eff_assembly_calls() {
 }
 
 /// Build a `ZhangLiSttConfig` from plan fields if ZL STT is requested.
-fn build_mel(plan: &FdmPlanIR) -> Option<MagnetoelasticTermConfig> {
+fn build_mel(plan: &FdmPlanIR) -> Result<Option<MagnetoelasticTermConfig>, RunError> {
+    if let Some(forms) = fullmag_engine::fdm::cpu::elastodynamics::prescribed::single_forms(plan)
+        .map_err(|e| RunError { message: format!("FDM prescribed magnetoelasticity: {e}") })? {
+        return Ok(Some(MagnetoelasticTermConfig {
+            params: MagnetoelasticParams { b1: 0.0, b2: 0.0, ms: plan.material.saturation_magnetisation },
+            strain: PrescribedStrainField::Quadratic(forms),
+        }));
+    }
+    Ok(build_legacy_mel(plan))
+}
+
+fn build_legacy_mel(plan: &FdmPlanIR) -> Option<MagnetoelasticTermConfig> {
     let b1 = plan.mel_b1?;
     let strain = plan.mel_uniform_strain?;
     Some(MagnetoelasticTermConfig {
@@ -1322,7 +1333,7 @@ fn build_reference_problem(plan: &FdmPlanIR) -> Result<ExchangeLlgProblem, RunEr
             demag: plan.enable_demag,
             external_field: plan.external_field,
             per_node_field: resolved_per_node_external_field(plan, 0.0),
-            magnetoelastic: build_mel(plan),
+            magnetoelastic: build_mel(plan)?,
             uniaxial_anisotropy: (plan.material.uniaxial_anisotropy_ku1.is_some()
                 || plan.material.uniaxial_anisotropy_ku2.is_some())
             .then(|| {

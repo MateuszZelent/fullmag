@@ -1944,18 +1944,16 @@ impl NativeFdmBackend {
         };
         let mut has_elastodynamics = false;
         if let Some(elasto) = plan.elastodynamics.as_ref() {
-            if elasto.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
-                if let Err(err) = super::elastodynamics_binding::bind_elastodynamics_to_handle(
-                    handle,
-                    elasto,
-                    None,
-                    Some(plan),
-                ) {
-                    unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
-                    return Err(err);
-                }
-                has_elastodynamics = true;
+            if let Err(err) = super::elastodynamics_binding::bind_elastodynamics_to_handle(
+                handle,
+                elasto,
+                None,
+                Some(plan),
+            ) {
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(err);
             }
+            has_elastodynamics = true;
         }
         Ok(Self {
             handle,
@@ -2815,18 +2813,16 @@ impl NativeFdmBackend {
         }
         let mut has_elastodynamics = false;
         if let Some(elasto) = plan.elastodynamics.as_ref() {
-            if elasto.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
-                if let Err(err) = super::elastodynamics_binding::bind_elastodynamics_to_handle(
-                    handle,
-                    elasto,
-                    Some(plan),
-                    None,
-                ) {
-                    unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
-                    return Err(err);
-                }
-                has_elastodynamics = true;
+            if let Err(err) = super::elastodynamics_binding::bind_elastodynamics_to_handle(
+                handle,
+                elasto,
+                Some(plan),
+                None,
+            ) {
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(err);
             }
+            has_elastodynamics = true;
         }
         Ok(Self {
             handle,

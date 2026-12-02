@@ -2788,6 +2788,9 @@ fn build_contexts_and_states(
         exchange_bias_interfaces: plan.exchange_bias_interfaces.clone(),
         interfacial_anisotropies: plan.interfacial_anisotropies.clone(),
     });
+    let fixed_forms = fullmag_engine::fdm::cpu::elastodynamics::prescribed::multilayer_forms(plan)
+        .map_err(|e| RunError { message: format!("FDM multilayer prescribed magnetoelasticity: {e}") })?;
+    let mut fixed_forms = fixed_forms.map(Vec::into_iter);
     for layer in &plan.layers {
         let grid = GridShape::new(
             layer.native_grid[0] as usize,
@@ -2828,7 +2831,13 @@ fn build_contexts_and_states(
                 demag: false,
                 external_field: plan.external_field,
                 per_node_field: None,
-                magnetoelastic: None,
+                magnetoelastic: fixed_forms.as_mut().and_then(Iterator::next).map(|forms|
+                    fullmag_engine::MagnetoelasticTermConfig {
+                        params: fullmag_engine::magnetoelastic::MagnetoelasticParams {
+                            b1: 0.0, b2: 0.0, ms: layer.material.saturation_magnetisation,
+                        },
+                        strain: fullmag_engine::magnetoelastic::PrescribedStrainField::Quadratic(forms),
+                    }),
                 uniaxial_anisotropy: (layer.material.uniaxial_anisotropy_ku1.is_some()
                     || layer.material.uniaxial_anisotropy_ku2.is_some())
                 .then(|| UniaxialAnisotropyConfig {

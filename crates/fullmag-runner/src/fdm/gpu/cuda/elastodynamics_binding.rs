@@ -60,6 +60,24 @@ pub(crate) fn bind_elastodynamics_to_handle(
     ml_plan: Option<&FdmMultilayerPlanIR>,
 ) -> Result<(), RunError> {
     if elasto.mode == FdmMechanicalModeIR::PrescribedStrain {
+        use fullmag_engine::fdm::cpu::elastodynamics::prescribed;
+        let upload = |layer, forms: &[[f64; 7]]| -> Result<(), RunError> {
+            let rc = unsafe { ffi::fullmag_fdm_context_set_prescribed_mel_v2(
+                handle, layer, forms.as_ptr().cast(), forms.len() as u64,
+            ) };
+            if rc == ffi::FULLMAG_FDM_OK { Ok(()) } else { Err(RunError {
+                message: format!("FDM CUDA fixed-deformation coefficient upload failed (rc={rc})"),
+            }) }
+        };
+        let invalid = |e| RunError { message: format!("FDM prescribed magnetoelasticity: {e}") };
+        if let Some(plan) = single_plan {
+            if let Some(forms) = prescribed::single_forms(plan).map_err(invalid)? { upload(u32::MAX, &forms)?; }
+        }
+        if let Some(plan) = ml_plan {
+            if let Some(layers) = prescribed::multilayer_forms(plan).map_err(invalid)? {
+                for (i, forms) in layers.iter().enumerate() { upload(i as u32, forms)?; }
+            }
+        }
         return Ok(());
     }
     ensure_cuda_elastodynamics_supported(Some(elasto))?;

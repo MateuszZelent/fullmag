@@ -23,6 +23,7 @@ pub mod implicit_hht;
 pub mod lebedev4;
 pub mod probes;
 pub mod quasistatic;
+pub mod prescribed;
 pub mod staggered_grid;
 pub mod verlet_multirate;
 

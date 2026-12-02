@@ -1,3 +1,4 @@
+#include "prescribed_mel.cuh"
 /*
  * demag_fp32.cu — GPU single-precision demag field and effective-field helpers.
  *
@@ -418,7 +419,7 @@ __global__ void combine_effective_field_fp32_kernel(
     const float * __restrict__ thermal_noise_z,
     int has_thermal_noise,
     // Magnetoelastic (prescribed strain B1/B2)
-    int has_magnetoelastic,
+    int has_magnetoelastic, DevicePrescribedMagneticEnergy prescribed,
     float mel_b1,
     float mel_b2,
     float mel_e11, float mel_e22, float mel_e33,
@@ -619,6 +620,8 @@ __global__ void combine_effective_field_fp32_kernel(
         hx += h_mel_coupled_x[idx];
         hy += h_mel_coupled_y[idx];
         hz += h_mel_coupled_z[idx];
+    } else if (prescribed.coefficients) {
+        add_prescribed_mel_field(prescribed, idx, mx, my, mz, ms, hx, hy, hz);
     } else if (has_magnetoelastic && ms > 0.0f) {
         const float mu0 = 4.0f * 3.14159265358979323846f * 1e-7f;
         const float inv_mu0_ms = -1.0f / (mu0 * ms);
@@ -1091,7 +1094,7 @@ static void launch_effective_field_fp32_impl(
         static_cast<const float*>(ctx.thermal_noise.y),
         static_cast<const float*>(ctx.thermal_noise.z),
         has_thermal_cache ? 1 : 0,
-        (ctx.elasto_ws == nullptr && ctx.has_magnetoelastic) ? 1 : 0,
+        (ctx.elasto_ws == nullptr && ctx.has_magnetoelastic) ? 1 : 0, ctx.prescribed_mel,
         static_cast<float>(ctx.mel_b1),
         static_cast<float>(ctx.mel_b2),
         static_cast<float>(ctx.mel_strain[0]), static_cast<float>(ctx.mel_strain[1]), static_cast<float>(ctx.mel_strain[2]),

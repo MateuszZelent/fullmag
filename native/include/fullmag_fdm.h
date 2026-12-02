@@ -3186,6 +3186,12 @@ typedef struct fullmag_fdm_elastodynamics_magnetic_ext_v2 {
 } fullmag_fdm_elastodynamics_magnetic_ext_v2;
 
 
+/* Fixed deformation on a native magnetic grid. Each 7-tuple gives the xx,yy,zz,
+ * yz,xz,xy monomial coefficients and the constant energy density in J/m3.
+ * Select UINT32_MAX for a single grid. Count is one (uniform) or the layer size. */
+int fullmag_fdm_context_set_prescribed_mel_v2(fullmag_fdm_backend *handle,
+    uint32_t layer, const double *coefficients, uint64_t count);
+
 int fullmag_fdm_context_bind_elastodynamics_ext_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_elastodynamics_desc_v1 *desc,

@@ -5405,6 +5405,23 @@ static bool valid_magnetic_quadrature(
     return true;
 }
 
+int fullmag_fdm_context_set_prescribed_mel_v2(fullmag_fdm_backend *handle,
+    uint32_t layer, const double *coefficients, uint64_t count)
+{
+    if (!handle || !coefficients) return FULLMAG_FDM_ERR_INVALID;
+#if FULLMAG_HAS_CUDA
+    auto &ctx = *reinterpret_cast<Context *>(handle);
+    if (!context_upload_prescribed_mel(ctx, layer, coefficients, count)) {
+        ctx.last_error = "invalid fixed-deformation coefficient field or CUDA upload failure";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+#else
+    (void)layer; (void)count;
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
 int fullmag_fdm_context_bind_elastodynamics_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_elastodynamics_desc_v1 *desc)
@@ -5543,7 +5560,10 @@ int fullmag_fdm_backend_get_mech_scalars_v1(
 #if FULLMAG_HAS_CUDA
     auto *ctx = const_cast<Context *>(reinterpret_cast<const Context *>(handle));
     double e_el = 0.0, e_kin = 0.0, e_mel = 0.0, res = 0.0, max_u = 0.0, max_e = 0.0;
-    if (!elastodynamics::elasto_get_scalars(*ctx, e_el, e_kin, e_mel, res, max_u, max_e)) {
+    const bool success = ctx->prescribed_mel_scratch && !ctx->elasto_ws
+        ? context_prescribed_mel_observables(*ctx, 0, nullptr, 0, e_mel)
+        : elastodynamics::elasto_get_scalars(*ctx, e_el, e_kin, e_mel, res, max_u, max_e);
+    if (!success) {
         return FULLMAG_FDM_ERR_CUDA;
     }
     if (out_e_el) *out_e_el = e_el;
@@ -5571,7 +5591,11 @@ int fullmag_fdm_backend_copy_mech_field_f64_v1(
     }
 #if FULLMAG_HAS_CUDA
     auto *ctx = const_cast<Context *>(reinterpret_cast<const Context *>(handle));
-    if (!elastodynamics::elasto_reconstruct_and_copy_field_f64(*ctx, field_id, out_host, out_len)) {
+    double ignored = 0.0;
+    const bool success = ctx->prescribed_mel_scratch && !ctx->elasto_ws
+        ? context_prescribed_mel_observables(*ctx, field_id, out_host, out_len, ignored)
+        : elastodynamics::elasto_reconstruct_and_copy_field_f64(*ctx, field_id, out_host, out_len);
+    if (!success) {
         return FULLMAG_FDM_ERR_CUDA;
     }
     return FULLMAG_FDM_OK;

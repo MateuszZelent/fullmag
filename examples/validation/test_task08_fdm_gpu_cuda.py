@@ -1370,7 +1370,15 @@ def test_group4_fix_round1_physics_solvers_and_fail_closed() -> None:
     )
 
 
+def test_v2_prescribed_field_and_energy_gpu() -> None:
+    from test_task07_fdm_cpu_reference import check_v2_prescribed_field_and_energy
+
+    for precision in ("single", "double"):
+        check_v2_prescribed_field_and_energy("gpu", precision)
+
+
 def main() -> int:
+    test_v2_prescribed_field_and_energy_gpu()
     test_group1_thin_bilayer_imex_z()
     test_group2_dp45_parity_receipt_checkpoint_p01_signflip()
     test_group3_quasistatic_solvers_vram_oom_and_fp32()

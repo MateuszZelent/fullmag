@@ -1039,6 +1039,46 @@ def test_group_3_melcher_verlet_dp45_pml_drives_fdt() -> None:
     print("  Group 3 PASSED.")
 
 
+def check_v2_prescribed_field_and_energy(device: str, precision: str) -> None:
+    # m is parallel to its field throughout the run. The two measured quantities
+    # distinguish a lost v2 load and a legacy cubic energy missing the trace offset.
+    fm.reset()
+    study = fm.study(f"v2_prescribed_{device}_{precision}")
+    study.engine("fdm")
+    study.device(device, precision=precision)
+    study.mode("strict")
+    a = 1.0e-8
+    study.cell(a, a, a)
+    cube = study.geometry(fm.Box(4*a, 4*a, 4*a), name="film", object_id="prescribed-film")
+    ms, b1, strain_xx = 140.0e3, -3.0e6, 2.0e-3
+    cube.Ms, cube.Aex, cube.alpha = ms, 3.7e-12, 0.05
+    cube.m = fm.texture.uniform(1, 0, 0)
+    cube.elasticity = fm.Elasticity(symmetry="cubic", C11=269e9, C12=107e9, C44=76e9, rho=5170.)
+    cube.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=b1, B2=2e6,
+                                                    anisotropy_reference="clamped", include_rotation=False)
+    study.exchange()
+    study.disable_demag()
+    study.stages.add_run(1.0e-13, mechanics="prescribed_strain")
+    ir = study.to_ir(stage_index=0, include_geometry_assets=False)
+    ir["mechanical_loads"] = [{"kind": "prescribed_strain", "strain": [strain_xx, 0, 0, 0, 0, 0]}]
+    ir["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": name, "every_seconds": 1e-13} for name in ("H_eff", "eden_total")
+    ]
+    _, directory = expect_run_ok("v2 object prescribed strain", ir, until=1.0e-13)
+    h = field_array(load_latest_field(directory, "H_eff")).reshape(-1, 3)
+    density = np.asarray(load_latest_field(directory, "eden_total")["values"]).reshape(-1)
+    assert h.shape == (64, 3) and density.shape == (64,)
+    tol = 2e-6 if precision == "single" else 2e-10
+    expected = -2*b1*strain_xx / (4e-7*math.pi*ms)
+    np.testing.assert_allclose(h[:, 0], expected, rtol=tol)
+    np.testing.assert_allclose(h[:, 1:], 0, atol=tol*abs(expected))
+    np.testing.assert_allclose(density, (2.0/3)*b1*strain_xx, rtol=tol)
+
+
+def test_v2_prescribed_field_and_energy() -> None:
+    check_v2_prescribed_field_and_energy("cpu", "double")
+
+
 def test_free_bilayer_rejects_net_quasistatic_traction() -> None:
     fm.reset()
     study = fm.study("free_bilayer_net_traction")
@@ -1069,6 +1109,7 @@ def test_free_bilayer_rejects_net_quasistatic_traction() -> None:
 
 
 def main() -> int:
+    test_v2_prescribed_field_and_energy()
     test_free_bilayer_rejects_net_quasistatic_traction()
     test_group_1_free_cube_rbm_hydrostatic_impulse_multilayer()
     test_group_2_theta_c_imex_z_bdf2_plane_stress_hht()

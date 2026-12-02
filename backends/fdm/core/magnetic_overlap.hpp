@@ -10,7 +10,7 @@
 
 namespace fullmag::fdm::mel {
 
-constexpr double vacuum_permeability = 1.25663706212e-6;
+constexpr double vacuum_permeability = 1.2566370614359173e-6;
 // Matches the mechanical magnetostriction law codes in the native descriptor.
 enum { kMelNone = 0, kMelCubic = 1, kMelIsotropic = 2, kMelHexagonal = 3 };
 
