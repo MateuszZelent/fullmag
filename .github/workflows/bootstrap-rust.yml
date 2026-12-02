@@ -57,6 +57,11 @@ jobs:
                   f"FULLMAG_PROJECT_STORAGE_ROOT={layout['storage_root']}\n"
               )
           PY
+      - name: Check native harmonic susceptibility ABI
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fdm-sys --features build-native-cpu --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fem-sys --features build-native --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact
+
       - name: Run RT0 center refusal diagnostic contracts
         run: |
           cargo test --locked -p fullmag-runner --lib antenna_field_solution::closed_loop_identity_v2::affinity_tests
@@ -426,15 +431,13 @@ jobs:
           cargo test --locked -p fullmag-engine --lib fem::tests::periodic_dmi_class_field_divides_class_residual_by_class_mass
           cargo test --locked -p fullmag-engine --lib fem::tests::observe_evaluates_time_dependent_external_field_at_state_time
 
-      - name: Check magnetoelastic equilibrium, plane stress and harmonic ABI
+      - name: Check magnetoelastic equilibrium handoff and plane stress
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib fdm::cpu::elastodynamics::probes::rigid_curvature_tests::weak_physical_rotation_and_true_nullspace_are_distinct -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib fdm::cpu::elastodynamics::probes::plane_stress_relaxation_tests::exact_dynamic_schur_detects_a_missing_plane_stress_state -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib fdm::cpu::elastodynamics::probes::plane_stress_relaxation_tests::memoryless_sources_are_tested_on_their_traction_directions -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-cli --bin fullmag orchestrator::tests::previous_mechanical_relax_preserves_the_requested_pin -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-cli --bin fullmag orchestrator::tests::adaptive_quasistatic_handoff_uses_last_pass_directory_step_and_completion -- --exact
-          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fdm-sys --features build-native-cpu --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact
-          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fem-sys --features build-native --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact
 
       - name: Run canonical FEM marker and artifact contracts
         run: |
