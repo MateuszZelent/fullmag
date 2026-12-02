@@ -147,6 +147,50 @@ void covariant_voigt_to_physical_voigt(
     e_phys[5] = 2.0 * ep[0][1];
 }
 
+std::vector<double> mean_gradient_for_bbar(mfem::ElementTransformation &tr, const mfem::FiniteElement &fe) {
+    const int nd = fe.GetDof(), n_el_dofs = 3 * nd;
+    const auto &ir = mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder());
+    mfem::DenseMatrix dshape_ref(nd, 3), dshape_phys(nd, 3);
+    // Exact B-bar (P2/P0): cell-averaged dilatation div_bar = (1/V_e) int_e (div u) dV.
+    // B_bar_q = B_q + (1/3) * m_vol * (b_div_bar - b_div_q)^T, where m_vol = [1, 1, 1, 0, 0, 0]^T.
+    std::vector<double> b_div_bar(static_cast<size_t>(n_el_dofs), 0.0);
+    double vol = 0.0;
+    for (int q = 0; q < ir.GetNPoints(); ++q) {
+        const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+        tr.SetIntPoint(&ip);
+        fe.CalcDShape(ip, dshape_ref);
+        mfem::Mult(dshape_ref, tr.InverseJacobian(), dshape_phys);
+        const double w = ip.weight * tr.Weight();
+        vol += w;
+        for (int a = 0; a < nd; ++a) {
+            b_div_bar[static_cast<size_t>(3 * a + 0)] += w * dshape_phys(a, 0);
+            b_div_bar[static_cast<size_t>(3 * a + 1)] += w * dshape_phys(a, 1);
+            b_div_bar[static_cast<size_t>(3 * a + 2)] += w * dshape_phys(a, 2);
+        }
+    }
+    const double inv_vol = (vol > 0.0) ? (1.0 / vol) : 0.0;
+    for (double &v : b_div_bar) {
+        v *= inv_vol;
+    }
+
+    return b_div_bar;
+}
+
+void apply_bbar_mean(const mfem::DenseMatrix &dshape_phys, const std::vector<double> &b_div_bar,
+                     mfem::DenseMatrix &b_mat) {
+    const int nd = dshape_phys.Height();
+    for (int a = 0; a < nd; ++a) {
+        for (int c = 0; c < 3; ++c) {
+            const int col = 3 * a + c;
+            const double delta_div =
+                (b_div_bar[static_cast<size_t>(col)] - dshape_phys(a, c)) / 3.0;
+            b_mat(0, col) += delta_div;
+            b_mat(1, col) += delta_div;
+            b_mat(2, col) += delta_div;
+        }
+    }
+}
+
 // Build exact element stiffness matrix for a standard or B-bar (P2/P0) element.
 void assemble_element_stiffness_standard_or_bbar(
     mfem::ElementTransformation &tr,
@@ -180,44 +224,14 @@ void assemble_element_stiffness_standard_or_bbar(
         return;
     }
 
-    // Exact B-bar (P2/P0): cell-averaged dilatation div_bar = (1/V_e) int_e (div u) dV.
-    // B_bar_q = B_q + (1/3) * m_vol * (b_div_bar - b_div_q)^T, where m_vol = [1, 1, 1, 0, 0, 0]^T.
-    std::vector<double> b_div_bar(static_cast<size_t>(n_el_dofs), 0.0);
-    double vol = 0.0;
-    for (int q = 0; q < ir.GetNPoints(); ++q) {
-        const mfem::IntegrationPoint &ip = ir.IntPoint(q);
-        tr.SetIntPoint(&ip);
-        fe.CalcDShape(ip, dshape_ref);
-        mfem::Mult(dshape_ref, tr.InverseJacobian(), dshape_phys);
-        const double w = ip.weight * tr.Weight();
-        vol += w;
-        for (int a = 0; a < nd; ++a) {
-            b_div_bar[static_cast<size_t>(3 * a + 0)] += w * dshape_phys(a, 0);
-            b_div_bar[static_cast<size_t>(3 * a + 1)] += w * dshape_phys(a, 1);
-            b_div_bar[static_cast<size_t>(3 * a + 2)] += w * dshape_phys(a, 2);
-        }
-    }
-    const double inv_vol = (vol > 0.0) ? (1.0 / vol) : 0.0;
-    for (double &v : b_div_bar) {
-        v *= inv_vol;
-    }
-
+    const auto b_div_bar = mean_gradient_for_bbar(tr, fe);
     for (int q = 0; q < ir.GetNPoints(); ++q) {
         const mfem::IntegrationPoint &ip = ir.IntPoint(q);
         tr.SetIntPoint(&ip);
         fe.CalcDShape(ip, dshape_ref);
         mfem::Mult(dshape_ref, tr.InverseJacobian(), dshape_phys);
         build_standard_b_matrix(dshape_phys, b_mat);
-        for (int a = 0; a < nd; ++a) {
-            for (int c = 0; c < 3; ++c) {
-                const int col = 3 * a + c;
-                const double delta_div =
-                    (b_div_bar[static_cast<size_t>(col)] - dshape_phys(a, c)) / 3.0;
-                b_mat(0, col) += delta_div;
-                b_mat(1, col) += delta_div;
-                b_mat(2, col) += delta_div;
-            }
-        }
+        apply_bbar_mean(dshape_phys, b_div_bar, b_mat);
         const double w = ip.weight * tr.Weight();
         accumulate_bt_c_b(b_mat, c_lab, w, out_ke);
     }
@@ -473,6 +487,13 @@ bool FemElasticOperators::element_uses_b_bar(
         }
     }
     return false;
+}
+
+std::vector<double> FemElasticOperators::bbar_mean_gradient(int e) const {
+    const auto &fe = *u_fespace_->GetFE(e);
+    const auto *mat = material_for_element(e);
+    if (!mat || !element_uses_b_bar(fe.GetGeomType(), *mat)) return {};
+    return mean_gradient_for_bbar(*mesh_space_->submesh->GetElementTransformation(e), fe);
 }
 
 const ElasticRegionMaterial *FemElasticOperators::material_for_element(int elem_idx) const {
@@ -1723,15 +1744,20 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
         const int q_order = coupling_quadrature_order(fe, *mat);
         const mfem::IntegrationRule &ir = mfem::IntRules.Get(geom, q_order);
 
-        for (int q = 0; q < ir.GetNPoints(); ++q) {
-            const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+        const auto mean_gradient = bbar_mean_gradient(e);
+        const auto *stiffness_rule = mean_gradient.empty() ? nullptr : &mfem::IntRules.Get(geom, 2 * fe.GetOrder());
+        const int nq = ir.GetNPoints();
+        const int total_rows = nq + (stiffness_rule ? stiffness_rule->GetNPoints() : 0);
+        for (int q = 0; q < total_rows; ++q) {
+            const bool stiffness_row = q >= nq;
+            const auto &ip = stiffness_row ? stiffness_rule->IntPoint(q - nq) : ir.IntPoint(q);
             tr.SetIntPoint(&ip);
             fe_m->CalcShape(ip, m_shape);
             fe.CalcShape(ip, u_shape);
             fe.CalcDShape(ip, dshape_ref);
             mfem::Mult(dshape_ref, tr.InverseJacobian(), dshape_phys);
             build_standard_b_matrix(dshape_phys, b_mat);
-            build_rotation_b_theta(dshape_phys, b_theta);
+            if (stiffness_row) apply_bbar_mean(dshape_phys, mean_gradient, b_mat);
 
             const double w = ip.weight * tr.Weight();
 
@@ -1744,6 +1770,33 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
                     if (viscous) eps_rate[r] += b * v_loc[i];
                 }
             }
+            Vec6 sig_tot{};
+            double eden_el_q = 0.0;
+            if (!stiffness_rule || stiffness_row) {
+                for (int r = 0; r < 6; ++r) {
+                    double sig_el = 0.0, sig_vis = 0.0;
+                    for (int k = 0; k < 6; ++k) {
+                        sig_el += mat->c_lab[r][k] * eps_v[k];
+                        if (viscous) {
+                            const double eta = (mat->has_kelvin_voigt ? mat->eta_lab[r][k] : 0.0) +
+                                               mat->rayleigh_beta_s * mat->c_lab[r][k];
+                            sig_vis += eta * eps_rate[k];
+                        }
+                    }
+                    eden_el_q += 0.5 * eps_v[r] * sig_el;
+                    sig_tot[r] = sig_el + sig_vis;
+                }
+            }
+            if (stiffness_row) {
+                for (int a = 0; a < nv; ++a) {
+                    const size_t v = elem_verts[a];
+                    const double wa = w * m_shape(a);
+                    out_fields.eden_el[v] += wa * eden_el_q;
+                    for (int r = 0; r < 6; ++r) out_fields.sigma_6[6*v + r] += wa * sig_tot[r];
+                }
+                continue;
+            }
+            build_rotation_b_theta(dshape_phys, b_theta);
             Vec3 theta_q{0.0, 0.0, 0.0};
             for (int r = 0; r < 3; ++r) {
                 double s = 0.0;
@@ -1768,18 +1821,6 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
                     m_q[1] += sa * m_parent_soa[1u * n_parent_nodes + pv];
                     m_q[2] += sa * m_parent_soa[2u * n_parent_nodes + pv];
                 }
-            }
-
-            // Elastic stress sigma_el = C_lab * eps_v, elastic energy density = 0.5 * eps_v . sigma_el.
-            Vec6 sig_el{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-            double eden_el_q = 0.0;
-            for (int r = 0; r < 6; ++r) {
-                double s = 0.0;
-                for (int k = 0; k < 6; ++k) {
-                    s += mat->c_lab[r][k] * eps_v[static_cast<size_t>(k)];
-                }
-                sig_el[static_cast<size_t>(r)] = s;
-                eden_el_q += 0.5 * eps_v[static_cast<size_t>(r)] * s;
             }
 
             Vec6 sig_mel{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
@@ -1807,17 +1848,7 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
                 eps_v[0], eps_v[1], eps_v[2],
                 0.5 * eps_v[3], 0.5 * eps_v[4], 0.5 * eps_v[5],
             };
-            Vec6 sig_tot{};
-            for (int r = 0; r < 6; ++r) {
-                sig_tot[r] = sig_el[r] + sig_mel[r];
-                if (viscous) {
-                    for (int k = 0; k < 6; ++k) {
-                        const double eta = (mat->has_kelvin_voigt ? mat->eta_lab[r][k] : 0.0) +
-                                           mat->rayleigh_beta_s * mat->c_lab[r][k];
-                        sig_tot[r] += eta * eps_rate[k];
-                    }
-                }
-            }
+            for (int r = 0; r < 6; ++r) sig_tot[r] += sig_mel[r];
             const Mat3 omega = axial_theta_to_omega_tensor(theta_q);
             const Vec3 omega_3{omega[1][2], omega[0][2], omega[0][1]};
             const Vec3 sig_rot_3{rot.sigma_rot[1][2], rot.sigma_rot[0][2], rot.sigma_rot[0][1]};

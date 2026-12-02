@@ -805,6 +805,8 @@ bool build_device_csr_triple(const FemElasticOperators &ops,
 
     std::vector<int> elem_q{0}, elem_v{0}, elem_d{0}, vertices, parents, dofs, elem_mat;
     std::vector<uint8_t> coupled;
+    std::vector<int> coupling_end, mean_offsets;
+    std::vector<double> mean_gradients;
     std::vector<int> q_elem, q_shape{0}, q_grad{0};
     std::vector<double> m_values, u_values, grad_xyz, weights;
     std::vector<DeviceMelAnisotropy> anisotropy;
@@ -827,7 +829,10 @@ bool build_device_csr_triple(const FemElasticOperators &ops,
         auto &tr = *mesh.GetElementTransformation(e);
         mesh.GetElementVertices(e, ev);
         fes.GetElementDofs(e, ed);
-        const int nv = ev.Size(), nd = ed.Size(), nq = rule.GetNPoints();
+        const auto mean_gradient = ops.bbar_mean_gradient(e);
+        const auto *stiffness_rule = mean_gradient.empty() ? nullptr : &mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder());
+        const int nv = ev.Size(), nd = ed.Size(), coupling_rows = rule.GetNPoints();
+        const int nq = coupling_rows + (stiffness_rule ? stiffness_rule->GetNPoints() : 0);
         const size_t max_index = std::numeric_limits<int>::max();
         if (q_elem.size() + nq > max_index || vertices.size() + nv > max_index ||
             dofs.size() + nd > max_index || m_values.size() + size_t(nq) * nv > max_index ||
@@ -843,7 +848,15 @@ bool build_device_csr_triple(const FemElasticOperators &ops,
             vertices.push_back(v);
             parents.push_back(static_cast<int>(space.mech_vertex_to_parent[v]));
         }
-        for (const int j : ed) dofs.push_back(j >= 0 ? j : -1 - j);
+        coupling_end.push_back(static_cast<int>(q_elem.size()) + coupling_rows);
+        mean_offsets.push_back(stiffness_rule ? static_cast<int>(mean_gradients.size()/3) : -1);
+        for (int j = 0; j < nd; ++j) {
+            dofs.push_back(ed[j] >= 0 ? ed[j] : -1 - ed[j]);
+            if (stiffness_rule) {
+                const double sign = ed[j] >= 0 ? 1.0 : -1.0;
+                for (int c = 0; c < 3; ++c) mean_gradients.push_back(sign * mean_gradient[3*j+c]);
+            }
+        }
         elem_v.push_back(static_cast<int>(vertices.size()));
         elem_d.push_back(static_cast<int>(dofs.size()));
         psi.SetSize(nv);
@@ -851,7 +864,8 @@ bool build_device_csr_triple(const FemElasticOperators &ops,
         ref_grad.SetSize(nd, 3);
         phys_grad.SetSize(nd, 3);
         for (int q = 0; q < nq; ++q) {
-            const auto &ip = rule.IntPoint(q);
+            const bool stiffness_row = q >= coupling_rows;
+            const auto &ip = stiffness_row ? stiffness_rule->IntPoint(q - coupling_rows) : rule.IntPoint(q);
             tr.SetIntPoint(&ip);
             m_fe->CalcShape(ip, psi);
             fe.CalcShape(ip, phi);
@@ -864,7 +878,7 @@ bool build_device_csr_triple(const FemElasticOperators &ops,
                 const int v = ev[a];
                 const double wa = w * psi(a);
                 m_values.push_back(psi(a));
-                mech_volume[v] += wa;
+                if (!stiffness_row) mech_volume[v] += wa;
             }
             for (int j = 0; j < nd; ++j) {
                 const double sign = ed[j] >= 0 ? 1.0 : -1.0;
@@ -886,7 +900,11 @@ bool build_device_csr_triple(const FemElasticOperators &ops,
     for (int p = 0; p < out.n_parent_nodes; ++p) {
         inverse_magnetic_weight[p] = ops.inverse_magnetic_weight(p, parent_lumped_vol);
     }
-    if (!gpu_upload_vector(elem_q, &out.d_elem_q_offsets, "coupling element rows", error) ||
+    if ((!mean_gradients.empty() &&
+            (!gpu_upload_vector(coupling_end, &out.d_elem_coupling_end, "coupling row ends", error) ||
+             !gpu_upload_vector(mean_offsets, &out.d_elem_mean_offset, "B-bar element offsets", error) ||
+             !gpu_upload_vector(mean_gradients, &out.d_mean_grad, "B-bar mean gradients", error))) ||
+        !gpu_upload_vector(elem_q, &out.d_elem_q_offsets, "coupling element rows", error) ||
         !gpu_upload_vector(elem_v, &out.d_elem_vert_offsets, "coupling vertex offsets", error) ||
         !gpu_upload_vector(elem_d, &out.d_elem_dof_offsets, "coupling dof offsets", error) ||
         !gpu_upload_vector(vertices, &out.d_mech_vertices, "coupling vertices", error) ||
@@ -1824,6 +1842,7 @@ void MechDeviceCsrTriple::release() noexcept
 #if FULLMAG_HAS_CUDA_RUNTIME
     auto f = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
     f(d_elem_q_offsets); f(d_elem_vert_offsets); f(d_elem_dof_offsets);
+    f(d_elem_coupling_end); f(d_elem_mean_offset); f(d_mean_grad);
     f(d_mech_vertices); f(d_parent_vertices); f(d_scalar_dofs); f(d_elem_mat); f(d_coupled);
     f(d_q_elem); f(d_q_shape_offsets); f(d_q_grad_offsets); f(d_m_shape); f(d_u_shape);
     f(d_grad_xyz); f(d_q_weight); f(d_vertex_inv_volume); f(d_parent_inv_mu0_ms_w);
@@ -4699,6 +4718,74 @@ bool probe_tet_magnetoelastic_moments(int order, cudaStream_t stream,
     return true;
 }
 
+// A trilinear Hex8 displacement with fluctuating dilatation and zero mean divergence.
+// Its B-bar bulk energy vanishes, while kinematic strain and magnetostrictive stress remain physical.
+bool probe_bbar_energy_and_stress(cudaStream_t stream, double &max_error, std::string &error)
+{
+    auto mesh = make_probe_box_mesh(1, 1, 1, 1.0, 1.0, 1.0, mfem::Element::HEXAHEDRON);
+    MechanicalSubMeshSpace space;
+    if (!build_probe_submesh(*mesh, {1}, {1}, 1, space, error)) return false;
+    auto mat = make_probe_iso_material(1, true, 30.0, 0.48, 1.0);
+    mat.b1_j_m3 = 0.2;
+    mat.b2_j_m3 = 0.0;
+    mat.eta_lab = mat.c_lab;
+    mat.has_kelvin_voigt = true;
+    mat.rayleigh_beta_s = 0.5;
+    MechanicalConstraintSet constraints;
+    FemElasticOperators ops;
+    if (!init_probe_ops_with_bcs(space, {mat}, {}, false, false, constraints, ops, error)) return false;
+    constexpr int np = 8;
+    const int nd = ops.n_vdofs();
+    const double amplitude = 0.01, rate = 0.2;
+    std::vector<double> inputs(3 * np + 2 * nd, 0.0);
+    std::fill_n(inputs.data(), np, 1.0);
+    mfem::Vector u(inputs.data() + 3*np, nd), v(inputs.data() + 3*np + nd, nd);
+    for (int j = 0; j < np; ++j) {
+        const auto *x = space.submesh->GetVertex(j);
+        const int ux = ops.u_fespace().DofToVDof(j, 0);
+        u(ux) = amplitude * x[0] * (x[1] - 0.5);
+        v(ux) = rate * u(ux);
+    }
+    MechanicalFieldSnapshotBuffers cpu;
+    if (!ops.reconstruct_mechanical_fields(inputs.data(), np, u, v, false, cpu, error)) return false;
+    MechDeviceCsrTriple grid;
+    DeviceFieldReconData out;
+    if (!build_device_csr_triple(ops, {}, grid, error) || !build_device_field_recon_data(np, out, error)) return false;
+    double *raw = nullptr;
+    if (!gpu_upload_vector(inputs, &raw, "B-bar snapshot input", error)) return false;
+    std::unique_ptr<double, decltype(&cudaFree)> device(raw, &cudaFree);
+    launch_reconstruct_mechanical_fields_kernel(out, grid, raw, raw + np, raw + 2*np, raw + 3*np, raw + 3*np + nd, stream);
+    std::array<double, np> energy{};
+    std::array<double, 6*np> strain{}, stress{};
+    if (!check_cuda(cudaMemcpyAsync(energy.data(), out.d_out_eden_el, sizeof(energy), cudaMemcpyDeviceToHost, stream), "B-bar energy density", error) ||
+        !check_cuda(cudaMemcpyAsync(strain.data(), out.d_out_eps6, sizeof(strain), cudaMemcpyDeviceToHost, stream), "B-bar kinematic strain", error) ||
+        !check_cuda(cudaMemcpyAsync(stress.data(), out.d_out_sigma6, sizeof(stress), cudaMemcpyDeviceToHost, stream), "B-bar stress", error) ||
+        !check_cuda(cudaStreamSynchronize(stream), "B-bar snapshot", error)) return false;
+    auto compare = [&](double value, double target, double scale) {
+        max_error = std::isfinite(value) ? std::max(max_error, std::abs(value - target) / scale) : 1.0;
+    };
+    const double shear = mat.c_lab[5][5], energy_scale = shear * amplitude * amplitude;
+    compare(cpu.e_el_j, 2.0 * energy_scale / 9.0, energy_scale);
+    for (int j = 0; j < np; ++j) {
+        const auto *x = space.submesh->GetVertex(j);
+        const double t = (x[1] - 0.5) / 3.0, x_bar = (1.0 + x[0]) / 3.0;
+        const double x2_bar = (1.0 + 2.0*x[0]) / 6.0;
+        const double expected_energy = energy_scale * (1.0/18.0 + 0.5*x2_bar);
+        compare(cpu.eden_el[j], expected_energy, energy_scale);
+        compare(energy[j], expected_energy, energy_scale);
+        compare(strain[6*j], amplitude*t, amplitude);
+        compare(cpu.eps_ten_6[6*j], amplitude*t, amplitude);
+        const double g = shear * amplitude * (1.0 + rate * 1.5);
+        const double dev = (2.0*g*t + mat.b1_j_m3) / 3.0;
+        const double want[6] = {2.0*dev, -dev, -dev, 0.0, 0.0, g*x_bar};
+        for (int c = 0; c < 6; ++c) {
+            compare(cpu.sigma_6[6*j+c], want[c], g);
+            compare(stress[6*j+c], want[c], g);
+        }
+    }
+    return true;
+}
+
 // Three unit Hex8s: uncoupled ferromagnet (3M), active ferromagnet (M), nonmagnetic substrate.
 // A uniform strain gives a constant -de/dmx only in the middle cell. Its contribution
 // to each interface vertex is identical; only the total magnetic moment differs.
@@ -5294,7 +5381,8 @@ bool probe_device_csr_triple_fd_and_primal_dual(std::string &out_json, std::stri
         }
     }
     double coupling_cpu_error = 0.0;
-    if (!probe_magnetic_interface_field(stream, coupling_cpu_error, error)) {
+    if (!probe_bbar_energy_and_stress(stream, coupling_cpu_error, error) ||
+        !probe_magnetic_interface_field(stream, coupling_cpu_error, error)) {
         cudaStreamDestroy(stream);
         return false;
     }

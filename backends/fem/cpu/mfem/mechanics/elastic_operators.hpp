@@ -136,6 +136,8 @@ public:
     /// Visit the engineering strain operator (6 x vector DOFs) used to generate thermal stress.
     bool visit_kv_noise_strains(int elem, const std::function<void(const mfem::DenseMatrix &, double)> &visit) const;
     bool uses_projected_kv_noise(int elem) const;
+    /// Mean gradients for elements whose stiffness and material damping use B-bar, ordered [3*a + axis].
+    std::vector<double> bbar_mean_gradient(int elem) const;
 
     /// Sample exact discrete Kelvin-Voigt FDT thermal force on element elem_idx using the
     /// IDENTICAL element strain operator as assemble_base_matrices (MITC6/ANS+EAS-1 with exact

@@ -111,6 +111,10 @@ struct MelQuadratureView {
     int n_parent_nodes = 0;
     int n_mech_scalar_dofs = 0;
     int *d_elem_q_offsets = nullptr;
+    // B-bar elements append stiffness-rule rows after their coupling-rule rows.
+    int *d_elem_coupling_end = nullptr;
+    int *d_elem_mean_offset = nullptr; // in scalar DOFs, -1 for standard elements
+    double *d_mean_grad = nullptr;
     int *d_elem_vert_offsets = nullptr;
     int *d_elem_dof_offsets = nullptr;
     int *d_mech_vertices = nullptr;

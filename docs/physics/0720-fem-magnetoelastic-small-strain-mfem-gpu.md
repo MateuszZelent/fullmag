@@ -103,7 +103,14 @@ The native CUDA regression checks this energy, force work, the field at all four
 vertices and the projected density for both displacement orders. Both FEM lanes
 project the total symmetric stress in Pa at the same quadrature points. Its
 viscous part is $(\eta_{\rm KV}^{\rm lab}+\beta_R C^{\rm lab}) B v$ with engineering
-shear rates in $Bv$. The elastic energy uses only the stored strain.
+shear rates in $Bv$. On B-bar elements, the elastic energy, elastic stress and
+material viscous stress use the same quadrature and mean dilatation as their
+assembled stiffness and damping operators. At each point their deviatoric
+strain is unchanged. The kinematic strain and magnetoelastic constitutive
+law continue to use the physical displacement gradient. For a unit isotropic
+Hex8 with $u_x=a x(y-1/2)$ and $u_y=u_z=0$, the projected elastic energy
+is $2G a^2/9$ J, where $G$ is the shear modulus. The unprojected bulk term
+would add $K a^2/24$ J for bulk modulus $K$.
 Mass damping and boundary impedance contribute body and boundary forces.
 
 Tabulated acoustic envelopes use the exact sample value at each listed time,

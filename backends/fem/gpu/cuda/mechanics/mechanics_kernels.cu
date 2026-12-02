@@ -641,7 +641,7 @@ __global__ void quadrature_force_kernel(MelQuadratureView grid,
     const int q = blockIdx.x * blockDim.x + threadIdx.x;
     if (q >= grid.n_rows) return;
     const int e = grid.d_q_elem[q];
-    if (!grid.d_coupled[e]) return;
+    if (!grid.d_coupled[e] || (grid.d_elem_coupling_end && q >= grid.d_elem_coupling_end[e])) return;
     const auto &mat = grid.d_materials[grid.d_elem_mat[e]];
     double m[3]{}, sig[6];
     interpolate_m(grid, e, q, mx, my, mz, m);
@@ -681,7 +681,10 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
     const int q = blockIdx.x * blockDim.x + threadIdx.x;
     if (q >= grid.n_rows) return;
     const int e = grid.d_q_elem[q];
-    const bool coupled = grid.d_coupled[e];
+    const bool stiffness_row = grid.d_elem_coupling_end && q >= grid.d_elem_coupling_end[e];
+    const bool coupled = grid.d_coupled[e] && !stiffness_row;
+    const bool project_material = project_maps &&
+        (stiffness_row || !grid.d_elem_mean_offset || grid.d_elem_mean_offset[e] < 0);
     if (!project_maps && !coupled) {
         if (row_energy) row_energy[q] = 0.0;
         return;
@@ -691,6 +694,8 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
     const int grad0 = grid.d_q_grad_offsets[q];
     const double *grads = grid.d_grad_xyz + size_t(3) * grad0;
     double gu[3][3]{}, gv[3][3]{}, velocity[3]{};
+    double mean_div_u = 0.0, mean_div_v = 0.0;
+    const double *mean_grad = stiffness_row ? grid.d_mean_grad + 3 * static_cast<size_t>(grid.d_elem_mean_offset[e]) : nullptr;
     for (int j = j0; j < grid.d_elem_dof_offsets[e + 1]; ++j) {
         const int dof = 3 * grid.d_scalar_dofs[j];
         const double *grad = grads + 3 * (j - j0);
@@ -698,14 +703,20 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
             for (int k = 0; k < 3; ++k) gu[c][k] += u[dof + c] * grad[k];
             if (project_maps) {
                 const double vc = v[dof + c];
-                velocity[c] += vc * grid.d_u_shape[grad0 + (j - j0)];
-                if (mat.viscous_stress) {
+                if (stiffness_row) {
+                    const double mean = mean_grad[3 * (j - j0) + c];
+                    mean_div_u += mean * u[dof + c];
+                    mean_div_v += mean * vc;
+                } else {
+                    velocity[c] += vc * grid.d_u_shape[grad0 + (j - j0)];
+                }
+                if (project_material && mat.viscous_stress) {
                     for (int k = 0; k < 3; ++k) gv[c][k] += vc * grad[k];
                 }
             }
         }
     }
-    const double eps[6] = {gu[0][0], gu[1][1], gu[2][2],
+    double eps[6] = {gu[0][0], gu[1][1], gu[2][2],
         gu[1][2] + gu[2][1], gu[0][2] + gu[2][0], gu[0][1] + gu[1][0]};
     const double theta[3] = {0.5 * (gu[2][1] - gu[1][2]), 0.5 * (gu[0][2] - gu[2][0]),
         0.5 * (gu[1][0] - gu[0][1])};
@@ -727,9 +738,14 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
     const double w = grid.d_q_weight[q];
     if (row_energy) row_energy[q] = w * energy;
     double e_el = 0.0;
-    if (project_maps) {
-        const double rate[6] = {gv[0][0], gv[1][1], gv[2][2],
+    if (project_material) {
+        double rate[6] = {gv[0][0], gv[1][1], gv[2][2],
             gv[1][2] + gv[2][1], gv[0][2] + gv[2][0], gv[0][1] + gv[1][0]};
+        if (stiffness_row) {
+            const double du = (mean_div_u - (eps[0] + eps[1] + eps[2])) / 3.0;
+            const double dv = (mean_div_v - (rate[0] + rate[1] + rate[2])) / 3.0;
+            for (int axis = 0; axis < 3; ++axis) { eps[axis] += du; rate[axis] += dv; }
+        }
         int upper = 0;
         double sig_el[6]{};
         for (int i = 0; i < 6; ++i) {
@@ -757,12 +773,12 @@ __global__ void quadrature_response_kernel(MelQuadratureView grid,
         if (project_maps) {
             const size_t mv = grid.d_mech_vertices[a];
             const double scale = wa * grid.d_vertex_inv_volume[mv];
-            for (int c = 0; c < 6; ++c) {
+            for (int c = 0; c < 6; ++c) atomicAdd(maps.d_out_sigma6 + 6 * mv + c, scale * stress[c]);
+            if (project_material) atomicAdd(maps.d_out_eden_el + mv, scale * e_el);
+            if (stiffness_row) continue;
+            for (int c = 0; c < 6; ++c)
                 atomicAdd(maps.d_out_eps6 + 6 * mv + c, scale * (c < 3 ? eps[c] : 0.5 * eps[c]));
-                atomicAdd(maps.d_out_sigma6 + 6 * mv + c, scale * stress[c]);
-            }
             atomicAdd(maps.d_out_eden_mel + mv, scale * energy);
-            atomicAdd(maps.d_out_eden_el + mv, scale * e_el);
             atomicAdd(maps.d_out_eden_kin + mv, scale * 0.5 * mat.rho * dev_dot3(velocity, velocity));
             const double omega[3] = {-theta[0], theta[1], -theta[2]};
             const double antisym[3] = {srot[5], srot[2], srot[1]};
@@ -829,7 +845,8 @@ __global__ void assemble_krot_csr_kernel(
     const int *lower_map = (elem_lower_csr_idx != nullptr) ? (elem_lower_csr_idx + rotation_scatter_offset(e, stride3)) : nullptr;
     const int *full_map = (elem_full_csr_idx != nullptr) ? (elem_full_csr_idx + rotation_scatter_offset(e, stride3)) : nullptr;
 
-    for (int q = grid.d_elem_q_offsets[element]; q < grid.d_elem_q_offsets[element + 1]; ++q) {
+    const int end = grid.d_elem_coupling_end ? grid.d_elem_coupling_end[element] : grid.d_elem_q_offsets[element + 1];
+    for (int q = grid.d_elem_q_offsets[element]; q < end; ++q) {
         const double *dsh = grid.d_grad_xyz + size_t(3) * grid.d_q_grad_offsets[q];
         const double wJ = grid.d_q_weight[q];
         double m_q[3]{};
