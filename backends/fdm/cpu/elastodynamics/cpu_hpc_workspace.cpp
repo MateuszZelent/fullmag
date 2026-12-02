@@ -10,6 +10,7 @@
  */
 
 #include "elastodynamics_cpu.hpp"
+#include "../../core/viscous_stress.hpp"
 
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
 #include <omp.h>
@@ -476,30 +477,10 @@ inline void lk_tangential_tractions_cpu(
 }
 
 /* ── PML & Acoustic Drive Evaluators ── */
-inline void eval_pml_axis_cpu(
-    const CpuPmlAxis &ax,
-    double coord_m,
-    double &d_out,
-    double &kappa_out,
-    double &alpha_out)
-{
-    double xi = 0.0;
-    if (ax.active_minus && ax.width_m > 0.0) {
-        const double depth = ax.width_m - (coord_m - ax.axis_min_m);
-        if (depth > 0.0) xi = std::max(xi, std::min(std::max(depth / ax.width_m, 0.0), 1.0));
-    }
-    if (ax.active_plus && ax.width_m > 0.0) {
-        const double depth = ax.width_m - (ax.axis_max_m - coord_m);
-        if (depth > 0.0) xi = std::max(xi, std::min(std::max(depth / ax.width_m, 0.0), 1.0));
-    }
-    if (xi <= 0.0) {
-        d_out = 0.0; kappa_out = 1.0; alpha_out = 0.0;
-        return;
-    }
-    const double xp = std::pow(xi, ax.poly_order);
-    d_out = ax.d_max * xp;
-    kappa_out = 1.0 + (ax.kappa_max - 1.0) * xp;
-    alpha_out = ax.alpha_max * (1.0 - xi);
+inline void eval_pml_axis_cpu(const CpuPmlAxis &profiles, double coordinate, PmlOwners owners,
+                              double &d, double &kappa, double &alpha) {
+    eval_pml_profiles(profiles.data(), static_cast<uint32_t>(profiles.size()),
+                      coordinate, owners, d, kappa, alpha);
 }
 
 inline void pml_update_coeffs_cpu(
@@ -687,7 +668,7 @@ void verlet_half_kick1_drift_portable(
                                 const double noise = thermal_active
                                     ? deterministic_thermal_impulse_cpu(
                                           true, temperature_k, seed, step_id, 1u,
-                                          face_id_offset + f, info.rayleigh_damping, info.mass, dt_sub)
+                                          face_id_offset + f, info.thermal_mass_damping, info.mass, dt_sub)
                                     : 0.0;
                                 const double v_half =
                                     ((1.0 - c_half) * v_in[p] + (half_dt / info.mass) * f_in[f] + noise) /
@@ -746,7 +727,7 @@ void verlet_half_kick2_portable(
                                 const double noise = thermal_active
                                     ? deterministic_thermal_impulse_cpu(
                                           true, temperature_k, seed, step_id, 2u,
-                                          face_id_offset + f, info.rayleigh_damping, info.mass, dt_sub)
+                                          face_id_offset + f, info.thermal_mass_damping, info.mass, dt_sub)
                                     : 0.0;
                                 v_io[p] = ((1.0 - c_half) * v_io[p] + (half_dt / info.mass) * f_in[f] + noise) /
                                           (1.0 + c_half);
@@ -2223,13 +2204,7 @@ bool cpu_hpc_workspace_init(
     std::vector<BcSpec> bcs;
     bcs.reserve(desc.boundary_condition_count);
     ws.pml = CpuAdeCfsPmlState{};
-    for (int a = 0; a < 3; ++a) {
-        ws.pml.axes[a].axis_min_m = ws.origin[a];
-        const double len = (a == 0) ? (ws.nx * ws.dx) : ((a == 1) ? (ws.ny * ws.dy) : (ws.nz * ws.dz));
-        ws.pml.axes[a].axis_max_m = ws.origin[a] + len;
-        ws.pml.axes[a].kappa_max = 1.0;
-        ws.pml.axes[a].poly_order = 3.0;
-    }
+    std::vector<PmlBounds> pml_extents;
     double max_v_global = 0.0;
     for (uint32_t mid = 1u; mid <= m_count; ++mid) max_v_global = std::max(max_v_global, ws.materials[mid].v_max);
 
@@ -2272,13 +2247,18 @@ bool cpu_hpc_workspace_init(
                 const double d_max = -(p_ord + 1.0) * std::max(max_v_global, 1.0) * std::log(r0) /
                                      (2.0 * std::max(width, 1.0e-15));
                 const double alpha_max = (b.cfs_f0_hz > 0.0) ? (2.0 * kPi * b.cfs_f0_hz) : 0.0;
-                auto &pa = ws.pml.axes[ax];
-                if (f % 2 == 0) pa.active_minus = 1u; else pa.active_plus = 1u;
-                pa.width_m = std::max(pa.width_m, width);
-                pa.d_max = std::max(pa.d_max, d_max);
-                pa.kappa_max = std::max(pa.kappa_max, 1.0);
-                pa.alpha_max = std::max(pa.alpha_max, alpha_max);
-                pa.poly_order = p_ord;
+                if (pml_extents.empty()) {
+                    pml_extents = pml_bounds(ws.material_id_mask, m_count, ws.origin,
+                        {ws.nx, ws.ny, ws.nz}, {ws.dx, ws.dy, ws.dz}, ext && ext->bc_owner_material_id);
+                }
+                const bool plus = (f % 2) != 0;
+                if (spec.owner_mat >= pml_extents.size() ||
+                    !std::isfinite(pml_extents[spec.owner_mat][plus][ax])) {
+                    err_out = "fdm_cpu_native_hpc: empty or unknown PML material";
+                    return false;
+                }
+                ws.pml.axes[ax].push_back({spec.owner_mat, plus,
+                    pml_extents[spec.owner_mat][plus][ax], width, d_max, alpha_max});
             }
         }
         bcs.push_back(spec);
@@ -2429,9 +2409,12 @@ bool cpu_hpc_workspace_init(
                         const auto &mm = ws.materials[mat_m];
                         const auto &mp = ws.materials[mat_p];
                         info.mass = 0.5 * (mm.rho + mp.rho) * ws.vc;
-                        info.rayleigh_damping =
-                            (0.5 * (mm.rho * mm.alpha_m + mp.rho * mp.alpha_m) * ws.vc) /
-                            std::max(info.mass, 1.0e-30);
+                        const double rho_sum = mm.rho + mp.rho;
+                        const double damping_m = mm.rho * mm.alpha_m;
+                        const double damping_p = mp.rho * mp.alpha_m;
+                        info.rayleigh_damping = (damping_m + damping_p) / rho_sum;
+                        info.thermal_mass_damping = ((mm.thermal_bath ? damping_m : 0.0) +
+                                                     (mp.thermal_bath ? damping_p : 0.0)) / rho_sum;
                     } else {
                         const uint16_t mat_a = (cm >= 0) ? mat_m : mat_p;
                         info.outward_sign = (cm >= 0) ? int8_t{+1} : int8_t{-1};
@@ -2439,6 +2422,7 @@ bool cpu_hpc_workspace_init(
                         const auto &ma = ws.materials[mat_a];
                         info.mass = 0.5 * ma.rho * ws.vc;
                         info.rayleigh_damping = ma.alpha_m;
+                        info.thermal_mass_damping = ma.thermal_bath ? ma.alpha_m : 0.0;
 
                         bool is_dir_n = false, is_dir_t = false;
                         double u_dir_n = 0.0, t_n = 0.0, z_n = 0.0, z_t = 0.0;
@@ -3515,8 +3499,8 @@ bool cpu_hpc_evaluate_forces(
                     ws.origin[2] + (iz + ((fam == kEdgeXy) ? 0.5 : 0.0)) * ws.dz,
                 };
                 double dq = 0.0, kq = 1.0, aq = 0.0, dp = 0.0, kp = 1.0, ap = 0.0;
-                eval_pml_axis_cpu(ws.pml.axes[q], pos[q], dq, kq, aq);
-                eval_pml_axis_cpu(ws.pml.axes[p], pos[p], dp, kp, ap);
+                eval_pml_axis_cpu(ws.pml.axes[q], pos[q], pml_edge_owners(e, ws.material_id_mask.data()), dq, kq, aq);
+                eval_pml_axis_cpu(ws.pml.axes[p], pos[p], pml_edge_owners(e, ws.material_id_mask.data()), dp, kp, ap);
                 if (dq <= 0.0 && dp <= 0.0 && std::fabs(kq - 1.0) <= 1e-15 && std::fabs(kp - 1.0) <= 1e-15) continue;
                 double g1_raw = 0.0, g2_raw = 0.0;
                 edge_known_gammas_cpu(e, ws.dims, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(), false, g1_raw, g2_raw);
@@ -3571,7 +3555,7 @@ bool cpu_hpc_evaluate_forces(
             };
             for (int a = 0; a < 3; ++a) {
                 double d = 0.0, kappa = 1.0, alpha = 0.0;
-                eval_pml_axis_cpu(ws.pml.axes[a], pos[a], d, kappa, alpha);
+                eval_pml_axis_cpu(ws.pml.axes[a], pos[a], PmlOwners{{ws.material_id_mask[c]}}, d, kappa, alpha);
                 if (d <= 0.0 && std::fabs(kappa - 1.0) <= 1e-15) continue;
                 const double raw = ws.cell_eps_voigt[6u * c + a];
                 double psi = ws.pml.psi_cell_eps[3u * c + a];
@@ -3670,9 +3654,9 @@ bool cpu_hpc_evaluate_forces(
             const uint32_t iz = static_cast<uint32_t>(f / (static_cast<uint64_t>(ws.fx_nx) * ws.ny));
             const double px = ws.origin[0] + ix * ws.dx, py = ws.origin[1] + (iy + 0.5) * ws.dy, pz = ws.origin[2] + (iz + 0.5) * ws.dz;
             double d0, k0, a0, d1, k1, a1, d2, k2, a2;
-            eval_pml_axis_cpu(ws.pml.axes[0], px, d0, k0, a0);
-            eval_pml_axis_cpu(ws.pml.axes[1], py, d1, k1, a1);
-            eval_pml_axis_cpu(ws.pml.axes[2], pz, d2, k2, a2);
+            eval_pml_axis_cpu(ws.pml.axes[0], px, pml_face_owners(info, ws.material_id_mask.data()), d0, k0, a0);
+            eval_pml_axis_cpu(ws.pml.axes[1], py, pml_face_owners(info, ws.material_id_mask.data()), d1, k1, a1);
+            eval_pml_axis_cpu(ws.pml.axes[2], pz, pml_face_owners(info, ws.material_id_mask.data()), d2, k2, a2);
             if (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0) continue;
             double df = 0.0;
             if (d0 > 0.0 && info.c_minus >= 0 && info.c_plus >= 0) {
@@ -3709,9 +3693,9 @@ bool cpu_hpc_evaluate_forces(
             const uint32_t iz = static_cast<uint32_t>(f / (static_cast<uint64_t>(ws.nx) * ws.fy_ny));
             const double px = ws.origin[0] + (ix + 0.5) * ws.dx, py = ws.origin[1] + iy * ws.dy, pz = ws.origin[2] + (iz + 0.5) * ws.dz;
             double d0, k0, a0, d1, k1, a1, d2, k2, a2;
-            eval_pml_axis_cpu(ws.pml.axes[0], px, d0, k0, a0);
-            eval_pml_axis_cpu(ws.pml.axes[1], py, d1, k1, a1);
-            eval_pml_axis_cpu(ws.pml.axes[2], pz, d2, k2, a2);
+            eval_pml_axis_cpu(ws.pml.axes[0], px, pml_face_owners(info, ws.material_id_mask.data()), d0, k0, a0);
+            eval_pml_axis_cpu(ws.pml.axes[1], py, pml_face_owners(info, ws.material_id_mask.data()), d1, k1, a1);
+            eval_pml_axis_cpu(ws.pml.axes[2], pz, pml_face_owners(info, ws.material_id_mask.data()), d2, k2, a2);
             if (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0) continue;
             double df = 0.0;
             if (d0 > 0.0) {
@@ -3749,9 +3733,9 @@ bool cpu_hpc_evaluate_forces(
                 const uint32_t iz = static_cast<uint32_t>(f / (static_cast<uint64_t>(ws.nx) * ws.ny));
                 const double px = ws.origin[0] + (ix + 0.5) * ws.dx, py = ws.origin[1] + (iy + 0.5) * ws.dy, pz = ws.origin[2] + iz * ws.dz;
                 double d0, k0, a0, d1, k1, a1, d2, k2, a2;
-                eval_pml_axis_cpu(ws.pml.axes[0], px, d0, k0, a0);
-                eval_pml_axis_cpu(ws.pml.axes[1], py, d1, k1, a1);
-                eval_pml_axis_cpu(ws.pml.axes[2], pz, d2, k2, a2);
+                eval_pml_axis_cpu(ws.pml.axes[0], px, pml_face_owners(info, ws.material_id_mask.data()), d0, k0, a0);
+                eval_pml_axis_cpu(ws.pml.axes[1], py, pml_face_owners(info, ws.material_id_mask.data()), d1, k1, a1);
+                eval_pml_axis_cpu(ws.pml.axes[2], pz, pml_face_owners(info, ws.material_id_mask.data()), d2, k2, a2);
                 if (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0) continue;
                 double df = 0.0;
                 if (d0 > 0.0) {
@@ -4202,7 +4186,7 @@ bool cpu_hpc_imex_z_substep(
                 const double rem = ws.has_any_kv ? (fr[i] + cv[i]) : 0.0;
                 const double th1 = deterministic_thermal_impulse_cpu(
                     ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed, ws.subcycle_step_id, 1u,
-                    f_off + i, info.rayleigh_damping, info.mass, dt_sub);
+                    f_off + i, info.thermal_mass_damping, info.mass, dt_sub);
                 rhs[i] = dt_sub * info.mass * (vc[i] + th1) + 0.5 * dt_sub * dt_sub * (fe[i] + rem);
             }
         };
@@ -4230,7 +4214,7 @@ bool cpu_hpc_imex_z_substep(
                 if (info.active && !info.is_dirichlet) {
                     const double th2 = deterministic_thermal_impulse_cpu(
                         ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed, ws.subcycle_step_id, 2u,
-                        f_off + i, info.rayleigh_damping, info.mass, dt_sub);
+                        f_off + i, info.thermal_mass_damping, info.mass, dt_sub);
                     up[p] = u_old + du[i];
                     vp[p] = du[i] / dt_sub + th2;
                 } else if (info.active && info.is_dirichlet) {
@@ -4274,10 +4258,10 @@ bool cpu_hpc_imex_z_substep(
                 if (!info.active || info.is_dirichlet) { b_io[i] = 0.0; continue; }
                 const double th = deterministic_thermal_impulse_cpu(
                                       ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed, ws.subcycle_step_id, 1u,
-                                      f_off + i, info.rayleigh_damping, info.mass, dt_sub) +
+                                      f_off + i, info.thermal_mass_damping, info.mass, dt_sub) +
                                   deterministic_thermal_impulse_cpu(
                                       ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed, ws.subcycle_step_id, 2u,
-                                      f_off + i, info.rayleigh_damping, info.mass, dt_sub);
+                                      f_off + i, info.thermal_mass_damping, info.mass, dt_sub);
                 b_io[i] = 2.0 * info.mass * diff[i] + dt2 * kzd[i] + dt2 * b_io[i] + dt_sub * info.mass * th;
             }
         };
@@ -4604,6 +4588,17 @@ bool cpu_hpc_eval_h_mel_and_energies(
     double *om_ptrs[3] = {ws.edge_omega[0].data(), ws.edge_omega[1].data(), ws.edge_omega[2].data()};
     compute_edge_kinematics_cpu(ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
                                 local_ghost.data(), false, ep_ptrs, om_ptrs);
+    if (ws.has_any_kv) {
+        for (uint32_t g = 0; g < ws.n_ghost; ++g) {
+            ws.ghost_g_edot[g] = ws.bdf2_valid_steps && ws.bdf2_last_dt > 0.0
+                ? (ws.bdf2_hist[2u*g] - ws.bdf2_hist[2u*g+1u]) / ws.bdf2_last_dt : 0.0;
+        }
+        double *rates[] = {ws.edge_edot[0].data(), ws.edge_edot[1].data(), ws.edge_edot[2].data()};
+        compute_edge_kinematics_cpu(ws, ws.v.x.data(), ws.v.y.data(), ws.v.z.data(),
+                                    ws.ghost_g_edot.data(), true, rates, nullptr);
+        compute_cell_strains_and_rotations_cpu(ws, ws.v.x.data(), ws.v.y.data(), ws.v.z.data(),
+            rates[0], rates[1], rates[2], nullptr, nullptr, nullptr, ws.cell_edot_voigt.data(), nullptr);
+    }
 
     const uint64_t nc = ws.n_cells;
     const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
@@ -4680,6 +4675,7 @@ bool cpu_hpc_eval_h_mel_and_energies(
         double eps_yz = 0.0, eps_xz = 0.0, eps_xy = 0.0;
         double om_yz = 0.0, om_xz = 0.0, om_xy = 0.0;
         double e_el_edge_share = 0.0;
+        double viscous_edge_shear[3]{};
         if (!ws.plane_stress_2d) {
             const uint64_t yz_ids[4] = {e_yz(iy, iz), e_yz(iyp, iz), e_yz(iy, izp), e_yz(iyp, izp)};
             for (int k = 0; k < 4; ++k) {
@@ -4687,6 +4683,7 @@ bool cpu_hpc_eval_h_mel_and_energies(
                 eps_yz += 0.25 * ep;
                 om_yz  += 0.25 * ws.edge_omega[kEdgeYz][yz_ids[k]];
                 e_el_edge_share += 0.5 * ws.edges[kEdgeYz][yz_ids[k]].c_eff * (2.0 * ep) * (2.0 * ep) * 0.25;
+                if (mat.has_kv) viscous_edge_shear[0] += 0.5 * ws.edges[kEdgeYz][yz_ids[k]].eta_eff * ws.edge_edot[kEdgeYz][yz_ids[k]];
             }
             const uint64_t xz_ids[4] = {e_xz(ix, iz), e_xz(ixp, iz), e_xz(ix, izp), e_xz(ixp, izp)};
             for (int k = 0; k < 4; ++k) {
@@ -4694,6 +4691,7 @@ bool cpu_hpc_eval_h_mel_and_energies(
                 eps_xz += 0.25 * ep;
                 om_xz  += 0.25 * ws.edge_omega[kEdgeXz][xz_ids[k]];
                 e_el_edge_share += 0.5 * ws.edges[kEdgeXz][xz_ids[k]].c_eff * (2.0 * ep) * (2.0 * ep) * 0.25;
+                if (mat.has_kv) viscous_edge_shear[1] += 0.5 * ws.edges[kEdgeXz][xz_ids[k]].eta_eff * ws.edge_edot[kEdgeXz][xz_ids[k]];
             }
         }
         const uint64_t xy_ids[4] = {e_xy(ix, iy), e_xy(ixp, iy), e_xy(ix, iyp), e_xy(ixp, iyp)};
@@ -4702,6 +4700,7 @@ bool cpu_hpc_eval_h_mel_and_energies(
             eps_xy += 0.25 * ep;
             om_xy  += 0.25 * ws.edge_omega[kEdgeXy][xy_ids[k]];
             e_el_edge_share += 0.5 * ws.edges[kEdgeXy][xy_ids[k]].c_eff * (2.0 * ep) * (2.0 * ep) * 0.25;
+            if (mat.has_kv) viscous_edge_shear[2] += 0.5 * ws.edges[kEdgeXy][xy_ids[k]].eta_eff * ws.edge_edot[kEdgeXy][xy_ids[k]];
         }
 
         double e_v[6] = {exx, eyy, ezz, 2.0 * eps_yz, 2.0 * eps_xz, 2.0 * eps_xy};
@@ -4742,7 +4741,8 @@ bool cpu_hpc_eval_h_mel_and_energies(
                 const bool is_ortho = (i < 3 && j < 3) || (i >= 3 && i == j);
                 s += (is_ortho ? mat.c_voigt[i][j] : (th * mat.delta_c_anis[i][j])) * e_v[j];
             }
-            ws.cell_sigma_voigt[6u * c + i] = s;
+            ws.cell_sigma_voigt[6u * c + i] = s + snapshot_viscous_stress(mat, ws.plane_stress_2d, i, th,
+                mat.has_kv ? &ws.cell_edot_voigt[6u*c] : nullptr, viscous_edge_shear);
         }
 
         double e_el_norm = 0.0;

@@ -41,6 +41,7 @@ using cudssMatrix_t = void *;
 #include <vector>
 
 #include "../../../core/magnetic_overlap.hpp"
+#include "../../../core/pml_face_profile.hpp"
 
 namespace fullmag {
 namespace fdm {
@@ -180,6 +181,7 @@ struct DeviceFaceInfo {
     double mass;
     double control_volume;
     double rayleigh_damping;
+    double thermal_mass_damping;
     double abl_damping;
     double impedance_normal;
     double dirichlet_value;
@@ -267,19 +269,7 @@ struct DeviceMultilayerPullMap {
 };
 
 /* ── ADE-CFS-PML axis parameters & sparse device state ── */
-struct DevicePmlAxis {
-    uint8_t active_minus;
-    uint8_t active_plus;
-    uint16_t pad0;
-    uint32_t pad1;
-    double width_m;
-    double d_max;
-    double kappa_max;
-    double alpha_max;
-    double poly_order;
-    double axis_min_m;
-    double axis_max_m;
-};
+using DevicePmlAxis = PmlProfileView;
 
 struct DeviceAdeCfsPmlState {
     bool enabled = false;
@@ -962,6 +952,7 @@ bool elasto_solve_boundary_ghost_closure_ex(
     bool has_cell_drive,
     double *ghost_eps_out,
     cudaStream_t stream);
+bool elasto_snapshot_strain_rates(Context &ctx, cudaStream_t stream);
 bool elasto_eval_pure_viscous_forces_fp64(
     Context &ctx,
     const double *vx,

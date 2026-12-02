@@ -2501,7 +2501,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                     const double gamma = info.rayleigh_damping + info.abl_damping + info.impedance_normal / info.mass;
                     const double c_half = 0.25 * gamma * dt_sub;
                     const double th = mpi_thermal_impulse(ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed,
-                                                          ws.subcycle_step_id, 1u, f, info.rayleigh_damping, info.mass, dt_sub);
+                                                          ws.subcycle_step_id, 1u, f, info.thermal_mass_damping, info.mass, dt_sub);
                     const double vh = ((1.0 - c_half) * ws.v.x[p] + (half_dt / info.mass) * ws.fx[f] + th) / (1.0 + c_half);
                     ws.v.x[p] = vh;
                     ws.u.x[p] += dt_sub * vh;
@@ -2519,7 +2519,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                     const double gamma = info.rayleigh_damping + info.abl_damping + info.impedance_normal / info.mass;
                     const double c_half = 0.25 * gamma * dt_sub;
                     const double th = mpi_thermal_impulse(ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed,
-                                                          ws.subcycle_step_id, 1u, off_y + f, info.rayleigh_damping, info.mass, dt_sub);
+                                                          ws.subcycle_step_id, 1u, off_y + f, info.thermal_mass_damping, info.mass, dt_sub);
                     const double vh = ((1.0 - c_half) * ws.v.y[p] + (half_dt / info.mass) * ws.fy[f] + th) / (1.0 + c_half);
                     ws.v.y[p] = vh;
                     ws.u.y[p] += dt_sub * vh;
@@ -2543,7 +2543,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                         const double gamma = info.rayleigh_damping + info.abl_damping + info.impedance_normal / info.mass;
                         const double c_half = 0.25 * gamma * dt_sub;
                         const double th = mpi_thermal_impulse(ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed,
-                                                              ws.subcycle_step_id, 1u, off_z + f, info.rayleigh_damping, info.mass, dt_sub);
+                                                              ws.subcycle_step_id, 1u, off_z + f, info.thermal_mass_damping, info.mass, dt_sub);
                         const double vh = ((1.0 - c_half) * ws.v.z[p] + (half_dt / info.mass) * ws.fz[f] + th) / (1.0 + c_half);
                         ws.v.z[p] = vh;
                         ws.u.z[p] += dt_sub * vh;
@@ -2574,7 +2574,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                     const double gamma = info.rayleigh_damping + info.abl_damping + info.impedance_normal / info.mass;
                     const double c_half = 0.25 * gamma * dt_sub;
                     const double th = mpi_thermal_impulse(ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed,
-                                                          ws.subcycle_step_id, 2u, f, info.rayleigh_damping, info.mass, dt_sub);
+                                                          ws.subcycle_step_id, 2u, f, info.thermal_mass_damping, info.mass, dt_sub);
                     ws.v.x[p] = ((1.0 - c_half) * ws.v.x[p] + (half_dt / info.mass) * ws.fx[f] + th) / (1.0 + c_half);
                 }
             }
@@ -2588,7 +2588,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                     const double gamma = info.rayleigh_damping + info.abl_damping + info.impedance_normal / info.mass;
                     const double c_half = 0.25 * gamma * dt_sub;
                     const double th = mpi_thermal_impulse(ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed,
-                                                          ws.subcycle_step_id, 2u, off_y + f, info.rayleigh_damping, info.mass, dt_sub);
+                                                          ws.subcycle_step_id, 2u, off_y + f, info.thermal_mass_damping, info.mass, dt_sub);
                     ws.v.y[p] = ((1.0 - c_half) * ws.v.y[p] + (half_dt / info.mass) * ws.fy[f] + th) / (1.0 + c_half);
                 }
             }
@@ -2608,7 +2608,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                         const double gamma = info.rayleigh_damping + info.abl_damping + info.impedance_normal / info.mass;
                         const double c_half = 0.25 * gamma * dt_sub;
                         const double th = mpi_thermal_impulse(ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed,
-                                                              ws.subcycle_step_id, 2u, off_z + f, info.rayleigh_damping, info.mass, dt_sub);
+                                                              ws.subcycle_step_id, 2u, off_z + f, info.thermal_mass_damping, info.mass, dt_sub);
                         ws.v.z[p] = ((1.0 - c_half) * ws.v.z[p] + (half_dt / info.mass) * ws.fz[f] + th) / (1.0 + c_half);
                     }
                 }

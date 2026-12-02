@@ -4636,11 +4636,17 @@ pub(crate) fn lower_fdm_mechanics(
                 MechanicalBoundaryConditionIR::Periodic { pair_id } => (pair_id.clone(), None),
                 MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. } => (faces.join(","), None),
             };
-            ResolvedFdmMechanicalBcPlanIR {
-                object_id,
-                surface,
-                bc: bc.clone(),
+            let mut resolved_bc = bc.clone();
+            if let MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. } = &mut resolved_bc {
+                for face in faces {
+                    if let Some((owner, selector)) = face.split_once(':') {
+                        if let Some(idx) = mat_aliases.iter().position(|aliases| aliases.contains(owner.trim())) {
+                            *face = format!("{}:{}", materials_resolved[idx].object_id, selector.trim());
+                        }
+                    }
+                }
             }
+            ResolvedFdmMechanicalBcPlanIR { object_id, surface, bc: resolved_bc }
         })
         .collect();
 

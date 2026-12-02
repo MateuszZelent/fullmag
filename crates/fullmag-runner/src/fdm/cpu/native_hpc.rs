@@ -405,40 +405,30 @@ mod native_impl {
                         target_reflection,
                         f0_hz,
                     } => {
-                        let mut fmask = [0u8; 6];
-                        let mut first_face = 0u32;
-                        let mut found = false;
-                        for tok in faces {
-                            if let Ok((_, sel)) = parse_mechanical_surface_spec(tok) {
-                                for f in 0..6 {
-                                    if sel.faces[f] {
-                                        fmask[f] = 1;
-                                        if !found {
-                                            first_face = f as u32;
-                                            found = true;
-                                        }
-                                    }
-                                }
-                            }
+                        for token in faces {
+                            let (prefix, selector) = parse_mechanical_surface_spec(token)
+                                .map_err(|error| RunError { message: error })?;
+                            let owner = resolve_owner_mat(bc_plan.object_id.as_deref(), prefix);
+                            let fmask = selector.faces.map(u8::from);
+                            let first_face = fmask.iter().position(|&enabled| enabled != 0).unwrap_or(0) as u32;
+                            abi_bcs.push(ffi::fullmag_fdm_mech_bc_desc_v1 {
+                                face_id: first_face,
+                                kind: ffi::fullmag_fdm_mech_bc_kind::FULLMAG_FDM_MECH_BC_ADE_CFS_PML,
+                                absorber_cells: 0,
+                                drive_expr_id: 0,
+                                target_reflection: *target_reflection,
+                                cfs_f0_hz: *f0_hz,
+                                prescribed_value: [0.0; 3],
+                            });
+                            bc_kind_override.push(
+                                ffi::fullmag_fdm_mech_bc_kind::FULLMAG_FDM_MECH_BC_ADE_CFS_PML as u32,
+                            );
+                            bc_pml_width_m.push(*width_m);
+                            bc_vec_values.extend_from_slice(&[0.0, 0.0, 0.0]);
+                            bc_impedance_vals.extend_from_slice(&[0.0, 0.0]);
+                            bc_faces_mask.extend_from_slice(&fmask);
+                            bc_owner_material_id.push(owner);
                         }
-                        let owner = resolve_owner_mat(bc_plan.object_id.as_deref(), None);
-                        abi_bcs.push(ffi::fullmag_fdm_mech_bc_desc_v1 {
-                            face_id: first_face,
-                            kind: ffi::fullmag_fdm_mech_bc_kind::FULLMAG_FDM_MECH_BC_ADE_CFS_PML,
-                            absorber_cells: 0,
-                            drive_expr_id: 0,
-                            target_reflection: *target_reflection,
-                            cfs_f0_hz: *f0_hz,
-                            prescribed_value: [0.0; 3],
-                        });
-                        bc_kind_override.push(
-                            ffi::fullmag_fdm_mech_bc_kind::FULLMAG_FDM_MECH_BC_ADE_CFS_PML as u32,
-                        );
-                        bc_pml_width_m.push(*width_m);
-                        bc_vec_values.extend_from_slice(&[0.0, 0.0, 0.0]);
-                        bc_impedance_vals.extend_from_slice(&[0.0, 0.0]);
-                        bc_faces_mask.extend_from_slice(&fmask);
-                        bc_owner_material_id.push(owner);
                     }
                     other => {
                         let (surface_str, abi_kind, override_kind, vec3) = match other {

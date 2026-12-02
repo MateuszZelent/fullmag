@@ -223,6 +223,24 @@ unconditionally stable stiff $\mathcal{O}(\Delta t)$ convergence when $\Delta t\
    unmodified 2nd-order interface anisotropy is required, switch to `lebedev`.
 3. **Zero hidden damping:** Default mechanical damping is strictly `0.0` (no implicit Rayleigh
    stabilization that would corrupt $Q > 10^4$ YIG/GGG resonators).
+   At a staggered face shared by two materials, let $m_i=\rho_i V_i$ denote
+   each adjacent half-cell mass, $\alpha_i$ its mass-damping rate and $b_i\in\{0,1\}$
+   its thermostat selector. The drift uses $\gamma_f=\sum m_i\alpha_i/M_f$,
+   whereas the variance of each independent velocity half-kick before the
+   Crank–Nicolson denominator is $k_BT\Delta t\,\gamma_f^T/M_f$, with
+   $\gamma_f^T=\sum b_i m_i\alpha_i/M_f$ and $M_f=\sum m_i$. A boundary face
+   has one contributing material. Impedance and numerical absorption dissipate
+   energy through their own deterministic terms.
+   Each axis-aligned ADE-CFS-PML face retains its authored width, reflection and CFS
+   frequency. For a qualified face, $\xi=\max(0,1-s/w)$ uses inward distance $s$
+   from that object's coordinate extremum. Its profile applies to cells of that
+   object and incident staggered edges and faces. Where two profiles coincide on
+   one derivative, the largest local $d$ selects the full pair $(d,\alpha)$, with
+   larger $\alpha$ breaking ties. For opposing, disjoint layers the parameters
+   are independent. At a fixed time the elastic energy map assigns each shear
+   edge's $\tfrac12 V_e C_e\gamma_e^2$ to its incident active cells in equal
+   shares. Each incident cell contributes $\rho_c V_c v_f^2/4$ to kinetic energy
+   for each free face, so integrating either map gives its discrete energy.
 4. **Mode 1 legacy compatibility:** Existing FDM CPU AoS/SoA prescribed-strain kernels evaluate
    the legacy $e_{\text{mel}}^{\text{legacy}}$ density (`0700` §2.3) and remain bitwise equivalent
    between AoS and SoA hot paths. For an object-declared v2 law, Mode 1 resolves the

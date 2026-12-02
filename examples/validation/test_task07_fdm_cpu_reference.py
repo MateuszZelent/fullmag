@@ -918,6 +918,25 @@ def test_group_3_melcher_verlet_dp45_pml_drives_fdt() -> None:
     )
 
     # 3(f). FDT Langevin thermal bath equipartition: Verlet + ImexZHevi + ImplicitHht (Finding 8)
+    pml_faces = run_mechanics_probe("scoped_opposite_pml_profiles")
+    assert pml_faces["left"] > 0.0 and pml_faces["other"] == 0.0
+    assert abs(pml_faces["right"] / pml_faces["left"] - 1.6875) < 1e-14
+    assert abs(pml_faces["alpha_left"] - 2.0 * math.pi) < 1e-14
+    assert abs(pml_faces["alpha_right"] - 1.5 * math.pi) < 1e-14
+
+    energies = run_mechanics_probe("staggered_energy_partition")
+    for kind, density in (("elastic", 0.008), ("kinetic", 1.0)):
+        values = energies[f"{kind}_density"]
+        assert len(values) == 8 and all(abs(v - density) < 1e-14 for v in values)
+        assert abs(sum(values) - energies[kind]) < 1e-14
+
+    local = run_mechanics_probe("material_local_rayleigh_bath")
+    assert local["total_per_s"] == [2.0, 6.5, 8.0]
+    assert local["bath_per_s"] == [2.0, 0.5, 0.0]
+    hot, interface, cold = local["impulse_m_s"]
+    assert hot != 0.0 and cold == 0.0
+    assert abs(interface / hot - 0.25) < 1e-14
+
     fdt = run_mechanics_probe("fdt_langevin_equipartition")
     assert fdt["nonzero_mode_count"] >= 6
     assert abs(fdt["mean_ekin_over_half_kbt"] - 1.0) < 0.12, (

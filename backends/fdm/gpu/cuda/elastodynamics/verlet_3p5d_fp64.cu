@@ -152,7 +152,7 @@ __global__ void verlet_half_kick1_drift_3p5d_fp64_kernel(
                 const double c_half = 0.25 * gamma * dt_sub;
                 const double noise = philox_thermal_impulse(
                     thermal_active, temperature_k, thermal_seed, step_id, 1u, f,
-                    info.rayleigh_damping, info.mass, dt_sub);
+                    info.thermal_mass_damping, info.mass, dt_sub);
                 const double v_half = ((1.0 - c_half) * v0 + (half_dt / info.mass) * fx_in[f] + noise)
                                       / (1.0 + c_half);
                 vx_out[p] = v_half;
@@ -176,7 +176,7 @@ __global__ void verlet_half_kick1_drift_3p5d_fp64_kernel(
                 const double c_half = 0.25 * gamma * dt_sub;
                 const double noise = philox_thermal_impulse(
                     thermal_active, temperature_k, thermal_seed, step_id, 1u, off_y + f,
-                    info.rayleigh_damping, info.mass, dt_sub);
+                    info.thermal_mass_damping, info.mass, dt_sub);
                 const double v_half = ((1.0 - c_half) * v0 + (half_dt / info.mass) * fy_in[f] + noise)
                                       / (1.0 + c_half);
                 vy_out[p] = v_half;
@@ -200,7 +200,7 @@ __global__ void verlet_half_kick1_drift_3p5d_fp64_kernel(
                 const double c_half = 0.25 * gamma * dt_sub;
                 const double noise = philox_thermal_impulse(
                     thermal_active, temperature_k, thermal_seed, step_id, 1u, off_z + f,
-                    info.rayleigh_damping, info.mass, dt_sub);
+                    info.thermal_mass_damping, info.mass, dt_sub);
                 const double v_half = ((1.0 - c_half) * v0 + (half_dt / info.mass) * fz_in[f] + noise)
                                       / (1.0 + c_half);
                 vz_out[p] = v_half;
@@ -1310,7 +1310,7 @@ __global__ void verlet_half_kick2_fp64_kernel(
             const double c_half = 0.25 * gamma * dt_sub;
             const double noise = philox_thermal_impulse(
                 thermal_active, temperature_k, thermal_seed, step_id, 2u, f,
-                info.rayleigh_damping, info.mass, dt_sub);
+                info.thermal_mass_damping, info.mass, dt_sub);
             vx_io[p] = ((1.0 - c_half) * vx_io[p] + (half_dt / info.mass) * fx_in[f] + noise) / (1.0 + c_half);
         }
     }
@@ -1323,7 +1323,7 @@ __global__ void verlet_half_kick2_fp64_kernel(
             const double c_half = 0.25 * gamma * dt_sub;
             const double noise = philox_thermal_impulse(
                 thermal_active, temperature_k, thermal_seed, step_id, 2u, off_y + f,
-                info.rayleigh_damping, info.mass, dt_sub);
+                info.thermal_mass_damping, info.mass, dt_sub);
             vy_io[p] = ((1.0 - c_half) * vy_io[p] + (half_dt / info.mass) * fy_in[f] + noise) / (1.0 + c_half);
         }
     }
@@ -1336,7 +1336,7 @@ __global__ void verlet_half_kick2_fp64_kernel(
             const double c_half = 0.25 * gamma * dt_sub;
             const double noise = philox_thermal_impulse(
                 thermal_active, temperature_k, thermal_seed, step_id, 2u, off_z + f,
-                info.rayleigh_damping, info.mass, dt_sub);
+                info.thermal_mass_damping, info.mass, dt_sub);
             vz_io[p] = ((1.0 - c_half) * vz_io[p] + (half_dt / info.mass) * fz_in[f] + noise) / (1.0 + c_half);
         }
     }
@@ -1431,6 +1431,13 @@ __global__ void reduce_hermite_eta_u_kernel(
     if (threadIdx.x == 0u) atomicMaxDouble(out_max_eta, smax[0]);
 }
 
+__global__ void snapshot_ghost_rate_kernel(const double *history, uint32_t count,
+    double last_dt, double *rate)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) rate[i] = last_dt > 0.0 ? (history[2u*i] - history[2u*i+1u]) / last_dt : 0.0;
+}
+
 /* Helper: launch edge + cell kinematics for arbitrary (ux, uy, uz, ghost_eps) */
 void launch_kinematics_pass(
     ElastodynamicsDeviceWorkspace &ws,
@@ -1471,6 +1478,22 @@ void launch_kinematics_pass(
 }
 
 } // namespace
+
+bool elasto_snapshot_strain_rates(Context &ctx, cudaStream_t stream) {
+    auto &ws = *ctx.elasto_ws;
+    if (!ws.has_any_kv) return true;
+    if (ws.n_ghost) {
+        snapshot_ghost_rate_kernel<<<(ws.n_ghost + 255) / 256, 256, 0, stream>>>(
+            ws.d_bdy_eps_hist_buf, ws.n_ghost, ws.bdf2_valid_steps ? ws.bdf2_last_dt : 0.0,
+            ws.d_ghost_edot_buf);
+    }
+    double *rates[] = {ws.d_edge_eps_rate[0], ws.d_edge_eps_rate[1], ws.d_edge_eps_rate[2]};
+    launch_kinematics_pass(ws, make_padded_dims(ws), ws.v.x, ws.v.y, ws.v.z, ws.d_ghost_edot_buf,
+                           true, rates, nullptr, ws.d_cell_edot_voigt, nullptr, nullptr, stream);
+    const auto err = cudaGetLastError();
+    if (err != cudaSuccess) { set_cuda_error(ctx, "snapshot_strain_rates", err); return false; }
+    return true;
+}
 
 /* ============================================================================
  * Unified Boundary Ghost Closure (Exact Uncoupled + Coupled Variant A -> B PCG)
@@ -2505,7 +2528,7 @@ bool elasto_assemble_quasistatic_rhs(
         ws->d_dof_axis, ws->d_dof_face_idx, ws->d_fx, ws->d_fy, ws->d_fz, +1.0, ws->n_dof, d_rhs_dof);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) { set_cuda_error(ctx, "elasto_assemble_quasistatic_rhs", err); return false; }
-    return true;
+    return elasto_rbm_update_curvature(ctx, stream) && elasto_rbm_check_load(ctx, d_rhs_dof, stream);
 }
 
 } // namespace elastodynamics

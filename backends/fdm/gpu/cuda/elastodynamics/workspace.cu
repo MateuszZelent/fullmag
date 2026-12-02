@@ -11,6 +11,7 @@
  */
 
 #include "elastodynamics_gpu.hpp"
+#include "../../../core/viscous_stress.hpp"
 
 #include <algorithm>
 #include <array>
@@ -463,9 +464,12 @@ void build_virieux_topology_host(
                         const auto &mm = ws.h_materials[mat_m];
                         const auto &mp = ws.h_materials[mat_p];
                         info.mass = 0.5 * (mm.rho + mp.rho) * vc;
-                        info.rayleigh_damping =
-                            (0.5 * (mm.rho * mm.alpha_m + mp.rho * mp.alpha_m) * vc) /
-                            std::max(info.mass, 1.0e-30);
+                        const double rho_sum = mm.rho + mp.rho;
+                        const double damping_m = mm.rho * mm.alpha_m;
+                        const double damping_p = mp.rho * mp.alpha_m;
+                        info.rayleigh_damping = (damping_m + damping_p) / rho_sum;
+                        info.thermal_mass_damping = ((mm.thermal_bath ? damping_m : 0.0) +
+                                                     (mp.thermal_bath ? damping_p : 0.0)) / rho_sum;
                     } else {
                         const uint16_t mat_a = (cm >= 0) ? mat_m : mat_p;
                         info.outward_sign = (cm >= 0) ? int8_t{+1} : int8_t{-1};
@@ -473,6 +477,7 @@ void build_virieux_topology_host(
                         const auto &ma = ws.h_materials[mat_a];
                         info.mass = 0.5 * ma.rho * vc;
                         info.rayleigh_damping = ma.alpha_m;
+                        info.thermal_mass_damping = ma.thermal_bath ? ma.alpha_m : 0.0;
 
                         bool is_dir_n = false, is_dir_t = false;
                         double u_dir_n = 0.0, t_n = 0.0, z_n = 0.0, z_t = 0.0;
@@ -867,6 +872,7 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
     const DeviceEdgeInfo *__restrict__ edges_xz,
     const DeviceEdgeInfo *__restrict__ edges_xy,
     const double *__restrict__ m_mech, MagneticQuadrature quadrature,
+    const double *rate, const double *rate_yz, const double *rate_xz, const double *rate_xy,
     const double *__restrict__ cell_drive_stress,
     const double *__restrict__ static_cell_stress,
     bool plane_stress_2d,
@@ -937,6 +943,7 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
     double eps_yz_avg = 0.0, eps_xz_avg = 0.0, eps_xy_avg = 0.0;
     double om_yz_avg = 0.0, om_xz_avg = 0.0, om_xy_avg = 0.0;
     double e_el_edge_share = 0.0;
+    double viscous_edge_shear[3]{};
 
     if (!plane_stress_2d) {
         const uint64_t yz_ids[4] = {e_yz(iy, iz), e_yz(iyp, iz), e_yz(iy, izp), e_yz(iyp, izp)};
@@ -945,6 +952,7 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
             eps_yz_avg += 0.25 * ep;
             om_yz_avg  += 0.25 * edge_omega_yz[yz_ids[k]];
             e_el_edge_share += 0.5 * edges_yz[yz_ids[k]].c_eff * (2.0 * ep) * (2.0 * ep) * 0.25;
+            if (mat.has_kv) viscous_edge_shear[0] += 0.5 * edges_yz[yz_ids[k]].eta_eff * rate_yz[yz_ids[k]];
         }
         const uint64_t xz_ids[4] = {e_xz(ix, iz), e_xz(ixp, iz), e_xz(ix, izp), e_xz(ixp, izp)};
         for (int k = 0; k < 4; ++k) {
@@ -952,6 +960,7 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
             eps_xz_avg += 0.25 * ep;
             om_xz_avg  += 0.25 * edge_omega_xz[xz_ids[k]];
             e_el_edge_share += 0.5 * edges_xz[xz_ids[k]].c_eff * (2.0 * ep) * (2.0 * ep) * 0.25;
+            if (mat.has_kv) viscous_edge_shear[1] += 0.5 * edges_xz[xz_ids[k]].eta_eff * rate_xz[xz_ids[k]];
         }
     }
     const uint64_t xy_ids[4] = {e_xy(ix, iy), e_xy(ixp, iy), e_xy(ix, iyp), e_xy(ixp, iyp)};
@@ -960,6 +969,7 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
         eps_xy_avg += 0.25 * ep;
         om_xy_avg  += 0.25 * edge_omega_xy[xy_ids[k]];
         e_el_edge_share += 0.5 * edges_xy[xy_ids[k]].c_eff * (2.0 * ep) * (2.0 * ep) * 0.25;
+        if (mat.has_kv) viscous_edge_shear[2] += 0.5 * edges_xy[xy_ids[k]].eta_eff * rate_xy[xy_ids[k]];
     }
 
     double e_v[6] = {exx, eyy, ezz, 2.0 * eps_yz_avg, 2.0 * eps_xz_avg, 2.0 * eps_xy_avg};
@@ -1002,7 +1012,8 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
             const double cij = is_ortho ? mat.c_voigt[i][j] : (th * mat.delta_c_anis[i][j]);
             s += cij * e_v[j];
         }
-        cell_sigma_voigt[6u * c + i] = s;
+        cell_sigma_voigt[6u * c + i] = s + snapshot_viscous_stress(mat, plane_stress_2d, i, th,
+            mat.has_kv ? rate + 6u*c : nullptr, viscous_edge_shear);
     }
 
     /* Exact discrete elastic energy density matching discrete stiffness K_h:
@@ -2188,6 +2199,7 @@ bool elasto_compute_h_mel_and_energies(
             ws->d_edges[fam], ws->n_edges[fam], ws->d_edge_omega[fam]);
     }
 
+    if (!elasto_snapshot_strain_rates(ctx, stream)) return false;
     cudaMemsetAsync(ws->d_energy_reduce, 0, 8u * sizeof(double), stream);
     const uint32_t cblocks = static_cast<uint32_t>((ws->n_cells + threads - 1u) / threads);
     compute_cell_h_mel_and_energies_kernel<<<cblocks, threads, 0, stream>>>(
@@ -2198,6 +2210,7 @@ bool elasto_compute_h_mel_and_energies(
         ws->d_edge_omega[0], ws->d_edge_omega[1], ws->d_edge_omega[2],
         ws->d_edges[0], ws->d_edges[1], ws->d_edges[2],
         ws->d_cell_m_mech, ws->magnetic_quadrature(),
+        ws->d_cell_edot_voigt, ws->d_edge_eps_rate[0], ws->d_edge_eps_rate[1], ws->d_edge_eps_rate[2],
         ws->drives.has_cell_stresses ? ws->d_cell_drive_stress : nullptr,
         ws->d_static_cell_stress_voigt, ws->plane_stress_2d,
         ws->d_cell_eps_voigt, ws->d_cell_sigma_voigt, ws->d_cell_mel_rot,

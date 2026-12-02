@@ -723,45 +723,41 @@ pub fn ade_cfs_pml_update_coeffs(d: f64, kappa: f64, alpha_cfs: f64, dt: f64) ->
     (b, c)
 }
 
-/// One active 1D PML axis profile along `axis in 0..3`.
 #[derive(Debug, Clone)]
+pub struct PmlFaceProfile {
+    owner: u16,
+    plus: bool,
+    boundary: f64,
+    width: f64,
+    d_max: f64,
+    alpha_max: f64,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct PmlAxisProfile {
-    pub active_minus: bool,
-    pub active_plus: bool,
-    pub width_m: f64,
-    pub d_max: f64,
-    pub kappa_max: f64,
-    pub alpha_max: f64,
-    pub poly_order: f64,
-    pub axis_min_m: f64,
-    pub axis_max_m: f64,
+    profiles: Vec<PmlFaceProfile>,
 }
 
 impl PmlAxisProfile {
-    /// Evaluate `(d, kappa, alpha_cfs)` at world coordinate `coord_m` along this axis.
-    #[inline]
-    pub fn eval(&self, coord_m: f64) -> (f64, f64, f64) {
-        let mut xi = 0.0_f64;
-        if self.active_minus {
-            let depth = self.width_m - (coord_m - self.axis_min_m);
-            if depth > 0.0 {
-                xi = xi.max((depth / self.width_m).clamp(0.0, 1.0));
+    pub fn active(&self, plus: bool) -> bool {
+        self.profiles.iter().any(|p| p.plus == plus)
+    }
+
+    pub fn eval(&self, coord: f64, owners: &[u16]) -> (f64, f64, f64) {
+        let mut damping = 0.0;
+        let mut alpha = 0.0_f64;
+        for p in &self.profiles {
+            if p.owner != 0 && !owners.contains(&p.owner) { continue; }
+            let inside = if p.plus { p.boundary - coord } else { coord - p.boundary };
+            let xi = (1.0 - inside / p.width).clamp(0.0, 1.0);
+            let d = p.d_max * xi.powi(3);
+            let a = p.alpha_max * (1.0 - xi);
+            if d > damping || (d > 0.0 && d == damping && a > alpha) {
+                damping = d;
+                alpha = a;
             }
         }
-        if self.active_plus {
-            let depth = self.width_m - (self.axis_max_m - coord_m);
-            if depth > 0.0 {
-                xi = xi.max((depth / self.width_m).clamp(0.0, 1.0));
-            }
-        }
-        if xi <= 0.0 {
-            return (0.0, 1.0, 0.0);
-        }
-        let xp = xi.powf(self.poly_order);
-        let d = self.d_max * xp;
-        let kappa = 1.0 + (self.kappa_max - 1.0) * xp;
-        let alpha = self.alpha_max * (1.0 - xi);
-        (d, kappa, alpha)
+        (damping, 1.0, alpha)
     }
 }
 
@@ -826,41 +822,25 @@ impl AdeCfsPmlEngine {
         plan: &FdmElastodynamicsPlanIR,
         grid: &StaggeredVirieuxGrid,
     ) -> Result<Self, EngineError> {
-        let mut axes = [
-            PmlAxisProfile {
-                active_minus: false,
-                active_plus: false,
-                width_m: 0.0,
-                d_max: 0.0,
-                kappa_max: 1.0,
-                alpha_max: 0.0,
-                poly_order: 3.0,
-                axis_min_m: grid.origin[0],
-                axis_max_m: grid.origin[0] + grid.nx as f64 * grid.cell_m[0],
-            },
-            PmlAxisProfile {
-                active_minus: false,
-                active_plus: false,
-                width_m: 0.0,
-                d_max: 0.0,
-                kappa_max: 1.0,
-                alpha_max: 0.0,
-                poly_order: 3.0,
-                axis_min_m: grid.origin[1],
-                axis_max_m: grid.origin[1] + grid.ny as f64 * grid.cell_m[1],
-            },
-            PmlAxisProfile {
-                active_minus: false,
-                active_plus: false,
-                width_m: 0.0,
-                d_max: 0.0,
-                kappa_max: 1.0,
-                alpha_max: 0.0,
-                poly_order: 3.0,
-                axis_min_m: grid.origin[2],
-                axis_max_m: grid.origin[2] + grid.nz as f64 * grid.cell_m[2],
-            },
-        ];
+        let mut axes: [PmlAxisProfile; 3] = Default::default();
+        let scoped = plan.boundary_conditions.iter().any(|bc| match &bc.bc {
+            MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. } =>
+                bc.object_id.is_some() || faces.iter().any(|f| f.contains(':')),
+            _ => false,
+        });
+        let mut bounds = vec![([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]); grid.materials.len() + 1];
+        bounds[0] = (grid.origin, std::array::from_fn(|a| grid.origin[a]
+            + [grid.nx, grid.ny, grid.nz][a] as f64 * grid.cell_m[a]));
+        if scoped {
+            for (c, &id) in grid.material_id_mask.iter().enumerate().filter(|(_, id)| **id != 0) {
+                let pos = grid.cell_position(c);
+                let (lo, hi) = &mut bounds[usize::from(id)];
+                for a in 0..3 {
+                    lo[a] = lo[a].min(pos[a] - grid.cell_m[a] * 0.5);
+                    hi[a] = hi[a].max(pos[a] + grid.cell_m[a] * 0.5);
+                }
+            }
+        }
 
         let v_max = grid
             .materials
@@ -882,14 +862,20 @@ impl AdeCfsPmlEngine {
                 let p = 3.0;
                 let d_max = -(p + 1.0) * v_max * r0.ln() / (2.0 * width);
                 let alpha_max = 2.0 * PI * f0_hz.max(0.0);
-                let kappa_max = 1.0;
+
 
                 for face in faces {
-                    let (_, selector) = fullmag_ir::parse_mechanical_surface_spec(face).map_err(|err| {
+                    let (prefix, selector) = fullmag_ir::parse_mechanical_surface_spec(face).map_err(|err| {
                         EngineError::new(format!(
                             "invalid ADE-CFS-PML mechanical boundary face '{face}': {err}"
                         ))
                     })?;
+                    let owner = match prefix.or(bc.object_id.as_deref()) {
+                        Some(name) => grid.materials.iter().find(|m| m.object_id == name || m.geometry_name == name)
+                            .map(|m| m.material_id)
+                            .ok_or_else(|| EngineError::new(format!("Unknown PML object {name}")))?,
+                        None => 0,
+                    };
                     for fc in 0..6 {
                         if !selector.faces[fc] {
                             continue;
@@ -900,15 +886,14 @@ impl AdeCfsPmlEngine {
                         }
                         let is_plus = (fc % 2) == 1;
                         enabled = true;
-                        if is_plus {
-                            axes[axis].active_plus = true;
-                        } else {
-                            axes[axis].active_minus = true;
+                        let (lo, hi) = bounds[usize::from(owner)];
+                        let boundary = if is_plus { hi[axis] } else { lo[axis] };
+                        if !boundary.is_finite() {
+                            return Err(EngineError::new(format!("Empty axis-aligned PML surface {face}")));
                         }
-                        axes[axis].width_m = axes[axis].width_m.max(width);
-                        axes[axis].d_max = axes[axis].d_max.max(d_max);
-                        axes[axis].kappa_max = axes[axis].kappa_max.max(kappa_max);
-                        axes[axis].alpha_max = axes[axis].alpha_max.max(alpha_max);
+                        axes[axis].profiles.push(PmlFaceProfile {
+                            owner, plus: is_plus, boundary, width, d_max, alpha_max,
+                        });
                     }
                 }
             }
@@ -936,7 +921,7 @@ impl AdeCfsPmlEngine {
             }
             let pos = grid.cell_position(c);
             for axis in 0..3 {
-                let (d, kappa, alpha) = self.axes[axis].eval(pos[axis]);
+                let (d, kappa, alpha) = self.axes[axis].eval(pos[axis], &[grid.material_id_mask[c]]);
                 if d <= 0.0 && (kappa - 1.0).abs() <= 1.0e-15 {
                     continue;
                 }
@@ -996,8 +981,9 @@ impl AdeCfsPmlEngine {
                                 + (iz as f64 + if fam == EdgeFamily::Xy { 0.5 } else { 0.0 })
                                     * grid.cell_m[2],
                         ];
-                        let (dq, kq, aq) = self.axes[q].eval(pos[q]);
-                        let (dp, kp, ap) = self.axes[p].eval(pos[p]);
+                        let owners = edge.cells.map(|c| grid.material_id_mask.get(c).copied().unwrap_or(0));
+                        let (dq, kq, aq) = self.axes[q].eval(pos[q], &owners[..usize::from(edge.n_mech)]);
+                        let (dp, kp, ap) = self.axes[p].eval(pos[p], &owners[..usize::from(edge.n_mech)]);
                         if dq <= 0.0 && dp <= 0.0 && (kq - 1.0).abs() < 1e-15 && (kp - 1.0).abs() < 1e-15 {
                             continue;
                         }
@@ -1072,9 +1058,10 @@ impl AdeCfsPmlEngine {
                         continue;
                     }
                     let pos = grid.face_position(0, f);
-                    let (dx_d, dx_k, dx_a) = self.axes[0].eval(pos[0]);
-                    let (dy_d, dy_k, dy_a) = self.axes[1].eval(pos[1]);
-                    let (dz_d, dz_k, dz_a) = self.axes[2].eval(pos[2]);
+                    let owners = [info.c_minus, info.c_plus].map(|c| grid.material_id_mask.get(c).copied().unwrap_or(0));
+                    let (dx_d, dx_k, dx_a) = self.axes[0].eval(pos[0], &owners);
+                    let (dy_d, dy_k, dy_a) = self.axes[1].eval(pos[1], &owners);
+                    let (dz_d, dz_k, dz_a) = self.axes[2].eval(pos[2], &owners);
                     if dx_d <= 0.0 && dy_d <= 0.0 && dz_d <= 0.0 {
                         continue;
                     }
@@ -1152,9 +1139,10 @@ impl AdeCfsPmlEngine {
                         continue;
                     }
                     let pos = grid.face_position(1, f);
-                    let (dx_d, dx_k, dx_a) = self.axes[0].eval(pos[0]);
-                    let (dy_d, dy_k, dy_a) = self.axes[1].eval(pos[1]);
-                    let (dz_d, dz_k, dz_a) = self.axes[2].eval(pos[2]);
+                    let owners = [info.c_minus, info.c_plus].map(|c| grid.material_id_mask.get(c).copied().unwrap_or(0));
+                    let (dx_d, dx_k, dx_a) = self.axes[0].eval(pos[0], &owners);
+                    let (dy_d, dy_k, dy_a) = self.axes[1].eval(pos[1], &owners);
+                    let (dz_d, dz_k, dz_a) = self.axes[2].eval(pos[2], &owners);
                     if dx_d <= 0.0 && dy_d <= 0.0 && dz_d <= 0.0 {
                         continue;
                     }
@@ -1229,9 +1217,10 @@ impl AdeCfsPmlEngine {
                         continue;
                     }
                     let pos = grid.face_position(2, f);
-                    let (dx_d, dx_k, dx_a) = self.axes[0].eval(pos[0]);
-                    let (dy_d, dy_k, dy_a) = self.axes[1].eval(pos[1]);
-                    let (dz_d, dz_k, dz_a) = self.axes[2].eval(pos[2]);
+                    let owners = [info.c_minus, info.c_plus].map(|c| grid.material_id_mask.get(c).copied().unwrap_or(0));
+                    let (dx_d, dx_k, dx_a) = self.axes[0].eval(pos[0], &owners);
+                    let (dy_d, dy_k, dy_a) = self.axes[1].eval(pos[1], &owners);
+                    let (dz_d, dz_k, dz_a) = self.axes[2].eval(pos[2], &owners);
                     if dx_d <= 0.0 && dy_d <= 0.0 && dz_d <= 0.0 {
                         continue;
                     }

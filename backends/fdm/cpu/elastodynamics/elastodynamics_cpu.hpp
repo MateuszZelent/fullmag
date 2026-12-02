@@ -50,6 +50,7 @@
 #endif
 
 #include "../../core/magnetic_overlap.hpp"
+#include "../../core/pml_face_profile.hpp"
 
 namespace fullmag {
 namespace fdm {
@@ -344,6 +345,7 @@ struct CpuFaceInfo {
     double mass = 0.0;
     double control_volume = 0.0;
     double rayleigh_damping = 0.0;
+    double thermal_mass_damping = 0.0;
     double abl_damping = 0.0;
     double impedance_normal = 0.0;
     double dirichlet_value = 0.0;
@@ -398,17 +400,7 @@ struct CpuFaceEdgeLink {
 };
 
 /* ── ADE-CFS-PML State ── */
-struct CpuPmlAxis {
-    uint8_t active_minus = 0;
-    uint8_t active_plus = 0;
-    double width_m = 0.0;
-    double d_max = 0.0;
-    double kappa_max = 1.0;
-    double alpha_max = 0.0;
-    double poly_order = 3.0;
-    double axis_min_m = 0.0;
-    double axis_max_m = 0.0;
-};
+using CpuPmlAxis = std::vector<PmlFaceProfile>;
 
 struct CpuAdeCfsPmlState {
     bool enabled = false;

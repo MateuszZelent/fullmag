@@ -538,7 +538,7 @@ pub fn step_verlet_substep_src(
         let gamma = info.rayleigh_damping + abl.face_x[i] + info.impedance_normal / info.mass;
         let c_half = 0.25 * gamma * dt;
         let noise = thermal.half_kick_velocity_impulse(
-            info.rayleigh_damping,
+            info.thermal_mass_damping,
             info.mass,
             dt,
             step_id,
@@ -564,7 +564,7 @@ pub fn step_verlet_substep_src(
         let gamma = info.rayleigh_damping + abl.face_y[i] + info.impedance_normal / info.mass;
         let c_half = 0.25 * gamma * dt;
         let noise = thermal.half_kick_velocity_impulse(
-            info.rayleigh_damping,
+            info.thermal_mass_damping,
             info.mass,
             dt,
             step_id,
@@ -591,7 +591,7 @@ pub fn step_verlet_substep_src(
             let gamma = info.rayleigh_damping + abl.face_z[i] + info.impedance_normal / info.mass;
             let c_half = 0.25 * gamma * dt;
             let noise = thermal.half_kick_velocity_impulse(
-                info.rayleigh_damping,
+                info.thermal_mass_damping,
                 info.mass,
                 dt,
                 step_id,
@@ -642,7 +642,7 @@ pub fn step_verlet_substep_src(
         let gamma = info.rayleigh_damping + abl.face_x[i] + info.impedance_normal / info.mass;
         let c_half = 0.25 * gamma * dt;
         let noise = thermal.half_kick_velocity_impulse(
-            info.rayleigh_damping,
+            info.thermal_mass_damping,
             info.mass,
             dt,
             step_id,
@@ -660,7 +660,7 @@ pub fn step_verlet_substep_src(
         let gamma = info.rayleigh_damping + abl.face_y[i] + info.impedance_normal / info.mass;
         let c_half = 0.25 * gamma * dt;
         let noise = thermal.half_kick_velocity_impulse(
-            info.rayleigh_damping,
+            info.thermal_mass_damping,
             info.mass,
             dt,
             step_id,
@@ -679,7 +679,7 @@ pub fn step_verlet_substep_src(
             let gamma = info.rayleigh_damping + abl.face_z[i] + info.impedance_normal / info.mass;
             let c_half = 0.25 * gamma * dt;
             let noise = thermal.half_kick_velocity_impulse(
-                info.rayleigh_damping,
+                info.thermal_mass_damping,
                 info.mass,
                 dt,
                 step_id,

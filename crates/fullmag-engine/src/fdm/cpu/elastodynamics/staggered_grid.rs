@@ -417,6 +417,10 @@ pub struct ElasticMaterialData {
 }
 
 impl ElasticMaterialData {
+    fn thermal_mass_damping(&self) -> f64 {
+        if self.thermal_bath_enabled { self.rayleigh_mass_damping } else { 0.0 }
+    }
+
     pub fn from_plan(row: &ResolvedElasticMaterialPlanIR, is_plane_stress: bool) -> Result<Self, EngineError> {
         let c_lab = upper21_to_mat6(&row.stiffness_voigt_lab_upper_pa);
         let mut delta_c_anis = [[0.0_f64; 6]; 6];
@@ -1086,6 +1090,8 @@ pub struct FaceDofInfo {
     pub mass: f64,
     pub control_volume: f64,
     pub rayleigh_damping: f64,
+    /// Bath-enabled share of the face's mass-proportional damping [1/s].
+    pub thermal_mass_damping: f64,
     pub bc: FaceBcKind,
     /// Outward normal sign (`+1` if active cell is on `-` side, `-1` if on `+` side, `0` if interior).
     pub outward_sign: i8,
@@ -1493,6 +1499,7 @@ impl StaggeredVirieuxGrid {
                                 mass: 0.0,
                                 control_volume: 0.0,
                                 rayleigh_damping: 0.0,
+                                thermal_mass_damping: 0.0,
                                 bc: FaceBcKind::Air,
                                 outward_sign: 0,
                                 static_normal_traction: 0.0,
@@ -1521,6 +1528,10 @@ impl StaggeredVirieuxGrid {
                                     mass: vc * rho_eff,
                                     control_volume: vc,
                                     rayleigh_damping: damp,
+                                    thermal_mass_damping: 0.5
+                                        * (m0.density * m0.thermal_mass_damping()
+                                            + m1.density * m1.thermal_mass_damping())
+                                        / rho_eff,
                                     bc: FaceBcKind::Interior,
                                     outward_sign: 0,
                                     static_normal_traction: 0.0,
@@ -1560,6 +1571,7 @@ impl StaggeredVirieuxGrid {
                                     mass: 0.5 * vc * mat.density,
                                     control_volume: 0.5 * vc,
                                     rayleigh_damping: mat.rayleigh_mass_damping,
+                                    thermal_mass_damping: mat.thermal_mass_damping(),
                                     bc,
                                     outward_sign,
                                     static_normal_traction: t_norm,
@@ -2523,77 +2535,74 @@ impl StaggeredVirieuxGrid {
         cell_drive_stress: Option<&[[f64; 6]]>,
         include_static_loads: bool,
     ) -> f64 {
-        let mut energy = 0.0_f64;
-        if self.layout == FdmMechanicalLayoutIR::PlaneStress2D {
-            let p_load = if include_static_loads {
-                self.prescribed_stress_load
-            } else {
-                [0.0; 6]
-            };
-            for c in 0..self.cell_count() {
-                let Some(mat) = self.cell_material(c) else {
-                    continue;
-                };
-                if let Some(ps) = &mat.plane_stress {
-                    let ea = [cell_e_voigt[c][0], cell_e_voigt[c][1], cell_e_voigt[c][5]];
-                    let th = self.theta_cell[c];
-                    // Normal 2x2 + theta-scaled off-diagonal shear coupling (diagonal C_tilde_66 is summed on edges below)
-                    let q = ea[0] * (ps.c_tilde_aa[0][0] * ea[0] + ps.c_tilde_aa[0][1] * ea[1])
-                        + ea[1] * (ps.c_tilde_aa[1][0] * ea[0] + ps.c_tilde_aa[1][1] * ea[1])
-                        + 2.0 * th * ea[2] * (ps.c_tilde_aa[2][0] * ea[0] + ps.c_tilde_aa[2][1] * ea[1]);
-                    let p_mel = mag_src.cell_symmetric_mel_stress(self, c);
-                    let p_drv = cell_drive_stress.map_or([0.0; 6], |d| d[c]);
-                    let pb = [
-                        p_mel[2] + p_drv[2] - p_load[2],
-                        p_mel[3] + p_drv[3] - p_load[3],
-                        p_mel[4] + p_drv[4] - p_load[4],
-                    ];
-                    energy += self.vc * (0.5 * q + ps.pb_elastic_energy_density(pb));
-                }
-            }
-            for (ei, e) in self.edges[2].iter().enumerate() {
-                if e.kind == EdgeClosureKind::Air {
-                    continue;
-                }
-                let gamma = 2.0 * edge_eps[2][ei];
-                energy += 0.5 * e.volume * e.c_eff * gamma * gamma;
-            }
-            return energy;
-        }
+        self.elastic_energy_and_density(cell_e_voigt, edge_eps, mag_src, cell_drive_stress, include_static_loads, None)
+    }
 
-        // Cell normal + split anisotropic coupling energy
-        for c in 0..self.cell_count() {
-            let Some(mat) = self.cell_material(c) else {
-                continue;
-            };
-            let e = cell_e_voigt[c];
-            let mut q_norm = 0.0;
-            for i in 0..3 {
-                for j in 0..3 {
-                    q_norm += e[i] * mat.c_lab[i][j] * e[j];
+    /// The optional density partitions each edge energy among its incident material cells.
+    pub(super) fn elastic_energy_and_density(
+        &self,
+        cell_e_voigt: &[[f64; 6]],
+        edge_eps: &[Vec<f64>; 3],
+        mag_src: MechanicalMagneticSource<'_>,
+        cell_drive_stress: Option<&[[f64; 6]]>,
+        include_static_loads: bool,
+        mut density: Option<&mut [f64]>,
+    ) -> f64 {
+        if let Some(out) = density.as_deref_mut() {
+            out.fill(0.0);
+        }
+        let mut energy = 0.0;
+        let plane_stress = self.layout == FdmMechanicalLayoutIR::PlaneStress2D;
+        let p_load = if include_static_loads { self.prescribed_stress_load } else { [0.0; 6] };
+        for (c, e) in cell_e_voigt.iter().enumerate().take(self.cell_count()) {
+            let Some(mat) = self.cell_material(c) else { continue };
+            let th = self.theta_cell[c];
+            let local = if plane_stress {
+                let Some(ps) = &mat.plane_stress else { continue };
+                let ea = [e[0], e[1], e[5]];
+                let q = ea[0] * (ps.c_tilde_aa[0][0] * ea[0] + ps.c_tilde_aa[0][1] * ea[1])
+                    + ea[1] * (ps.c_tilde_aa[1][0] * ea[0] + ps.c_tilde_aa[1][1] * ea[1])
+                    + 2.0 * th * ea[2] * (ps.c_tilde_aa[2][0] * ea[0] + ps.c_tilde_aa[2][1] * ea[1]);
+                let p_mel = mag_src.cell_symmetric_mel_stress(self, c);
+                let p_drv = cell_drive_stress.map_or([0.0; 6], |d| d[c]);
+                let pb = [
+                    p_mel[2] + p_drv[2] - p_load[2], p_mel[3] + p_drv[3] - p_load[3],
+                    p_mel[4] + p_drv[4] - p_load[4],
+                ];
+                0.5 * q + ps.pb_elastic_energy_density(pb)
+            } else {
+                let mut q = 0.0;
+                for i in 0..3 {
+                    for j in 0..3 {
+                        q += e[i] * mat.c_lab[i][j] * e[j];
+                    }
                 }
-            }
-            let mut q_anis = 0.0;
-            if mat.has_anisotropic_coupling {
-                let th = self.theta_cell[c];
-                for i in 0..6 {
-                    for j in 0..6 {
-                        if mat.delta_c_anis[i][j] != 0.0 {
-                            q_anis += th * e[i] * mat.delta_c_anis[i][j] * e[j];
+                if mat.has_anisotropic_coupling {
+                    for i in 0..6 {
+                        for j in 0..6 {
+                            q += th * e[i] * mat.delta_c_anis[i][j] * e[j];
                         }
                     }
                 }
+                0.5 * q
+            };
+            energy += self.vc * local;
+            if let Some(out) = density.as_deref_mut() {
+                out[c] = local;
             }
-            energy += 0.5 * self.vc * (q_norm + q_anis);
         }
-        // Edge harmonic shear energy
-        for fam_i in 0..3 {
-            for (ei, e) in self.edges[fam_i].iter().enumerate() {
-                if e.kind == EdgeClosureKind::Air {
-                    continue;
+        for (family, edges) in self.edges.iter().enumerate() {
+            if plane_stress && family != EdgeFamily::Xy as usize { continue; }
+            for (ei, edge) in edges.iter().enumerate() {
+                if edge.kind == EdgeClosureKind::Air { continue; }
+                let gamma = 2.0 * edge_eps[family][ei];
+                let shear_density = 0.5 * edge.c_eff * gamma * gamma;
+                energy += edge.volume * shear_density;
+                if let Some(out) = density.as_deref_mut() {
+                    for &c in &edge.cells[..usize::from(edge.n_mech)] {
+                        out[c] += 0.25 * shear_density;
+                    }
                 }
-                let gamma = 2.0 * edge_eps[fam_i][ei];
-                energy += 0.5 * e.volume * e.c_eff * gamma * gamma;
             }
         }
         energy

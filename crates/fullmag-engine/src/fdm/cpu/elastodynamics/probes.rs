@@ -153,11 +153,81 @@ fn make_base_plan(
     }
 }
 
+fn probe_scoped_opposite_pml_profiles() -> Result<String, EngineError> {
+    let c = isotropic_mat6(100.0, 0.25);
+    let mut plan = make_base_plan([8, 2, 2], [1.0; 3], FdmMechanicalLayoutIR::VirieuxSplitAnis,
+        FdmMechanicalModeIR::VerletSubcycled,
+        vec![make_material_plan(1, "A", false, 1.0, &c, MechanicalDampingIR::None, None, false, false),
+             make_material_plan(2, "B", false, 1.0, &c, MechanicalDampingIR::None, None, false, false)],
+        (0..32).map(|c| if (c / 8) % 2 == 0 { 1 } else { 2 }).collect());
+    for (surface, width, f0) in [("A:x-", 1.0, 2.0), ("A:x+", 2.0, 3.0)] {
+        plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+            surface: surface.into(), object_id: None,
+            bc: MechanicalBoundaryConditionIR::AdeCfsPml {
+                faces: vec![surface.into()], width_m: width, target_reflection: 0.01, f0_hz: f0,
+            },
+        });
+    }
+    let engine = FdmCpuElastodynamicsEngine::new(&plan, [false; 3])?;
+    let axis = &engine.pml.axes[0];
+    let (left, _, alpha_l) = axis.eval(0.5, &[1]);
+    let (right, _, alpha_r) = axis.eval(7.5, &[1]);
+    let (other, _, _) = axis.eval(7.5, &[2]);
+    Ok(format!("{{\"left\":{left},\"right\":{right},\"other\":{other},\"alpha_left\":{alpha_l},\"alpha_right\":{alpha_r}}}"))
+}
+
+fn probe_staggered_energy_partition() -> Result<String, EngineError> {
+    let c = isotropic_mat6(100.0, 0.25);
+    let mat = make_material_plan(1, "elastic", false, 2.0, &c, MechanicalDampingIR::None, None, false, false);
+    let plan = make_base_plan([2; 3], [1.0; 3], FdmMechanicalLayoutIR::VirieuxSplitAnis,
+        FdmMechanicalModeIR::VerletSubcycled, vec![mat], vec![1; 8]);
+    let mut engine = FdmCpuElastodynamicsEngine::new(&plan, [true; 3])?;
+    let mut state = engine.initial_state();
+    for z in 0..2 {
+        for y in 0..2 {
+            for x in 0..2 {
+                let f = engine.grid.fx_idx(x, y, z);
+                state.vx[f] = if x == 0 { 1.0 } else { -1.0 };
+                state.ux[f] = if y == 0 { 0.01 } else { -0.01 };
+            }
+        }
+    }
+    let snapshot = engine.reconstruct_cell_observables(&mut state, None, None, 0.0)?;
+    Ok(format!("{{\"elastic_density\":{:?},\"kinetic_density\":{:?},\"elastic\":{},\"kinetic\":{}}}",
+        snapshot.eden_el, snapshot.eden_kin_el, snapshot.e_el, snapshot.e_kin_el))
+}
+
+fn probe_material_local_rayleigh_bath() -> Result<String, EngineError> {
+    let c = isotropic_mat6(100.0, 0.25);
+    let material = |id, name: &str, density, rate, bath| make_material_plan(
+        id, name, false, density, &c,
+        MechanicalDampingIR::MassProportional { eta_m_per_s: rate }, None, false, bath,
+    );
+    let mut plan = make_base_plan(
+        [2, 2, 2], [1.0; 3], FdmMechanicalLayoutIR::VirieuxSplitAnis,
+        FdmMechanicalModeIR::VerletSubcycled,
+        vec![material(1, "hot", 1.0, 2.0, true), material(2, "cold", 3.0, 8.0, false)],
+        vec![1, 2, 1, 2, 1, 2, 1, 2],
+    );
+    plan.thermal_temperature_k = 300.0;
+    let grid = StaggeredVirieuxGrid::build(&plan, [false; 3])?;
+    let bath = super::absorbers_and_drives::ThermalMechanicalBath::build(&plan, &grid);
+    let rates: Vec<_> = grid.faces_x[..3].iter().map(|f| f.thermal_mass_damping).collect();
+    let damping: Vec<_> = grid.faces_x[..3].iter().map(|f| f.rayleigh_damping).collect();
+    let impulses: Vec<_> = grid.faces_x[..3].iter().map(|f|
+        bath.half_kick_velocity_impulse(f.thermal_mass_damping, f.mass, 0.01, 7, 1, 0)
+    ).collect();
+    Ok(format!("{{\"bath_per_s\":{rates:?},\"total_per_s\":{damping:?},\"impulse_m_s\":{impulses:?}}}"))
+}
+
 /// Dispatch a named kernel probe and return its JSON payload.
 pub fn run_probe(case: &str) -> Result<String, EngineError> {
     match case {
         "hydrostatic_and_shear_mode1_vs_mode2" => probe_hydrostatic_and_shear(),
         "interface_theta_and_coercivity" => probe_interface_theta_and_coercivity(),
+        "material_local_rayleigh_bath" => probe_material_local_rayleigh_bath(),
+        "staggered_energy_partition" => probe_staggered_energy_partition(),
+        "scoped_opposite_pml_profiles" => probe_scoped_opposite_pml_profiles(),
         "viscous_hevi_pc2" => probe_viscous_hevi_pc2(),
         "viscoelastic_bdf2_free_surface" => probe_viscoelastic_bdf2_free_surface(),
         "plane_stress_2d_anisotropic" => probe_plane_stress_2d_anisotropic(),
@@ -1851,12 +1921,12 @@ fn probe_ade_cfs_pml_reflection() -> Result<String, EngineError> {
     });
     let eng_per_pml = FdmCpuElastodynamicsEngine::new(&plan_per_pml, [true, false, false])?;
     let periodic_x_skipped = eng_per_pml.pml.enabled
-        && !eng_per_pml.pml.axes[0].active_minus
-        && !eng_per_pml.pml.axes[0].active_plus
-        && eng_per_pml.pml.axes[1].active_minus
-        && eng_per_pml.pml.axes[1].active_plus
-        && eng_per_pml.pml.axes[2].active_minus
-        && eng_per_pml.pml.axes[2].active_plus;
+        && !eng_per_pml.pml.axes[0].active(false)
+        && !eng_per_pml.pml.axes[0].active(true)
+        && eng_per_pml.pml.axes[1].active(false)
+        && eng_per_pml.pml.axes[1].active(true)
+        && eng_per_pml.pml.axes[2].active(false)
+        && eng_per_pml.pml.axes[2].active(true);
 
     let mut plan_bad_pml = make_base_plan(
         [4, 4, 4],
