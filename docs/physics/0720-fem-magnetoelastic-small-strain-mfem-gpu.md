@@ -74,6 +74,15 @@ boundary facet through `GetParentVertexIDMap()` to a canonical sorted vertex tup
 restoring authored Dirichlet, IDT traction, and impedance tags stripped during parent airbox
 assembly.
 
+For an elastic-only solid, $\Omega_{\mathrm{FM}}=\varnothing$ and the magnetic
+load integral in {eq}`eq-fem-submesh-weak-form` vanishes. Positive volume
+markers select the elastic materials. The displacement space, the prescribed
+displacements and the applied tractions are the same as for the coupled
+problem. Mixed Tet4, Prism6 and Hex8 parent cells use double precision on
+the selected CPU or CUDA device. A Pyramid5 belongs to the air region (marker
+zero). Magnetic state, interactions or drives require the magnetic topology
+and ownership checks.
+
 Seeking $\mathbf{u}_h(t) \in \mathcal{U}_{h,D}(t) \subset [H^1(\Omega_{\text{mech}})]^3$ for all
 test functions $\mathbf{w}_h \in \mathcal{U}_{h,0}$ with $\boldsymbol{\Sigma}^{\text{mag}}(\mathbf{m}_h) = \boldsymbol{\sigma}^{\text{mel}}(\mathbf{m}_h) + \boldsymbol{\sigma}^{\text{rot}}(\mathbf{m}_h)$,
 the variational elastodynamic weak form is:
@@ -548,6 +557,7 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
 |---|---|---|---|
 | `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp` | `compute_magnetoelastic_field` | Mode 1 FEM CPU prescribed-strain evaluator with Voigt engineering-shear conversion. | `implemented` |
 | `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu` | `fullmag_cuda_magnetoelastic_field_energy_blocks` | Mode 1 FEM GPU prescribed-strain CUDA kernel launcher. | `implemented` |
+| `backends/fem/core/fem_mesh.cpp` | `validate_supported_physics_topology` | Distinguishes elastic material markers from magnetic body ownership when the magnetic subdomain is empty. | `implemented` |
 | `backends/fem/core/fem_mechanical_mesh.cpp` | `build_from_parent` | Vacuum-free `mfem::SubMesh` extraction (zero `Pyramid5`), `FaceKey` boundary reconstruction, non-conforming touching-interface rejection, and multi-component RBM / 3-2-1 isostatic pin builder. | `implemented` |
 | `backends/fem/core/fem_elastic_material_bond.cpp` | `compute_bond_m_sigma` | Lab-frame Bond $M_\sigma(\mathbf{R})$ congruence rotation, traceless v2 magnetoelastic stress/energy, and Melcher $\mathcal{O}(\omega^2)$ rotational stress & stiffness $\mathbf{K}_{\text{rot}}(\mathbf{m})$. | `implemented` |
 | `backends/fem/core/fem_mechanical_solver_policy.cpp` | `resolve_fem_mechanical_cpu_solver_policy` | FEM CPU linear solver selection policy (`oneMKL PARDISO` In-Core/OOC, distributed `MUMPS` BLR, `HyprePCG + HypreBoomerAMG`, explicit lumped mass, dense direct fallback) with fail-closed `TangentPlaneImex` & GPU-on-CPU guards. | `implemented` |

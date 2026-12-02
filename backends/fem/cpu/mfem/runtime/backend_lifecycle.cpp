@@ -36,7 +36,8 @@ bool initialize_backend_runtime(
             plan, mixed_body_certificate_v2, error,
             ctx.mesh.non_magnetic_solid_markers.empty()
                 ? nullptr
-                : &ctx.mesh.non_magnetic_solid_markers)) {
+                : &ctx.mesh.non_magnetic_solid_markers,
+            ctx.dmi.rotated_interfacial_enabled)) {
         return false;
     }
     if (!context_from_plan(ctx, plan, error, canonical_boundary_marker)) {

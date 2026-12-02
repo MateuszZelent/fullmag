@@ -35,6 +35,7 @@
       "sources": [
         "source-fem-cpu-prescribed",
         "source-fem-gpu-prescribed",
+        "source-fem-elastic-only-topology",
         "source-fem-cpu-submesh",
         "source-fem-rigid-constraint-kernel",
         "source-fem-rigid-restriction",
@@ -93,6 +94,12 @@
       "path": "backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu",
       "symbol": "fullmag_cuda_magnetoelastic_field_energy_blocks",
       "responsibility": "Mode 1 FEM GPU prescribed-strain CUDA kernel launcher."
+    },
+    {
+      "id": "source-fem-elastic-only-topology",
+      "path": "backends/fem/core/fem_mesh.cpp",
+      "symbol": "validate_supported_physics_topology",
+      "responsibility": "Identify purely elastic native plans so solid markers select mechanical materials and the magnetic load vanishes."
     },
     {
       "id": "source-fem-cpu-submesh",
