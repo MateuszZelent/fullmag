@@ -38,6 +38,8 @@
         "source-fem-cpu-submesh",
         "source-fem-rigid-restriction",
         "source-fem-cuda-rigid-restriction",
+        "source-fem-component-rigid-basis",
+        "source-fem-coarse-rigid-basis",
         "source-fem-cpu-bond",
         "source-fem-cpu-policy",
         "source-fem-cpu-operators",
@@ -107,6 +109,18 @@
       "path": "backends/fem/gpu/cuda/mechanics/rigid_body_projector.cu",
       "symbol": "classify_curvature",
       "responsibility": "Same curvature sign criterion in the GPU constraint frame, followed by a free-row null-action check."
+    },
+    {
+      "id": "source-fem-component-rigid-basis",
+      "path": "backends/fem/gpu/cuda/mechanics/mechanical_state.cpp",
+      "symbol": "build_component_rigid_basis",
+      "responsibility": "Construct constrained rotations and translations on each connected body in its solver frame and apply the consistent mass in that frame."
+    },
+    {
+      "id": "source-fem-coarse-rigid-basis",
+      "path": "backends/fem/gpu/cuda/mechanics/mechanical_state.cpp",
+      "symbol": "pack_mechanical_coarse_basis",
+      "responsibility": "Restrict the component-local mechanical modes to actual coarse vertex degrees of freedom for hypre interpolation."
     },
     {
       "id": "source-fem-cpu-bond",

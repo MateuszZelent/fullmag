@@ -7,7 +7,7 @@
  *   - Path I (Elastodynamics): 100% GPU-native HYPRE_MEMORY_DEVICE setup + solve
  *     with NumFunctions=3, PMIS (coarsen=8), Extended+i (interp=6), PMaxElmts=4
  *   - Path II (Large-scale Quasistatics GM-2): SetNodal(1) + SetInterpVecVariant(2) +
- *     SetInterpVectors for 6*N_free_comp (or d_null) RBM vectors under
+ *     SetInterpVectors for up to six component-packed coarse columns under
  *     std::scoped_lock + RAII HYPRE_SetMemoryLocation guard, followed by full
  *     hypre_ParAMGData migration to HYPRE_MEMORY_DEVICE before hot loop!
  *   - MANDATORY on BOTH paths:
@@ -97,6 +97,19 @@ public:
         CeedElasticOperator *optional_ceed_op,
         cudaStream_t stream,
         std::string &error);
+    bool initialize(
+        const HostUnionCsrData &fine_csr,
+        const mfem::SparseMatrix &coarse_amg_matrix,
+        const std::vector<uint8_t> &fine_essential_mask,
+        const HostRigidBodyBasis &basis,
+        const std::vector<double> &packed_coarse_basis,
+        const HypreElasticConfig &config,
+        double cM_ref,
+        double cD_ref,
+        double cK_ref,
+        CeedElasticOperator *optional_ceed_op,
+        cudaStream_t stream,
+        std::string &error);
 
     /// Update fine GPU CSR (and optional CeedElasticOperator) coefficients in-place on GPU (zero H2D!).
     bool update_fine_coefficients(
@@ -161,8 +174,8 @@ private:
 
     bool setup_amg_path2_host_gm2_and_migrate(
         const mfem::SparseMatrix &coarse_mat,
-        const std::vector<double> &coarse_rbm_basis_col_major,
-        int num_rbm,
+        const std::vector<double> &packed_coarse_basis,
+        int num_amg_interp_vecs,
         cudaStream_t stream,
         std::string &error);
 

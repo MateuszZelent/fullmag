@@ -260,12 +260,11 @@ __global__ void select_kernel_pins(const RigidBodyBlock *blocks, int count,
 
 } // namespace
 
-bool RigidBodyProjector::initialize(const HostUnionCsrData &csr, const std::vector<double> &r,
-    const std::vector<double> &mr, int modes, std::string &error) {
-    release();
+bool HostRigidBodyBasis::from_dense(int n, const int *offsets, const int *neighbors,
+    const std::vector<double> &dense_r, const std::vector<double> &dense_mr, int modes, std::string &error) {
+    *this = {};
     if (!modes) return true;
-    const int n = csr.n_dofs;
-    if (n <= 0 || r.size() != size_t(n) * modes || mr.size() != r.size()) {
+    if (modes < 0 || n <= 0 || dense_r.size() != size_t(n) * modes || dense_mr.size() != dense_r.size()) {
         error = "FEM rigid-body basis dimensions do not match the operator";
         return false;
     }
@@ -285,13 +284,13 @@ bool RigidBodyProjector::initialize(const HostUnionCsrData &csr, const std::vect
             const int i = queue[j];
             if (n % 3 == 0)
                 for (int axis = 0; axis < 3; ++axis) visit(3 * (i / 3) + axis);
-            for (int p = csr.offsets[i]; p < csr.offsets[i + 1]; ++p) visit(csr.columns[p]);
+            for (int p = offsets[i]; p < offsets[i + 1]; ++p) visit(neighbors[p]);
         }
         members.push_back(queue);
     }
     std::vector<std::vector<int>> columns(members.size());
     for (int k = 0; k < modes; ++k) {
-        const double *col = r.data() + size_t(k) * n;
+        const double *col = dense_r.data() + size_t(k) * n;
         int owner = -1;
         for (int i = 0; i < n; ++i) if (col[i] != 0.0) {
             if (owner >= 0 && owner != component[i]) {
@@ -303,40 +302,87 @@ bool RigidBodyProjector::initialize(const HostUnionCsrData &csr, const std::vect
         if (owner < 0) { error = "FEM rigid-body basis has an empty column"; return false; }
         columns[owner].push_back(k);
     }
-    std::vector<RigidBodyBlock> blocks;
-    std::vector<RigidBodyTile> tiles;
-    std::vector<int> indices;
-    std::vector<double> compact_r, compact_mr, orthogonal;
     for (size_t c = 0; c < columns.size(); ++c) {
         if (columns[c].empty()) continue;
+        if (columns[c].size() > 6) { error = "More than six rigid coordinates on one component"; return false; }
         const auto &ids = members[c];
-        const int count = int(ids.size());
-        const int block = int(blocks.size());
-        blocks.push_back({int(indices.size()), count, mode_count_, int(columns[c].size()), int(c), compact_r.size()});
-        mode_count_ += int(columns[c].size());
-        indices.insert(indices.end(), ids.begin(), ids.end());
-        for (int i = 0; i < count; i += threads) tiles.push_back({block, i});
-        const size_t first = orthogonal.size();
-        for (int k : columns[c]) {
-            const size_t at = orthogonal.size();
-            for (int i : ids) {
-                compact_r.push_back(r[size_t(k) * n + i]);
-                compact_mr.push_back(mr[size_t(k) * n + i]);
-                orthogonal.push_back(compact_r.back());
+        blocks.push_back({int(dofs.size()), int(ids.size()), num_modes, int(columns[c].size()), int(c), r.size()});
+        dofs.insert(dofs.end(), ids.begin(), ids.end());
+        num_modes += int(columns[c].size());
+        for (int k : columns[c]) for (int i : ids) {
+            r.push_back(dense_r[size_t(k)*n+i]);
+            mr.push_back(dense_mr[size_t(k)*n+i]);
+        }
+    }
+    return true;
+}
+
+bool HostRigidBodyBasis::coarse_columns(int nc, const std::vector<int> &fine_to_coarse,
+    std::vector<double> &packed, std::string &error) const {
+    int slots = 0;
+    for (const auto &b : blocks) slots = std::max(slots, b.mode_count);
+    packed.resize(size_t(nc) * slots);
+    // Complete GM-2's local interpolation system on fixed or partially constrained components.
+    for (int k = 0; k < slots; ++k) for (int i = 0; i < nc; ++i) {
+        const double ramp = double(i / 3 + 1) / double(nc / 3 + 1);
+        packed[size_t(k)*nc+i] = i%3 == k%3 ? (k < 3 ? 1.0 : ramp) : 0.0;
+    }
+    for (const auto &b : blocks) {
+        for (int k = 0; k < b.mode_count; ++k) {
+            const double *col = r.data() + b.basis_offset + size_t(k)*b.dof_count;
+            double largest = 0.0;
+            for (int i = 0; i < b.dof_count; ++i) {
+                const int fine = dofs[b.first_dof+i];
+                if (fine_to_coarse.empty() || fine_to_coarse[fine] >= 0) largest = std::max(largest, std::abs(col[i]));
             }
-            // Euclidean QR gives a scale- and gauge-independent Fredholm defect on this body.
-            for (int pass = 0; pass < 2; ++pass) for (size_t prev = first; prev < at; prev += count) {
-                double d = 0.0;
-                for (int j = 0; j < count; ++j) d += orthogonal[prev+j] * orthogonal[at+j];
-                for (int j = 0; j < count; ++j) orthogonal[at+j] -= d * orthogonal[prev+j];
-            }
-            double length = 0.0;
-            for (int j = 0; j < count; ++j) length = std::hypot(length, orthogonal[at+j]);
-            if (!std::isfinite(length) || length <= 0.0) {
-                error = "FEM rigid-body basis has a dependent column";
+            if (!(largest > 0.0) || !std::isfinite(largest)) {
+                error = "Rigid motion vanished on restriction to the mechanical coarse space";
                 return false;
             }
-            for (int j = 0; j < count; ++j) orthogonal[at+j] /= length;
+            for (int i = 0; i < b.dof_count; ++i) {
+                const int fine = dofs[b.first_dof+i];
+                const int coarse = fine_to_coarse.empty() ? fine : fine_to_coarse[fine];
+                if (coarse >= 0) packed[size_t(k)*nc+coarse] = col[i]/largest;
+            }
+        }
+    }
+    return true;
+}
+
+bool RigidBodyProjector::initialize(const HostUnionCsrData &csr, const std::vector<double> &r,
+    const std::vector<double> &mr, int modes, std::string &error) {
+    HostRigidBodyBasis basis;
+    return basis.from_dense(csr.n_dofs, csr.offsets.data(), csr.columns.data(), r, mr, modes, error) &&
+           initialize(csr, basis, error);
+}
+
+bool RigidBodyProjector::initialize(const HostUnionCsrData &csr, const HostRigidBodyBasis &basis, std::string &error) {
+    release();
+    const int modes = basis.num_modes;
+    if (!modes) return true;
+    const int n = csr.n_dofs;
+    const auto &blocks = basis.blocks;
+    const auto &indices = basis.dofs;
+    const auto &compact_r = basis.r;
+    const auto &compact_mr = basis.mr;
+    mode_count_ = modes;
+    std::vector<RigidBodyTile> tiles;
+    std::vector<double> orthogonal(compact_r);
+    for (int c = 0; c < int(blocks.size()); ++c) {
+        const auto &b = blocks[c];
+        for (int i = 0; i < b.dof_count; i += threads) tiles.push_back({c, i});
+        for (int k = 0; k < b.mode_count; ++k) {
+            double *q = orthogonal.data() + b.basis_offset + size_t(k)*b.dof_count;
+            for (int pass = 0; pass < 2; ++pass) for (int j = 0; j < k; ++j) {
+                const double *prev = orthogonal.data() + b.basis_offset + size_t(j)*b.dof_count;
+                double d = 0.0;
+                for (int i = 0; i < b.dof_count; ++i) d += prev[i]*q[i];
+                for (int i = 0; i < b.dof_count; ++i) q[i] -= d*prev[i];
+            }
+            double length = 0.0;
+            for (int i = 0; i < b.dof_count; ++i) length = std::hypot(length, q[i]);
+            if (!(length > 0.0) || !std::isfinite(length)) { error = "FEM rigid-body basis has a dependent column"; return false; }
+            for (int i = 0; i < b.dof_count; ++i) q[i] /= length;
         }
     }
     if (!csr.Krot_val.empty()) {

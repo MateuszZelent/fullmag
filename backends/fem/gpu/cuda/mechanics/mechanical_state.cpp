@@ -446,32 +446,21 @@ void build_roller_transforms_and_essential_mask(
     }
 }
 
-/// Detect connected components of the mechanical mesh, construct exact M-orthonormalized
-/// RBM basis (6 per completely free component, 3 for planar roller component, 0 for clamped),
-/// and choose non-collinear 3-2-1 pinning DOFs via pivoted QR on the RBM matrix!
-void build_multicomponent_rbms_and_pins(
-    const mfem::Mesh &mesh,
-    const mfem::FiniteElementSpace &u_fes,
-    const mfem::SparseMatrix &mass_mat,
-    const std::vector<uint8_t> &ess_mask,
-    const std::vector<double> *roller_Q9,
-    bool has_oblique_roller,
-    std::vector<double> &out_rbm_col_major,
-    std::vector<double> &out_m_rbm_col_major,
-    std::vector<int> &out_pin_dofs,
-    int &out_num_rbm)
+// Assemble exact rigid motions in component-local row storage. No basis column contains rows of another body.
+bool build_component_rigid_basis(const mfem::Mesh &mesh, const mfem::FiniteElementSpace &u_fes,
+    const mfem::SparseMatrix &mass_mat, const std::vector<uint8_t> &essential,
+    const std::vector<double> *roller_Q9, HostRigidBodyBasis &basis, std::vector<int> &pins,
+    std::string &error)
 {
-    out_rbm_col_major.clear();
-    out_m_rbm_col_major.clear();
-    out_pin_dofs.clear();
-    out_num_rbm = 0;
-
-    const int n_sdofs = u_fes.GetNDofs();
-    const int n_vdofs = u_fes.GetVSize();
-    if (n_sdofs <= 0 || n_vdofs <= 0) return;
-
+    basis = {};
+    pins.clear();
+    const int n_sdofs = u_fes.GetNDofs(), n_vdofs = u_fes.GetVSize();
+    if (!n_sdofs) return true;
+    if (essential.size() != size_t(n_vdofs) || (roller_Q9 && roller_Q9->size() != size_t(n_sdofs)*9)) {
+        error = "Invalid essential DOF mask or roller frames for the mechanical rigid motions";
+        return false;
+    }
     // 1. Get physical coordinates of every scalar DOF (exact for P1 and P2!)
-    mfem::GridFunction coord_gf(&const_cast<mfem::FiniteElementSpace &>(u_fes));
     std::vector<Vec3> dof_xyz(static_cast<size_t>(n_sdofs), {0.0, 0.0, 0.0});
     {
         std::vector<uint8_t> seen(static_cast<size_t>(n_sdofs), 0u);
@@ -492,295 +481,210 @@ void build_multicomponent_rbms_and_pins(
         }
     }
 
-    // 2. Find connected components via scalar-DOF element adjacency
-    std::vector<std::vector<int>> adj(static_cast<size_t>(n_sdofs));
-    mfem::Array<int> sdofs;
+    // A star per element has the same connected components as a clique and linear connectivity storage.
+    std::vector<std::vector<int>> adjacency(n_sdofs);
+    mfem::Array<int> edofs;
     for (int e = 0; e < mesh.GetNE(); ++e) {
-        u_fes.GetElementDofs(e, sdofs);
-        for (int a = 0; a < sdofs.Size(); ++a) {
-            for (int b = a + 1; b < sdofs.Size(); ++b) {
-                adj[static_cast<size_t>(sdofs[a])].push_back(sdofs[b]);
-                adj[static_cast<size_t>(sdofs[b])].push_back(sdofs[a]);
-            }
+        u_fes.GetElementDofs(e, edofs);
+        for (int j = 1; j < edofs.Size(); ++j) {
+            adjacency[edofs[0]].push_back(edofs[j]);
+            adjacency[edofs[j]].push_back(edofs[0]);
         }
     }
-    std::vector<int> comp_id(static_cast<size_t>(n_sdofs), -1);
-    int n_comps = 0;
-    for (int s = 0; s < n_sdofs; ++s) {
-        if (comp_id[static_cast<size_t>(s)] >= 0) continue;
-        std::queue<int> q;
-        q.push(s);
-        comp_id[static_cast<size_t>(s)] = n_comps;
-        while (!q.empty()) {
-            const int u = q.front();
-            q.pop();
-            for (int v : adj[static_cast<size_t>(u)]) {
-                if (comp_id[static_cast<size_t>(v)] < 0) {
-                    comp_id[static_cast<size_t>(v)] = n_comps;
-                    q.push(v);
-                }
+    const int *mi = mass_mat.HostReadI(), *mj = mass_mat.HostReadJ();
+    const double *mv = mass_mat.HostReadData();
+    std::vector<uint8_t> seen(n_sdofs, 0);
+    std::vector<int> local(n_vdofs, -1), nodes, rows;
+    int cid = -1;
+    for (int seed = 0; seed < n_sdofs; ++seed) {
+        if (seen[seed]) continue;
+        ++cid;
+        nodes.assign(1, seed);
+        seen[seed] = 1;
+        for (size_t j = 0; j < nodes.size(); ++j) for (int v : adjacency[nodes[j]]) {
+            if (!seen[v]) { seen[v] = 1; nodes.push_back(v); }
+        }
+        rows.clear();
+        Vec3 center{};
+        for (int v : nodes) for (int c = 0; c < 3; ++c) {
+            center[c] += dof_xyz[v][c];
+            const int global = u_fes.DofToVDof(v, c);
+            local[global] = int(rows.size());
+            rows.push_back(global);
+        }
+        for (double &x : center) x /= double(nodes.size());
+        const int n = int(rows.size());
+        std::array<std::vector<double>,6> trial;
+        for (auto &q : trial) q.resize(n);
+        for (size_t j = 0; j < nodes.size(); ++j) {
+            const int v = nodes[j];
+            const auto &p = dof_xyz[v];
+            const double x=p[0]-center[0], y=p[1]-center[1], z=p[2]-center[2];
+            const double modes[6][3]={{1,0,0},{0,1,0},{0,0,1},{0,-z,y},{z,0,-x},{-y,x,0}};
+            const double *Q=roller_Q9 ? roller_Q9->data()+size_t(v)*9 : nullptr;
+            for (int k=0;k<6;++k) for (int c=0;c<3;++c) {
+                trial[k][3*j+c] = Q ? Q[3*c]*modes[k][0]+Q[3*c+1]*modes[k][1]+Q[3*c+2]*modes[k][2] : modes[k][c];
             }
         }
-        n_comps += 1;
-    }
-
-    // 3. For each component, build candidate 6 RBMs in the roller-rotated basis, zero out any mode
-    //    violating essential constraints on that component, and M-orthonormalize surviving modes!
-    std::vector<std::vector<double>> surviving_modes;
-    for (int cid = 0; cid < n_comps; ++cid) {
-        std::vector<int> nodes;
-        Vec3 centroid{0.0, 0.0, 0.0};
-        for (int s = 0; s < n_sdofs; ++s) {
-            if (comp_id[static_cast<size_t>(s)] == cid) {
-                nodes.push_back(s);
-                for (int k = 0; k < 3; ++k) centroid[k] += dof_xyz[static_cast<size_t>(s)][k];
-            }
+        // Normalize translations and rotations before imposing constraints; their original units differ.
+        for (auto &q : trial) {
+            double len=0.0;
+            for (double x : q) len=std::hypot(len,x);
+            if (!(len>0.0) || !std::isfinite(len)) { error="Degenerate rigid coordinate on a volumetric component"; return false; }
+            for (double &x : q) x/=len;
         }
-        if (nodes.empty()) continue;
-        for (int k = 0; k < 3; ++k) centroid[k] /= static_cast<double>(nodes.size());
-
-        // Candidate 6 rigid body modes on this component (in lab frame, rotated by Q if oblique roller)
-        std::array<std::vector<double>, 6> cand;
-        for (int m = 0; m < 6; ++m) cand[m].assign(static_cast<size_t>(n_vdofs), 0.0);
-        for (int s : nodes) {
-            const double rx = dof_xyz[static_cast<size_t>(s)][0] - centroid[0];
-            const double ry = dof_xyz[static_cast<size_t>(s)][1] - centroid[1];
-            const double rz = dof_xyz[static_cast<size_t>(s)][2] - centroid[2];
-            const double modes_lab[6][3] = {
-                {1.0, 0.0, 0.0},
-                {0.0, 1.0, 0.0},
-                {0.0, 0.0, 1.0},
-                {0.0, -rz, ry},
-                {rz, 0.0, -rx},
-                {-ry, rx, 0.0},
-            };
-            const double *Q = (has_oblique_roller && roller_Q9 != nullptr)
-                                  ? (roller_Q9->data() + static_cast<size_t>(s) * 9u)
-                                  : nullptr;
-            for (int m = 0; m < 6; ++m) {
-                double v[3] = {modes_lab[m][0], modes_lab[m][1], modes_lab[m][2]};
-                if (Q != nullptr) {
-                    double r[3] = {
-                        Q[0] * v[0] + Q[1] * v[1] + Q[2] * v[2],
-                        Q[3] * v[0] + Q[4] * v[1] + Q[5] * v[2],
-                        Q[6] * v[0] + Q[7] * v[1] + Q[8] * v[2],
-                    };
-                    v[0] = r[0]; v[1] = r[1]; v[2] = r[2];
-                }
-                for (int c = 0; c < 3; ++c) {
-                    cand[m][static_cast<size_t>(u_fes.DofToVDof(s, c))] = v[c];
-                }
-            }
-        }
-
-        // Compute nullspace of essential constraints restricted to span(cand[0..5]):
-        // Build C_mat (n_ess_in_comp x 6) -> form 6x6 Gram G = C_mat^T C_mat -> eigenvectors with lambda ~ 0
-        // are exact surviving RBMs (handles clamped=0, planar roller=3, oblique roller=3, free=6 seamlessly!).
-        std::array<std::array<double, 6>, 6> G{};
-        double scale_g = 0.0;
-        for (int s : nodes) {
-            for (int c = 0; c < 3; ++c) {
-                const int vd = u_fes.DofToVDof(s, c);
-                if (ess_mask[static_cast<size_t>(vd)] == 0u) continue;
-                for (int a = 0; a < 6; ++a) {
-                    const double va = cand[a][static_cast<size_t>(vd)];
-                    for (int b = 0; b < 6; ++b) {
-                        G[a][b] += va * cand[b][static_cast<size_t>(vd)];
+        std::array<std::array<double,6>,6> G{};
+        for (int i=0;i<n;++i) if (essential[rows[i]]) for (int a=0;a<6;++a) for (int b=0;b<6;++b)
+            G[a][b] += trial[a][i]*trial[b][i];
+        double scale_g=0.0;
+        for (int i=0;i<6;++i) scale_g+=G[i][i];
+        std::array<std::array<double, 6>, 6> V{};
+        for (int i = 0; i < 6; ++i) V[i][i] = 1.0;
+        for (int sweep = 0; sweep < 60; ++sweep) {
+            for (int p = 0; p < 6; ++p) {
+                for (int q = p + 1; q < 6; ++q) {
+                    const double apq = G[p][q];
+                    if (std::abs(apq) <= std::numeric_limits<double>::epsilon() * scale_g) continue;
+                    const double tau = (G[q][q] - G[p][p]) / (2.0 * apq);
+                    const double t = (tau >= 0.0)
+                                         ? (1.0 / (tau + std::hypot(1.0, tau)))
+                                         : (-1.0 / (-tau + std::hypot(1.0, tau)));
+                    const double c = 1.0 / std::sqrt(1.0 + t * t);
+                    const double sn = t * c;
+                    const double app = G[p][p] - t * apq;
+                    const double aqq = G[q][q] + t * apq;
+                    G[p][p] = app; G[q][q] = aqq; G[p][q] = G[q][p] = 0.0;
+                    for (int k = 0; k < 6; ++k) {
+                        if (k == p || k == q) continue;
+                        const double gkp = G[k][p], gkq = G[k][q];
+                        G[k][p] = G[p][k] = c * gkp - sn * gkq;
+                        G[k][q] = G[q][k] = sn * gkp + c * gkq;
+                    }
+                    for (int k = 0; k < 6; ++k) {
+                        const double vkp = V[k][p], vkq = V[k][q];
+                        V[k][p] = c * vkp - sn * vkq;
+                        V[k][q] = sn * vkp + c * vkq;
                     }
                 }
             }
         }
-        // Normalize candidate vectors by Euclidean norm first so rotations & translations share unit scale
-        std::array<double, 6> c_norms{};
-        for (int a = 0; a < 6; ++a) {
-            double s2 = 0.0;
-            for (double v : cand[a]) s2 += v * v;
-            c_norms[a] = std::sqrt(s2);
-            if (c_norms[a] > 0.0) {
-                for (double &v : cand[a]) v /= c_norms[a];
+        const size_t off=basis.r.size();
+        int modes=0;
+        std::vector<double> q(n), mq(n), lab(n), mlab(n);
+        for (int col=0;col<6;++col) {
+            if (G[col][col] > 256*std::numeric_limits<double>::epsilon()*scale_g) continue;
+            std::fill(q.begin(),q.end(),0.0);
+            for (int k=0;k<6;++k) for (int i=0;i<n;++i) if (!essential[rows[i]]) q[i]+=V[k][col]*trial[k][i];
+            for (int pass=0;pass<2;++pass) for (int k=0;k<modes;++k) {
+                const size_t previous=off+size_t(k)*n;
+                double d=0.0;
+                for (int i=0;i<n;++i) d+=q[i]*basis.mr[previous+i];
+                for (int i=0;i<n;++i) q[i]-=d*basis.r[previous+i];
             }
+            // Solver coordinates are Q u. Apply the physical consistent mass as Q M Q^T.
+            if (roller_Q9) {
+                for (size_t j=0;j<nodes.size();++j) {
+                    const double *Q=roller_Q9->data()+size_t(nodes[j])*9;
+                    for (int a=0;a<3;++a) lab[3*j+a]=Q[a]*q[3*j]+Q[3+a]*q[3*j+1]+Q[6+a]*q[3*j+2];
+                }
+            }
+            const auto &input=roller_Q9 ? lab : q;
+            auto &output=roller_Q9 ? mlab : mq;
+            for (int i=0;i<n;++i) {
+                const int global=rows[i]; double d=0.0;
+                for (int p = mi[global]; p < mi[global+1]; ++p) {
+                    const int j = local[mj[p]];
+                    if (j < 0 || j >= n || rows[j] != mj[p]) {
+                        if (mv[p] == 0.0) continue;
+                        error = "Consistent mass couples distinct mechanical components";
+                        return false;
+                    }
+                    d += mv[p]*input[j];
+                }
+                output[i]=d;
+            }
+            if (roller_Q9) {
+                for (size_t j=0;j<nodes.size();++j) {
+                    const double *Q=roller_Q9->data()+size_t(nodes[j])*9;
+                    for (int a=0;a<3;++a) mq[3*j+a]=Q[3*a]*mlab[3*j]+Q[3*a+1]*mlab[3*j+1]+Q[3*a+2]*mlab[3*j+2];
+                }
+            }
+            const double sq=std::inner_product(q.begin(),q.end(),mq.begin(),0.0);
+            if (!(sq>0.0) || !std::isfinite(sq)) { error="Degenerate mass metric for a rigid coordinate"; return false; }
+            const double len=std::sqrt(sq);
+            for (int i=0;i<n;++i) { basis.r.push_back(q[i]/len); basis.mr.push_back(mq[i]/len); }
+            ++modes;
         }
-        // Recompute normalized Gram G_norm = C^T C
-        G = {};
-        for (int s : nodes) {
-            for (int c = 0; c < 3; ++c) {
-                const int vd = u_fes.DofToVDof(s, c);
-                if (ess_mask[static_cast<size_t>(vd)] == 0u) continue;
-                for (int a = 0; a < 6; ++a) {
-                    const double va = cand[a][static_cast<size_t>(vd)];
-                    for (int b = 0; b < 6; ++b) {
-                        G[a][b] += va * cand[b][static_cast<size_t>(vd)];
+        if (modes) {
+            basis.blocks.push_back({int(basis.dofs.size()),n,basis.num_modes,modes,cid,off});
+            basis.num_modes+=modes;
+            basis.dofs.insert(basis.dofs.end(),rows.begin(),rows.end());
+            // Rank-revealing row pivots fix only the component's independent rigid motions.
+            std::array<std::array<double,6>,6> pivots{};
+            double largest=0.0;
+            for (int k=0;k<modes;++k) {
+                double best=0.0; int selected=-1;
+                std::array<double,6> chosen{};
+                for (int i=0;i<n;++i) {
+                    if (essential[rows[i]]) continue;
+                    std::array<double,6> row{};
+                    for (int a=0;a<modes;++a) row[a]=basis.r[off+size_t(a)*n+i];
+                    for (int pass=0;pass<2;++pass) for (int a=0;a<k;++a) {
+                        const double d=std::inner_product(row.begin(),row.end(),pivots[a].begin(),0.0);
+                        for (int b=0;b<modes;++b) row[b]-=d*pivots[a][b];
                     }
+                    double len=0.0;
+                    for (int a=0;a<modes;++a) len=std::hypot(len,row[a]);
+                    if (len>best) { best=len; selected=i; chosen=row; }
                 }
-            }
-        }
-        for (int a = 0; a < 6; ++a) scale_g += G[a][a];
-        if (scale_g <= 1.0e-24) {
-            // Completely free component -> all 6 RBMs survive!
-            for (int a = 0; a < 6; ++a) {
-                if (c_norms[a] > 1.0e-15) surviving_modes.push_back(cand[a]);
-            }
-        } else {
-            // Jacobi eigendecomposition of 6x6 symmetric PSD G_norm
-            std::array<std::array<double, 6>, 6> V{};
-            for (int i = 0; i < 6; ++i) V[i][i] = 1.0;
-            for (int sweep = 0; sweep < 60; ++sweep) {
-                for (int p = 0; p < 6; ++p) {
-                    for (int q = p + 1; q < 6; ++q) {
-                        const double apq = G[p][q];
-                        if (std::abs(apq) <= 1.0e-18 * scale_g) continue;
-                        const double tau = (G[q][q] - G[p][p]) / (2.0 * apq);
-                        const double t = (tau >= 0.0)
-                                             ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
-                                             : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
-                        const double c = 1.0 / std::sqrt(1.0 + t * t);
-                        const double sn = t * c;
-                        const double app = G[p][p] - t * apq;
-                        const double aqq = G[q][q] + t * apq;
-                        G[p][p] = app; G[q][q] = aqq; G[p][q] = G[q][p] = 0.0;
-                        for (int k = 0; k < 6; ++k) {
-                            if (k == p || k == q) continue;
-                            const double gkp = G[k][p], gkq = G[k][q];
-                            G[k][p] = G[p][k] = c * gkp - sn * gkq;
-                            G[k][q] = G[q][k] = sn * gkp + c * gkq;
-                        }
-                        for (int k = 0; k < 6; ++k) {
-                            const double vkp = V[k][p], vkq = V[k][q];
-                            V[k][p] = c * vkp - sn * vkq;
-                            V[k][q] = sn * vkp + c * vkq;
-                        }
-                    }
+                if (k==0) largest=best;
+                if (selected<0 || !(best>256*std::numeric_limits<double>::epsilon()*largest)) {
+                    error="Cannot find independent gauge constraints for a rigid component";
+                    return false;
                 }
-            }
-            for (int col = 0; col < 6; ++col) {
-                if (G[col][col] <= 1.0e-10 * std::max(scale_g, 1.0)) {
-                    std::vector<double> mode(static_cast<size_t>(n_vdofs), 0.0);
-                    for (int a = 0; a < 6; ++a) {
-                        const double w = V[a][col];
-                        if (w == 0.0) continue;
-                        for (int i = 0; i < n_vdofs; ++i) {
-                            mode[static_cast<size_t>(i)] += w * cand[a][static_cast<size_t>(i)];
-                        }
-                    }
-                    // Strictly zero any machine-epsilon leakage on essential DOFs
-                    for (int i = 0; i < n_vdofs; ++i) {
-                        if (ess_mask[static_cast<size_t>(i)] != 0u) mode[static_cast<size_t>(i)] = 0.0;
-                    }
-                    double n2 = 0.0;
-                    for (double v : mode) n2 += v * v;
-                    if (std::sqrt(n2) > 1.0e-10) {
-                        surviving_modes.push_back(std::move(mode));
-                    }
-                }
+                for (int a=0;a<modes;++a) pivots[k][a]=chosen[a]/best;
+                pins.push_back(rows[selected]);
             }
         }
     }
+    return true;
+}
 
-    if (surviving_modes.empty()) return;
-
-    // 4. M-orthonormalize surviving RBMs (modified Gram-Schmidt in M-inner product).
-    //    Use explicit pure-host CSR SpMV via HostReadI/J/Data so MFEM CUDA device memory
-    //    coherency flags never cause stale-host reads when mfem::Device("cuda") is active.
-    std::vector<std::vector<double>> R_cols;
-    std::vector<std::vector<double>> MR_cols;
-    const int *m_I = mass_mat.HostReadI();
-    const int *m_J = mass_mat.HostReadJ();
-    const double *m_V = mass_mat.HostReadData();
-    std::vector<double> mv_host(static_cast<size_t>(n_vdofs), 0.0);
-    for (auto &mode : surviving_modes) {
-        for (int pass = 0; pass < 2; ++pass) {
-            for (size_t k = 0; k < R_cols.size(); ++k) {
-                double dot = 0.0;
-                for (int i = 0; i < n_vdofs; ++i) {
-                    dot += mode[static_cast<size_t>(i)] * MR_cols[k][static_cast<size_t>(i)];
-                }
-                for (int i = 0; i < n_vdofs; ++i) {
-                    mode[static_cast<size_t>(i)] -= dot * R_cols[k][static_cast<size_t>(i)];
-                }
-            }
+bool pack_mechanical_coarse_basis(mfem::Mesh &mesh, const mfem::FiniteElementSpace &fine, int nc,
+    const HostRigidBodyBasis &basis, std::vector<double> &packed, std::string &error)
+{
+    if (nc == fine.GetVSize()) return basis.coarse_columns(nc, {}, packed, error);
+    mfem::H1_FECollection p1(1, mesh.Dimension());
+    mfem::FiniteElementSpace coarse(&mesh, &p1, 3, mfem::Ordering::byVDIM);
+    if (nc != coarse.GetVSize()) { error = "Inconsistent P1 mechanical interpolation dimension"; return false; }
+    std::vector<int> fine_to_coarse(fine.GetVSize(), -1);
+    mfem::Array<int> fine_dofs, coarse_dofs;
+    for (int v = 0; v < mesh.GetNV(); ++v) {
+        fine.GetVertexDofs(v, fine_dofs);
+        coarse.GetVertexDofs(v, coarse_dofs);
+        for (int c = 0; c < 3; ++c) {
+            fine_to_coarse[fine.DofToVDof(fine_dofs[0], c)] = coarse.DofToVDof(coarse_dofs[0], c);
         }
-        double mnorm2 = 0.0;
-        for (int r = 0; r < n_vdofs; ++r) {
-            double acc = 0.0;
-            for (int p = m_I[r]; p < m_I[r + 1]; ++p) {
-                acc += m_V[p] * mode[static_cast<size_t>(m_J[p])];
-            }
-            mv_host[static_cast<size_t>(r)] = acc;
-            mnorm2 += mode[static_cast<size_t>(r)] * acc;
-        }
-        if (mnorm2 <= 1.0e-35) continue;
-        const double inv_n = 1.0 / std::sqrt(mnorm2);
-        std::vector<double> r_col(static_cast<size_t>(n_vdofs));
-        std::vector<double> mr_col(static_cast<size_t>(n_vdofs));
-        for (int i = 0; i < n_vdofs; ++i) {
-            r_col[static_cast<size_t>(i)] = mode[static_cast<size_t>(i)] * inv_n;
-            mr_col[static_cast<size_t>(i)] = mv_host[static_cast<size_t>(i)] * inv_n;
-        }
-        R_cols.push_back(std::move(r_col));
-        MR_cols.push_back(std::move(mr_col));
     }
+    return basis.coarse_columns(nc, fine_to_coarse, packed, error);
+}
 
-    const int d_null = static_cast<int>(R_cols.size());
-    out_num_rbm = d_null;
-    out_rbm_col_major.resize(static_cast<size_t>(n_vdofs) * static_cast<size_t>(d_null));
-    out_m_rbm_col_major.resize(static_cast<size_t>(n_vdofs) * static_cast<size_t>(d_null));
-    for (int k = 0; k < d_null; ++k) {
-        std::memcpy(
-            out_rbm_col_major.data() + static_cast<size_t>(k) * static_cast<size_t>(n_vdofs),
-            R_cols[static_cast<size_t>(k)].data(),
-            static_cast<size_t>(n_vdofs) * sizeof(double));
-        std::memcpy(
-            out_m_rbm_col_major.data() + static_cast<size_t>(k) * static_cast<size_t>(n_vdofs),
-            MR_cols[static_cast<size_t>(k)].data(),
-            static_cast<size_t>(n_vdofs) * sizeof(double));
-    }
-
-    // 5. Select d_null linearly independent non-collinear pinning DOFs via two-pass
-    //    re-orthogonalized column-pivoted Gram-Schmidt on rows of R (max-volume 3-2-1 guarantee!).
-    double max_row_norm = 0.0;
-    for (int i = 0; i < n_vdofs; ++i) {
-        if (ess_mask[static_cast<size_t>(i)] != 0u) continue;
-        double n2 = 0.0;
-        for (int k = 0; k < d_null; ++k) {
-            const double v = R_cols[static_cast<size_t>(k)][static_cast<size_t>(i)];
-            n2 += v * v;
-        }
-        max_row_norm = std::max(max_row_norm, std::sqrt(n2));
-    }
-    std::vector<uint8_t> chosen(static_cast<size_t>(n_vdofs), 0u);
-    std::vector<std::vector<double>> ortho_rows;
-    std::vector<double> tmp_row(static_cast<size_t>(d_null), 0.0);
-    std::vector<double> best_vec(static_cast<size_t>(d_null), 0.0);
-    for (int step = 0; step < d_null; ++step) {
-        int best_dof = -1;
-        double best_norm = -1.0;
-        for (int i = 0; i < n_vdofs; ++i) {
-            if (ess_mask[static_cast<size_t>(i)] != 0u || chosen[static_cast<size_t>(i)] != 0u) continue;
-            for (int k = 0; k < d_null; ++k) {
-                tmp_row[static_cast<size_t>(k)] = R_cols[static_cast<size_t>(k)][static_cast<size_t>(i)];
-            }
-            for (int pass = 0; pass < 2; ++pass) {
-                for (const auto &q : ortho_rows) {
-                    double dot = 0.0;
-                    for (int k = 0; k < d_null; ++k) dot += tmp_row[static_cast<size_t>(k)] * q[static_cast<size_t>(k)];
-                    for (int k = 0; k < d_null; ++k) tmp_row[static_cast<size_t>(k)] -= dot * q[static_cast<size_t>(k)];
-                }
-            }
-            double n2 = 0.0;
-            for (double v : tmp_row) n2 += v * v;
-            const double nrm = std::sqrt(n2);
-            if (nrm > best_norm) {
-                best_norm = nrm;
-                best_dof = i;
-                best_vec = tmp_row;
-            }
-        }
-        if (best_dof < 0 || !(best_norm > 1.0e-10 * max_row_norm)) break;
-        chosen[static_cast<size_t>(best_dof)] = 1u;
-        out_pin_dofs.push_back(best_dof);
-        const double inv_n = 1.0 / best_norm;
-        for (double &v : best_vec) v *= inv_n;
-        ortho_rows.push_back(best_vec);
+// Diagnostic probes with a small explicit dense reference retain their original interface.
+void build_multicomponent_rbms_and_pins(const mfem::Mesh &mesh, const mfem::FiniteElementSpace &fes,
+    const mfem::SparseMatrix &mass, const std::vector<uint8_t> &essential, const std::vector<double> *frames,
+    bool oblique, std::vector<double> &r, std::vector<double> &mr, std::vector<int> &pins, int &modes)
+{
+    HostRigidBodyBasis basis;
+    std::string error;
+    const bool ok=build_component_rigid_basis(mesh,fes,mass,essential,oblique ? frames : nullptr,basis,pins,error);
+    MFEM_VERIFY(ok, error);
+    modes=basis.num_modes;
+    const int n=fes.GetVSize();
+    r.assign(size_t(n)*modes,0.0); mr.assign(r.size(),0.0);
+    for (const auto &b : basis.blocks) for (int k=0;k<b.mode_count;++k) for (int i=0;i<b.dof_count;++i) {
+        const size_t src=b.basis_offset+size_t(k)*b.dof_count+i;
+        const size_t dest=size_t(b.first_mode+k)*n+basis.dofs[b.first_dof+i];
+        r[dest]=basis.r[src]; mr[dest]=basis.mr[src];
     }
 }
 
@@ -2293,13 +2197,12 @@ bool configure_gpu_mechanics_from_abi(
         rt->has_oblique_roller, rt->has_nonzero_dirichlet,
         &rt->dirichlet_lab_mask_host, &rt->oblique_roller_lock_count_host);
 
-    std::vector<double> rbm_basis_host, m_rbm_basis_host;
+    HostRigidBodyBasis rigid_basis;
     if (rt->mode == kFemMechModeQuasistatic) {
-        build_multicomponent_rbms_and_pins(
-            *rt->mesh_space->submesh, rt->cpu_ops->u_fespace(), rt->cpu_ops->mass_matrix(),
-            rt->essential_mask_host, rt->has_oblique_roller ? &roller_Q9_host : nullptr,
-            rt->has_oblique_roller,
-            rbm_basis_host, m_rbm_basis_host, rt->pin_dofs_host, rt->num_rbm);
+        if (!build_component_rigid_basis(*rt->mesh_space->submesh, rt->cpu_ops->u_fespace(),
+                rt->cpu_ops->mass_matrix(), rt->essential_mask_host, rt->has_oblique_roller ? &roller_Q9_host : nullptr,
+                rigid_basis, rt->pin_dofs_host, error)) return false;
+        rt->num_rbm = rigid_basis.num_modes;
     } else {
         // Elastodynamics (cM > 0): K_tilde is strictly SPD; never pin or project out dynamic RBMs!
         rt->pin_dofs_host.clear();
@@ -2596,7 +2499,7 @@ bool configure_gpu_mechanics_from_abi(
             std::string cudss_err;
             if (!rt->cudss_solver->initialize(
                     lower_csr, full_csr, rt->essential_mask_host, rt->pin_dofs_host,
-                    rbm_basis_host, m_rbm_basis_host, rt->num_rbm,
+                    rigid_basis,
                     ccfg, cM_ref, cD_ref, cK_ref, dt_ref, stream, vram_fallback, cudss_err)) {
                 if (vram_fallback && rt->linear_solver_policy == kFemMechLinearSolverAuto) {
                     rt->cudss_solver.reset();
@@ -2663,35 +2566,18 @@ bool configure_gpu_mechanics_from_abi(
             hcfg.coarse_sweeps = 4;
             hcfg.coarse_relax_type = 18;
 
-            // Prepare coarse RBM vectors (same as fine when n_coarse == n_fine, or vertex restriction for P2->P1)
+            // Restrict each component-local fine mode directly into its one coarse GM-2 column.
             std::vector<double> coarse_rbm_host;
-            if (rt->num_rbm > 0) {
+            if (rigid_basis.num_modes > 0) {
                 const int nc = coarse_mat->Height();
-                if (nc == nv) {
-                    coarse_rbm_host = rbm_basis_host;
-                } else {
-                    coarse_rbm_host.assign(static_cast<size_t>(nc) * static_cast<size_t>(rt->num_rbm), 0.0);
-                    const int n_verts = rt->mesh_space->submesh->GetNV();
-                    for (int k = 0; k < rt->num_rbm; ++k) {
-                        for (int v = 0; v < n_verts; ++v) {
-                            for (int c = 0; c < 3; ++c) {
-                                const int f_vd = rt->cpu_ops->u_fespace().DofToVDof(v, c);
-                                if (3 * v + c < nc && f_vd < nv) {
-                                    coarse_rbm_host[static_cast<size_t>(k) * static_cast<size_t>(nc) +
-                                                    static_cast<size_t>(3 * v + c)] =
-                                        rbm_basis_host[static_cast<size_t>(k) * static_cast<size_t>(nv) +
-                                                       static_cast<size_t>(f_vd)];
-                                }
-                            }
-                        }
-                    }
-                }
+                if (!pack_mechanical_coarse_basis(*rt->mesh_space->submesh, rt->cpu_ops->u_fespace(),
+                        nc, rigid_basis, coarse_rbm_host, error)) return false;
             }
 
             rt->hypre_solver = std::make_unique<HypreElasticDeviceSolver>();
             if (!rt->hypre_solver->initialize(
                     full_csr, *coarse_mat, rt->essential_mask_host,
-                    rbm_basis_host, m_rbm_basis_host, coarse_rbm_host, rt->num_rbm,
+                    rigid_basis, coarse_rbm_host,
                     hcfg, cM_ref, cD_ref, cK_ref, ceed_ptr, stream, error)) {
                 return false;
             }
@@ -4217,8 +4103,130 @@ bool probe_frozen_pcg_dt_jumps_and_vram(std::string &out_json, std::string &erro
 }
 
 /// Probe 3: libCEED PA (Hex27 LOR, Tet10/Prism15 p-MG) + Dual-Path Hypre 3.1.0 GPU BoomerAMG!
+// Cross-check the compact P2 basis against a separately assembled, rotated consistent mass.
+bool probe_component_basis_storage(std::string &json, std::string &error)
+{
+    constexpr int body_count = 24;
+    constexpr double side = 20e-9;
+    std::vector<std::unique_ptr<mfem::Mesh>> bodies;
+    std::vector<mfem::Mesh *> parts;
+    for (int c = 0; c < body_count; ++c) {
+        bodies.push_back(make_probe_box_mesh(1,1,1,side,side,side,mfem::Element::TETRAHEDRON,3*c*side,0,0,1));
+        parts.push_back(bodies.back().get());
+    }
+    mfem::Mesh combined(parts.data(), body_count);
+    MechanicalSubMeshSpace space;
+    if (!build_probe_submesh(combined, {1u}, {}, 2, space, error)) return false;
+    FemElasticOperators ops;
+    if (!ops.initialize(space, {make_probe_iso_material(1u, false)}, MechanicalConstraintSet{}, false, false, error) ||
+        !ops.assemble_base_matrices(error)) return false;
+    auto &mesh = *space.submesh;
+    const auto &fes = ops.u_fespace();
+    const int n = fes.GetVSize(), nc = 3*mesh.GetNV();
+    std::vector<int> body(n, -1), expected(body_count), found(body_count);
+    std::vector<uint8_t> essential(n);
+    std::vector<double> q9(size_t(fes.GetNDofs())*9, 0.0);
+    const double h = std::sqrt(0.5);
+    const double oblique[9]={h,0,h,0,1,0,-h,0,h};
+    mfem::Array<int> sdofs;
+    mfem::Vector point(3);
+    for (int e = 0; e < mesh.GetNE(); ++e) {
+        fes.GetElementDofs(e, sdofs);
+        const auto &rule = fes.GetFE(e)->GetNodes();
+        auto *trans = mesh.GetElementTransformation(e);
+        for (int i = 0; i < sdofs.Size(); ++i) {
+            trans->Transform(rule.IntPoint(i), point);
+            const int node = sdofs[i], c = int(std::floor(point[0]/(3*side)+0.25));
+            if (c<0 || c>=body_count) { error="Invalid disconnected test geometry"; return false; }
+            expected[c] = c%3==0 ? 6 : (c%3==1 ? 0 : 3);
+            for (int axis = 0; axis < 3; ++axis) {
+                const int v = fes.DofToVDof(node, axis);
+                body[v] = c;
+                const bool on_face = std::abs(point[2]) < side*1.e-10;
+                essential[v] = on_face && (c%3==1 || (c%3==2 && axis==0));
+                double *Q = q9.data()+size_t(node)*9;
+                if (on_face && c%3==2) std::copy(oblique, oblique+9, Q);
+                else Q[3*axis+axis]=1;
+            }
+        }
+    }
+    // Same physical kernel after a positive rescaling of M. A dimensional cutoff discards these modes.
+    mfem::SparseMatrix mass(ops.mass_matrix());
+    mass *= 1.e-18;
+    HostRigidBodyBasis basis;
+    std::vector<int> pins;
+    if (!build_component_rigid_basis(mesh,fes,mass,essential,&q9,basis,pins,error)) return false;
+    HostUnionCsrData lower, full;
+    build_union_csr_from_mfem(mass,ops.damping_matrix(),ops.stiffness_matrix(),nullptr,&q9,lower,full);
+    std::vector<double> packed;
+    if (!pack_mechanical_coarse_basis(mesh,fes,nc,basis,packed,error)) return false;
+    std::vector<int> fine_at_vertex(nc), coarse_at_fine(n,-1);
+    for (int v=0; v<mesh.GetNV(); ++v) {
+        fes.GetVertexDofs(v, sdofs);
+        for (int a=0;a<3;++a) {
+            const int fine = fes.DofToVDof(sdofs[0],a);
+            fine_at_vertex[3*v+a]=fine; coarse_at_fine[fine]=3*v+a;
+        }
+    }
+    std::vector<int> last_pin_count(body_count);
+    for (int pin : pins) {
+        if (pin<0 || pin>=n || essential[pin]) { error="Essential/invalid row used as gauge anchor"; return false; }
+        ++last_pin_count[body[pin]];
+    }
+    double gram_error=0, action_error=0, leak=0, coarse_error=0;
+    std::vector<double> x(n), mr(n);
+    for (const auto &block : basis.blocks) {
+        const int rows=block.dof_count, owner=body[basis.dofs[block.first_dof]];
+        found[owner]=block.mode_count;
+        for (int k=0;k<block.mode_count;++k) {
+            const size_t offset=block.basis_offset+size_t(k)*rows;
+            std::fill(x.begin(),x.end(),0.0); std::fill(mr.begin(),mr.end(),0.0);
+            double largest=0;
+            for (int i=0;i<rows;++i) {
+                const int vd=basis.dofs[block.first_dof+i];
+                if (body[vd]!=owner) { error="Rigid basis crosses a vacuum gap"; return false; }
+                x[vd]=basis.r[offset+i]; mr[vd]=basis.mr[offset+i];
+                if (essential[vd]) leak=std::max(leak,std::abs(x[vd]));
+                if (coarse_at_fine[vd]>=0) largest=std::max(largest,std::abs(x[vd]));
+            }
+            if (!(largest>0)) { error="Empty coarse basis on a free component"; return false; }
+            for (int c=0;c<nc;++c) if (body[fine_at_vertex[c]]==owner) {
+                coarse_error=std::max(coarse_error,std::abs(packed[size_t(k)*nc+c]-x[fine_at_vertex[c]]/largest));
+            }
+            double num=0,den=0;
+            for (int vd=0;vd<n;++vd) {
+                double y=0;
+                for (int p=full.offsets[vd];p<full.offsets[vd+1];++p) y+=full.M_val[p]*x[full.columns[p]];
+                num=std::hypot(num,y-mr[vd]); den=std::hypot(den,y);
+            }
+            if (!(den>0)) { error="Empty independent mass action"; return false; }
+            action_error=std::max(action_error,num/den);
+            for (int l=0;l<block.mode_count;++l) {
+                double v=0;
+                for (int i=0;i<rows;++i) v+=basis.r[block.basis_offset+size_t(l)*rows+i]*basis.mr[offset+i];
+                gram_error=std::max(gram_error,std::abs(v-(k==l ? 1.0 : 0.0)));
+            }
+        }
+    }
+    if (found!=expected || last_pin_count!=expected || !std::isfinite(action_error) || !std::isfinite(gram_error)) {
+        error="Incorrect rigid dimensions, gauge anchors or mass metric of disconnected components";
+        return false;
+    }
+    std::ostringstream result;
+    result << std::setprecision(16) << "{\"components\":" << body_count << ",\"modes_per_group\":["
+           << found[0] << ',' << found[1] << ',' << found[2] << "],\"modes\":" << basis.num_modes
+           << ",\"anchors\":" << pins.size() << ",\"ndofs\":" << n << ",\"p1_ndofs\":" << nc
+           << ",\"basis_entries\":" << basis.r.size()+basis.mr.size() << ",\"coarse_entries\":" << packed.size()
+           << ",\"max_mass_gram_error\":" << gram_error << ",\"max_mass_action_error\":" << action_error
+           << ",\"max_essential_leak\":" << leak << ",\"coarse_error\":" << coarse_error << '}';
+    json=result.str();
+    return true;
+}
+
 bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error)
 {
+    std::string component_storage;
+    if (!probe_component_basis_storage(component_storage, error)) return false;
     cudaStream_t stream = nullptr;
     if (!check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream", error)) return false;
 
@@ -4610,6 +4618,7 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
     std::ostringstream js;
     js << std::setprecision(16)
        << "{\"ok\":true"
+       << ",\"component_basis_storage\":" << component_storage
        << ",\"ceed_hex27_pa_rel_err\":" << hex27_err
        << ",\"ceed_hex27_lor_used\":" << (hex27_lor ? "true" : "false")
        << ",\"ceed_tet10_pmg_rel_err\":" << tet10_err

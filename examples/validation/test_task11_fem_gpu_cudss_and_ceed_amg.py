@@ -633,6 +633,15 @@ def test_2_ceed_pa_and_hypre_gpu_dual_path() -> None:
     assert res["path1_dyn_hot_loop_host_sync_count"] == 0, res
     # Path II: Quasistatics GM-2 SetNodal(1) + 6*N_free_comp RBM vectors + GPU migration
     assert res["path2_qs_2body_rbm_count"] == 12, res
+    # Disconnected P2 cubes with alternating free, fully fixed and oblique roller constraints.
+    compact = res["component_basis_storage"]
+    assert compact["components"] == 24 and compact["modes_per_group"] == [6, 0, 3], compact
+    assert compact["modes"] == 72 and compact["anchors"] == 72, compact
+    assert compact["max_mass_gram_error"] < 2e-12 and compact["max_mass_action_error"] < 2e-12, compact
+    assert compact["max_essential_leak"] == 0 and compact["coarse_error"] < 1e-12, compact
+    assert compact["basis_entries"] <= 12 * compact["ndofs"], compact  # includes R and M R
+    assert compact["coarse_entries"] == 6 * compact["p1_ndofs"], compact
+
     assert res["direct_rejects_unbalanced"] and res["amg_rejects_unbalanced"], res
     assert 0.0 < res["direct_measured_residual"] < 1e-10, res
     assert abs(res["direct_measured_residual"] - res["direct_independent_residual"]) < 2e-14, res

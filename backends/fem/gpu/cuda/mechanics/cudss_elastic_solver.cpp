@@ -659,6 +659,28 @@ bool GpuElasticCudssSolver::initialize(
     bool &out_vram_fallback_recommended,
     std::string &error)
 {
+    HostRigidBodyBasis basis;
+    if (!basis.from_dense(full_csr.n_dofs, full_csr.offsets.data(), full_csr.columns.data(),
+            rbm_basis_col_major, m_rbm_basis_col_major, num_rbm, error)) return false;
+    return initialize(lower_csr, full_csr, essential_mask, pin_dofs, basis, config,
+        cM_ref, cD_ref, cK_ref, dt_ref, stream, out_vram_fallback_recommended, error);
+}
+
+bool GpuElasticCudssSolver::initialize(
+    const HostUnionCsrData &lower_csr,
+    const HostUnionCsrData &full_csr,
+    const std::vector<uint8_t> &essential_mask,
+    const std::vector<int> &pin_dofs,
+    const HostRigidBodyBasis &basis,
+    const GpuElasticCudssConfig &config,
+    double cM_ref,
+    double cD_ref,
+    double cK_ref,
+    double dt_ref,
+    cudaStream_t stream,
+    bool &out_vram_fallback_recommended,
+    std::string &error)
+{
     release();
     out_vram_fallback_recommended = false;
     config_ = config;
@@ -764,8 +786,8 @@ bool GpuElasticCudssSolver::initialize(
         release();
         return false;
     }
-    num_rbm_ = allow_rbm_pinning ? num_rbm : 0;
-    if (!rigid_bodies_.initialize(full_csr, rbm_basis_col_major, m_rbm_basis_col_major, num_rbm_, error)) {
+    num_rbm_ = allow_rbm_pinning ? basis.num_modes : 0;
+    if (num_rbm_ && !rigid_bodies_.initialize(full_csr, basis, error)) {
         release();
         return false;
     }

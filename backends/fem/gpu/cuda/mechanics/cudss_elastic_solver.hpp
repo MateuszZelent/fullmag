@@ -179,6 +179,20 @@ public:
         cudaStream_t stream,
         bool &out_vram_fallback_recommended,
         std::string &error);
+    bool initialize(
+        const HostUnionCsrData &lower_csr,
+        const HostUnionCsrData &full_csr,
+        const std::vector<uint8_t> &essential_mask,
+        const std::vector<int> &pin_dofs,
+        const HostRigidBodyBasis &basis,
+        const GpuElasticCudssConfig &config,
+        double cM_ref,
+        double cD_ref,
+        double cK_ref,
+        double dt_ref,
+        cudaStream_t stream,
+        bool &out_vram_fallback_recommended,
+        std::string &error);
 
     /// Assemble K_tilde = cM*M + cD*D + cK*(K + use_krot*Krot) in-place on GPU (zero H2D!).
     bool assemble_effective_matrix(
