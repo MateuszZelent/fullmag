@@ -36,6 +36,8 @@
         "source-fem-cpu-prescribed",
         "source-fem-gpu-prescribed",
         "source-fem-cpu-submesh",
+        "source-fem-rigid-restriction",
+        "source-fem-cuda-rigid-restriction",
         "source-fem-cpu-bond",
         "source-fem-cpu-policy",
         "source-fem-cpu-operators",
@@ -91,6 +93,18 @@
       "path": "backends/fem/core/fem_mechanical_mesh.cpp",
       "symbol": "build_from_parent",
       "responsibility": "Vacuum-free mfem::SubMesh extraction (zero Pyramid5), FaceKey boundary reconstruction, non-conforming touching-interface rejection, and multi-component RBM / 3-2-1 isostatic pin builder."
+    },
+    {
+      "id": "source-fem-rigid-restriction",
+      "path": "backends/fem/core/fem_mechanical_mesh.cpp",
+      "symbol": "compute_component_rbms_and_pins",
+      "responsibility": "CPU rigid curvature and mass-orthogonal nullspace using the absolute rotational form to bound cancellation."
+    },
+    {
+      "id": "source-fem-cuda-rigid-restriction",
+      "path": "backends/fem/gpu/cuda/mechanics/rigid_body_projector.cu",
+      "symbol": "classify_curvature",
+      "responsibility": "Same curvature sign criterion in the GPU constraint frame, followed by a free-row null-action check."
     },
     {
       "id": "source-fem-cpu-bond",

@@ -218,7 +218,9 @@ void symmetric_eigen_small(
     for (int i = 0; i < n; ++i) {
         evecs_col_major[static_cast<size_t>(i * n + i)] = 1.0;
     }
-    for (int sweep = 0; sweep < 80; ++sweep) {
+    double scale = 0.0;
+    for (double entry : a_row_major) scale = std::max(scale, std::abs(entry));
+    for (int sweep = 0; n > 1 && sweep < 80; ++sweep) {
         double max_off = 0.0;
         int p = 0;
         int q = 1;
@@ -232,9 +234,7 @@ void symmetric_eigen_small(
                 }
             }
         }
-        if (max_off <= 1e-15 * std::max(1.0,
-                std::abs(a_row_major[static_cast<size_t>(p * n + p)]) +
-                std::abs(a_row_major[static_cast<size_t>(q * n + q)]))) {
+        if (max_off <= 5e-16 * scale) {
             break;
         }
         const double app = a_row_major[static_cast<size_t>(p * n + p)];
@@ -1115,7 +1115,6 @@ bool MechanicalSubMeshSpace::compute_component_rbms_and_pins(
 
     // Helper for M-inner product <a, b>_M = a^T M b.
     mfem::Vector mv_tmp(n_vdofs);
-    mfem::Vector kv_tmp(n_vdofs);
     const auto m_dot = [&](const std::vector<double> &a, const std::vector<double> &b) -> double {
         mfem::Vector vb(const_cast<double *>(b.data()), n_vdofs);
         mass_matrix.Mult(vb, mv_tmp);
@@ -1308,52 +1307,55 @@ bool MechanicalSubMeshSpace::compute_component_rbms_and_pins(
         comp.rbm_basis_m_orthonormal.clear();
         const int nbc = static_cast<int>(q_bc.size());
         if (k_rot_matrix != nullptr && nbc > 0) {
-            std::vector<double> g_rot(static_cast<size_t>(nbc * nbc), 0.0);
-            double max_rot = 0.0;
-            for (int a = 0; a < nbc; ++a) {
-                mfem::Vector va(q_bc[static_cast<size_t>(a)].data(), n_vdofs);
-                k_rot_matrix->Mult(va, kv_tmp);
-                for (int b = a; b < nbc; ++b) {
-                    double s = 0.0;
-                    for (int dof : comp.vector_dof_indices) {
-                        s += q_bc[static_cast<size_t>(b)][static_cast<size_t>(dof)] * kv_tmp(dof);
+            const int *offsets = k_rot_matrix->HostReadI();
+            const int *columns = k_rot_matrix->HostReadJ();
+            const double *values = k_rot_matrix->HostReadData();
+            std::array<long double, 36> gram{};
+            long double absolute_form = 0.0L;
+            for (int row : comp.vector_dof_indices) {
+                std::array<long double, 6> action{};
+                double max_row = 0.0;
+                for (const auto &mode : q_bc) max_row = std::max(max_row, std::abs(mode[row]));
+                long double row_bound = 0.0L;
+                for (int p = offsets[row]; p < offsets[row + 1]; ++p) {
+                    const long double value = values[p];
+                    const int col = columns[p];
+                    double max_col = 0.0;
+                    for (int a = 0; a < nbc; ++a) {
+                        action[a] += value * q_bc[a][col];
+                        max_col = std::max(max_col, std::abs(q_bc[a][col]));
                     }
-                    g_rot[static_cast<size_t>(a * nbc + b)] = s;
-                    g_rot[static_cast<size_t>(b * nbc + a)] = s;
-                    max_rot = std::max(max_rot, std::abs(s));
+                    row_bound += std::abs(value) * max_col;
+                }
+                absolute_form += max_row * row_bound;
+                for (int a = 0; a < nbc; ++a) for (int b = a; b < nbc; ++b) {
+                    gram[a * nbc + b] += 0.5L * (q_bc[a][row] * action[b] + q_bc[b][row] * action[a]);
                 }
             }
-            if (max_rot > 1e-24) {
-                std::vector<double> evals;
-                std::vector<double> evecs;
-                symmetric_eigen_small(nbc, g_rot, evals, evecs);
-                double max_ev = 0.0;
-                for (double ev : evals) {
-                    max_ev = std::max(max_ev, std::abs(ev));
-                }
-                const double tol = 1e-9 * max_ev;
-                for (int k = 0; k < nbc; ++k) {
-                    const double ev = evals[static_cast<size_t>(k)];
-                    if (ev < -tol) {
-                        error =
-                            "quasistatic static Hessian K + K_rot_2 is indefinite (negative rotational curvature) "
+            std::vector<double> g_rot(nbc * nbc);
+            for (int a = 0; a < nbc; ++a) for (int b = a; b < nbc; ++b) {
+                g_rot[a * nbc + b] = g_rot[b * nbc + a] = static_cast<double>(gram[a * nbc + b]);
+            }
+            const double tol = static_cast<double>(128 * std::numeric_limits<double>::epsilon() * absolute_form);
+            if (!std::isfinite(tol) || !std::all_of(g_rot.begin(), g_rot.end(), [](double x) { return std::isfinite(x); })) {
+                error = "quasistatic static Hessian has a non-finite rotational restriction";
+                return false;
+            }
+            std::vector<double> evals, evecs;
+            symmetric_eigen_small(nbc, g_rot, evals, evecs);
+            for (int k = 0; k < nbc; ++k) {
+                if (evals[k] < -tol) {
+                    error = "quasistatic static Hessian K + K_rot_2 is indefinite (negative rotational curvature) "
                             "on a free mechanical component; clamp the body or use elastodynamics";
-                        return false;
-                    }
-                    if (std::abs(ev) <= tol) {
-                        std::vector<double> mode(static_cast<size_t>(n_vdofs), 0.0);
-                        for (int a = 0; a < nbc; ++a) {
-                            const double ca = evecs[static_cast<size_t>(k * nbc + a)];
-                            for (int dof : comp.vector_dof_indices) {
-                                mode[static_cast<size_t>(dof)] +=
-                                    ca * q_bc[static_cast<size_t>(a)][static_cast<size_t>(dof)];
-                            }
-                        }
-                        comp.rbm_basis_m_orthonormal.push_back(std::move(mode));
-                    }
+                    return false;
                 }
-            } else {
-                comp.rbm_basis_m_orthonormal = std::move(q_bc);
+                if (evals[k] > tol) continue;
+                std::vector<double> mode(n_vdofs, 0.0);
+                for (int a = 0; a < nbc; ++a) {
+                    const double coefficient = evecs[k * nbc + a];
+                    for (int dof : comp.vector_dof_indices) mode[dof] += coefficient * q_bc[a][dof];
+                }
+                comp.rbm_basis_m_orthonormal.push_back(std::move(mode));
             }
         } else {
             comp.rbm_basis_m_orthonormal = std::move(q_bc);

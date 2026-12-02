@@ -195,9 +195,16 @@ applying a six-mode rigid-body model. A face-bonded interface retains the common
 displacement field.
 
 For a quasistatic component, the admissible geometric rigid displacements form the
-mass-orthonormal columns $R$. At each magnetization the CUDA lane diagonalizes the
-symmetric matrix $R^T K_{\rm rot}(m)R$, of order at most six, in the solver's
-constraint frame. Negative curvature precludes a stable free equilibrium. Zero
+mass-orthonormal columns $R$. Both lanes diagonalize the symmetric restriction
+$G=R^T K_{\rm rot}(m)R$, of order at most six. For $r_i=\max_a |R_{ia}|$
+the absolute error scale is $128\epsilon_{64}\sum_{ij}r_i|(K_{\rm rot})_{ij}|r_j$.
+The sum bounds cancellation in each entry of the restricted form, including
+when differently oriented regions exert opposing torques. Negative curvature
+outside this roundoff band precludes a stable free equilibrium. On a free cube
+with $m=e_z$, uniaxial axis $e_x$ and cubic crystal axes aligned to the lab,
+$H_{\theta\theta}=2\operatorname{diag}(K_{c1},K_{c1}-K_{u1},0)$ in Pa. With
+$K_{c1}=5\times10^6$ J/m³, either sign of $K_{c1}-K_{u1}=\pm0.002$ J/m³ is
+resolvable: the positive sign leaves four gauges and the negative sign is a saddle. Zero
 eigenvectors must also satisfy the unpinned stiffness equations on unconstrained
 rows. The surviving combinations define the load test, displacement gauge and
 independent direct-solver pins. Positive-curvature rotations remain physical

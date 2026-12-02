@@ -5073,6 +5073,77 @@ bool probe_gpu_rigid_curvature(cudaStream_t stream, double &max_error, std::stri
     return true;
 }
 
+bool probe_gpu_weak_rotational_curvature(cudaStream_t stream, std::string &error)
+{
+    const double side = 1e-8;
+    auto mesh = make_probe_box_mesh(1, 1, 1, side, side, side, mfem::Element::HEXAHEDRON);
+    MechanicalSubMeshSpace space;
+    if (!build_probe_submesh(*mesh, {1}, {1}, 1, space, error)) return false;
+    auto material = make_probe_iso_material(1, true, 200e9, 0.29, 7800);
+    material.include_lattice_rotation = true;
+    material.easy_axis_lab = {1, 0, 0};
+    const int np = static_cast<int>(space.n_parent_vertices);
+    const std::vector<double> volume(np, side * side * side / np);
+    std::vector<double> m(3 * np, 0.0);
+    std::fill(m.begin() + 2 * np, m.end(), 1.0);
+    for (double scale : {1.0, 1e-50}) {
+        material.kc1_j_m3 = scale * 5e6;
+        for (double gap : {-0.002, -2e-6, 0.0, 2e-6, 0.002}) {
+            material.ku1_j_m3 = scale * (5e6 - gap);
+            MechanicalConstraintSet constraints;
+            FemElasticOperators ops;
+            if (!init_probe_ops_with_bcs(space, {material}, {}, false, false, constraints, ops, error) ||
+                !ops.assemble_rotational_stiffness(m.data(), np, error)) return false;
+            HostUnionCsrData lower, full;
+            build_union_csr_from_mfem(ops.mass_matrix(), ops.damping_matrix(), ops.stiffness_matrix(),
+                ops.k_rot_matrix(), nullptr, lower, full, &ops.u_fespace());
+            MechDeviceCsrTriple grid;
+            DeviceKrotTable scatter;
+            if (!build_device_csr_triple(ops, volume, grid, error) ||
+                !build_device_krot_table(ops, full, lower, full, scatter, error)) return false;
+            std::vector<uint8_t> essential(full.n_dofs, 0u), pins(full.n_dofs);
+            std::vector<double> rigid, mass_rigid;
+            std::vector<int> pin_ids;
+            int modes = 0;
+            build_multicomponent_rbms_and_pins(*space.submesh, ops.u_fespace(), ops.mass_matrix(), essential,
+                nullptr, false, rigid, mass_rigid, pin_ids, modes);
+            RigidBodyProjector projector;
+            if (!projector.initialize(full, rigid, mass_rigid, modes, error)) return false;
+            struct Buffers {
+                int *offsets = nullptr, *columns = nullptr;
+                uint8_t *essential = nullptr, *pins = nullptr;
+                double *m = nullptr, *krot = nullptr;
+                ~Buffers() { cudaFree(offsets); cudaFree(columns); cudaFree(essential); cudaFree(pins); cudaFree(m); cudaFree(krot); }
+            } d;
+            if (!gpu_upload_vector(full.offsets, &d.offsets, "weak rigid rows", error) ||
+                !gpu_upload_vector(full.columns, &d.columns, "weak rigid columns", error) ||
+                !gpu_upload_vector(essential, &d.essential, "weak rigid constraints", error) ||
+                !gpu_upload_vector(pins, &d.pins, "weak rigid pins", error) ||
+                !gpu_upload_vector(m, &d.m, "weak rigid magnetization", error) ||
+                !gpu_alloc_zero(full.Krot_val.size(), &d.krot, "weak rigid Hessian", error)) return false;
+            launch_assemble_krot_csr_kernel(scatter, grid, d.m, d.m + np, d.m + 2*np, nullptr,
+                nullptr, 0, nullptr, scatter.d_elem_lab_full_csr_idx, static_cast<int>(full.Krot_val.size()), d.krot, stream);
+            const bool ok = projector.refresh_rotational_kernel(d.offsets, d.columns, d.krot, d.essential, d.pins, stream, nullptr, error);
+            if (gap < 0.0) {
+                if (ok || error.find("negative rotational curvature") == std::string::npos) {
+                    error = "GPU accepted a weak negative rotational Hessian: " + error;
+                    return false;
+                }
+                error.clear();
+                continue;
+            }
+            if (!ok || !check_cuda(cudaMemcpyAsync(pins.data(), d.pins, pins.size(), cudaMemcpyDeviceToHost, stream),
+                                   "weak rigid pin readback", error) ||
+                !check_cuda(cudaStreamSynchronize(stream), "weak rigid pin synchronization", error)) return false;
+            if (std::count(pins.begin(), pins.end(), uint8_t{1}) != (gap == 0.0 ? 5 : 4)) {
+                error = "GPU pin count disagrees with diag(2 Kc, 2 (Kc-Ku), 0)";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool probe_static_contact_topology(std::string &error)
 {
     const double points[][3] = {{0,0,0},{1,0,0},{0,1,0},{0,0,1},{0,0,-1},{0,-1,0},{-1,0,0}};
@@ -5413,7 +5484,7 @@ bool probe_device_csr_triple_fd_and_primal_dual(std::string &out_json, std::stri
     }
     if (!probe_static_contact_topology(error)) { cudaStreamDestroy(stream); return false; }
     double rigid_curvature_error = 0.0;
-    if (!probe_gpu_rigid_curvature(stream, rigid_curvature_error, error)) {
+    if (!probe_gpu_rigid_curvature(stream, rigid_curvature_error, error) || !probe_gpu_weak_rotational_curvature(stream, error)) {
         cudaStreamDestroy(stream);
         return false;
     }

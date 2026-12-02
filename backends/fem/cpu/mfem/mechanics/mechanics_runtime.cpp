@@ -498,7 +498,74 @@ bool probe_submesh_airbox_and_nonconforming(std::string &out_json, std::string &
 // Production Probe 2: 3D Rotated-Crystal Patch Test, Multi-Component RBMs,
 //                     Easy-Axis 6->4 Stiffening, Collinear Equilibrium & Tet10 B-bar
 // ---------------------------------------------------------------------------
+bool probe_weak_rotational_curvature(std::string &error)
+{
+    const auto box = build_hex8_box_state(1, 1, 1, 0, 0, 0, 1e-8, 1e-8, 1e-8);
+    MechanicalSubMeshSpace space;
+    if (!space.build_from_parent(box, {1u}, {1u}, 1, error)) return false;
+    std::vector<double> magnetization(3 * box.n_nodes, 0.0);
+    std::fill(magnetization.begin() + 2 * box.n_nodes, magnetization.end(), 1.0);
+    ElasticRegionMaterial material{};
+    material.element_marker = 1u;
+    material.is_ferromagnet = material.include_lattice_rotation = true;
+    material.density_kg_m3 = 7800.0;
+    material.c_lab = make_isotropic_voigt(200e9, 0.29);
+    material.crystal_rotation = {{{1,0,0}, {0,1,0}, {0,0,1}}};
+    material.easy_axis_lab = {1,0,0};
+    for (double scale : {1.0, 1e-50}) {
+        material.kc1_j_m3 = scale * 5e6;
+        for (double gap : {-0.002, -2e-6, 0.0, 2e-6, 0.002}) {
+            material.ku1_j_m3 = scale * (5e6 - gap);
+            FemElasticOperators ops;
+            if (!ops.initialize(space, {material}, {}, false, false, error) || !ops.assemble_base_matrices(error) ||
+                !ops.assemble_rotational_stiffness(magnetization.data(), box.n_nodes, error)) return false;
+            const bool ok = space.compute_component_rbms_and_pins(ops.u_fespace(), ops.mass_matrix(), ops.k_rot_matrix(), {}, error);
+            if (gap < 0.0) {
+                if (ok || error.find("negative rotational curvature") == std::string::npos) {
+                    error = "CPU accepted a weak negative rotational Hessian: " + error;
+                    return false;
+                }
+                error.clear();
+            } else if (!ok || space.components.size() != 1 ||
+                       space.components.front().rbm_basis_m_orthonormal.size() != (gap == 0.0 ? 5u : 4u)) {
+                error = "CPU rotational gauges disagree with diag(2 Kc, 2 (Kc-Ku), 0): " + error;
+                return false;
+            }
+        }
+    }
+    // Equal volumes have opposite local anisotropy torques on a common rigid rotation.
+    // Their restricted form vanishes, but the internal and boundary test loads do not.
+    auto pair = build_hex8_box_state(2, 1, 1, 0, 0, 0, 2e-8, 1e-8, 1e-8);
+    pair.cell_markers[1] = 2;
+    MechanicalSubMeshSpace pair_space;
+    if (!pair_space.build_from_parent(pair, {1, 2}, {1, 2}, 1, error)) return false;
+    material.kc1_j_m3 = 0.0;
+    material.ku1_j_m3 = 1.0;
+    material.easy_axis_lab = {0, 0, 1};
+    auto other = material;
+    other.element_marker = 2u;
+    other.ku1_j_m3 = -material.ku1_j_m3;
+    FemElasticOperators pair_ops;
+    FemMechanicalSolverPolicy policy{};
+    policy.resolved_kind = FemMechanicalCpuSolverKind::SparseDirectCpuFallback;
+    QuasistaticMechanicsSolver solver;
+    if (!pair_ops.initialize(pair_space, {material,other}, {}, false, false, error) || !pair_ops.assemble_base_matrices(error) ||
+        !solver.initialize(pair_space, pair_ops, {}, policy, error)) return false;
+    std::vector<double> pair_m(3 * pair.n_nodes, 0.0);
+    std::fill(pair_m.begin() + 2 * pair.n_nodes, pair_m.end(), 1.0);
+    mfem::Vector displacement, load;
+    QuasistaticSolveDiagnostics diag{};
+    if (solver.solve_equilibrium(pair_m.data(), pair.n_nodes, nullptr, displacement, load, diag, error) ||
+        error.find("zero rigid curvature with nonzero stiffness action") == std::string::npos) {
+        error = "CPU mechanical gauge accepted opposing local rotational torques: " + error;
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
 bool probe_patch_test_rbms_and_tet10_bbar(std::string &out_json, std::string &error) {
+    if (!probe_weak_rotational_curvature(error)) return false;
     // 2a. 3D Patch test with arbitrary rotated crystal R in SO(3) (Euler Z-Y-X: 35, 25, 15 deg).
     const double a1 = 0.6108652381980153;
     const double a2 = 0.4363323129985824;

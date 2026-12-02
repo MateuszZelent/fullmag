@@ -11,6 +11,7 @@ namespace fullmag::fem {
 struct RigidBodyMetric { double gram[36]{}; int anchors[6]{}; };
 struct RigidBodySpectrum {
     double form[36], modes[36], euclidean[36], absolute_form_bound;
+    unsigned long long max_action_bits;
     int nullity;
 };
 
@@ -112,7 +113,13 @@ __global__ void restrict_curvature(const RigidBodyBlock *blocks, const RigidBody
     }
     auto &spec = spectra[t.block];
     const double bound = warp_sum(max_phi*row_bound);
-    if ((threadIdx.x & 31) == 0) atomicAdd(&spec.absolute_form_bound, bound);
+    double max_action = row_bound;
+    for (int delta = 16; delta; delta /= 2) max_action = fmax(max_action, __shfl_down_sync(0xffffffffu, max_action, delta));
+    if ((threadIdx.x & 31) == 0) {
+        atomicAdd(&spec.absolute_form_bound, bound);
+        // Nonnegative IEEE doubles order monotonically as unsigned integers.
+        atomicMax(&spec.max_action_bits, static_cast<unsigned long long>(__double_as_longlong(max_action)));
+    }
     for (int i = 0; i < d; ++i) for (int k = i; k < d; ++k) {
         const double value = warp_sum(0.5*(phi[i]*kr[k] + phi[k]*kr[i]));
         if ((threadIdx.x & 31) == 0) atomicAdd(&spec.form[6*i+k], value);
@@ -170,10 +177,9 @@ __global__ void classify_curvature(const RigidBodyBlock *blocks, int count,
             if (!changed) break;
         }
     }
-    const double tol = fmax(roundoff, 1e-12*scale);
     for (int k=0; k<n; ++k) {
-        if (a[k][k] < -tol) { atomicMax(failed, 3*b.component_id); return; }
-        if (a[k][k] > tol) continue;
+        if (a[k][k] < -roundoff) { atomicMax(failed, 3*b.component_id); return; }
+        if (a[k][k] > roundoff) continue;
         const int z = spec.nullity++;
         double *q = spec.euclidean + 6*z;
         for (int i=0; i<n; ++i) spec.modes[6*z+i] = q[i] = v[i][k];
@@ -212,8 +218,10 @@ __global__ void refresh_vectors(const RigidBodyBlock *blocks, const RigidBodyTil
         r[dest]=x; mr[dest]=mx; euclidean[dest]=q;
         // A zero of the restricted form is a physical null mode only when its
         // full stiffness action vanishes on the unconstrained rows as well.
-        const double bound = coeff_norm*action_bound[row];
-        if (z < spec.nullity && (!isfinite(residual) || fabs(residual) > 1e-10*bound))
+        const double component_roundoff = 128.0 * 2.2204460492503131e-16 *
+            __longlong_as_double(static_cast<long long>(spec.max_action_bits));
+        const double tolerance = coeff_norm * (1e-10 * action_bound[row] + component_roundoff);
+        if (z < spec.nullity && (!isfinite(residual) || !isfinite(tolerance) || fabs(residual) > tolerance))
             atomicMax(failed, 3*b.component_id+1);
     }
 }
