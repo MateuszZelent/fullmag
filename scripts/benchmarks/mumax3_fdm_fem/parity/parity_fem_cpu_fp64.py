@@ -54,5 +54,14 @@ study.fem_demag_solver(
 study.build_domain_mesh()
 study.b_ext(0.0, 0.01, 0.0)
 study.solver(fix_dt=1e-13, integrator="heun", gamma=175950000000.0 * 4e-7 * math.pi)
-study.tableautosave(1e-12, quantities=["step", "t", "mx", "my", "mz", "e_ex", "e_demag", "e_ext", "e_total"])
-study.run(100e-12)
+study.stages.add_run(100e-12).autosave(
+    fm.StageAutosave(
+        target="parity_table",
+        layout="continuous",
+        format="zarr",
+        table=fm.TableAutosave(
+            t_sampl=1e-12,
+            quantities=["step", "t", "mx", "my", "mz", "e_ex", "e_demag", "e_ext", "e_total"],
+        ),
+    )
+)

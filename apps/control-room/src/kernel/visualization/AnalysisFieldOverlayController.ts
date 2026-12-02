@@ -705,7 +705,9 @@ function useControllerSnapshot<TValue>(
 }
 
 const readOverlay: SnapshotReader<AnalysisFieldOverlayState | null> = (controller) =>
-  controller.getSnapshot();
+  typeof controller?.getSnapshot === "function"
+    ? controller.getSnapshot()
+    : controller?.getRenderableSnapshot?.() ?? null;
 const readRenderableOverlay: SnapshotReader<AnalysisFieldOverlayState | null> = (
   controller,
 ) => controller.getRenderableSnapshot();

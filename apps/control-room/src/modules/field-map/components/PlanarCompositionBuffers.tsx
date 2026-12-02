@@ -11,7 +11,12 @@ import {
 } from "../model/planarCompositionBuffers";
 import { PlanarSurface } from "../renderer/PlanarSurface";
 import { PlanarOverlaySurface } from "../renderer/PlanarOverlaySurface";
-import { PlanarLayerLegendList, type PlanarLayerLegendEntry } from "./PlanarColorLegend";
+import {
+  PlanarLayerLegendList,
+  type PlanarColorRangeMode,
+  type PlanarColorRangeUpdate,
+  type PlanarLayerLegendEntry,
+} from "./PlanarColorLegend";
 
 type SurfaceProps = Omit<ComponentProps<typeof PlanarSurface>, "model" | "fieldOverlayContent">;
 export interface PlanarCompositionBuffersProps {
@@ -22,10 +27,24 @@ export interface PlanarCompositionBuffersProps {
   renderBaseLegend?: (model: FieldMapRenderModel, meta: PlanarFieldMetaResource) => ReactNode;
   statusReason?: string | null;
   targetLabels?: Readonly<Record<string, string>>;
+  layerRangeModes?: Readonly<Record<string, PlanarColorRangeMode>>;
+  onLayerRangeChange?: (layerId: string, next: PlanarColorRangeUpdate) => void;
+  onLayerColormapChange?: (layerId: string, colormap: string) => void;
 }
 
 /** Two persistent renderer stacks: only a completely acknowledged stack is visible. */
-export function PlanarCompositionBuffers({ frame, scopeKey, payloadPending, surfaceProps, renderBaseLegend, statusReason, targetLabels }: PlanarCompositionBuffersProps) {
+export function PlanarCompositionBuffers({
+  frame,
+  scopeKey,
+  payloadPending,
+  surfaceProps,
+  renderBaseLegend,
+  statusReason,
+  targetLabels,
+  layerRangeModes,
+  onLayerRangeChange,
+  onLayerColormapChange,
+}: PlanarCompositionBuffersProps) {
   const store = useMemo(() => createPlanarCompositionBufferStore(), []);
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getServerSnapshot);
   useLayoutEffect(() => { store.prepare(scopeKey, frame); }, [store, scopeKey, frame]);
@@ -57,9 +76,10 @@ export function PlanarCompositionBuffers({ frame, scopeKey, payloadPending, surf
       probeScale: layer.model.display.probeScale,
       quantityId: layer.meta.quantity_id,
       range: layer.model.range,
+      rangeMode: layerRangeModes?.[layer.id],
       targetLabel: targetLabels?.[layer.id] ?? (layer.meta.scope_kind === "airbox" ? "Airbox" : layer.meta.scope_id ?? layer.id),
     }))
-    .reverse(), [targetLabels, visibleFrame]);
+    .reverse(), [layerRangeModes, targetLabels, visibleFrame]);
   useEffect(() => {
     if (visibleFrame) frameCallbackRef.current?.(visibleFrame);
   }, [visibleFrame]);
@@ -81,6 +101,8 @@ export function PlanarCompositionBuffers({ frame, scopeKey, payloadPending, surf
       {renderBaseLegend?.(visible.frame.base.model, visible.frame.base.meta)}
       <PlanarLayerLegendList
         layers={legendEntries}
+        onLayerColormapChange={onLayerColormapChange}
+        onLayerRangeChange={onLayerRangeChange}
         rangeState={pending ? "stale-compatible" : "current"}
         visible={surfaceProps.legendsVisible !== false}
       />

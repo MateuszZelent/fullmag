@@ -214,7 +214,8 @@ describe("compute performance audit script", () => {
     expect(auditScript).toContain(
       'activeSurface === "dynamics" && activeSubview === "dynamics.s-k-f"',
     );
-    expect(auditScript).toContain("const chartSeries = useMemo(() => {");
+    expect(auditScript).toContain("AnalyzeStudioHost");
+    expect(auditScript).toContain("export const AnalysisPlotsView = memo(");
     expect(auditScript).toContain("const comparisonSeries = useMemo(() => {");
     expect(auditScript).toContain("allSeries={chartSeries}");
     expect(auditScript).toContain("series={visibleSeries}");

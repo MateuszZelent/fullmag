@@ -2700,6 +2700,7 @@ fn execute_pure_elastic_native_fem(
     for sched in &mut field_schedules {
         sched.next_time = start_time_s;
     }
+    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::NativeMechanics)?;
     let mut last_sampled_steps: Vec<Option<u64>> = vec![None; field_schedules.len()];
     let mut steps = Vec::new();
     let wall_start = std::time::Instant::now();
@@ -2801,7 +2802,7 @@ fn execute_pure_elastic_native_fem(
                     last_sampled_steps[idx] = Some(step_count);
                     sched.last_sampled_time = Some(t);
                     if sched.every_seconds > 0.0 {
-                        while sched.next_time <= t + 1.0e-15 * t.abs().max(1.0) {
+                        while sched.next_time <= crate::schedules::mechanical_due_through(t) {
                             sched.next_time += sched.every_seconds;
                         }
                     } else {

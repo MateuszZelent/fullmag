@@ -1285,6 +1285,7 @@ fn execute_pure_elastic_fdm_gpu(
     };
     let start_time_s = plan.time_stage.start_time_s;
     let mut field_schedules = collect_field_schedules(outputs)?;
+    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::NativeMechanics)?;
     for sched in &mut field_schedules {
         sched.next_time = start_time_s;
     }
@@ -1416,7 +1417,7 @@ fn execute_pure_elastic_fdm_gpu(
                     last_sampled_steps[idx] = Some(step_count);
                     sched.last_sampled_time = Some(t);
                     if sched.every_seconds > 0.0 {
-                        while sched.next_time <= t + 1.0e-15 * t.abs().max(1.0) {
+                        while sched.next_time <= crate::schedules::mechanical_due_through(t) {
                             sched.next_time += sched.every_seconds;
                         }
                     } else {

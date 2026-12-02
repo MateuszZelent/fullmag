@@ -858,7 +858,7 @@ describe("Task 23 — Hysteresis 3x P0 fixes, <=2 HTTP resource hooks, and 4-col
         resourceHookSpies.otherCalls,
     ).toBe(0);
 
-    // Switch to Live & Results tab -> at most 2 active HTTP hooks, 4-col compact table + 15-col sheet!
+    // Switch to Live & Results tab -> at most 2 active HTTP hooks, concise progress + 1-click Analyze/Live Charts CTAs + 15-col sheet!
     const liveTab = findElement(
       container,
       (el) => el.getAttribute("role") === "tab" && (el.textContent ?? "").includes("Live & Results"),
@@ -871,12 +871,20 @@ describe("Task 23 — Hysteresis 3x P0 fixes, <=2 HTTP resource hooks, and 4-col
     expect(resourceHookSpies.otherCalls).toBe(0);
     expect(resourceHookSpies.pointsCalls + resourceHookSpies.progressCalls).toBeLessThanOrEqual(2);
 
-    const compactHeaders = findElements(container, (el) => el.tagName === "TH");
-    expect(compactHeaders.length).toBe(4);
+    const openAnalyzeBtn = findElement(
+      container,
+      (el) => el.tagName === "BUTTON" && (el.textContent ?? "").includes("Open in Analyze → Hysteresis"),
+    );
+    const openLiveChartsBtn = findElement(
+      container,
+      (el) => el.tagName === "BUTTON" && (el.textContent ?? "").includes("Open Live Charts"),
+    );
+    expect(openAnalyzeBtn).not.toBeNull();
+    expect(openLiveChartsBtn).not.toBeNull();
 
     const openSheetBtn = findElement(
       container,
-      (el) => el.tagName === "BUTTON" && (el.textContent ?? "").includes("Open Full 15-Column"),
+      (el) => el.tagName === "BUTTON" && (el.textContent ?? "").includes("Diagnostic sheet"),
     );
     expect(openSheetBtn).not.toBeNull();
     await act(async () => {

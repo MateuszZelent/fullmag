@@ -6,6 +6,7 @@ import {
   Compass,
   Database,
   FileCode2,
+  LineChart,
   ListChecks,
   type LucideIcon,
 } from "lucide-react";
@@ -17,6 +18,7 @@ export const EXPLORER_TABS: ReadonlyArray<{ id: ExplorerTabId; label: string; ic
   { id: "model", label: "Model", icon: Box },
   { id: "resources", label: "Resources", icon: Database },
   { id: "results", label: "Results", icon: BarChart3 },
+  { id: "live-charts", label: "Live charts", icon: LineChart },
   { id: "jobs", label: "Jobs", icon: ListChecks },
   { id: "diagnostics", label: "Diagnostics", icon: Activity },
   { id: "helper", label: "Helper", icon: Compass },

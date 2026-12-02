@@ -37,8 +37,8 @@ export const FALLBACK_INSPECTOR_ROUTE: InspectorRoute = defineInspectorRoute({
 });
 
 /**
- * Canonical 168-route Inspector catalog composed once from the 5 disjoint
- * parallel domain registries (`2 + 31 + 35 + 94 + 5 + 1 = 168`).
+ * Canonical 171-route Inspector catalog composed once from the 5 disjoint
+ * parallel domain registries (`2 + 32 + 35 + 96 + 5 + 1 = 171`).
  */
 export const INSPECTOR_ROUTES: readonly InspectorRoute[] = Object.freeze([
   ...MAGNETIC_TEXTURE_ROUTES,

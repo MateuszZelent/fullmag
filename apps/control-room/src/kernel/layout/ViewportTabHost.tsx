@@ -5,11 +5,13 @@ import {
   ArrowLeftRight,
   Box,
   ChartSpline,
+  Check,
   ChevronDown,
   Columns2,
   FileCode2,
   Grid3x3,
   LayoutGrid,
+  MoreHorizontal,
   Rows2,
   Square,
   X,
@@ -17,15 +19,18 @@ import {
 } from "lucide-react";
 import {
   Fragment,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
 
+import { AnalyzeTopBarControls } from "@/modules/analysis-plots/public";
 import { Button } from "@/shared/ui/Button";
 import {
   ContextMenu,
@@ -38,6 +43,8 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/shared/ui/DropdownMenu";
 import { PanelChrome } from "@/shared/ui/PanelFrame";
@@ -60,10 +67,24 @@ import type { ModuleId, ModuleManifest } from "../types";
 import type { CenterPaneFocus, ViewportCompanionPlacement } from "./layoutTypes";
 import { MountedModule } from "./SlotHost";
 import { useLayoutActions, useLayoutSelector } from "./useLayout";
-import { selectActiveViewportModule } from "./ViewportTabHost.model";
+import {
+  availableCompanionModules,
+  canPairAsViewportCompanion,
+  countActiveWebGlViewports,
+  filterAllowedViewportModules,
+  isAnalyzeViewportModule,
+  resolveSplitCompanionPresets,
+  resolveViewportCompanionModule,
+  resolveViewportTabDisabledState,
+  resolveViewportTabDisplayMeta,
+  selectActiveViewportModule,
+  type ViewportSplitPreset,
+} from "./ViewportTabHost.model";
+import { useWorkspaceSessionMode } from "./WorkspaceContentScope";
+import { workspaceSurfaceForViewportModule } from "./workspaceSessionMode";
 
-/* Center surfaces use the same icon rail language as the side rails
-   (specs/frontend-v2/10 §1a); unknown surfaces fall back to a grid glyph. */
+/* Center surfaces use domain icons and colors:
+   3D View (Blue), 2D View (Teal), Live Charts (Green), Analyze (Mauve), Script (Neutral). */
 const VIEWPORT_SURFACE_ICONS: Record<string, LucideIcon> = {
   "analysis-plots": ChartSpline,
   "field-map": Grid3x3,
@@ -87,7 +108,7 @@ const GET_IS_SERVER = () => false;
  * Owns one persistent portal host DOM container per currently visible center
  * module so React's `createPortal(child, containerInfo)` never sees its
  * `containerInfo` change when modules move between visual slot 0 and slot 1
- * (on Swap, orientation change, or closing primary in `Analysis | 3D`).
+ * (on Swap, orientation change, or closing primary in a Live split).
  * Re-parenting the host element via `appendChild` moves live DOM nodes
  * (including WebGL canvases) synchronously before paint with zero remounts.
  */
@@ -204,6 +225,7 @@ function ViewportPaneHeader({
   splitPlacement,
 }: ViewportPaneHeaderProps) {
   const Icon = VIEWPORT_SURFACE_ICONS[module.id] ?? LayoutGrid;
+  const meta = resolveViewportTabDisplayMeta(module.id, module.title);
   const FlipIcon = splitPlacement === "below" ? Columns2 : Rows2;
   const flipLabel =
     splitPlacement === "below"
@@ -225,7 +247,7 @@ function ViewportPaneHeader({
             type="button"
           >
             <Icon aria-hidden="true" data-icon="inline-start" size={13} strokeWidth={1.75} />
-            <span className="fm-viewport-tabs__pane-title">{module.title}</span>
+            <span className="fm-viewport-tabs__pane-title">{meta.shortLabel}</span>
             <ChevronDown aria-hidden="true" data-icon="inline-end" size={12} />
           </button>
         </DropdownMenuTrigger>
@@ -237,6 +259,10 @@ function ViewportPaneHeader({
           {modules.map((candidate) => {
             const CandidateIcon =
               VIEWPORT_SURFACE_ICONS[candidate.id] ?? LayoutGrid;
+            const candidateMeta = resolveViewportTabDisplayMeta(
+              candidate.id,
+              candidate.title,
+            );
             return (
               <DropdownMenuItem
                 key={candidate.id}
@@ -244,7 +270,7 @@ function ViewportPaneHeader({
                 onSelect={() => onSelectModule(candidate.id)}
               >
                 <CandidateIcon aria-hidden="true" size={14} strokeWidth={1.75} />
-                <span>{candidate.title}</span>
+                <span>{candidateMeta.shortLabel}</span>
               </DropdownMenuItem>
             );
           })}
@@ -295,118 +321,13 @@ function ViewportPaneHeader({
   );
 }
 
-interface ViewportSurfaceTabsListProps {
-  activeModuleId: ModuleId;
-  companionModuleId?: ModuleId;
-  defaultPlacement: ViewportCompanionPlacement;
-  isSplit: boolean;
-  modules: ModuleManifest[];
-  onCloseSplit: () => void;
-  onOpenSplit: (placement: ViewportCompanionPlacement, targetId: ModuleId) => void;
-  savedOnly: boolean;
-}
-
-function ViewportSurfaceTabsList({
-  activeModuleId,
-  companionModuleId,
-  defaultPlacement,
-  isSplit,
-  modules,
-  onCloseSplit,
-  onOpenSplit,
-  savedOnly,
-}: ViewportSurfaceTabsListProps) {
-  return (
-    <TabsList aria-label="Viewport surfaces" className="fm-viewport-tabs__list">
-      {modules.map((module) => {
-        const Icon = VIEWPORT_SURFACE_ICONS[module.id] ?? LayoutGrid;
-        const isActivePrimary = module.id === activeModuleId;
-        const trigger = (
-          <TabsTrigger
-            aria-label={module.title}
-            className="fm-viewport-tabs__trigger"
-            data-companion={module.id === companionModuleId || undefined}
-            onAuxClick={(event) => {
-              if (savedOnly || event.button !== 1) return;
-              event.preventDefault();
-              if (!isActivePrimary) {
-                onOpenSplit(defaultPlacement, module.id);
-              }
-            }}
-            onClick={(event) => {
-              if (savedOnly || !event.altKey) return;
-              event.preventDefault();
-              event.stopPropagation();
-              if (!isActivePrimary) {
-                onOpenSplit(defaultPlacement, module.id);
-              }
-            }}
-            onMouseDown={(event) => {
-              if (savedOnly) return;
-              if (event.button === 1 || (event.altKey && event.button === 0)) {
-                event.preventDefault();
-              }
-            }}
-            value={module.id}
-          >
-            <Icon aria-hidden="true" data-icon size={18} strokeWidth={1.75} />
-            <span className="sr-only">{module.title}</span>
-          </TabsTrigger>
-        );
-
-        if (savedOnly) {
-          return (
-            <Tooltip key={module.id}>
-              <TooltipTrigger asChild>{trigger}</TooltipTrigger>
-              <TooltipContent side="bottom">{module.title}</TooltipContent>
-            </Tooltip>
-          );
-        }
-
-        return (
-          <ContextMenu key={module.id}>
-            <Tooltip>
-              <ContextMenuTrigger asChild>
-                <TooltipTrigger asChild>{trigger}</TooltipTrigger>
-              </ContextMenuTrigger>
-              <TooltipContent side="bottom">
-                {`${module.title} (Alt+Click to split)`}
-              </TooltipContent>
-            </Tooltip>
-            <ContextMenuContent>
-              <ContextMenuItem
-                disabled={isActivePrimary}
-                onSelect={() => onOpenSplit("beside", module.id)}
-              >
-                Open in split right
-              </ContextMenuItem>
-              <ContextMenuItem
-                disabled={isActivePrimary}
-                onSelect={() => onOpenSplit("below", module.id)}
-              >
-                Open in split down
-              </ContextMenuItem>
-              {isSplit ? (
-                <>
-                  <ContextMenuSeparator />
-                  <ContextMenuItem onSelect={onCloseSplit}>
-                    Close split
-                  </ContextMenuItem>
-                </>
-              ) : null}
-            </ContextMenuContent>
-          </ContextMenu>
-        );
-      })}
-    </TabsList>
-  );
-}
-
 interface ViewportSplitControlsProps {
+  activeModule: ModuleManifest;
   companionCandidates: ModuleManifest[];
   companionModule: ModuleManifest | null;
   isReversed: boolean;
   isSplit: boolean;
+  onApplyPreset: (preset: ViewportSplitPreset) => void;
   onCloseSplit: () => void;
   onOpenSplit: (
     placement: ViewportCompanionPlacement,
@@ -414,24 +335,37 @@ interface ViewportSplitControlsProps {
   ) => void;
   onSwapSplit: () => void;
   splitPlacement: ViewportCompanionPlacement;
+  splitPresets: readonly ViewportSplitPreset[];
 }
 
 function ViewportSplitControls({
+  activeModule,
   companionCandidates,
   companionModule,
   isReversed,
   isSplit,
+  onApplyPreset,
   onCloseSplit,
   onOpenSplit,
   onSwapSplit,
   splitPlacement,
+  splitPresets,
 }: ViewportSplitControlsProps) {
+  const activeMeta = resolveViewportTabDisplayMeta(
+    activeModule.id,
+    activeModule.title,
+  );
+  const companionMeta = companionModule
+    ? resolveViewportTabDisplayMeta(companionModule.id, companionModule.title)
+    : null;
+
   return (
     <div
       aria-label="Split view controls"
-      className="fm-viewport-tabs__split-controls"
+      className="fm-viewport-tabs__actions fm-viewport-tabs__split-controls"
       role="group"
     >
+      <span aria-hidden="true" className="fm-viewport-tabs__divider" />
       <Tooltip>
         <TooltipTrigger asChild>
           <Button
@@ -527,46 +461,119 @@ function ViewportSplitControls({
             variant="ghost"
           >
             <span className="fm-viewport-tabs__companion-picker-label">
-              {companionModule ? companionModule.title : "Split with…"}
+              {companionMeta ? companionMeta.shortLabel : "Split with…"}
             </span>
             <ChevronDown aria-hidden="true" data-icon="inline-end" size={13} />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
+          <DropdownMenuLabel>
+            Pair beside {activeMeta.shortLabel}
+          </DropdownMenuLabel>
           {companionCandidates.map((candidate) => {
             const CandidateIcon =
               VIEWPORT_SURFACE_ICONS[candidate.id] ?? LayoutGrid;
+            const candidateMeta = resolveViewportTabDisplayMeta(
+              candidate.id,
+              candidate.title,
+            );
+            const selected = candidate.id === companionModule?.id;
             return (
               <DropdownMenuItem
                 key={candidate.id}
                 data-companion-option={candidate.id}
                 onSelect={() => onOpenSplit(splitPlacement, candidate.id)}
               >
-                <CandidateIcon aria-hidden="true" size={14} strokeWidth={1.75} />
-                <span>{candidate.title}</span>
+                <span className="fm-viewport-tabs__menu-item">
+                  <CandidateIcon aria-hidden="true" size={14} strokeWidth={1.75} />
+                  <span>{candidateMeta.shortLabel}</span>
+                  {selected ? (
+                    <Check
+                      aria-hidden="true"
+                      className="fm-viewport-tabs__menu-check"
+                      size={13}
+                    />
+                  ) : null}
+                </span>
               </DropdownMenuItem>
             );
           })}
+          {splitPresets.length > 0 ? (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel>Live split presets</DropdownMenuLabel>
+              {splitPresets.map((preset) => {
+                const presetActive = Boolean(
+                  companionModule &&
+                    ((activeModule.id === preset.primaryId &&
+                      companionModule.id === preset.companionId) ||
+                      (activeModule.id === preset.companionId &&
+                        companionModule.id === preset.primaryId)),
+                );
+                return (
+                  <DropdownMenuItem
+                    key={preset.id}
+                    onSelect={() => onApplyPreset(preset)}
+                  >
+                    <span className="fm-viewport-tabs__menu-item">
+                      <Columns2 aria-hidden="true" size={14} />
+                      <span>{preset.label}</span>
+                      {presetActive ? (
+                        <Check
+                          aria-hidden="true"
+                          className="fm-viewport-tabs__menu-check"
+                          size={13}
+                        />
+                      ) : null}
+                    </span>
+                  </DropdownMenuItem>
+                );
+              })}
+            </>
+          ) : null}
         </DropdownMenuContent>
       </DropdownMenu>
     </div>
   );
 }
 
-export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) {
+export interface ViewportTabHostProps {
+  /** Optional allowlist of viewport-main module IDs. */
+  allowedModuleIds?: readonly string[];
+  /** Legacy compatibility prop; Analyze Studio now owns saved/offline inspection. */
+  savedOnly?: boolean;
+}
+
+export function ViewportTabHost({
+  allowedModuleIds,
+  savedOnly = false,
+}: ViewportTabHostProps = {}) {
   const kernel = useKernel();
-  const modules = useMemo(
-    () =>
-      kernel.modules.forSlot("viewport-main").filter(
-        (module) =>
-          !savedOnly || module.id === "viewport-3d" || module.id === "field-map",
-      ),
-    [kernel.modules, savedOnly],
+  const sessionMode = useWorkspaceSessionMode();
+  const allModules = useMemo(
+    () => kernel.modules.forSlot("viewport-main"),
+    [kernel.modules],
   );
-  const moduleIds = useMemo(
-    () => modules.map((module) => module.id),
+  const modules = useMemo(() => {
+    const allowed = filterAllowedViewportModules(allModules, allowedModuleIds);
+    return savedOnly
+      ? allowed.filter(
+          (module) =>
+            module.id === "analysis-plots" ||
+            module.id === "viewport-3d" ||
+            module.id === "field-map",
+        )
+      : allowed;
+  }, [allModules, allowedModuleIds, savedOnly]);
+  const liveSplitModules = useMemo(
+    () => modules.filter((module) => !isAnalyzeViewportModule(module.id)),
     [modules],
   );
+  const liveSplitModuleIds = useMemo(
+    () => liveSplitModules.map((module) => module.id),
+    [liveSplitModules],
+  );
+
   const activeModuleId = useLayoutSelector(
     (layout) => layout.activeViewportMainModuleId,
   );
@@ -585,6 +592,7 @@ export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) 
     swapViewportSplit,
     toggleViewportSplitPlacement,
   } = useLayoutActions();
+
   // Surfaces ease in only after the user has switched tabs, not on page load.
   const [userSwitched, setUserSwitched] = useState(false);
   const [portalStore] = useState(() => new CenterPortalHostStore());
@@ -601,11 +609,34 @@ export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) 
   const slot0BodyRef = useRef<HTMLDivElement | null>(null);
   const slot1BodyRef = useRef<HTMLDivElement | null>(null);
 
-  const activeModule = selectActiveViewportModule(modules, activeModuleId);
-  const companionModule =
-    !savedOnly && companion && companion.moduleId !== activeModule?.id
-      ? modules.find((module) => module.id === companion.moduleId) ?? null
-      : null;
+  const activeModule = useMemo(() => {
+    const resolved = selectActiveViewportModule(modules, activeModuleId);
+    if (!resolved) return null;
+    if (
+      sessionMode !== "live-session" &&
+      resolveViewportTabDisabledState(resolved.id, sessionMode).disabled
+    ) {
+      return (
+        modules.find((module) => isAnalyzeViewportModule(module.id)) ?? resolved
+      );
+    }
+    return resolved;
+  }, [activeModuleId, modules, sessionMode]);
+
+  const isAnalyzeActive = activeModule
+    ? isAnalyzeViewportModule(activeModule.id)
+    : false;
+  const workspaceSurface = activeModule
+    ? workspaceSurfaceForViewportModule(activeModule.id)
+    : "live";
+
+  // Call A: Live-only split companion; AnalyzeStudioHost exclusively owns its own split.
+  const allowLiveSplit =
+    !savedOnly && sessionMode === "live-session" && !isAnalyzeActive;
+
+  const companionModule = allowLiveSplit
+    ? resolveViewportCompanionModule(modules, activeModule, companion)
+    : null;
   const isSplit = Boolean(companionModule && companion);
   const splitPlacement: ViewportCompanionPlacement =
     companion?.placement ?? "beside";
@@ -614,13 +645,6 @@ export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) 
     isSplit && focusedCenterPane === "companion" && companionModule
       ? companionModule.id
       : activeModule?.id ?? "";
-  const companionCandidates = useMemo(
-    () =>
-      activeModule
-        ? modules.filter((candidate) => candidate.id !== activeModule.id)
-        : [],
-    [activeModule, modules],
-  );
 
   // Visual slot 0 is always left/top and visual slot 1 is always right/bottom
   // so react-resizable-panels pointer drag and arrow keys never invert.
@@ -653,11 +677,93 @@ export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) 
   const slot0ModuleId = slot0?.module.id ?? null;
   const slot1ModuleId = slot1?.module.id ?? null;
 
+  const companionCandidates = useMemo(
+    () =>
+      !allowLiveSplit || !activeModule
+        ? []
+        : availableCompanionModules(modules, activeModule.id),
+    [activeModule, allowLiveSplit, modules],
+  );
+  const splitPresets = useMemo(
+    () => (!allowLiveSplit ? [] : resolveSplitCompanionPresets(modules)),
+    [allowLiveSplit, modules],
+  );
+  const activeWebGlContexts = countActiveWebGlViewports(
+    activeModule,
+    companionModule,
+  );
+
+  // MWG tabs + menu: measure overflowing tab triggers with IntersectionObserver
+  // and hide clipped triggers via `visibility: hidden` (no layout oscillation),
+  // exposing them in an overflow menu outside the `tablist`.
+  const tabsListRef = useRef<HTMLDivElement | null>(null);
+  const [overflowedTabIds, setOverflowedTabIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+
+  useEffect(() => {
+    const root = tabsListRef.current;
+    if (!root || typeof IntersectionObserver !== "function") {
+      setOverflowedTabIds(new Set());
+      return;
+    }
+    const targets = Array.from(
+      root.querySelectorAll<HTMLElement>("[data-viewport-tab-id]"),
+    );
+    if (targets.length === 0) return;
+
+    const visibility = new Map<string, boolean>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const id = (entry.target as HTMLElement).dataset.viewportTabId;
+          if (!id) continue;
+          // Guard against zero-rect unmeasured environments (jsdom/SSR).
+          const rect = entry.boundingClientRect;
+          if (rect.width === 0 && rect.height === 0) {
+            visibility.set(id, true);
+          } else {
+            visibility.set(id, entry.intersectionRatio >= 0.98);
+          }
+        }
+        const nextOverflow = new Set<string>();
+        for (const [id, visible] of visibility.entries()) {
+          if (!visible) nextOverflow.add(id);
+        }
+        setOverflowedTabIds((prev) => {
+          if (prev.size === nextOverflow.size) {
+            let identical = true;
+            for (const id of prev) {
+              if (!nextOverflow.has(id)) {
+                identical = false;
+                break;
+              }
+            }
+            if (identical) return prev;
+          }
+          return nextOverflow;
+        });
+      },
+      { root, threshold: [0, 0.98, 1] },
+    );
+
+    for (const target of targets) {
+      observer.observe(target);
+    }
+    return () => observer.disconnect();
+  }, [modules]);
+
   useEffect(() => {
     if (activeModule && activeModule.id !== activeModuleId) {
       setActiveViewportMainModule(activeModule.id);
     }
   }, [activeModule, activeModuleId, setActiveViewportMainModule]);
+
+  useEffect(() => {
+    if (companion && !companionModule && !isAnalyzeActive) {
+      setViewportCompanion(null);
+    }
+  }, [companion, companionModule, isAnalyzeActive, setViewportCompanion]);
 
   useLayoutEffect(() => {
     if (!isClient) return;
@@ -671,6 +777,57 @@ export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) 
 
   useEffect(() => () => portalStore.dispose(), [portalStore]);
 
+  const handleSelectTab = useCallback(
+    (moduleId: string) => {
+      const disabledState = resolveViewportTabDisabledState(
+        moduleId,
+        sessionMode,
+      );
+      if (disabledState.disabled) return;
+      setUserSwitched(true);
+      selectCenterTabForFocusedPane(moduleId);
+    },
+    [selectCenterTabForFocusedPane, sessionMode],
+  );
+
+  const handleOpenSplit = useCallback(
+    (placement: ViewportCompanionPlacement, targetModuleId?: ModuleId) => {
+      if (!allowLiveSplit) return;
+      if (
+        targetModuleId !== undefined &&
+        activeModule &&
+        !canPairAsViewportCompanion(activeModule.id, targetModuleId)
+      ) {
+        return;
+      }
+      setUserSwitched(true);
+      openCenterSplit(placement, targetModuleId, liveSplitModuleIds);
+    },
+    [activeModule, allowLiveSplit, liveSplitModuleIds, openCenterSplit],
+  );
+
+  const applySplitPreset = useCallback(
+    (preset: ViewportSplitPreset) => {
+      if (
+        !allowLiveSplit ||
+        !canPairAsViewportCompanion(preset.primaryId, preset.companionId)
+      ) {
+        return;
+      }
+      const placement: ViewportCompanionPlacement =
+        companion?.placement ?? "beside";
+      setUserSwitched(true);
+      kernel.layout.replace({
+        ...kernel.layout.get(),
+        activeViewportMainModuleId: preset.primaryId,
+        viewportCompanion: { moduleId: preset.companionId, placement },
+        suspendedViewportCompanion: null,
+        focusedCenterPane: "primary",
+      });
+    },
+    [allowLiveSplit, companion?.placement, kernel.layout],
+  );
+
   if (!activeModule || !slot0) {
     return (
       <section className="fm-slot" data-slot-id="viewport-main">
@@ -679,33 +836,37 @@ export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) 
     );
   }
 
-  function handleOpenSplit(
-    placement: ViewportCompanionPlacement,
-    targetModuleId?: ModuleId,
-  ): void {
-    setUserSwitched(true);
-    openCenterSplit(placement, targetModuleId, moduleIds);
-  }
-
   function renderPaneHeader(assignment: VisualPaneAssignment) {
     if (!isSplit || !companionModule) return null;
     const isPrimaryPane = assignment.pane === "primary";
+    const meta = resolveViewportTabDisplayMeta(
+      assignment.module.id,
+      assignment.module.title,
+    );
     return (
       <ViewportPaneHeader
         closeAriaLabel={
           isPrimaryPane
-            ? `Close ${assignment.module.title} pane`
-            : `Close ${assignment.module.title} split view`
+            ? `Close ${meta.shortLabel} pane`
+            : `Close ${meta.shortLabel} split view`
         }
         focused={focusedCenterPane === assignment.pane}
         module={assignment.module}
-        modules={modules}
+        modules={liveSplitModules}
         pane={assignment.pane}
         splitPlacement={splitPlacement}
         onClose={() => {
           if (isPrimaryPane) {
             setUserSwitched(true);
-            setActiveViewportMainModule(companionModule.id);
+            // Promote the surviving companion to primary atomically so Call A's
+            // live-tab swap never re-opens the closed pane and WebGL never remounts.
+            kernel.layout.replace({
+              ...kernel.layout.get(),
+              activeViewportMainModuleId: companionModule.id,
+              viewportCompanion: null,
+              suspendedViewportCompanion: null,
+              focusedCenterPane: "primary",
+            });
           } else {
             setViewportCompanion(null);
           }
@@ -720,41 +881,268 @@ export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) 
     );
   }
 
+  const activeDisplayMeta = resolveViewportTabDisplayMeta(
+    activeModule.id,
+    activeModule.title,
+  );
+  const companionDisplayMeta = companionModule
+    ? resolveViewportTabDisplayMeta(companionModule.id, companionModule.title)
+    : null;
+  const overflowedModules = modules.filter((module) =>
+    overflowedTabIds.has(module.id),
+  );
+  const surfaceStyle = {
+    "--fm-workspace-surface": workspaceSurface,
+  } as CSSProperties;
+
   return (
     <section
       className="fm-slot fm-viewport-tabs"
       data-active-module-id={activeModule.id}
       data-companion-module-id={companionModule?.id}
+      data-companion-placement={
+        companionModule && companion ? companion.placement : undefined
+      }
       data-focused-pane={isSplit ? focusedCenterPane : undefined}
       data-slot-id="viewport-main"
+      data-webgl-contexts={activeWebGlContexts}
+      data-workspace-session-mode={sessionMode}
+      data-workspace-surface={workspaceSurface}
+      style={surfaceStyle}
     >
       <Tabs
         className="fm-viewport-tabs__root"
-        onValueChange={(moduleId) => {
-          setUserSwitched(true);
-          selectCenterTabForFocusedPane(moduleId);
-        }}
+        onValueChange={handleSelectTab}
         value={focusedTabId}
       >
         <PanelChrome className="fm-viewport-tabs__bar">
           <TooltipProvider delayDuration={300}>
-            <ViewportSurfaceTabsList
-              activeModuleId={activeModule.id}
-              companionModuleId={companionModule?.id}
-              defaultPlacement={splitPlacement}
-              isSplit={isSplit}
-              modules={modules}
-              savedOnly={savedOnly}
-              onCloseSplit={() => setViewportCompanion(null)}
-              onOpenSplit={handleOpenSplit}
-            />
-            {!savedOnly && modules.length > 1 ? (
+            <div className="fm-viewport-tabs__strip">
+              <TabsList
+                aria-label="Viewport surfaces"
+                className="fm-viewport-tabs__list"
+                ref={tabsListRef}
+              >
+                {modules.map((module) => {
+                  const Icon = VIEWPORT_SURFACE_ICONS[module.id] ?? LayoutGrid;
+                  const meta = resolveViewportTabDisplayMeta(
+                    module.id,
+                    module.title,
+                  );
+                  const disabledState = resolveViewportTabDisabledState(
+                    module.id,
+                    sessionMode,
+                  );
+                  const isActivePrimary = module.id === activeModule.id;
+                  const isCompanion = module.id === companionModule?.id;
+                  const isOverflowed = overflowedTabIds.has(module.id);
+                  const canSplitTab =
+                    allowLiveSplit &&
+                    !disabledState.disabled &&
+                    !isAnalyzeViewportModule(module.id);
+                  const canPairTab =
+                    canSplitTab &&
+                    canPairAsViewportCompanion(activeModule.id, module.id);
+                  const tooltipText = disabledState.reason
+                    ? `${meta.shortLabel} — ${disabledState.reason}`
+                    : isCompanion
+                      ? `${meta.shortLabel} (split companion — click to swap)`
+                      : canPairTab
+                        ? `${meta.shortLabel} (Alt+Click to split)`
+                        : meta.shortLabel;
+
+                  const trigger = (
+                    <TabsTrigger
+                      aria-disabled={disabledState.disabled || undefined}
+                      aria-label={meta.shortLabel}
+                      className="fm-viewport-tabs__trigger"
+                      data-companion={isCompanion || undefined}
+                      data-domain={meta.domain}
+                      data-overflowed={isOverflowed ? "true" : undefined}
+                      data-viewport-tab-id={module.id}
+                      onAuxClick={
+                        canSplitTab
+                          ? (event) => {
+                              if (event.button !== 1) return;
+                              event.preventDefault();
+                              if (canPairTab) {
+                                handleOpenSplit(splitPlacement, module.id);
+                              }
+                            }
+                          : undefined
+                      }
+                      onClick={(event) => {
+                        if (disabledState.disabled) {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          return;
+                        }
+                        if (!canSplitTab || !event.altKey) return;
+                        event.preventDefault();
+                        event.stopPropagation();
+                        if (canPairTab) {
+                          handleOpenSplit(splitPlacement, module.id);
+                        }
+                      }}
+                      onMouseDown={
+                        canSplitTab
+                          ? (event) => {
+                              if (
+                                event.button === 1 ||
+                                (event.altKey && event.button === 0)
+                              ) {
+                                event.preventDefault();
+                              }
+                            }
+                          : undefined
+                      }
+                      value={module.id}
+                    >
+                      <Icon
+                        aria-hidden="true"
+                        className="fm-viewport-tabs__icon"
+                        size={16}
+                        strokeWidth={1.75}
+                      />
+                      <span className="fm-viewport-tabs__label">
+                        {meta.shortLabel}
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className="fm-viewport-tabs__label--compact"
+                      >
+                        {meta.compactLabel}
+                      </span>
+                      {isCompanion ? (
+                        <span
+                          aria-hidden="true"
+                          className="fm-viewport-tabs__companion-dot"
+                        />
+                      ) : null}
+                    </TabsTrigger>
+                  );
+
+                  if (!canSplitTab) {
+                    return (
+                      <Tooltip key={module.id}>
+                        <TooltipTrigger asChild>{trigger}</TooltipTrigger>
+                        <TooltipContent side="bottom">
+                          {tooltipText}
+                        </TooltipContent>
+                      </Tooltip>
+                    );
+                  }
+
+                  return (
+                    <ContextMenu key={module.id}>
+                      <Tooltip>
+                        <ContextMenuTrigger asChild>
+                          <TooltipTrigger asChild>{trigger}</TooltipTrigger>
+                        </ContextMenuTrigger>
+                        <TooltipContent side="bottom">
+                          {tooltipText}
+                        </TooltipContent>
+                      </Tooltip>
+                      <ContextMenuContent>
+                        <ContextMenuItem
+                          disabled={isActivePrimary || !canPairTab}
+                          onSelect={() => handleOpenSplit("beside", module.id)}
+                        >
+                          Open in split right
+                        </ContextMenuItem>
+                        <ContextMenuItem
+                          disabled={isActivePrimary || !canPairTab}
+                          onSelect={() => handleOpenSplit("below", module.id)}
+                        >
+                          Open in split down
+                        </ContextMenuItem>
+                        {isSplit ? (
+                          <>
+                            <ContextMenuSeparator />
+                            <ContextMenuItem
+                              onSelect={() => setViewportCompanion(null)}
+                            >
+                              Close split
+                            </ContextMenuItem>
+                          </>
+                        ) : null}
+                      </ContextMenuContent>
+                    </ContextMenu>
+                  );
+                })}
+              </TabsList>
+
+              {overflowedModules.length > 0 ? (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      aria-label="More viewport tabs"
+                      className="fm-viewport-tabs__overflow-btn"
+                      data-viewport-overflow-menu="true"
+                      type="button"
+                    >
+                      <MoreHorizontal aria-hidden="true" size={16} />
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start">
+                    <DropdownMenuLabel>Viewport surfaces</DropdownMenuLabel>
+                    {overflowedModules.map((module) => {
+                      const Icon =
+                        VIEWPORT_SURFACE_ICONS[module.id] ?? LayoutGrid;
+                      const meta = resolveViewportTabDisplayMeta(
+                        module.id,
+                        module.title,
+                      );
+                      const disabledState = resolveViewportTabDisabledState(
+                        module.id,
+                        sessionMode,
+                      );
+                      const selected = module.id === activeModule.id;
+                      return (
+                        <DropdownMenuItem
+                          disabled={disabledState.disabled}
+                          key={module.id}
+                          onSelect={() => handleSelectTab(module.id)}
+                        >
+                          <span className="fm-viewport-tabs__menu-item">
+                            <Icon aria-hidden="true" size={14} />
+                            <span>{meta.shortLabel}</span>
+                            {selected ? (
+                              <Check
+                                aria-hidden="true"
+                                className="fm-viewport-tabs__menu-check"
+                                size={13}
+                              />
+                            ) : null}
+                          </span>
+                        </DropdownMenuItem>
+                      );
+                    })}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              ) : null}
+            </div>
+
+            {isAnalyzeActive ? (
+              <div
+                aria-label="Analyze Studio top bar controls"
+                className="fm-viewport-tabs__actions fm-viewport-tabs__analyze-controls"
+                data-analyze-topbar-slot="true"
+                role="group"
+              >
+                <span aria-hidden="true" className="fm-viewport-tabs__divider" />
+                <AnalyzeTopBarControls store={kernel.analysisContext} />
+              </div>
+            ) : allowLiveSplit && companionCandidates.length > 0 ? (
               <ViewportSplitControls
+                activeModule={activeModule}
                 companionCandidates={companionCandidates}
                 companionModule={companionModule}
                 isReversed={isReversed}
                 isSplit={isSplit}
                 splitPlacement={splitPlacement}
+                splitPresets={splitPresets}
+                onApplyPreset={applySplitPreset}
                 onCloseSplit={() => setViewportCompanion(null)}
                 onOpenSplit={handleOpenSplit}
                 onSwapSplit={() => swapViewportSplit()}
@@ -834,6 +1222,11 @@ export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) 
             </ResizablePanel>
             {isSplit && slot1 ? (
               <ResizableHandle
+                aria-label={
+                  splitPlacement === "below"
+                    ? `Resize ${activeDisplayMeta.shortLabel} and ${companionDisplayMeta?.shortLabel ?? companionModule?.title ?? "split"} vertically`
+                    : `Resize ${activeDisplayMeta.shortLabel} and ${companionDisplayMeta?.shortLabel ?? companionModule?.title ?? "split"} horizontally`
+                }
                 className={
                   splitPlacement === "below"
                     ? "fm-viewport-tabs__split-handle fm-resize-handle--horizontal"

@@ -88,10 +88,12 @@ export interface LayoutState {
   activeViewportMainModuleId: ModuleId;
   /** Last spatial center surface, retained while a non-spatial module is active. */
   lastSpatialViewportMainModuleId?: "field-map" | "viewport-3d";
-  /** Optional second center surface shown in a split with the active one. */
+  /** Optional second center surface shown in a split with the active one (Live-only). */
   viewportCompanion?: ViewportCompanion | null;
   /** Which center pane receives tab selections when split view is active. */
   focusedCenterPane?: CenterPaneFocus;
+  /** Live split companion suspended while Analyze Studio owns its internal split. */
+  suspendedViewportCompanion?: ViewportCompanion | null;
   /** Panel visibility */
   panelVisible: Record<PanelPosition, boolean>;
   /** Selected tab in the shared bottom diagnostics surface. */

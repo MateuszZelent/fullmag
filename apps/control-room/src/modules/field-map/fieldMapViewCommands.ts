@@ -1,6 +1,7 @@
 import type { CommandContext, CommandContribution, CommandResult } from "@/kernel/commands/commandTypes";
 import { isCenterModuleVisible } from "@/kernel/layout/layoutTypes";
 import { obsoleteSessionResult } from "@/kernel/commands/commandSessionScope";
+import { isScalarSpatialQuantityId } from "@/kernel/api/quantityIds";
 import { normalizeTensorProjection, tensorProjectionOutputKind } from "@/kernel/api/tensorFieldProjection";
 import { VISUALIZATION_STATE_PATH } from "@/kernel/api/apiPaths";
 import { decodeFieldVector } from "@/kernel/api/codecs/fieldVectorCodec";
@@ -13,7 +14,18 @@ import { stepSectionFraction } from "@/kernel/visualization/planarSectionModel";
 
 import { downloadPlanarBlob, planarDataCsv, planarExportFilename } from "./fieldMapExport";
 import { fieldMapSurfaceStore as fieldMapStore } from "@/kernel/visualization/fieldMapSurfaceStore";
-import { planarComponentPresetPatch, type PlanarComponentPreset } from "./model/planarComponentPresets";
+import {
+  applyActivePlanarLayerUpdate,
+  buildActivePlanarLayerUpdate,
+  resolveActivePlanarFieldSpec,
+} from "./model/activePlanarLayer";
+import { fieldMapDisplayStore } from "./model/fieldMapDisplayStore";
+import { planarScopeQuery } from "./model/fieldMapDataPlan";
+import {
+  activePlanarComponentPreset,
+  planarComponentPresetPatch,
+  type PlanarComponentPreset,
+} from "./model/planarComponentPresets";
 
 type PlanarState = NonNullable<VisualizationStateResource["planar"]>;
 type PlanarLayerKey = "contours" | "mesh" | "vectors";
@@ -100,23 +112,24 @@ async function exportPlanarData(context: CommandContext): Promise<CommandResult>
     : planar.source.kind === "monitor"
       ? { kind: "monitor", monitorId: planar.source.monitor_id }
       : { kind: "default" };
+  // 2D-06: export the active overlay layer in `planar.field_overlays` (falling back safely to legacy fields).
+  const activeField = resolveActivePlanarFieldSpec(
+    planar,
+    fieldMapDisplayStore.getSnapshot().activeLayerId,
+  );
   const query = {
-    component: planar.component,
+    component: activeField.component,
     quality: "export",
     resolution_x: planar.resolution.width,
     resolution_y: planar.resolution.height,
-    scope_id:
-      planar.view_scope.kind === "mesh_part" || planar.view_scope.kind === "layer"
-        ? planar.view_scope.scope_id
-        : undefined,
-    scope_kind: planar.view_scope.kind,
+    ...planarScopeQuery(activeField.viewScope),
     // The crop belongs to the current source's plane; another monitor exports in full.
     ...(typeof input?.monitorId === "string" ? {} : planarWindowParams(planar.crop)),
   };
   const [meta, scalar, mask] = await Promise.all([
-    context.api.data.fields.planar.meta(planar.quantity_id, source, query, options),
-    context.api.data.fields.planar.scalar(planar.quantity_id, source, query, options),
-    context.api.data.fields.planar.emptyMask(planar.quantity_id, source, query, options),
+    context.api.data.fields.planar.meta(activeField.quantityId, source, query, options),
+    context.api.data.fields.planar.scalar(activeField.quantityId, source, query, options),
+    context.api.data.fields.planar.emptyMask(activeField.quantityId, source, query, options),
   ]);
   const obsoleteAfter = obsoleteSessionResult(context);
   if (obsoleteAfter) return obsoleteAfter;
@@ -125,11 +138,11 @@ async function exportPlanarData(context: CommandContext): Promise<CommandResult>
   }
   const csv = planarDataCsv({
     bounds: meta.frame.bounds_uv_m as [number, number, number, number],
-    component: planar.component,
+    component: activeField.component,
     fieldRevision: meta.field_revision,
     mask: mask.status === "ready" ? new Uint8Array(mask.data) : null,
     origin: meta.frame.origin_m as [number, number, number],
-    quantityId: planar.quantity_id,
+    quantityId: activeField.quantityId,
     resolution: meta.resolution as [number, number],
     sampleToken: meta.sample_token,
     uAxis: meta.frame.u_axis as [number, number, number],
@@ -142,7 +155,7 @@ async function exportPlanarData(context: CommandContext): Promise<CommandResult>
     planarExportFilename({
       extension: "csv",
       fieldRevision: meta.field_revision,
-      quantityId: planar.quantity_id,
+      quantityId: activeField.quantityId,
       sourceLabel: source.kind === "monitor" ? source.monitorId : `default-${planar.default_slice.plane}`,
       unit: meta.canonical_unit,
     }),
@@ -176,18 +189,24 @@ function runViewCommand(id: ViewCommandId, context: CommandContext): Promise<Com
     void context.visualizationSync.flushNow?.();
     return { status: "completed" };
   }
+  const activeLayerId = fieldMapDisplayStore.getSnapshot().activeLayerId;
+  const activeField = resolveActivePlanarFieldSpec(planar, activeLayerId);
   const preset = COMPONENT_PRESETS[id];
   if (preset) {
-    if (normalizeTensorProjection(planar.component) !== null) {
+    if (normalizeTensorProjection(activeField.component) !== null) {
       return unavailable("Choose a catalogued tensor projection in the 2D controls; vector presets do not apply to tensors.");
     }
-    context.visualizationSync.queuePatch({ planar: planarComponentPresetPatch(preset, planar.range) });
-    void context.visualizationSync.flushNow?.();
+    if (isScalarSpatialQuantityId(activeField.quantityId)) {
+      return unavailable("Scalar fields do not support vector component presets.");
+    }
+    const presetPatch = planarComponentPresetPatch(preset, activeField.range);
+    const update = buildActivePlanarLayerUpdate(planar, presetPatch, activeLayerId);
+    applyActivePlanarLayerUpdate(context.visualizationSync, update, { flush: true });
     return { status: "completed" };
   }
   const layer = LAYER_TOGGLES[id];
   if (layer) {
-    if (layer === "vectors" && tensorProjectionOutputKind(planar.component) === "scalar" && !planar.layers.vectors) {
+    if (layer === "vectors" && tensorProjectionOutputKind(activeField.component) === "scalar" && !planar.layers.vectors) {
       return unavailable("The selected tensor projection is scalar and has no vector arrows.");
     }
     context.visualizationSync.queuePatch({
@@ -210,10 +229,23 @@ export const fieldMapViewCommands: CommandContribution[] = (
   id,
   // Export also serves Explorer monitor rows, so it does not need the mounted surface.
   isEnabled: id === "field-map.export-data" ? undefined : (context) => fieldMapActive(context),
-  // The 2D toolbar renders the layer toggles as pressed buttons.
+  // The 2D toolbar renders layer toggles and component presets as active buttons.
   isActive: LAYER_TOGGLES[id]
     ? (context) => planarFromContext(context)?.layers[LAYER_TOGGLES[id]!] ?? false
-    : undefined,
+    : COMPONENT_PRESETS[id]
+      ? (context) => {
+          const planar = planarFromContext(context);
+          if (!planar) return false;
+          const activeField = resolveActivePlanarFieldSpec(
+            planar,
+            fieldMapDisplayStore.getSnapshot().activeLayerId,
+          );
+          return activePlanarComponentPreset({
+            colormap: activeField.colormap,
+            component: activeField.component,
+          }) === COMPONENT_PRESETS[id];
+        }
+      : undefined,
   disabledReason: id === "field-map.export-data"
     ? undefined
     : (context) => fieldMapActive(context) ? null : "Open the 2D view first.",

@@ -101,6 +101,7 @@ import { useQuickChartWorkspaceSelector } from "@/kernel/workspace/useQuickChart
 import { useObservationSourceWorkspaceSelector } from "@/kernel/workspace/useObservationSourceWorkspace";
 import { usePlanarMonitorsResource } from "@/kernel/resources/planarMonitorResources";
 import { useFrozenSpinsCollectionResource } from "@/kernel/resources/frozenSpinsResources";
+import { LiveChartSignalBrowser } from "@/modules/live-charts/public";
 import {
   meshPipelineStatusIsActive,
   normalizeMeshPipelineStatus,
@@ -220,6 +221,8 @@ function selectExplorerModelRuntimeStatus(status: {
       generation_id: status.data.domain.generation_id,
     },
     resources: {
+      artifact_revision: status.data.resources.artifact_revision,
+      artifacts_revision: status.data.resources.artifacts_revision,
       domain_generation_id: status.data.resources.domain_generation_id,
       mesh_build_revision: status.data.resources.mesh_build_revision,
       mesh_revision: status.data.resources.mesh_revision,
@@ -312,6 +315,9 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
   );
   const selectedNodeId = useSelectionSelector((selection) => selection.nodeId);
   const selectedRef = useSelectionSelector((selection) => selection.ref);
+  const activeViewportMainModuleId = useLayoutSelector(
+    (layout) => layout.activeViewportMainModuleId,
+  );
   const resultContextRunId = useExplorerStoreSelector(
     (explorer) => explorer.resultContextRunId,
   );
@@ -452,14 +458,29 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
       enabled: modelTabActive && Boolean(activeHysteresisStageId),
     },
   );
+  const modelHasArtifacts =
+    modelTabActive &&
+    ((sessionStatusData?.resources.artifacts_revision ?? 0) > 0 ||
+      (sessionStatusData?.resources.artifact_revision ?? 0) > 0);
+  // Only fetch runtime result/artifact summaries on the Model tab when published
+  // artifacts actually exist; `stages_revision` bumps on pure model authoring edits.
+  const modelHasRuntimeResults = modelHasArtifacts;
   const frequencyDomainManifest = useFrequencyDomainManifestResource({
-    enabled: frequencyDomainTabActive || modeVisualizationResourceActive,
+    enabled:
+      frequencyDomainTabActive ||
+      modelHasRuntimeResults ||
+      modeVisualizationResourceActive,
   });
   const currentRun = useCurrentRunResource({
-    enabled: frequencyDomainTabActive || Boolean(activeAnalysisFieldOverlay),
+    enabled:
+      modelHasRuntimeResults ||
+      frequencyDomainTabActive ||
+      Boolean(activeAnalysisFieldOverlay),
   });
   const commandQueue = useCommandQueueResource({ enabled: runtimeTabActive });
-  const artifacts = useArtifactsResource({ enabled: resultsResourceActive });
+  const artifacts = useArtifactsResource({
+    enabled: resultsResourceActive || modelHasArtifacts,
+  });
   const fieldCatalog = useFieldCatalogResource({ enabled: resultsResourceActive });
   const tableCatalog = useTableListResource({ enabled: resultsResourceActive });
   const runtimeCommandIds = useMemo(
@@ -488,30 +509,29 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     selectedResultRunId,
   });
   const resolvedResultContextRunId = reconciledResultContextRunId;
-  const resultContextIsCurrent = resolvedResultContextRunId === currentRunId;
+  const viewingHistoricalRun = Boolean(
+    resolvedResultContextRunId && resolvedResultContextRunId !== currentRunId,
+  );
+  const effectiveResultsRunId = resolvedResultContextRunId ?? currentRunId;
   const observationFrames = useObservationFrameListPages({
-    enabled: resultsResourceActive && resultContextIsCurrent,
-    runId: resultContextIsCurrent ? resolvedResultContextRunId : null,
-    selectedFrameId: selectedRef?.type === "observation-frame" && selectedRef.runId === resolvedResultContextRunId
+    enabled:
+      resultsResourceActive ||
+      (modelHasRuntimeResults && Boolean(effectiveResultsRunId)),
+    runId: effectiveResultsRunId,
+    selectedFrameId: selectedRef?.type === "observation-frame" && selectedRef.runId === effectiveResultsRunId
       ? selectedRef.frameId
       : null,
   });
   const resultContextRun = useResultContextRunResource(
-    resultContextIsCurrent ? null : resolvedResultContextRunId,
+    viewingHistoricalRun ? resolvedResultContextRunId : null,
     { enabled: resultsResourceActive },
   );
-  const resultsRun = resultContextIsCurrent ? currentRun : resultContextRun;
+  const resultsRun = viewingHistoricalRun && resultContextRun.data ? resultContextRun : currentRun;
   const resultContextContractGaps = useMemo(
-    () => resultContextIsCurrent
-      ? []
-      : resultContextRun.status === "ready" && resultContextRun.data
-        ? [
-            "Live observation frames are available for the current run. Open a saved Study state to inspect this run's published final results.",
-          ]
-        : resultContextRun.status === "error"
-          ? ["Selected result run could not be loaded."]
-          : ["Selected result run is loading."],
-    [resultContextIsCurrent, resultContextRun.data, resultContextRun.status],
+    () => viewingHistoricalRun && resultContextRun.status === "error"
+      ? ["Selected result run could not be loaded."]
+      : [],
+    [viewingHistoricalRun, resultContextRun.status],
   );
   const knownResultContextRunIds = [
     resultContextRunId,
@@ -527,22 +547,30 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     ? rebindCommand.disabledReason?.(overlayCommandContext) ?? null
     : "Analysis overlay rebind command is unavailable.";
   const frequencyDomainSpectrum = useFrequencyDomainEigenSpectrumResource({
-    enabled: activeTab === "results" || modeVisualizationResourceActive,
+    enabled:
+      activeTab === "results" ||
+      modelHasRuntimeResults ||
+      modeVisualizationResourceActive,
   });
   const analysisDefinitions = usePostprocessingDefinitionsResource({
     enabled: activeTab === "results",
   });
-  const analysisDatasetCatalog = useAnalysisResultDatasetCatalogResource(currentRunId, {
-    enabled: activeTab === "results",
+  const analysisDatasetCatalog = useAnalysisResultDatasetCatalogResource(effectiveResultsRunId, {
+    enabled:
+      activeTab === "results" ||
+      (modelHasRuntimeResults && Boolean(effectiveResultsRunId)),
   });
   const frequencyDomainBranches = useFrequencyDomainEigenBranchesResource({
     enabled: activeTab === "results",
   });
   const frequencyDomainDispersion = useFrequencyDomainEigenDispersionResource({
-    enabled: activeTab === "results",
+    enabled: activeTab === "results" || modelHasRuntimeResults,
   });
   const frequencyDomainResponseSweep = useFrequencyDomainResponseSweepResource({
-    enabled: activeTab === "results" || modeVisualizationResourceActive,
+    enabled:
+      activeTab === "results" ||
+      modelHasRuntimeResults ||
+      modeVisualizationResourceActive,
   });
   const runtimeSnapshot = useMemo(
     () => runtimeExplorerSnapshotFromResources({
@@ -776,7 +804,12 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
           })
         : null;
     const baseNodes =
-      activeTab === "model"
+      activeTab === "live-charts" ||
+      activeTab === "helper" ||
+      activeTab === "errors" ||
+      activeTab === "script-outline"
+        ? []
+        : activeTab === "model"
         ? buildModelTree(
             {
               ...modelSnapshot,
@@ -788,12 +821,17 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
             },
             {
               activeAnalysisFieldOverlay,
+              analysisDatasets: analysisDatasetCatalog.data?.items ?? null,
+              artifacts: runtimeSnapshot.source.artifacts,
+              currentRun: currentRun.data,
               currentTransports: currentTransports.data,
               frozenSpins: frozenSpins.data,
               scene: modelResource.data,
+              frequencyDomainDispersion: frequencyDomainDispersion.data,
               frequencyDomainManifest: frequencyDomainManifest.data,
               frequencyDomainResponseSweep: frequencyDomainResponseSweep.data,
               frequencyDomainSpectrum: frequencyDomainSpectrum.data,
+              observationFrames: runtimeResourceSnapshot(observationFrames),
               planarMonitorDraft,
               planarMonitors: planarMonitors.data,
               planarMonitorTargetCapabilities,
@@ -802,26 +840,24 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
         : buildExplorerTree(activeTab, {
               activeAnalysisFieldOverlay,
               analysisDefinitions: analysisDefinitions.data?.definitions ?? null,
-              analysisDatasets: resultContextIsCurrent ? analysisDatasetCatalog.data?.items ?? null : null,
-    artifacts: resultContextIsCurrent ? runtimeSnapshot.source.artifacts : undefined,
+              analysisDatasets: analysisDatasetCatalog.data?.items ?? null,
+              artifacts: runtimeSnapshot.source.artifacts,
               resultContextContractGaps,
-              resultContextRunId: resolvedResultContextRunId,
-              frequencyDomainBranches: resultContextIsCurrent ? frequencyDomainBranches.data : null,
-              frequencyDomainDispersion: resultContextIsCurrent ? frequencyDomainDispersion.data : null,
-              frequencyDomainManifest: resultContextIsCurrent ? frequencyDomainManifest.data : null,
-              frequencyDomainResponseMap: resultContextIsCurrent ? frequencyDomainResponseSweep.data : null,
-              frequencyDomainResponseSweep: resultContextIsCurrent ? frequencyDomainResponseSweep.data : null,
-              frequencyDomainSpectrum: resultContextIsCurrent ? frequencyDomainSpectrum.data : null,
-              fieldCatalog: resultContextIsCurrent ? runtimeSnapshot.source.fieldCatalog : undefined,
-              observationFrames: resultContextIsCurrent
-                ? runtimeResourceSnapshot(observationFrames)
-                : undefined,
+              resultContextRunId: effectiveResultsRunId,
+              frequencyDomainBranches: frequencyDomainBranches.data,
+              frequencyDomainDispersion: frequencyDomainDispersion.data,
+              frequencyDomainManifest: frequencyDomainManifest.data,
+              frequencyDomainResponseMap: frequencyDomainResponseSweep.data,
+              frequencyDomainResponseSweep: frequencyDomainResponseSweep.data,
+              frequencyDomainSpectrum: frequencyDomainSpectrum.data,
+              fieldCatalog: runtimeSnapshot.source.fieldCatalog,
+              observationFrames: runtimeResourceSnapshot(observationFrames),
               pinnedObservationFrameId:
-                pinnedObservationSource?.runId === resolvedResultContextRunId
+                pinnedObservationSource?.runId === effectiveResultsRunId
                   ? pinnedObservationSource.frameId
                   : null,
               pinnedQuickChart,
-    tableCatalog: resultContextIsCurrent ? runtimeSnapshot.source.tableCatalog : undefined,
+              tableCatalog: runtimeSnapshot.source.tableCatalog,
               currentRun: resultsRun.data,
           }, runtimeSnapshot);
     return baseNodes;
@@ -875,8 +911,8 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     pinnedObservationSource,
     observationFrames,
     resultContextContractGaps,
-    resultContextIsCurrent,
-    resolvedResultContextRunId,
+    effectiveResultsRunId,
+    currentRun.data,
     resultsRun.data,
     runtimeSnapshot,
   ]);
@@ -915,10 +951,15 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
   useEffect(() => {
     const previous = previousSelectedNodeId.current;
     previousSelectedNodeId.current = selectedNodeId;
-    if (shouldAutoRevealModelTab(previous, selectedNodeId, activeTab)) {
+    if (
+      shouldAutoRevealModelTab(previous, selectedNodeId, activeTab, {
+        activeViewportMainModuleId,
+        selectedRefType: selectedRef?.type ?? null,
+      })
+    ) {
       setExplorerActiveTab("model");
     }
-  }, [activeTab, selectedNodeId]);
+  }, [activeTab, activeViewportMainModuleId, selectedNodeId, selectedRef?.type]);
 
   useEffect(() => {
     const path = selectedNodeId ? findExplorerNodePath(nodes, selectedNodeId) : null;
@@ -1060,6 +1101,22 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
           <ExplorerErrorsPanel />
         ) : activeTab === "script-outline" ? (
           <ScriptOutlinePanel kernel={kernel} />
+        ) : activeTab === "live-charts" ? (
+          <LiveChartSignalBrowser
+            onOpenLiveCharts={() => {
+              if (kernel.commands.get("live-charts.open")) {
+                void kernel.commands.execute(
+                  "live-charts.open",
+                  createCommandContext("explorer", kernel, {
+                    sourceDetail: "explorer-live-charts-tab",
+                  }),
+                );
+              } else {
+                kernel.layout.setActiveViewportMainModule("live-charts");
+                kernel.layout.setFocusedSlot("viewport-main");
+              }
+            }}
+          />
         ) : (
           <>
             {activeTab === "results" ? (
@@ -1070,7 +1127,7 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
                   onChange={setExplorerResultContextRunId}
                   selectedRunId={resolvedResultContextRunId}
                 />
-                <StudyResultHistory runId={resultContextIsCurrent ? undefined : resolvedResultContextRunId ?? undefined}
+                <StudyResultHistory runId={viewingHistoricalRun ? resolvedResultContextRunId ?? undefined : undefined}
                   onPreviewRun={setExplorerResultContextRunId} />
               </>
             ) : null}

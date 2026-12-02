@@ -15,6 +15,7 @@ import { fieldMapSurfaceStore } from "@/kernel/visualization/fieldMapSurfaceStor
 
 import FieldMapModule from "./FieldMapModule";
 import { getRegisteredFieldMapCapture } from "./fieldMapCaptureRegistry";
+import { fieldMapDisplayStore } from "./model/fieldMapDisplayStore";
 
 const mocks = vi.hoisted(() => ({
   layoutState: {
@@ -280,6 +281,7 @@ describe("FieldMapModule planar state ownership", () => {
       activeViewportMainModuleId: "field-map",
       viewportCompanion: null,
     };
+    fieldMapDisplayStore.reset();
     mocks.metaData.clear();
     mocks.renderModel.mockReset();
     mocks.visualization.data = null;

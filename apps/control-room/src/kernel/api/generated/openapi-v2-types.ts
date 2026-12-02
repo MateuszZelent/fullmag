@@ -24271,6 +24271,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -24340,6 +24342,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -24385,6 +24389,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -24456,6 +24462,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -24501,6 +24509,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -24599,6 +24609,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -24670,6 +24682,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */

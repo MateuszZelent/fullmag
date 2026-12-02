@@ -17,6 +17,7 @@ import { fieldMapCommands } from "../fieldMapCommands";
 import { fieldMapPlaneCommands } from "../fieldMapPlaneCommands";
 import { fieldMapToolCommands } from "../fieldMapToolCommands";
 import { fieldMapViewCommands } from "../fieldMapViewCommands";
+import { fieldMapDisplayStore } from "../model/fieldMapDisplayStore";
 import { PlanarToolbar } from "./PlanarToolbar";
 
 const mocks = vi.hoisted(() => ({
@@ -67,6 +68,7 @@ describe("PlanarToolbar", () => {
   afterEach(() => {
     planarToolStore.reset();
     fieldMapSurfaceStore.reset();
+    fieldMapDisplayStore.reset();
   });
 
   it("renders the plane radiogroup, a six-tool radiogroup and three groups", () => {
@@ -166,10 +168,15 @@ describe("PlanarToolbar", () => {
     }
   });
 
-  it("disables the plane buttons while a monitor defines the section", () => {
+  it("disables the plane buttons while a monitor defines the section and shows the monitor chip", () => {
     installKernel();
-    fieldMapSurfaceStore.set({ planar: planar(false, { kind: "monitor", monitor_id: "xy-plane" }) });
+    fieldMapSurfaceStore.set({
+      planar: { ...planar(false, { kind: "monitor", monitor_id: "xy-plane" }), quantity_id: "m", colormap: "viridis" } as PlanarState,
+    });
     const html = renderToStaticMarkup(<PlanarToolbar />);
     expect(html).toMatch(/aria-label="Section plane XZ"[^>]*disabled/);
+    expect(html).toContain('data-planar-monitor-chip=""');
+    expect(html).toContain('aria-label="Active field layer"');
+    expect(html).toContain('data-planar-aspect-trigger="1:1"');
   });
 });

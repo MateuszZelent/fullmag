@@ -13,10 +13,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, Query};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use std::sync::Arc;
 use fullmag_workspace::{
     identity, now_rfc3339, Actor, Item, ItemKind, ItemStatus, OpenOutcome, Query as DbQuery, Sort,
     Workspace, WorkspaceError,
@@ -27,8 +28,14 @@ use fullmag_workspace_inspect::scanner::{
 use fullmag_workspace_inspect::{display_path, inspect_item, link};
 
 use super::workspace_archive as archive;
+use crate::router_v2::handlers::analysis::results::dir_has_saved_result_artifacts;
+use crate::router_v2::handlers::analysis::sessionless_data::canonicalize_validated_host_path;
 use crate::router_v2::handlers::persistence::solutions::saved_geometry as saved_geometry_binary;
 use crate::error::ApiError;
+use crate::schemas::analysis_sessionless::{
+    WorkspaceBrowseEntry, WorkspaceBrowseEntryKind, WorkspaceBrowseQuery, WorkspaceBrowseResponse,
+};
+use crate::types::AppState;
 use crate::schemas::workspace_items::{
     FramesPage, WorkspaceAddRequest, WorkspaceEvent, WorkspaceForgetResult, WorkspaceFramesQuery,
     WorkspaceSetting, WorkspaceSettingRequest, WorkspaceHistory,
@@ -425,6 +432,139 @@ pub async fn post_scan(body: Bytes) -> Result<Json<WorkspaceScanReport>, ApiErro
 )]
 pub async fn post_item(Json(request): Json<WorkspaceAddRequest>) -> Result<Json<WorkspaceItem>, ApiError> {
     run(move |db| add_item_at(db, &request)).await.map(Json)
+}
+
+const MAX_BROWSE_ENTRIES: usize = 2000;
+
+#[utoipa::path(
+    get,
+    path = "/v2/workspace/browse",
+    params(WorkspaceBrowseQuery),
+    responses(
+        (status = 200, description = "Host directory listing for plain-browser simulation/folder selection", body = WorkspaceBrowseResponse),
+        (status = 400, description = "Invalid path, relative '..' traversal, broken symlink, or non-directory target"),
+        (status = 403, description = "Directory is not readable"),
+    ),
+    tag = "workspace_items"
+)]
+pub async fn browse_directory(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<WorkspaceBrowseQuery>,
+) -> Result<Json<WorkspaceBrowseResponse>, ApiError> {
+    let target_dir = if let Some(raw) = query.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        canonicalize_validated_host_path(raw, true)?
+    } else {
+        let fallback = if state.current_workspace_root.is_dir() {
+            state.current_workspace_root.clone()
+        } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            PathBuf::from(home)
+        } else {
+            std::env::current_dir().map_err(|error| {
+                ApiError::internal(format!("failed to determine default browse directory: {error}"))
+            })?
+        };
+        canonicalize_validated_host_path(&fallback.to_string_lossy(), true)?
+    };
+
+    let response = tokio::task::spawn_blocking(move || browse_directory_blocking(&target_dir))
+        .await
+        .map_err(|error| ApiError::internal(format!("workspace browse task failed: {error}")))??;
+    Ok(Json(response))
+}
+
+fn is_zarr_directory_fast(dir: &Path) -> bool {
+    dir.join("zarr.json").is_file()
+        || dir.join(".zgroup").is_file()
+        || dir.join(".zarray").is_file()
+}
+
+fn is_run_directory_fast(dir: &Path) -> bool {
+    dir_has_saved_result_artifacts(dir)
+        || dir.join("artifacts").is_dir() && dir_has_saved_result_artifacts(&dir.join("artifacts"))
+        || dir.join("manifest.json").is_file()
+        || dir.join("run_manifest.json").is_file()
+        || dir.join("frames.json").is_file()
+        || dir.join("playback.json").is_file()
+}
+
+fn browse_directory_blocking(dir: &Path) -> Result<WorkspaceBrowseResponse, ApiError> {
+    let read_dir = std::fs::read_dir(dir).map_err(|error| {
+        ApiError::with_status_and_code(
+            StatusCode::FORBIDDEN,
+            "path_unreadable",
+            format!("cannot read directory '{}': {error}", dir.display()),
+        )
+    })?;
+
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten() {
+        if entries.len() >= MAX_BROWSE_ENTRIES {
+            break;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|v| v.to_str()).map(str::to_string) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                // Broken symlink or unreadable target inside the listing: surface honestly as unreadable.
+                entries.push(WorkspaceBrowseEntry {
+                    name,
+                    path: path.to_string_lossy().into_owned(),
+                    kind: WorkspaceBrowseEntryKind::File,
+                    size_bytes: None,
+                    readable: false,
+                });
+                continue;
+            }
+        };
+
+        let (kind, size_bytes, readable) = if meta.is_dir() {
+            let readable = std::fs::read_dir(&path).is_ok();
+            let kind = if lower.ends_with(".zarr") && is_zarr_directory_fast(&path) {
+                WorkspaceBrowseEntryKind::Zarr
+            } else if is_run_directory_fast(&path) {
+                WorkspaceBrowseEntryKind::RunDir
+            } else {
+                WorkspaceBrowseEntryKind::Dir
+            };
+            (kind, None, readable)
+        } else {
+            let readable = std::fs::File::open(&path).is_ok();
+            let kind = if lower.ends_with(".zarr.zip") {
+                WorkspaceBrowseEntryKind::Zarr
+            } else if lower.ends_with(".h5") || lower.ends_with(".hdf5") {
+                WorkspaceBrowseEntryKind::Hdf5
+            } else {
+                WorkspaceBrowseEntryKind::File
+            };
+            (kind, Some(meta.len()), readable)
+        };
+
+        let display = path.canonicalize().unwrap_or(path);
+        entries.push(WorkspaceBrowseEntry {
+            name,
+            path: display.to_string_lossy().into_owned(),
+            kind,
+            size_bytes,
+            readable,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    Ok(WorkspaceBrowseResponse {
+        current_path: dir.to_string_lossy().into_owned(),
+        parent_path: dir.parent().map(|p| p.to_string_lossy().into_owned()),
+        entries,
+    })
 }
 
 // ── plumbing ───────────────────────────────────────────────────────────────

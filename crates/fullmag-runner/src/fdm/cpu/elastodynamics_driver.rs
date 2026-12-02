@@ -243,7 +243,7 @@ fn collect_simple_field_schedules(outputs: &[OutputIR], start_time_s: f64) -> Ve
 }
 
 fn is_due(time: f64, next_time: f64) -> bool {
-    time + 1.0e-15 * time.abs().max(1.0) >= next_time
+    crate::schedules::mechanical_due_through(time) >= next_time
 }
 
 fn periodic_axes_from_plan(plan: &FdmPlanIR) -> [bool; 3] {
@@ -660,6 +660,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
 
     let mut field_schedules = collect_simple_field_schedules(outputs, start_time);
+    artifacts.start_field_schedule(start_time, crate::schedules::FieldScheduleClock::CpuMechanics)?;
     let mut steps: Vec<StepStats> = Vec::new();
     let mut step_count = 0u64;
     let mut last_dt = 0.0_f64;
@@ -1445,7 +1446,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                     due_names.push(sched.name.clone());
                     sched.last_sampled_step = Some(step_count);
                     if sched.every_seconds > 0.0 {
-                        while sched.next_time <= state.time_seconds + 1.0e-15 * state.time_seconds.abs().max(1.0) {
+                        while sched.next_time <= crate::schedules::mechanical_due_through(state.time_seconds) {
                             sched.next_time += sched.every_seconds;
                         }
                     }
@@ -1570,6 +1571,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
     let mut mech_state = mech_engine.initial_state();
     let start_time_s = plan.time_stage.start_time_s;
     let mut field_schedules = collect_simple_field_schedules(outputs, start_time_s);
+    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::CpuMechanics)?;
     let mut steps = Vec::new();
     let wall_start = Instant::now();
 
@@ -1734,7 +1736,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
                     last_sampled_steps[idx] = Some(step_count);
                     sched.last_sampled_step = Some(step_count);
                     if sched.every_seconds > 0.0 {
-                        while sched.next_time <= t + 1.0e-15 * t.abs().max(1.0) {
+                        while sched.next_time <= crate::schedules::mechanical_due_through(t) {
                             sched.next_time += sched.every_seconds;
                         }
                     } else {

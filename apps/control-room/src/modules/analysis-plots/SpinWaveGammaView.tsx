@@ -31,7 +31,6 @@ export function SpinWaveGammaView({
       status={{
         primary: status === "ready" ? "Ready" : status,
         revision: resource?.schema_version ?? null,
-        trust: "unknown",
         pointSummary: sampling.sampleCount ? `${sampling.sampleCount} samples` : undefined,
       }}
       title="Γ spin-wave response"

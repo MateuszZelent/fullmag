@@ -5,18 +5,52 @@ import { Eye, EyeOff, GripVertical, MoveUpRight, Plus, Square, Trash2 } from "lu
 
 import { Button } from "@/shared/ui/Button";
 
-import { effectivePass, moveFieldLayer, patchFieldLayer, PLANAR_FIELD_LAYERS_MAX, removeFieldLayer, layerPassFlag, layerPassPatch, layerVisible, type PlanarFieldLayer, type PlanarFieldLayerTarget, type PlanarLayerPass, type PlanarLayerState } from "./planarFieldLayers";
+import {
+  effectivePass,
+  layerPassFlag,
+  layerPassPatch,
+  layerVisible,
+  moveFieldLayer,
+  patchFieldLayer,
+  PLANAR_FIELD_LAYERS_MAX,
+  removeFieldLayer,
+  type PlanarFieldLayer,
+  type PlanarFieldLayerTarget,
+  type PlanarLayerPass,
+  type PlanarLayerState,
+} from "./planarFieldLayers";
 import { planarLayerRowLabel } from "./PlanarFieldLayerList.model";
+import { planarColormapGradientCss } from "./planarFormatting";
 
 export interface PlanarFieldLayerCandidate {
-  /** Layer id the target would own (`all`, `airbox`, `object:<id>`). */
+  /** Layer id the target would own (`all`, `airbox`, `object:<id>`, `part:<id>`, `region:<obj>:<reg>`, `layer:<id>`). */
   id: string;
   label: string;
   target: PlanarFieldLayerTarget;
+  /** Optional scope family label used to group candidates in the Add field menu. */
+  group?: string;
 }
 
 export const PLANAR_FIELD_LAYERS_FULL_REASON =
   `The 2D view holds at most ${PLANAR_FIELD_LAYERS_MAX} field layers. Remove a layer to add another.`;
+
+const SCALAR_NO_VECTORS_REASON = "Scalar field has no vector components";
+
+function groupCandidates(
+  candidates: readonly PlanarFieldLayerCandidate[],
+): Array<{ group: string | null; items: PlanarFieldLayerCandidate[] }> {
+  const groups: Array<{ group: string | null; items: PlanarFieldLayerCandidate[] }> = [];
+  for (const candidate of candidates) {
+    const group = candidate.group ?? null;
+    const existing = groups.find((entry) => entry.group === group);
+    if (existing) {
+      existing.items.push(candidate);
+    } else {
+      groups.push({ group, items: [candidate] });
+    }
+  }
+  return groups;
+}
 
 /**
  * Ordered field layers of the 2D view (spec 23 §5). The first row is drawn on
@@ -24,6 +58,7 @@ export const PLANAR_FIELD_LAYERS_FULL_REASON =
  */
 export function PlanarFieldLayerList({
   candidates,
+  isScalarLayer,
   layers,
   selectedLayerId,
   targetLabel,
@@ -32,8 +67,10 @@ export function PlanarFieldLayerList({
   onSelect,
   onWrite,
 }: {
-  /** Targets without a layer, in menu order (All objects, Airbox, objects). */
+  /** Targets without a layer, in menu order (All objects, Airbox, objects, regions, mesh parts, FDM layers). */
   candidates: readonly PlanarFieldLayerCandidate[];
+  /** Optional predicate identifying 1-component scalar layers so vector controls disable cleanly. */
+  isScalarLayer?: (layer: PlanarFieldLayer) => boolean;
   layers: readonly PlanarFieldLayer[];
   selectedLayerId: string | null;
   targetLabel: (layer: PlanarFieldLayer) => string;
@@ -46,6 +83,8 @@ export function PlanarFieldLayerList({
   const [refusal, setRefusal] = useState<string | null>(null);
   const draggedId = useRef<string | null>(null);
   const full = layers.length >= PLANAR_FIELD_LAYERS_MAX;
+  const groupedCandidates = groupCandidates(candidates);
+  const showGroupHeadings = groupedCandidates.some((entry) => entry.group !== null);
 
   const move = (id: string, toIndex: number) => {
     const next = moveFieldLayer(layers, id, toIndex);
@@ -76,18 +115,25 @@ export function PlanarFieldLayerList({
     setMenuOpen((open) => !open);
   };
 
-  const passChip = (layer: PlanarFieldLayer, label: string, pass: PlanarLayerPass) => {
+  const passChip = (layer: PlanarFieldLayer, label: string, pass: PlanarLayerPass, isScalar: boolean) => {
     const state = effectivePass(layer, viewMasks, pass);
     const configured = layerPassFlag(layer, pass);
     const name = targetLabel(layer);
+    const vectorBlocked = pass === "vectors" && isScalar;
+    const disabled = !layerVisible(layer) || (vectorBlocked && !configured);
+    const title = vectorBlocked
+      ? SCALAR_NO_VECTORS_REASON
+      : state === "masked"
+        ? `${label}: hidden in the toolbar`
+        : label;
     return (
       <button
         aria-label={`${label} for ${name}`}
         aria-pressed={state !== "off"}
         className={`fm-planar-layer-row__chip${state !== "off" ? " fm-planar-layer-row__chip--on" : ""}`}
         data-pass-state={state}
-        disabled={!layerVisible(layer)}
-        title={state === "masked" ? `${label}: hidden in the toolbar` : label}
+        disabled={disabled}
+        title={title}
         type="button"
         onClick={() => patch(layer.id, layerPassPatch(pass, !configured))}
       >
@@ -108,6 +154,8 @@ export function PlanarFieldLayerList({
             const name = targetLabel(layer);
             const visible = layerVisible(layer);
             const selected = layer.id === selectedLayerId;
+            const isScalar = isScalarLayer?.(layer) ?? false;
+            const rowText = planarLayerRowLabel(layer, name, isScalar);
             return (
               <li
                 key={layer.id}
@@ -145,15 +193,20 @@ export function PlanarFieldLayerList({
                     : <EyeOff aria-hidden="true" size={14} strokeWidth={1.75} />}
                 </button>
                 <button
-                  aria-label={`Edit ${planarLayerRowLabel(layer, name)}`}
+                  aria-label={`Edit ${rowText}`}
                   className="fm-planar-layer-row__label"
                   type="button"
                   onClick={() => onSelect(layer.id)}
                 >
-                  {planarLayerRowLabel(layer, name)}
+                  <span
+                    aria-hidden="true"
+                    className="fm-planar-layer-row__swatch"
+                    style={{ background: planarColormapGradientCss(layer.colormap) }}
+                  />
+                  <span className="fm-planar-layer-row__text">{rowText}</span>
                 </button>
-                {passChip(layer, "Raster", "raster")}
-                {passChip(layer, "Vectors", "vectors")}
+                {passChip(layer, "Raster", "raster", isScalar)}
+                {passChip(layer, "Vectors", "vectors", isScalar)}
                 <button
                   aria-label={`Remove ${name}`}
                   className="fm-planar-layer-row__remove"
@@ -184,19 +237,26 @@ export function PlanarFieldLayerList({
             <p className="fm-planar-layer-list__refusal" role="status">Every target already has a field layer.</p>
           ) : (
             <div aria-label="Add field for" className="fm-planar-layer-list__menu" role="menu">
-              {candidates.map((candidate) => (
-                <button
-                  key={candidate.id}
-                  className="fm-planar-layer-list__menu-item"
-                  role="menuitem"
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onAdd(candidate);
-                  }}
-                >
-                  {candidate.label}
-                </button>
+              {groupedCandidates.map((section) => (
+                <div key={section.group ?? "__default"} className="fm-planar-layer-list__menu-section" role="group">
+                  {showGroupHeadings && section.group ? (
+                    <div className="fm-planar-layer-list__menu-heading">{section.group}</div>
+                  ) : null}
+                  {section.items.map((candidate) => (
+                    <button
+                      key={candidate.id}
+                      className="fm-planar-layer-list__menu-item"
+                      role="menuitem"
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onAdd(candidate);
+                      }}
+                    >
+                      {candidate.label}
+                    </button>
+                  ))}
+                </div>
               ))}
             </div>
           )

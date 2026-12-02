@@ -23,7 +23,7 @@ describe("LayoutController", () => {
     expect(state.focusedSlot).toBeNull();
   });
 
-  it("opens Saved results atomically before the navigator mounts and preserves the viewport", () => {
+  it("opens Saved results atomically into Analyze Studio and preserves the last spatial viewport", () => {
     const { bus, controller } = setup();
     controller.setActiveViewportMainModule("field-map");
     controller.setPanelVisible("left", false);
@@ -37,7 +37,9 @@ describe("LayoutController", () => {
 
     expect(controller.get()).toMatchObject({
       activeModuleTab: "results", resultsSource: "saved",
-      activeViewportMainModuleId: "field-map", focusedSlot: "panel-left",
+      activeViewportMainModuleId: "analysis-plots",
+      lastSpatialViewportMainModuleId: "field-map",
+      focusedSlot: "panel-left",
       panelVisible: { left: true, right: false, bottom: true },
     });
     expect(layouts).toHaveBeenCalledTimes(1);
@@ -221,24 +223,31 @@ describe("LayoutController", () => {
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
-  it("shows a companion surface beside the active one and never the same module twice", () => {
+  it("shows a Live companion beside the active Live surface, swaps on companion selection, and forbids Analyze companion pairing (Call A)", () => {
     const { controller } = setup();
-    controller.setActiveViewportMainModule("analysis-plots");
+    controller.setActiveViewportMainModule("field-map");
     controller.setViewportCompanion({ moduleId: "viewport-3d", placement: "beside" });
     expect(controller.get().viewportCompanion).toEqual({ moduleId: "viewport-3d", placement: "beside" });
 
-    // Making the companion the active surface closes the split.
+    // Selecting the active companion swaps primary <-> companion instead of closing the split.
     controller.setActiveViewportMainModule("viewport-3d");
+    expect(controller.get().activeViewportMainModuleId).toBe("viewport-3d");
+    expect(controller.get().viewportCompanion).toEqual({ moduleId: "field-map", placement: "beside" });
+
+    // Pairing a module with itself clears the companion.
+    controller.setViewportCompanion({ moduleId: "viewport-3d", placement: "below" });
     expect(controller.get().viewportCompanion).toBeNull();
 
-    controller.setViewportCompanion({ moduleId: "viewport-3d", placement: "below" });
+    // Call A: Analyze Studio owns its internal split and rejects ViewportTabHost companions.
+    controller.setActiveViewportMainModule("analysis-plots");
+    controller.setViewportCompanion({ moduleId: "viewport-3d", placement: "beside" });
     expect(controller.get().viewportCompanion).toBeNull();
   });
 
   it("notifies only when the companion actually changes", () => {
     const { controller } = setup();
     const listener = vi.fn();
-    controller.setActiveViewportMainModule("analysis-plots");
+    controller.setActiveViewportMainModule("field-map");
     controller.subscribe(listener);
     controller.setViewportCompanion({ moduleId: "viewport-3d", placement: "beside" });
     controller.setViewportCompanion({ moduleId: "viewport-3d", placement: "beside" });
@@ -248,37 +257,44 @@ describe("LayoutController", () => {
     expect(listener).toHaveBeenCalledTimes(3);
   });
 
-  it("openCenterSplit picks default spatial/non-spatial partner and never duplicates active module", () => {
+  it("openCenterSplit picks default Live spatial/non-spatial partner, rejects analysis-plots (Call A), and never duplicates active module", () => {
     const { controller } = setup();
 
-    // Spatial active (viewport-3d) -> default non-spatial partner.
+    // Spatial active (viewport-3d) -> default Live non-spatial partner (script-editor).
     controller.openCenterSplit("beside");
     expect(controller.get().activeViewportMainModuleId).toBe("viewport-3d");
     expect(controller.get().viewportCompanion).toEqual({
-      moduleId: "analysis-plots",
+      moduleId: "script-editor",
       placement: "beside",
     });
 
     // Updating placement without specifying a module keeps the current partner.
     controller.openCenterSplit("below");
     expect(controller.get().viewportCompanion).toEqual({
-      moduleId: "analysis-plots",
+      moduleId: "script-editor",
       placement: "below",
     });
 
-    // Explicit self-pair is ignored and never duplicates the active module.
+    // Explicit self-pair or analysis-plots pairing is ignored (Call A).
     controller.setViewportCompanion(null);
     controller.openCenterSplit("beside", "viewport-3d");
     expect(controller.get().viewportCompanion).toBeNull();
+    controller.openCenterSplit("beside", "analysis-plots");
+    expect(controller.get().viewportCompanion).toBeNull();
 
-    // Non-spatial active picks lastSpatialViewportMainModuleId.
+    // Non-spatial Live active picks lastSpatialViewportMainModuleId.
     controller.setActiveViewportMainModule("field-map");
-    controller.setActiveViewportMainModule("analysis-plots");
+    controller.setActiveViewportMainModule("script-editor");
     controller.openCenterSplit("beside");
     expect(controller.get().viewportCompanion).toEqual({
       moduleId: "field-map",
       placement: "beside",
     });
+
+    // Call A: Analyze Studio owns its own split and ignores openCenterSplit.
+    controller.setActiveViewportMainModule("analysis-plots");
+    controller.openCenterSplit("beside", "viewport-3d");
+    expect(controller.get().viewportCompanion).toBeNull();
 
     // When available modules include script-editor, spatial surfaces prefer script-editor.
     controller.setViewportCompanion(null);
@@ -310,13 +326,13 @@ describe("LayoutController", () => {
     controller.swapViewportSplit();
     expect(layoutListener).not.toHaveBeenCalled();
 
-    controller.openCenterSplit("beside", "analysis-plots");
+    controller.openCenterSplit("beside", "script-editor");
     layoutListener.mockClear();
 
     controller.swapViewportSplit();
     expect(controller.get().activeViewportMainModuleId).toBe("viewport-3d");
     expect(controller.get().viewportCompanion).toEqual({
-      moduleId: "analysis-plots",
+      moduleId: "script-editor",
       placement: "beside",
       reversed: true,
     });
@@ -325,7 +341,7 @@ describe("LayoutController", () => {
     controller.swapViewportSplit();
     expect(controller.get().activeViewportMainModuleId).toBe("viewport-3d");
     expect(controller.get().viewportCompanion).toEqual({
-      moduleId: "analysis-plots",
+      moduleId: "script-editor",
       placement: "beside",
     });
     expect(layoutListener).toHaveBeenCalledTimes(2);
@@ -369,7 +385,7 @@ describe("LayoutController", () => {
     controller.setFocusedCenterPane("companion");
     expect(controller.get().focusedCenterPane).toBe("primary");
 
-    controller.openCenterSplit("beside", "analysis-plots");
+    controller.openCenterSplit("beside", "script-editor");
     controller.setFocusedCenterPane("companion");
     expect(controller.get().focusedCenterPane).toBe("companion");
     expect(controller.get().panelVisible).toBe(panelVisible);
@@ -387,12 +403,12 @@ describe("LayoutController", () => {
     expect(controller.get().activeViewportMainModuleId).toBe("field-map");
     expect(controller.get().viewportCompanion).toBeNull();
 
-    // Open split: primary=viewport-3d, companion=analysis-plots, focus companion pane.
+    // Open split: primary=viewport-3d, companion=script-editor, focus companion pane.
     controller.setActiveViewportMainModule("viewport-3d");
-    controller.openCenterSplit("beside", "analysis-plots");
+    controller.openCenterSplit("beside", "script-editor");
     controller.setFocusedCenterPane("companion");
 
-    // Selecting a third module replaces only the companion, keeping primary mounted.
+    // Selecting a third Live module replaces only the companion, keeping primary mounted.
     controller.selectCenterTabForFocusedPane("live-charts");
     expect(controller.get().activeViewportMainModuleId).toBe("viewport-3d");
     expect(controller.get().viewportCompanion).toEqual({
@@ -420,7 +436,7 @@ describe("LayoutController", () => {
     });
     expect(controller.get().focusedCenterPane).toBe("companion");
 
-    // Focusing primary and selecting a third module updates primary while keeping split open.
+    // Focusing primary and selecting a third Live module updates primary while keeping split open.
     controller.setFocusedCenterPane("primary");
     controller.selectCenterTabForFocusedPane("field-map");
     expect(controller.get().activeViewportMainModuleId).toBe("field-map");
@@ -429,6 +445,24 @@ describe("LayoutController", () => {
       placement: "beside",
     });
     expect(controller.get().focusedCenterPane).toBe("primary");
+
+    // Picking analysis-plots from a Live split suspends the split cleanly (Call A) and restores it on return.
+    controller.selectCenterTabForFocusedPane("analysis-plots");
+    expect(controller.get().activeViewportMainModuleId).toBe("analysis-plots");
+    expect(controller.get().viewportCompanion).toBeNull();
+    expect(controller.get().suspendedViewportCompanion).toEqual({
+      moduleId: "live-charts",
+      placement: "beside",
+    });
+    expect(controller.get().focusedCenterPane).toBe("primary");
+
+    controller.selectCenterTabForFocusedPane("field-map");
+    expect(controller.get().activeViewportMainModuleId).toBe("field-map");
+    expect(controller.get().viewportCompanion).toEqual({
+      moduleId: "live-charts",
+      placement: "beside",
+    });
+    expect(controller.get().suspendedViewportCompanion).toBeNull();
   });
 
   it("isCenterModuleVisible treats both primary and companion modules as visible", () => {

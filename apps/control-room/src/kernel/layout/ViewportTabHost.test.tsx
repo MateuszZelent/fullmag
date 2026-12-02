@@ -217,6 +217,10 @@ vi.mock("@/shared/ui/ContextMenu", () => ({
   ),
 }));
 
+vi.mock("@/modules/analysis-plots/public", () => ({
+  AnalyzeTopBarControls: () => <div data-mock-analyze-topbar="true" />,
+}));
+
 vi.mock("@/shared/ui/DropdownMenu", () => ({
   DropdownMenu: ({ children }: { children?: ReactNode }) => (
     <div data-dropdown-menu="true">{children}</div>
@@ -256,6 +260,10 @@ vi.mock("@/shared/ui/DropdownMenu", () => ({
       {children}
     </button>
   ),
+  DropdownMenuLabel: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  DropdownMenuSeparator: () => <hr />,
   DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => (
     <>{children}</>
   ),
@@ -310,10 +318,17 @@ const SPY_MODULES: Record<string, ModuleManifest> = {
   },
   "analysis-plots": {
     id: "analysis-plots",
-    title: "Analysis",
+    title: "Analyze",
     version: "0.1.0",
     slots: ["viewport-main"],
     component: async () => ({ default: makeSpyComponent("analysis-plots") }),
+  },
+  "script-editor": {
+    id: "script-editor",
+    title: "Script",
+    version: "0.1.0",
+    slots: ["viewport-main"],
+    component: async () => ({ default: makeSpyComponent("script-editor") }),
   },
 };
 
@@ -509,7 +524,7 @@ describe("ViewportTabHost", () => {
       });
 
       expect(spyMountCounts["viewport-3d"]).toBe(1);
-      expect(spyMountCounts["analysis-plots"]).toBe(1);
+      expect(spyMountCounts["script-editor"]).toBe(1);
       expect(group.getAttribute("data-panel-count")).toBe("2");
       expect(group.getAttribute("data-direction")).toBe("horizontal");
       expect(group.getAttribute("data-placement")).toBe("beside");
@@ -525,7 +540,7 @@ describe("ViewportTabHost", () => {
       });
 
       expect(spyMountCounts["viewport-3d"]).toBe(1);
-      expect(spyMountCounts["analysis-plots"]).toBe(1);
+      expect(spyMountCounts["script-editor"]).toBe(1);
       expect(group.getAttribute("data-direction")).toBe("vertical");
       expect(group.getAttribute("data-placement")).toBe("below");
 
@@ -540,7 +555,7 @@ describe("ViewportTabHost", () => {
       });
 
       expect(spyMountCounts["viewport-3d"]).toBe(1);
-      expect(spyMountCounts["analysis-plots"]).toBe(1);
+      expect(spyMountCounts["script-editor"]).toBe(1);
       expect(group.getAttribute("data-reversed")).toBe("true");
       const slot0AfterSwap = findElement(
         container,
@@ -553,7 +568,7 @@ describe("ViewportTabHost", () => {
         "slot 1 pane after swap",
       );
       expect(slot0AfterSwap.getAttribute("data-slot-module-id")).toBe(
-        "analysis-plots",
+        "script-editor",
       );
       expect(slot1AfterSwap.getAttribute("data-slot-module-id")).toBe(
         "viewport-3d",
@@ -580,13 +595,13 @@ describe("ViewportTabHost", () => {
     }
   });
 
-  it("closing primary pane in Analysis | 3D promotes 3D into slot 0 without remounting WebGL", async () => {
+  it("closing primary pane in Script | 3D promotes 3D into slot 0 without remounting WebGL", async () => {
     const dom = installSimulationPreparationTestDom();
     const container = dom.document.createElement("div");
     dom.document.body.appendChild(container);
     const root = createRoot(container as unknown as Element);
     const kernel = makeSpyKernel();
-    kernel.layout.setActiveViewportMainModule("analysis-plots");
+    kernel.layout.setActiveViewportMainModule("script-editor");
     kernel.layout.openCenterSplit("beside", "viewport-3d");
 
     try {
@@ -601,7 +616,7 @@ describe("ViewportTabHost", () => {
         await Promise.resolve();
       });
 
-      expect(spyMountCounts["analysis-plots"]).toBe(1);
+      expect(spyMountCounts["script-editor"]).toBe(1);
       expect(spyMountCounts["viewport-3d"]).toBe(1);
 
       const slot0BodyBefore = findElement(
@@ -617,8 +632,8 @@ describe("ViewportTabHost", () => {
       expect(
         findElement(
           slot0BodyBefore,
-          (el) => el.getAttribute("data-spy-surface") === "analysis-plots",
-          "analysis surface in slot 0",
+          (el) => el.getAttribute("data-spy-surface") === "script-editor",
+          "script surface in slot 0",
         ),
       ).toBeTruthy();
       expect(
@@ -629,11 +644,11 @@ describe("ViewportTabHost", () => {
         ),
       ).toBeTruthy();
 
-      // Close primary (Analysis) pane: 3D moves to slot 0 with mountCount === 1.
+      // Close primary (Script) pane: 3D moves to slot 0 with mountCount === 1.
       const closePrimaryBtn = findElement(
         container,
-        (el) => el.getAttribute("aria-label") === "Close Analysis pane",
-        "Close Analysis pane button",
+        (el) => el.getAttribute("aria-label") === "Close Script pane",
+        "Close Script pane button",
       );
       await act(async () => {
         closePrimaryBtn.dispatchEvent(new TestEvent("click", { bubbles: true }));
@@ -666,7 +681,7 @@ describe("ViewportTabHost", () => {
     }
   });
 
-  it("Alt+Click on an inactive center tab opens it directly as split companion without unmounting primary", async () => {
+  it("Alt+Click on an inactive Live center tab opens it directly as split companion without unmounting primary", async () => {
     const dom = installSimulationPreparationTestDom();
     const container = dom.document.createElement("div");
     dom.document.body.appendChild(container);
@@ -692,8 +707,8 @@ describe("ViewportTabHost", () => {
         container,
         (el) =>
           el.getAttribute("role") === "tab" &&
-          el.getAttribute("aria-label") === "3D Viewport",
-        "3D Viewport tab",
+          el.getAttribute("aria-label") === "3D View",
+        "3D View tab",
       );
       const altClickActive = Object.assign(
         new TestEvent("click", { bubbles: true }),
@@ -704,20 +719,20 @@ describe("ViewportTabHost", () => {
       });
       expect(kernel.layout.get().viewportCompanion ?? null).toBeNull();
 
-      // Alt+Click on inactive Analysis tab opens it directly as split companion
-      const analysisTab = findElement(
+      // Alt+Click on inactive Script tab opens it directly as split companion
+      const scriptTab = findElement(
         container,
         (el) =>
           el.getAttribute("role") === "tab" &&
-          el.getAttribute("aria-label") === "Analysis",
-        "Analysis tab",
+          el.getAttribute("aria-label") === "Script",
+        "Script tab",
       );
-      const altClickAnalysis = Object.assign(
+      const altClickScript = Object.assign(
         new TestEvent("click", { bubbles: true }),
         { altKey: true, button: 0 },
       );
       await act(async () => {
-        analysisTab.dispatchEvent(altClickAnalysis);
+        scriptTab.dispatchEvent(altClickScript);
       });
       await act(async () => {
         await Promise.resolve();
@@ -727,7 +742,7 @@ describe("ViewportTabHost", () => {
         "viewport-3d",
       );
       expect(kernel.layout.get().viewportCompanion).toEqual({
-        moduleId: "analysis-plots",
+        moduleId: "script-editor",
         placement: "beside",
       });
       expect(spyMountCounts["viewport-3d"]).toBe(1);
@@ -753,7 +768,7 @@ describe("ViewportTabHost", () => {
     dom.document.body.appendChild(container);
     const root = createRoot(container as unknown as Element);
     const kernel = makeSpyKernel();
-    kernel.layout.openCenterSplit("beside", "analysis-plots");
+    kernel.layout.openCenterSplit("beside", "script-editor");
 
     try {
       await act(async () => {
@@ -768,7 +783,7 @@ describe("ViewportTabHost", () => {
       });
 
       expect(spyMountCounts["viewport-3d"]).toBe(1);
-      expect(spyMountCounts["analysis-plots"]).toBe(1);
+      expect(spyMountCounts["script-editor"]).toBe(1);
 
       const slot0Body = findElement(
         container,
@@ -790,12 +805,12 @@ describe("ViewportTabHost", () => {
       expect(
         findElement(
           slot1Body,
-          (el) => el.getAttribute("data-spy-surface") === "analysis-plots",
-          "Analysis surface initially in slot 1",
+          (el) => el.getAttribute("data-spy-surface") === "script-editor",
+          "Script surface initially in slot 1",
         ),
       ).toBeTruthy();
 
-      // Swap panes: slot 0 receives Analysis, slot 1 receives 3D, zero remounts.
+      // Swap panes: slot 0 receives Script, slot 1 receives 3D, zero remounts.
       await act(async () => {
         kernel.layout.swapViewportSplit();
       });
@@ -817,12 +832,12 @@ describe("ViewportTabHost", () => {
       expect(handle.getAttribute("aria-hidden")).toBeNull();
       expect(handle.getAttribute("disabled")).toBeNull();
       expect(spyMountCounts["viewport-3d"]).toBe(1);
-      expect(spyMountCounts["analysis-plots"]).toBe(1);
+      expect(spyMountCounts["script-editor"]).toBe(1);
       expect(
         findElement(
           slot0Body,
-          (el) => el.getAttribute("data-spy-surface") === "analysis-plots",
-          "Analysis surface swapped into slot 0",
+          (el) => el.getAttribute("data-spy-surface") === "script-editor",
+          "Script surface swapped into slot 0",
         ),
       ).toBeTruthy();
       expect(
@@ -846,7 +861,7 @@ describe("ViewportTabHost", () => {
     dom.document.body.appendChild(container);
     const root = createRoot(container as unknown as Element);
     const kernel = makeSpyKernel();
-    kernel.layout.openCenterSplit("beside", "analysis-plots");
+    kernel.layout.openCenterSplit("beside", "script-editor");
 
     try {
       await act(async () => {
@@ -878,7 +893,7 @@ describe("ViewportTabHost", () => {
       // Keyboard Tab focus inside companion pane updates focusedCenterPane via onFocusCapture.
       const companionFocusTarget = findElement(
         container,
-        (el) => el.getAttribute("data-spy-focus") === "analysis-plots",
+        (el) => el.getAttribute("data-spy-focus") === "script-editor",
         "companion focus target button",
       );
       await act(async () => {

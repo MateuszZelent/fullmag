@@ -9,9 +9,13 @@ import type {
 import {
   buildRunProgressModel,
   estimateRemainingMs,
+  filterRunActivityRows,
   formatRunDuration,
+  isActivityScrolledToTop,
   normalizeRunStepState,
   runStepElapsedMs,
+  serializeRunActivityRows,
+  serializeRunProgressSummary,
 } from "./runProgressModel";
 
 const readyPreparation: SimulationPreparationResource = {
@@ -196,5 +200,44 @@ describe("runProgressModel", () => {
     });
     expect(runStepElapsedMs(model.steps[0], 99_000)).toBe(6_000);
     expect(runStepElapsedMs(model.steps[1], 13_000)).toBe(3_000);
+  });
+
+  it("filters and serializes run activity rows and summarizes run progress", () => {
+    const model = buildRunProgressModel({
+      commandQueue: {
+        ...commands,
+        commands: [{ ...commands.commands[0], error: "CUDA out of memory", status: "failed" }],
+      },
+      currentRun: null,
+      meshBuild: null,
+      preparation: readyPreparation,
+      sessionSolverState: "failed",
+      stageExecution: {
+        ...execution,
+        stages: [
+          execution.stages[0],
+          { ...execution.stages[1], command_id: "run-cmd", status: "failed" },
+        ],
+      },
+    });
+
+    expect(filterRunActivityRows(model.activity, { query: "", tone: "danger" })).toHaveLength(1);
+    expect(filterRunActivityRows(model.activity, { query: "", tone: "warning" })).toHaveLength(1);
+    expect(filterRunActivityRows(model.activity, { query: "", tone: "attention" })).toHaveLength(2);
+    expect(filterRunActivityRows(model.activity, { query: "airbox", tone: "all" })).toHaveLength(1);
+    expect(filterRunActivityRows(model.activity, { query: "cuda", tone: "danger" })).toHaveLength(1);
+
+    const serializedActivity = serializeRunActivityRows(model.activity);
+    expect(serializedActivity).toContain("Airbox padding clipped");
+    expect(serializedActivity).toContain("CUDA out of memory");
+
+    const summary = serializeRunProgressSummary(model, 15_000);
+    expect(summary).toContain("Operations: Failed · run run-1");
+    expect(summary).toContain("Failure: CUDA out of memory");
+    expect(summary).toContain("Initial relax");
+
+    expect(isActivityScrolledToTop({ scrollTop: 0 })).toBe(true);
+    expect(isActivityScrolledToTop({ scrollTop: 4 })).toBe(true);
+    expect(isActivityScrolledToTop({ scrollTop: 18 })).toBe(false);
   });
 });

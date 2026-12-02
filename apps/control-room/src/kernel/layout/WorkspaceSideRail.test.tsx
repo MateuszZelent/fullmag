@@ -163,12 +163,12 @@ describe("WorkspaceSideRail (left)", () => {
       expect(items).toEqual([
         "model",
         "resources",
-        "results",
+        "live-charts",
+        "helper",
+        "script-outline",
         "jobs",
         "diagnostics",
-        "helper",
         "errors",
-        "script-outline",
       ]);
 
       const errorsButton = findElement(

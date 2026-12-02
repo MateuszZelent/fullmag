@@ -1,6 +1,9 @@
 import type { EChartsOption } from "echarts";
 
 import {
+  escapeHtml,
+  formatPhysicsSymbolHtml,
+  logAxisLabelFormatter,
   parseLabelAndUnit,
   sanitizeLabelText,
   scaledAxisLabelFormatter,
@@ -15,9 +18,12 @@ import {
 } from "./chartScalePolicy";
 import {
   DEFAULT_CHART_TOKENS,
+  rgbaWithAlpha,
+  type ChartColorName,
   type FullmagChartTokens,
 } from "./fullmagChartTokens";
 import type { ChartScientificTrust } from "./chartScientificTrust";
+import { resolveStageLabelForX } from "./chartAxisInteraction";
 import {
   interpolateHybridizationColor,
   meanHybridizationIndex,
@@ -25,6 +31,52 @@ import {
 } from "@/shared/domain/analysis/hybridizationColorScale";
 
 const MAX_TOTAL_INTERACTIVE_LINE_POINTS = 5_000;
+
+export type ChartYScaleMode = "linear" | "log";
+export type ChartAxisSlot = 0 | 1;
+
+export interface ChartAxisDomain {
+  min?: number | null;
+  max?: number | null;
+}
+
+export interface ChartStageMarker {
+  /** Stage start X coordinate in canonical SI units (or step index matching xAxis). */
+  x: number;
+  /** Quiet top label for the vertical dashed boundary hairline. */
+  label: string;
+  /** Optional stage end X coordinate so tooltips can display the active stage label. */
+  xEnd?: number;
+  /** Optional fuller stage name for tooltip header (falls back to `label`). */
+  stageName?: string;
+}
+
+export interface ChartDeltaCursors {
+  /** Cursor A position in canonical X units. */
+  a: number;
+  /** Cursor B position in canonical X units. */
+  b: number;
+  /** Whether A/B cursors & shaded measurement span are visible. */
+  enabled: boolean;
+}
+
+export interface ChartPointSelectionPayload {
+  xSI: number;
+  ySI: number;
+  unit: string;
+  xUnit: string;
+  seriesId: string;
+  seriesLabel: string;
+  pointIndex: number;
+  rowIndex: number;
+  stageLabel?: string | null;
+}
+
+export interface ChartAxisRangeChangePayload {
+  axis: "x" | "y1" | "y2";
+  min: number;
+  max: number;
+}
 
 export type ChartRenderStatus =
   | "loading"
@@ -65,6 +117,12 @@ export interface ChartRenderResultSelectionRef {
 export interface ChartRenderSeries {
   /** Stable palette slot supplied by the model builder when visibility is filtered. */
   colorIndex?: number;
+  /** Explicit Catppuccin token name (e.g. "blue", "teal", "green", "peach", "mauve"). */
+  colorToken?: ChartColorName;
+  /** Emphasized primary trace (renders at 2.0px instead of 1.8px). */
+  emphasized?: boolean;
+  /** Optional physics symbol label (e.g. "⟨m_z⟩", "E_tot", "τ_max") for rich tooltip. */
+  symbolLabel?: string;
   id: string;
   kind: "line" | "scatter";
   label: string;
@@ -73,6 +131,14 @@ export interface ChartRenderSeries {
   selectable?: boolean;
   unit: string;
   yAxis: number;
+}
+
+export interface ChartRenderYAxis {
+  label: string;
+  unit: string;
+  scale?: ChartYScaleMode;
+  domain?: ChartAxisDomain | null;
+  tag?: string;
 }
 
 export interface ChartRenderModel {
@@ -108,8 +174,28 @@ export interface ChartRenderModel {
   series: readonly ChartRenderSeries[];
   status: ChartRenderStatus;
   statusMessage?: string;
-  xAxis: { label: string; unit: string };
-  yAxes: readonly { label: string; unit: string }[];
+  xAxis: { label: string; unit: string; domain?: ChartAxisDomain | null };
+  yAxes: readonly ChartRenderYAxis[];
+  /** Global Y1 scale mode (`"linear" | "log"`); per-axis `yAxes[i].scale` overrides when set. */
+  yScale?: ChartYScaleMode;
+  /** Enable Twin Y1 | Y2 visual indicators on axes and tooltip. */
+  twinY?: boolean;
+  /** Explicit X axis numeric bounds (in canonical X units). */
+  xDomain?: ChartAxisDomain | null;
+  /** Explicit left Y1 axis numeric bounds (in canonical Y1 units). */
+  y1Domain?: ChartAxisDomain | null;
+  /** Explicit right Y2 axis numeric bounds (in canonical Y2 units). */
+  y2Domain?: ChartAxisDomain | null;
+  /** Vertical dashed stage boundary hairlines (ZERO colored background stage tint boxes). */
+  stageMarkers?: readonly ChartStageMarker[];
+  /** Synchronized A/B delta measurement cursors. */
+  deltaCursors?: ChartDeltaCursors | null;
+  /** Hovered legend series ID to isolate cleanly (dims sibling traces to 0.2 opacity, ZERO glow). */
+  highlightedSeriesId?: string | null;
+  /** Subtle top-to-bottom area gradient fill ONLY when exactly 1 line series is rendered (default: true). */
+  singleSeriesAreaFill?: boolean;
+  /** Hide X-axis tick labels (useful for stacked synchronized panes). */
+  hideXLabels?: boolean;
 }
 
 export type ChartResultExportContext = Pick<
@@ -140,10 +226,19 @@ interface ChartRendererDispatchOptions {
 }
 
 export interface ChartRendererInstance {
+  convertFromPixel?(
+    finder: string | { seriesIndex?: number; gridIndex?: number; xAxisIndex?: number; yAxisIndex?: number },
+    value: number | number[],
+  ): number | number[];
+  convertToPixel?(
+    finder: string | { seriesIndex?: number; gridIndex?: number; xAxisIndex?: number; yAxisIndex?: number },
+    value: number | number[],
+  ): number | number[];
   dispatchAction?(action: ChartRendererDispatchAction, options?: ChartRendererDispatchOptions): void;
   dispose(): void;
   getDataURL(options?: { pixelRatio?: number; type?: string }): string;
   getOption?(): unknown;
+  group?: string;
   off?(name: ChartRendererEventName, listener: (event: unknown) => void): void;
   on?(name: ChartRendererEventName, listener: (event: unknown) => void): void;
   resize(): void;
@@ -232,7 +327,7 @@ export function createChartRendererOwner(
       if (!disposed && chart)
         chart.setOption(chartRenderModelToEChartsOption(model, tokens), {
           notMerge: false,
-          replaceMerge: ["series"],
+          replaceMerge: ["series", "yAxis"],
         });
     },
   };
@@ -373,27 +468,88 @@ function* iterateXValues(series: readonly ChartRenderSeries[]): Iterable<number>
 function chartSeriesColor(
   series: ChartRenderSeries,
   visibleIndex: number,
-  palette: readonly string[],
+  tokens: FullmagChartTokens,
 ): string | undefined {
+  if (series.colorToken && tokens.chartColors?.[series.colorToken]) {
+    return tokens.chartColors[series.colorToken];
+  }
+  const palette = tokens.palette;
   if (palette.length === 0) return undefined;
-  const explicitIndex = Number.isInteger(series.colorIndex) && series.colorIndex! >= 0
-    ? series.colorIndex!
-    : null;
-  const index = explicitIndex ?? visibleIndex;
-  return palette[index % palette.length];
+  const explicitIndex =
+    Number.isInteger(series.colorIndex) && series.colorIndex! >= 0
+      ? series.colorIndex!
+      : null;
+  if (explicitIndex !== null) {
+    return palette[explicitIndex % palette.length];
+  }
+  const defaultPalette =
+    tokens.shadcnPalette && tokens.shadcnPalette.length > 0 && tokens.palette === DEFAULT_CHART_TOKENS.palette
+      ? tokens.shadcnPalette
+      : palette;
+  return defaultPalette[visibleIndex % defaultPalette.length];
+}
+
+function resolveAxisScaleMode(
+  model: ChartRenderModel,
+  axisIndex: number,
+): ChartYScaleMode {
+  const axisScaleMode = model.yAxes[axisIndex]?.scale;
+  if (axisScaleMode === "log" || axisScaleMode === "linear") return axisScaleMode;
+  if (axisIndex === 0 && (model.yScale === "log" || model.yScale === "linear")) {
+    return model.yScale;
+  }
+  return "linear";
+}
+
+function resolveDomainBound(
+  value: number | null | undefined,
+  isLog: boolean,
+): number | undefined {
+  if (value === null || value === undefined || !Number.isFinite(value)) return undefined;
+  if (isLog && value <= 0) return undefined;
+  return value;
+}
+
+function computeAxisRangesForDecorations(
+  model: ChartRenderModel,
+): { xMin: number | null; xMax: number | null; y1Min: number | null; y1Max: number | null } {
+  let xMin = Number.POSITIVE_INFINITY;
+  let xMax = Number.NEGATIVE_INFINITY;
+  let y1Min = Number.POSITIVE_INFINITY;
+  let y1Max = Number.NEGATIVE_INFINITY;
+  for (const entry of model.series) {
+    for (const point of entry.points) {
+      if (Number.isFinite(point.x)) {
+        if (point.x < xMin) xMin = point.x;
+        if (point.x > xMax) xMax = point.x;
+      }
+      if (entry.yAxis === 0 && Number.isFinite(point.y)) {
+        if (point.y < y1Min) y1Min = point.y;
+        if (point.y > y1Max) y1Max = point.y;
+      }
+    }
+  }
+  return {
+    xMin: Number.isFinite(xMin) ? xMin : null,
+    xMax: Number.isFinite(xMax) ? xMax : null,
+    y1Min: Number.isFinite(y1Min) ? y1Min : null,
+    y1Max: Number.isFinite(y1Max) ? y1Max : null,
+  };
 }
 
 /**
- * Converts a neutral ChartRenderModel to ECharts options.
+ * Converts a neutral ChartRenderModel to pure shadcn/ui Catppuccin ECharts options.
  *
  * Key invariants:
- * - `animation: false` for data updates; `animationDuration: 300` for series show/hide.
+ * - `animation: false` for all live/scientific updates (zero re-animation jitter).
  * - `sampling` is NEVER set; data is already server-decimated (minmax_lttb).
- * - The external Fullmag legend is the single series-visibility owner.
- * - Tooltip formatter is plain-text only; no raw HTML from series names.
- * - Series colors honor explicit model slots, so external legend filtering cannot renumber them.
- * - Axis labels use auto-scaling: SI prefix is extracted from data range and moved
- *   to the axis name. Tick labels become clean numbers (1, 2, 3 ns, not 1e-9, 2e-9).
+ * - ZERO `shadowBlur` / `shadowColor` neon glow on curves.
+ * - Horizontal-only dashed gridlines (`[3, 3]`), `axisLine: { show: false }`, `axisTick: { show: false }`.
+ * - Crisp `y = 0` solid reference line when zero lies inside a linear Y1 range.
+ * - Pure crisp lines (`width: 1.8`, no `areaStyle`) for multi-series charts; subtle
+ *   top-to-bottom linear gradient `areaStyle` (`0.16 -> 0`) ONLY for single-series line charts.
+ * - Rich HTML-escaped shadcn `<ChartTooltipContent>` tooltip with `8×8px rounded-[2px]`
+ *   color squares, STIX physics symbols, tabular numerals, and active stage label.
  * - Canvas receives resolved token values, never CSS variable strings.
  */
 export function chartRenderModelToEChartsOption(
@@ -403,9 +559,15 @@ export function chartRenderModelToEChartsOption(
   const resolvedTokens = tokens ?? DEFAULT_CHART_TOKENS;
   const palette = resolvedTokens.palette;
 
-  // Compute Y-axis count from series
-  const yAxisCount = chartYAxisCount(model.series);
-  const yAxes = model.yAxes.length > 0 ? model.yAxes : [{ label: "", unit: "" }];
+  // Compute Y-axis count from series & explicit yAxes
+  const yAxisCount = Math.max(chartYAxisCount(model.series), model.twinY ? 2 : 1);
+  const yAxes: readonly ChartRenderYAxis[] =
+    model.yAxes.length > 0 ? model.yAxes : [{ label: "", unit: "" }];
+  const normalizedYAxes: ChartRenderYAxis[] = Array.from({ length: yAxisCount }, (_, idx) => {
+    const existing = yAxes[idx];
+    return existing ?? { label: "", unit: "" };
+  });
+
   const selectableLinePointCount = model.series.reduce(
     (count, series) =>
       count + (series.kind === "line" && series.selectable !== false
@@ -418,17 +580,170 @@ export function chartRenderModelToEChartsOption(
 
   // Auto-scale axes
   const xScale = computeXScale(model);
-  const yScales = computeYScales(model, yAxes);
-  const seriesNames = new Map(
-    model.series.map((series) => [seriesDisplayName(series, yScales), series]),
-  );
+  const yScales = computeYScales(model, normalizedYAxes);
+  const hybridizationStops: HybridizationColorStops | null =
+    palette.length >= 6
+      ? {
+          magnon: palette[0]!,
+          polaron: palette[4]!,
+          phonon: palette[5]!,
+        }
+      : null;
+  const seriesByDisplayName = new Map<string, { series: ChartRenderSeries; color: string }>();
+  const seriesColors: string[] = [];
+  const seriesHybridization: boolean[] = [];
+  model.series.forEach((series, visibleIndex) => {
+    const seriesMeanChiPh = hybridizationStops
+      ? meanHybridizationIndex(
+          series.points.map((point) => point.modeHybridizationIndex),
+        )
+      : null;
+    const hasHybridizationColoring =
+      hybridizationStops !== null && seriesMeanChiPh !== null;
+    const color = hasHybridizationColoring
+      ? interpolateHybridizationColor(seriesMeanChiPh, hybridizationStops)
+      : (chartSeriesColor(series, visibleIndex, resolvedTokens) ?? resolvedTokens.accent);
+    seriesColors.push(color);
+    seriesHybridization.push(hasHybridizationColoring);
+    seriesByDisplayName.set(seriesDisplayName(series, yScales), { series, color });
+  });
 
   const textMuted = resolvedTokens.textMuted;
+  const textSecondary = resolvedTokens.textSecondary;
   const textPrimary = resolvedTokens.textPrimary;
+  const textInverse = resolvedTokens.textInverse;
   const fontFamily = resolvedTokens.fontFamily;
+  const fontMono = resolvedTokens.fontMono;
+  const fontSymbol = resolvedTokens.fontSymbol;
   const borderStrong = resolvedTokens.borderStrong;
   const borderSubtle = resolvedTokens.borderSubtle;
-  const bgSurface = resolvedTokens.bgSurface;
+  const bgPopover = resolvedTokens.bgPopover;
+  const bgField = resolvedTokens.bgField;
+  const y2AccentColor = resolvedTokens.chartColors?.peach ?? resolvedTokens.accent;
+  const studyHue = resolvedTokens.studyHue;
+  const warningHue = resolvedTokens.warningHue;
+  const isLightTheme = resolvedTokens.theme === "light";
+
+  const hasTwinY = Boolean(model.twinY) || yAxisCount > 1;
+  const ranges = computeAxisRangesForDecorations(model);
+  const y1ScaleMode = resolveAxisScaleMode(model, 0);
+  const effectiveY1Min = model.y1Domain?.min ?? normalizedYAxes[0]?.domain?.min ?? ranges.y1Min;
+  const effectiveY1Max = model.y1Domain?.max ?? normalizedYAxes[0]?.domain?.max ?? ranges.y1Max;
+
+  // Build shared markLine decorations (crisp y=0 line, stage boundary hairlines, A/B delta cursors)
+  const markLineData: Array<Record<string, unknown>> = [];
+  if (
+    y1ScaleMode === "linear" &&
+    effectiveY1Min !== null &&
+    effectiveY1Max !== null &&
+    effectiveY1Min < 0 &&
+    effectiveY1Max > 0
+  ) {
+    markLineData.push({
+      yAxis: 0,
+      silent: true,
+      lineStyle: { color: borderStrong, width: 1, type: "solid" },
+      label: { show: false },
+    });
+  }
+
+  if (model.stageMarkers && model.stageMarkers.length > 0) {
+    const hasNonDegenerateXSpan =
+      ranges.xMin !== null && ranges.xMax !== null && ranges.xMax > ranges.xMin;
+    for (const marker of model.stageMarkers) {
+      if (!Number.isFinite(marker.x)) continue;
+      // Skip stage boundary sitting flush on the left axis edge when multi-stage span exists
+      if (hasNonDegenerateXSpan && ranges.xMin !== null && marker.x <= ranges.xMin) {
+        continue;
+      }
+      markLineData.push({
+        xAxis: marker.x,
+        silent: true,
+        lineStyle: { color: borderStrong, width: 1, type: [3, 3] },
+        label: {
+          show: Boolean(marker.label),
+          formatter: sanitizeLabelText(marker.label),
+          position: "insideEndTop",
+          color: textMuted,
+          fontFamily,
+          fontSize: 9.5,
+          fontWeight: 500,
+          distance: [4, 2],
+        },
+      });
+    }
+  }
+
+  let deltaMarkArea: Record<string, unknown> | undefined;
+  if (
+    model.deltaCursors?.enabled &&
+    Number.isFinite(model.deltaCursors.a) &&
+    Number.isFinite(model.deltaCursors.b)
+  ) {
+    const cursorA = model.deltaCursors.a;
+    const cursorB = model.deltaCursors.b;
+    markLineData.push(
+      {
+        xAxis: cursorA,
+        silent: true,
+        lineStyle: { color: studyHue, width: 1.5, type: [5, 3] },
+        label: {
+          show: true,
+          formatter: "A",
+          position: "insideEndTop",
+          backgroundColor: studyHue,
+          color: textInverse,
+          borderRadius: 4,
+          padding: [2, 5],
+          fontFamily,
+          fontSize: 9.5,
+          fontWeight: 700,
+        },
+      },
+      {
+        xAxis: cursorB,
+        silent: true,
+        lineStyle: { color: warningHue, width: 1.5, type: [5, 3] },
+        label: {
+          show: true,
+          formatter: "B",
+          position: "insideEndTop",
+          backgroundColor: warningHue,
+          color: textInverse,
+          borderRadius: 4,
+          padding: [2, 5],
+          fontFamily,
+          fontSize: 9.5,
+          fontWeight: 700,
+        },
+      },
+    );
+    deltaMarkArea = {
+      silent: true,
+      animation: false,
+      itemStyle: {
+        color: rgbaWithAlpha(studyHue, 0.08),
+      },
+      data: [
+        [
+          { xAxis: Math.min(cursorA, cursorB) },
+          { xAxis: Math.max(cursorA, cursorB) },
+        ],
+      ],
+    };
+  }
+
+  const highlightedId = model.highlightedSeriesId ?? null;
+  const chartHasHighlight =
+    highlightedId !== null && model.series.some((entry) => entry.id === highlightedId);
+  const isSingleLineChart =
+    model.series.length === 1 &&
+    model.series[0]?.kind === "line" &&
+    model.singleSeriesAreaFill !== false;
+
+  const xDomain = model.xDomain ?? model.xAxis.domain;
+  const xMinBound = resolveDomainBound(xDomain?.min, false);
+  const xMaxBound = resolveDomainBound(xDomain?.max, false);
 
   return {
     // Live data: no animation on updates. Series hide/show done by filtering series array externally.
@@ -447,98 +762,124 @@ export function chartRenderModelToEChartsOption(
     ],
 
     grid: {
-      bottom: 48,
+      bottom: model.hideXLabels ? 12 : 42,
       containLabel: true,
-      left: 8,
-      right: yAxisCount > 1 ? 60 : 20,
-      top: 32,
+      left: 10,
+      right: hasTwinY ? (yAxisCount > 2 ? 60 + (yAxisCount - 2) * 56 : 56) : 16,
+      top: hasTwinY ? 28 : 24,
     },
 
-    // External ChartLegend component is the single source of truth for series
-    // visibility — it filters the series array before passing to ECharts.
-    // ECharts built-in legend is DISABLED to prevent independent toggling.
+    // External ChartLegend component is the single source of truth for series visibility.
     legend: { show: false },
 
     series: model.series.map((series, visibleIndex) => {
-      const hybridizationStops: HybridizationColorStops | null =
-        palette.length >= 6
-          ? {
-              magnon: palette[0]!,
-              polaron: palette[4]!,
-              phonon: palette[5]!,
-            }
-          : null;
-      const seriesMeanChiPh = hybridizationStops
-        ? meanHybridizationIndex(
-            series.points.map((point) => point.modeHybridizationIndex),
-          )
-        : null;
-      const hasHybridizationColoring =
-        hybridizationStops !== null && seriesMeanChiPh !== null;
-      const color =
-        hasHybridizationColoring
-          ? interpolateHybridizationColor(seriesMeanChiPh, hybridizationStops)
-          : chartSeriesColor(series, visibleIndex, palette);
+      const hasHybridizationColoring = seriesHybridization[visibleIndex] ?? false;
+      const color = seriesColors[visibleIndex];
+      const axisScaleMode = resolveAxisScaleMode(model, series.yAxis);
+      const isLogSeries = axisScaleMode === "log";
+      const isHighlighted = chartHasHighlight && series.id === highlightedId;
+      const isDimmed = chartHasHighlight && !isHighlighted;
       const linePointHitTargets =
         series.kind === "line" &&
         series.selectable !== false &&
         linePointTargetsWithinBudget;
+
+      const dataPoints: Array<
+        | [number, number | null, number | null]
+        | {
+            value: [number, number | null, number | null, number];
+            itemStyle: { color: string };
+          }
+      > = [];
+      for (const point of series.points) {
+        if (series.kind === "line" && point.breakBefore) {
+          dataPoints.push([point.x, null, null]);
+        }
+        const safeY =
+          !Number.isFinite(point.y) || (isLogSeries && point.y <= 0)
+            ? null
+            : point.y;
+        const safeRowIndex = safeY === null ? null : point.rowIndex;
+        if (
+          hasHybridizationColoring &&
+          hybridizationStops &&
+          point.modeHybridizationIndex != null &&
+          Number.isFinite(point.modeHybridizationIndex)
+        ) {
+          const pointColor = interpolateHybridizationColor(
+            point.modeHybridizationIndex,
+            hybridizationStops,
+          );
+          dataPoints.push({
+            value: [point.x, safeY, safeRowIndex, point.modeHybridizationIndex],
+            itemStyle: { color: pointColor },
+          });
+        } else {
+          dataPoints.push([point.x, safeY, safeRowIndex]);
+        }
+      }
+
+      const lineWidth = isHighlighted ? 2.25 : series.emphasized ? 2.0 : 1.8;
+      const lineStyle = isDimmed
+        ? { color, width: lineWidth, opacity: 0.2 }
+        : { color, width: lineWidth };
+
+      const areaStyle =
+        isSingleLineChart && !isDimmed && color
+          ? {
+              color: {
+                type: "linear" as const,
+                x: 0,
+                y: 0,
+                x2: 0,
+                y2: 1,
+                colorStops: [
+                  { offset: 0, color: rgbaWithAlpha(color, isLightTheme ? 0.14 : 0.16) },
+                  { offset: 1, color: rgbaWithAlpha(color, 0) },
+                ],
+              },
+            }
+          : undefined;
+
+      const attachDecorations = visibleIndex === 0;
+
       return {
         // NOTE: No `sampling` property — data is already server-decimated.
         connectNulls: false,
-        data: series.points.flatMap((point) => {
-          const breakEntries =
-            series.kind === "line" && point.breakBefore
-              ? [[point.x, null, null]]
-              : [];
-          if (
-            hasHybridizationColoring &&
-            point.modeHybridizationIndex != null &&
-            Number.isFinite(point.modeHybridizationIndex)
-          ) {
-            const pointColor = interpolateHybridizationColor(
-              point.modeHybridizationIndex,
-              hybridizationStops,
-            );
-            return [
-              ...breakEntries,
-              {
-                value: [
-                  point.x,
-                  point.y,
-                  point.rowIndex,
-                  point.modeHybridizationIndex,
-                ],
-                itemStyle: { color: pointColor },
-              },
-            ];
-          }
-          return [...breakEntries, [point.x, point.y, point.rowIndex]];
-        }),
+        data: dataPoints,
         emphasis: {
           itemStyle: linePointHitTargets && color ? { color } : undefined,
-          lineStyle: { color, width: 3 },
+          lineStyle: { color, width: 2.4 },
           scale: false,
         },
         // `showSymbol: false` removes LineView's per-datum event targets. Keep
         // bounded lines point-selectable with transparent (but hit-testable)
         // fills; opacity zero is culled by ZRender and cannot receive clicks.
-        itemStyle:
-          hasHybridizationColoring
-            ? color
-              ? { color }
-              : undefined
-            : linePointHitTargets
-              ? { color: "transparent" }
-              : color
-                ? { color }
-                : undefined,
-        lineStyle: { color, width: 1.5 },
+        itemStyle: hasHybridizationColoring
+          ? color
+            ? { color, ...(isDimmed ? { opacity: 0.2 } : {}) }
+            : undefined
+          : linePointHitTargets
+            ? { color: "transparent" }
+            : color
+              ? { color, ...(isDimmed ? { opacity: 0.2 } : {}) }
+              : undefined,
+        lineStyle,
+        ...(areaStyle ? { areaStyle } : {}),
+        ...(attachDecorations && markLineData.length > 0
+          ? {
+              markLine: {
+                silent: true,
+                animation: false,
+                symbol: ["none", "none"],
+                data: markLineData,
+              },
+            }
+          : {}),
+        ...(attachDecorations && deltaMarkArea ? { markArea: deltaMarkArea } : {}),
         id: series.id,
         name: seriesDisplayName(series, yScales),
         progressive: 0,
-        // Selectable line points share one chart-wide 5,000-point budget.
-        // Transparent circles provide dataIndex click targets without visible markers.
         silent: series.selectable === false,
         showSymbol:
           series.kind === "scatter" ||
@@ -554,14 +895,24 @@ export function chartRenderModelToEChartsOption(
         type: series.kind,
         yAxisIndex: series.yAxis,
       };
-    }),
+    }) as EChartsOption["series"],
 
     tooltip: {
       className: "fm-chart-tooltip",
-      backgroundColor: bgSurface,
-      borderColor: borderStrong,
+      backgroundColor: bgPopover,
+      borderColor: borderSubtle,
       borderWidth: 1,
-      // Plain-text formatter with auto-scaled values
+      extraCssText:
+        "border-radius: 10px; box-shadow: 0 4px 14px -2px rgba(0, 0, 0, 0.22); backdrop-filter: blur(16px); min-width: 184px; font-variant-numeric: tabular-nums;",
+      axisPointer: {
+        type: "line",
+        lineStyle: {
+          color: rgbaWithAlpha(textPrimary, 0.42),
+          width: 1,
+          type: "solid",
+        },
+      },
+      // Rich HTML-escaped shadcn <ChartTooltipContent> formatter
       formatter: (params: unknown) => {
         if (!Array.isArray(params) || params.length === 0) return "";
         const first = params[0] as { axisValue?: unknown; data?: unknown[] };
@@ -569,22 +920,37 @@ export function chartRenderModelToEChartsOption(
         const xVal = rawXVal !== null
           ? xScale.formatValue(rawXVal)
           : sanitizeLabelText(String(first.axisValue ?? ""));
-        const lines: string[] = [
-          `${sanitizeLabelText(model.xAxis.label || "x")}: ${xVal}`,
-        ];
+        const xBaseLabel = parseLabelAndUnit(model.xAxis.label || "x", model.xAxis.unit).baseLabel || "x";
+        const activeStage = rawXVal !== null
+          ? resolveStageLabelForX(rawXVal, model.stageMarkers)
+          : null;
+
+        const headerHtml =
+          `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding-bottom:5px;margin-bottom:5px;border-bottom:1px solid ${escapeHtml(borderSubtle)};font-weight:600;color:${escapeHtml(textPrimary)};">` +
+          `<span>${escapeHtml(sanitizeLabelText(xBaseLabel))}: ${escapeHtml(xVal)}</span>` +
+          (activeStage
+            ? `<span style="color:${escapeHtml(textMuted)};font-weight:500;font-size:10.5px;">${escapeHtml(sanitizeLabelText(activeStage))}</span>`
+            : "") +
+          `</div>`;
+
+        const rowsHtml: string[] = [];
         for (const p of params as Array<{
+          color?: unknown;
           seriesName?: string;
           value?: unknown[];
         }>) {
-          const rawYVal = Array.isArray(p.value) && typeof p.value[1] === "number" ? p.value[1] : null;
-          const seriesMatch = seriesNames.get(p.seriesName ?? "");
-          const axisIndex = seriesMatch?.yAxis ?? 0;
+          const rawYVal =
+            Array.isArray(p.value) && typeof p.value[1] === "number"
+              ? p.value[1]
+              : null;
+          const match = seriesByDisplayName.get(p.seriesName ?? "");
+          const axisIndex = match?.series.yAxis ?? 0;
           const yScale = yScales[axisIndex] ?? createChartDisplayTransform("", null);
           const yVal = rawYVal !== null
             ? yScale.formatValue(rawYVal)
             : Array.isArray(p.value)
-            ? String(p.value[1] ?? "—")
-            : "—";
+              ? sanitizeLabelText(String(p.value[1] ?? "—"))
+              : "—";
           const rawChiPh =
             Array.isArray(p.value) &&
             typeof p.value[3] === "number" &&
@@ -592,25 +958,44 @@ export function chartRenderModelToEChartsOption(
               ? p.value[3]
               : null;
           const chiSuffix = rawChiPh !== null ? ` (χ_ph = ${rawChiPh.toFixed(3)})` : "";
-          lines.push(`  ${sanitizeLabelText(p.seriesName ?? "")}: ${yVal}${chiSuffix}`);
+          const swatchColor =
+            rawChiPh !== null && typeof p.color === "string" && p.color !== "transparent"
+              ? p.color
+              : (match?.color ??
+                (typeof p.color === "string" && p.color !== "transparent" ? p.color : resolvedTokens.accent));
+          const rawLabel = match?.series.symbolLabel ?? match?.series.label ?? p.seriesName ?? "";
+          const formattedLabelHtml = formatPhysicsSymbolHtml(rawLabel);
+          const axisTagHtml = hasTwinY
+            ? `<span style="font-family:${escapeHtml(fontMono)};font-size:9px;font-weight:600;padding:0 4px;border-radius:4px;line-height:14px;background:${escapeHtml(axisIndex === 1 ? rgbaWithAlpha(y2AccentColor, 0.14) : bgField)};color:${escapeHtml(axisIndex === 1 ? y2AccentColor : textMuted)};border:1px solid ${escapeHtml(axisIndex === 1 ? rgbaWithAlpha(y2AccentColor, 0.32) : borderSubtle)};">Y${axisIndex + 1}</span>`
+            : "";
+
+          rowsHtml.push(
+            `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:1.5px 0;">` +
+              `<span style="display:inline-flex;align-items:center;gap:6px;color:${escapeHtml(textSecondary)};">` +
+                `<span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${escapeHtml(swatchColor)};flex:none;"></span>` +
+                `<span style="font-family:${escapeHtml(fontSymbol)};font-style:italic;font-size:12px;">${formattedLabelHtml}</span>` +
+                axisTagHtml +
+              `</span>` +
+              `<strong style="font-weight:600;color:${escapeHtml(textPrimary)};font-family:${escapeHtml(fontMono)};font-size:11px;font-variant-numeric:tabular-nums;">${escapeHtml(`${yVal}${chiSuffix}`)}</strong>` +
+            `</div>`,
+          );
         }
-        // Row identity stays in the series data for selection; it is an
-        // internal key, not a value users read in the tooltip. The HTML
-        // tooltip collapses "\n"; label text is already tag-stripped.
-        return lines.join("<br/>");
+
+        return `${headerHtml}${rowsHtml.join("")}`;
       },
-      padding: [6, 10],
+      padding: [8, 10],
       textStyle: {
         color: textPrimary,
         fontFamily,
-        fontSize: 11,
+        fontSize: 11.5,
       },
       trigger: "axis",
     },
 
-    // ── X Axis — auto-scaled ─────────────────────────────────────────────────
+    // ── X Axis — auto-scaled, horizontal-only grid (vertical={false}) ────────
     xAxis: {
       axisLabel: {
+        show: !model.hideXLabels,
         color: textMuted,
         fontFamily,
         fontSize: 10,
@@ -618,60 +1003,105 @@ export function chartRenderModelToEChartsOption(
         hideOverlap: true,
         margin: 8,
       },
-      axisLine: {
-        lineStyle: { color: borderStrong },
-        show: true,
-      },
+      axisLine: { show: false },
       axisTick: { show: false },
-      name: chartAxisName(
-        parseLabelAndUnit(model.xAxis.label, model.xAxis.unit).baseLabel,
-        xScale,
-      ),
-      nameGap: 26,
+      ...(xMinBound !== undefined ? { min: xMinBound } : {}),
+      ...(xMaxBound !== undefined ? { max: xMaxBound } : {}),
+      name: model.hideXLabels
+        ? ""
+        : chartAxisName(
+            parseLabelAndUnit(model.xAxis.label, model.xAxis.unit).baseLabel,
+            xScale,
+          ),
+      nameGap: 24,
       nameLocation: "middle",
       nameTextStyle: {
-        color: textPrimary,
+        color: textMuted,
         fontFamily,
-        fontSize: 11,
-        fontWeight: "bold",
+        fontSize: 10.5,
+        fontWeight: 500,
       },
       splitLine: { show: false },
       type: "value",
     },
 
-    // ── Y Axes — auto-scaled per axis ────────────────────────────────────────
-    yAxis: yAxes.slice(0, yAxisCount).map((axis, index) => {
+    // ── Y Axes — Linear or Log, Twin Y1 | Y2, horizontal dashed gridlines ────
+    yAxis: normalizedYAxes.map((axis, index) => {
       const yScale = yScales[index] ?? createChartDisplayTransform(axis.unit, null);
-      return {
+      const scaleMode = resolveAxisScaleMode(model, index);
+      const isLog = scaleMode === "log";
+      const domain =
+        index === 0
+          ? (model.y1Domain ?? axis.domain)
+          : index === 1
+            ? (model.y2Domain ?? axis.domain)
+            : axis.domain;
+      const minBound = resolveDomainBound(domain?.min, isLog);
+      const maxBound = resolveDomainBound(domain?.max, isLog);
+      const baseAxisName = chartAxisName(
+        parseLabelAndUnit(axis.label, axis.unit).baseLabel,
+        yScale,
+      );
+      const explicitTag = axis.tag ?? (model.twinY ? `Y${index + 1}` : undefined);
+      const formattedAxisName = explicitTag
+        ? baseAxisName
+          ? index === 0
+            ? `{tag|${explicitTag}}  ${baseAxisName}`
+            : `${baseAxisName}  {tag|${explicitTag}}`
+          : `{tag|${explicitTag}}`
+        : baseAxisName;
+
+      const commonYAxis = {
         axisLabel: {
           color: textMuted,
           fontFamily,
           fontSize: 10,
-          formatter: scaledAxisLabelFormatter(axisScale(yScale), 4),
-          margin: 4,
+          formatter: isLog
+            ? logAxisLabelFormatter(axisScale(yScale))
+            : scaledAxisLabelFormatter(axisScale(yScale), 4),
+          margin: 6,
         },
         axisLine: { show: false },
         axisTick: { show: false },
-        name: chartAxisName(parseLabelAndUnit(axis.label, axis.unit).baseLabel, yScale),
+        ...(minBound !== undefined ? { min: minBound } : {}),
+        ...(maxBound !== undefined ? { max: maxBound } : {}),
+        name: formattedAxisName,
         nameGap: 8,
-        nameLocation: "end",
+        nameLocation: "end" as const,
         nameTextStyle: {
-          align: index === 0 ? "left" : "right",
-          color: textPrimary,
+          align: index === 0 ? ("left" as const) : ("right" as const),
+          color: textMuted,
           fontFamily,
-          fontSize: 11,
-          fontWeight: "bold",
+          fontSize: 10.5,
+          fontWeight: 500,
+          ...(explicitTag
+            ? {
+                rich: {
+                  tag: {
+                    color: index === 1 ? y2AccentColor : textMuted,
+                    fontFamily: fontMono,
+                    fontSize: 9,
+                    fontWeight: 600,
+                  },
+                },
+              }
+            : {}),
         },
-        position: index === 0 ? "left" : "right",
+        position: index === 0 ? ("left" as const) : ("right" as const),
+        ...(index >= 2 ? { offset: (index - 1) * 56 } : {}),
         splitLine: {
           lineStyle: {
             color: borderSubtle,
-            type: index === 0 ? "solid" : "dashed",
+            type: [3, 3] as [number, number],
+            width: 1,
           },
-          show: true,
+          show: index === 0,
         },
-        type: "value",
       };
+
+      return isLog
+        ? { ...commonYAxis, logBase: 10, type: "log" as const }
+        : { ...commonYAxis, type: "value" as const };
     }),
   };
 }

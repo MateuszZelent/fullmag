@@ -1,6 +1,7 @@
 import { requestThemeToggle } from "@/design/theme/themeEvents";
 
 import { homeView } from "./homeView";
+import { canPairAsViewportCompanion } from "./ViewportTabHost.model";
 import {
   getWorkspaceFullscreen,
   toggleWorkspaceFullscreen,
@@ -147,7 +148,7 @@ function resolveSplitOpenPlan(
   const active = ctx.layout.get().activeViewportMainModuleId;
   if (companionModuleId !== undefined) {
     if (
-      companionModuleId === active ||
+      !canPairAsViewportCompanion(active, companionModuleId) ||
       !registeredModuleIds.includes(companionModuleId)
     ) {
       return {
@@ -162,7 +163,9 @@ function resolveSplitOpenPlan(
     };
   }
 
-  const hasDistinctPartner = registeredModuleIds.some((id) => id !== active);
+  const hasDistinctPartner = registeredModuleIds.some((id) =>
+    canPairAsViewportCompanion(active, id),
+  );
   if (!hasDistinctPartner) {
     return {
       ok: false,

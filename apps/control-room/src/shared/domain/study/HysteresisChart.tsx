@@ -31,6 +31,7 @@ import {
 } from "@/kernel/resources/studyRuntimeResources";
 import type { KernelApi } from "@/kernel/types";
 import { Button } from "@/shared/ui/Button";
+import { escapeHtml } from "@/shared/analysis-charts/scientificChartFormatting";
 import {
   Select,
   SelectContent,
@@ -302,18 +303,18 @@ export function formatHysteresisChartTooltip(
     const branchId = hysteresisBranchIdFromSeriesId(entry.seriesId);
     const seriesName =
       typeof entry.seriesName === "string" ? entry.seriesName : null;
-    result += `<div style="font-weight: bold; margin-bottom: 4px;">Point ID: ${pointId}</div>`;
+    result += `<div style="font-weight: 600; margin-bottom: 4px;">Point ID: ${escapeHtml(pointId)}</div>`;
     if (branchMode) {
-      result += `<div>Protocol: ${branchMode}</div>`;
+      result += `<div>Protocol: ${escapeHtml(branchMode)}</div>`;
     }
     if (branchId) {
-      result += `<div>Branch: ${branchId}</div>`;
+      result += `<div>Branch: ${escapeHtml(branchId)}</div>`;
     }
     if (seriesName) {
-      result += `<div>Series: ${seriesName}</div>`;
+      result += `<div>Series: ${escapeHtml(seriesName)}</div>`;
     }
-    result += `<div>H: ${entry.data[0].toFixed(2)} ${xAxisUnit}</div>`;
-    result += `<div>M: ${entry.data[1].toFixed(5)}</div>`;
+    result += `<div>H: ${escapeHtml(entry.data[0].toFixed(2))} ${escapeHtml(xAxisUnit)}</div>`;
+    result += `<div>M: ${escapeHtml(entry.data[1].toFixed(5))}</div>`;
     if (matchedPoint?.snapshot_id) {
       result += `<div>Snapshot available</div>`;
     }
@@ -1061,8 +1062,6 @@ function hysteresisMetricMarkerColor(
   }
 }
 
-const HYSTERESIS_CHART_ANIMATION_DURATION_UPDATE_MS = 300;
-
 export interface HysteresisChartOptionInput {
   activePoint: HysteresisPointSchema | null;
   angularFamily: HysteresisAngularFamilyResource | null | undefined;
@@ -1227,11 +1226,14 @@ export function buildHysteresisChartOption({
     ...minorLoops.flatMap((loop) => loop.points),
   ]);
 
+  // Consume liveSweep for callers tracking sweep state while keeping all updates animation-free.
+  void liveSweep;
+
   return {
     aria: { enabled: true, decal: { show: false } },
-    // A live sweep pushes a new option on every resource revision; tweening each
-    // update would re-animate the whole loop, so updates are applied instantly.
-    animationDurationUpdate: liveSweep ? 0 : HYSTERESIS_CHART_ANIMATION_DURATION_UPDATE_MS,
+    // Disable chart animation & update tweening so stream/selection updates never jitter.
+    animation: false,
+    animationDurationUpdate: 0,
     backgroundColor: "transparent",
     tooltip: {
       trigger: "axis",
@@ -1316,24 +1318,28 @@ export function buildHysteresisChartOption({
       ...(activePoint ? [{
         id: "hysteresis-active-point",
         name: "Active Point",
-        type: "effectScatter",
+        type: "scatter",
         coordinateSystem: "cartesian2d",
         data: [[formatXValue(activePoint.field_value_mT), getPointYValue(activePoint, yAxisKey)]],
-        symbolSize: 12,
-        showEffectOn: "render",
-        rippleEffect: { brushType: "stroke", scale: 3 },
-        itemStyle: { color: colors.active },
+        symbolSize: 10,
+        itemStyle: {
+          color: colors.active,
+          borderColor: colors.surface,
+          borderWidth: 1.5,
+        },
         z: 10,
       }] : liveFieldValue != null && liveYValue != null ? [{
         id: "hysteresis-live-field",
         name: "Live Field",
-        type: "effectScatter",
+        type: "scatter",
         coordinateSystem: "cartesian2d",
         data: [[formatXValue(liveFieldValue), liveYValue]],
-        symbolSize: 10,
-        showEffectOn: "render",
-        rippleEffect: { brushType: "stroke", scale: 2 },
-        itemStyle: { color: colors.active },
+        symbolSize: 9,
+        itemStyle: {
+          color: colors.active,
+          borderColor: colors.surface,
+          borderWidth: 1.5,
+        },
         z: 10,
       }] : []),
     ] as EChartsOption["series"],

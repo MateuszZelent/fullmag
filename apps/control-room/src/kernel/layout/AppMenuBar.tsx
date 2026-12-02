@@ -1,6 +1,7 @@
 "use client";
 
 import { useSavedRunSelection } from "../saved-results/useSavedRun";
+import { useActiveAnalyzeSessionTab } from "./analyzeSessionTabs";
 
 import { isProjectWorkspaceCommand } from "../commands/projectWorkspaceCommandPolicy";
 
@@ -634,14 +635,16 @@ function appMenuDialogReducer(
 
 export function AppMenuBar() {
   const savedRun = useSavedRunSelection();
+  const activeAnalyzeTab = useActiveAnalyzeSessionTab();
   const sessions = useSessionCollection();
   const identity = useSessionResourceIdentity();
   const [newProblem, setNewProblemOpen] = useNewProblemRequest();
-  const hasActiveSession = !savedRun && sessions.state === "ready" && Boolean(identity);
+  const hasLiveSession = sessions.state === "ready" && Boolean(identity);
+  const showLiveMenuBar = !savedRun && !activeAnalyzeTab && hasLiveSession;
 
   return (
     <>
-      {hasActiveSession ? (
+      {showLiveMenuBar ? (
         <SessionAppMenuBar />
       ) : (
         <NoSessionAppMenuBar
@@ -649,7 +652,7 @@ export function AppMenuBar() {
         />
       )}
       <NewProblemDialog
-        hasActiveSession={hasActiveSession}
+        hasActiveSession={hasLiveSession}
         initialBackend={newProblem.backend}
         key={newProblem.key}
         open={newProblem.open}
@@ -667,9 +670,11 @@ function NoSessionAppMenuBar({
   const kernel = useKernel();
   const { theme, setTheme } = useTheme();
   const homeOpen = useHomeViewOpen();
+  const activeAnalyzeTab = useActiveAnalyzeSessionTab();
   const project = useProjectDocumentSnapshot();
-  // Without a session the start screen is the page itself, unless a project is open.
-  const homeVisible = project.state !== "ready" || homeOpen;
+  // Without a live session, Start owns the page unless a project or Analyze tab is open.
+  const hasWorkspace = project.state === "ready" || activeAnalyzeTab !== null;
+  const homeVisible = !hasWorkspace || homeOpen;
   const commandContext = createCommandContext("menu", kernel, {
     sourceDetail: "app-menu",
     sessionScopeKey: null,
@@ -703,14 +708,30 @@ function NoSessionAppMenuBar({
   return (
     <header className="fm-header">
       <HeaderBrand
-        subtitle={resolveNoSessionSubtitle(state)}
+        subtitle={
+          activeAnalyzeTab && !homeVisible
+            ? `${activeAnalyzeTab.title} · Analyze`
+            : resolveNoSessionSubtitle(state)
+        }
       />
       <HeaderNavigation
         homeActive={homeVisible}
-        returnLabel={project.state === "ready" ? "Back to project" : undefined}
-        onHome={() => runCommand(project.state === "ready"
-          ? homeOpen ? "workspace.return-to-workspace" : "workspace.home"
-          : "start.section.home")}
+        returnLabel={
+          activeAnalyzeTab
+            ? `Back to ${activeAnalyzeTab.title}`
+            : project.state === "ready"
+              ? "Back to project"
+              : undefined
+        }
+        onHome={() =>
+          runCommand(
+            hasWorkspace
+              ? homeOpen
+                ? "workspace.return-to-workspace"
+                : "workspace.home"
+              : "start.section.home",
+          )
+        }
         commandDisabledReason={commandDisabledReason}
         isCommandActive={(commandId) => kernel.commands.isActive(commandId, commandContext)}
         isCommandDisabled={isCommandDisabled}
@@ -727,8 +748,8 @@ function NoSessionAppMenuBar({
         <span className="fm-header__search-label">Command search</span>
         <kbd className="fm-header__kbd">Ctrl ⇧ P</kbd>
       </button>
-      {/* The start screen offers no simulation transport. */}
-      {homeVisible ? null : (
+      {/* The start screen and standalone Analyze tabs offer no simulation transport. */}
+      {homeVisible || activeAnalyzeTab ? null : (
         <>
           <div className="fm-header__separator" />
           <HeaderRunControls

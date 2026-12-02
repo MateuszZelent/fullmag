@@ -84,6 +84,7 @@ export interface KernelEventMap {
     tab:
       | "diagnostics"
       | "jobs"
+      | "live-charts"
       | "model"
       | "resources"
       | "results"

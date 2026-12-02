@@ -22,7 +22,11 @@ import React, {
 } from "react";
 
 import { useKernel } from "@/kernel/KernelContext";
-import { useRenderableAnalysisFieldOverlay } from "@/kernel/visualization/AnalysisFieldOverlayController";
+import {
+  useAnalysisFieldOverlay,
+  useRenderableAnalysisFieldOverlay,
+} from "@/kernel/visualization/AnalysisFieldOverlayController";
+import { ActiveAnalysisOverlayNotice } from "./ActiveAnalysisOverlayNotice";
 import { VISUALIZATION_STATE_PATH } from "@/kernel/api/apiPaths";
 import type { VisualizationStateResource } from "@/kernel/api/apiTypes";
 import { createCommandContext } from "@/kernel/commands/commandContext";
@@ -1521,6 +1525,7 @@ export function VisualizationTargetInspectorPanel({
       {children ? <div className="fm-viz-nav-sections">{children}</div> : null}
       <ObjectVisualizationPanelView
         key={visualizationTargetKey(stablePanel.target)}
+        ownerId={owner.id}
         panel={stablePanel}
       />
       {scientificInspectorContext}
@@ -1568,11 +1573,16 @@ export function ObjectVisualizationPanel({
 }
 
 function ObjectVisualizationPanelView({
+  ownerId,
   panel,
 }: {
+  ownerId: string;
   panel: ResolvedObjectVisualizationPanelState;
 }) {
   const { analysisFieldOverlay } = useKernel();
+  const activeAnalysisFieldOverlay = useAnalysisFieldOverlay(analysisFieldOverlay, {
+    ignorePhase: true,
+  });
   const shownAnalysisField = useRenderableAnalysisFieldOverlay(analysisFieldOverlay, {
     ignorePhase: true,
   });
@@ -1784,6 +1794,15 @@ function ObjectVisualizationPanelView({
         </div>
       ) : null}
       {artifactQuantity && !artifactOwnerReady ? <p role="status" className="fm-artifact-inspection-owner-required">Select the field inspection source and execution in the viewport.</p> : null}
+      {activeAnalysisFieldOverlay !== null &&
+      target.kind === "object" &&
+      !isFdmUniverseOutsideSupportTarget(target) ? (
+        <ActiveAnalysisOverlayNotice
+          ownerId={ownerId}
+          shownAnalysisField={activeAnalysisFieldOverlay}
+          target={target}
+        />
+      ) : null}
       <ObjectVisualizationOverview
             context={target.kind === "airbox" ? (
               acDcModuleActive ? (

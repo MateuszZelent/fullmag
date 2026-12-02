@@ -1,5 +1,6 @@
 import type { ModuleManifest } from "@/kernel/types";
 import type { CommandContext } from "@/kernel/commands/commandTypes";
+import { analysisContextStore } from "@/kernel/analysis";
 import { analysisWorkspaceStore, type AnalysisWorkspaceState } from "@/kernel/workspace/analysisWorkspace";
 import { quickChartWorkspaceStore, type PinnedQuickChart } from "@/kernel/workspace/quickChartWorkspace";
 import type { AnalysisSurface } from "@/kernel/workspace/analysisViewPreferences";
@@ -33,8 +34,8 @@ function openAnalysisInput(context: CommandContext): OpenAnalysisInput | null {
 
 export const analysisPlotsManifest: ModuleManifest = {
   id: "analysis-plots",
-  title: "Analysis",
-  version: "0.1.0",
+  title: "Analyze",
+  version: "0.2.0",
   slots: ["viewport-main"],
   component: () => import("./AnalysisPlotsModule"),
   emits: [
@@ -70,9 +71,12 @@ export const analysisPlotsManifest: ModuleManifest = {
         category: "Analysis",
         scope: "selection" as const,
         run: (context: CommandContext) => {
-          const chartId = analysisWorkspaceStore.getSnapshot().focusedChartId ??
+          const chartId =
+            analysisWorkspaceStore.getSnapshot().focusedChartId ??
             analysisWorkspaceStore.getSnapshot().sourceChartId;
-          if (!chartId) return { status: "failed" as const, message: "Select an Analysis dataset first." };
+          if (!chartId) {
+            return { status: "failed" as const, message: "Select an Analysis dataset first." };
+          }
           context.bus?.emit("analysis-plots:export-requested", {
             chartId,
             format,
@@ -83,7 +87,7 @@ export const analysisPlotsManifest: ModuleManifest = {
       })),
       {
         id: "analysis-plots.open",
-        title: "Open Analysis Plots",
+        title: "Open Analyze Studio",
         group: "analysis-plots",
         category: "Viewport",
         scope: "viewport",
@@ -98,11 +102,10 @@ export const analysisPlotsManifest: ModuleManifest = {
           }
           const input = openAnalysisInput(context);
           if (input) {
-            // The Results action carries both identities: tableId is the
-            // Analysis loader key, while datasetRef remains the resource
-            // identity used for provenance and action targeting.
+            // Preserve backward-compatible table action identities alongside AnalysisContextStore.
             analysisWorkspaceStore.setActiveSurface(input.surface);
             analysisWorkspaceStore.setSelectedDatasetRef(input.tableId);
+            analysisContextStore.patchFocus({ datasetId: input.datasetRef });
           }
           context.layout?.setActiveViewportMainModule("analysis-plots");
           context.layout?.setFocusedSlot("viewport-main");
@@ -128,7 +131,8 @@ function resolveQuickChartDescriptor(
       message: "Select a published Analysis dataset first.",
     };
   }
-  const secondaryFocused = analysis.activeSurface === "comparison" &&
+  const secondaryFocused =
+    analysis.activeSurface === "comparison" &&
     Boolean(analysis.comparisonDatasetRef) &&
     analysis.focusedChartId === `comparison:${analysis.comparisonDatasetRef}`;
   const tableId = secondaryFocused
@@ -138,29 +142,31 @@ function resolveQuickChartDescriptor(
   if (!xAxisId) {
     return { descriptor: null, message: "The selected Analysis table is not ready." };
   }
-  const selectedSeriesIds = analysis.activeSurface === "comparison"
-    ? analysis.comparisonSelectedSeriesKeys.flatMap((key) => {
-        const separator = key.indexOf("|");
-        const encodedColumnId = separator >= 0 ? key.slice(0, separator) : key;
-        try {
-          const columnId = decodeURIComponent(encodedColumnId);
-          return columnId && columnId !== xAxisId
-            ? [`data.table:${tableId}:${xAxisId}:${columnId}`]
-            : [];
-        } catch {
-          return [];
-        }
-      })
-    : analysis.activeDescriptorSelectedSeriesIds;
+  const selectedSeriesIds =
+    analysis.activeSurface === "comparison"
+      ? analysis.comparisonSelectedSeriesKeys.flatMap((key) => {
+          const separator = key.indexOf("|");
+          const encodedColumnId = separator >= 0 ? key.slice(0, separator) : key;
+          try {
+            const columnId = decodeURIComponent(encodedColumnId);
+            return columnId && columnId !== xAxisId
+              ? [`data.table:${tableId}:${xAxisId}:${columnId}`]
+              : [];
+          } catch {
+            return [];
+          }
+        })
+      : analysis.activeDescriptorSelectedSeriesIds;
   return {
     descriptor: {
       chartId: secondaryFocused
         ? `comparison:${tableId}`
         : analysis.sourceChartId ?? `${analysis.activeSurface}:${tableId}`,
       displayUnits: analysis.activeDescriptorDisplayUnits,
-      range: secondaryFocused && analysis.xAxisId !== xAxisId
-        ? null
-        : analysis.activeDescriptorRange,
+      range:
+        secondaryFocused && analysis.xAxisId !== xAxisId
+          ? null
+          : analysis.activeDescriptorRange,
       selectedSeriesIds,
       tableId,
       xAxisId,

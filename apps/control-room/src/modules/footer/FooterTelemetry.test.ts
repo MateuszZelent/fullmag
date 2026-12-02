@@ -12,6 +12,12 @@ import type {
 import { activeLaneCapabilityFixture } from "@/kernel/resources/activeLaneCapabilityFixture.testSupport";
 
 import { buildFooterTelemetryModel } from "./FooterTelemetry.presentation";
+import {
+  formatCompactEnergyValue,
+  formatCompactTorqueValue,
+  formatFullPrecisionValue,
+  selectRunCardMetrics,
+} from "./FooterTelemetry";
 import { footerTelemetryStatusEquals, resolveFooterMagneticModelPresent, resolvePrimaryTelemetryObjectId, selectFooterTelemetryStatus } from "./FooterTelemetry.model";
 
 const status: LiveStatusResource = {
@@ -1900,5 +1906,53 @@ describe("FooterTelemetry", () => {
 
     expect(selected?.run).toMatchObject({ stage_count: 1, stage_index: 0, stage_label: "relax" });
     expect(footerTelemetryStatusEquals(selected, next)).toBe(false);
+  });
+
+  it("formats compact energies, full precision readings, and deduplicates single-stage Run metrics", () => {
+    expect(formatCompactEnergyValue("0.000000e+0", 0)).toBe("0");
+    expect(formatCompactEnergyValue("2.289782e-17", 2.289782e-17)).toBe("2.2898e-17");
+    expect(formatCompactEnergyValue("15", 15)).toBe("15");
+    expect(formatCompactTorqueValue(4.123456e-4)).toBe("4.123e-4 T");
+    expect(formatCompactTorqueValue(0)).toBe("0 T");
+    expect(formatFullPrecisionValue("2.289782e-17", 2.28978234e-17, "J")).toBe("2.28978234e-17 J");
+    expect(formatFullPrecisionValue("0.000000e+0", 0, "J")).toBe("0 J");
+
+    const singleStageMap = new Map([
+      ["stage-steps", { id: "stage-steps", label: "Stage steps", value: "81,115", unit: "steps", detail: "Stage", subdetail: "Stage 1", icon: null }],
+      ["run-steps", { id: "run-steps", label: "Run steps", value: "81,115", unit: "steps", detail: "Run", subdetail: "Exact", icon: null }],
+      ["step", { id: "step", label: "Step", value: "81,115", unit: "steps", detail: "Latest", subdetail: "t=5 ns", icon: null }],
+      ["dt", { id: "dt", label: "Mean dt", value: "6.506649e-14", unit: "s", detail: "dt", subdetail: "", icon: null }],
+      ["rate", { id: "rate", label: "End-to-end rate", value: "—", unit: "steps/s", detail: "rate", subdetail: "", icon: null }],
+      ["stage-rate", { id: "stage-rate", label: "Attempt rate", value: "—", unit: "steps/s", detail: "rate", subdetail: "", icon: null }],
+      ["active-solver", { id: "active-solver", label: "Solver", value: "RK45", detail: "RK45", subdetail: "", icon: null }],
+    ]);
+    const emptyCounters = {
+      activeAttemptId: null,
+      activeStageIndex: 0,
+      activeStepSource: "solver" as const,
+      handoff: null,
+      missingStageIndexes: [],
+      runSteps: 81_115,
+      runStepsExact: true,
+      stageSteps: 81_115,
+    };
+    const singleStageRows = selectRunCardMetrics(
+      singleStageMap,
+      { active: true, badgeLabel: "Stage 1/1", handoffLabel: null, index: 1, label: "Run", percent: null, runActive: true, stageId: "s1", stageIndex: 0, total: 1 },
+      emptyCounters,
+    );
+    expect(singleStageRows.map((row) => [row.label, row.value])).toEqual([
+      ["Steps", "81,115"],
+      ["Mean dt", "6.506649e-14"],
+      ["Rate", "—"],
+      ["Solver", "RK45"],
+    ]);
+
+    const multiStageRows = selectRunCardMetrics(
+      singleStageMap,
+      { active: true, badgeLabel: "Stage 2/3", handoffLabel: null, index: 2, label: "Pulse", percent: 50, runActive: true, stageId: "s2", stageIndex: 1, total: 3 },
+      emptyCounters,
+    );
+    expect(multiStageRows.map((row) => row.label)).toEqual(["Stage steps", "Run steps", "Mean dt", "Rate", "Solver"]);
   });
 });

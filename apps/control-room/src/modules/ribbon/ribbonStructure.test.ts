@@ -555,14 +555,19 @@ describe("ribbon structure", () => {
     expect(source).toContain("var(--fm-accent)");
   });
 
-  it("uses canonical energy-density quantity ids in result menus", () => {
-    const source = readFileSync(
+  it("avoids legacy energy_density ids in ribbon quantity menus and keeps quantity controls on View", () => {
+    const contributionsSource = readFileSync(
       path.join(process.cwd(), "src/modules/ribbon/ribbonContributions.tsx"),
       "utf8",
     );
+    const tabViewsSource = readFileSync(
+      path.join(process.cwd(), "src/modules/ribbon/ribbonTabViews.tsx"),
+      "utf8",
+    );
 
-    expect(source).not.toContain('"energy_density"');
-    expect(source).toContain('"eden_total"');
+    expect(contributionsSource).not.toContain('"energy_density"');
+    expect(tabViewsSource).not.toContain('"energy_density"');
+    expect(tabViewsSource).toContain("quantityItemsForVisualizationTarget");
   });
 
   it("normalizes legacy utility icon colors to design tokens", () => {
@@ -3304,28 +3309,20 @@ describe("ribbon structure", () => {
     );
   });
 
-  it("shows an active mode field as the viewport quantity instead of m", () => {
+  it("restores modular Analyze, Compare, Layout, and Export groups on Results tab without Live 3D quantity leakage", () => {
     const { context } = createVisualizationRibbonContext({
       active_quantity_id: "m",
       quantity: { active_quantity_id: "m" },
       revision: 7,
     });
-    const actions = buildRibbonTabContent("results", {
-      ...context,
-      activeAnalysisField: { fieldId: "analysis:eigen:sample-0006:mode-0001", label: "kᵧ +15 rad/µm · 12.025 GHz" },
-    })?.groups.find((group) => group.id === "quantity")?.actions ?? [];
-
-    expect(actions.find((action) => action.id === "res-m")?.active).toBe(false);
-    expect(actions.find((action) => action.id === "res-analysis-field")).toMatchObject({
-      active: true,
-      commandId: "analysis.frequency-domain.clear-3d-overlay",
-      label: "Mode",
-    });
-    expect(
-      buildRibbonTabContent("results", context)
-        ?.groups.find((group) => group.id === "quantity")
-        ?.actions.some((action) => action.id === "res-analysis-field"),
-    ).toBe(false);
+    const content = buildRibbonTabContent("results", context);
+    expect(content?.groups.map((group) => group.title)).toEqual([
+      "Analyze",
+      "Compare",
+      "Layout",
+      "Export",
+    ]);
+    expect(content?.groups.some((group) => group.id === "quantity")).toBe(false);
   });
 
   it("offers only working commands on the analysis contextual tab", () => {
@@ -3335,17 +3332,20 @@ describe("ribbon structure", () => {
     expect(content.groups.map((group) => group.id)).toEqual(["analysis-view", "analysis-mode-field"]);
     expect(commandIds).toEqual([
       "ribbon.analysis.show-chart",
+      "ribbon.results.layout-2d",
       "ribbon.analysis.show-field",
       "ribbon.analysis.show-chart-and-field",
+      "ribbon.results.compare-modes-ab",
       "analysis.frequency-domain.stop-3d-animation",
       "analysis.frequency-domain.clear-3d-overlay",
     ]);
     const registered = new Set(RIBBON_COMMANDS.map((command) => command.id));
     expect(registered.has("ribbon.analysis.show-chart")).toBe(true);
     expect(registered.has("ribbon.analysis.show-field")).toBe(true);
+    expect(registered.has("ribbon.results.open-analyze")).toBe(true);
   });
 
-  it("leaves the mode visualization when another quantity is chosen", async () => {
+  it("leaves the mode visualization when another Live 3D quantity is chosen", async () => {
     const { context } = createVisualizationRibbonContext({
       active_quantity_id: "m",
       quantity: { active_quantity_id: "m" },
@@ -3358,84 +3358,52 @@ describe("ribbon structure", () => {
       query: { view: "phase_rotated_real" },
       source: "eigen-mode",
     } as never);
-    const mAction = buildRibbonTabContent("results", context)
-      ?.groups.find((group) => group.id === "quantity")
-      ?.actions.find((action) => action.id === "res-heff");
-    if (!mAction?.commandId) throw new Error("Expected H_eff Results shortcut");
 
-    await createRibbonCommandRegistry().execute(mAction.commandId, {
-      ...context.commandContext,
-      analysisFieldOverlay,
-      input: mAction.commandInput,
-      source: "ribbon",
-    } as CommandContext);
+    await createRibbonCommandRegistry().execute(
+      RIBBON_VISUALIZATION_APPLY_GLOBAL_QUANTITY_COMMAND,
+      {
+        ...context.commandContext,
+        analysisFieldOverlay,
+        input: { activeQuantityId: "H_eff", clearTargetQuantities: true },
+        source: "ribbon",
+      } as CommandContext,
+    );
 
     expect(analysisFieldOverlay.getSnapshot()).toBeNull();
   });
 
-  it("patches canonical visualization state from Results quantity shortcuts", async () => {
+  it("patches canonical visualization state from global quantity command", async () => {
     const { context, invalidations, patches } =
       createVisualizationRibbonContext({
         active_quantity_id: "m",
         quantity: { active_quantity_id: "m" },
         revision: 7,
       });
-    const content = buildRibbonTabContent("results", context);
-    const quantityGroup = content?.groups.find((group) => group.id === "quantity");
-    const hEffAction = quantityGroup?.actions.find(
-      (action) => action.id === "res-heff",
-    );
-    const energyAction = quantityGroup?.actions.find(
-      (action) => action.id === "res-energy",
-    );
-    const mAction = quantityGroup?.actions.find((action) => action.id === "res-m");
-    const sourceNode = mAction?.menu?.find(
-      (node) => node.type === "radio-group" && node.id === "results-quantity:radio",
-    );
 
-    expect(hEffAction).toMatchObject({
-      active: false,
-      commandId: RIBBON_VISUALIZATION_APPLY_GLOBAL_QUANTITY_COMMAND,
-    });
-    expect(energyAction).toMatchObject({
-      active: false,
-      commandId: RIBBON_VISUALIZATION_APPLY_GLOBAL_QUANTITY_COMMAND,
-    });
-    expect(sourceNode).toMatchObject({
-      commandId: RIBBON_VISUALIZATION_APPLY_GLOBAL_QUANTITY_COMMAND,
-      value: "m",
-    });
-    expect(sourceNode?.type === "radio-group" ? sourceNode.items : []).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ value: "torque" }),
-        expect.objectContaining({ value: "eden_total" }),
-      ]),
+    await createRibbonCommandRegistry().execute(
+      RIBBON_VISUALIZATION_APPLY_GLOBAL_QUANTITY_COMMAND,
+      {
+        ...context,
+        input: { activeQuantityId: "H_eff", clearTargetQuantities: true },
+        source: "ribbon",
+      } as unknown as CommandContext,
     );
-    if (
-      !hEffAction?.commandId ||
-      !energyAction?.commandId ||
-      sourceNode?.type !== "radio-group"
-    ) {
-      throw new Error("Expected Results quantity controls");
-    }
-
-    await createRibbonCommandRegistry().execute(hEffAction.commandId, {
-      ...context,
-      input:
-        typeof hEffAction.commandInput === "function"
-          ? hEffAction.commandInput(undefined)
-          : hEffAction.commandInput,
-      source: "ribbon",
-    } as unknown as CommandContext);
-    await createRibbonCommandRegistry().execute(energyAction.commandId, {
-      ...context,
-      input:
-        typeof energyAction.commandInput === "function"
-          ? energyAction.commandInput(undefined)
-          : energyAction.commandInput,
-      source: "ribbon",
-    } as unknown as CommandContext);
-    await runRibbonNode(sourceNode, "H_demag", context);
+    await createRibbonCommandRegistry().execute(
+      RIBBON_VISUALIZATION_APPLY_GLOBAL_QUANTITY_COMMAND,
+      {
+        ...context,
+        input: { activeQuantityId: "eden_total", clearTargetQuantities: true },
+        source: "ribbon",
+      } as unknown as CommandContext,
+    );
+    await createRibbonCommandRegistry().execute(
+      RIBBON_VISUALIZATION_APPLY_GLOBAL_QUANTITY_COMMAND,
+      {
+        ...context,
+        input: { activeQuantityId: "H_demag", clearTargetQuantities: true },
+        source: "ribbon",
+      } as unknown as CommandContext,
+    );
 
     expect(patches).toEqual([
       {
@@ -3463,7 +3431,7 @@ describe("ribbon structure", () => {
     );
   });
 
-  it("replaces local and remote target quantities from Results shortcuts", async () => {
+  it("replaces local and remote target quantities from global quantity command", async () => {
     const target = { id: "object:film", kind: "object" as const, label: "film" };
     const { context, patches } = createVisualizationRibbonContext({
       active_quantity_id: "H_demag",
@@ -3482,17 +3450,15 @@ describe("ribbon structure", () => {
       activeQuantityId: "H_demag",
       wireframeVisible: true,
     });
-    const content = buildRibbonTabContent("results", context);
-    const hEffAction = content?.groups
-      .find((group) => group.id === "quantity")
-      ?.actions.find((action) => action.id === "res-heff");
-    if (!hEffAction?.commandId) throw new Error("Expected H_eff Results shortcut");
 
-    await createRibbonCommandRegistry().execute(hEffAction.commandId, {
-      ...context.commandContext,
-      input: hEffAction.commandInput,
-      source: "ribbon",
-    } as CommandContext);
+    await createRibbonCommandRegistry().execute(
+      RIBBON_VISUALIZATION_APPLY_GLOBAL_QUANTITY_COMMAND,
+      {
+        ...context.commandContext,
+        input: { activeQuantityId: "H_eff", clearTargetQuantities: true },
+        source: "ribbon",
+      } as CommandContext,
+    );
 
     expect(context.visualization.getSnapshot().overrides[target.id]).toEqual({
       wireframeVisible: true,
@@ -4866,6 +4832,7 @@ describe("ribbon structure", () => {
   });
 
   it("wires Results export buttons to concrete export commands", () => {
+    const layout = new LayoutController(new EventBus<KernelEventMap>());
     const content = buildRibbonTabContent("results", {
       commands: createControlRoomCommandRegistry(),
       commandContext: {
@@ -4873,6 +4840,7 @@ describe("ribbon structure", () => {
           commands: { submit: vi.fn() },
           persistence: { exports: { create: vi.fn() } },
         } as never,
+        layout,
         resourceData: {
           [MODEL_GEOMETRY_VALIDATION_PATH]: { diagnostics: [] },
           [SIMULATION_COMMANDS_PATH]: { commands: [] },
@@ -4902,20 +4870,30 @@ describe("ribbon structure", () => {
       (group) => group.id === "results-export",
     );
 
-    expect(exportGroup?.actions.find((action) => action.id === "export-vtk"))
-      .toMatchObject({
-        commandId: "study.save-vtk",
-        disabled: false,
-      });
-    expect(exportGroup?.actions.find((action) => action.id === "export-state"))
-      .toMatchObject({
-        commandId: "study.save-state",
-        label: "Save State",
-        disabled: false,
-      });
+    expect(
+      exportGroup?.actions.find((action) => action.id === "results-export-figure"),
+    ).toMatchObject({
+      commandId: "ribbon.results.export-figure",
+      label: "Publication Figure",
+      disabled: false,
+    });
+    expect(
+      exportGroup?.actions.find((action) => action.id === "results-copy-python"),
+    ).toMatchObject({
+      commandId: "ribbon.results.copy-python",
+      label: "Copy Python",
+      disabled: false,
+    });
+    expect(
+      exportGroup?.actions.find((action) => action.id === "results-export-data"),
+    ).toMatchObject({
+      commandId: "ribbon.results.export-data",
+      label: "Export Data",
+      disabled: false,
+    });
   });
 
-  it("keeps Study Export State separate from the Results Save State action", () => {
+  it("keeps Study Export State separate from the Results Export Data action", () => {
     const studyControl = ALL_TAB_CONTENT.study.groups.find(
       (group) => group.id === "control",
     );
@@ -4924,79 +4902,77 @@ describe("ribbon structure", () => {
     );
     const resultsExport = ALL_TAB_CONTENT.results.groups
       .find((group) => group.id === "results-export")
-      ?.actions.find((action) => action.id === "export-state");
+      ?.actions.find((action) => action.id === "results-export-data");
 
     expect(studyExport).toMatchObject({
       commandId: "study.export-state",
       label: "Export State",
     });
     expect(resultsExport).toMatchObject({
-      commandId: "study.save-state",
-      label: "Save State",
+      commandId: "ribbon.results.export-data",
+      label: "Export Data",
     });
   });
 
-  it("keeps unsupported Results analysis workflows disabled", () => {
-    const unsupportedIds = new Set([
-      "results-spectrum",
-      "results-vortex-add",
-      "results-add-spectrum",
-      "results-dispersion",
-      "results-modes",
-    ]);
+  it("wires Results Analyze group to active Analyze Studio workflows without preview placeholders", () => {
     const analyzeGroup = ALL_TAB_CONTENT.results.groups.find(
-      (group) => group.id === "analyze",
+      (group) => group.id === "results-analyze",
     );
-    const matchedIds = new Set<string>();
-
+    expect(analyzeGroup?.actions.map((action) => action.id)).toEqual([
+      "results-open-analyze",
+      "results-postprocess",
+      "results-open-folder-batch",
+    ]);
     for (const action of analyzeGroup?.actions ?? []) {
-      if (unsupportedIds.has(action.id)) {
-        matchedIds.add(action.id);
-        expect(action.disabled, action.id).toBe(true);
-      }
+      expect(action.preview, action.id).not.toBe(true);
+      expect(action.disabled, action.id).not.toBe(true);
+      expect(action.commandId, action.id).toBeTruthy();
     }
-    expect(matchedIds).toEqual(unsupportedIds);
   });
 
-  it("keeps unsupported Results time-domain workflows disabled", () => {
-    const unsupportedIds = new Set([
-      "add-time-traces",
-      "add-fft",
-      "add-trajectory",
-      "add-orbit",
-    ]);
-    const timeDomainGroup = ALL_TAB_CONTENT.results.groups.find(
-      (group) => group.id === "results-vortex",
+  it("wires Results Compare and Layout groups to Analyze Studio workspace modes", () => {
+    const compareGroup = ALL_TAB_CONTENT.results.groups.find(
+      (group) => group.id === "results-compare",
     );
-    const matchedIds = new Set<string>();
+    const layoutGroup = ALL_TAB_CONTENT.results.groups.find(
+      (group) => group.id === "results-layout",
+    );
 
-    for (const action of timeDomainGroup?.actions ?? []) {
-      if (unsupportedIds.has(action.id)) {
-        matchedIds.add(action.id);
-        expect(action.disabled, action.id).toBe(true);
-      }
+    expect(compareGroup?.actions.map((action) => action.id)).toEqual([
+      "results-compare-runs",
+      "results-compare-modes-ab",
+    ]);
+    expect(layoutGroup?.actions.map((action) => action.id)).toEqual([
+      "results-layout-charts",
+      "results-layout-2d",
+      "results-layout-3d",
+      "results-layout-split-2d",
+      "results-layout-split-3d",
+    ]);
+    for (const action of [
+      ...(compareGroup?.actions ?? []),
+      ...(layoutGroup?.actions ?? []),
+    ]) {
+      expect(action.preview, action.id).not.toBe(true);
+      expect(action.disabled, action.id).not.toBe(true);
+      expect(action.commandId, action.id).toBeTruthy();
     }
-    expect(matchedIds).toEqual(unsupportedIds);
   });
 
-  it("keeps unsupported Results plot and workspace workflows disabled", () => {
-    const unsupportedIds = new Set([
-      "results-chart",
-      "results-snapshot",
-      "add-quantity-ws",
-      "add-table-ws",
-    ]);
-    const matchedIds = new Set<string>();
-
-    for (const group of ALL_TAB_CONTENT.results.groups) {
-      for (const action of group.actions) {
-        if (unsupportedIds.has(action.id)) {
-          matchedIds.add(action.id);
-          expect(action.disabled, action.id).toBe(true);
-        }
-      }
-    }
-    expect(matchedIds).toEqual(unsupportedIds);
+  it("keeps Live 3D quantity controls under View instead of duplicating them in Results", () => {
+    expect(
+      ALL_TAB_CONTENT.results.groups.some((group) => group.id === "quantity"),
+    ).toBe(false);
+    expect(
+      ALL_TAB_CONTENT.results.groups.every((group) =>
+        group.actions.every((action) => !action.preview),
+      ),
+    ).toBe(true);
+    expect(
+      ALL_TAB_CONTENT.view.groups
+        .flatMap((group) => group.actions)
+        .some((action) => action.id === "view-quantity"),
+    ).toBe(true);
   });
 
   it("keeps unsupported Materials edit workflows disabled while enabling Magnetic Texture Inspector, presets, and transform tools", () => {

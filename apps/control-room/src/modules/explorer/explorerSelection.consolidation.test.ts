@@ -229,7 +229,7 @@ describe("Explorer selection and Inspector route catalog", () => {
     expect(buildRuntimeDiagnosticTree([])[0]?.selectable).not.toBe(false);
   });
 
-  it("splits the 168 canonical routes across 5 disjoint domain registries and redirects legacy/U1..U14 aliases cleanly", () => {
+  it("splits the 171 canonical routes across 5 disjoint domain registries and redirects legacy/U1..U14 aliases cleanly", () => {
     expect(
       MAGNETIC_TEXTURE_ROUTES.length +
         MODEL_PHYSICS_ROUTES.length +
@@ -237,8 +237,8 @@ describe("Explorer selection and Inspector route catalog", () => {
         STUDY_RESULTS_START_ROUTES.length +
         SCRIPT_COMMAND_ROUTES.length +
         1,
-    ).toBe(168);
-    expect(INSPECTOR_ROUTES).toHaveLength(168);
+    ).toBe(171);
+    expect(INSPECTOR_ROUTES).toHaveLength(171);
     expect(resolveInspectorRoute("object.geometry.node")?.id).toBe("geometry-node");
     expect(resolveInspectorRoute("script.command")?.id).toBe("script-command");
     expect(resolveInspectorRoute("script.incomplete")?.id).toBe("script-incomplete");

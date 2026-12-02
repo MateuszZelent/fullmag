@@ -6,6 +6,7 @@ import type { DiscoveredInstance } from "../api/apiTypes";
  * same tab:
  *
  * - `/home` — Home;
+ * - `/analyze/<id>` — an independent Analyze Studio session tab;
  * - `/session/<slug>` — this instance's session;
  * - `/session/<slug>?port=<port>` — the session of another instance's tab;
  * - `/instance/<port>` — another instance's tab while it has no session.
@@ -16,6 +17,7 @@ import type { DiscoveredInstance } from "../api/apiTypes";
  */
 export type TabRoute =
   | { readonly kind: "home" }
+  | { readonly kind: "analyze"; readonly id: string }
   | { readonly kind: "preview"; readonly id: string }
   | { readonly kind: "session"; readonly slug: string; readonly port: number | null }
   | { readonly kind: "instance"; readonly port: number }
@@ -46,6 +48,9 @@ export function sessionSlug(name: string): string {
 export function parseTabRoute(pathname: string, search: string): TabRoute {
   const segments = pathname.split("/").filter(Boolean);
   if (segments.length === 1 && segments[0] === "home") return { kind: "home" };
+  if (segments.length === 2 && segments[0] === "analyze" && /^analyze-[a-z0-9-]+$/i.test(segments[1])) {
+    return { kind: "analyze", id: segments[1] };
+  }
   if (segments.length === 2 && segments[0] === "model-preview" && /^preview-[0-9a-f]{32}$/.test(segments[1])) {
     return { kind: "preview", id: segments[1] };
   }
@@ -70,6 +75,8 @@ export function formatTabRoute(route: Exclude<TabRoute, { kind: "default" }>): s
   switch (route.kind) {
     case "home":
       return "/home";
+    case "analyze":
+      return `/analyze/${encodeURIComponent(route.id)}`;
     case "preview":
       return `/model-preview/${encodeURIComponent(route.id)}`;
     case "instance":
@@ -100,6 +107,8 @@ export function tabRouteKey(route: TabRoute): string | null {
   switch (route.kind) {
     case "home":
       return "home";
+    case "analyze":
+      return `analyze:${route.id}`;
     case "preview":
       return route.id;
     case "instance":
@@ -119,6 +128,7 @@ function instanceSession(instance: DiscoveredInstance | undefined) {
 export interface ActiveTabState {
   readonly homeOpen: boolean;
   readonly activePort: number | null;
+  readonly activeAnalyzeTabId?: string | null;
   readonly previewId?: string | null;
   /** This instance's current session, or null when it has none. */
   readonly currentSessionName: string | null;
@@ -135,6 +145,9 @@ export function activeTabRoute(state: ActiveTabState): Exclude<TabRoute, { kind:
       : { kind: "instance", port: state.activePort };
   }
   if (state.previewId) return { kind: "preview", id: state.previewId };
+  if (!state.homeOpen && state.activeAnalyzeTabId) {
+    return { kind: "analyze", id: state.activeAnalyzeTabId };
+  }
   if (state.currentSessionName !== null && !state.homeOpen) {
     return { kind: "session", slug: sessionSlug(state.currentSessionName), port: null };
   }
@@ -144,12 +157,14 @@ export function activeTabRoute(state: ActiveTabState): Exclude<TabRoute, { kind:
 /** What opening an address does to the tabs. */
 export type TabRouteAction =
   | { readonly kind: "home" }
+  | { readonly kind: "analyze"; readonly id: string }
   | { readonly kind: "preview"; readonly id: string }
   | { readonly kind: "session" }
   | { readonly kind: "instance"; readonly port: number }
   | { readonly kind: "none" };
 
 export interface TabRouteContext {
+  readonly analyzeTabIds?: ReadonlySet<string>;
   readonly previewIds?: ReadonlySet<string>;
   /** This instance's current session, or null when it has none. */
   readonly currentSessionName: string | null;
@@ -168,6 +183,8 @@ export function resolveTabRoute(route: TabRoute, context: TabRouteContext): TabR
       return { kind: "none" };
     case "home":
       return { kind: "home" };
+    case "analyze":
+      return context.analyzeTabIds?.has(route.id) ? route : { kind: "home" };
     case "preview":
       return context.previewIds?.has(route.id) ? route : { kind: "home" };
     case "instance":
@@ -200,8 +217,10 @@ export function tabRouteChangePushes(
   next: TabRoute,
   openPorts: readonly number[],
   closedPreview: string | null = null,
+  closedAnalyzeTab: string | null = null,
 ): boolean {
   if (current.kind === "preview" && current.id === closedPreview) return false;
+  if (current.kind === "analyze" && current.id === closedAnalyzeTab) return false;
   const currentKey = tabRouteKey(current);
   if (currentKey === null || currentKey === tabRouteKey(next)) return false;
   const currentPort =

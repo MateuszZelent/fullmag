@@ -1,6 +1,4 @@
 "use client";
-import { useSavedResultsPlaybackSelection } from "@/kernel/saved-results/useSavedResultsPlayback";
-import SavedResultsPlaybackViewport from "./SavedResultsPlaybackViewport";
 import { hasViewport3DQuantityData } from "./model/viewport3DQuantityData";
 import { Viewport3DFieldLabel } from "./Viewport3DFieldLabel";
 import { artifactRenderedSurfaceRanges } from "./model/artifactFieldOverlayModel";
@@ -490,8 +488,7 @@ interface Viewport3DFrameProps
 }
 
 export default function Viewport3DModule(props: ModuleProps) {
-  const saved = useSavedResultsPlaybackSelection();
-  return saved ? <SavedResultsPlaybackViewport /> : <LiveViewport3DModule {...props} />;
+  return <LiveViewport3DModule {...props} />;
 }
 
 function LiveViewport3DModule({

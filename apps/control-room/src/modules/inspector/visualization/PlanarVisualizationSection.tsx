@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
-import { Layers, Monitor, Settings2 } from "lucide-react";
+import { Layers } from "lucide-react";
 
 import type {
   PlanarCropState,
@@ -12,7 +12,11 @@ import type {
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import { useKernel } from "@/kernel/KernelContext";
 import { createCommandContext } from "@/kernel/commands/commandContext";
-import { useSceneResource } from "@/kernel/resources/geometryLifecycleResources";
+import {
+  useDomainMetaResource,
+  useFdmMultilayerLayoutResource,
+  useSceneResource,
+} from "@/kernel/resources/geometryLifecycleResources";
 import {
   planarFieldQueryFromMeta,
   usePlanarFieldMetaResource,
@@ -27,19 +31,22 @@ import {
 } from "@/kernel/api/quantityIds";
 import { useFieldCatalogResource, useQuantityCatalogResource } from "@/kernel/resources/studyRuntimeResources";
 import {
-  formatSectionLength,
   planarGridResolutionPresets,
   planarSectionAxes,
+  resolvePlanarSectionGeometry,
   resolvePlanarSectionGeometryFromMeta,
+  withDomainNativeResolution,
   type PlanarSectionAxis,
   type PlanarSectionGeometry,
   type PlanarSectionPlane,
 } from "@/kernel/visualization/planarSectionModel";
 import { resolveSessionDiscretization } from "@/kernel/resources/sessionDiscretization";
 import { useSessionStatusSelector } from "@/kernel/resources/useSessionStatus";
+import { resolveActiveLaneOperation } from "@/kernel/resources/useActiveLaneCapabilities";
 import {
   AIRBOX_VISUALIZATION_TARGET,
   resolveVisualizationTargetFromSelection,
+  targetForFdmNativeLayer,
   visualizationStateScopeIdForTarget,
 } from "@/kernel/visualization/ObjectVisualizationController";
 import {
@@ -54,12 +61,18 @@ import {
 } from "@/kernel/visualization/fieldMapSurfaceStore";
 import { projectPlanarPresentationState } from "@/kernel/visualization/planarPresentationProjection";
 import {
+  planarScopeCapability,
   resolvePlanarInspectorCapabilities,
   type FieldMapCapability,
 } from "@/kernel/visualization/planarCapabilities";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import { resolveTargetBoundsMeters, type Vec3 } from "@/shared/domain/magnetization-texture/boundsResolver";
-import { SegmentedControl } from "@/shared/ui/SegmentedControl";
+import {
+  fieldMapDisplayStore,
+  useFieldMapDisplayOptions,
+  useFieldMapMeshTruncated,
+} from "@/modules/field-map/public";
+import { resourceHasDisplayableData } from "@/kernel/resources/resourceState";
 
 import { useRegisterInspectorEditSession } from "../InspectorEditSession";
 import { FieldRow } from "../primitives/FieldRow";
@@ -72,7 +85,11 @@ import {
   PlanarWireframeSection,
 } from "./PlanarPresentationSections";
 import { planarVisualizationCoverage } from "./VisualizationViewContext";
-import { PlanarTargetFieldSection, type PlanarLayerPassReasons, type PlanarLayerWriteOptions } from "./PlanarTargetFieldSection";
+import {
+  PlanarTargetFieldSection,
+  type PlanarLayerPassReasons,
+  type PlanarLayerWriteOptions,
+} from "./PlanarTargetFieldSection";
 import { PlanarFieldLayerList, type PlanarFieldLayerCandidate } from "./PlanarFieldLayerList";
 import { PlanarSectionPlaneSection } from "./PlanarSectionPlaneSection";
 import { PlanarCropViewSection } from "./PlanarCropViewSection";
@@ -82,25 +99,28 @@ import {
   effectivePlanarFieldLayers,
   fieldLayerTargetSupported,
   inheritedFieldLayer,
+  isScalarQuantityOption,
   layerIdForTarget,
   layerVisible,
   PLANAR_FIELD_LAYERS_MAX,
+  scopeKindForTarget,
   type PlanarFieldLayer,
   type PlanarFieldQuantityOption,
 } from "./planarFieldLayers";
 import { defaultPlanarDisplayPatch, planarDisplayDiffersFromDefault } from "./planarDisplayDefaults";
-import { resourceHasDisplayableData } from "@/kernel/resources/resourceState";
+import { planarInteractionPatch, planarResolutionPatch } from "./presentationSemantics";
 
 const currentFieldMapSectionGeometry = () => fieldMapSurfaceStore.get().sectionGeometry;
 const serverFieldMapSectionGeometry = () => null;
 const currentFieldMapObjectLayers = () => fieldMapSurfaceStore.get().objectLayers;
 const SERVER_OBJECT_LAYERS: readonly never[] = [];
 const serverFieldMapObjectLayers = () => SERVER_OBJECT_LAYERS;
-const PLANE_OPTIONS = [
-  { label: "XY", value: "xy", commandId: "field-map.plane.xy" },
-  { label: "XZ", value: "xz", commandId: "field-map.plane.xz" },
-  { label: "YZ", value: "yz", commandId: "field-map.plane.yz" },
-] as const;
+
+const PLANE_COMMAND_IDS: Record<PlanarSectionPlane, string> = {
+  xy: "field-map.plane.xy",
+  xz: "field-map.plane.xz",
+  yz: "field-map.plane.yz",
+};
 
 type PlanarPatch = NonNullable<VisualizationStatePatch["planar"]>;
 
@@ -294,10 +314,10 @@ function capabilityReason(capability: FieldMapCapability): string | undefined {
 }
 
 /**
- * Inspector 2D tab (spec 23 §5): status line, section plane, "Field in
- * <target>", then the collapsible view-wide "2D view" group (field layer list,
- * section details, crop, point and wireframe styles). Every control writes
- * immediately.
+ * Inspector 2D tab (spec 23 §5): status line, expanded Field layers & Field
+ * in <target>, expanded Section plane (single XY|XZ|YZ control), unified
+ * FDM/FEM Mesh & Discretization, Wireframe, Crop and view, and Provenance.
+ * Every control writes immediately.
  */
 export function PlanarVisualizationSection({ selection }: { selection: Selection }) {
   const kernel = useKernel();
@@ -323,6 +343,8 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
   const selectionKey = selection.nodeId ?? "";
   const [pickedLayer, setPickedLayer] = useState<{ key: string; id: string } | null>(null);
   const surfaceEvidence = useFieldMapSurfaceEvidenceStatus();
+  const displayOptions = useFieldMapDisplayOptions();
+  const meshTruncated = useFieldMapMeshTruncated();
   const monitors = usePlanarMonitorsResource({ enabled: coverage.supported });
   const publishedGeometry = useSyncExternalStore(
     fieldMapSurfaceStore.subscribe,
@@ -338,12 +360,27 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
   const fieldCatalog = useFieldCatalogResource({ enabled: coverage.supported });
   const quantityCatalog = useQuantityCatalogResource({ enabled: coverage.supported });
   const scene = useSceneResource({ enabled: coverage.supported });
+  const domain = useDomainMetaResource({ enabled: coverage.supported });
   const authoredObjectIds = useMemo(() => authoredMagneticObjectIds(scene.data), [scene.data]);
   const hasAuthoredMagnetization = authoredObjectIds.length > 0;
   const discretization = useSessionStatusSelector(
     (status) => resolveSessionDiscretization(status.data),
     { enabled: coverage.supported },
   );
+  const meshQualitySupported = useSessionStatusSelector(
+    (status) => {
+      const caps = status.data?.capabilities;
+      if (!caps) return false;
+      const lane = resolveSessionDiscretization(status.data);
+      if (lane !== "fem") return false;
+      const sharedMeshOp = resolveActiveLaneOperation(caps.active_lane ?? null, "shared_mesh_build");
+      return sharedMeshOp.enabled || Boolean(caps.explicit_topology);
+    },
+    { enabled: coverage.supported },
+  );
+  const fdmMultilayer = useFdmMultilayerLayoutResource({
+    enabled: coverage.supported && discretization === "fdm",
+  });
   const planarSourceKey = planar?.source?.kind === "monitor" ? planar.source.monitor_id ?? "" : "default";
   /* Keep the source object stable: resource hooks use its identity in their
    * canonical query key, while the React compiler cannot prove the derived
@@ -384,6 +421,7 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
 
   const resetDisplay = useCallback(() => {
     visualizationSync.queuePatch({ planar: defaultPlanarDisplayPatch() });
+    fieldMapDisplayStore.reset();
     void visualizationSync.flushNow?.();
   }, [visualizationSync]);
   const acceptLiveChanges = useCallback(() => true, []);
@@ -398,10 +436,22 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
   );
 
   if (!coverage.supported) {
-    return <InspectorGroup title="2D visualization"><FieldRow label="Availability" value="Not a spatial target" /><FieldRow label="Reason" value="quantity_or_target_not_spatial" /></InspectorGroup>;
+    return (
+      <InspectorGroup title="2D visualization">
+        <FieldRow label="Availability" value="Not a spatial target" />
+        <FieldRow label="Reason" value="quantity_or_target_not_spatial" />
+      </InspectorGroup>
+    );
   }
   if (!planar) {
-    return <InspectorGroup title="2D visualization"><FieldRow label="Availability" value={visualization.status === "error" ? "Unavailable" : "Loading planar visualization state"} /></InspectorGroup>;
+    return (
+      <InspectorGroup title="2D visualization">
+        <FieldRow
+          label="Availability"
+          value={visualization.status === "error" ? "Unavailable" : "Loading planar visualization state"}
+        />
+      </InspectorGroup>
+    );
   }
 
   const patch = (next: PlanarPatch) => visualizationSync.queuePatch({ planar: next });
@@ -416,11 +466,14 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
   const runCommand = (commandId: string) =>
     void kernel.commands.execute(commandId, createCommandContext("inspector", kernel));
 
-  // Quantity options of the layer editor.
+  // Quantity options of the layer editor — supports 1-comp scalars, 2/3-comp vectors, and tensors (2D-08).
   const availableQuantities = (fieldCatalog.data?.quantities ?? []).filter(
-    (quantity) => quantity.available && (!quantityCatalog.data ||
-      Boolean(quantityCatalog.data.quantities.find((entry) => entry.id === quantity.quantity_id &&
-        quantityCatalogEntrySupportsAnySpatialVisualization(entry)))),
+    (quantity) =>
+      quantity.available &&
+      quantity.location?.trim().toLowerCase() !== "global" &&
+      (!quantityCatalog.data ||
+        Boolean(quantityCatalog.data.quantities.find((entry) => entry.id === quantity.quantity_id &&
+          quantityCatalogEntrySupportsAnySpatialVisualization(entry)))),
   );
   const backendLayerQuantities = availableQuantities.flatMap<PlanarFieldQuantityOption>((quantity) => {
     const entry = quantityCatalog.data?.quantities.find((candidate) => candidate.id === quantity.quantity_id);
@@ -438,8 +491,16 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
         })),
       }];
     }
-    // Layers accept the established three-component field projections.
-    if (quantity.components !== 3) return [];
+    if (quantity.components === 1) {
+      return [{
+        id: quantity.quantity_id,
+        label: quantity.label,
+        unit: quantity.unit,
+        vector: false,
+        components: [{ value: "magnitude", label: "Scalar value", outputKind: "scalar" as const }],
+      }];
+    }
+    if (quantity.components !== 2 && quantity.components !== 3) return [];
     return [{
       id: quantity.quantity_id,
       label: quantity.label,
@@ -463,13 +524,78 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
         ]
       : backendLayerQuantities;
 
-  // Layer targets and labels.
+  // Unified FDM + FEM layer targets and scope candidates gated by session capabilities (2D-08).
   const airboxLabel = registryTargets?.airbox.label ?? "Airbox";
-  const objectTargets = (registryTargets?.objects ?? []).map((entry) => ({
+  const objectTargets: PlanarFieldLayerCandidate[] = (registryTargets?.objects ?? []).map((entry) => ({
+    group: "Objects",
     id: `object:${entry.scope_id}`,
     label: entry.label ?? entry.scope_id,
     target: { id: `object:${entry.scope_id}`, kind: "object" as const, label: entry.label ?? entry.scope_id },
   }));
+
+  const meshPartScopeAllowed = planarScopeCapability({ discretization, scopeKind: "mesh_part" }).enabled;
+  const partTargets: PlanarFieldLayerCandidate[] = meshPartScopeAllowed
+    ? (registryTargets?.parts ?? [])
+        .filter((entry) => entry.scope_id !== "airbox" && entry.scope_id !== "part:__air__")
+        .map((entry) => ({
+          group: "Mesh parts",
+          id: `part:${entry.scope_id}`,
+          label: entry.label ?? entry.scope_id,
+          target: { id: `part:${entry.scope_id}`, kind: "part" as const, label: entry.label ?? entry.scope_id },
+        }))
+    : [];
+
+  const regionScopeAllowed = planarScopeCapability({ discretization, scopeKind: "region" }).enabled;
+  const regionTargets: PlanarFieldLayerCandidate[] = regionScopeAllowed
+    ? (scene.data?.objects ?? []).flatMap<PlanarFieldLayerCandidate>((rawObj) => {
+        const obj = asAuthoredRecord(rawObj);
+        const objectId = typeof obj?.id === "string" && obj.id.trim() ? obj.id.trim() : null;
+        if (!objectId || obj?.visible === false) return [];
+        const objectLabel =
+          objectTargets.find((entry) => entry.id === `object:${objectId}`)?.label ??
+          (typeof obj?.name === "string" && obj.name.trim() ? obj.name.trim() : objectId);
+        const regions = Array.isArray(obj?.regions) ? obj.regions : [];
+        return regions.flatMap<PlanarFieldLayerCandidate>((rawRegion) => {
+          const region = asAuthoredRecord(rawRegion);
+          if (!region || region.enabled === false) return [];
+          const regionId = typeof region.id === "string" && region.id.trim() ? region.id.trim() : null;
+          if (!regionId) return [];
+          const regionName = typeof region.name === "string" && region.name.trim() ? region.name.trim() : regionId;
+          const targetId = `region:${objectId}:${encodeURIComponent(regionId)}`;
+          const label = `${objectLabel} / ${regionName}`;
+          return [{
+            group: "Regions",
+            id: targetId,
+            label,
+            target: { id: targetId, kind: "region" as const, label },
+          }];
+        });
+      })
+    : [];
+
+  const fdmLayerScopeAllowed = planarScopeCapability({ discretization, scopeKind: "layer" }).enabled;
+  const fdmLayerTargets: PlanarFieldLayerCandidate[] =
+    fdmLayerScopeAllowed && fdmMultilayer.data?.available
+      ? (fdmMultilayer.data.layers ?? []).map((layerEntry) => {
+          const target = targetForFdmNativeLayer(layerEntry.layer_id, layerEntry.magnet_name || layerEntry.layer_id);
+          return {
+            group: "Multilayer FDM",
+            id: layerIdForTarget(target),
+            label: layerEntry.magnet_name || layerEntry.layer_id,
+            target,
+          };
+        })
+      : [];
+
+  const allCandidates: PlanarFieldLayerCandidate[] = [
+    { group: "Domain", id: "all", label: "All objects", target: "all" },
+    { group: "Domain", id: "airbox", label: airboxLabel, target: AIRBOX_VISUALIZATION_TARGET },
+    ...objectTargets,
+    ...regionTargets,
+    ...partTargets,
+    ...fdmLayerTargets,
+  ];
+
   const targetLabelForLayer = (layer: PlanarFieldLayer): string => {
     if (layer.id === "all") return "All objects";
     if (layer.view_scope.kind === "airbox") return airboxLabel;
@@ -477,13 +603,24 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
       const scopeId = layer.view_scope.scope_id;
       return objectTargets.find((entry) => entry.id === `object:${scopeId}`)?.label ?? scopeId;
     }
-    return "scope_id" in layer.view_scope ? layer.view_scope.scope_id : layer.id;
+    if (layer.view_scope.kind === "mesh_part") {
+      const scopeId = layer.view_scope.scope_id;
+      return partTargets.find((entry) => entry.id === `part:${scopeId}`)?.label ?? scopeId;
+    }
+    if (layer.view_scope.kind === "region") {
+      const { scope_id: objectId, region_id: regionId } = layer.view_scope;
+      const canonicalId = `region:${objectId}:${encodeURIComponent(regionId)}`;
+      return regionTargets.find((entry) => entry.id === canonicalId)?.label ?? `${objectId} / ${regionId}`;
+    }
+    if (layer.view_scope.kind === "layer") {
+      const scopeId = layer.view_scope.scope_id;
+      return fdmLayerTargets.find((entry) => entry.id === `layer:${scopeId}`)?.label ?? scopeId;
+    }
+    return "scope_id" in layer.view_scope && typeof layer.view_scope.scope_id === "string"
+      ? layer.view_scope.scope_id
+      : layer.id;
   };
-  const allCandidates: PlanarFieldLayerCandidate[] = [
-    { id: "all", label: "All objects", target: "all" },
-    { id: "airbox", label: airboxLabel, target: AIRBOX_VISUALIZATION_TARGET },
-    ...objectTargets,
-  ];
+
   const layerIds = new Set(fieldLayers.map((layer) => layer.id));
   const candidates = allCandidates.filter((candidate) => !layerIds.has(candidate.id));
 
@@ -499,37 +636,56 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
         id: selectedTargetLayerId,
         label: selectedTargetLayerId === "airbox"
           ? airboxLabel
-          : objectTargets.find((entry) => entry.id === selectedTargetLayerId)?.label
+          : allCandidates.find((entry) => entry.id === selectedTargetLayerId)?.label
             ?? selectedTarget.label
             ?? visualizationStateScopeIdForTarget(selectedTarget),
         target: selectedTarget,
       }
     : null;
   const inherited = emptyTarget ? inheritedFieldLayer(fieldLayers, emptyTarget.target) : null;
-  const addLayer = (candidate: PlanarFieldLayerCandidate, quantityId?: string) => {
+
+  // Field-layer availability comes from planarScopeCapability (not wireframe override support).
+  const selectedScopeReason = selectedTarget
+    ? capabilityReason(planarScopeCapability({ discretization, scopeKind: scopeKindForTarget(selectedTarget) }))
+    : undefined;
+  const fieldTargetReason = selectedLayer
+    ? selectedLayer.id === selectedTargetLayerId
+      ? selectedScopeReason ?? (selectedTarget?.kind === "object" || selectedTarget?.kind === "part" || selectedTarget?.kind === "airbox" ? planarTargetReason : undefined)
+      : capabilityReason(planarScopeCapability({ discretization, scopeKind: selectedLayer.view_scope.kind }))
+    : emptyTarget
+      ? selectedScopeReason ?? (selectedTarget?.kind === "object" || selectedTarget?.kind === "part" || selectedTarget?.kind === "airbox" ? planarTargetReason : undefined)
+      : undefined;
+
+  const addLayer = (candidate: PlanarFieldLayerCandidate, chosenQuantityId?: string) => {
     let layer = createFieldLayer(candidate.target);
     const options = layer.view_scope.kind === "airbox"
       ? layerQuantities.filter((quantity) => quantity.id !== "m")
       : layerQuantities;
-    const chosen = quantityId ?? layer.quantity_id;
+    const chosen = chosenQuantityId ?? layer.quantity_id;
     if (options.length > 0 && (chosen !== layer.quantity_id || !options.some((quantity) => quantity.id === chosen))) {
       const quantity = options.find((option) => option.id === chosen) ?? options[0]!;
       const component = quantity.components.find((option) => option.value === "magnitude")?.value
         ?? quantity.components[0]?.value
         ?? "magnitude";
+      const scalar = isScalarQuantityOption(quantity);
       layer = {
         ...layer,
         quantity_id: quantity.id,
         component: component as PlanarFieldLayer["component"],
-        // Direction colours belong to magnetization; other fields start as magnitude maps.
-        colormap: quantity.id === "m" ? layer.colormap : SCALAR_COLOR_PALETTE_ITEMS[0]?.value ?? "viridis",
+        // Direction colours belong to magnetization; scalars and other fields start with a scalar palette.
+        colormap: quantity.id === "m" && !scalar ? layer.colormap : SCALAR_COLOR_PALETTE_ITEMS[0]?.value ?? "viridis",
+        ...(scalar ? { vectors_visible: false, streamlines_visible: false } : {}),
       };
     }
     const result = addFieldLayer(fieldLayers, layer);
     if ("refused" in result) return;
     writeLayers(result.layers, layer.id, { flush: true });
     setPickedLayer({ key: selectionKey, id: layer.id });
+    fieldMapDisplayStore.setActiveLayerId(layer.id);
   };
+
+  const isScalarLayer = (layer: PlanarFieldLayer): boolean =>
+    isScalarQuantityOption(layerQuantities.find((quantity) => quantity.id === layer.quantity_id));
 
   // Base-sample capabilities (mesh descriptor, occupancy) shared by all layers.
   const selectedDescriptor = fieldCatalog.data?.quantities.find((quantity) => quantity.quantity_id === quantityId);
@@ -568,14 +724,16 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
     ...(capabilities.points.enabled ? {} : { points: capabilityReason(capabilities.points) }),
   };
 
-  // Section geometry: the mounted surface publishes it; otherwise the base meta or authored scene fallback.
+  // Section geometry: enrich with FDM `domain.data.grid` nativeResolution so 1:1 / 1/2 / 1/4 presets stay live (2D-07).
   const plane = planar.default_slice.plane as PlanarSectionPlane;
   const authoredSectionFallback =
     hasAuthoredMagnetization && !liveMetaAvailable
       ? resolveAuthoredSectionFallback(scene.data, authoredObjectIds, plane)
       : null;
-  const sectionGeometry = publishedGeometry
-    ?? resolvePlanarSectionGeometryFromMeta(meta.data?.section, plane)
+  const sectionGeometry =
+    withDomainNativeResolution(publishedGeometry, domain.data)
+    ?? resolvePlanarSectionGeometryFromMeta(meta.data?.section, plane, domain.data)
+    ?? resolvePlanarSectionGeometry(domain.data, plane)
     ?? authoredSectionFallback?.sectionGeometry
     ?? null;
   const axes = planarSectionAxes(plane);
@@ -601,6 +759,7 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
               ? "Unavailable"
               : "Loading";
   const meshState = capabilities.mesh.enabled ? "Mesh ready" : "Mesh unavailable";
+  const discretizationBadge = discretization === "fem" ? "FEM" : discretization === "fdm" ? "FDM" : null;
 
   const planarTargetOverride = planarTarget && planarTargetReason === undefined
     ? findPlanarTargetWireframeOverride(planar.target_overrides, planarTarget)
@@ -609,11 +768,8 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
     ? resolvePlanarTargetWireframeStyle(planar.wireframe_style, planar.target_overrides, planarTarget)
     : planar.wireframe_style;
 
-  const sectionPosition = sectionGeometry
-    ? `${sectionGeometry.normal} = ${formatSectionLength(sectionGeometry.normalMin + planar.default_slice.position_fraction * sectionGeometry.normalExtent)}`
-    : null;
-  const monitorSource = planar.source.kind === "monitor";
-  const viewSummary = `${plane.toUpperCase()}${sectionPosition ? ` · ${sectionPosition}` : ""} · ${fieldLayers.length} field ${fieldLayers.length === 1 ? "layer" : "layers"}`;
+  const meshCodec = meta.data?.mesh_overlay_descriptor?.codec ?? null;
+  const cutElementCount = meta.data?.section?.cut_element_count ?? null;
 
   return (
     <div className="fm-inspector-panel grid min-w-0 gap-fm-inspector-group" data-planar-layer-model={layerModel}>
@@ -625,26 +781,40 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
       >
         <span className="fm-planar-status-line__item" data-tone={dataState === "Live" ? "success" : "neutral"}>{dataState}</span>
         <span className="fm-planar-status-line__item" data-tone={capabilities.mesh.enabled ? "success" : "degraded"}>{meshState}</span>
+        {discretizationBadge ? (
+          <span className="fm-planar-status-line__pill" data-lane={discretization}>
+            {discretizationBadge}
+          </span>
+        ) : null}
       </p>
-      <div className="fm-inspector-form-field" data-slot="planar-quick-plane">
-        <span className="fm-inspector-form-field__label">Section plane</span>
-        <SegmentedControl
-          aria-label="Section plane"
-          columns={3}
-          options={PLANE_OPTIONS.map((option) => ({ label: option.label, value: option.value, disabled: monitorSource }))}
-          value={plane}
-          onValueChange={(value) => {
-            const option = PLANE_OPTIONS.find((entry) => entry.value === value);
-            if (option) runCommand(option.commandId);
+
+      <InspectorGroup
+        collapsible
+        defaultOpen
+        badge={`${fieldLayers.length} / ${PLANAR_FIELD_LAYERS_MAX}`}
+        description="Every object, region, mesh part, layer, or Airbox with its own setting. Top row draws first."
+        icon={<Layers aria-hidden="true" size={16} strokeWidth={1.75} />}
+        title="Field layers"
+        variant="nav"
+      >
+        <PlanarFieldLayerList
+          candidates={candidates}
+          isScalarLayer={isScalarLayer}
+          layers={fieldLayers}
+          selectedLayerId={selectedLayer?.id ?? null}
+          targetLabel={targetLabelForLayer}
+          viewMasks={planar.layers}
+          onAdd={(candidate) => addLayer(candidate)}
+          onSelect={(id) => {
+            setPickedLayer({ key: selectionKey, id });
+            fieldMapDisplayStore.setActiveLayerId(id);
           }}
+          onWrite={writeLayers}
         />
-        <span className="fm-inspector-form-field__hint">
-          {monitorSource
-            ? "Defined by the monitor. Choose Source: Default under 2D view to change it."
-            : `${sectionPosition ?? "Waiting for the section extent"} · shared by every object in the 2D view`}
-        </span>
-      </div>
+      </InspectorGroup>
+
       <PlanarTargetFieldSection
+        contourLevels={displayOptions.contourLevels}
         emptyTarget={emptyTarget}
         inherited={inherited}
         layer={selectedLayer}
@@ -652,11 +822,48 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
         passReasons={passReasons}
         quantities={layerQuantities}
         targetLabel={selectedLayer ? targetLabelForLayer(selectedLayer) : ""}
-        targetReason={selectedLayer && selectedLayer.id === selectedTargetLayerId ? planarTargetReason : emptyTarget ? planarTargetReason : undefined}
+        targetReason={fieldTargetReason}
+        vectorBudget={planar.resolution.vector_budget}
         viewMasks={planar.layers}
         onAdd={addLayer}
+        onContourLevelsChange={(levels) => fieldMapDisplayStore.setContourLevels(levels)}
+        onVectorBudgetChange={(budget) =>
+          patch(planarResolutionPatch(planar.resolution, { vector_budget: Math.round(budget) }))
+        }
         onWrite={writeLayers}
       />
+
+      <PlanarSectionPlaneSection
+        cutElementCount={cutElementCount}
+        defaultSlice={planar.default_slice}
+        geometry={sectionGeometry}
+        monitors={monitors.data?.monitors ?? []}
+        objectLayers={objectLayers}
+        source={planar.source}
+        onSelectPlane={(nextPlane) => runCommand(PLANE_COMMAND_IDS[nextPlane])}
+        patch={patch}
+      />
+
+      <PlanarQualitySection
+        boundariesCapability={capabilities.boundaries}
+        canOpenMeshQuality={meshQualitySupported}
+        capability={capabilities.raster}
+        cellSpacing={sectionGeometry?.cellSpacing ?? null}
+        cutElementCount={cutElementCount}
+        discretization={discretization}
+        interaction={planar.interaction}
+        layers={planar.layers}
+        meshCodec={meshCodec}
+        meshTruncated={meshTruncated}
+        quality={planar.quality}
+        rasterSmoothing={displayOptions.rasterSmoothing}
+        resolution={planar.resolution}
+        resolutionPresets={resolutionPresets}
+        onOpenMeshQuality={() => runCommand("mesh.open-quality")}
+        onRasterSmoothingChange={(mode) => fieldMapDisplayStore.setRasterSmoothing(mode)}
+        patch={patch}
+      />
+
       {planar.layers.mesh || planar.layers.boundaries ? (
         <PlanarWireframeSection
           disabled={planarTarget === null || planarTargetReason !== undefined}
@@ -675,62 +882,23 @@ export function PlanarVisualizationSection({ selection }: { selection: Selection
           style={planarWireframeStyle}
         />
       ) : null}
-      <InspectorGroup
-        collapsible
-        defaultOpen={false}
-        description="Applies to the whole 2D view, not only to the selected object."
-        icon={<Monitor aria-hidden="true" size={16} strokeWidth={1.75} />}
-        summary={viewSummary}
-        title="2D view"
-        variant="nav"
-      >
-        <InspectorGroup
-          icon={<Layers aria-hidden="true" size={16} strokeWidth={1.75} />}
-          badge={`${fieldLayers.length} / ${PLANAR_FIELD_LAYERS_MAX}`}
-          description="Every object or Airbox with its own setting. The first row is drawn on top."
-          title="Field layers"
-        >
-          <PlanarFieldLayerList
-            candidates={candidates}
-            layers={fieldLayers}
-            selectedLayerId={selectedLayer?.id ?? null}
-            targetLabel={targetLabelForLayer}
-            viewMasks={planar.layers}
-            onAdd={(candidate) => addLayer(candidate)}
-            onSelect={(id) => setPickedLayer({ key: selectionKey, id })}
-            onWrite={writeLayers}
-          />
-        </InspectorGroup>
-        <PlanarSectionPlaneSection
-          defaultSlice={planar.default_slice}
-          geometry={sectionGeometry}
-          monitors={monitors.data?.monitors ?? []}
-          objectLayers={objectLayers}
-          source={planar.source}
-          patch={patch}
-        />
-        <PlanarCropViewSection
-          axisLabels={axes}
-          crop={planar.crop ?? null}
-          fullBounds={fullBounds}
-          quality={<PlanarQualitySection capability={capabilities.raster} interaction={planar.interaction} patch={patch} quality={planar.quality} resolution={planar.resolution} resolutionPresets={resolutionPresets} />}
-          zoom={planar.interaction.zoom}
-          onClear={() => visualizationSync.queuePlanarCropPatch(null)}
-          onCrop={(crop: PlanarCropState) => visualizationSync.queuePlanarCropPatch(crop)}
-          onFit={() => runCommand("field-map.fit")}
-        />
-        {planar.layers.points ? <PlanarPointsSection patch={patch} style={planar.point_style} /> : null}
-      </InspectorGroup>
-      <InspectorGroup
-        collapsible
-        defaultOpen={false}
-        icon={<Settings2 aria-hidden="true" size={16} strokeWidth={1.75} />}
-        summary="Provenance"
-        title="Advanced"
-        variant="nav"
-      >
-        <PlanarProvenanceSection meta={meta} source={source} />
-      </InspectorGroup>
+
+      <PlanarCropViewSection
+        aspectMode={displayOptions.aspectMode}
+        axisLabels={axes}
+        crop={planar.crop ?? null}
+        fullBounds={fullBounds}
+        zoom={planar.interaction.zoom}
+        onAspectModeChange={(mode) => fieldMapDisplayStore.setAspectMode(mode)}
+        onClear={() => visualizationSync.queuePlanarCropPatch(null)}
+        onCrop={(crop: PlanarCropState) => visualizationSync.queuePlanarCropPatch(crop)}
+        onFit={() => runCommand("field-map.fit")}
+        onZoomChange={(zoom) => patch(planarInteractionPatch(planar.interaction, { zoom }))}
+      />
+
+      {planar.layers.points ? <PlanarPointsSection patch={patch} style={planar.point_style} /> : null}
+
+      <PlanarProvenanceSection meta={meta} source={source} />
     </div>
   );
 }

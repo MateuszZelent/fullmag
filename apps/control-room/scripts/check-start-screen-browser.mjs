@@ -30,6 +30,7 @@ const pageMarkup = (inspectorState) => `
         <div class="fm-start-tiles">
           <button class="fm-start-tile">FDM</button><button class="fm-start-tile">FEM</button>
           <button class="fm-start-tile">Template</button><button class="fm-start-tile">Import</button>
+          <button class="fm-start-tile fm-start-tile--analyze">Analyze</button>
           <button class="fm-start-tile fm-start-tile--script">Open script…</button>
         </div>
         <div class="fm-start-recent-kinds" id="kinds"><span>All · Projects · Scripts</span></div>
@@ -85,7 +86,8 @@ try {
       const rect = (selector) => document.querySelector(selector)?.getBoundingClientRect();
       const start = rect(".fm-start");
       const inspector = document.querySelector("#inspector");
-      const tiles = [...document.querySelectorAll(".fm-start-tile")].map((t) => t.getBoundingClientRect().top);
+      const tiles = [...document.querySelectorAll(".fm-start-tile")].map((t) => Math.round(t.getBoundingClientRect().top));
+      const tileRowCounts = [...tiles.reduce((counts, top) => counts.set(top, (counts.get(top) ?? 0) + 1), new Map()).values()];
       const status = rect(".fm-start-status");
       const rail = rect(".fm-start__rail");
       const path = document.querySelector(".fm-start-row__path");
@@ -99,7 +101,8 @@ try {
         inspectorExists: Boolean(inspector),
         inspectorDisplay: inspector ? getComputedStyle(inspector).display : "absent",
         inspectorWidth: inspector?.getBoundingClientRect().width ?? 0,
-        tilesOnOneRow: new Set(tiles.map((t) => Math.round(t))).size === 1,
+        tileGridColumns: columnsOf(".fm-start-tiles"),
+        tileRowCounts,
         statusAtBottom: Math.abs(status.bottom - start.bottom) <= 1,
         statusFullWidth: Math.abs(status.width - start.width) <= 1,
         railAboveStatus: rail.bottom <= status.top + 1,
@@ -124,7 +127,8 @@ try {
   assert.equal(wide.inspectorExists, true, "A selected Home item renders its inspector");
   assert.equal(wide.inspectorDisplay !== "none", true, "Inspector visible at 1680px");
   assert.ok(Math.abs(wide.inspectorWidth - 364) <= 1, `Inspector is 364px wide, got ${wide.inspectorWidth}`);
-  assert.ok(wide.tilesOnOneRow, "The five launch tiles share one row at 1680px");
+  assert.equal(wide.tileGridColumns, 3, "The launch tiles use a 3-column grid at 1680px");
+  assert.deepEqual(wide.tileRowCounts, [3, 3], "The six launch tiles form a balanced 3x2 grid at 1680px");
   assert.ok(wide.scriptRowSharesProjectGrid, "A script row uses the project row grid");
   assert.ok(wide.scriptRowHeightMatches, "A script row is as tall as a project row");
   assert.ok(wide.pyBadgeWidth > 0, "The .py badge renders");

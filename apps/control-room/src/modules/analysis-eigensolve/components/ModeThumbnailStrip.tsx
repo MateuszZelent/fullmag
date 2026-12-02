@@ -1,0 +1,196 @@
+"use client";
+
+import { useEffect, useRef, type JSX } from "react";
+
+import { analysisContextStore } from "@/kernel/analysis";
+import { resolveScientificChartPalette } from "@/shared/charts/ScientificEChart";
+import { Badge } from "@/shared/ui/Badge";
+import { SegmentedControl } from "@/shared/ui/SegmentedControl";
+import {
+  buildModeThumbnailPixels,
+  formatEigenNumber,
+  selectEigenModeIntoContext,
+  type EigenModeEntry,
+  type EigenModeSortKey,
+} from "../eigensolveModel";
+import { eigensolveModuleStore, useEigensolveSelector } from "../eigensolveStore";
+
+export interface ModeThumbnailStripProps {
+  readonly modes: readonly EigenModeEntry[];
+  readonly selectedModeId: string | null;
+}
+
+const SORT_OPTIONS: readonly { label: string; value: EigenModeSortKey }[] = [
+  { label: "f", value: "frequency" },
+  { label: "η_ν", value: "eta" },
+  { label: "V_eff/V", value: "veff" },
+  { label: "α_eff", value: "alpha_eff" },
+];
+
+function ModeMiniCanvas({ mode }: { readonly mode: EigenModeEntry }): JSX.Element {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const palette = resolveScientificChartPalette(canvas);
+    ctx.fillStyle = palette.background;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    if (mode.thumbnailGrid && typeof document !== "undefined") {
+      const pixels = buildModeThumbnailPixels(mode.thumbnailGrid);
+      const offscreen = document.createElement("canvas");
+      offscreen.width = pixels.width;
+      offscreen.height = pixels.height;
+      const octx = offscreen.getContext("2d");
+      if (octx) {
+        const img = octx.createImageData(pixels.width, pixels.height);
+        img.data.set(pixels.rgba);
+        octx.putImageData(img, 0, 0);
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(offscreen, 0, 0, canvas.width, canvas.height);
+      }
+      return;
+    }
+
+    // Crisp schematic badge indicator when spatial vector has not yet been streamed
+    ctx.strokeStyle = palette.borderControl;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(4, 4, canvas.width - 8, canvas.height - 8);
+    ctx.fillStyle = palette.textMuted;
+    ctx.font = `10px ${palette.monoFontFamily}`;
+    ctx.textAlign = "center";
+    ctx.fillText(`ν=${mode.modeIndex}`, canvas.width * 0.5, canvas.height * 0.5 + 3);
+  }, [mode.modeIndex, mode.thumbnailGrid]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      width={72}
+      height={54}
+      style={{
+        width: 72,
+        height: 54,
+        borderRadius: "var(--fm-radius-sm)",
+        border: "1px solid var(--fm-border-subtle)",
+        display: "block",
+      }}
+      aria-hidden="true"
+    />
+  );
+}
+
+/**
+ * Sortable (`f | eta_nu | V_eff/V | alpha_eff`) Visual Mode Thumbnail Strip.
+ * Clicking any mode card loads it into `analysisContextStore.setActiveResultFieldRef(...)`.
+ */
+export function ModeThumbnailStrip({
+  modes,
+  selectedModeId,
+}: ModeThumbnailStripProps): JSX.Element {
+  const sortBy = useEigensolveSelector((s) => s.sortBy);
+
+  return (
+    <section
+      className="fm-analysis-plots__panel"
+      aria-label="Eigenmode Visual Thumbnail Strip"
+      style={{ display: "flex", flexDirection: "column", minInlineSize: 0 }}
+    >
+      <header className="fm-analysis-plots__header">
+        <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", minInlineSize: 0 }}>
+          <h3>Visual Mode Thumbnail Strip</h3>
+          <Badge variant="secondary">{modes.length} modes</Badge>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)" }}>
+          <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)" }}>
+            Sort by:
+          </span>
+          <SegmentedControl
+            aria-label="Sort eigenmodes"
+            options={SORT_OPTIONS}
+            value={sortBy}
+            onValueChange={(next) => eigensolveModuleStore.patchState({ sortBy: next })}
+          />
+        </div>
+      </header>
+
+      <div
+        role="listbox"
+        aria-label="Eigenmodes"
+        style={{
+          display: "flex",
+          gap: "var(--fm-space-2)",
+          padding: "var(--fm-space-3)",
+          overflowX: "auto",
+          scrollbarGutter: "stable",
+          overscrollBehavior: "contain",
+          minInlineSize: 0,
+        }}
+      >
+        {modes.length === 0 ? (
+          <div style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)" }}>
+            No eigenmode spectrum loaded yet. Open an eigensolve stage or saved FEM/FDM eigenmode run to inspect mode thumbnails.
+          </div>
+        ) : (
+          modes.map((mode) => {
+            const isSelected = mode.id === selectedModeId;
+            return (
+              <button
+                key={mode.id}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                onClick={() => {
+                  eigensolveModuleStore.patchState({ selectedModeId: mode.id });
+                  selectEigenModeIntoContext(mode, analysisContextStore);
+                }}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  gap: 4,
+                  minWidth: 108,
+                  padding: "var(--fm-space-2)",
+                  borderRadius: "var(--fm-radius-md)",
+                  border: isSelected
+                    ? "1px solid var(--fm-analyze-accent, var(--fm-chart-mauve))"
+                    : "1px solid var(--fm-border-default)",
+                  background: isSelected ? "var(--fm-bg-selected)" : "var(--fm-bg-panel)",
+                  color: "var(--fm-text-primary)",
+                  cursor: "pointer",
+                  fontVariantNumeric: "tabular-nums",
+                  textAlign: "center",
+                  flexShrink: 0,
+                }}
+              >
+                <ModeMiniCanvas mode={mode} />
+                <span
+                  style={{
+                    fontSize: "var(--fm-font-size-xs)",
+                    fontWeight: 600,
+                    maxWidth: 96,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {mode.label}
+                </span>
+                <span style={{ fontSize: 11, color: "var(--fm-text-secondary)" }}>
+                  {formatEigenNumber(mode.frequencyGHz, 2, "GHz")}
+                </span>
+                <span style={{ fontSize: 10, color: "var(--fm-text-muted)" }}>
+                  η={formatEigenNumber(mode.eta, 2)} · V={formatEigenNumber(mode.veffRatio, 2)}
+                </span>
+              </button>
+            );
+          })
+        )}
+      </div>
+    </section>
+  );
+}

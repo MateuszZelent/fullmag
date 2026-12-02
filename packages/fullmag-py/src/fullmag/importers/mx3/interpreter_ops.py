@@ -7,6 +7,13 @@ import re
 from typing import Any, Callable
 
 from .ast_nodes import Expr, Ident, MethodCallExpr, Mx3InterpretError
+from .interpreter_assets import (
+    eval_csv_points,
+    load_csv_datafile,
+    parse_ovf_header,
+    read_bounded_text,
+    resolve_contained_asset_path,
+)
 from .interpreter_state import (
     _CONFIG_CONSTRUCTOR_NAMES,
     _DEFERRED_CAPABLE_LVALUES,
@@ -30,89 +37,6 @@ from .values import (
     Mx3Vector,
     SymbolicRuntimeValue,
 )
-
-
-def _resolve_asset_path(source_path: Path | None, rel_path: str) -> Path | None:
-    if source_path is None or not rel_path:
-        return None
-    base = source_path.parent.resolve()
-    candidate = Path(rel_path)
-    if candidate.is_absolute():
-        return candidate if candidate.exists() else None
-    resolved = (base / candidate).resolve()
-    try:
-        resolved.relative_to(base)
-    except ValueError:
-        return None
-    return resolved if resolved.exists() else None
-
-
-def _parse_ovf_header(path: Path) -> tuple[tuple[int, int, int], tuple[float, float, float]] | None:
-    meta: dict[str, float] = {}
-    try:
-        with path.open("rb") as handle:
-            for _ in range(100):
-                raw = handle.readline()
-                if not raw:
-                    break
-                line = raw.decode("latin1").strip()
-                if line.startswith("# Begin: Data"):
-                    break
-                m = re.match(r"^#\s*([a-zA-Z0-9_]+)\s*:\s*(.+)$", line)
-                if m:
-                    k = m.group(1).lower()
-                    if k in {"xnodes", "ynodes", "znodes", "xstepsize", "ystepsize", "zstepsize"}:
-                        meta[k] = float(m.group(2).strip())
-    except OSError:
-        return None
-    required = ("xnodes", "ynodes", "znodes", "xstepsize", "ystepsize", "zstepsize")
-    if not all(k in meta for k in required):
-        return None
-    return (
-        (int(meta["xnodes"]), int(meta["ynodes"]), int(meta["znodes"])),
-        (float(meta["xstepsize"]), float(meta["ystepsize"]), float(meta["zstepsize"])),
-    )
-
-
-def _load_csv_datafile(
-    path: Path, xcol: int, ycol: int
-) -> list[tuple[float, float]]:
-    points: list[tuple[float, float]] = []
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return points
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = [p.strip() for p in re.split(r"[,;\s]+", line) if p.strip()]
-        if max(xcol, ycol) < len(parts):
-            try:
-                points.append((float(parts[xcol]), float(parts[ycol])))
-            except ValueError:
-                continue
-    return points
-
-
-def _eval_csv_points(points: list[tuple[float, float]], method: str, x: float) -> float:
-    if not points:
-        return 0.0
-    m = method.lower()
-    if x <= points[0][0]:
-        return points[0][1]
-    if x >= points[-1][0]:
-        return points[-1][1]
-    for (x0, y0), (x1, y1) in zip(points, points[1:]):
-        if x0 <= x <= x1:
-            if m == "step":
-                return y0
-            if m == "nearest":
-                return y0 if abs(x - x0) <= abs(x1 - x) else y1
-            if x1 == x0:
-                return y0
-            return y0 + (y1 - y0) * ((x - x0) / (x1 - x0))
-    return points[-1][1]
 
 
 def _smooth_7_down(n: int) -> int:
@@ -263,7 +187,7 @@ class _InterpreterOpsMixin:
                 self.state.unsupported.append(
                     UnsupportedItem(
                         line=line,
-                        text=f'TableAddVar(..., "{vname}", "{vunit}")',
+                        text=f"TableAddVar(..., {vname!r}, {vunit!r})",
                         symbol="TableAddVar",
                         reason="custom script variable columns in TableAddVar are not supported by Fullmag table_autosave",
                         status="unsupported",
@@ -403,17 +327,29 @@ class _InterpreterOpsMixin:
             return None
         if key == "ext_initgeomfromovf":
             fname = str(args[0])
-            self.state.ovf_geom_path = fname
-            ovf_path = _resolve_asset_path(self.state.source_path, fname)
+            ovf_path, asset_err, is_sec = resolve_contained_asset_path(self.state.source_path, fname)
+            if is_sec:
+                self.state.unsupported.append(
+                    UnsupportedItem(
+                        line=line,
+                        text=f"ext_InitGeomFromOVF({fname!r})",
+                        symbol="ext_InitGeomFromOVF",
+                        reason=asset_err or "invalid external OVF asset path",
+                        status="unsupported",
+                    )
+                )
+                self.state.blockers.append(asset_err or f"ext_InitGeomFromOVF({fname!r}) blocked")
+                return None
+            self.state.ovf_geom_path = ovf_path.as_posix() if ovf_path is not None else fname
             if ovf_path is not None:
-                parsed = _parse_ovf_header(ovf_path)
+                parsed = parse_ovf_header(ovf_path)
                 if parsed is not None:
                     self.state.grid_size, self.state.cell_size = parsed
                     self._record_mesh_update(line, "ext_InitGeomFromOVF")
             self.state.unsupported.append(
                 UnsupportedItem(
                     line=line,
-                    text=f'ext_InitGeomFromOVF("{fname}")',
+                    text=f"ext_InitGeomFromOVF({fname!r})",
                     symbol="ext_InitGeomFromOVF",
                     reason="OVF voxel geometry import does not construct a Fullmag CSG solid; mesh dimensions extracted if file present",
                     status="partial",
@@ -435,17 +371,25 @@ class _InterpreterOpsMixin:
             existing = self.state.regions.get(rid)
             params = dict(existing.params) if existing else {}
             texture = existing.texture if existing else None
-            self.state.regions[rid] = RegionDef(rid, shape, line, params=params, texture=texture)
+            cells = list(existing.cells) if existing else []
+            self.state.regions[rid] = RegionDef(
+                rid, shape, line, params=params, texture=texture, cells=cells, has_geometry=True
+            )
+            self.state.region_paint_ops.append((rid, shape, line))
             self.state.supported_statements.append(f"L{line}: DefRegion({rid}, {shape.kind})")
             return None
         if key == "defregioncell":
             rid = safe_int(args[0])
             ix, iy, iz = safe_int(args[1]), safe_int(args[2]), safe_int(args[3])
             reg = self.state.regions.get(rid)
+            cshape = Mx3Shape("Cell", (ix, iy, iz))
             if reg is None:
-                reg = RegionDef(rid, Mx3Shape("Cell", (ix, iy, iz)), line)
+                reg = RegionDef(rid, cshape, line, has_geometry=True)
                 self.state.regions[rid] = reg
+            else:
+                reg.has_geometry = True
             reg.cells.append((ix, iy, iz))
+            self.state.region_paint_ops.append((rid, cshape, line))
             self.state.unsupported.append(
                 UnsupportedItem(
                     line=line,
@@ -499,7 +443,21 @@ class _InterpreterOpsMixin:
         if key in {"loadfile", "loadovffile"}:
             fname = str(args[0])
             size = self.state.grid_size or (1, 1, 1)
-            return Mx3Slice(3, size, is_mask=True, load_path=fname)
+            asset_path, asset_err, is_sec = resolve_contained_asset_path(self.state.source_path, fname)
+            if is_sec:
+                self.state.unsupported.append(
+                    UnsupportedItem(
+                        line=line,
+                        text=f"{raw_name}({fname!r})",
+                        symbol=raw_name,
+                        reason=asset_err or "invalid external OVF asset path",
+                        status="unsupported",
+                    )
+                )
+                self.state.blockers.append(asset_err or f"{raw_name}({fname!r}) blocked")
+                return Mx3Slice(3, size, is_mask=True, load_path=None)
+            resolved_str = asset_path.as_posix() if asset_path is not None else fname
+            return Mx3Slice(3, size, is_mask=True, load_path=resolved_str)
         if key == "functionfromdatafile":
             if len(args) != 4:
                 raise Mx3InterpretError(
@@ -507,11 +465,22 @@ class _InterpreterOpsMixin:
                     line=line,
                 )
             fname, xcol, ycol, method = str(args[0]), safe_int(args[1]), safe_int(args[2]), str(args[3])
-            csv_path = _resolve_asset_path(self.state.source_path, fname)
-            pts = _load_csv_datafile(csv_path, xcol, ycol) if csv_path is not None else []
+            csv_path, asset_err, is_sec = resolve_contained_asset_path(self.state.source_path, fname)
+            if is_sec:
+                self.state.unsupported.append(
+                    UnsupportedItem(
+                        line=line,
+                        text=f"FunctionFromDatafile({fname!r}, {xcol}, {ycol}, {method!r})",
+                        symbol="FunctionFromDatafile",
+                        reason=asset_err or "invalid external CSV asset path",
+                        status="unsupported",
+                    )
+                )
+                self.state.blockers.append(asset_err or f"FunctionFromDatafile({fname!r}) blocked")
+            pts = load_csv_datafile(csv_path, xcol, ycol) if csv_path is not None else []
             return Mx3Callable(
                 kind="datafile",
-                fn=lambda x: _eval_csv_points(pts, method, float(x)),
+                fn=lambda x: eval_csv_points(pts, method, float(x)),
                 metadata={"path": fname, "xcol": xcol, "ycol": ycol, "method": method, "points": pts},
             )
         if key == "ext_allregionshapes":
@@ -523,11 +492,32 @@ class _InterpreterOpsMixin:
             )
         if key == "readarrayfromfile":
             fname = str(args[0])
-            fpath = _resolve_asset_path(self.state.source_path, fname)
+            fpath, asset_err, is_sec = resolve_contained_asset_path(self.state.source_path, fname)
             vals: tuple[float, ...] = ()
-            if fpath is not None:
-                raw_txt = fpath.read_text(encoding="utf-8", errors="replace")
+            if is_sec:
+                self.state.unsupported.append(
+                    UnsupportedItem(
+                        line=line,
+                        text=f"readArrayFromFile({fname!r})",
+                        symbol="readArrayFromFile",
+                        reason=asset_err or "invalid external array asset path",
+                        status="unsupported",
+                    )
+                )
+                self.state.blockers.append(asset_err or f"readArrayFromFile({fname!r}) blocked")
+            elif fpath is not None:
+                raw_txt = read_bounded_text(fpath)
                 vals = tuple(float(tok) for tok in re.split(r"[\s,;]+", raw_txt.strip()) if tok)
+            elif asset_err:
+                self.state.unsupported.append(
+                    UnsupportedItem(
+                        line=line,
+                        text=f"readArrayFromFile({fname!r})",
+                        symbol="readArrayFromFile",
+                        reason=asset_err,
+                        status="partial",
+                    )
+                )
             return Mx3InputArray(vals)
         if key == "readarrayfromstring":
             raw_txt = str(args[0])
@@ -548,9 +538,10 @@ class _InterpreterOpsMixin:
             return float(self.state.globals_map.get(wc_key, -1.0)) <= 0.0
         if key in {"run", "runwithoutprecession"}:
             dur = float(args[0])
+            start_t = self.state.current_time_s
             self.state.current_time_s += dur
             self.state.globals_map["t"] = self.state.current_time_s
-            self._snapshot_stage(key, line, duration_s=dur)
+            self._snapshot_stage(key, line, duration_s=dur, start_time_s=start_t)
             if key == "runwithoutprecession":
                 self.state.unsupported.append(
                     UnsupportedItem(
@@ -566,12 +557,13 @@ class _InterpreterOpsMixin:
             return None
         if key == "steps":
             n = safe_int(args[0])
+            start_t = self.state.current_time_s
             fix_dt = float(self.state.globals_map.get("fixdt", 0.0))
             if fix_dt > 0:
                 self.state.current_time_s += n * fix_dt
                 self.state.globals_map["t"] = self.state.current_time_s
             self.state.globals_map["step"] = int(self.state.globals_map.get("step", 0)) + n
-            self._snapshot_stage("steps", line, steps_count=n)
+            self._snapshot_stage("steps", line, steps_count=n, start_time_s=start_t)
             self.state.supported_statements.append(f"L{line}: Steps({n})")
             return None
 
@@ -709,7 +701,7 @@ class _InterpreterOpsMixin:
             self.state.unsupported.append(
                 UnsupportedItem(
                     line=line,
-                    text=f'ext_GeomEdge("{axis}")',
+                    text=f"ext_GeomEdge({axis!r})",
                     symbol="ext_GeomEdge",
                     reason="ext_GeomEdge topological surface extraction is not available in Fullmag",
                     status="unsupported",
@@ -785,7 +777,7 @@ class _InterpreterOpsMixin:
                 val = self.eval_deferred_and_fix(expr.args[1])
                 reg = self.state.regions.get(rid)
                 if reg is None:
-                    reg = RegionDef(rid, Mx3Shape("Universe"), expr.line)
+                    reg = RegionDef(rid, Mx3Shape("Universe"), expr.line, has_geometry=(rid == 0))
                     self.state.regions[rid] = reg
                 reg.params[rkey] = val
                 self.state.supported_statements.append(f"L{expr.line}: {expr.receiver.name}.SetRegion({rid}, ...)")
@@ -794,14 +786,29 @@ class _InterpreterOpsMixin:
             if mkey == "add" and rkey in (_VECTOR_EXCITATIONS | _SCALAR_EXCITATIONS):
                 self._record_symbol(expr.receiver.name, expr.line, f"{expr.receiver.name}.Add(...)")
                 mask = self.eval_expr(expr.args[0], deferred=False)
+                if isinstance(mask, Mx3Slice):
+                    mask = mask.HostCopy()
                 # IMPORTANT: .Add does NOT call Fix() in MuMax3!
                 mult = self.eval_expr(expr.args[1], deferred=True)
                 term = FieldAddTerm(target=rkey, mask=mask, multiplier=mult, line=expr.line)
                 if rkey == "b_ext":
                     self.state.b_ext_extra_terms.append(term)
+                    self.state.supported_statements.append(f"L{expr.line}: {expr.receiver.name}.Add(...)")
                 else:
                     self.state.scalar_excitation_extra_terms.setdefault(rkey, []).append(term)
-                self.state.supported_statements.append(f"L{expr.line}: {expr.receiver.name}.Add(...)")
+                    self.state.unsupported.append(
+                        UnsupportedItem(
+                            line=expr.line,
+                            text=f"{expr.receiver.name}.Add(...)",
+                            symbol=f"{expr.receiver.name}.Add",
+                            reason=f"{expr.receiver.name}.Add(...) masked/time-dependent excitation is not supported in Fullmag",
+                            status="unsupported",
+                        )
+                    )
+                    if rkey == "j":
+                        self.state.blockers.append(
+                            f"{expr.receiver.name}.Add(...) masked/time-dependent current excitation is not supported in Fullmag"
+                        )
                 return None
 
         receiver = self.eval_expr(expr.receiver, deferred=deferred)
@@ -812,32 +819,63 @@ class _InterpreterOpsMixin:
                 self.state.m_explicit = True
                 self.state.m_initial = args[0]
                 self.state.m_dirty_since_stage = True
+                self.state.m_evolved = not (isinstance(args[0], Mx3Config) and args[0].kind == "Uniform" and not args[0].overlays)
                 self.state.supported_statements.append(f"L{expr.line}: m.Set(...)")
                 return None
             if mkey == "loadfile" and len(args) == 1:
+                fname = str(args[0])
+                asset_path, asset_err, is_sec = resolve_contained_asset_path(self.state.source_path, fname)
+                if is_sec or (self.state.source_path is not None and asset_path is None):
+                    reason = asset_err or f"magnetization asset {fname!r} could not be resolved safely"
+                    self.state.unsupported.append(
+                        UnsupportedItem(
+                            line=expr.line,
+                            text=f"m.LoadFile({fname!r})",
+                            symbol="m.LoadFile",
+                            reason=reason,
+                            status="unsupported",
+                        )
+                    )
+                    self.state.blockers.append(reason)
+                    return None
+                stored_path = asset_path.as_posix() if asset_path is not None else fname
+                if self.state.source_path is None:
+                    self.state.unsupported.append(
+                        UnsupportedItem(
+                            line=expr.line,
+                            text=f"m.LoadFile({fname!r})",
+                            symbol="m.LoadFile",
+                            reason=asset_err or "relative magnetization asset could not be verified without source_path",
+                            status="partial",
+                        )
+                    )
                 self.state.m_explicit = True
-                self.state.m_initial = ("loadfile", str(args[0]))
+                self.state.m_initial = ("loadfile", stored_path)
                 self.state.m_dirty_since_stage = True
-                self.state.supported_statements.append(f'L{expr.line}: m.LoadFile("{args[0]}")')
+                self.state.m_evolved = True
+                self.state.supported_statements.append(f"L{expr.line}: m.LoadFile({fname!r})")
                 return None
             if mkey == "setregion" and len(args) == 2:
                 rid = safe_int(args[0])
                 reg = self.state.regions.get(rid)
                 if reg is None:
-                    reg = RegionDef(rid, Mx3Shape("Universe"), expr.line)
+                    reg = RegionDef(rid, Mx3Shape("Universe"), expr.line, has_geometry=(rid == 0))
                     self.state.regions[rid] = reg
                 reg.texture = args[1]
+                self.state.m_evolved = True
                 self.state.supported_statements.append(f"L{expr.line}: m.SetRegion({rid}, ...)")
                 return None
             if mkey == "setinshape" and len(args) == 2:
                 shape, cfg = args[0], args[1]
                 if isinstance(shape, Mx3Shape) and isinstance(cfg, Mx3Config):
                     self.state.m_in_shape_ops.append((shape, cfg, expr.line))
+                self.state.m_evolved = True
                 self.state.supported_statements.append(f"L{expr.line}: m.SetInShape(...)")
                 return None
             if mkey == "setarray" and len(args) == 1:
                 self.state.m_explicit = True
                 self.state.m_initial = ("set_array", args[0])
+                self.state.m_evolved = True
                 self.state.unsupported.append(
                     UnsupportedItem(
                         line=expr.line,
@@ -850,6 +888,7 @@ class _InterpreterOpsMixin:
                 return None
             if mkey == "setcell":
                 self.state.m_set_cell_count += 1
+                self.state.m_evolved = True
                 if self.state.m_set_cell_count == 1:
                     self.state.unsupported.append(
                         UnsupportedItem(
@@ -864,10 +903,11 @@ class _InterpreterOpsMixin:
 
         if isinstance(receiver, SymbolicRuntimeValue) and receiver.kind == "regions":
             if mkey == "loadfile" and args:
+                fname = str(args[0])
                 self.state.unsupported.append(
                     UnsupportedItem(
                         line=expr.line,
-                        text=f'regions.LoadFile("{args[0]}")',
+                        text=f"regions.LoadFile({fname!r})",
                         symbol="regions.LoadFile",
                         reason="raster OVF region map loading is not supported by Fullmag CSG ObjectRegion",
                         status="unsupported",

@@ -21,6 +21,7 @@ import { resetLiveChartsWorkspaceForTests } from "@/kernel/workspace/liveChartsW
 
 import { LiveChartSurface } from "./components/LiveChartSurface";
 import { useLiveTableData } from "./hooks/useLiveTableData";
+import { resetLiveChartsUiStoreForTests } from "./liveChartsUiStore";
 import { useLiveChartsController } from "./useLiveChartsController";
 
 function MountedLiveChartSurface() {
@@ -244,12 +245,10 @@ describe("LiveChartsModule resource flow", () => {
       const beforeToggle = rowsBinary.mock.calls.length;
       await act(async () => legend.click());
       expect(rowsBinary).toHaveBeenCalledTimes(beforeToggle);
-      expect(kernel.selection.get().ref).toMatchObject({
-        descriptorId: "magnetization",
-        kind: "live.chart",
-        type: "live-chart",
-      });
-      expect(resolveInspectorPanel(kernel.selection.get())?.id).toBe("live-chart");
+      expect(legend.getAttribute("aria-pressed")).toBe("false");
+      // LC-02: Local legend toggles must never auto-hijack Inspector selection.
+      expect(kernel.selection.get().kind).toBeNull();
+      expect(resolveInspectorPanel(kernel.selection.get())).toBeNull();
       await act(async () => {
         liveChartPreferencesStore.updateDescriptor("magnetization", () => ({
           liveMode: "paused",
@@ -286,6 +285,7 @@ describe("LiveChartsModule resource flow", () => {
       resetSharedResourceRuntimeStoreForTests();
       liveChartPreferencesStore.resetForTests(null);
       resetLiveChartsWorkspaceForTests();
+      resetLiveChartsUiStoreForTests();
       resources?.resetForTests();
       resetRealtimeCommunicationPolicyForTests();
       vi.useRealTimers();
