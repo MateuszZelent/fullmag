@@ -520,7 +520,7 @@ fn record_coupled_field_snapshots(
         .iter()
         .any(|n| is_mechanical_field_name(n) || n == "eden_total");
     let mut state_clone = mech_state.clone();
-    let (_obs, h_mel_mag, _) = eval_coupled_fields_and_energies(
+    let (obs, h_mel_mag, _) = eval_coupled_fields_and_energies(
         problem,
         ws,
         mech_engine,
@@ -602,6 +602,7 @@ fn record_coupled_field_snapshots(
             let snap = super::reference::materialize_coupled_magnetic_field_snapshot(
                 problem,
                 &tmp_state,
+                Some(&obs),
                 &h_mel_mag,
                 &eden_mel_mag,
                 name,

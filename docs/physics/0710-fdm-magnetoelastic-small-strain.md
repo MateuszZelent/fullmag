@@ -399,6 +399,13 @@ with per-cell stabilizer $\theta_c$, Kelvin–Mandel CFL bounds (`cfl_safety`, `
   needs only the imposed strain and the magnetization. The integral over the
   magnetic sample volumes contributes to `E_total` even if only fields are saved.
   Displacement, stress and elastic energy require a mechanical solve.
+- For single-grid CPU reference and native CPU HPC field snapshots with
+  bidirectional mechanics, `eden_total` on the magnetic
+  grid includes the exchange, demagnetizing, Zeeman, anisotropy and DMI densities
+  plus the magnetoelastic density transferred from the mechanical grid. Each
+  active DMI or field source contributes once. `eden_el` and `eden_kin_el` are
+  separate densities on the mechanical grid. Their integrals also enter the
+  global `E_total` in joules.
 - **Requested intent and resolved execution:** Requested `mechanical_scheme` (`auto`, `verlet`,
   `imex_z`, `implicit_hht`) and `mechanical_solver` (`auto`, `direct`, `iterative`) are preserved
   as requested intent while `FdmPlanIR.elastodynamics` and the execution receipt record the
@@ -455,6 +462,8 @@ The complete reference Rust FDM CPU bidirectional elastodynamics engine resides 
 `verlet_multirate.rs`, `imex_z_hevi.rs`, `implicit_hht.rs`, `quasistatic.rs`,
 `absorbers_and_drives.rs`, `mod.rs`) and is wired into single-grid and multilayer CPU runners via
 `crates/fullmag-runner/src/fdm/cpu/{elastodynamics_driver.rs,reference.rs,multilayer_reference.rs}`.
+`materialize_coupled_magnetic_field_snapshot` adds the mapped mechanical coupling density to
+the magnetic energy density on each magnetic sample.
 The explicit ADR-0032 native CPU HPC realization (`fdm_cpu_native_hpc`, strictly separate from
 `reference.rs`) resides in `backends/fdm/cpu/elastodynamics/` (`elastodynamics_cpu.hpp`,
 `staggered_operators_avx512.cpp`, `imex_z_thomas_avx512.cpp`, `cpu_hpc_workspace.cpp`,

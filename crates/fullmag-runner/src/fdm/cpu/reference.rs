@@ -5424,6 +5424,7 @@ impl<'a> DirectFieldSnapshotCache<'a> {
 pub(super) fn materialize_coupled_magnetic_field_snapshot(
     problem: &ExchangeLlgProblem,
     state: &ExchangeLlgState,
+    observed: Option<&fullmag_engine::EffectiveFieldObservables>,
     h_mel_mag: &[Vector3],
     eden_mel_mag: &[f64],
     name: &str,
@@ -5506,19 +5507,19 @@ pub(super) fn materialize_coupled_magnetic_field_snapshot(
         });
     }
     if canonical_name == "eden_total" {
-        let mut total = cache.select_scalar("eden_total")?;
-        // Include rotated DMI, regional drive, and coupled bidirectional magnetoelastic density!
-        let rot_dmi = cache.select_scalar("eden_rotated_dmi")?;
-        let m_vec = cache.base_values("m", name)?.to_vec();
-        let h_drv = cache.base_values("H_drive", name)?.to_vec();
-        for i in 0..total.len() {
-            let ms = problem.ms_at(i);
-            let e_drv = -fullmag_engine::MU0
-                * ms
-                * (m_vec[i][0] * h_drv[i][0]
-                    + m_vec[i][1] * h_drv[i][1]
-                    + m_vec[i][2] * h_drv[i][2]);
-            total[i] += rot_dmi[i] + e_drv + eden_mel_mag.get(i).copied().unwrap_or(0.0);
+        if eden_mel_mag.len() != state.magnetization().len() {
+            return Err(RunError {
+                message: format!(
+                    "coupled eden_total needs one mapped MEL density per magnetic sample, got {} for {}",
+                    eden_mel_mag.len(), state.magnetization().len()
+                ),
+            });
+        }
+        let fields = observed.map(|obs| (obs.exchange_field.as_slice(), obs.demag_field.as_slice()));
+        let mut total = problem.total_energy_density_with_observed_fields(state, fields)
+            .map_err(|error| RunError { message: format!("coupled eden_total: {error}") })?;
+        for (density, coupled_mel) in total.iter_mut().zip(eden_mel_mag) {
+            *density += coupled_mel;
         }
         return Ok(FieldSnapshot {
             name: name.to_string(),
@@ -5810,6 +5811,55 @@ mod tests {
             interfacial_dmi: None,
             bulk_dmi: None,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn coupled_total_density_counts_each_dmi_face_and_mapped_mel_once() {
+        let dx = 2e-9;
+        let ms = 800e3;
+        // Four independent x faces, m_left = z and m_right = x. Each signed face
+        // energy D*dy*dz contributes D/(2*dx) to each adjacent magnetic cell.
+        let m: Vec<Vector3> = (0..8)
+            .map(|i| if i % 2 == 0 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] })
+            .collect();
+        let applied = [500.0, 800.0];
+        let static_field: Vec<Vector3> = m.iter().enumerate()
+            .map(|(i, v)| v.map(|c| c * applied[i % 2]))
+            .collect();
+        let coupled = [23.0, -11.0, 37.0, -5.0, 2.0, 3.0, -6.0, 13.0];
+        for d in [-1e-3, 0.0, 1e-3] {
+            let plan = FdmPlanIR {
+                grid: GridDimensions { cells: [2, 2, 2] },
+                cell_size: [dx; 3],
+                region_mask: vec![0; 8],
+                initial_magnetization: m.clone(),
+                static_external_field_xyz: Some(static_field.clone()),
+                rotated_interfacial_dmi: Some(d),
+                ..make_test_plan()
+            };
+            let (problem, state) = build_snapshot_problem_and_state(&plan).unwrap();
+            let exchange = problem.exchange_energy_density(&state).unwrap();
+            let observed = problem.observe(&state).unwrap();
+            let snapshot = |fields, mel: &[f64]| {
+                materialize_coupled_magnetic_field_snapshot(
+                    &problem, &state, fields, &[[0.0; 3]; 8], mel, "eden_total", 0, 0.0, 0.0, 1,
+                )
+            };
+            // Single-grid runners retain the observed fields. The multilayer runner
+            // retains only the coupled H_eff and reconstructs the local exchange.
+            for fields in [Some(&observed), None] {
+                let density = snapshot(fields, &coupled).unwrap();
+                assert_eq!(density.component_count, 1);
+                assert_eq!(density.values.len(), 8);
+                for i in 0..8 {
+                    let expected = exchange[i] + d / (2.0 * dx)
+                        - fullmag_engine::MU0 * ms * applied[i % 2] + coupled[i];
+                    assert!((density.values[i] - expected).abs() < 1e-8,
+                        "D={d}, cell={i}, reported={}, expected={expected}", density.values[i]);
+                }
+                assert!(snapshot(fields, &coupled[..7]).is_err());
+            }
         }
     }
 

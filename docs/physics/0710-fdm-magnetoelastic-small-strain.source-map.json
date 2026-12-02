@@ -39,6 +39,7 @@
       "symbols": ["u_f", "v_f", "m_c", "H_mel_c", "U_elim", "theta_c", "V_c"],
       "sources": [
         "source-fdm-hmel",
+        "source-fdm-coupled-sample-energy",
         "source-fdm-soa",
         "source-fdm-virieux-grid",
         "source-fdm-lebedev4",
@@ -105,6 +106,12 @@
       "path": "backends/fdm/core/plane_stress_viscosity.hpp",
       "symbol": "plane_stress_traction_error",
       "responsibility": "CPU and CUDA descriptor admission based on the resolved transverse viscous traction, magnetic sample support and compiled laser loads."
+    },
+    {
+      "id": "source-fdm-coupled-sample-energy",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "materialize_coupled_magnetic_field_snapshot",
+      "responsibility": "Combines the magnetic energy density with the magnetoelastic density transferred onto the same magnetic samples."
     },
     {
       "id": "source-fdm-hmel",

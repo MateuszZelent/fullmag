@@ -2307,7 +2307,7 @@ mod native_impl {
             if names.is_empty() {
                 return Ok(());
             }
-            let (_, h_mel_mag, _) = eval_coupled(m_cur, time, ws_in, hnd)?;
+            let (obs, h_mel_mag, _) = eval_coupled(m_cur, time, ws_in, hnd)?;
             let mut eden_mel_mag = vec![0.0_f64; m_cur.len()];
             if names.iter().any(|n| n == "eden_total") {
                 let eden_snap =
@@ -2343,6 +2343,7 @@ mod native_impl {
                     let snap = super::super::reference::materialize_coupled_magnetic_field_snapshot(
                         &problem,
                         &tmp_state,
+                        Some(&obs),
                         &h_mel_mag,
                         &eden_mel_mag,
                         name,
@@ -3519,6 +3520,7 @@ mod native_impl {
                             super::super::reference::materialize_coupled_magnetic_field_snapshot(
                                 &layer_problems[l],
                                 &tmp_state,
+                                None,
                                 &h_mel_layers[l],
                                 &eden_mel_layers[l],
                                 name,
