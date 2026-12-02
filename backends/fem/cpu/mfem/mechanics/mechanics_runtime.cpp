@@ -1136,7 +1136,12 @@ bool probe_elastodynamics_fdt_pml_drives(std::string &out_json, std::string &err
         stp.initialize(sp, op, {}, pol, kFemMechSchemeCentralDifference, 1.0,
                        nullptr, nullptr, nullptr, err_cfl);
         ElastodynamicsStepDiagnostics sd{};
-        cd_cfl_rejected = !stp.advance_step(2.0 * stp.dt_cfl_s(), 2.0 * stp.dt_cfl_s(), nullptr, 0u, nullptr, sd, err_cfl);
+        const double limit = stp.dt_cfl_s();
+        cd_cfl_rejected = !stp.advance_step(2.0 * limit, 2.0 * limit, nullptr, 0u, nullptr, sd, err_cfl)
+            && err_cfl.find("central_difference_cfl_violation") != std::string::npos
+            && !stp.save_state().initialized_accel;
+        // Retry the same initial state with the reported admissible step.
+        cd_cfl_rejected = cd_cfl_rejected && stp.advance_step(limit, limit, nullptr, 0u, nullptr, sd, err_cfl);
     }
 
     // 4b. Lossless frozen-m0 Generalized-alpha (rho_inf = 1.0, D = 0): energy drift <= 1e-13!

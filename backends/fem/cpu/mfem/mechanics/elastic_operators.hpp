@@ -142,6 +142,14 @@ public:
     /// Assemble consistent M, positive lumped M_L, stiffness K, and damping D.
     bool assemble_base_matrices(std::string &error);
 
+    // A scalar mass at each vertex commutes with the tangent projection for oblique rollers.
+    double central_difference_diagonal(int i) const {
+        return constraints_.general_roller_constraints.empty() ? lumped_damping_(i) : 0.0;
+    }
+
+    /// Bounds the explicit wave and viscous steps for the assembled operators and unit spins.
+    bool central_difference_limit(double &dt_limit_s, bool &has_damping_remainder, std::string &error) const;
+
     /// Assemble Melcher O(omega^2) linearized rotational stiffness K_rot(m_parent_soa).
     /// m_parent_soa has layout [mx_0..mx_{N-1}, my_0..my_{N-1}, mz_0..mz_{N-1}].
     bool assemble_rotational_stiffness(

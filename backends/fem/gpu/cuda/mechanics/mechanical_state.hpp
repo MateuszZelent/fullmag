@@ -298,6 +298,7 @@ struct FemGpuMechanicsRuntime {
     double dt_refactor_max_ratio = 1.25;
     uint32_t max_frozen_pcg_iters = 12u;
     double cfl_max_dt_s = 0.0;
+    bool cd_has_damping_remainder = false;
 
     int n_parent_nodes = 0;
     int n_mech_vertices = 0;
@@ -772,7 +773,13 @@ void launch_central_diff_correct_kernel(
     const double *d_v_half,
     double *d_a_next,
     double *d_v_next,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const double *d_full_damping_velocity = nullptr);
+
+void launch_central_diff_remainder_kernel(
+    int n, const uint8_t *mask, double dt, const double *mass, const double *diagonal,
+    const double *provisional, const double *damping_force, const double *v_half,
+    double *acceleration, double *velocity, cudaStream_t stream);
 
 void launch_gen_alpha_predict_kernel(
     int n_vdofs,

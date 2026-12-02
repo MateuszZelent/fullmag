@@ -1085,6 +1085,90 @@ bool FemElasticOperators::assemble_base_matrices(std::string &error) {
     return true;
 }
 
+bool FemElasticOperators::central_difference_limit(
+    double &dt_limit_s, bool &has_damping_remainder, std::string &error) const
+{
+    const int n = n_vdofs();
+    std::vector<double> rotation_rows(static_cast<size_t>(n), 0.0);
+    if (has_any_rotation()) {
+        mfem::Mesh &sub = *mesh_space_->submesh;
+        mfem::Array<int> vdofs, vertices;
+        mfem::Vector shape;
+        mfem::DenseMatrix dref, dphys, rotation;
+        for (int e = 0; e < sub.GetNE(); ++e) {
+            const auto *mat = material_for_element(e);
+            if (!mat || !mat->is_ferromagnet || !mat->include_lattice_rotation) continue;
+            const auto &fe = *u_fespace_->GetFE(e);
+            const auto geom = fe.GetGeomType();
+            const auto *mag_fe = m_linear_fec_->FiniteElementForGeometry(geom);
+            auto &tr = *sub.GetElementTransformation(e);
+            sub.GetElementVertices(e, vertices);
+            get_element_interleaved_vdofs(*u_fespace_, e, vdofs);
+            dref.SetSize(fe.GetDof(), 3);
+            dphys.SetSize(fe.GetDof(), 3);
+            shape.SetSize(vertices.Size());
+            const bool fourth_order = mat->kc1_j_m3 != 0.0 || mat->ku2_j_m3 != 0.0 ||
+                spatial_mag_.kc1_node_len > 0u || spatial_mag_.ku2_node_len > 0u;
+            const auto &rule = mfem::IntRules.Get(geom, magnetoelastic_quadrature_order(geom, 1, fe.GetOrder(), fourth_order));
+            std::vector<double> column_norms(static_cast<size_t>(vdofs.Size()));
+            for (int q = 0; q < rule.GetNPoints(); ++q) {
+                const auto &ip = rule.IntPoint(q);
+                tr.SetIntPoint(&ip);
+                mag_fe->CalcShape(ip, shape);
+                const auto local = resolve_local_material_at_qp(e, vertices, shape, *mat);
+                // |d² E(R(t)m)/dt²| <= |grad E| + ||Hess E||, for |m| <= 1.
+                // Include uniform GPU coefficients as well as spatial CPU coefficients.
+                const double curvature =
+                    4.0 * std::max(std::abs(local.ku1_j_m3), std::abs(mat->ku1_j_m3)) +
+                    12.0 * std::max(std::abs(local.ku2_j_m3), std::abs(mat->ku2_j_m3)) +
+                    12.0 * std::max(std::abs(local.kc1_j_m3), std::abs(mat->kc1_j_m3));
+                if (curvature == 0.0) continue;
+                fe.CalcDShape(ip, dref);
+                mfem::Mult(dref, tr.InverseJacobian(), dphys);
+                build_rotation_b_theta(dphys, rotation);
+                double norm_sum = 0.0;
+                for (int i = 0; i < vdofs.Size(); ++i) {
+                    column_norms[i] = std::hypot(rotation(0, i), rotation(1, i), rotation(2, i));
+                    norm_sum += column_norms[i];
+                }
+                const double scale = std::abs(ip.weight * tr.Weight()) * curvature * norm_sum;
+                for (int i = 0; i < vdofs.Size(); ++i) {
+                    const int global = vdofs[i] >= 0 ? vdofs[i] : -1 - vdofs[i];
+                    rotation_rows[global] += scale * column_norms[i];
+                }
+            }
+        }
+    }
+    // Row sums of |M_L^-1 A| bound the spectrum of the symmetric mass-scaled
+    // operator. Using the full space also covers restrictions by oblique rollers.
+    double stiffness_bound = 0.0, remainder_bound = 0.0;
+    for (int i = 0; i < n; ++i) {
+        double krow = rotation_rows[i];
+        for (int j = stiff_mat_->GetI()[i]; j < stiff_mat_->GetI()[i + 1]; ++j) {
+            krow += std::abs(stiff_mat_->GetData()[j]);
+        }
+        double rrow = 0.0, diag = -central_difference_diagonal(i);
+        for (int j = damp_mat_->GetI()[i]; j < damp_mat_->GetI()[i + 1]; ++j) {
+            const double dij = damp_mat_->GetData()[j];
+            if (damp_mat_->GetJ()[j] == i) diag += dij;
+            else rrow += std::abs(dij);
+        }
+        const double mass = lumped_mass_(i);
+        const double k = krow / mass, d = (rrow + std::abs(diag)) / mass;
+        if (!(mass > 0.0) || !(lumped_damping_(i) >= 0.0) || !std::isfinite(k) || !std::isfinite(d)) {
+            error = "Central Difference has a non-finite operator or invalid lumped mass/damping";
+            return false;
+        }
+        stiffness_bound = std::max(stiffness_bound, k);
+        remainder_bound = std::max(remainder_bound, d);
+    }
+    has_damping_remainder = remainder_bound > 0.0;
+    const double rate = std::max(std::sqrt(stiffness_bound), remainder_bound);
+    constexpr double safety = 0.95;
+    dt_limit_s = rate > 0.0 ? safety * 2.0 / rate : std::numeric_limits<double>::infinity();
+    return true;
+}
+
 bool FemElasticOperators::assemble_rotational_stiffness(
     const double *m_parent_soa,
     uint32_t n_parent_nodes,

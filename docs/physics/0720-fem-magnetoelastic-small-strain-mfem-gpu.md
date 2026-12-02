@@ -144,8 +144,36 @@ $$
 with $\gamma = \frac{1}{2} - \alpha_m + \alpha_f$ and $\beta = \frac{1}{4}(1 - \alpha_m + \alpha_f)^2$
 ($c_M \approx 0.5789 > 0$ at default $\rho_\infty = 0.90$, guaranteeing strict SPD $\widetilde{\mathbf{K}}(\Delta t) \succ 0$
 even for unconstrained floating bodies!). Optional explicit `Central Difference` uses diagonal
-lumped mass (positive HRZ scaling for `Tet10`) with damping term $-\mathbf{D}_L\mathbf{V}^{n+1/2}$
-in $(\mathbf{M}_L + \frac{\Delta t}{2}\mathbf{D}_L)\mathbf{A}^{n+1}$.
+lumped mass (positive HRZ scaling for `Tet10`) and the assembled damping matrix $D$ for both the
+initial acceleration and the time step. Set $s=\Delta t/2$, $H=M_L+sD_L$ and $R=D-D_L$, where
+$D_L$ is the nonnegative diagonal mass/absorber damping. After the displacement prediction, use
+
+$$
+p=H^{-1}(f^{n+1}-K u^{n+1}-D v^{n+1/2}),\qquad
+a^{n+1}=p-s H^{-1}R p,\qquad v^{n+1}=v^{n+1/2}+s a^{n+1}.
+$$
+
+Each inverse is diagonal. This retains the Kelvin–Voigt and stiffness-proportional Rayleigh
+terms, including their off-diagonal entries. The truncated inverse agrees with $(M_L+sD)^{-1}$
+through first order in $s$, giving second-order accurate velocities. On the free space, when
+$\|sH^{-1/2}RH^{-1/2}\|_2<1$, the numerical inverse is positive and bounded above by
+$(M_L+sD)^{-1}$. The equivalent centered update thus has an effective mass at least $M_L$.
+Both lanes limit the step to $0.95\min(2/\sqrt{b_K},2/b_R)$, using absolute row bounds for
+$M_L^{-1}K$ and $M_L^{-1}R$. The stiffness bound includes the maximal rotational curvature
+for unit magnetic moments, the element gradient and actual quadrature. A zero bound imposes
+no restriction from that operator. This criterion applies to the discretized anisotropic tensor
+and the actual element shapes. For a fixed step and frozen positive semidefinite stiffness
+$K=K_{\mathrm{el}}+K_{\mathrm{rot}}$, set $P=H^{-1}-sH^{-1}RH^{-1}$ and
+$M_* = P^{-1}-sD$. The discrete energy is
+$E_{n+1/2}=\tfrac12 v_{n+1/2}^{T}M_*v_{n+1/2}+\tfrac12 u_n^T K u_{n+1}$.
+The CFL bound gives $M_*-s^2K\succ0$. Subtracting consecutive energies yields
+$E_{n+1/2}-E_{n-1/2}=-\Delta t\,\bar v_n^T D\bar v_n$, with
+$\bar v_n=(v_{n+1/2}+v_{n-1/2})/2$. This identity holds for noncommuting
+$K$ and $D$. A time-dependent $K_{\mathrm{rot}}(m)$ exchanges energy with the magnetic
+subsystem. Adaptive RK applies the limit to each trial and restores the accepted state and
+random-number counter before a retry. The fixed-step energy identity assumes constant $\Delta t$.
+
+The thermal-force covariance uses the consistent damping operator.
 
 Within adaptive `RK45` (DP54) trials, the filtered kinematic predictor
 $\widehat{\mathbf{U}}(t^n+\tau) = \mathbf{U}^n + \tau\mathbf{V}^n + \frac{1}{2}\phi_{\text{stiff}}(\Delta t / \Delta t_{\text{CFL}})\tau^2\mathbf{A}^n$
@@ -384,7 +412,7 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
 | `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `compute_prism6_mitc6_eas1_element_stiffness` | `MITC6/ANS + EAS-1` anti-locking `Prism6` stiffness (rank 12, torsion 1/36), `Tet10`/`Hex8` $\bar{\mathbf{B}}$ ($P_2/P_0$), split `12`-pt magnetoelastic RHS quadrature, and exact discrete variational adjoint $\mathbf{H}_{\text{mel}}$. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp` | `sample_thermal_force` | Displacement-form `ADE-CFS-PML`, `SpongeAbl`, `LysmerKuhlemeyer`, IDT/Thomsen/Harmonic/Tabulated acoustic drives, and quadrature-sampled FDT Langevin noise matching $2k_B T \mathbf{D}_h \Delta t$. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/quasistatic_mechanics.cpp` | `solve_equilibrium` | Baseline CPU `HyprePCG + HypreBoomerAMG` (`SetElasticityOptions`) quasistatic elasticity solver with Fredholm check, RBM orthogonal projection, and primal-dual energy increment $\Delta\mathcal{E}_{\text{mech}}^*$ for `PGBB`/`NCG`. | `implemented` |
-| `backends/fem/cpu/mfem/mechanics/generalized_alpha_stepper.cpp` | `advance_step` | Explicit `Central Difference` ($-\mathbf{D}_L \mathbf{V}^{n+1/2}$) and mass-scaled Chung–Hulbert `Generalized-α` with stiffness filter $\phi_{\text{stiff}}$ and cubic Hermite Defect Correction. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/generalized_alpha_stepper.cpp` | `advance_step` | Explicit `Central Difference` with full damping, a diagonal-centered correction and operator-based time-step bounds and mass-scaled Chung–Hulbert `Generalized-α` with stiffness filter $\phi_{\text{stiff}}$ and cubic Hermite Defect Correction. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/mechanics_runtime.cpp` | `configure_cpu_mechanics_from_abi` | `FEM CPU` mechanics runtime lifecycle controller wired into `Context`, `api.cpp`, effective field, RK explicit stepping, and nodal observable export. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/mkl_pardiso_solver.cpp` | `solve_dynamic_frozen_pcg` | Intel `oneMKL PARDISO` (`pardiso_64`, GNU `libgomp` only) direct solver with upper/full CSR, NVMe OOC `iparm[59] in {1,2}`, Inspector-Executor `mkl_sparse_d_mv`, and Frozen-Factor PCG with explicit Euclidean residual acceptance. | `implemented` |
 | `backends/fem/core/fem_mechanical_mesh.cpp` | `partition_multidomain_mesh_parmetis_ncon3` | 3-constraint `ParMETIS` (`ncon = 3`, `adjwgt = 50` on $\Gamma_{\text{FM/NM}}$, `ubvec = {1.03, 1.03, 1.05}`) multi-domain mesh partitioning and `mfem::ParSubMesh::CreateFromDomain` extraction with distributed `FaceKey` reconstruction. | `implemented` |

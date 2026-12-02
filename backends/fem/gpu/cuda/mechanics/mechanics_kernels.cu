@@ -1472,6 +1472,7 @@ __global__ void central_diff_correct_kernel(
     const double *__restrict__ f_tot,
     const double *__restrict__ Ku_next,
     const double *__restrict__ v_half,
+    const double *__restrict__ full_damping_velocity,
     double *__restrict__ a_next,
     double *__restrict__ v_next)
 {
@@ -1484,11 +1485,25 @@ __global__ void central_diff_correct_kernel(
         // Exact 2nd-order velocity-Verlet with -D_L V^{n+1/2}:
         //   M_L A^{n+1} + D_L V^{n+1} = F^{n+1} - K U^{n+1}, V^{n+1} = V^{n+1/2} + 0.5 dt A^{n+1}
         const double denom = m_l[i] + 0.5 * dt_s * d_l[i];
-        const double rhs = f_tot[i] - Ku_next[i] - d_l[i] * v_half[i];
+        const double drag = full_damping_velocity ? full_damping_velocity[i] : d_l[i] * v_half[i];
+        const double rhs = f_tot[i] - Ku_next[i] - drag;
         const double an = (denom > 0.0) ? (rhs / denom) : 0.0;
         a_next[i] = an;
         v_next[i] = v_half[i] + 0.5 * dt_s * an;
     }
+}
+
+__global__ void central_diff_remainder_kernel(
+    int n, const uint8_t *mask, double dt, const double *mass, const double *diagonal,
+    const double *provisional, const double *damping_force, const double *v_half,
+    double *acceleration, double *velocity)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const double s = 0.5 * dt;
+    const double remainder = damping_force[i] - diagonal[i] * provisional[i];
+    acceleration[i] = mask[i] ? 0.0 : provisional[i] - s * remainder / (mass[i] + s * diagonal[i]);
+    velocity[i] = mask[i] ? 0.0 : v_half[i] + s * acceleration[i];
 }
 
 __global__ void gen_alpha_predict_kernel(
@@ -2220,11 +2235,23 @@ void launch_central_diff_correct_kernel(
     const double *d_v_half,
     double *d_a_next,
     double *d_v_next,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const double *d_full_damping_velocity)
 {
     if (n_vdofs <= 0) return;
     central_diff_correct_kernel<<<(n_vdofs + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
-        n_vdofs, d_ess_mask, dt_s, d_lumped_mass, d_lumped_damp, d_f_tot, d_Ku_next, d_v_half, d_a_next, d_v_next);
+        n_vdofs, d_ess_mask, dt_s, d_lumped_mass, d_lumped_damp, d_f_tot, d_Ku_next, d_v_half,
+        d_full_damping_velocity, d_a_next, d_v_next);
+}
+
+void launch_central_diff_remainder_kernel(
+    int n, const uint8_t *mask, double dt, const double *mass, const double *diagonal,
+    const double *provisional, const double *damping_force, const double *v_half,
+    double *acceleration, double *velocity, cudaStream_t stream)
+{
+    if (n <= 0) return;
+    central_diff_remainder_kernel<<<(n + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        n, mask, dt, mass, diagonal, provisional, damping_force, v_half, acceleration, velocity);
 }
 
 void launch_gen_alpha_predict_kernel(

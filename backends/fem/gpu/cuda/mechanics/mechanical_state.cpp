@@ -2575,8 +2575,10 @@ bool configure_gpu_mechanics_from_abi(
         rt->num_rbm = 0;
     }
 
-    // 6. Compute explicit Central Difference CFL bound: dt_cfl = 2 / omega_max (conservative h_min / c_L)
-    {
+    // Bound the actual explicit operator. The implicit predictor retains its geometric time scale.
+    if (rt->time_scheme == kFemMechTimeSchemeCentralDifference) {
+        if (!rt->cpu_ops->central_difference_limit(rt->cfl_max_dt_s, rt->cd_has_damping_remainder, error)) return false;
+    } else {
         double dt_cfl = std::numeric_limits<double>::infinity();
         const mfem::Mesh &sm = *rt->mesh_space->submesh;
         for (int e = 0; e < sm.GetNE(); ++e) {
@@ -2652,7 +2654,7 @@ bool configure_gpu_mechanics_from_abi(
     // Upload lumped mass & lumped damping
     std::vector<double> ml_h(static_cast<size_t>(nv)), dl_h(static_cast<size_t>(nv));
     std::memcpy(ml_h.data(), rt->cpu_ops->lumped_mass().HostRead(), static_cast<size_t>(nv) * sizeof(double));
-    std::memcpy(dl_h.data(), rt->cpu_ops->lumped_damping().HostRead(), static_cast<size_t>(nv) * sizeof(double));
+    for (int i = 0; i < nv; ++i) dl_h[i] = rt->cpu_ops->central_difference_diagonal(i);
     if (!gpu_upload_vector(ml_h, &rt->d_lumped_mass, "d_lumped_mass", error) ||
         !gpu_upload_vector(dl_h, &rt->d_lumped_damp, "d_lumped_damp", error)) {
         return false;
@@ -3214,8 +3216,15 @@ bool advance_gpu_mechanics_elastodynamics(
     if (!gpu_mechanics_is_active(ctx)) return true;
     auto &rt = *ctx.gpu_mechanics;
     if (rt.mode != kFemMechModeElastodynamics) return true;
-    if (!(dt_s > 0.0)) {
-        error = "advance_gpu_mechanics_elastodynamics requires dt_s > 0";
+    if (rt.time_scheme == kFemMechTimeSchemeCentralDifference && dt_s > rt.cfl_max_dt_s) {
+        std::ostringstream oss;
+        oss << "fem_gpu_central_difference_cfl_exceeded: dt=" << dt_s
+            << " s exceeds CFL limit " << rt.cfl_max_dt_s << " s";
+        error = oss.str();
+        return false;
+    }
+    if (!std::isfinite(dt_s) || !(dt_s > 0.0)) {
+        error = "advance_gpu_mechanics_elastodynamics requires finite dt_s > 0";
         return false;
     }
 
@@ -3254,13 +3263,6 @@ bool advance_gpu_mechanics_elastodynamics(
 
     if (rt.time_scheme == kFemMechTimeSchemeCentralDifference) {
         // Explicit Central Difference with strict CFL enforcement, lab Dirichlet mask & oblique roller projection!
-        if (dt_s > rt.cfl_max_dt_s) {
-            std::ostringstream oss;
-            oss << "fem_gpu_central_difference_cfl_exceeded: dt=" << dt_s
-                << " s exceeds CFL limit " << rt.cfl_max_dt_s << " s";
-            error = oss.str();
-            return false;
-        }
         launch_central_diff_predict_kernel(
             rt.n_vdofs, rt.d_dirichlet_lab_mask, rt.d_u_dirichlet, dt_s,
             rt.d_u_prev, rt.d_v_prev, rt.d_a, rt.d_v_half, rt.d_u, stream);
@@ -3280,9 +3282,22 @@ bool advance_gpu_mechanics_elastodynamics(
             launch_pml_advance_memory_kernel(rt.pml, rt.d_u_prev, rt.d_u, rt.d_v_half, rt.d_v_half, dt_s, stream);
             launch_pml_rhs_correction_kernel(rt.pml, rt.d_u, rt.d_tmp3, stream);
         }
+        double *const provisional = rt.cd_has_damping_remainder ? rt.d_a_pred : rt.d_a;
+        if (rt.cd_has_damping_remainder && !runtime_spmv(rt, rt.spmv_D, rt.d_v_half, rt.d_tmp2, stream, error)) return false;
         launch_central_diff_correct_kernel(
             rt.n_vdofs, rt.d_dirichlet_lab_mask, dt_s, rt.d_lumped_mass, rt.d_lumped_damp,
-            rt.d_tmp3, rt.d_tmp1, rt.d_v_half, rt.d_a, rt.d_v, stream);
+            rt.d_tmp3, rt.d_tmp1, rt.d_v_half, provisional, rt.d_v, stream,
+            rt.cd_has_damping_remainder ? rt.d_tmp2 : nullptr);
+        if (rt.cd_has_damping_remainder) {
+            if (rt.has_oblique_roller) {
+                launch_project_oblique_roller_vector_kernel(
+                    rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, provisional, stream);
+            }
+            if (!runtime_spmv(rt, rt.spmv_D, provisional, rt.d_tmp2, stream, error)) return false;
+            launch_central_diff_remainder_kernel(
+                rt.n_vdofs, rt.d_dirichlet_lab_mask, dt_s, rt.d_lumped_mass, rt.d_lumped_damp,
+                provisional, rt.d_tmp2, rt.d_v_half, rt.d_a, rt.d_v, stream);
+        }
         if (rt.has_oblique_roller) {
             launch_project_oblique_roller_vector_kernel(
                 rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, rt.d_a, stream);

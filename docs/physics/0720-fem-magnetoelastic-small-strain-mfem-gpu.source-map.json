@@ -125,7 +125,7 @@
       "id": "source-fem-cpu-genalpha",
       "path": "backends/fem/cpu/mfem/mechanics/generalized_alpha_stepper.cpp",
       "symbol": "advance_step",
-      "responsibility": "Explicit Central Difference (-D_L V^{n+1/2}) and mass-scaled Chung-Hulbert Generalized-alpha with stiffness filter phi_stiff and cubic Hermite Defect Correction."
+      "responsibility": "Explicit Central Difference with the assembled D, a diagonal-centered correction, anisotropic stiffness and viscous row bounds and mass-scaled Chung-Hulbert Generalized-alpha with stiffness filter phi_stiff and cubic Hermite Defect Correction."
     },
     {
       "id": "source-fem-cpu-runtime",
