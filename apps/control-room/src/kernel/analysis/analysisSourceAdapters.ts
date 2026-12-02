@@ -176,7 +176,116 @@ function derivedToDescriptor(derived: DerivedDataset): AnalysisDatasetDescriptor
       recipeKind: derived.recipe.kind,
       operation: derived.recipe.spec.operation,
       hasSpatialModeSlice: derived.hasSpatialModeSlice,
+      ...(derived.isSynthetic ? { isSynthetic: true } : {}),
     },
+  };
+}
+
+function trajectoryBelongsToActiveStudy(
+  trajectory: {
+    readonly path: string;
+    readonly run_id?: string;
+    readonly session_id?: string;
+  },
+  source: ActiveStudyAnalysisSource,
+): boolean {
+  const runId = source.runId.trim();
+  const sessionId = source.sessionId.trim();
+  if (trajectory.run_id && runId) {
+    return trajectory.run_id === runId;
+  }
+  if (trajectory.session_id && sessionId && trajectory.session_id !== sessionId) {
+    return false;
+  }
+  const segments = trajectory.path
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((segment) => segment.length > 0);
+  if (runId.length > 0) {
+    const matchesRun = segments.some(
+      (segment) =>
+        segment === runId ||
+        segment.startsWith(`${runId}_`) ||
+        segment.startsWith(`${runId}.`) ||
+        segment.startsWith(`${runId}-`),
+    );
+    if (matchesRun) return true;
+  }
+  if (sessionId.length > 0) {
+    if (segments.some((segment) => segment === sessionId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function deriveCapabilitiesFromDatasets(
+  source: AnalysisSource,
+  datasets: readonly AnalysisDatasetDescriptor[],
+  hasMaterialParamsForAnalytic = true,
+): AnalysisSourceCapabilities {
+  const realDatasets = datasets.filter((d) => d.provenance?.isSynthetic !== true);
+  const availableDatasets = uniqueKinds(
+    source.kind === "folder-batch" && realDatasets.length === 0
+      ? ["time_trajectory"]
+      : realDatasets.map((d) => d.kind),
+  );
+  const supportedModules = deriveSupportedModules(
+    availableDatasets,
+    source.kind,
+    hasMaterialParamsForAnalytic,
+  );
+  if (source.kind === "active-study") {
+    return {
+      discretization: source.discretization ?? "fdm",
+      availableDatasets,
+      supportedModules,
+      supportsSpatial2D: true,
+      supportsSpatial3D: true,
+      supportsComparison: true,
+      isPartial: source.status === "running" || source.status === "partial",
+      hasMaterialParamsForAnalytic,
+    };
+  }
+  if (source.kind === "saved-run") {
+    const isPartial = realDatasets.some(
+      (d) =>
+        d.provenance?.completeness === "partial" || d.provenance?.execution === "running",
+    );
+    return {
+      discretization: source.discretization ?? "fdm",
+      availableDatasets,
+      supportedModules,
+      supportsSpatial2D: true,
+      supportsSpatial3D: true,
+      supportsComparison: true,
+      isPartial,
+      hasMaterialParamsForAnalytic,
+    };
+  }
+  if (source.kind === "folder-batch") {
+    const hasRunDirs = realDatasets.some((d) => d.provenance?.memberKind === "run_dir");
+    const hasTrajectories = realDatasets.some((d) => d.kind === "time_trajectory");
+    return {
+      discretization: hasRunDirs && hasTrajectories ? "mixed" : "trajectory",
+      availableDatasets,
+      supportedModules,
+      supportsSpatial2D: true,
+      supportsSpatial3D: true,
+      supportsComparison: true,
+      isPartial: false,
+      hasMaterialParamsForAnalytic,
+    };
+  }
+  return {
+    discretization: "trajectory",
+    availableDatasets,
+    supportedModules,
+    supportsSpatial2D: true,
+    supportsSpatial3D: true,
+    supportsComparison: true,
+    isPartial: false,
+    hasMaterialParamsForAnalytic,
   };
 }
 
@@ -250,6 +359,7 @@ export class ActiveStudySourceAdapter
     try {
       const catalog = await resolveCatalogFetcher(this.deps)(source.runId, undefined, signal);
       for (const item of catalog.items ?? []) {
+        if (item.run_id && source.runId && item.run_id !== source.runId) continue;
         descriptors.push(summaryToDescriptor(source.id, item));
       }
     } catch {
@@ -259,6 +369,7 @@ export class ActiveStudySourceAdapter
     try {
       const trajs = await resolveTrajectoryLister(this.deps)(signal);
       for (const t of trajs.trajectories ?? []) {
+        if (!trajectoryBelongsToActiveStudy(t, source)) continue;
         descriptors.push({
           datasetId: `trajectory:${t.path}`,
           sourceId: source.id,
@@ -270,6 +381,7 @@ export class ActiveStudySourceAdapter
             path: t.path,
             format: t.format,
             sizeBytes: t.size_bytes,
+            runId: source.runId,
           },
         });
       }
@@ -289,25 +401,10 @@ export class ActiveStudySourceAdapter
     signal?: AbortSignal,
   ): Promise<AnalysisSourceCapabilities> {
     const datasets = await this.listDatasets(source, signal);
-    const availableDatasets = uniqueKinds(datasets.map((d) => d.kind));
     const hasMaterialParamsForAnalytic = this.deps.hasMaterialParams
       ? this.deps.hasMaterialParams(source)
       : true;
-
-    return {
-      discretization: source.discretization ?? "fdm",
-      availableDatasets,
-      supportedModules: deriveSupportedModules(
-        availableDatasets,
-        source.kind,
-        hasMaterialParamsForAnalytic,
-      ),
-      supportsSpatial2D: true,
-      supportsSpatial3D: true,
-      supportsComparison: true,
-      isPartial: source.status === "running" || source.status === "partial",
-      hasMaterialParamsForAnalytic,
-    };
+    return deriveCapabilitiesFromDatasets(source, datasets, hasMaterialParamsForAnalytic);
   }
 }
 
@@ -336,6 +433,7 @@ export class SavedRunSourceAdapter implements AnalysisSourceAdapter<SavedRunAnal
         signal,
       );
       for (const item of catalog.items ?? []) {
+        if (item.run_id && source.runId && item.run_id !== source.runId) continue;
         descriptors.push(summaryToDescriptor(source.id, item));
       }
     } catch {
@@ -385,7 +483,7 @@ export class SavedRunSourceAdapter implements AnalysisSourceAdapter<SavedRunAnal
     const availableDatasets = uniqueKinds(datasets.map((d) => d.kind));
     const hasMaterialParamsForAnalytic = this.deps.hasMaterialParams
       ? this.deps.hasMaterialParams(source)
-      : false;
+      : true;
     const isPartial = datasets.some(
       (d) =>
         d.provenance?.completeness === "partial" || d.provenance?.execution === "running",
@@ -472,7 +570,7 @@ export class FolderBatchSourceAdapter
     );
     const hasMaterialParamsForAnalytic = this.deps.hasMaterialParams
       ? this.deps.hasMaterialParams(source)
-      : false;
+      : true;
     const hasRunDirs = datasets.some((d) => d.provenance?.memberKind === "run_dir");
     const hasTrajectories = datasets.some((d) => d.kind === "time_trajectory");
 
@@ -558,7 +656,7 @@ export class StandaloneTrajectorySourceAdapter
     const availableDatasets = uniqueKinds(datasets.map((d) => d.kind));
     const hasMaterialParamsForAnalytic = this.deps.hasMaterialParams
       ? this.deps.hasMaterialParams(source)
-      : false;
+      : true;
 
     return {
       discretization: "trajectory",
