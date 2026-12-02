@@ -80,7 +80,8 @@ pub fn join_provenance_for_file(
     let Some(tree) = crate::analyze::parse_python(parse_src) else {
         return runtime_trace
             .iter()
-            .map(|trace| ScriptEntityBinding {
+            .enumerate()
+            .map(|(trace_idx, trace)| ScriptEntityBinding {
                 scope: trace.scope.clone(),
                 entity_id: trace.entity_id.clone(),
                 field_path: trace.field_path.clone(),
@@ -88,6 +89,7 @@ pub fn join_provenance_for_file(
                 value_span: ByteRange::new(0, 0),
                 editability: EditabilityClass::Unmapped,
                 evaluated_value: trace.evaluated_value.clone(),
+                runtime_trace_index: Some(trace_idx),
             })
             .collect();
     };
@@ -150,11 +152,11 @@ pub(crate) fn join_provenance_with_sites(
 
     let mut bindings = Vec::with_capacity(runtime_trace.len());
 
-    for trace in runtime_trace {
+    for (trace_idx, trace) in runtime_trace.iter().enumerate() {
         // Ignore call sites recorded in other imported modules when target script_path is known.
         if let Some(target_path) = script_path {
             if !file_matches_script(&trace.file, target_path) {
-                bindings.push(unmapped_binding(trace));
+                bindings.push(unmapped_binding(trace, trace_idx));
                 continue;
             }
         }
@@ -169,7 +171,7 @@ pub(crate) fn join_provenance_with_sites(
         };
 
         let Some(site) = matched else {
-            bindings.push(unmapped_binding(trace));
+            bindings.push(unmapped_binding(trace, trace_idx));
             continue;
         };
 
@@ -190,13 +192,14 @@ pub(crate) fn join_provenance_with_sites(
             value_span,
             editability,
             evaluated_value: trace.evaluated_value.clone(),
+            runtime_trace_index: Some(trace_idx),
         });
     }
 
     bindings
 }
 
-fn unmapped_binding(trace: &RuntimeCallSite) -> ScriptEntityBinding {
+fn unmapped_binding(trace: &RuntimeCallSite, trace_idx: usize) -> ScriptEntityBinding {
     ScriptEntityBinding {
         scope: trace.scope.clone(),
         entity_id: trace.entity_id.clone(),
@@ -205,6 +208,7 @@ fn unmapped_binding(trace: &RuntimeCallSite) -> ScriptEntityBinding {
         value_span: ByteRange::new(0, 0),
         editability: EditabilityClass::Unmapped,
         evaluated_value: trace.evaluated_value.clone(),
+        runtime_trace_index: Some(trace_idx),
     }
 }
 
@@ -748,6 +752,7 @@ pub(crate) fn extract_static_bindings_from_sites(
                     value_span,
                     editability,
                     evaluated_value,
+                    runtime_trace_index: None,
                 });
             }
             CstSiteKind::Call => {
@@ -805,6 +810,7 @@ pub(crate) fn extract_static_bindings_from_sites(
                                 value_span,
                                 editability,
                                 evaluated_value,
+                                runtime_trace_index: None,
                             });
                         }
                         "dictionary_splat" => {
@@ -817,6 +823,7 @@ pub(crate) fn extract_static_bindings_from_sites(
                                 value_span,
                                 editability: EditabilityClass::UnpackedKwargs,
                                 evaluated_value: None,
+                                runtime_trace_index: None,
                             });
                         }
                         _ => {
@@ -851,6 +858,7 @@ pub(crate) fn extract_static_bindings_from_sites(
                                 value_span,
                                 editability,
                                 evaluated_value,
+                                runtime_trace_index: None,
                             });
                         }
                     }

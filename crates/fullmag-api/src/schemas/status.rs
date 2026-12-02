@@ -323,13 +323,8 @@ pub struct TransportAuthoringCapabilityMap {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ScriptAuthoringCapabilityMap {
-    pub contract_version: String,
     pub dsl_schema_version: String,
-    pub dsl_schema_endpoint: String,
     pub surgical_sync: bool,
-    pub cst_analysis: bool,
-    pub paired_restore: bool,
-    pub authoritative_s2_compute: bool,
     pub scene_history_capacity: usize,
 }
 

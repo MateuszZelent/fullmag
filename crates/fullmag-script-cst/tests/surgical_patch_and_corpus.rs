@@ -817,6 +817,7 @@ fn translate_chain_wrap_update_unwrap_and_option_a_guard() {
             value_span: ByteRange::new(ring_expr_start, ring_expr_end),
             editability: EditabilityClass::ComplexExpr,
             evaluated_value: None,
+            runtime_trace_index: None,
         },
         ScriptEntityBinding {
             scope: "base".into(),
@@ -826,6 +827,7 @@ fn translate_chain_wrap_update_unwrap_and_option_a_guard() {
             value_span: ByteRange::new(box_call_start, box_call_end),
             editability: EditabilityClass::Literal,
             evaluated_value: None,
+            runtime_trace_index: None,
         },
         ScriptEntityBinding {
             scope: "base".into(),
@@ -835,6 +837,7 @@ fn translate_chain_wrap_update_unwrap_and_option_a_guard() {
             value_span: ByteRange::new(loop_expr_start, loop_expr_end),
             editability: EditabilityClass::Literal,
             evaluated_value: None,
+            runtime_trace_index: None,
         },
     ];
 
@@ -903,6 +906,7 @@ fn translate_chain_wrap_update_unwrap_and_option_a_guard() {
             scale_si: 1e-9,
         },
         evaluated_value: None,
+        runtime_trace_index: None,
     }];
 
     let upd_res = compute_surgical_patch(
@@ -1736,6 +1740,7 @@ fn task4_fix_round_1_regressions() {
             scale_si: 1e-9,
         },
         evaluated_value: None,
+        runtime_trace_index: None,
     }];
     let multi_tr_res = compute_surgical_patch(
         multi_tr_src,
@@ -2286,6 +2291,7 @@ fn external_audit_remediation_all_ten_findings() {
             value_span: ByteRange::new(tr_start, tr_end),
             editability: EditabilityClass::ComplexExpr,
             evaluated_value: None,
+            runtime_trace_index: None,
         }];
         let tr_res = compute_surgical_patch(
             tr_src,
@@ -2933,5 +2939,243 @@ fn external_audit_fix_round_2_regressions() {
             .find(|b| b.field_path == "Ms")
             .expect("m.Ms binding");
         assert_eq!(ms_b.entity_id.as_deref(), Some("layer_b"));
+    }
+}
+
+#[test]
+fn multi_assignment_disambiguates_via_runtime_trace_and_blocks_ambiguous_static() {
+    let schema = task4_schema();
+    let src = concat!(
+        "import fullmag as fm\n",
+        "study = fm.study(\"dup_ms\")\n",
+        "film = study.geometry(fm.Box(1e-7, 1e-7, 1e-8), name=\"film\")\n",
+        "film.Ms = 800e3\n",
+        "film.Ms = 860e3\n",
+    );
+
+    let op = ScenePatchOp::UpdateValue {
+        scope: "base".into(),
+        entity_id: Some("film".into()),
+        field_path: "Ms".into(),
+        value: json!(920e3),
+        const_strategy: ConstEditStrategy::Protect,
+        force_override: false,
+    };
+
+    // 1. Static CST bindings WITHOUT runtime_trace -> MUST fail closed (ambiguous multi-assignment).
+    let static_analysis = analyze_script(src, None, &schema, None);
+    let static_res = compute_surgical_patch(
+        src,
+        std::slice::from_ref(&op),
+        &static_analysis.bindings,
+        PatchMode::Preview,
+        &[],
+        &NoopFragmentProvider,
+    );
+    assert_eq!(static_res.applied_ops, 0, "ambiguous static multi-assignment must not patch");
+    assert_eq!(static_res.unpatchable.len(), 1);
+    assert!(
+        static_res.unpatchable[0].reason.contains("Ambiguous"),
+        "expected ambiguity reason, got: {}",
+        static_res.unpatchable[0].reason
+    );
+    assert!(static_res.edits.is_empty());
+    assert!(!static_res.rebase_safe);
+    assert_eq!(static_res.patched_source.as_deref(), Some(src));
+
+    // 2. Runtime-trace confirmed order (line 4 then line 5) -> MUST edit ONLY line 5 (effective write).
+    let trace = vec![
+        RuntimeCallSite {
+            scope: "base".into(),
+            entity_id: Some("film".into()),
+            field_path: "Ms".into(),
+            file: "dup_ms.py".into(),
+            f_lineno: 4,
+            line_ordinal: 0,
+            callee_name: "__setattr__:Ms".into(),
+            stack_class: RuntimeStackClass::DirectModule,
+            user_stack: Vec::new(),
+            evaluated_value: Some(json!(800e3)),
+        },
+        RuntimeCallSite {
+            scope: "base".into(),
+            entity_id: Some("film".into()),
+            field_path: "Ms".into(),
+            file: "dup_ms.py".into(),
+            f_lineno: 5,
+            line_ordinal: 0,
+            callee_name: "__setattr__:Ms".into(),
+            stack_class: RuntimeStackClass::DirectModule,
+            user_stack: Vec::new(),
+            evaluated_value: Some(json!(860e3)),
+        },
+    ];
+    let traced_analysis = analyze_script(src, None, &schema, Some(&trace));
+    let traced_res = compute_surgical_patch(
+        src,
+        std::slice::from_ref(&op),
+        &traced_analysis.bindings,
+        PatchMode::Preview,
+        &[],
+        &NoopFragmentProvider,
+    );
+    assert_eq!(traced_res.applied_ops, 1, "runtime_trace must disambiguate to effective last write");
+    assert!(traced_res.unpatchable.is_empty());
+    let patched = traced_res.patched_source.expect("patched source");
+    assert!(
+        patched.contains("film.Ms = 800e3\nfilm.Ms = 920e3\n"),
+        "must preserve earlier dead write and patch ONLY the effective last write, got:\n{patched}"
+    );
+
+    // 3. If the last executed write is Unmapped (e.g. from an imported helper), MUST fail closed
+    //    rather than falling back to the earlier top-level assignment!
+    let helper_override_trace = vec![
+        trace[0].clone(),
+        RuntimeCallSite {
+            scope: "base".into(),
+            entity_id: Some("film".into()),
+            field_path: "Ms".into(),
+            file: "helpers/override_ms.py".into(),
+            f_lineno: 12,
+            line_ordinal: 0,
+            callee_name: "__setattr__:Ms".into(),
+            stack_class: RuntimeStackClass::HelperIndirected,
+            user_stack: Vec::new(),
+            evaluated_value: Some(json!(900e3)),
+        },
+    ];
+    let helper_bindings =
+        join_provenance_for_file(src, Some("dup_ms.py"), &schema, &helper_override_trace);
+    let helper_res = compute_surgical_patch(
+        src,
+        std::slice::from_ref(&op),
+        &helper_bindings,
+        PatchMode::Preview,
+        &[],
+        &NoopFragmentProvider,
+    );
+    assert_eq!(helper_res.applied_ops, 0);
+    assert_eq!(helper_res.unpatchable.len(), 1);
+    assert_eq!(helper_res.unpatchable[0].editability, EditabilityClass::Unmapped);
+}
+
+#[test]
+fn unit_factor_requires_proven_origin_rejects_foreign_import_and_bare_symbol() {
+    let schema = task4_schema();
+
+    // 1. Foreign import `from calibration import NM` MUST NOT be treated as a 1e-9 SI unit!
+    let foreign_src = concat!(
+        "import fullmag as fm\n",
+        "from calibration import NM\n",
+        "study = fm.study(\"foreign_unit\")\n",
+        "film = study.geometry(fm.Box(1e-7, 1e-7, 1e-8), name=\"film\")\n",
+        "film.mesh(maximum_element_size=20 * NM)\n",
+    );
+    let foreign_an = analyze_script(foreign_src, None, &schema, None);
+    let foreign_b = foreign_an
+        .bindings
+        .iter()
+        .find(|b| b.field_path.contains("maximum_element_size"))
+        .expect("maximum_element_size binding");
+    assert_eq!(
+        foreign_b.editability,
+        EditabilityClass::ComplexExpr,
+        "`from calibration import NM` must NOT resolve as UnitScaledLiteral: {:?}",
+        foreign_b.editability
+    );
+
+    // 2. Bare undefined symbol `NM` without definition or fullmag import -> ComplexExpr.
+    let bare_src = concat!(
+        "import fullmag as fm\n",
+        "study = fm.study(\"bare_unit\")\n",
+        "film = study.geometry(fm.Box(1e-7, 1e-7, 1e-8), name=\"film\")\n",
+        "film.mesh(maximum_element_size=20 * NM)\n",
+    );
+    let bare_an = analyze_script(bare_src, None, &schema, None);
+    let bare_b = bare_an
+        .bindings
+        .iter()
+        .find(|b| b.field_path.contains("maximum_element_size"))
+        .expect("maximum_element_size binding");
+    assert_eq!(bare_b.editability, EditabilityClass::ComplexExpr);
+
+    // 3. Foreign module aliased as `units` -> `20 * units.nm` MUST NOT resolve as UnitScaledLiteral!
+    let foreign_mod_src = concat!(
+        "import fullmag as fm\n",
+        "import calibration as units\n",
+        "study = fm.study(\"foreign_units_mod\")\n",
+        "film = study.geometry(fm.Box(1e-7, 1e-7, 1e-8), name=\"film\")\n",
+        "film.mesh(maximum_element_size=20 * units.nm)\n",
+    );
+    let foreign_mod_an = analyze_script(foreign_mod_src, None, &schema, None);
+    let foreign_mod_b = foreign_mod_an
+        .bindings
+        .iter()
+        .find(|b| b.field_path.contains("maximum_element_size"))
+        .expect("maximum_element_size binding");
+    assert_eq!(foreign_mod_b.editability, EditabilityClass::ComplexExpr);
+
+    // 3b. Local override shadowing imported `from fullmag.units import nm; nm = 42.0` -> ComplexExpr!
+    let shadowed_src = concat!(
+        "import fullmag as fm\n",
+        "from fullmag.units import nm\n",
+        "nm = 42.0\n",
+        "study = fm.study(\"shadowed_unit\")\n",
+        "film = study.geometry(fm.Box(1e-7, 1e-7, 1e-8), name=\"film\")\n",
+        "film.mesh(maximum_element_size=20 * nm)\n",
+    );
+    let shadowed_an = analyze_script(shadowed_src, None, &schema, None);
+    let shadowed_b = shadowed_an
+        .bindings
+        .iter()
+        .find(|b| b.field_path.contains("maximum_element_size"))
+        .expect("maximum_element_size binding");
+    assert_eq!(
+        shadowed_b.editability,
+        EditabilityClass::ComplexExpr,
+        "local `nm = 42.0` must shadow `from fullmag.units import nm`: {:?}",
+        shadowed_b.editability
+    );
+
+    // 4. Proven origins DO resolve as UnitScaledLiteral:
+    //    local canonical literal, `from fullmag.units`, `from fullmag.constants`,
+    //    `import fullmag as fm; fm.units.nm`, `import fullmag.units as u; u.nm`.
+    let proven_cases = [
+        (
+            "import fullmag as fm\nNM = 1e-9\nstudy = fm.study(\"p1\")\nfilm = study.geometry(fm.Box(1e-7, 1e-7, 1e-8), name=\"film\")\nfilm.mesh(maximum_element_size=20 * NM)\n",
+            "NM",
+        ),
+        (
+            "import fullmag as fm\nfrom fullmag.units import nm\nstudy = fm.study(\"p2\")\nfilm = study.geometry(fm.Box(1e-7, 1e-7, 1e-8), name=\"film\")\nfilm.mesh(maximum_element_size=20 * nm)\n",
+            "nm",
+        ),
+        (
+            "import fullmag as fm\nfrom fullmag.constants import nm\nstudy = fm.study(\"p3\")\nfilm = study.geometry(fm.Box(1e-7, 1e-7, 1e-8), name=\"film\")\nfilm.mesh(maximum_element_size=20 * nm)\n",
+            "nm",
+        ),
+        (
+            "import fullmag as fm\nstudy = fm.study(\"p4\")\nfilm = study.geometry(fm.Box(1e-7, 1e-7, 1e-8), name=\"film\")\nfilm.mesh(maximum_element_size=20 * fm.units.nm)\n",
+            "fm.units.nm",
+        ),
+        (
+            "import fullmag as fm\nimport fullmag.units as u\nstudy = fm.study(\"p5\")\nfilm = study.geometry(fm.Box(1e-7, 1e-7, 1e-8), name=\"film\")\nfilm.mesh(maximum_element_size=20 * u.nm)\n",
+            "u.nm",
+        ),
+    ];
+    for (src, expected_sym) in proven_cases {
+        let an = analyze_script(src, None, &schema, None);
+        let b = an
+            .bindings
+            .iter()
+            .find(|b| b.field_path.contains("maximum_element_size"))
+            .expect("maximum_element_size binding");
+        assert_eq!(
+            b.editability,
+            EditabilityClass::UnitScaledLiteral {
+                factor_symbol: expected_sym.into(),
+                scale_si: 1e-9,
+            },
+            "expected proven UnitScaledLiteral({expected_sym}) for:\n{src}"
+        );
     }
 }

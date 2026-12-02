@@ -695,6 +695,8 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         )
         .unwrap(),
         current_workspace_root: PathBuf::from("."),
+        script_save_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        workspace_db_path_override: None,
         current_command_journal_store_root: None,
         current_command_journal_revision: Arc::new(AtomicU64::new(0)),
         current_live_state: Arc::new(RwLock::new(None)),
@@ -3496,6 +3498,8 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         )
         .unwrap(),
         current_workspace_root: repo_root.clone(),
+        script_save_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        workspace_db_path_override: None,
         current_command_journal_store_root: None,
         current_command_journal_revision: Arc::new(AtomicU64::new(0)),
         current_live_state: Arc::new(RwLock::new(None)),
@@ -18524,9 +18528,24 @@ fn script_origin_classifies_managed_and_user_scripts() {
         ),
         "generated"
     );
-    assert_eq!(
-        crate::script::managed_export_copy_path(&workspace, &user),
-        workspace.join("exports").join("model.canonical.py")
+    let copy_a = crate::script::managed_export_copy_path(&workspace, &user);
+    assert_eq!(copy_a.parent(), Some(workspace.join("exports").as_path()));
+    let copy_a_name = copy_a
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("utf8 filename");
+    assert!(
+        copy_a_name.starts_with("model-") && copy_a_name.ends_with(".canonical.py"),
+        "expected binding-hashed export copy name, got {copy_a_name}"
+    );
+    let other_dir = root.join("other");
+    fs::create_dir_all(&other_dir).expect("other dir");
+    let other_user = other_dir.join("model.py");
+    fs::write(&other_user, "x = 2\n").expect("other user script");
+    assert_ne!(
+        copy_a,
+        crate::script::managed_export_copy_path(&workspace, &other_user),
+        "distinct user files with identical basename must never collide in exports/"
     );
     let _ = fs::remove_dir_all(&root);
 }
@@ -18591,7 +18610,7 @@ study.run(1e-12)
     let status = response.status();
     let json = body_json(response).await;
     assert_eq!(status, StatusCode::OK, "user file sync response: {json:?}");
-    let copy_path = workspace_dir.join("exports").join("my model.canonical.py");
+    let copy_path = crate::script::managed_export_copy_path(&workspace_dir, &script_path);
     assert_eq!(json["written"], true);
     assert_eq!(json["written_to"], "export_copy");
     assert_eq!(json["source_script_modified"], false);
@@ -18624,8 +18643,9 @@ study.run(1e-12)
     assert_eq!(response.status(), StatusCode::OK);
     let json = body_json(response).await;
     assert_eq!(json["origin"], "user_file");
-    assert_eq!(json["script_path"], copy_path.display().to_string());
-    assert!(!json["source"]
+    assert_eq!(json["script_path"], script_path.display().to_string());
+    assert_eq!(json["managed_copy_path"], copy_path.display().to_string());
+    assert!(json["source"]
         .as_str()
         .expect("source string")
         .contains("user comment"));

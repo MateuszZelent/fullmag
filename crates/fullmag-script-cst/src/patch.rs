@@ -352,19 +352,48 @@ pub fn compute_surgical_patch_with_schema(
                 const_strategy,
                 force_override,
             } => {
-                let Some(binding) = find_binding(bindings, scope, entity_id.as_deref(), field_path)
-                else {
-                    unpatchable.push(UnpatchableItem {
-                        op_index,
-                        scope: scope.clone(),
-                        entity_id: entity_id.clone(),
-                        field_path: field_path.clone(),
-                        reason: format!("No binding found for `{field_path}` in scope `{scope}`"),
-                        editability: EditabilityClass::Unmapped,
-                        span: None,
-                        line: None,
-                    });
-                    continue;
+                let binding = match resolve_binding_for_patch(
+                    bindings,
+                    scope,
+                    entity_id.as_deref(),
+                    field_path,
+                ) {
+                    Ok(b) => b,
+                    Err(BindingLookupError::NotFound) => {
+                        unpatchable.push(UnpatchableItem {
+                            op_index,
+                            scope: scope.clone(),
+                            entity_id: entity_id.clone(),
+                            field_path: field_path.clone(),
+                            reason: format!(
+                                "No binding found for `{field_path}` in scope `{scope}`"
+                            ),
+                            editability: EditabilityClass::Unmapped,
+                            span: None,
+                            line: None,
+                        });
+                        continue;
+                    }
+                    Err(BindingLookupError::Ambiguous { count, first_span }) => {
+                        let line = first_span.map(|s| {
+                            line_index
+                                .line_col(s.start.saturating_sub(bom_offset))
+                                .line
+                        });
+                        unpatchable.push(UnpatchableItem {
+                            op_index,
+                            scope: scope.clone(),
+                            entity_id: entity_id.clone(),
+                            field_path: field_path.clone(),
+                            reason: format!(
+                                "Ambiguous target: {count} assignments bind `{field_path}` without runtime_trace disambiguation; edit script directly or apply to confirm effective write"
+                            ),
+                            editability: EditabilityClass::Unmapped,
+                            span: first_span,
+                            line,
+                        });
+                        continue;
+                    }
                 };
                 if let Err(drift_reason) =
                     verify_binding_identity_in_current_cst(&ctx, binding, BindingOpKind::UpdateValue)
@@ -435,19 +464,46 @@ pub fn compute_surgical_patch_with_schema(
                 const_strategy,
                 force_override,
             } => {
-                let Some(binding) = find_binding(bindings, scope, entity_id.as_deref(), field_path)
-                else {
-                    unpatchable.push(UnpatchableItem {
-                        op_index,
-                        scope: scope.clone(),
-                        entity_id: entity_id.clone(),
-                        field_path: field_path.clone(),
-                        reason: format!("No call binding found for `{field_path}`"),
-                        editability: EditabilityClass::Unmapped,
-                        span: None,
-                        line: None,
-                    });
-                    continue;
+                let binding = match resolve_binding_for_patch(
+                    bindings,
+                    scope,
+                    entity_id.as_deref(),
+                    field_path,
+                ) {
+                    Ok(b) => b,
+                    Err(BindingLookupError::NotFound) => {
+                        unpatchable.push(UnpatchableItem {
+                            op_index,
+                            scope: scope.clone(),
+                            entity_id: entity_id.clone(),
+                            field_path: field_path.clone(),
+                            reason: format!("No call binding found for `{field_path}`"),
+                            editability: EditabilityClass::Unmapped,
+                            span: None,
+                            line: None,
+                        });
+                        continue;
+                    }
+                    Err(BindingLookupError::Ambiguous { count, first_span }) => {
+                        let line = first_span.map(|s| {
+                            line_index
+                                .line_col(s.start.saturating_sub(bom_offset))
+                                .line
+                        });
+                        unpatchable.push(UnpatchableItem {
+                            op_index,
+                            scope: scope.clone(),
+                            entity_id: entity_id.clone(),
+                            field_path: field_path.clone(),
+                            reason: format!(
+                                "Ambiguous call target: {count} bindings match `{field_path}` without runtime_trace disambiguation"
+                            ),
+                            editability: EditabilityClass::Unmapped,
+                            span: first_span,
+                            line,
+                        });
+                        continue;
+                    }
                 };
                 if let Err(drift_reason) =
                     verify_binding_identity_in_current_cst(&ctx, binding, BindingOpKind::CallKwarg)
@@ -516,19 +572,46 @@ pub fn compute_surgical_patch_with_schema(
                 field_path,
                 param_name,
             } => {
-                let Some(binding) = find_binding(bindings, scope, entity_id.as_deref(), field_path)
-                else {
-                    unpatchable.push(UnpatchableItem {
-                        op_index,
-                        scope: scope.clone(),
-                        entity_id: entity_id.clone(),
-                        field_path: field_path.clone(),
-                        reason: format!("No call binding found for `{field_path}`"),
-                        editability: EditabilityClass::Unmapped,
-                        span: None,
-                        line: None,
-                    });
-                    continue;
+                let binding = match resolve_binding_for_patch(
+                    bindings,
+                    scope,
+                    entity_id.as_deref(),
+                    field_path,
+                ) {
+                    Ok(b) => b,
+                    Err(BindingLookupError::NotFound) => {
+                        unpatchable.push(UnpatchableItem {
+                            op_index,
+                            scope: scope.clone(),
+                            entity_id: entity_id.clone(),
+                            field_path: field_path.clone(),
+                            reason: format!("No call binding found for `{field_path}`"),
+                            editability: EditabilityClass::Unmapped,
+                            span: None,
+                            line: None,
+                        });
+                        continue;
+                    }
+                    Err(BindingLookupError::Ambiguous { count, first_span }) => {
+                        let line = first_span.map(|s| {
+                            line_index
+                                .line_col(s.start.saturating_sub(bom_offset))
+                                .line
+                        });
+                        unpatchable.push(UnpatchableItem {
+                            op_index,
+                            scope: scope.clone(),
+                            entity_id: entity_id.clone(),
+                            field_path: field_path.clone(),
+                            reason: format!(
+                                "Ambiguous call target: {count} bindings match `{field_path}` without runtime_trace disambiguation"
+                            ),
+                            editability: EditabilityClass::Unmapped,
+                            span: first_span,
+                            line,
+                        });
+                        continue;
+                    }
                 };
                 if let Err(drift_reason) =
                     verify_binding_identity_in_current_cst(&ctx, binding, BindingOpKind::CallKwarg)
@@ -602,19 +685,46 @@ pub fn compute_surgical_patch_with_schema(
                     });
                     continue;
                 }
-                let Some(binding) = find_binding(bindings, scope, entity_id.as_deref(), field_path)
-                else {
-                    unpatchable.push(UnpatchableItem {
-                        op_index,
-                        scope: scope.clone(),
-                        entity_id: entity_id.clone(),
-                        field_path: field_path.clone(),
-                        reason: format!("No geometry binding found for `{field_path}`"),
-                        editability: EditabilityClass::Unmapped,
-                        span: None,
-                        line: None,
-                    });
-                    continue;
+                let binding = match resolve_binding_for_patch(
+                    bindings,
+                    scope,
+                    entity_id.as_deref(),
+                    field_path,
+                ) {
+                    Ok(b) => b,
+                    Err(BindingLookupError::NotFound) => {
+                        unpatchable.push(UnpatchableItem {
+                            op_index,
+                            scope: scope.clone(),
+                            entity_id: entity_id.clone(),
+                            field_path: field_path.clone(),
+                            reason: format!("No geometry binding found for `{field_path}`"),
+                            editability: EditabilityClass::Unmapped,
+                            span: None,
+                            line: None,
+                        });
+                        continue;
+                    }
+                    Err(BindingLookupError::Ambiguous { count, first_span }) => {
+                        let line = first_span.map(|s| {
+                            line_index
+                                .line_col(s.start.saturating_sub(bom_offset))
+                                .line
+                        });
+                        unpatchable.push(UnpatchableItem {
+                            op_index,
+                            scope: scope.clone(),
+                            entity_id: entity_id.clone(),
+                            field_path: field_path.clone(),
+                            reason: format!(
+                                "Ambiguous geometry target: {count} bindings match `{field_path}` without runtime_trace disambiguation"
+                            ),
+                            editability: EditabilityClass::Unmapped,
+                            span: first_span,
+                            line,
+                        });
+                        continue;
+                    }
                 };
                 if let Err(drift_reason) = verify_binding_identity_in_current_cst(
                     &ctx,
@@ -1507,29 +1617,81 @@ fn editability_compatible(expected: &EditabilityClass, current: &EditabilityClas
     }
 }
 
-fn find_binding<'a>(
+enum BindingLookupError {
+    NotFound,
+    Ambiguous {
+        count: usize,
+        first_span: Option<ByteRange>,
+    },
+}
+
+/// Resolves the target binding for a surgical patch operation.
+///
+/// When multiple bindings target the same `(scope, entity_id, field_path)` (e.g.
+/// two `film.Ms = ...` statements in the same script):
+/// - If `runtime_trace` confirmed execution order (`runtime_trace_index.is_some()`),
+///   selects the **last executed** (effective) write by highest `runtime_trace_index`
+///   (and if that last write is `Unmapped` or Option-A protected, downstream checks
+///   fail closed instead of silently patching an overwritten earlier line).
+/// - If NOT confirmed by `runtime_trace` (static CST bindings only), fails closed
+///   with [`BindingLookupError::Ambiguous`] instead of blindly editing the first match.
+fn resolve_binding_for_patch<'a>(
     bindings: &'a [ScriptEntityBinding],
     scope: &str,
     entity_id: Option<&str>,
     field_path: &str,
-) -> Option<&'a ScriptEntityBinding> {
-    bindings
+) -> Result<&'a ScriptEntityBinding, BindingLookupError> {
+    let mut matches: Vec<&'a ScriptEntityBinding> = bindings
         .iter()
-        .find(|b| {
+        .filter(|b| {
             b.scope == scope
                 && b.entity_id.as_deref() == entity_id
                 && b.field_path == field_path
         })
-        .or_else(|| {
-            // Fallback when caller omits entity_id for unique field_path in scope.
-            if entity_id.is_none() {
-                bindings
-                    .iter()
-                    .find(|b| b.scope == scope && b.field_path == field_path)
-            } else {
-                None
+        .collect();
+    if matches.is_empty() && entity_id.is_none() {
+        matches = bindings
+            .iter()
+            .filter(|b| b.scope == scope && b.field_path == field_path)
+            .collect();
+    }
+    if matches.is_empty() {
+        return Err(BindingLookupError::NotFound);
+    }
+    if matches.len() == 1 {
+        return Ok(matches[0]);
+    }
+    // Disambiguate multiple bindings strictly via runtime_trace execution order.
+    let mut best_traced: Option<(usize, &'a ScriptEntityBinding)> = None;
+    let mut traced_tie = false;
+    for binding in &matches {
+        if let Some(idx) = binding.runtime_trace_index {
+            match best_traced {
+                None => {
+                    best_traced = Some((idx, *binding));
+                    traced_tie = false;
+                }
+                Some((best_idx, _)) if idx > best_idx => {
+                    best_traced = Some((idx, *binding));
+                    traced_tie = false;
+                }
+                Some((best_idx, _)) if idx == best_idx => {
+                    traced_tie = true;
+                }
+                Some(_) => {}
             }
-        })
+        }
+    }
+    if let Some((_, effective)) = best_traced {
+        if !traced_tie {
+            return Ok(effective);
+        }
+    }
+    let first_span = matches.first().map(|b| b.span).filter(|s| s.end > s.start);
+    Err(BindingLookupError::Ambiguous {
+        count: matches.len(),
+        first_span,
+    })
 }
 
 fn enclosing_kwarg_name<'a>(node: Node<'_>, src: &'a str) -> Option<&'a str> {
@@ -2397,6 +2559,7 @@ fn edit_existing_kwarg_value(
             value_span: val_full_span,
             editability,
             evaluated_value: None,
+            runtime_trace_index: None,
         };
         patch_update_value(ctx, &synthetic_binding, value, const_strategy, force_override)?
     };

@@ -105,13 +105,8 @@ fn build_cached_dsl_schema(raw_json: &str) -> Result<CachedDslSchema, String> {
 
 pub(crate) fn script_authoring_capabilities() -> ScriptAuthoringCapabilityMap {
     ScriptAuthoringCapabilityMap {
-        contract_version: "script-authoring-capabilities.v1".to_string(),
         dsl_schema_version: "dsl_schema.v1".to_string(),
-        dsl_schema_endpoint: "/v2/platform/dsl-schema".to_string(),
         surgical_sync: true,
-        cst_analysis: true,
-        paired_restore: true,
-        authoritative_s2_compute: true,
         scene_history_capacity: SCENE_HISTORY_CAPACITY,
     }
 }
@@ -193,6 +188,12 @@ pub struct ScriptPatchRequest {
     /// Optional explicit opt-in to override Option-A protected values.
     #[serde(default)]
     pub force_override: bool,
+    /// When `true`, atomically persists a clean `preview` patch into server-owned
+    /// `S2_applied` at `target_scene_revision` (R1: zero Python execution, without
+    /// bumping `scene_revision`), or records `unpatched_scene_drift = true` if any
+    /// scene difference is unpatchable. Defaults to `false` (strictly read-only).
+    #[serde(default)]
+    pub commit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -207,6 +208,12 @@ pub struct ScriptPatchResponse {
     pub base_scene_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_scene_revision: Option<u64>,
+    /// True when `commit: true` persisted the patched source into server-owned `S2_applied`.
+    #[serde(default)]
+    pub committed: bool,
+    /// Resulting `unpatched_scene_drift` flag on server-owned `S2_applied` when `commit: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpatched_scene_drift: Option<bool>,
 }
 
 /// Explicit R3 execution consent pinned to exact source bytes, server-owned
@@ -303,6 +310,7 @@ pub struct ScriptRestoreRequest {
     pub applied_source: String,
     pub applied_source_sha256: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub bindings: Option<Vec<ScriptEntityBinding>>,
 }
 
@@ -318,6 +326,22 @@ pub struct ScriptRestoreResponse {
     pub unsaved_to_disk: bool,
     pub disk_drift: bool,
     pub bindings: Vec<ScriptEntityBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ScriptBindRequest {
+    /// Opaque workspace script item identifier registered in `workspace.db` (R2).
+    pub workspace_item_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ScriptBindResponse {
+    pub script_binding_id: String,
+    pub binding_revision: u64,
+    pub script_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_sha256: Option<String>,
+    pub disk_write_policy: DiskWritePolicy,
 }
 
 // ─── Route Handlers ─────────────────────────────────────────────────────────
@@ -423,8 +447,9 @@ pub async fn analyze_authoring_script(
     request_body = ScriptPatchRequest,
     responses(
         (status = 200, description = "Format-preserving surgical TextEdit patch or rebase_check result", body = ScriptPatchResponse),
-        (status = 400, description = "Invalid patch payload or oversized source"),
+        (status = 400, description = "Invalid patch payload, missing session scope for commit, or oversized source"),
         (status = 404, description = "No active workspace or requested scene revision evicted from 32-rev ring buffer"),
+        (status = 409, description = "Stale scene revision, stale applied source, or active run lock when commit=true"),
     ),
     tag = "model"
 )]
@@ -440,7 +465,38 @@ pub async fn patch_authoring_script(
             )));
         }
     }
-    let _request_context = crate::capture_current_live_request_context(&state).await?;
+    if req.commit {
+        require_session_scope_header()?;
+        if req.mode != PatchMode::Preview {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "script_patch_commit_requires_preview",
+                "commit=true is only permitted for preview mode patches",
+            ));
+        }
+        if req.proposed_target_scene.is_some() || req.delete_entity_preview.is_some() {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "script_patch_commit_requires_committed_scene",
+                "commit=true cannot be combined with uncommitted proposed_target_scene or delete_entity_preview",
+            ));
+        }
+        if !req.ops.is_empty() || !req.proposed_target_paths.is_empty() {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "script_patch_commit_requires_scene_diff",
+                "commit=true requires a full server-computed scene diff (ops and proposed_target_paths must be empty)",
+            ));
+        }
+        if req.target_scene_revision.is_none() {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "script_patch_commit_requires_target_scene_revision",
+                "commit=true requires an explicit target_scene_revision matching the live SceneDocument",
+            ));
+        }
+    }
+    let request_context = crate::capture_current_live_request_context(&state).await?;
     let cached = cached_enriched_dsl_schema()?;
 
     // Resolve source text, bindings, and optional base/target scenes from session state.
@@ -459,6 +515,55 @@ pub async fn patch_authoring_script(
         let snapshot = guard
             .as_ref()
             .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        let current_scene_rev = snapshot.scene_document.as_ref().map(|s| s.revision);
+        if req.commit {
+            if is_session_run_locked(snapshot) {
+                return Err(ApiError::conflict_with_code(
+                    "accepted_execution_input_locked",
+                    "finish or stop the active run before committing a surgical script patch",
+                ));
+            }
+            let Some(applied) = snapshot.applied_script.as_ref() else {
+                return Err(ApiError::conflict_with_code(
+                    "script_patch_source_stale",
+                    "no server-owned applied script is active to commit a surgical patch against",
+                ));
+            };
+            if let Some(src) = req.source.as_ref() {
+                let req_sha = crate::script::sha256_hex(src.as_bytes());
+                if req_sha != applied.source_sha256 {
+                    return Err(ApiError::conflict_with_code(
+                        "script_patch_source_stale",
+                        format!(
+                            "patch source sha256 ({req_sha}) does not match active S2_applied ({})",
+                            applied.source_sha256
+                        ),
+                    ));
+                }
+            }
+            if req
+                .base_scene_revision
+                .is_some_and(|base_rev| base_rev != applied.scene_revision)
+            {
+                return Err(ApiError::conflict_with_code(
+                    "scene_stale_revision",
+                    format!(
+                        "commit base_scene_revision {:?} does not match active S2_applied scene_revision {}",
+                        req.base_scene_revision, applied.scene_revision
+                    ),
+                ));
+            }
+            let expected_target_rev = req.target_scene_revision;
+            if expected_target_rev.is_none() || expected_target_rev != current_scene_rev {
+                return Err(ApiError::conflict_with_code(
+                    "scene_stale_revision",
+                    format!(
+                        "commit target_scene_revision {:?} does not match current live scene revision {:?}",
+                        expected_target_rev, current_scene_rev
+                    ),
+                ));
+            }
+        }
         let path_str = snapshot.session.script_path.trim();
         let path_opt = (!path_str.is_empty()).then(|| path_str.to_string());
         let applied_sha = snapshot
@@ -476,9 +581,10 @@ pub async fn patch_authoring_script(
             .clone()
             .or_else(|| snapshot.applied_script.as_ref().map(|a| a.source.clone()));
 
-        let need_scene_diff = req.ops.is_empty()
-            && req.proposed_target_paths.is_empty()
-            && (req.proposed_target_scene.is_some() || req.target_scene_revision.is_some());
+        let need_scene_diff = req.commit
+            || (req.ops.is_empty()
+                && req.proposed_target_paths.is_empty()
+                && (req.proposed_target_scene.is_some() || req.target_scene_revision.is_some()));
 
         let (base_scene, target_scene, base_rev, target_rev) = if need_scene_diff {
             let target_scene = if let Some(proposed_val) = req.proposed_target_scene.as_ref() {
@@ -501,10 +607,13 @@ pub async fn patch_authoring_script(
                 unreachable!("need_scene_diff guarantees target")
             };
 
-            let requested_base_rev = req
-                .base_scene_revision
-                .or_else(|| snapshot.applied_script.as_ref().map(|a| a.scene_revision))
-                .or_else(|| snapshot.scene_document.as_ref().map(|s| s.revision));
+            let requested_base_rev = if req.commit {
+                snapshot.applied_script.as_ref().map(|a| a.scene_revision)
+            } else {
+                req.base_scene_revision
+                    .or_else(|| snapshot.applied_script.as_ref().map(|a| a.scene_revision))
+                    .or_else(|| snapshot.scene_document.as_ref().map(|s| s.revision))
+            };
 
             let base_scene = match requested_base_rev {
                 Some(rev) => snapshot
@@ -666,19 +775,189 @@ pub async fn patch_authoring_script(
         }
     }
 
-    let patched_source_sha256 = result
+    let mut patched_source_sha256 = result
         .patched_source
         .as_ref()
         .map(|s| crate::script::sha256_hex(s.as_bytes()));
+    let mut final_source_sha256 = source_sha256.clone();
+    let mut final_script_revision = script_revision;
+    let mut committed = false;
+    let mut unpatched_scene_drift = None;
+
+    if req.commit {
+        let expected_base_rev = resolved_base_rev.ok_or_else(|| {
+            ApiError::conflict_with_code(
+                "scene_stale_revision",
+                "commit requires a resolved base_scene_revision matching active S2_applied",
+            )
+        })?;
+        let target_rev = resolved_target_rev.ok_or_else(|| {
+            ApiError::conflict_with_code(
+                "scene_stale_revision",
+                "commit requires a valid target_scene_revision matching the live SceneDocument",
+            )
+        })?;
+        if base_scene_opt.is_none() || target_scene_opt.is_none() {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "script_patch_commit_requires_scene_diff",
+                "commit=true requires a full server-computed scene diff",
+            ));
+        }
+        let can_commit_clean = result.unpatchable.is_empty()
+            && (result.patched_source.is_some() || result.edits.is_empty());
+        let committed_source_opt = can_commit_clean.then(|| {
+            result
+                .patched_source
+                .clone()
+                .unwrap_or_else(|| source.clone())
+        });
+        let recomputed_bindings_opt = committed_source_opt.as_ref().map(|committed_src| {
+            analyze_script_with_path(
+                committed_src,
+                script_path_opt.as_deref(),
+                None,
+                &cached.schema,
+                None,
+            )
+            .bindings
+        });
+
+        // Atomic R1 server-side persistence of S2_applied (ZERO Python execution,
+        // WITHOUT bumping `scene_document.revision` so AuthoringHistoryController stays aligned).
+        let (session_id, run_id, next_script_rev, did_commit, drift_flag, next_sha) = {
+            let _transition = state.current_live_session_transition.lock().await;
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard
+                .as_mut()
+                .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+            crate::ensure_current_live_request_context(
+                snapshot,
+                &request_context,
+                state.current_live_session_epoch.load(Ordering::Acquire),
+            )?;
+            if is_session_run_locked(snapshot) {
+                return Err(ApiError::conflict_with_code(
+                    "accepted_execution_input_locked",
+                    "finish or stop the active run before committing a surgical script patch",
+                ));
+            }
+            let current_scene_rev = snapshot.scene_document.as_ref().map(|s| s.revision);
+            if current_scene_rev != Some(target_rev) {
+                return Err(ApiError::conflict_with_code(
+                    "scene_stale_revision",
+                    format!(
+                        "live scene revision changed while committing patch (expected {target_rev}, current {:?})",
+                        current_scene_rev
+                    ),
+                ));
+            }
+            let Some(applied) = snapshot.applied_script.as_mut() else {
+                return Err(ApiError::conflict_with_code(
+                    "script_patch_source_stale",
+                    "no server-owned applied script is active to commit a surgical patch against",
+                ));
+            };
+            if applied.source_sha256 != source_sha256 {
+                return Err(ApiError::conflict_with_code(
+                    "script_patch_source_stale",
+                    format!(
+                        "active S2_applied changed while committing patch (expected {source_sha256}, current {})",
+                        applied.source_sha256
+                    ),
+                ));
+            }
+            if applied.scene_revision != expected_base_rev {
+                return Err(ApiError::conflict_with_code(
+                    "scene_stale_revision",
+                    format!(
+                        "active S2_applied scene_revision changed while committing patch (expected {expected_base_rev}, current {})",
+                        applied.scene_revision
+                    ),
+                ));
+            }
+
+            snapshot.script_revision = snapshot.script_revision.saturating_add(1).max(1);
+            let next_script_rev = snapshot.script_revision;
+            let current_scene_for_hist = snapshot.scene_document.clone();
+            let (cur_binding_id, cur_binding_rev) =
+                snapshot.ensure_script_binding_identity(&state.current_workspace_root);
+            let (did_commit, drift_flag, next_sha, restore_entry_opt) = if let (
+                Some(committed_src),
+                Some(new_bindings),
+            ) = (committed_source_opt, recomputed_bindings_opt)
+            {
+                let next_sha = crate::script::sha256_hex(committed_src.as_bytes());
+                let applied = snapshot
+                    .applied_script
+                    .as_mut()
+                    .expect("applied_script checked above");
+                applied.source = committed_src;
+                applied.source_sha256 = next_sha.clone();
+                applied.scene_revision = target_rev;
+                applied.bindings = new_bindings;
+                applied.runtime_trace.clear();
+                applied.unpatched_scene_drift = false;
+                let restore_entry = current_scene_for_hist.map(|scene_doc| {
+                    PairedScriptRestoreSnapshot {
+                        scene_revision: target_rev,
+                        script_revision: next_script_rev,
+                        scene_document: scene_doc,
+                        applied_script: applied.clone(),
+                        script_binding_id: cur_binding_id,
+                        binding_revision: cur_binding_rev,
+                    }
+                });
+                (true, false, next_sha, restore_entry)
+            } else {
+                let applied = snapshot
+                    .applied_script
+                    .as_mut()
+                    .expect("applied_script checked above");
+                applied.unpatched_scene_drift = true;
+                (false, true, applied.source_sha256.clone(), None)
+            };
+            if let Some(restore_entry) = restore_entry_opt {
+                snapshot.record_script_restore_snapshot(restore_entry);
+            }
+            snapshot.state_version = snapshot.state_version.wrapping_add(1);
+            (
+                snapshot.session.session_id.clone(),
+                snapshot.run.as_ref().map(|run| run.run_id.clone()),
+                next_script_rev,
+                did_commit,
+                drift_flag,
+                next_sha,
+            )
+        };
+
+        let _ = crate::publish_current_live_script_invalidation(
+            &state,
+            session_id,
+            run_id,
+            next_script_rev,
+        )
+        .await;
+
+        committed = did_commit;
+        unpatched_scene_drift = Some(drift_flag);
+        final_script_revision = next_script_rev;
+        if did_commit {
+            final_source_sha256 = next_sha.clone();
+            patched_source_sha256 = Some(next_sha);
+        }
+    }
 
     Ok(Json(ScriptPatchResponse {
         result,
         derived_ops: ops,
-        source_sha256,
+        source_sha256: final_source_sha256,
         patched_source_sha256,
-        script_revision,
+        script_revision: final_script_revision,
         base_scene_revision: resolved_base_rev,
         target_scene_revision: resolved_target_rev,
+        committed,
+        unpatched_scene_drift,
     }))
 }
 
@@ -737,7 +1016,7 @@ pub async fn apply_authoring_script(
     let workspace_root = state.current_workspace_root.clone();
     let repo_root = state.repo_root.clone();
 
-    // 5. Verify binding identity, binding_revision, and optimistic revisions before running Python.
+    // 5. Verify binding identity, RUN_LOCKED, and optimistic revisions BEFORE running Python.
     let (logical_script_path, expected_binding_id, expected_binding_rev) = {
         let mut guard = state.current_live_state.write().await;
         let snapshot = guard
@@ -782,6 +1061,12 @@ pub async fn apply_authoring_script(
                 ));
             }
         }
+        if is_session_run_locked(snapshot) {
+            return Err(ApiError::conflict_with_code(
+                "accepted_execution_input_locked",
+                "finish or stop the active run before executing script apply; your buffer remains intact",
+            ));
+        }
         let trimmed = snapshot.session.script_path.trim();
         let logical_path = if trimmed.is_empty() {
             workspace_root.join("scene_document.py")
@@ -795,31 +1080,38 @@ pub async fn apply_authoring_script(
     let source_for_exec = req.source.clone();
     let logical_for_exec = logical_script_path.clone();
     let ws_for_exec = workspace_root.clone();
-    let (mut lowered_scene, runtime_trace, disk_sha256, dependency_fingerprints) =
+    let (lowered_scene, runtime_trace, disk_hashes, dependency_fingerprints) =
         tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-            let (scene, trace) = crate::script::export_scene_document_from_source_snapshot(
+            let exported = crate::script::export_scene_document_from_source_snapshot(
                 &repo_root,
                 &ws_for_exec,
                 &logical_for_exec,
                 source_for_exec.as_bytes(),
             )?;
-            let disk_sha = if logical_for_exec.is_file() {
-                fs::read(&logical_for_exec)
-                    .ok()
-                    .map(|bytes| crate::script::sha256_hex(&bytes))
+            let disk_hashes = if logical_for_exec.is_file() {
+                crate::script::stream_sha256_and_normalized_lf_regular_file(&logical_for_exec).ok()
             } else {
                 None
             };
             let deps = diff::collect_dependency_fingerprints(
-                &scene,
-                &trace,
-                &source_for_exec,
+                &exported.scene_document,
+                &exported.runtime_trace,
+                &exported.runtime_dependencies,
                 &logical_for_exec,
             );
-            Ok((scene, trace, disk_sha, deps))
+            Ok((
+                exported.scene_document,
+                exported.runtime_trace,
+                disk_hashes,
+                deps,
+            ))
         })
         .await
         .map_err(|error| ApiError::internal(format!("script apply task failed: {error}")))??;
+    let (disk_sha256, disk_normalized_sha256) = match disk_hashes {
+        Some((raw, norm)) => (Some(raw), Some(norm)),
+        None => (None, None),
+    };
 
     // 7. Join runtime provenance trace onto CST (or fall back to CST static bindings).
     let logical_display = logical_script_path.display().to_string();
@@ -835,142 +1127,98 @@ pub async fn apply_authoring_script(
             .bindings
     };
 
-    // 8. Commit S3 (`SceneDocument`) + S2_applied (`AppliedScriptSnapshot`) atomically.
-    let (
-        scene_revision,
-        script_revision,
-        realtime_snapshot,
-        display_revision,
-        scope_header,
-    ) = {
-        let _transition = state.current_live_session_transition.lock().await;
-        let mut guard = state.current_live_state.write().await;
-        let snapshot = guard
-            .as_mut()
-            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
-        crate::ensure_current_live_request_context(
-            snapshot,
+    // 8. Commit S3 (`SceneDocument`) + S2_applied (`AppliedScriptSnapshot`) atomically
+    //    through the shared scene-mutation transaction (invalidating mesh, damping,
+    //    preview, live magnetization, and emitting thin WS batch).
+    let ws_for_commit = workspace_root.clone();
+    let expected_binding_id_for_commit = expected_binding_id.clone();
+    let expected_binding_id_for_restore = expected_binding_id.clone();
+    let base_scene_rev_for_commit = req.base_scene_revision;
+    let exp_script_rev_for_commit = req.expected_script_revision;
+    let source_for_commit = req.source.clone();
+    let source_sha_for_commit = source_sha256.clone();
+    let disk_sha_for_commit = disk_sha256.clone();
+    let bindings_for_commit = bindings.clone();
+    let deps_for_commit = dependency_fingerprints.clone();
+    let (committed_scene, script_revision, scope_header) =
+        crate::commit_current_live_scene_document_with_script_mutation(
+            &state,
             &request_context,
-            state.current_live_session_epoch.load(Ordering::Acquire),
-        )?;
-        // Re-check binding identity and optimistic revisions under the write lock (no TOCTOU).
-        let (cur_binding_id, cur_binding_rev) =
-            snapshot.ensure_script_binding_identity(&workspace_root);
-        if cur_binding_id != expected_binding_id || cur_binding_rev != expected_binding_rev {
-            return Err(ApiError::conflict_with_code(
-                "script_binding_changed",
-                "active script binding changed while applying script; re-confirm consent",
-            ));
-        }
-        if let Some(base_rev) = req.base_scene_revision {
-            let current_rev = snapshot.scene_document.as_ref().map(|s| s.revision);
-            if current_rev != Some(base_rev) {
-                return Err(ApiError::conflict_with_code(
-                    "scene_stale_revision",
-                    format!(
-                        "scene changed while applying script (expected {base_rev}, current {:?})",
-                        current_rev
-                    ),
-                ));
-            }
-        }
-        if let Some(exp_script_rev) = req.expected_script_revision {
-            if snapshot.script_revision != exp_script_rev {
-                return Err(ApiError::conflict_with_code(
-                    "script_revision_mismatch",
-                    format!(
-                        "script revision changed while applying script (expected {exp_script_rev}, current {})",
-                        snapshot.script_revision
-                    ),
-                ));
-            }
-        }
-
-        // Preserve session scene id when present so downstream consumers stay bound.
-        if let Some(prev) = snapshot.scene_document.as_ref() {
-            if lowered_scene.scene.id.trim().is_empty() && !prev.scene.id.trim().is_empty() {
-                lowered_scene.scene.id = prev.scene.id.clone();
-            }
-        }
-        lowered_scene.version = "scene.v2".to_string();
-
-        // Check active run lock (ADR 0053 F8 — blocks physical mutations during active run).
-        let retired = enforce_run_lock_for_scene_mutation(&state, snapshot, &lowered_scene).await?;
-        if retired {
-            apply_superseded_run_retirement(snapshot);
-        }
-
-        let previous_scene = snapshot.scene_document.clone();
-        let next_scene_rev = previous_scene
-            .as_ref()
-            .map(|prev| prev.revision.saturating_add(1))
-            .unwrap_or(1);
-        lowered_scene.revision = next_scene_rev;
-
-        if snapshot.scene_history.is_empty() {
-            if let Some(prev) = previous_scene.as_ref() {
-                snapshot.record_scene_history(prev.clone());
-            }
-        }
-        snapshot.record_scene_history(lowered_scene.clone());
-
-        let region_impact = previous_scene
-            .as_ref()
-            .map(|before| {
-                fullmag_authoring::classify_region_realization_impact(before, &lowered_scene)
-            })
-            .unwrap_or(fullmag_authoring::RegionRealizationImpact {
-                topology: true,
-                membership: true,
-                coefficients: true,
-                initial_state: true,
-            });
-        snapshot.region_realization_revisions =
-            snapshot.region_realization_revisions.advance(region_impact);
-        snapshot.builder_adapter =
-            fullmag_authoring::scene_document_to_script_builder(&lowered_scene).ok();
-        snapshot.scene_document = Some(lowered_scene);
-        snapshot.script_revision = snapshot.script_revision.saturating_add(1).max(1);
-        let next_script_rev = snapshot.script_revision;
-
-        snapshot.applied_script = Some(AppliedScriptSnapshot {
-            source: req.source.clone(),
-            source_sha256: source_sha256.clone(),
-            disk_sha256_at_apply: disk_sha256.clone(),
-            scene_revision: next_scene_rev,
-            bindings: bindings.clone(),
-            runtime_trace,
-            unpatched_scene_drift: false,
-            dependency_fingerprints: dependency_fingerprints.clone(),
-        });
-        snapshot.record_script_restore_snapshot(PairedScriptRestoreSnapshot {
-            scene_revision: next_scene_rev,
-            script_revision: next_script_rev,
-            source: req.source.clone(),
-            source_sha256: source_sha256.clone(),
-            bindings: bindings.clone(),
-        });
-        snapshot.state_version = snapshot.state_version.wrapping_add(1);
-
-        let scope = crate::current_live_publisher_scope_header(&state, snapshot);
-        let display_rev = snapshot.display_selection.revision;
-        (
-            next_scene_rev,
-            next_script_rev,
-            snapshot.clone(),
-            display_rev,
-            scope,
+            lowered_scene,
+            move |snapshot, _next_scene| {
+                // Re-check binding identity and optimistic revisions under the write lock (no TOCTOU).
+                let (cur_binding_id, cur_binding_rev) =
+                    snapshot.ensure_script_binding_identity(&ws_for_commit);
+                if cur_binding_id != expected_binding_id_for_commit
+                    || cur_binding_rev != expected_binding_rev
+                {
+                    return Err(ApiError::conflict_with_code(
+                        "script_binding_changed",
+                        "active script binding changed while applying script; re-confirm consent",
+                    ));
+                }
+                if let Some(base_rev) = base_scene_rev_for_commit {
+                    let current_rev = snapshot.scene_document.as_ref().map(|s| s.revision);
+                    if current_rev != Some(base_rev) {
+                        return Err(ApiError::conflict_with_code(
+                            "scene_stale_revision",
+                            format!(
+                                "scene changed while applying script (expected {base_rev}, current {:?})",
+                                current_rev
+                            ),
+                        ));
+                    }
+                }
+                if let Some(exp_script_rev) = exp_script_rev_for_commit {
+                    if snapshot.script_revision != exp_script_rev {
+                        return Err(ApiError::conflict_with_code(
+                            "script_revision_mismatch",
+                            format!(
+                                "script revision changed while applying script (expected {exp_script_rev}, current {})",
+                                snapshot.script_revision
+                            ),
+                        ));
+                    }
+                }
+                if is_session_run_locked(snapshot) {
+                    return Err(ApiError::conflict_with_code(
+                        "accepted_execution_input_locked",
+                        "finish or stop the active run before publishing script apply; your buffer remains intact",
+                    ));
+                }
+                Ok(())
+            },
+            move |snapshot, committed_scene| {
+                snapshot.script_revision = snapshot.script_revision.saturating_add(1).max(1);
+                let next_script_rev = snapshot.script_revision;
+                let applied = AppliedScriptSnapshot {
+                    source: source_for_commit,
+                    source_sha256: source_sha_for_commit,
+                    disk_sha256_at_apply: disk_sha_for_commit,
+                    scene_revision: committed_scene.revision,
+                    bindings: bindings_for_commit,
+                    runtime_trace,
+                    unpatched_scene_drift: false,
+                    dependency_fingerprints: deps_for_commit,
+                };
+                snapshot.applied_script = Some(applied.clone());
+                snapshot.record_script_restore_snapshot(PairedScriptRestoreSnapshot {
+                    scene_revision: committed_scene.revision,
+                    script_revision: next_script_rev,
+                    scene_document: committed_scene.clone(),
+                    applied_script: applied,
+                    script_binding_id: expected_binding_id_for_restore,
+                    binding_revision: expected_binding_rev,
+                });
+                next_script_rev
+            },
         )
-    };
+        .await?;
+    let scene_revision = committed_scene.revision;
 
-    // 9. Emit thin WS invalidation for both SceneDocument and Script (zero script body).
-    let realtime_state =
-        crate::current_live_realtime_state_from_snapshot(&state, &realtime_snapshot, display_revision)
-            .await;
-    let _ = crate::publish_current_live_realtime_batch_changed(&state, &realtime_state, false, 0)
-        .await;
-
-    let unsaved_to_disk = disk_sha256.as_deref() != Some(source_sha256.as_str());
+    let source_normalized_sha256 = crate::script::normalized_lf_sha256_hex(req.source.as_bytes());
+    let unsaved_to_disk = disk_sha256.as_deref() != Some(source_sha256.as_str())
+        && disk_normalized_sha256.as_deref() != Some(source_normalized_sha256.as_str());
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
         session_scope::HEADER_NAME,
@@ -1022,10 +1270,17 @@ pub async fn save_authoring_script(
     let request_context = crate::capture_current_live_request_context(&state).await?;
     let workspace_root = state.current_workspace_root.clone();
 
-    let (session_id, run_id, session_script_path, origin, disk_sha_at_apply, applied_sha) = {
-        let guard = state.current_live_state.read().await;
+    let (
+        session_id,
+        run_id,
+        session_script_path,
+        origin,
+        expected_binding_id,
+        expected_binding_rev,
+    ) = {
+        let mut guard = state.current_live_state.write().await;
         let snapshot = guard
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
         crate::ensure_current_live_request_context(
             snapshot,
@@ -1034,6 +1289,54 @@ pub async fn save_authoring_script(
         )?;
         let trimmed = snapshot.session.script_path.trim().to_string();
         let origin = crate::script::script_origin(&workspace_root, &trimmed);
+        let (binding_id, binding_rev) = snapshot.ensure_script_binding_identity(&workspace_root);
+        (
+            snapshot.session.session_id.clone(),
+            snapshot.run.as_ref().map(|r| r.run_id.clone()),
+            trimmed,
+            origin,
+            binding_id,
+            binding_rev,
+        )
+    };
+
+    // Resolve server-owned save target path + containment anchor (R2: never accepts renderer path).
+    let (target_path, anchor_root, create_missing_dirs) = resolve_save_target_with_anchor(
+        &workspace_root,
+        &session_script_path,
+        origin,
+        req.target,
+    )?;
+
+    // Serialize compare-and-save strictly per canonical target path so two concurrent
+    // saves sharing `expected_disk_sha256` can never race (second deterministically gets 409).
+    let canonical_lock_key = crate::script::comparable_path(&target_path);
+    let path_mutex = script_save_mutex_for_path(&state, &canonical_lock_key);
+    let _path_save_guard = path_mutex.lock().await;
+
+    // Pre-write session identity check AFTER acquiring the per-path lock and BEFORE
+    // touching disk: reject if session switched or script binding changed while queued.
+    let (disk_sha_at_apply, applied_sha, applied_normalized_sha) = {
+        let mut guard = state.current_live_state.write().await;
+        let snapshot = guard
+            .as_mut()
+            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        crate::ensure_current_live_request_context(
+            snapshot,
+            &request_context,
+            state.current_live_session_epoch.load(Ordering::Acquire),
+        )?;
+        let (cur_binding_id, cur_binding_rev) =
+            snapshot.ensure_script_binding_identity(&workspace_root);
+        if snapshot.session.session_id != session_id
+            || cur_binding_id != expected_binding_id
+            || cur_binding_rev != expected_binding_rev
+        {
+            return Err(ApiError::conflict_with_code(
+                "script_binding_changed",
+                "active session or bound script identity changed before saving to disk",
+            ));
+        }
         let disk_at_apply = snapshot
             .applied_script
             .as_ref()
@@ -1042,23 +1345,12 @@ pub async fn save_authoring_script(
             .applied_script
             .as_ref()
             .map(|a| a.source_sha256.clone());
-        (
-            snapshot.session.session_id.clone(),
-            snapshot.run.as_ref().map(|r| r.run_id.clone()),
-            trimmed,
-            origin,
-            disk_at_apply,
-            applied_sha,
-        )
+        let applied_norm = snapshot
+            .applied_script
+            .as_ref()
+            .map(|a| crate::script::normalized_lf_sha256_hex(a.source.as_bytes()));
+        (disk_at_apply, applied_sha, applied_norm)
     };
-
-    // Resolve server-owned save target path (R2: never accepts renderer-supplied path).
-    let target_path = resolve_save_target_path(
-        &workspace_root,
-        &session_script_path,
-        origin,
-        req.target,
-    )?;
 
     let source_for_save = req.source.clone();
     let expected_disk_sha = req.expected_disk_sha256.clone();
@@ -1066,6 +1358,7 @@ pub async fn save_authoring_script(
     let save_target = req.target;
     let ws_for_save = workspace_root.clone();
     let target_for_save = target_path.clone();
+    let anchor_for_save = anchor_root.clone();
     let session_script_for_drift = if save_target == ScriptSaveTarget::ManagedCopy
         && !session_script_path.trim().is_empty()
     {
@@ -1078,6 +1371,7 @@ pub async fn save_authoring_script(
         Saved {
             bytes_written: usize,
             new_disk_sha256: String,
+            written_normalized_sha256: String,
             backup_path: Option<String>,
             preserved_line_ending: String,
             disk_drift: bool,
@@ -1089,51 +1383,57 @@ pub async fn save_authoring_script(
     }
 
     let outcome = tokio::task::spawn_blocking(move || -> Result<SaveOutcome, ApiError> {
-        let (line_ending, backup_path) = if target_for_save.is_file() {
-            let existing_bytes = fs::read(&target_for_save).map_err(|error| {
-                ApiError::internal(format!(
-                    "failed to read existing script '{}': {error}",
-                    target_for_save.display()
-                ))
-            })?;
-            let actual_sha = crate::script::sha256_hex(&existing_bytes);
-            let conflict_detected = if force_overwrite {
-                false
-            } else if let Some(expected) = expected_disk_sha.as_deref() {
-                expected != actual_sha
-            } else if save_target == ScriptSaveTarget::SessionScript {
-                disk_sha_at_apply
-                    .as_deref()
-                    .is_some_and(|at_apply| at_apply != actual_sha)
+        // Anchor containment, existing-file read, backup, temp write, and atomic rename
+        // on a verified directory fd (`O_NOFOLLOW` / `openat` / `renameat` on Unix).
+        let (anchored_dir, file_name) = disk::open_anchored_target_parent(
+            &anchor_for_save,
+            &target_for_save,
+            create_missing_dirs,
+        )?;
+        let (line_ending, backup_path) =
+            if let Some(existing_bytes) = disk::read_existing_file_in_dir(&anchored_dir, &file_name)?
+            {
+                let actual_sha = crate::script::sha256_hex(&existing_bytes);
+                let conflict_detected = if force_overwrite {
+                    false
+                } else if let Some(expected) = expected_disk_sha.as_deref() {
+                    expected != actual_sha
+                } else if save_target == ScriptSaveTarget::SessionScript {
+                    disk_sha_at_apply
+                        .as_deref()
+                        .is_some_and(|at_apply| at_apply != actual_sha)
+                } else {
+                    false
+                };
+                if conflict_detected {
+                    return Ok(SaveOutcome::Conflict {
+                        actual_disk_sha256: actual_sha,
+                        disk_source: String::from_utf8_lossy(&existing_bytes).into_owned(),
+                    });
+                }
+                let detected = disk::detect_line_ending_bytes(&existing_bytes);
+                let backup = disk::create_timestamped_script_backup(
+                    &ws_for_save,
+                    &target_for_save,
+                    &existing_bytes,
+                )?;
+                (detected, Some(backup.display().to_string()))
             } else {
-                false
+                (disk::detect_line_ending_bytes(source_for_save.as_bytes()), None)
             };
-            if conflict_detected {
-                return Ok(SaveOutcome::Conflict {
-                    actual_disk_sha256: actual_sha,
-                    disk_source: String::from_utf8_lossy(&existing_bytes).into_owned(),
-                });
-            }
-            let detected = disk::detect_line_ending_bytes(&existing_bytes);
-            let backup =
-                disk::create_timestamped_script_backup(&ws_for_save, &target_for_save, &existing_bytes)?;
-            (detected, Some(backup.display().to_string()))
-        } else {
-            (disk::detect_line_ending_bytes(source_for_save.as_bytes()), None)
-        };
 
         let encoded =
             disk::encode_utf8_no_bom_preserving_line_ending(&source_for_save, line_ending);
-        disk::write_file_atomically(&target_for_save, &encoded)?;
+        disk::write_file_atomically_in_dir(&anchored_dir, &file_name, &encoded)?;
         let new_sha = crate::script::sha256_hex(&encoded);
+        let written_norm_sha = crate::script::normalized_lf_sha256_hex(&encoded);
         let disk_drift = match save_target {
             ScriptSaveTarget::SessionScript => false,
             ScriptSaveTarget::ManagedCopy => {
                 let current_session_disk_sha = session_script_for_drift
                     .as_ref()
                     .filter(|path| path.is_file())
-                    .and_then(|path| fs::read(path).ok())
-                    .map(|bytes| crate::script::sha256_hex(&bytes));
+                    .and_then(|path| crate::script::stream_sha256_regular_file(path).ok());
                 match (&disk_sha_at_apply, &current_session_disk_sha) {
                     (Some(at_apply), Some(now)) => at_apply != now,
                     (Some(_), None) => true,
@@ -1144,6 +1444,7 @@ pub async fn save_authoring_script(
         Ok(SaveOutcome::Saved {
             bytes_written: encoded.len(),
             new_disk_sha256: new_sha,
+            written_normalized_sha256: written_norm_sha,
             backup_path,
             preserved_line_ending: line_ending.as_str().to_string(),
             disk_drift,
@@ -1170,6 +1471,7 @@ pub async fn save_authoring_script(
         SaveOutcome::Saved {
             bytes_written,
             new_disk_sha256,
+            written_normalized_sha256,
             backup_path,
             preserved_line_ending,
             disk_drift,
@@ -1179,8 +1481,16 @@ pub async fn save_authoring_script(
                 let snapshot = guard
                     .as_mut()
                     .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
-                if snapshot.session.session_id != session_id {
-                    return Err(ApiError::conflict("session changed during script save"));
+                let (cur_binding_id, cur_binding_rev) =
+                    snapshot.ensure_script_binding_identity(&workspace_root);
+                if snapshot.session.session_id != session_id
+                    || cur_binding_id != expected_binding_id
+                    || cur_binding_rev != expected_binding_rev
+                {
+                    return Err(ApiError::conflict_with_code(
+                        "script_binding_changed",
+                        "session or bound script changed during script save",
+                    ));
                 }
                 if req.target == ScriptSaveTarget::SessionScript {
                     if let Some(applied) = snapshot.applied_script.as_mut() {
@@ -1207,10 +1517,18 @@ pub async fn save_authoring_script(
             )
             .await;
 
+            // Compare BOTH exact written disk SHA and LF-normalized written SHA against
+            // `S2_applied` so saving an LF buffer into a CRLF file clears `unsaved_to_disk`.
             let unsaved_to_disk = match req.target {
-                ScriptSaveTarget::SessionScript => applied_sha
-                    .as_deref()
-                    .is_some_and(|sha| sha != new_disk_sha256),
+                ScriptSaveTarget::SessionScript => {
+                    let raw_differs = applied_sha
+                        .as_deref()
+                        .is_some_and(|sha| sha != new_disk_sha256);
+                    let norm_differs = applied_normalized_sha
+                        .as_deref()
+                        .is_some_and(|sha| sha != written_normalized_sha256);
+                    raw_differs && norm_differs
+                }
                 ScriptSaveTarget::ManagedCopy => true,
             };
 
@@ -1268,10 +1586,10 @@ pub async fn restore_authoring_script(
     }
 
     let request_context = crate::capture_current_live_request_context(&state).await?;
-    let cached = cached_enriched_dsl_schema()?;
     let workspace_root = state.current_workspace_root.clone();
 
-    // Pre-parse explicit `scene_document` outside the lock if provided.
+    // Parse optional explicit `scene_document` only to verify it does NOT diverge from
+    // the server-owned historical snapshot; `/restore` NEVER synthesizes a client pair.
     let parsed_explicit_scene = req
         .scene_document
         .as_ref()
@@ -1281,20 +1599,9 @@ pub async fn restore_authoring_script(
         })
         .transpose()?;
 
-    // 3. Atomic restore of S3 + S2_applied under write lock (ZERO Python execution!).
-    let (
-        next_scene_rev,
-        next_script_rev,
-        script_binding_id,
-        binding_revision,
-        bindings,
-        disk_path_opt,
-        disk_sha_at_apply,
-        realtime_snapshot,
-        display_revision,
-        scope_header,
-    ) = {
-        let _transition = state.current_live_session_transition.lock().await;
+    // 3. Look up the verified server-owned historical `(scene, S2_applied, binding,
+    //    runtime_trace, dependency_fingerprints)` tuple from `script_restore_history`.
+    let verified_entry = {
         let mut guard = state.current_live_state.write().await;
         let snapshot = guard
             .as_mut()
@@ -1304,7 +1611,6 @@ pub async fn restore_authoring_script(
             &request_context,
             state.current_live_session_epoch.load(Ordering::Acquire),
         )?;
-
         let current_scene_rev = snapshot.scene_document.as_ref().map(|s| s.revision);
         if current_scene_rev != Some(req.expected_scene_revision) {
             return Err(ApiError::conflict_with_code(
@@ -1324,157 +1630,159 @@ pub async fn restore_authoring_script(
                 ),
             ));
         }
-
-        let mut target_scene = if let Some(target_rev) = req.target_scene_revision {
-            snapshot
-                .scene_revision_in_history(target_rev)
-                .cloned()
-                .or_else(|| parsed_explicit_scene.clone())
-                .ok_or_else(|| {
-                    ApiError::not_found_with_code(
-                        "scene_revision_not_in_history",
-                        format!(
-                            "target_scene_revision {target_rev} is not available in the 32-revision ring buffer"
-                        ),
-                    )
-                })?
-        } else if let Some(explicit) = parsed_explicit_scene {
-            explicit
-        } else {
-            return Err(ApiError::bad_request(
-                "restore requires either target_scene_revision or scene_document",
+        let (binding_id, binding_rev) = snapshot.ensure_script_binding_identity(&workspace_root);
+        let Some(entry) = find_verified_restore_snapshot(
+            snapshot,
+            &computed_sha,
+            req.target_scene_revision,
+            &binding_id,
+            binding_rev,
+        ) else {
+            return Err(ApiError::conflict_with_code(
+                "script_restore_history_expired",
+                "no verified server-owned paired (scene, S2_applied) restore snapshot matches this request in the active 32-entry history; re-apply the script instead",
             ));
         };
-        target_scene.version = "scene.v2".to_string();
-
-        // Check active run lock (ADR 0053 F8).
-        let retired = enforce_run_lock_for_scene_mutation(&state, snapshot, &target_scene).await?;
-        if retired {
-            apply_superseded_run_retirement(snapshot);
-        }
-
-        let script_path_trimmed = snapshot.session.script_path.trim().to_string();
-        let path_opt = (!script_path_trimmed.is_empty()).then(|| PathBuf::from(&script_path_trimmed));
-
-        // Restore historical bindings from request, paired history, or fast pure-Rust CST.
-        let restored_bindings = if let Some(provided) = req.bindings {
-            provided
-        } else if let Some(hist) = snapshot
-            .script_restore_history
-            .iter()
-            .rev()
-            .find(|entry| entry.source_sha256 == computed_sha)
-        {
-            hist.bindings.clone()
-        } else {
-            analyze_script_with_path(
-                &req.applied_source,
-                (!script_path_trimmed.is_empty()).then_some(script_path_trimmed.as_str()),
-                None,
-                &cached.schema,
-                None,
-            )
-            .bindings
-        };
-
-        let previous_scene = snapshot.scene_document.clone();
-        let next_scene_rev = req.expected_scene_revision.saturating_add(1);
-        target_scene.revision = next_scene_rev;
-
-        if snapshot.scene_history.is_empty() {
-            if let Some(prev) = previous_scene.as_ref() {
-                snapshot.record_scene_history(prev.clone());
+        if let Some(explicit) = parsed_explicit_scene.as_ref() {
+            let mut explicit_cmp = explicit.clone();
+            let mut entry_cmp = entry.scene_document.clone();
+            explicit_cmp.revision = 0;
+            entry_cmp.revision = 0;
+            explicit_cmp.version = "scene.v2".to_string();
+            entry_cmp.version = "scene.v2".to_string();
+            if explicit_cmp != entry_cmp {
+                return Err(ApiError::conflict_with_code(
+                    "script_restore_history_expired",
+                    "provided scene_document does not match the verified server-owned historical snapshot for applied_source",
+                ));
             }
         }
-        snapshot.record_scene_history(target_scene.clone());
-
-        let region_impact = previous_scene
-            .as_ref()
-            .map(|before| {
-                fullmag_authoring::classify_region_realization_impact(before, &target_scene)
-            })
-            .unwrap_or(fullmag_authoring::RegionRealizationImpact {
-                topology: true,
-                membership: true,
-                coefficients: true,
-                initial_state: true,
-            });
-        snapshot.region_realization_revisions =
-            snapshot.region_realization_revisions.advance(region_impact);
-        snapshot.builder_adapter =
-            fullmag_authoring::scene_document_to_script_builder(&target_scene).ok();
-        snapshot.scene_document = Some(target_scene);
-
-        let (binding_id, binding_rev) = snapshot.ensure_script_binding_identity(&workspace_root);
-        snapshot.script_revision = snapshot.script_revision.saturating_add(1).max(1);
-        let next_script_rev = snapshot.script_revision;
-
-        let prev_disk_at_apply = snapshot
-            .applied_script
-            .as_ref()
-            .and_then(|a| a.disk_sha256_at_apply.clone());
-        let prev_deps = snapshot
-            .applied_script
-            .as_ref()
-            .map(|a| a.dependency_fingerprints.clone())
-            .unwrap_or_default();
-        snapshot.applied_script = Some(AppliedScriptSnapshot {
-            source: req.applied_source.clone(),
-            source_sha256: computed_sha.clone(),
-            disk_sha256_at_apply: prev_disk_at_apply.clone(),
-            scene_revision: next_scene_rev,
-            bindings: restored_bindings.clone(),
-            runtime_trace: Vec::new(),
-            unpatched_scene_drift: false,
-            dependency_fingerprints: prev_deps,
-        });
-        snapshot.record_script_restore_snapshot(PairedScriptRestoreSnapshot {
-            scene_revision: next_scene_rev,
-            script_revision: next_script_rev,
-            source: req.applied_source.clone(),
-            source_sha256: computed_sha.clone(),
-            bindings: restored_bindings.clone(),
-        });
-        snapshot.state_version = snapshot.state_version.wrapping_add(1);
-
-        let scope = crate::current_live_publisher_scope_header(&state, snapshot);
-        let display_rev = snapshot.display_selection.revision;
-        (
-            next_scene_rev,
-            next_script_rev,
-            binding_id,
-            binding_rev,
-            restored_bindings,
-            path_opt,
-            prev_disk_at_apply,
-            snapshot.clone(),
-            display_rev,
-            scope,
-        )
+        entry.clone()
     };
 
-    // Hash backing disk file (if any) without holding locks.
-    let disk_sha256 = if let Some(path) = disk_path_opt {
-        tokio::task::spawn_blocking(move || {
+    // 4. Atomic restore of S3 + verified S2_applied through the shared scene-mutation
+    //    transaction (ZERO Python execution, full mesh/damping/preview invalidation!).
+    let ws_for_commit = workspace_root.clone();
+    let computed_sha_for_commit = computed_sha.clone();
+    let expected_scene_rev = req.expected_scene_revision;
+    let expected_script_rev = req.expected_script_revision;
+    let target_scene_rev_filter = req.target_scene_revision;
+    let expected_binding_id = verified_entry.script_binding_id.clone();
+    let expected_binding_rev = verified_entry.binding_revision;
+    let restored_applied_template = verified_entry.applied_script.clone();
+    let (
+        committed_scene,
+        (next_script_rev, script_binding_id, binding_revision, bindings, disk_path_opt, disk_sha_at_apply),
+        scope_header,
+    ) = crate::commit_current_live_scene_document_with_script_mutation(
+        &state,
+        &request_context,
+        verified_entry.scene_document.clone(),
+        move |snapshot, _next_scene| {
+            let current_scene_rev = snapshot.scene_document.as_ref().map(|s| s.revision);
+            if current_scene_rev != Some(expected_scene_rev) {
+                return Err(ApiError::conflict_with_code(
+                    "scene_stale_revision",
+                    format!(
+                        "expected scene_revision {expected_scene_rev}, current is {:?}",
+                        current_scene_rev
+                    ),
+                ));
+            }
+            if snapshot.script_revision != expected_script_rev {
+                return Err(ApiError::conflict_with_code(
+                    "script_revision_mismatch",
+                    format!(
+                        "expected script_revision {expected_script_rev}, current is {}",
+                        snapshot.script_revision
+                    ),
+                ));
+            }
+            let (cur_binding_id, cur_binding_rev) =
+                snapshot.ensure_script_binding_identity(&ws_for_commit);
+            if cur_binding_id != expected_binding_id || cur_binding_rev != expected_binding_rev {
+                return Err(ApiError::conflict_with_code(
+                    "script_restore_history_expired",
+                    "active script binding changed while restoring historical snapshot",
+                ));
+            }
+            if find_verified_restore_snapshot(
+                snapshot,
+                &computed_sha_for_commit,
+                target_scene_rev_filter,
+                &cur_binding_id,
+                cur_binding_rev,
+            )
+            .is_none()
+            {
+                return Err(ApiError::conflict_with_code(
+                    "script_restore_history_expired",
+                    "verified server-owned restore snapshot expired while committing restore",
+                ));
+            }
+            Ok(())
+        },
+        move |snapshot, committed_scene| {
+            let script_path_trimmed = snapshot.session.script_path.trim().to_string();
+            let path_opt =
+                (!script_path_trimmed.is_empty()).then(|| PathBuf::from(&script_path_trimmed));
+            let (binding_id, binding_rev) =
+                snapshot.ensure_script_binding_identity(&workspace_root);
+            snapshot.script_revision = snapshot.script_revision.saturating_add(1).max(1);
+            let next_script_rev = snapshot.script_revision;
+
+            // Restore the COMPLETE verified server-owned AppliedScriptSnapshot
+            // (exact bytes, bindings, runtime_trace, dependency_fingerprints,
+            // disk_sha256_at_apply, unpatched_scene_drift — never synthesizing or clearing!).
+            let mut restored_applied = restored_applied_template;
+            restored_applied.scene_revision = committed_scene.revision;
+            let restored_bindings = restored_applied.bindings.clone();
+            let restored_disk_sha_at_apply = restored_applied.disk_sha256_at_apply.clone();
+
+            snapshot.applied_script = Some(restored_applied.clone());
+            snapshot.record_script_restore_snapshot(PairedScriptRestoreSnapshot {
+                scene_revision: committed_scene.revision,
+                script_revision: next_script_rev,
+                scene_document: committed_scene.clone(),
+                applied_script: restored_applied,
+                script_binding_id: binding_id.clone(),
+                binding_revision: binding_rev,
+            });
+            (
+                next_script_rev,
+                binding_id,
+                binding_rev,
+                restored_bindings,
+                path_opt,
+                restored_disk_sha_at_apply,
+            )
+        },
+    )
+    .await?;
+    let next_scene_rev = committed_scene.revision;
+
+    // Hash backing disk file (if any) without holding locks (both raw and LF-normalized).
+    let (disk_sha256, disk_normalized_sha256) = if let Some(path) = disk_path_opt {
+        match tokio::task::spawn_blocking(move || {
             path.is_file()
-                .then(|| fs::read(&path).ok().map(|b| crate::script::sha256_hex(&b)))
+                .then(|| crate::script::stream_sha256_and_normalized_lf_regular_file(&path).ok())
                 .flatten()
         })
         .await
         .ok()
         .flatten()
+        {
+            Some((raw, norm)) => (Some(raw), Some(norm)),
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
 
-    // 4. Emit thin WS invalidation for both SceneDocument and Script (zero script body).
-    let realtime_state =
-        crate::current_live_realtime_state_from_snapshot(&state, &realtime_snapshot, display_revision)
-            .await;
-    let _ = crate::publish_current_live_realtime_batch_changed(&state, &realtime_state, false, 0)
-        .await;
-
-    let unsaved_to_disk = disk_sha256.as_deref() != Some(computed_sha.as_str());
+    let restored_normalized_sha =
+        crate::script::normalized_lf_sha256_hex(req.applied_source.as_bytes());
+    let unsaved_to_disk = disk_sha256.as_deref() != Some(computed_sha.as_str())
+        && disk_normalized_sha256.as_deref() != Some(restored_normalized_sha.as_str());
     let disk_drift = match (&disk_sha_at_apply, &disk_sha256) {
         (Some(at_apply), Some(now)) => at_apply != now,
         (Some(_), None) => true,
@@ -1500,6 +1808,235 @@ pub async fn restore_authoring_script(
             unsaved_to_disk,
             disk_drift,
             bindings,
+        }),
+    ))
+}
+
+fn find_verified_restore_snapshot<'a>(
+    snapshot: &'a SessionStateResponse,
+    computed_sha: &str,
+    target_scene_revision: Option<u64>,
+    binding_id: &str,
+    binding_rev: u64,
+) -> Option<&'a PairedScriptRestoreSnapshot> {
+    snapshot.script_restore_history.iter().rev().find(|entry| {
+        entry.applied_script.source_sha256 == computed_sha
+            && entry.script_binding_id == binding_id
+            && entry.binding_revision == binding_rev
+            && target_scene_revision.is_none_or(|rev| entry.scene_revision == rev)
+    })
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/sessions/current/model/script/bind",
+    request_body = ScriptBindRequest,
+    responses(
+        (status = 200, description = "Active session bound to workspace script item without executing Python (R2)", body = ScriptBindResponse),
+        (status = 400, description = "Missing x-fullmag-session-scope or invalid workspace_item_id"),
+        (status = 403, description = "Desktop authoring pin missing or invalid"),
+        (status = 404, description = "No active workspace or unknown/forgotten workspace script item"),
+        (status = 409, description = "Session context changed while binding script"),
+    ),
+    tag = "model"
+)]
+pub async fn bind_authoring_script(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ScriptBindRequest>,
+) -> Result<(HeaderMap, Json<ScriptBindResponse>), ApiError> {
+    // 1. Require 3-part x-fullmag-session-scope header & desktop authoring pin (R2/R3).
+    require_session_scope_header()?;
+    verify_desktop_authoring_pin(&state, &headers)?;
+
+    let trimmed_id = req.workspace_item_id.trim();
+    if trimmed_id.is_empty()
+        || trimmed_id.len() > 18
+        || !trimmed_id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "script_bind_invalid_item_id",
+            format!("invalid workspace_item_id `{trimmed_id}`: expected a decimal item id"),
+        ));
+    }
+    let item_id = trimmed_id.parse::<i64>().map_err(|_| {
+        ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "script_bind_invalid_item_id",
+            format!("invalid workspace_item_id `{trimmed_id}`"),
+        )
+    })?;
+
+    let request_context = crate::capture_current_live_request_context(&state).await?;
+    let workspace_root = state.current_workspace_root.clone();
+    let db_override = state.workspace_db_path_override.clone();
+
+    // 2. Resolve opaque `workspace_item_id` server-side from `workspace.db` and hash file.
+    let (bound_path, disk_sha256) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let db_path = match db_override {
+            Some(path) => path,
+            None => fullmag_workspace::default_database_path().map_err(|error| {
+                ApiError::internal(format!("cannot resolve workspace database path: {error}"))
+            })?,
+        };
+        let (workspace, _) = fullmag_workspace::Workspace::open(&db_path).map_err(|error| {
+            ApiError::internal(format!("failed to open workspace database: {error}"))
+        })?;
+        let item = match workspace.find(item_id).map_err(|error| {
+            ApiError::internal(format!("failed to look up workspace item {item_id}: {error}"))
+        })? {
+            Some(item) if !item.forgotten => item,
+            _ => {
+                return Err(ApiError::not_found_with_code(
+                    "workspace_item_not_found",
+                    format!("workspace script item `{item_id}` was not found"),
+                ));
+            }
+        };
+        if item.kind != fullmag_workspace::ItemKind::Script {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "script_bind_invalid_item_kind",
+                format!(
+                    "workspace item `{item_id}` is not a script (kind: {})",
+                    item.kind.as_str()
+                ),
+            ));
+        }
+        let path = PathBuf::from(&item.path);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "script_bind_invalid_path",
+                "workspace script item path is invalid",
+            ));
+        }
+        let is_py = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"));
+        if !is_py {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "script_bind_invalid_path",
+                "workspace script item must refer to a .py script file",
+            ));
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|error| {
+            ApiError::not_found_with_code(
+                "workspace_item_file_missing",
+                format!("bound script file for workspace item `{item_id}` is unavailable: {error}"),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::FORBIDDEN,
+                "script_path_read_only_in_container",
+                "workspace script item must refer to a regular non-symlink file",
+            ));
+        }
+        let canonical = fs::canonicalize(&path).map_err(|error| {
+            ApiError::internal(format!("failed to canonicalize bound script path: {error}"))
+        })?;
+        let sha = crate::script::stream_sha256_regular_file(&canonical).map_err(|error| {
+            ApiError::internal(format!("failed to hash bound script file: {error}"))
+        })?;
+        Ok((canonical, sha))
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("script bind task failed: {error}")))??;
+
+    // 3. Rebind active session atomically under session transition + write lock.
+    let (
+        session_id,
+        run_id,
+        script_binding_id,
+        binding_revision,
+        script_revision,
+        disk_write_policy,
+        scope_header,
+    ) = {
+        let _transition = state.current_live_session_transition.lock().await;
+        let mut guard = state.current_live_state.write().await;
+        let snapshot = guard
+            .as_mut()
+            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        crate::ensure_current_live_request_context(
+            snapshot,
+            &request_context,
+            state.current_live_session_epoch.load(Ordering::Acquire),
+        )?;
+        if is_session_run_locked(snapshot) {
+            return Err(ApiError::conflict_with_code(
+                "accepted_execution_input_locked",
+                "finish or stop the active run before rebinding the active script",
+            ));
+        }
+
+        let bound_str = bound_path.display().to_string();
+        snapshot.session.script_path = bound_str.clone();
+        let prev_binding_rev = snapshot.binding_revision;
+        let (binding_id, mut binding_rev) =
+            snapshot.ensure_script_binding_identity(&workspace_root);
+        if binding_rev == prev_binding_rev {
+            snapshot.binding_revision = snapshot.binding_revision.saturating_add(1).max(1);
+            binding_rev = snapshot.binding_revision;
+        }
+        snapshot.script_revision = snapshot.script_revision.saturating_add(1).max(1);
+        let next_script_rev = snapshot.script_revision;
+        if let Some(applied) = snapshot.applied_script.as_mut() {
+            applied.disk_sha256_at_apply = Some(disk_sha256.clone());
+        }
+        disk::record_self_saved_script_sha256(
+            &snapshot.session.session_id,
+            &bound_path,
+            &disk_sha256,
+        );
+        snapshot.state_version = snapshot.state_version.wrapping_add(1);
+
+        let origin = crate::script::script_origin(&workspace_root, &bound_str);
+        let policy = crate::script::resolve_disk_write_policy(&workspace_root, &bound_path, origin);
+        let scope = crate::current_live_publisher_scope_header(&state, snapshot);
+        (
+            snapshot.session.session_id.clone(),
+            snapshot.run.as_ref().map(|r| r.run_id.clone()),
+            binding_id,
+            binding_rev,
+            next_script_rev,
+            policy,
+            scope,
+        )
+    };
+
+    // 4. Emit thin WS `Script` invalidation (zero script body).
+    let _ = crate::publish_current_live_script_invalidation(
+        &state,
+        session_id,
+        run_id,
+        script_revision,
+    )
+    .await;
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        session_scope::HEADER_NAME,
+        axum::http::HeaderValue::from_str(&scope_header)
+            .map_err(|error| ApiError::internal(error.to_string()))?,
+    );
+
+    Ok((
+        resp_headers,
+        Json(ScriptBindResponse {
+            script_binding_id,
+            binding_revision,
+            script_revision,
+            disk_sha256: Some(disk_sha256),
+            disk_write_policy,
         }),
     ))
 }
@@ -1545,21 +2082,7 @@ fn verify_desktop_authoring_pin(state: &AppState, headers: &HeaderMap) -> Result
     ))
 }
 
-async fn enforce_run_lock_for_scene_mutation(
-    state: &AppState,
-    snapshot: &SessionStateResponse,
-    next_scene: &SceneDocument,
-) -> Result<bool, ApiError> {
-    let retired = crate::live_execution_binding::validate_active_scene_mutation(
-        state, snapshot, next_scene, false,
-    )
-    .await?;
-    let physical_changed = snapshot.scene_document.as_ref().is_none_or(|before| {
-        fullmag_authoring::scene_execution_input_identity(before)
-            .ok()
-            .zip(fullmag_authoring::scene_execution_input_identity(next_scene).ok())
-            .is_none_or(|(b, a)| b != a)
-    });
+fn is_session_run_locked(snapshot: &SessionStateResponse) -> bool {
     let run_active = snapshot.run.as_ref().is_some_and(|run| {
         !matches!(
             run.status.as_str(),
@@ -1573,40 +2096,32 @@ async fn enforce_run_lock_for_scene_mutation(
                 | "waiting_for_solve"
         )
     });
-    if physical_changed
-        && (snapshot.runtime_status.is_busy
-            || snapshot.runtime_status.code == "paused"
-            || run_active)
-    {
-        return Err(ApiError::conflict_with_code(
-            "accepted_execution_input_locked",
-            "finish or stop the active run before changing geometry, materials, initial state, stages, runtime, or outputs; your buffer remains intact",
-        ));
-    }
-    Ok(retired)
+    snapshot.runtime_status.is_busy || snapshot.runtime_status.code == "paused" || run_active
 }
 
-fn apply_superseded_run_retirement(target: &mut SessionStateResponse) {
-    if let Some(run) = target.run.as_mut() {
-        target.preclaim_cancelled_run_id = Some(run.run_id.clone());
-        run.status = "cancelled".into();
+fn script_save_mutex_for_path(
+    state: &AppState,
+    canonical_target: &std::path::Path,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = state
+        .script_save_locks
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if map.len() >= 256 && !map.contains_key(canonical_target) {
+        map.retain(|_, lock| Arc::strong_count(lock) > 1);
     }
-    target.session.status = "awaiting_command".into();
-    target.session.finished_at_unix_ms = 0;
-    target.stage_execution = None;
-    target.simulation_preparation = None;
-    if let Some(live) = target.live_state.as_mut() {
-        live.status = "awaiting_command".into();
-    }
-    crate::session::refresh_runtime_status(target);
+    Arc::clone(
+        map.entry(canonical_target.to_path_buf())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
 }
 
-fn resolve_save_target_path(
+fn resolve_save_target_with_anchor(
     workspace_root: &std::path::Path,
     session_script_path: &str,
     origin: &str,
     target: ScriptSaveTarget,
-) -> Result<PathBuf, ApiError> {
+) -> Result<(PathBuf, PathBuf, bool), ApiError> {
     if target == ScriptSaveTarget::ManagedCopy {
         let base = if session_script_path.is_empty() {
             workspace_root.join("scene_document.py")
@@ -1623,7 +2138,7 @@ fn resolve_save_target_path(
                 "managed export copy path escaped workspace root",
             ));
         }
-        return Ok(copy);
+        return Ok((copy, workspace_root.to_path_buf(), true));
     }
 
     if origin == crate::script::SCRIPT_ORIGIN_NONE || session_script_path.is_empty() {
@@ -1646,7 +2161,17 @@ fn resolve_save_target_path(
                 "generated script path may not contain parent traversal (`..`)",
             ));
         }
-        return Ok(script_path);
+        let canonical_ws = crate::script::comparable_path(workspace_root);
+        let canonical_target = crate::script::comparable_path(&script_path);
+        let anchor = if canonical_target.starts_with(&canonical_ws) {
+            workspace_root.to_path_buf()
+        } else {
+            script_path
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| workspace_root.to_path_buf())
+        };
+        return Ok((script_path, anchor, true));
     }
 
     // `user_file`: enforce policy & Docker container containment (Review Focus #4).
@@ -1658,5 +2183,14 @@ fn resolve_save_target_path(
             "saving this user script requires the desktop host file dialog",
         ));
     }
-    crate::session_persistence::resolve_script_save_target(&script_path)
+    let resolved = crate::session_persistence::resolve_script_save_target(&script_path)?;
+    if let Some(output_root) = std::env::var_os("FULLMAG_SCRIPT_OUTPUT_ROOT").map(PathBuf::from) {
+        return Ok((resolved, output_root, true));
+    }
+    let parent = resolved
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| ApiError::bad_request("script save target has no parent directory"))?;
+    Ok((resolved, parent, false))
 }

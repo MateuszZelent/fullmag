@@ -85,6 +85,138 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         .collect::<String>()
 }
 
+/// Compute SHA-256 of `bytes` after stripping an optional leading UTF-8 BOM and
+/// normalizing `\r\n` -> `\n`. Used to evaluate `unsaved_to_disk` accurately when
+/// saving an LF buffer into a CRLF file (or vice versa) without falsely leaving
+/// `unsaved_to_disk = true`.
+pub(crate) fn normalized_lf_sha256_hex(bytes: &[u8]) -> String {
+    let mut norm = StreamingLfNormalizingHasher::new();
+    norm.update(bytes);
+    norm.finalize_hex()
+}
+
+struct StreamingLfNormalizingHasher {
+    hasher: sha2::Sha256,
+    bom_checked: bool,
+    bom_buf: Vec<u8>,
+    pending_cr: bool,
+}
+
+impl StreamingLfNormalizingHasher {
+    fn new() -> Self {
+        use sha2::Digest;
+        Self {
+            hasher: sha2::Sha256::new(),
+            bom_checked: false,
+            bom_buf: Vec::with_capacity(3),
+            pending_cr: false,
+        }
+    }
+
+    fn update(&mut self, mut chunk: &[u8]) {
+        if !self.bom_checked {
+            let need = 3usize.saturating_sub(self.bom_buf.len());
+            let take = need.min(chunk.len());
+            self.bom_buf.extend_from_slice(&chunk[..take]);
+            chunk = &chunk[take..];
+            if self.bom_buf.len() == 3 {
+                self.bom_checked = true;
+                let prefix = std::mem::take(&mut self.bom_buf);
+                if prefix.as_slice() != [0xEF, 0xBB, 0xBF] {
+                    self.feed_body(&prefix);
+                }
+            }
+        }
+        if !chunk.is_empty() {
+            self.feed_body(chunk);
+        }
+    }
+
+    fn feed_body(&mut self, bytes: &[u8]) {
+        use sha2::Digest;
+        let mut out = Vec::with_capacity(bytes.len() + 1);
+        for &b in bytes {
+            if self.pending_cr {
+                if b == b'\n' {
+                    out.push(b'\n');
+                    self.pending_cr = false;
+                } else if b == b'\r' {
+                    out.push(b'\r');
+                } else {
+                    out.push(b'\r');
+                    out.push(b);
+                    self.pending_cr = false;
+                }
+            } else if b == b'\r' {
+                self.pending_cr = true;
+            } else {
+                out.push(b);
+            }
+        }
+        if !out.is_empty() {
+            self.hasher.update(&out);
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        use sha2::Digest;
+        if !self.bom_checked && !self.bom_buf.is_empty() {
+            let prefix = std::mem::take(&mut self.bom_buf);
+            self.feed_body(&prefix);
+        }
+        if self.pending_cr {
+            self.hasher.update([b'\r']);
+        }
+        self.hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    }
+}
+
+/// Stream-hash any regular file via a 64 KiB `BufReader` with NO size cap
+/// (closes the 64 MiB asset fingerprint gap without buffering files in RAM).
+pub(crate) fn stream_sha256_regular_file(path: &Path) -> io::Result<String> {
+    let (raw, _) = stream_sha256_and_normalized_lf_regular_file(path)?;
+    Ok(raw)
+}
+
+/// Stream-hash any regular file once, returning `(raw_sha256, normalized_lf_sha256)`
+/// so CRLF-backed files compare consistently against LF `S2_applied` buffers across
+/// `GET /model/script`, `/apply`, `/save`, and `/restore`.
+pub(crate) fn stream_sha256_and_normalized_lf_regular_file(
+    path: &Path,
+) -> io::Result<(String, String)> {
+    use sha2::{Digest, Sha256};
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut norm = StreamingLfNormalizingHasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        norm.update(&buf[..n]);
+    }
+    let raw = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok((raw, norm.finalize_hex()))
+}
+
 /// Derive a server-owned opaque binding identifier (`bind-<24-hex>`) from the
 /// active session ID and canonicalized script path key. Two distinct files with
 /// identical content always map to different binding identifiers, and renderer
@@ -246,16 +378,20 @@ pub(crate) fn script_origin(workspace_root: &Path, script_path: &str) -> &'stati
     }
 }
 
-/// Managed export copy for a user script: `<workspace_root>/exports/<stem>.canonical.py`.
+/// Managed export copy for a user script keyed by full canonical binding identity:
+/// `<workspace_root>/exports/<stem>-<binding_hash8>.canonical.py` so two files
+/// sharing a basename (e.g. `A/model.py` and `B/model.py`) never collide.
 pub(crate) fn managed_export_copy_path(workspace_root: &Path, script_path: &Path) -> PathBuf {
     let stem = script_path
         .file_stem()
         .and_then(|stem| stem.to_str())
         .filter(|stem| !stem.is_empty())
         .unwrap_or("script");
+    let canonical = comparable_path(script_path);
+    let binding_hash = sha256_hex(canonical.to_string_lossy().as_bytes());
     workspace_root
         .join("exports")
-        .join(format!("{stem}.canonical.py"))
+        .join(format!("{stem}-{}.canonical.py", &binding_hash[..8]))
 }
 
 pub(crate) fn session_script_summary(
@@ -562,28 +698,119 @@ pub(crate) async fn get_current_live_script_source(
             } else {
                 None
             };
+            const MAX_DISK_SOURCE_READ_BYTES: u64 = 8 * 1024 * 1024;
             let disk_path = script_path.clone();
-            let disk_sha256 = run_blocking_script_operation(move || {
-                if disk_path.as_os_str().is_empty() || !disk_path.is_file() {
-                    return Ok(None);
-                }
-                let bytes = std::fs::read(&disk_path).map_err(|error| {
-                    ApiError::internal(format!(
-                        "failed to hash current live script '{}': {error}",
-                        disk_path.display()
-                    ))
-                })?;
-                Ok(Some(sha256_hex(&bytes)))
-            })
-            .await?;
+            let disk_sha_at_apply = applied.disk_sha256_at_apply.clone();
+            let (disk_sha256, disk_normalized_sha256, disk_drift, disk_source) =
+                run_blocking_script_operation(move || {
+                    use sha2::{Digest, Sha256};
+                    if disk_path.as_os_str().is_empty() {
+                        let drift = disk_sha_at_apply.is_some();
+                        return Ok((None, None, drift, None));
+                    }
+                    let mut file = match File::open(&disk_path) {
+                        Ok(file) => file,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::NotFound || disk_path.is_dir() =>
+                        {
+                            let drift = disk_sha_at_apply.is_some();
+                            return Ok((None, None, drift, None));
+                        }
+                        Err(error) => {
+                            return Err(ApiError::internal(format!(
+                                "failed to open current live script '{}': {error}",
+                                disk_path.display()
+                            )));
+                        }
+                    };
+                    let Ok(meta) = file.metadata() else {
+                        let drift = disk_sha_at_apply.is_some();
+                        return Ok((None, None, drift, None));
+                    };
+                    if !meta.is_file() {
+                        let drift = disk_sha_at_apply.is_some();
+                        return Ok((None, None, drift, None));
+                    }
+                    let stream_hash_rest = |file: &mut File,
+                                            mut hasher: Sha256,
+                                            mut norm: StreamingLfNormalizingHasher|
+                     -> Result<(String, String), ApiError> {
+                        let mut buf = [0u8; 16 * 1024];
+                        loop {
+                            let n = file.read(&mut buf).map_err(|error| {
+                                ApiError::internal(format!(
+                                    "failed to hash current live script '{}': {error}",
+                                    disk_path.display()
+                                ))
+                            })?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                            norm.update(&buf[..n]);
+                        }
+                        let raw_sha = hasher
+                            .finalize()
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>();
+                        Ok((raw_sha, norm.finalize_hex()))
+                    };
+                    if meta.len() > MAX_DISK_SOURCE_READ_BYTES {
+                        // Stream-hash oversized files on the already-open handle without
+                        // allocating an 8 MiB buffer; omit `disk_source`.
+                        let (sha, norm_sha) = stream_hash_rest(
+                            &mut file,
+                            Sha256::new(),
+                            StreamingLfNormalizingHasher::new(),
+                        )?;
+                        let drift = disk_sha_at_apply
+                            .as_deref()
+                            .is_some_and(|at_apply| at_apply != sha.as_str());
+                        return Ok((Some(sha), Some(norm_sha), drift, None));
+                    }
+                    // Bounded read on the same handle closes the metadata/read TOCTOU window
+                    // if the file grows past 8 MiB mid-read.
+                    let mut limited = Vec::new();
+                    file.by_ref()
+                        .take(MAX_DISK_SOURCE_READ_BYTES + 1)
+                        .read_to_end(&mut limited)
+                        .map_err(|error| {
+                            ApiError::internal(format!(
+                                "failed to read current live script '{}': {error}",
+                                disk_path.display()
+                            ))
+                        })?;
+                    if (limited.len() as u64) > MAX_DISK_SOURCE_READ_BYTES {
+                        let mut hasher = Sha256::new();
+                        hasher.update(&limited);
+                        let mut norm = StreamingLfNormalizingHasher::new();
+                        norm.update(&limited);
+                        drop(limited);
+                        let (sha, norm_sha) = stream_hash_rest(&mut file, hasher, norm)?;
+                        let drift = disk_sha_at_apply
+                            .as_deref()
+                            .is_some_and(|at_apply| at_apply != sha.as_str());
+                        return Ok((Some(sha), Some(norm_sha), drift, None));
+                    }
+                    let sha = sha256_hex(&limited);
+                    let norm_sha = normalized_lf_sha256_hex(&limited);
+                    let drift = disk_sha_at_apply
+                        .as_deref()
+                        .is_some_and(|at_apply| at_apply != sha.as_str());
+                    let disk_source = if drift {
+                        String::from_utf8(limited).ok()
+                    } else {
+                        None
+                    };
+                    Ok((Some(sha), Some(norm_sha), drift, disk_source))
+                })
+                .await?;
 
             let disk_write_policy = resolve_disk_write_policy(&workspace_root, &script_path, origin);
-            let unsaved_to_disk = disk_sha256.as_deref() != Some(applied.source_sha256.as_str());
-            let disk_drift = match (&applied.disk_sha256_at_apply, &disk_sha256) {
-                (Some(at_apply), Some(now)) => at_apply != now,
-                (Some(_), None) => true,
-                _ => false,
-            };
+            let applied_normalized_sha = normalized_lf_sha256_hex(applied.source.as_bytes());
+            let unsaved_to_disk = disk_sha256.as_deref() != Some(applied.source_sha256.as_str())
+                && disk_normalized_sha256.as_deref() != Some(applied_normalized_sha.as_str());
 
             Ok(ScriptSourceResponse {
                 script_path: script_path.display().to_string(),
@@ -598,6 +825,7 @@ pub(crate) async fn get_current_live_script_source(
                 binding_revision,
                 source_sha256: applied.source_sha256,
                 disk_sha256,
+                disk_source,
                 disk_write_policy,
                 unsaved_to_disk,
                 disk_drift,
@@ -617,26 +845,43 @@ pub(crate) async fn get_current_live_script_source(
             let path_for_render = starter_path.clone();
             let scene_for_render = scene_document.clone();
             let (source, written_to_disk) = run_blocking_script_operation(move || {
-                // Attempt modular Python `script_builder/` rendering whenever the
-                // scratch scene already carries authored objects; fall back cleanly
-                // to the deterministic StudyBuilder starter template for empty/incomplete
-                // scratch sessions so GET /model/script never fails with 400.
-                if let Some(scene) = scene_for_render.as_ref().filter(|s| !s.objects.is_empty()) {
-                    if let Ok(Some(rendered)) = try_render_scene_document_for_persistence(
+                // Restrict the empty starter template strictly to genuinely empty
+                // scratch scenes (zero objects and empty physics modules). If a
+                // non-empty scratch scene fails to render, fail closed with an explicit
+                // error instead of stamping an empty template as `S2_applied`!
+                if let Some(scene) = scene_for_render
+                    .as_ref()
+                    .filter(|s| !scene_is_genuinely_empty(s))
+                {
+                    let rendered = try_render_scene_document_for_persistence(
                         &repo_root,
                         &ws_for_render,
                         &path_for_render,
                         scene,
-                    ) {
-                        if let Some(rendered_src) = rendered
-                            .source
-                            .or_else(|| std::fs::read_to_string(&path_for_render).ok())
-                        {
-                            if !rendered_src.is_empty() {
-                                return Ok((rendered_src, path_for_render.is_file()));
-                            }
-                        }
-                    }
+                    )
+                    .map_err(|error| {
+                        ApiError::unprocessable_with_code(
+                            "script_render_failed",
+                            format!("failed to render non-empty scratch scene to Python script: {}", error.message),
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        ApiError::unprocessable_with_code(
+                            "script_render_failed",
+                            "non-empty scratch scene could not be rendered to a canonical Python script",
+                        )
+                    })?;
+                    let rendered_src = rendered
+                        .source
+                        .or_else(|| std::fs::read_to_string(&path_for_render).ok())
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            ApiError::unprocessable_with_code(
+                                "script_render_failed",
+                                "non-empty scratch scene produced empty Python script output",
+                            )
+                        })?;
+                    return Ok((rendered_src, path_for_render.is_file()));
                 }
                 let wrote = std::fs::create_dir_all(&ws_for_render)
                     .and_then(|()| std::fs::write(&path_for_render, starter_fallback.as_bytes()))
@@ -682,7 +927,7 @@ pub(crate) async fn get_current_live_script_source(
                         .as_ref()
                         .map(|s| s.revision)
                         .unwrap_or(0);
-                    snapshot.applied_script = Some(AppliedScriptSnapshot {
+                    let applied = AppliedScriptSnapshot {
                         source: source.clone(),
                         source_sha256: source_sha256.clone(),
                         disk_sha256_at_apply: disk_sha256.clone(),
@@ -691,13 +936,20 @@ pub(crate) async fn get_current_live_script_source(
                         runtime_trace: Vec::new(),
                         unpatched_scene_drift: false,
                         dependency_fingerprints: std::collections::BTreeMap::new(),
-                    });
+                    };
+                    snapshot.applied_script = Some(applied.clone());
+                    let hist_scene = snapshot
+                        .scene_document
+                        .clone()
+                        .or_else(|| scene_document.clone())
+                        .unwrap_or_default();
                     snapshot.record_script_restore_snapshot(PairedScriptRestoreSnapshot {
                         scene_revision: s_rev,
                         script_revision: rev,
-                        source: source.clone(),
-                        source_sha256: source_sha256.clone(),
-                        bindings: bindings.clone(),
+                        scene_document: hist_scene,
+                        applied_script: applied,
+                        script_binding_id: script_binding_id.clone(),
+                        binding_revision,
                     });
                     bumped = true;
                 }
@@ -738,6 +990,7 @@ pub(crate) async fn get_current_live_script_source(
                 binding_revision,
                 source_sha256,
                 disk_sha256: disk_sha256.clone(),
+                disk_source: None,
                 disk_write_policy,
                 unsaved_to_disk: disk_sha256.is_none(),
                 disk_drift: false,
@@ -755,18 +1008,15 @@ pub(crate) async fn get_current_live_script_source(
         } => {
             let original_script_path = script_path.clone();
             let mut managed_copy_path = None;
-            // For `user_file` sessions only the managed export copy is canonical.
-            // Without a copy the user's original is returned for viewing, flagged as
-            // non-canonical and without a managed copy path, so callers cannot
-            // mistake it for a Fullmag rendering.
+            // Bind initial read of a `user_file` strictly to the user's original
+            // script bytes (ADR 0090), never silently swapping to a managed export
+            // copy that could lose user comments/loops or collide across basenames.
             let (read_path, canonical) = if origin == SCRIPT_ORIGIN_USER_FILE {
                 let copy = managed_export_copy_path(&workspace_root, &script_path);
                 if copy.is_file() {
                     managed_copy_path = Some(copy.display().to_string());
-                    (copy, true)
-                } else {
-                    (script_path, false)
                 }
+                (script_path, false)
             } else {
                 (script_path, true)
             };
@@ -781,26 +1031,34 @@ pub(crate) async fn get_current_live_script_source(
             let script_display = read_path.display().to_string();
             let source_path = read_path.clone();
             let disk_path = original_script_path.clone();
-            let (source, disk_sha256) = run_blocking_script_operation(move || {
-                let source = std::fs::read_to_string(&source_path).map_err(|error| {
-                    ApiError::internal(format!(
-                        "failed to read current live script '{}': {}",
-                        source_path.display(),
-                        error
-                    ))
-                })?;
-                let disk_sha256 = if disk_path == source_path {
-                    Some(sha256_hex(source.as_bytes()))
-                } else if disk_path.is_file() {
-                    std::fs::read(&disk_path).ok().map(|bytes| sha256_hex(&bytes))
-                } else {
-                    None
-                };
-                Ok((source, disk_sha256))
-            })
-            .await?;
+            let (source, disk_sha256, disk_normalized_sha256) =
+                run_blocking_script_operation(move || {
+                    let source = std::fs::read_to_string(&source_path).map_err(|error| {
+                        ApiError::internal(format!(
+                            "failed to read current live script '{}': {}",
+                            source_path.display(),
+                            error
+                        ))
+                    })?;
+                    let (disk_sha256, disk_normalized_sha256) = if disk_path == source_path {
+                        (
+                            Some(sha256_hex(source.as_bytes())),
+                            Some(normalized_lf_sha256_hex(source.as_bytes())),
+                        )
+                    } else if disk_path.is_file() {
+                        match stream_sha256_and_normalized_lf_regular_file(&disk_path) {
+                            Ok((raw, norm)) => (Some(raw), Some(norm)),
+                            Err(_) => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    Ok((source, disk_sha256, disk_normalized_sha256))
+                })
+                .await?;
 
             let source_sha256 = sha256_hex(source.as_bytes());
+            let source_normalized_sha256 = normalized_lf_sha256_hex(source.as_bytes());
             let analysis = fullmag_script_cst::analyze_script_with_path(
                 &source,
                 Some(&script_display),
@@ -810,7 +1068,8 @@ pub(crate) async fn get_current_live_script_source(
             );
             let disk_write_policy =
                 resolve_disk_write_policy(&workspace_root, &original_script_path, origin);
-            let unsaved_to_disk = disk_sha256.as_deref() != Some(source_sha256.as_str());
+            let unsaved_to_disk = disk_sha256.as_deref() != Some(source_sha256.as_str())
+                && disk_normalized_sha256.as_deref() != Some(source_normalized_sha256.as_str());
 
             Ok(ScriptSourceResponse {
                 script_path: script_display,
@@ -825,6 +1084,7 @@ pub(crate) async fn get_current_live_script_source(
                 binding_revision,
                 source_sha256,
                 disk_sha256,
+                disk_source: None,
                 disk_write_policy,
                 unsaved_to_disk,
                 disk_drift: false,
@@ -833,6 +1093,33 @@ pub(crate) async fn get_current_live_script_source(
             })
         }
     }
+}
+
+/// Returns `true` strictly when a scratch `SceneDocument` has zero authored
+/// objects and empty physics modules (eligible for the empty starter template).
+fn scene_is_genuinely_empty(scene: &SceneDocument) -> bool {
+    scene.objects.is_empty()
+        && scene.couplings.is_empty()
+        && scene.materials.is_empty()
+        && scene.magnetization_assets.is_empty()
+        && scene.selections.is_empty()
+        && scene.magnetization_constraints.is_empty()
+        && scene.current_transports.is_empty()
+        && scene.spin_transports.is_empty()
+        && scene.spin_torques.is_empty()
+        && scene.oersted_fields.is_empty()
+        && scene.antenna_port_modes.is_empty()
+        && scene.antenna_field_solve_stages.is_empty()
+        && scene.antenna_target_projections.is_empty()
+        && scene.solved_antenna_drives.is_empty()
+        && scene.antenna_spectrum_requests.is_empty()
+        && scene.elasticity_modules.is_empty()
+        && scene.magnetoelastic_modules.is_empty()
+        && scene.acoustic_drives.is_empty()
+        && scene.mechanical_bcs.is_empty()
+        && scene.field_drives.drives.is_empty()
+        && scene.field_drives.mask_drives.is_empty()
+        && scene.monitors.planar.is_empty()
 }
 
 async fn run_blocking_script_operation<T, F>(operation: F) -> Result<T, ApiError>
@@ -1225,6 +1512,13 @@ impl Drop for PrivateHelperDirGuard {
     }
 }
 
+/// Output of `export-scene-document --source-snapshot --with-provenance`.
+pub(crate) struct ExportedSceneSnapshot {
+    pub scene_document: SceneDocument,
+    pub runtime_trace: Vec<fullmag_script_cst::RuntimeCallSite>,
+    pub runtime_dependencies: Vec<String>,
+}
+
 /// Execute `python -m fullmag.runtime.helper export-scene-document --script <logical>
 /// --source-snapshot <tmp> --with-provenance` without modifying any user file on disk.
 /// Preserves `logical_script_path.parent()` for relative imports and STL asset resolution.
@@ -1233,7 +1527,7 @@ pub(crate) fn export_scene_document_from_source_snapshot(
     workspace_root: &Path,
     logical_script_path: &Path,
     source_bytes: &[u8],
-) -> Result<(SceneDocument, Vec<fullmag_script_cst::RuntimeCallSite>), ApiError> {
+) -> Result<ExportedSceneSnapshot, ApiError> {
     fs::create_dir_all(workspace_root).map_err(|error| {
         ApiError::internal(format!("failed to prepare script apply workspace: {error}"))
     })?;
@@ -1332,12 +1626,28 @@ pub(crate) fn export_scene_document_from_source_snapshot(
         })
         .transpose()?
         .unwrap_or_default();
+    let runtime_dependencies: Vec<String> = payload
+        .as_object_mut()
+        .and_then(|obj| obj.remove("runtime_dependencies"))
+        .map(|deps_value| {
+            serde_json::from_value(deps_value).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to deserialize runtime_dependencies from export-scene-document: {error}"
+                ))
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
     let scene_document: SceneDocument = serde_json::from_value(payload).map_err(|error| {
         ApiError::internal(format!(
             "failed to deserialize SceneDocument from export-scene-document: {error}"
         ))
     })?;
-    Ok((scene_document, runtime_trace))
+    Ok(ExportedSceneSnapshot {
+        scene_document,
+        runtime_trace,
+        runtime_dependencies,
+    })
 }
 
 /// Execute `python -m fullmag.runtime.helper render-domain-fragment` in a bounded
@@ -1744,34 +2054,67 @@ pub(crate) fn applied_script_source_to_study_execution_inputs(
 }
 
 /// Match solver stages exported directly from `S2_applied` (`export-run-config`)
-/// against `StudyPlan` steps. Unlike `export-scene-config`, direct script export
-/// identifies authored stages via `runtime_metadata["active_stage_id"]` even when
-/// `study.source_pipeline_version` is `"study_pipeline.v1"`.
+/// against enabled `StudyPlan` steps, while preserving any post-stage `SaveState`
+/// checkpoint actions (`study.stages.add_save_state(...)`, emitted by MuMax3
+/// imports) on their preceding physical solver stage's `ProblemIR` metadata
+/// (alongside the named `StudyPortDataKind::State` output port attached by
+/// `select_scene_pipeline_tasks`). Unlike `export-scene-config`, direct script
+/// export identifies authored stages via `runtime_metadata["active_stage_id"]`
+/// even when `study.source_pipeline_version` is `"study_pipeline.v1"`.
 fn study_execution_inputs_from_direct_script_stages(
     stages: &[fullmag_application::script_stage_contract::ResolvedScriptStage],
     scene_document: &SceneDocument,
     study: &StudyPlan,
 ) -> Result<Vec<fullmag_application::StudyStepExecutionInput>, ApiError> {
-    let enabled_steps = study.steps.iter().filter(|step| step.enabled);
-    let single_solver_stage = if enabled_steps.clone().count() == 1 {
-        let solver_stages: Vec<_> = stages
-            .iter()
-            .filter(|stage| stage.action.is_none())
-            .collect();
-        if solver_stages.len() == 1 {
-            Some(solver_stages[0])
-        } else {
-            None
+    use fullmag_application::script_stage_contract::ResolvedScriptStageAction;
+
+    let enabled_steps: Vec<_> = study.steps.iter().filter(|step| step.enabled).collect();
+    let mut solver_stages: Vec<&fullmag_application::script_stage_contract::ResolvedScriptStage> =
+        Vec::new();
+    let mut save_actions_by_solver: Vec<Vec<Value>> = Vec::new();
+    for stage in stages {
+        match &stage.action {
+            None => {
+                solver_stages.push(stage);
+                save_actions_by_solver.push(Vec::new());
+            }
+            Some(ResolvedScriptStageAction::SaveState {
+                artifact_name,
+                format,
+                dataset,
+            }) => {
+                if let Some(actions) = save_actions_by_solver.last_mut() {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("kind".to_string(), Value::String("save_state".to_string()));
+                    entry.insert(
+                        "artifact_name".to_string(),
+                        Value::String(artifact_name.clone()),
+                    );
+                    if let Some(fmt) = format {
+                        entry.insert("format".to_string(), Value::String(fmt.clone()));
+                    }
+                    if let Some(ds) = dataset {
+                        entry.insert("dataset".to_string(), Value::String(ds.clone()));
+                    }
+                    actions.push(Value::Object(entry));
+                }
+            }
+            Some(_) => {}
         }
+    }
+    let single_solver_idx = if enabled_steps.len() == 1 && solver_stages.len() == 1 {
+        Some(0usize)
     } else {
         None
     };
+
     enabled_steps
+        .into_iter()
         .map(|step| {
-            let matches = stages
+            let matches: Vec<usize> = solver_stages
                 .iter()
-                .filter(|stage| stage.action.is_none())
-                .filter(|stage| {
+                .enumerate()
+                .filter(|(_, stage)| {
                     if let Some(provenance) = &stage.provenance {
                         provenance.authored_step_id == step.step_id
                     } else {
@@ -1784,11 +2127,12 @@ fn study_execution_inputs_from_direct_script_stages(
                             == Some(step.step_id.as_str())
                     }
                 })
-                .collect::<Vec<_>>();
-            let stage = if matches.len() == 1 {
+                .map(|(idx, _)| idx)
+                .collect();
+            let solver_idx = if matches.len() == 1 {
                 matches[0]
             } else if matches.is_empty() {
-                single_solver_stage.ok_or_else(|| {
+                single_solver_idx.ok_or_else(|| {
                     ApiError::unprocessable(format!(
                         "accepted study step `{}` has no authored solver stage in direct S2_applied export",
                         step.step_id
@@ -1800,16 +2144,29 @@ fn study_execution_inputs_from_direct_script_stages(
                     step.step_id
                 )));
             };
-            stage.ir.validate_before_execution_profile_binding().map_err(|errors| {
-                ApiError::unprocessable(format!(
-                    "accepted study step `{}` produced invalid ProblemIR: {}",
-                    step.step_id,
-                    errors.join("; ")
-                ))
-            })?;
+            let stage = solver_stages[solver_idx];
+            let mut problem = stage.ir.clone();
+            if let Some(actions) = save_actions_by_solver
+                .get(solver_idx)
+                .filter(|items| !items.is_empty())
+            {
+                problem.problem_meta.runtime_metadata.insert(
+                    "post_stage_save_state_actions".to_string(),
+                    Value::Array(actions.clone()),
+                );
+            }
+            problem
+                .validate_before_execution_profile_binding()
+                .map_err(|errors| {
+                    ApiError::unprocessable(format!(
+                        "accepted study step `{}` produced invalid ProblemIR: {}",
+                        step.step_id,
+                        errors.join("; ")
+                    ))
+                })?;
             Ok(fullmag_application::StudyStepExecutionInput {
                 step_id: step.step_id.clone(),
-                problem: stage.ir.clone(),
+                problem,
                 layers: scene_document.study.execution_layers.clone(),
             })
         })
@@ -1818,20 +2175,107 @@ fn study_execution_inputs_from_direct_script_stages(
 
 /// Keep the authored tree available for sequential materialization. Its
 /// configuration nodes have already taken effect in each resulting ProblemIR
-/// by the time a worker sees that physical input.
-pub(crate) fn select_scene_pipeline_tasks(study: &mut StudyPlan) {
-    use fullmag_authoring::StudyStepKind;
-    if study.source_pipeline_version.is_none() {
-        return;
-    }
-    for step in &mut study.steps {
-        if matches!(&step.kind, StudyStepKind::Group { .. })
-            || matches!(&step.kind, StudyStepKind::Primitive { stage_kind }
-                if stage_kind.is_pipeline_input_configuration())
-        {
-            step.enabled = false;
+/// by the time a worker sees that physical input. Post-stage `SaveState`
+/// checkpoints (e.g. MuMax3 `add_run` + `add_save_state`) are folded onto the
+/// immediately preceding physical `Run`/`Relax` step as a declared typed
+/// `StudyPortDataKind::State` output port so `accepted_study_worker` persists
+/// the named checkpoint artifact into CAS without attempting to lower
+/// `SaveState` as a separate solver step.
+pub(crate) fn select_scene_pipeline_tasks(study: &mut StudyPlan) -> Result<(), ApiError> {
+    use fullmag_authoring::{
+        StudyOutputPort, StudyPortDataKind, StudyPrimitiveStageKind, StudyStepKind,
+    };
+    let has_pipeline = study.source_pipeline_version.is_some();
+    let mut last_physical_idx: Option<usize> = None;
+    for idx in 0..study.steps.len() {
+        let is_group = matches!(&study.steps[idx].kind, StudyStepKind::Group { .. });
+        let is_input_config = matches!(
+            &study.steps[idx].kind,
+            StudyStepKind::Primitive { stage_kind }
+                if stage_kind.is_pipeline_input_configuration()
+        );
+        if has_pipeline && (is_group || is_input_config) {
+            study.steps[idx].enabled = false;
+            continue;
+        }
+        if !study.steps[idx].enabled {
+            continue;
+        }
+        match &study.steps[idx].kind {
+            StudyStepKind::Primitive {
+                stage_kind: StudyPrimitiveStageKind::Run | StudyPrimitiveStageKind::Relax,
+            } => {
+                last_physical_idx = Some(idx);
+            }
+            StudyStepKind::Primitive {
+                stage_kind: StudyPrimitiveStageKind::SaveState,
+            } => {
+                let Some(prev_idx) = last_physical_idx else {
+                    return Err(ApiError::unprocessable_with_code(
+                        "accepted_save_state_missing_predecessor",
+                        format!(
+                            "save_state step `{}` must follow an enabled Run or Relax stage",
+                            study.steps[idx].step_id
+                        ),
+                    ));
+                };
+                let artifact_name = study.steps[idx]
+                    .legacy_payload
+                    .as_ref()
+                    .and_then(|payload| payload.get("artifact_name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("state_snapshot")
+                    .to_string();
+                if let Err(error) =
+                    fullmag_session::repository_path::validate_store_id(&artifact_name)
+                {
+                    return Err(ApiError::unprocessable_with_code(
+                        "accepted_save_state_artifact_invalid",
+                        format!(
+                            "save_state step `{}` has invalid artifact_name `{artifact_name}`: {error}",
+                            study.steps[idx].step_id
+                        ),
+                    ));
+                }
+                if artifact_name == crate::study_execution_contract::FINAL_STATE_PORT {
+                    return Err(ApiError::unprocessable_with_code(
+                        "accepted_save_state_artifact_conflict",
+                        format!(
+                            "save_state step `{}` artifact_name `{artifact_name}` collides with reserved `final_state` output port",
+                            study.steps[idx].step_id
+                        ),
+                    ));
+                }
+                crate::live_accepted_continuation::declare_final_state_output(
+                    &mut study.steps[prev_idx],
+                );
+                if study.steps[prev_idx]
+                    .outputs
+                    .iter()
+                    .any(|port| port.port_id == artifact_name)
+                {
+                    return Err(ApiError::unprocessable_with_code(
+                        "accepted_save_state_artifact_conflict",
+                        format!(
+                            "duplicate save_state artifact_name `{artifact_name}` on stage `{}`",
+                            study.steps[prev_idx].step_id
+                        ),
+                    ));
+                }
+                study.steps[prev_idx].outputs.push(StudyOutputPort {
+                    port_id: artifact_name,
+                    data_kind: StudyPortDataKind::State,
+                });
+                study.steps[idx].enabled = false;
+            }
+            _ => {
+                last_physical_idx = None;
+            }
         }
     }
+    Ok(())
 }
 
 fn study_execution_inputs_from_stages(
@@ -3207,7 +3651,7 @@ study.stages.add_run(stage_id="after", until=1e-12)
         let mut study = fullmag_authoring::scene_document_to_study_plan(
             &scene, "study:configuration", scene.revision, &defaults,
         ).unwrap();
-        select_scene_pipeline_tasks(&mut study);
+        select_scene_pipeline_tasks(&mut study).unwrap();
         assert!(!study.steps.iter().find(|step| step.step_id == "table").unwrap().enabled);
         let requested = fullmag_application::RequestedExecution {
             backend: "fdm".into(), device: "cpu".into(), precision: "double".into(),
@@ -4031,17 +4475,43 @@ pub(crate) fn capture_startup_script_scene(
     repo_root: &Path, workspace_root: &Path, script_path: &Path,
     include_run_config: bool,
 ) -> Result<fullmag_application::script_source_capture::CapturedScriptSource, ApiError> {
+    capture_startup_script_scene_with_options(
+        repo_root,
+        workspace_root,
+        script_path,
+        None,
+        include_run_config,
+    )
+}
+
+/// Single-execution capture variant passing explicit `RequestedExecution` overrides
+/// (`backend`, `mode`, `precision`) alongside `include_run_config` so multi-stage /
+/// `source_bound_pipeline` `S2_applied` Compute derives BOTH `SceneDocument` provenance
+/// and `ScriptExecutionConfig` from ONE single Python execution of one immutable staged
+/// byte set (ADR 0090).
+pub(crate) fn capture_startup_script_scene_with_options(
+    repo_root: &Path,
+    workspace_root: &Path,
+    script_path: &Path,
+    requested_execution: Option<&fullmag_application::RequestedExecution>,
+    include_run_config: bool,
+) -> Result<fullmag_application::script_source_capture::CapturedScriptSource, ApiError> {
     let real_root = python_workspace_root(repo_root);
     let authored = real_root.join("packages/fullmag-py/src/fullmag");
     let fullmag = if authored.is_dir() { authored } else { real_root.join("python/site-packages/fullmag") };
     let fullmag = fs::canonicalize(fullmag).map_err(|error| ApiError::internal(format!("capture runtime root: {error}")))?;
     let catalog = material_catalog_snapshot();
+    let backend = requested_execution.map(|req| req.backend.as_str());
+    let mode = requested_execution.map(|req| req.mode.as_str());
+    let precision = requested_execution.map(|req| req.precision.as_str());
     fullmag_application::script_source_capture::capture_authored_script(script_path, &fullmag,
         &fullmag_application::script_source_capture::CaptureOptions {
+            backend,
+            mode,
+            precision,
             scene_only: true,
             include_run_config,
             material_catalog: catalog.as_deref(),
-            ..Default::default()
         },
         |args, maximum, input| {
             let interpreter = resolve_python(repo_root).map_err(|error| anyhow::anyhow!(error.to_string()))?;

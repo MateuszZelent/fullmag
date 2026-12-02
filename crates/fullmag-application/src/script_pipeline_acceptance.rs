@@ -60,21 +60,72 @@ pub fn compile_accepted_closed_loop_pipeline(
     let mut previous_state:Option<String> = None;
     let mut previous_physical = None;
     let mut folded_inputs = BTreeSet::new();
+    // Pre-pass: fold post-stage `SaveState` checkpoint actions (e.g. MuMax3 `add_save_state`)
+    // onto their immediately preceding physical `Run`/`Relax` execution BEFORE hashing ProblemIR
+    // and StudyStep outputs, failing closed on invalid/colliding/dangling checkpoint names.
+    let mut save_state_ports_by_exec: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut save_state_actions_by_exec: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    let mut last_physical_exec_id: Option<&str> = None;
     for execution in &compiled.executions {
         let source = execution.stage.provenance.as_ref().context("compiled execution has no authored identity")?;
         let node = crate::script_pipeline_compilation::authored_node(
             &compiled.authored_pipeline.nodes, &source.authored_step_id,
         ).context("compiled execution has no authored node")?;
         if crate::script_pipeline_compilation::is_input_configuration_node(node) {
-            // The sequential producer already applied these declarations to
-            // the physical snapshots. They have no worker task or state port.
+            folded_inputs.insert(execution.execution_id.as_str());
+            continue;
+        }
+        if crate::script_pipeline_compilation::is_save_state_node(node) {
+            let Some(ResolvedScriptStageAction::SaveState { artifact_name, format, dataset }) = &execution.stage.action else {
+                bail!("save_state authored node `{}` has mismatched action", source.authored_step_id);
+            };
+            crate::script_pipeline_compilation::validate_save_state_port_id(artifact_name)?;
+            let owner_exec_id = last_physical_exec_id.with_context(|| format!(
+                "save_state stage `{}` must follow an enabled Run or Relax stage",
+                source.authored_step_id
+            ))?;
+            let ports = save_state_ports_by_exec.entry(owner_exec_id).or_default();
+            if ports.iter().any(|existing| existing == artifact_name) {
+                bail!("duplicate save_state artifact_name `{artifact_name}` on stage `{owner_exec_id}`");
+            }
+            ports.push(artifact_name.clone());
+            let mut action_meta = serde_json::Map::new();
+            action_meta.insert("kind".into(), json!("save_state"));
+            action_meta.insert("authored_step_id".into(), json!(source.authored_step_id));
+            action_meta.insert("artifact_name".into(), json!(artifact_name));
+            if let Some(fmt) = format {
+                action_meta.insert("format".into(), json!(fmt));
+            }
+            if let Some(ds) = dataset {
+                action_meta.insert("dataset".into(), json!(ds));
+            }
+            save_state_actions_by_exec
+                .entry(owner_exec_id)
+                .or_default()
+                .push(Value::Object(action_meta));
             folded_inputs.insert(execution.execution_id.as_str());
             continue;
         }
         if execution.stage.action.is_none() {
+            last_physical_exec_id = Some(execution.execution_id.as_str());
+        } else {
+            last_physical_exec_id = None;
+        }
+    }
+    for execution in &compiled.executions {
+        if folded_inputs.contains(execution.execution_id.as_str()) {
+            // Input configuration and post-stage SaveState actions are folded onto
+            // physical steps and have no independent worker task.
+            continue;
+        }
+        let source = execution.stage.provenance.as_ref().context("compiled execution has no authored identity")?;
+        let node = crate::script_pipeline_compilation::authored_node(
+            &compiled.authored_pipeline.nodes, &source.authored_step_id,
+        ).context("compiled execution has no authored node")?;
+        if execution.stage.action.is_none() {
             validate_physical_state_predecessor(previous_physical, &execution.stage.ir)?;
         }
-        let (kind,until_seconds,mut inputs,initial_state_overlay,outputs)=match &execution.stage.action {
+        let (kind,until_seconds,mut inputs,initial_state_overlay,mut outputs)=match &execution.stage.action {
             Some(ResolvedScriptStageAction::AntennaRetainedDirectInspection{plan})=>{
                 let port_mode_id=plan.stage.port_mode_ids.first().context("retained-preparation port missing")?;
                 let output_id=&plan.stage.outputs.first().context("retained-preparation output missing")?.id;
@@ -106,13 +157,28 @@ pub fn compile_accepted_closed_loop_pipeline(
                 compiled.magnetization_assignments.get(&source.authored_step_id).map(|batch| batch.ordered.as_slice()).unwrap_or_default())?,
             _=>bail!("unsupported enabled accepted script execution `{}`; no partial Submit",execution.execution_id),
         };
+        let mut stage_ir = execution.stage.ir.clone();
+        if let Some(extra_ports) = save_state_ports_by_exec.get(execution.execution_id.as_str()) {
+            for artifact_name in extra_ports {
+                outputs.push(StudyOutputPort {
+                    port_id: artifact_name.clone(),
+                    data_kind: StudyPortDataKind::State,
+                });
+            }
+        }
+        if let Some(save_actions) = save_state_actions_by_exec.get(execution.execution_id.as_str()) {
+            stage_ir.problem_meta.runtime_metadata.insert(
+                "post_stage_save_state_actions".into(),
+                Value::Array(save_actions.clone()),
+            );
+        }
         if compiled.authored_pipeline.version == "study_pipeline.v2"
             && matches!(&kind, StudyStepKind::Primitive { .. })
             && inputs.is_empty()
         {
-            inputs.push(authored_initial_state_port(&execution.execution_id, &execution.stage.ir)?);
+            inputs.push(authored_initial_state_port(&execution.execution_id, &stage_ir)?);
         }
-        let references = capture_study_input_references(&execution.execution_id, &execution.stage.ir)?;
+        let references = capture_study_input_references(&execution.execution_id, &stage_ir)?;
         let step = StudyStep {
             step_id: execution.execution_id.clone(), label: source.label.clone(), enabled: true, notes: source.notes.clone(), source: None,
             kind,
@@ -122,7 +188,7 @@ pub fn compile_accepted_closed_loop_pipeline(
             acceptance: StudyAcceptancePolicy::Any, acquisition: StudyAcquisitionPolicy::Exclusive, legacy_payload: None,
         };
         let execution_binding=if explicit {snapshot_execution.get(&source.authored_step_id).context("physical snapshot lost its pinned execution profile")?} else {&captured.execution};
-        entries.push(StudyProblemCatalogEntry::from_captured_materialized_step(&step, execution.stage.ir.clone(), execution_binding.clone(), references.identity.clone()).with_context(||format!("unsupported execution-intent mutation in authored step `{}`; accepted v4 never rebinds the captured profile", source.authored_step_id))?);
+        entries.push(StudyProblemCatalogEntry::from_captured_materialized_step(&step, stage_ir, execution_binding.clone(), references.identity.clone()).with_context(||format!("unsupported execution-intent mutation in authored step `{}`; accepted v4 never rebinds the captured profile", source.authored_step_id))?);
         bindings.push(json!({"execution_id":execution.execution_id,"authored_step_id":source.authored_step_id,"expansion_index":source.expansion_index,"ancestor_group_ids":source.ancestor_group_ids,"label":source.label,"notes":source.notes,"source":source.source,"problem_sha256":references.identity.problem_sha256}));
         if matches!(&step.kind,StudyStepKind::Primitive{..}) {previous_state=Some(execution.execution_id.clone());previous_physical=Some(&execution.stage.ir);}
         previous = Some(execution.execution_id.clone());
@@ -443,23 +509,52 @@ pub fn validate_accepted_script_pipeline_source(study:&StudyPlan,catalog:&StudyP
     for node in nodes { strict_keys(node,&["authored_step_id","ancestor_group_ids","kind","effectively_enabled","execution_ids"])?;let id=node["authored_step_id"].as_str().context("authored ID missing")?;if id.trim().is_empty() || !node_ids.insert(id) { bail!("duplicate authored ID including disabled"); } }
     if nodes.len()!=expected_nodes.len() { bail!("authored inventory coverage differs from tree"); }
     let mut all_execution_ids=Vec::new();
+    let mut expected_save_ports_by_authored_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut last_enabled_physical_authored_id: Option<String> = None;
     for (node,expected) in nodes.iter().zip(&expected_nodes) {
         let kind=match expected.kind { ScriptPipelineNodeKind::Primitive=>"primitive", ScriptPipelineNodeKind::Macro=>"macro", ScriptPipelineNodeKind::Group=>"group" };
         let ids=node["execution_ids"].as_array().context("node execution IDs missing")?;
         if node["authored_step_id"]!=expected.authored_step_id || node["ancestor_group_ids"]!=json!(expected.ancestor_group_ids) || node["kind"]!=kind || node["effectively_enabled"]!=expected.effectively_enabled || (!expected.effectively_enabled || kind=="group") && !ids.is_empty() || kind=="primitive" && ids.len()>1 { bail!("authored activation, ancestry or node kind differs from captured tree"); }
-        if expected.effectively_enabled && matches!(crate::script_pipeline_compilation::authored_node(&authored.nodes,&expected.authored_step_id),
-            Some(crate::script_stage_contract::StudyPipelineNode::Primitive{stage_kind,..}) if matches!(stage_kind.as_str(),"relax"|"run")) && ids.len()!=1 {
-            bail!("enabled physical primitive must own exactly one captured execution");
+        let authored_entry = crate::script_pipeline_compilation::authored_node(&authored.nodes, &expected.authored_step_id);
+        if expected.effectively_enabled && matches!(authored_entry,
+            Some(crate::script_stage_contract::StudyPipelineNode::Primitive{stage_kind,..}) if matches!(stage_kind.as_str(),"relax"|"run")) {
+            if ids.len()!=1 {
+                bail!("enabled physical primitive must own exactly one captured execution");
+            }
+            last_enabled_physical_authored_id = Some(expected.authored_step_id.clone());
+        } else if expected.effectively_enabled && matches!(authored_entry,
+            Some(crate::script_stage_contract::StudyPipelineNode::Primitive{stage_kind,..}) if stage_kind=="antenna_field_solve") {
+            if ids.len()!=1 {
+                bail!("enabled antenna primitive must own exactly one captured execution");
+            }
+            last_enabled_physical_authored_id = None;
         }
-        if crate::script_pipeline_compilation::authored_node(&authored.nodes, &expected.authored_step_id)
+        if authored_entry
             .is_some_and(crate::script_pipeline_compilation::is_input_configuration_node)
             && !ids.is_empty()
         {
             bail!("pipeline input configuration cannot own an accepted worker task");
         }
-        if expected.effectively_enabled && matches!(crate::script_pipeline_compilation::authored_node(&authored.nodes,&expected.authored_step_id),
-            Some(crate::script_stage_contract::StudyPipelineNode::Primitive{stage_kind,..}) if stage_kind=="antenna_field_solve") && ids.len()!=1 {
-            bail!("enabled antenna primitive must own exactly one captured execution");
+        if authored_entry.is_some_and(crate::script_pipeline_compilation::is_save_state_node) {
+            if !ids.is_empty() {
+                bail!("save_state checkpoint action cannot own an independent worker task");
+            }
+            if expected.effectively_enabled {
+                let Some(crate::script_stage_contract::StudyPipelineNode::Primitive { payload, .. }) = authored_entry else {
+                    bail!("save_state node missing primitive payload");
+                };
+                let artifact_name = crate::script_pipeline_compilation::authored_save_state_artifact_name(payload);
+                crate::script_pipeline_compilation::validate_save_state_port_id(&artifact_name)?;
+                let owner = last_enabled_physical_authored_id.as_ref().with_context(|| format!(
+                    "save_state stage `{}` must follow an enabled Run or Relax stage",
+                    expected.authored_step_id
+                ))?;
+                let ports = expected_save_ports_by_authored_id.entry(owner.clone()).or_default();
+                if ports.iter().any(|existing| existing == &artifact_name) {
+                    bail!("duplicate save_state artifact_name `{artifact_name}` on stage `{owner}`");
+                }
+                ports.push(artifact_name);
+            }
         }
         all_execution_ids.extend(ids.iter().cloned());
     }
@@ -524,8 +619,16 @@ pub fn validate_accepted_script_pipeline_source(study:&StudyPlan,catalog:&StudyP
                 validate_physical_state_predecessor(previous_physical, entry.problem())?;
                 let authored_id = execution["authored_step_id"].as_str().context("physical source ID missing")?;
                 let node=crate::script_pipeline_compilation::authored_node(&authored.nodes,authored_id).context("physical source node missing")?;
-                let (kind,horizon,mut inputs,overlay,outputs)=physical_step_contract(node,entry.problem(),step.until_seconds.unwrap_or(0.0),previous_state.as_deref(),
+                let (kind,horizon,mut inputs,overlay,mut outputs)=physical_step_contract(node,entry.problem(),step.until_seconds.unwrap_or(0.0),previous_state.as_deref(),
                     magnetization_assignments.get(authored_id).map(|batch| batch.ordered.as_slice()).unwrap_or_default())?;
+                if let Some(save_ports) = expected_save_ports_by_authored_id.get(authored_id) {
+                    for port_id in save_ports {
+                        outputs.push(StudyOutputPort {
+                            port_id: port_id.clone(),
+                            data_kind: StudyPortDataKind::State,
+                        });
+                    }
+                }
                 if authored.version == "study_pipeline.v2" && inputs.is_empty() {
                     inputs.push(authored_initial_state_port(&step.step_id, entry.problem())?);
                 }
@@ -761,11 +864,11 @@ mod tests {
             .contains("differs from its authored payload"));
         let mut unsupported = config.clone();
         unsupported.study_pipeline.as_mut().unwrap().nodes[1] = serde_json::from_value(json!({
-            "node_kind": "primitive", "id": "table", "label": "Save state",
-            "stage_kind": "save_state",
+            "node_kind": "primitive", "id": "table", "label": "Export",
+            "stage_kind": "export",
         })).unwrap();
-        unsupported.stages[1].action = Some(ScriptExecutionStageAction::SaveState {
-            artifact_name: "state_snapshot".into(), format: None, dataset: None,
+        unsupported.stages[1].action = Some(ScriptExecutionStageAction::Export {
+            artifact_name: None, quantity: "m".into(), format: "ovf".into(), dataset: None,
         });
         assert!(format!("{:#}", compile_physical(unsupported).err().unwrap())
             .contains("cannot mix explicit stages"));
@@ -791,6 +894,168 @@ mod tests {
             assert_eq!(source["nodes"][1]["authored_step_id"], "table");
             assert_eq!(source["nodes"][1]["execution_ids"], json!([]));
         }
+    }
+
+    #[test]
+    fn save_state_stages_fold_onto_preceding_physical_steps_and_validate_artifact_names() {
+        use crate::script_stage_contract::{ScriptExecutionStage, ScriptExecutionStageAction};
+        let mut config = physical_config();
+        let pipeline = config.study_pipeline.as_mut().unwrap();
+        pipeline.nodes.insert(
+            1,
+            serde_json::from_value(json!({
+                "node_kind": "primitive",
+                "id": "save_mid",
+                "label": "Save equilibrium",
+                "stage_kind": "save_state",
+                "payload": { "artifact_name": "m_eq" }
+            }))
+            .unwrap(),
+        );
+        pipeline.nodes.push(
+            serde_json::from_value(json!({
+                "node_kind": "primitive",
+                "id": "save_end",
+                "label": "Save final",
+                "stage_kind": "save_state",
+                "payload": { "artifact_name": "m_final" }
+            }))
+            .unwrap(),
+        );
+        let mut save_mid_ir = config.stages[0].ir.clone();
+        save_mid_ir
+            .problem_meta
+            .runtime_metadata
+            .insert("active_stage_id".into(), json!("save_mid"));
+        config.stages.insert(
+            1,
+            ScriptExecutionStage {
+                ir: save_mid_ir,
+                default_until_seconds: None,
+                entrypoint_kind: "study_pipeline_save_state".into(),
+                action: Some(ScriptExecutionStageAction::SaveState {
+                    artifact_name: "m_eq".into(),
+                    format: None,
+                    dataset: None,
+                }),
+            },
+        );
+        let mut save_end_ir = config.stages[2].ir.clone();
+        save_end_ir
+            .problem_meta
+            .runtime_metadata
+            .insert("active_stage_id".into(), json!("save_end"));
+        config.stages.push(ScriptExecutionStage {
+            ir: save_end_ir,
+            default_until_seconds: None,
+            entrypoint_kind: "study_pipeline_save_state".into(),
+            action: Some(ScriptExecutionStageAction::SaveState {
+                artifact_name: "m_final".into(),
+                format: None,
+                dataset: None,
+            }),
+        });
+
+        let mut reconstructed = config.clone();
+        reconstructed.stages.clear();
+        for input in [config.clone(), reconstructed] {
+            let compiled = compile_physical(input).expect("multi-stage SaveState pipeline must compile");
+            let [first, second] = compiled.study.steps.as_slice() else {
+                panic!("only the two physical stages should become worker tasks");
+            };
+            assert!(
+                first.outputs.iter().any(|p| p.port_id == "final_state" && p.data_kind == StudyPortDataKind::State)
+                    && first.outputs.iter().any(|p| p.port_id == "m_eq" && p.data_kind == StudyPortDataKind::State),
+                "first physical step must declare final_state + m_eq: {:?}",
+                first.outputs
+            );
+            assert!(
+                second.outputs.iter().any(|p| p.port_id == "final_state" && p.data_kind == StudyPortDataKind::State)
+                    && second.outputs.iter().any(|p| p.port_id == "m_final" && p.data_kind == StudyPortDataKind::State),
+                "second physical step must declare final_state + m_final: {:?}",
+                second.outputs
+            );
+            let source = validate_accepted_script_pipeline_source(
+                &compiled.study,
+                &compiled.catalog,
+                &compiled.source_bytes,
+            )
+            .expect("cold-load pipeline source validation must accept folded SaveState ports");
+            assert_eq!(source["nodes"][1]["authored_step_id"], "save_mid");
+            assert_eq!(source["nodes"][1]["execution_ids"], json!([]));
+            assert_eq!(source["nodes"][3]["authored_step_id"], "save_end");
+            assert_eq!(source["nodes"][3]["execution_ids"], json!([]));
+        }
+
+        // Invalid path-like artifact_name ("states/m0.ovf") -> rejected!
+        let mut invalid_name = config.clone();
+        invalid_name.stages.clear();
+        invalid_name.study_pipeline.as_mut().unwrap().nodes[1] = serde_json::from_value(json!({
+            "node_kind": "primitive",
+            "id": "save_mid",
+            "label": "Save bad",
+            "stage_kind": "save_state",
+            "payload": { "artifact_name": "states/m0.ovf" }
+        }))
+        .unwrap();
+        assert!(
+            format!("{:#}", compile_physical(invalid_name).err().unwrap())
+                .contains("invalid save_state artifact_name")
+        );
+
+        // Collision with reserved `final_state` -> rejected!
+        let mut reserved_name = config.clone();
+        reserved_name.stages.clear();
+        reserved_name.study_pipeline.as_mut().unwrap().nodes[1] = serde_json::from_value(json!({
+            "node_kind": "primitive",
+            "id": "save_mid",
+            "label": "Save reserved",
+            "stage_kind": "save_state",
+            "payload": { "artifact_name": "final_state" }
+        }))
+        .unwrap();
+        assert!(
+            format!("{:#}", compile_physical(reserved_name).err().unwrap())
+                .contains("final_state")
+        );
+
+        // Duplicate SaveState name on the same physical stage -> rejected!
+        let mut duplicate_name = config.clone();
+        duplicate_name.stages.clear();
+        duplicate_name.study_pipeline.as_mut().unwrap().nodes.insert(
+            2,
+            serde_json::from_value(json!({
+                "node_kind": "primitive",
+                "id": "save_mid_dup",
+                "label": "Save dup",
+                "stage_kind": "save_state",
+                "payload": { "artifact_name": "m_eq" }
+            }))
+            .unwrap(),
+        );
+        assert!(
+            format!("{:#}", compile_physical(duplicate_name).err().unwrap())
+                .contains("duplicate save_state artifact_name")
+        );
+
+        // Leading SaveState with no preceding physical stage -> rejected!
+        let mut leading_save = config;
+        leading_save.stages.clear();
+        leading_save.study_pipeline.as_mut().unwrap().nodes.insert(
+            0,
+            serde_json::from_value(json!({
+                "node_kind": "primitive",
+                "id": "save_first",
+                "label": "Save orphan",
+                "stage_kind": "save_state",
+                "payload": { "artifact_name": "orphan_state" }
+            }))
+            .unwrap(),
+        );
+        assert!(
+            format!("{:#}", compile_physical(leading_save).err().unwrap())
+                .contains("must follow an enabled Run or Relax stage")
+        );
     }
 
     #[test]

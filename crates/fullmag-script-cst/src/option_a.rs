@@ -48,8 +48,12 @@ pub struct SymbolTable {
     pub study_var: Option<String>,
     /// Top-level single-assignment non-handle constants.
     pub constants: BTreeMap<String, ConstSymbolInfo>,
-    /// Unit multipliers explicitly imported via `from fullmag[.units] import ...`.
+    /// Unit multipliers explicitly imported via `from fullmag[.units|.constants] import ...`.
     pub imported_units: BTreeMap<String, f64>,
+    /// Module aliases explicitly proven to refer to `fullmag` (e.g. `import fullmag as fm`).
+    pub imported_fullmag_aliases: BTreeSet<String>,
+    /// Module aliases explicitly proven to refer to `fullmag.units` or `fullmag.constants`.
+    pub imported_units_aliases: BTreeSet<String>,
     /// Symbols assigned inside `if`/`elif`/`else`/`match` branches.
     pub branch_bound_symbols: BTreeSet<String>,
     /// Symbols reassigned multiple times at module scope.
@@ -867,7 +871,10 @@ fn extract_single_unit_scaled_value(
     None
 }
 
-/// Resolves whether a CST node is a valid SI unit factor (`NM`, `nm`, `fm.units.nm`, `fm.nm`, ...).
+/// Resolves whether a CST node is a valid SI unit factor (`NM`, `nm`, `fm.units.nm`, `fm.nm`, ...)
+/// strictly by **proven origin**: either explicitly imported from `fullmag` / `fullmag.units` /
+/// `fullmag.constants`, or defined locally at module scope as the exact canonical SI numeric literal.
+/// Never guesses by bare symbol name alone (e.g. `from calibration import NM` returns `None`).
 pub fn resolve_unit_factor(
     node: Node<'_>,
     source: &str,
@@ -884,9 +891,8 @@ pub fn resolve_unit_factor(
             {
                 return None;
             }
-            if let Some(&scale) = symbols.imported_units.get(sym) {
-                return Some((sym.to_string(), scale));
-            }
+            // Local script definitions shadow imported unit names (e.g.
+            // `from fullmag.units import nm; nm = 42.0` must NOT resolve `nm` as `1e-9`).
             if let Some(info) = symbols.constants.get(sym) {
                 // Only treat script-defined constants as unit factors if their name is a
                 // recognized SI unit name AND their numeric value matches the canonical SI scale
@@ -901,27 +907,26 @@ pub fn resolve_unit_factor(
                 }
                 return None;
             }
-            // Bare fallback for snippets referencing standard prefixed unit symbols without top-level defs.
-            // Deliberately excludes ambiguous single-letter `"T"` unless explicitly imported or defined as `1.0`.
-            if sym == "T" {
-                return None;
+            if let Some(&scale) = symbols.imported_units.get(sym) {
+                return Some((sym.to_string(), scale));
             }
-            lookup_known_unit_name(sym).map(|scale| (sym.to_string(), scale))
+            // No bare-name fallback: unproven symbols (e.g. `from calibration import NM`
+            // or undefined names) are NOT safe for unit-scale conversion.
+            None
         }
         "attribute" => {
             let text = compact_dotted_text(expr, source);
             let parts: Vec<&str> = text.split('.').collect();
             let leaf = *parts.last()?;
             let scale = lookup_fullmag_unit(leaf)?;
-            let fm_alias = if symbols.fm_alias.is_empty() {
-                "fm"
-            } else {
-                symbols.fm_alias.as_str()
-            };
             let valid_prefix = match parts.as_slice() {
-                [p0, _] => *p0 == fm_alias || *p0 == "fm" || *p0 == "fullmag" || *p0 == "units",
+                [p0, _] => {
+                    symbols.imported_fullmag_aliases.contains(*p0)
+                        || symbols.imported_units_aliases.contains(*p0)
+                }
                 [p0, p1, _] => {
-                    (*p0 == fm_alias || *p0 == "fm" || *p0 == "fullmag") && *p1 == "units"
+                    symbols.imported_fullmag_aliases.contains(*p0)
+                        && (*p1 == "units" || *p1 == "constants")
                 }
                 _ => false,
             };

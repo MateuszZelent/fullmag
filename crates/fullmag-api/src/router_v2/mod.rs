@@ -389,6 +389,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             ),
         )
         .route(
+            "/v2/sessions/current/model/script/bind",
+            post(handlers::model::bind_authoring_script),
+        )
+        .route(
             "/v2/sessions/current/model/syncs",
             post(handlers::model::sync_authoring_script),
         )

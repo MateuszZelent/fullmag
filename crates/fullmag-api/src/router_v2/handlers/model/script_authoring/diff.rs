@@ -13,8 +13,6 @@ use fullmag_script_cst::{
 };
 use serde_json::{json, Value};
 
-const MAX_FINGERPRINT_ASSET_BYTES: u64 = 64 * 1024 * 1024;
-
 /// Real Rust -> Python bridge invoking `python -m fullmag.runtime.helper render-domain-fragment`
 /// ONLY when a surgical patch includes [`ScenePatchOp::InsertEntity`].
 /// Never invoked for scalar/kwarg/transform/delete in-place edits (R1).
@@ -190,14 +188,36 @@ pub(crate) fn diff_scenes_to_patch_ops(
     for target_obj in &target.objects {
         let Some(base_obj) = base_objects.get(target_obj.id.as_str()) else {
             handled_material_lifecycle.insert(target_obj.material_ref.clone());
+            let mut obj_unmapped: Vec<UnpatchableItem> = Vec::new();
             let mut mat_map = serde_json::Map::new();
             if let Some(Value::Object(props)) = target_materials.get(target_obj.material_ref.as_str())
             {
                 for (raw_key, val) in props {
-                    if !val.is_null() {
-                        mat_map.insert(canonical_dsl_material_attr(raw_key).to_string(), val.clone());
+                    if val.is_null() {
+                        continue;
+                    }
+                    if let Some(emit_key) = insert_emittable_material_attr(raw_key) {
+                        mat_map.insert(emit_key.to_string(), val.clone());
+                    } else {
+                        obj_unmapped.push(unmapped_scene_diff(
+                            Some(target_obj.id.clone()),
+                            format!("material.{raw_key}"),
+                            format!(
+                                "Added object `{}` carries material property `{raw_key}` not covered by surgical object insert",
+                                target_obj.id
+                            ),
+                        ));
                     }
                 }
+            }
+            // Fail closed on any non-default physical/authoring field on the added
+            // SceneObject not emitted by the `geometry_materials` insert fragment
+            // (transform, regions, magnetization_ref, physics_stack, mesh overrides,
+            // spatial material parameter fields, absorbing_boundary, imported geometry assets).
+            collect_unemitted_added_object_fields(target_obj, &mut obj_unmapped);
+            if !obj_unmapped.is_empty() {
+                unmapped_diffs.extend(obj_unmapped);
+                continue;
             }
             let payload = json!({
                 "objects": [{
@@ -618,6 +638,148 @@ pub(crate) fn resolve_bound_field_path(
     requested.to_string()
 }
 
+fn insert_emittable_material_attr(scene_key: &str) -> Option<&'static str> {
+    match scene_key {
+        "ms" | "Ms" => Some("Ms"),
+        "aex" | "Aex" => Some("Aex"),
+        "alpha" => Some("alpha"),
+        "ku" | "Ku" | "ku1" | "Ku1" => Some("Ku1"),
+        "ku2" | "Ku2" => Some("Ku2"),
+        "kc1" | "Kc1" => Some("Kc1"),
+        "kc2" | "Kc2" => Some("Kc2"),
+        "kc3" | "Kc3" => Some("Kc3"),
+        "anis_u" | "anisU" | "ku_axis" | "Ku_axis" => Some("anisU"),
+        "anis_c1" | "anisC1" => Some("anisC1"),
+        "anis_c2" | "anisC2" => Some("anisC2"),
+        "dind" | "Dind" => Some("Dind"),
+        "dbulk" | "Dbulk" => Some("Dbulk"),
+        "dmi_interface_normal" => Some("dmi_interface_normal"),
+        _ => None,
+    }
+}
+
+fn collect_unemitted_added_object_fields(
+    obj: &fullmag_authoring::SceneObject,
+    out: &mut Vec<UnpatchableItem>,
+) {
+    let default_tr = fullmag_authoring::Transform3D::default();
+    if obj.transform != default_tr {
+        out.push(unmapped_scene_diff(
+            Some(obj.id.clone()),
+            "transform",
+            format!(
+                "Added object `{}` carries non-default `transform` not emitted by surgical object insert",
+                obj.id
+            ),
+        ));
+    }
+    if obj.region_name.is_some() {
+        out.push(unmapped_scene_diff(
+            Some(obj.id.clone()),
+            "region_name",
+            format!(
+                "Added object `{}` carries `region_name` not emitted by surgical object insert",
+                obj.id
+            ),
+        ));
+    }
+    if obj.magnetization_ref.is_some() {
+        out.push(unmapped_scene_diff(
+            Some(obj.id.clone()),
+            "magnetization_ref",
+            format!(
+                "Added object `{}` carries initial `magnetization_ref` not emitted by surgical object insert",
+                obj.id
+            ),
+        ));
+    }
+    if !obj.region_overrides.is_empty() {
+        out.push(unmapped_scene_diff(
+            Some(obj.id.clone()),
+            "region_overrides",
+            format!(
+                "Added object `{}` carries `region_overrides` not emitted by surgical object insert",
+                obj.id
+            ),
+        ));
+    }
+    if !obj.physics_stack.is_empty() {
+        out.push(unmapped_scene_diff(
+            Some(obj.id.clone()),
+            "physics_stack",
+            format!(
+                "Added object `{}` carries `physics_stack` interactions not emitted by surgical object insert",
+                obj.id
+            ),
+        ));
+    }
+    if obj.object_mesh.is_some() {
+        out.push(unmapped_scene_diff(
+            Some(obj.id.clone()),
+            "object_mesh",
+            format!(
+                "Added object `{}` carries `object_mesh` configuration not emitted by surgical object insert",
+                obj.id
+            ),
+        ));
+    }
+    if obj.mesh_override.is_some() {
+        out.push(unmapped_scene_diff(
+            Some(obj.id.clone()),
+            "mesh_override",
+            format!(
+                "Added object `{}` carries `mesh_override` configuration not emitted by surgical object insert",
+                obj.id
+            ),
+        ));
+    }
+    if !obj.regions.is_empty() || !obj.allocated_region_ids.is_empty() {
+        out.push(unmapped_scene_diff(
+            Some(obj.id.clone()),
+            "regions",
+            format!(
+                "Added object `{}` carries `regions` not emitted by surgical object insert",
+                obj.id
+            ),
+        ));
+    }
+    if !obj.material_parameter_fields.is_empty() {
+        out.push(unmapped_scene_diff(
+            Some(obj.id.clone()),
+            "material_parameter_fields",
+            format!(
+                "Added object `{}` carries spatial `material_parameter_fields` not emitted by surgical object insert",
+                obj.id
+            ),
+        ));
+    }
+    if obj.absorbing_boundary.is_some() {
+        out.push(unmapped_scene_diff(
+            Some(obj.id.clone()),
+            "absorbing_boundary",
+            format!(
+                "Added object `{}` carries `absorbing_boundary` not emitted by surgical object insert",
+                obj.id
+            ),
+        ));
+    }
+    if let Ok(Value::Object(mut geom_map)) = serde_json::to_value(&obj.geometry) {
+        geom_map.remove("geometry_kind");
+        geom_map.remove("geometry_params");
+        geom_map.retain(|_, v| !v.is_null());
+        for (extra_key, _) in geom_map {
+            out.push(unmapped_scene_diff(
+                Some(obj.id.clone()),
+                format!("geometry.{extra_key}"),
+                format!(
+                    "Added object `{}` carries extra geometry field `geometry.{extra_key}` not emitted by surgical object insert",
+                    obj.id
+                ),
+            ));
+        }
+    }
+}
+
 fn canonical_dsl_material_attr(scene_key: &str) -> &str {
     match scene_key {
         "ms" | "Ms" => "Ms",
@@ -637,14 +799,17 @@ fn vec3_approx_eq(a: [f64; 3], b: [f64; 3]) -> bool {
     (a[0] - b[0]).abs() <= 1e-18 && (a[1] - b[1]).abs() <= 1e-18 && (a[2] - b[2]).abs() <= 1e-18
 }
 
-/// Collect SHA-256 fingerprints of local relative assets (STL/mesh files referenced
-/// by `SceneDocument`) and local helper Python modules captured in `runtime_trace`
-/// under `asset_root = logical_script_path.parent()`.
+/// Collect streaming SHA-256 fingerprints (NO file-size limit) of:
+/// 1. Actual runtime-read files and imported local modules recorded in `runtime_dependencies`
+///    during `export-scene-document --source-snapshot --with-provenance`,
+/// 2. Local Python module frames recorded in `runtime_trace`, and
+/// 3. Asset/STL/mesh/source paths referenced inside the lowered `SceneDocument`,
+/// strictly contained under `asset_root = logical_script_path.parent()`.
 /// Used by Task 7 `Compute` to detect stale external asset/import drift (Integration Risk #1).
 pub(crate) fn collect_dependency_fingerprints(
     scene: &SceneDocument,
     runtime_trace: &[RuntimeCallSite],
-    source: &str,
+    runtime_dependencies: &[String],
     logical_script_path: &Path,
 ) -> BTreeMap<String, String> {
     let mut fingerprints = BTreeMap::new();
@@ -655,7 +820,26 @@ pub(crate) fn collect_dependency_fingerprints(
     let canonical_script = crate::script::comparable_path(logical_script_path);
     let mut candidates: BTreeSet<PathBuf> = BTreeSet::new();
 
-    // 1. Local imported Python modules recorded in runtime provenance frames.
+    // 1. Actual runtime-read files & local modules observed during Python execution
+    //    (covers `open("params.json")`, transitive imports `a -> b -> c`, >64 MiB assets,
+    //    and never false-positives on unexecuted `if False: import ...` branches).
+    for raw_dep in runtime_dependencies {
+        let trimmed = raw_dep.trim();
+        if trimmed.is_empty() || trimmed.starts_with('<') {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        let resolved = if path.is_absolute() {
+            crate::script::comparable_path(path)
+        } else {
+            crate::script::comparable_path(&canonical_root.join(path))
+        };
+        if resolved != canonical_script && resolved.starts_with(&canonical_root) {
+            candidates.insert(resolved);
+        }
+    }
+
+    // 2. Local imported Python modules recorded in runtime provenance frames.
     for site in runtime_trace {
         for raw_file in std::iter::once(site.file.as_str())
             .chain(site.user_stack.iter().map(|frame| frame.file.as_str()))
@@ -676,10 +860,6 @@ pub(crate) fn collect_dependency_fingerprints(
         }
     }
 
-    // 2. Top-level / local sibling Python modules imported directly in source
-    //    (e.g., `from local_params import MS_HELPER` or `import helpers.geom`).
-    collect_imported_local_modules(source, &canonical_root, &canonical_script, &mut candidates);
-
     // 3. Asset/STL/mesh/source file references inside the lowered SceneDocument.
     if let Ok(scene_val) = serde_json::to_value(scene) {
         collect_asset_paths_from_json(&scene_val, &canonical_root, &mut candidates);
@@ -689,78 +869,20 @@ pub(crate) fn collect_dependency_fingerprints(
         let Ok(meta) = fs::symlink_metadata(&candidate) else {
             continue;
         };
-        if !meta.file_type().is_file() || meta.len() > MAX_FINGERPRINT_ASSET_BYTES {
+        if !meta.file_type().is_file() {
             continue;
         }
-        if let Ok(bytes) = fs::read(&candidate) {
+        // Stream-hash with BufReader (NO 64 MiB cap!).
+        if let Ok(sha) = crate::script::stream_sha256_regular_file(&candidate) {
             let key = candidate
                 .strip_prefix(&canonical_root)
                 .map(|rel| rel.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| candidate.to_string_lossy().into_owned());
-            fingerprints.insert(key, crate::script::sha256_hex(&bytes));
+            fingerprints.insert(key, sha);
         }
     }
 
     fingerprints
-}
-
-fn collect_imported_local_modules(
-    source: &str,
-    canonical_root: &Path,
-    canonical_script: &Path,
-    out: &mut BTreeSet<PathBuf>,
-) {
-    let mut module_names: Vec<String> = Vec::new();
-    for raw_line in source.lines() {
-        let trimmed = raw_line.trim();
-        if let Some(rest) = trimmed.strip_prefix("from ") {
-            if let Some((module_part, _)) = rest.split_once(" import ") {
-                let cleaned = module_part.trim().trim_start_matches('.');
-                if !cleaned.is_empty() {
-                    module_names.push(cleaned.to_string());
-                }
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("import ") {
-            let without_comment = rest.split('#').next().unwrap_or(rest);
-            for item in without_comment.split(',') {
-                let mod_token = item
-                    .trim()
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .trim_start_matches('.');
-                if !mod_token.is_empty() {
-                    module_names.push(mod_token.to_string());
-                }
-            }
-        }
-    }
-
-    for module in module_names {
-        let parts: Vec<&str> = module
-            .split('.')
-            .filter(|part| {
-                !part.is_empty()
-                    && *part != "."
-                    && *part != ".."
-                    && part.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            })
-            .collect();
-        if parts.is_empty() {
-            continue;
-        }
-        let rel = parts.iter().collect::<PathBuf>();
-        let py_candidate = canonical_root.join(rel.with_extension("py"));
-        let pkg_candidate = canonical_root.join(&rel).join("__init__.py");
-        for candidate in [py_candidate, pkg_candidate] {
-            if candidate.is_file() {
-                let resolved = crate::script::comparable_path(&candidate);
-                if resolved != canonical_script && resolved.starts_with(canonical_root) {
-                    out.insert(resolved);
-                }
-            }
-        }
-    }
 }
 
 fn collect_asset_paths_from_json(
@@ -779,6 +901,7 @@ fn collect_asset_paths_from_json(
                         | "file_path"
                         | "imported_mesh_path"
                         | "geometry_path"
+                        | "source"
                 ) {
                     if let Some(raw) = child.as_str() {
                         let trimmed = raw.trim();
@@ -789,7 +912,7 @@ fn collect_asset_paths_from_json(
                             } else {
                                 crate::script::comparable_path(&canonical_root.join(path))
                             };
-                            if resolved.starts_with(canonical_root) {
+                            if resolved.starts_with(canonical_root) && resolved.is_file() {
                                 out.insert(resolved);
                             }
                         }

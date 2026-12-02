@@ -1348,13 +1348,30 @@ fn inspect_import_statement(node: Node<'_>, source: &str, state: &mut WalkState<
                     .map(|n| node_text(n, source).to_string());
                 if name == "fullmag" {
                     if let Some(a) = alias {
+                        state.symbols.imported_fullmag_aliases.insert(a.clone());
                         state.fm_alias = Some(a);
+                    }
+                } else if name == "fullmag.units" || name == "fullmag.constants" {
+                    if let Some(a) = alias {
+                        state.symbols.imported_units_aliases.insert(a);
                     }
                 }
             }
             "dotted_name" => {
-                if compact_dotted_text(child, source) == "fullmag" && state.fm_alias.is_none() {
-                    state.fm_alias = Some("fullmag".to_string());
+                let name = compact_dotted_text(child, source);
+                if name == "fullmag" {
+                    state
+                        .symbols
+                        .imported_fullmag_aliases
+                        .insert("fullmag".to_string());
+                    if state.fm_alias.is_none() {
+                        state.fm_alias = Some("fullmag".to_string());
+                    }
+                } else if name == "fullmag.units" || name == "fullmag.constants" {
+                    state
+                        .symbols
+                        .imported_fullmag_aliases
+                        .insert("fullmag".to_string());
                 }
             }
             _ => {}
@@ -1367,7 +1384,10 @@ fn inspect_import_from_statement(node: Node<'_>, source: &str, state: &mut WalkS
         .child_by_field_name("module_name")
         .map(|n| compact_dotted_text(n, source))
         .unwrap_or_default();
-    if module_name != "fullmag" && module_name != "fullmag.units" {
+    if module_name != "fullmag"
+        && module_name != "fullmag.units"
+        && module_name != "fullmag.constants"
+    {
         return;
     }
 
@@ -1387,13 +1407,17 @@ fn inspect_import_from_statement(node: Node<'_>, source: &str, state: &mut WalkS
                     .child_by_field_name("alias")
                     .map(|n| node_text(n, source).to_string())
                     .unwrap_or_else(|| orig.clone());
-                if let Some(scale) = lookup_fullmag_unit(&orig) {
+                if module_name == "fullmag" && (orig == "units" || orig == "constants") {
+                    state.symbols.imported_units_aliases.insert(alias);
+                } else if let Some(scale) = lookup_fullmag_unit(&orig) {
                     state.symbols.imported_units.insert(alias, scale);
                 }
             }
             "dotted_name" | "identifier" => {
                 let name = compact_dotted_text(child, source);
-                if let Some(scale) = lookup_fullmag_unit(&name) {
+                if module_name == "fullmag" && (name == "units" || name == "constants") {
+                    state.symbols.imported_units_aliases.insert(name);
+                } else if let Some(scale) = lookup_fullmag_unit(&name) {
                     state.symbols.imported_units.insert(name, scale);
                 }
             }

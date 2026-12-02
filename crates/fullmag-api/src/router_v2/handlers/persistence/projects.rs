@@ -2574,8 +2574,12 @@ fn authoring_update_blocking(
         .map(|source| (source.path().to_string(), source.bytes().to_vec()));
     if generated_source.is_none() {
         draft.source = None;
-        if let Some((_, previous_bytes)) = previous_source.as_ref() {
-            preserve_source_history(&mut draft, previous_bytes)?;
+        if let Some((previous_path, previous_bytes)) = previous_source.as_ref() {
+            if previous_path == super::script_project::EMBEDDED_SCRIPT_PATH {
+                preserve_immutable_embedded_script(&mut draft, previous_bytes)?;
+            } else {
+                preserve_source_history(&mut draft, previous_bytes)?;
+            }
         }
     } else {
         let generated_source = generated_source
@@ -2587,8 +2591,13 @@ fn authoring_update_blocking(
             .map(|source| source.path().to_string())
             .filter(|path| path != super::script_project::EMBEDDED_SCRIPT_PATH)
             .unwrap_or_else(|| "project/source.py".to_string());
-        if let Some((_, previous_bytes)) = previous_source.as_ref() {
-            if previous_bytes != generated_source {
+        if let Some((previous_path, previous_bytes)) = previous_source.as_ref() {
+            if previous_path == super::script_project::EMBEDDED_SCRIPT_PATH {
+                // Keep the original immutable archival script entry verbatim at
+                // `project/source/script.py` even as editable `S2_applied` moves to
+                // `project/source.py` (ADR 0090 / Critical #5a).
+                preserve_immutable_embedded_script(&mut draft, previous_bytes)?;
+            } else if previous_bytes != generated_source {
                 preserve_source_history(&mut draft, previous_bytes)?;
             }
         }
@@ -2645,6 +2654,40 @@ fn authoring_update_blocking(
         )));
     }
     Ok(resource_from_application(&application, view, archive)?)
+}
+
+fn preserve_immutable_embedded_script(
+    envelope: &mut fullmag_application::ProjectEnvelope,
+    original_bytes: &[u8],
+) -> Result<(), ApiError> {
+    let embedded_path = super::script_project::EMBEDDED_SCRIPT_PATH;
+    if envelope
+        .assets
+        .iter()
+        .any(|asset| asset.path() == embedded_path)
+    {
+        return Err(ApiError::conflict(format!(
+            "asset conflicts with immutable archival script path {embedded_path}"
+        )));
+    }
+    if let Some(existing) = envelope
+        .opaque_documents
+        .iter()
+        .find(|document| document.path() == embedded_path)
+    {
+        if existing.bytes() != original_bytes {
+            return Err(ApiError::conflict(format!(
+                "immutable archival script path {embedded_path} already contains different bytes"
+            )));
+        }
+        return Ok(());
+    }
+    envelope.opaque_documents.push(
+        OpaqueDocument::new(embedded_path.to_string(), original_bytes.to_vec()).map_err(
+            |error| ApiError::internal(format!("invalid archival script path: {error}")),
+        )?,
+    );
+    Ok(())
 }
 
 fn preserve_source_history(

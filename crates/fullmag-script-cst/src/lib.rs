@@ -328,6 +328,10 @@ pub struct ScriptEntityBinding {
     pub editability: EditabilityClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluated_value: Option<serde_json::Value>,
+    /// 0-based execution order index when confirmed by a Python `runtime_trace`
+    /// record (`Some(idx)` = runtime-confirmed; `None` = static CST only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_trace_index: Option<usize>,
 }
 
 /// Python runtime call-stack classification produced by `fullmag.runtime.provenance`.

@@ -141,6 +141,7 @@ pub(crate) fn build_commands_and_static_bindings(
                             value_span,
                             editability: editability.clone(),
                             evaluated_value,
+                            runtime_trace_index: None,
                         });
                     }
                 }
@@ -203,6 +204,7 @@ pub(crate) fn build_commands_and_static_bindings(
                                 value_span: arg.value_span,
                                 editability: EditabilityClass::UnpackedKwargs,
                                 evaluated_value: None,
+                                runtime_trace_index: None,
                             });
                         } else if let Some(kw) = arg.name.as_deref() {
                             let field_path = cmd_spec
@@ -221,6 +223,7 @@ pub(crate) fn build_commands_and_static_bindings(
                                 value_span: arg.value_span,
                                 editability: arg.editability.clone(),
                                 evaluated_value: arg.evaluated_value.clone(),
+                                runtime_trace_index: None,
                             });
                         } else if let Some(pos_idx) = arg.positional_index {
                             let param_name = cmd_spec
@@ -249,6 +252,7 @@ pub(crate) fn build_commands_and_static_bindings(
                                 value_span: arg.value_span,
                                 editability: arg.editability.clone(),
                                 evaluated_value: arg.evaluated_value.clone(),
+                                runtime_trace_index: None,
                             });
                         }
                     }

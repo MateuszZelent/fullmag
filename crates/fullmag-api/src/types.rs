@@ -136,6 +136,11 @@ pub(crate) struct AppState {
     /// task catalog. Replays do not consume another backlog slot.
     pub submit_backlog_limit: NonZeroUsize,
     pub current_workspace_root: PathBuf,
+    /// Per-canonical-path async locks serializing `/model/script/save` compare-and-save
+    /// so concurrent writers cannot race on `expected_disk_sha256` (ADR 0090).
+    pub script_save_locks: Arc<std::sync::Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
+    /// Optional hermetic override for `fullmag_workspace::default_database_path()` used by tests.
+    pub workspace_db_path_override: Option<PathBuf>,
     /// Durable bounded journal for current-workspace command status. Tests
     /// that do not exercise filesystem recovery may leave it disabled.
     pub current_command_journal_store_root: Option<PathBuf>,
@@ -1060,15 +1065,19 @@ pub(crate) struct AppliedScriptSnapshot {
     pub dependency_fingerprints: BTreeMap<String, String>,
 }
 
-/// Paired historical snapshot for atomic non-executing `POST /model/script/restore`.
+/// Complete server-owned historical snapshot for atomic non-executing
+/// `POST /v2/sessions/current/model/script/restore` (ADR 0090).
+/// Stores the full verified `(scene_document, applied_script, binding)` tuple so
+/// `/restore` never synthesizes client-supplied `(scene A, script B)` pairs, never
+/// discards `runtime_trace`, and never inherits superseded `dependency_fingerprints`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct PairedScriptRestoreSnapshot {
     pub scene_revision: u64,
     pub script_revision: u64,
-    pub source: String,
-    pub source_sha256: String,
-    #[serde(default)]
-    pub bindings: Vec<fullmag_script_cst::ScriptEntityBinding>,
+    pub scene_document: SceneDocument,
+    pub applied_script: AppliedScriptSnapshot,
+    pub script_binding_id: String,
+    pub binding_revision: u64,
 }
 
 impl SessionStateResponse {
@@ -1716,6 +1725,11 @@ pub(crate) struct ScriptSourceResponse {
     /// Lowercase hex SHA-256 of the backing disk script file, when present on disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_sha256: Option<String>,
+    /// Bounded UTF-8 text (`<= 8 MiB`) of the server-owned backing disk script file,
+    /// populated only when `disk_drift == true` so Compare Diff (vs-disk) and Reload
+    /// operate on actual disk bytes (ADR 0090 / R2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_source: Option<String>,
     /// Server-resolved save policy for this session script (`direct`,
     /// `explicit_save_only`, `export_copy_only`, or `host_dialog_required`).
     #[serde(default)]

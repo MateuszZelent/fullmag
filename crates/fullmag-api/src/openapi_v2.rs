@@ -254,6 +254,7 @@ use utoipa::OpenApi;
         crate::router_v2::handlers::model::script_authoring::apply_authoring_script,
         crate::router_v2::handlers::model::script_authoring::save_authoring_script,
         crate::router_v2::handlers::model::script_authoring::restore_authoring_script,
+        crate::router_v2::handlers::model::script_authoring::bind_authoring_script,
         crate::router_v2::handlers::model::planar_monitors::list_planar_monitors,
         crate::router_v2::handlers::model::planar_monitors::create_planar_monitor,
         crate::router_v2::handlers::model::planar_monitors::get_planar_monitor,
@@ -1199,6 +1200,8 @@ use utoipa::OpenApi;
         crate::router_v2::handlers::model::script_authoring::ScriptDiskConflictError,
         crate::router_v2::handlers::model::script_authoring::ScriptRestoreRequest,
         crate::router_v2::handlers::model::script_authoring::ScriptRestoreResponse,
+        crate::router_v2::handlers::model::script_authoring::ScriptBindRequest,
+        crate::router_v2::handlers::model::script_authoring::ScriptBindResponse,
         fullmag_script_cst::ByteRange,
         fullmag_script_cst::LineCol,
         fullmag_script_cst::EditabilityClass,
@@ -1667,6 +1670,64 @@ mod tests {
                 .any(|required| required == "allow_canonical_scene_fallback"),
             "Legacy clients must be able to omit allow_canonical_scene_fallback"
         );
+        assert!(
+            schemas["ScriptPatchRequest"]["properties"]
+                .get("commit")
+                .is_some(),
+            "ScriptPatchRequest.commit must be exported"
+        );
+        assert!(
+            !schemas["ScriptPatchRequest"]["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|required| required == "commit"),
+            "Legacy clients must be able to omit ScriptPatchRequest.commit"
+        );
+        assert!(
+            schemas["ScriptPatchResponse"]["properties"]
+                .get("committed")
+                .is_some(),
+            "ScriptPatchResponse.committed must be exported"
+        );
+        assert!(
+            schemas["ScriptPatchResponse"]["properties"]
+                .get("unpatched_scene_drift")
+                .is_some(),
+            "ScriptPatchResponse.unpatched_scene_drift must be exported"
+        );
+        assert!(
+            schemas["ScriptSourceResponse"]["properties"]
+                .get("disk_source")
+                .is_some(),
+            "ScriptSourceResponse.disk_source must be exported"
+        );
+        assert!(
+            document["paths"]
+                .get("/v2/sessions/current/model/script/bind")
+                .and_then(|p| p.get("post"))
+                .is_some(),
+            "POST /v2/sessions/current/model/script/bind must be exported"
+        );
+        assert!(
+            schemas["ScriptBindRequest"]["properties"]
+                .get("workspace_item_id")
+                .is_some(),
+            "ScriptBindRequest.workspace_item_id must be exported"
+        );
+        for field in [
+            "script_binding_id",
+            "binding_revision",
+            "script_revision",
+            "disk_write_policy",
+        ] {
+            assert!(
+                schemas["ScriptBindResponse"]["properties"]
+                    .get(field)
+                    .is_some(),
+                "ScriptBindResponse.{field} must be exported"
+            );
+        }
         assert!(schemas["RuntimeAuthoredInitialStateSource"].to_string().contains("publication_id"));
         assert!(schemas["CommandResponse"]["properties"].get("execution_binding").is_some());
 

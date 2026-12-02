@@ -2700,6 +2700,8 @@ async fn run_api_server() {
         submit_backlog_limit: run_intent_persistence::configured_submit_backlog_limit()
             .expect("accepted run backlog limit configuration must be valid"),
         current_workspace_root,
+        script_save_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        workspace_db_path_override: None,
         current_command_journal_store_root: Some(current_command_journal_store_root),
         current_command_journal_revision: Arc::new(AtomicU64::new(0)),
         current_live_state: Arc::new(RwLock::new(None)),
@@ -5686,6 +5688,201 @@ pub(crate) async fn commit_current_live_magnetization_apply(
     ).await?;
     let receipt = receipt.ok_or_else(|| ApiError::internal("magnetization apply has no receipt"))?;
     Ok((scene, receipt))
+}
+
+/// Shared scene-mutation transaction for `POST /model/script/apply` and
+/// `POST /model/script/restore` (ADR 0090): routes both script-driven scene updates
+/// through the exact same damping preparation, run-lock enforcement, region realization,
+/// live magnetization rebuild, preview rebuild, `mesh_revision`/`mesh_build_revision`
+/// invalidation, and identity-fenced thin WS batch publication as ordinary scene edits.
+pub(crate) async fn commit_current_live_scene_document_with_script_mutation<Pre, Commit, T>(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    mut scene_document: SceneDocument,
+    pre_validate: Pre,
+    commit_script_state: Commit,
+) -> Result<(SceneDocument, T, String), ApiError>
+where
+    Pre: FnOnce(&mut SessionStateResponse, &mut SceneDocument) -> Result<(), ApiError>,
+    Commit: FnOnce(&mut SessionStateResponse, &SceneDocument) -> T,
+{
+    validate_current_live_request_context(state, context).await?;
+    normalize_scene_document_magnetization_assets(&mut scene_document);
+    normalize_scene_document_study_pipeline_labels(&mut scene_document);
+    let prepared_damping =
+        crate::live_authored_damping::prepare(state, Some(context), &scene_document).await?;
+    let (scene_document, script_outcome, realtime_snapshot, display_revision, scope_header) = {
+        let _transition = state.current_live_session_transition.lock().await;
+        let mut current = state.current_live_state.write().await;
+        let snapshot = current
+            .as_mut()
+            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        ensure_current_live_request_context(
+            snapshot,
+            context,
+            state.current_live_session_epoch.load(Ordering::Acquire),
+        )?;
+        pre_validate(snapshot, &mut scene_document)?;
+        if let Some(prev) = snapshot.scene_document.as_ref() {
+            if scene_document.scene.id.trim().is_empty() && !prev.scene.id.trim().is_empty() {
+                scene_document.scene.id = prev.scene.id.clone();
+            }
+        }
+        scene_document.version = "scene.v2".to_string();
+
+        if let Some(damping) = prepared_damping.as_ref() {
+            damping.validate(state, snapshot)?;
+        }
+        let retired = crate::live_execution_binding::validate_active_scene_mutation(
+            state,
+            snapshot,
+            &scene_document,
+            false,
+        )
+        .await?;
+        let previous_scene = snapshot.scene_document.clone();
+        let metadata_only = previous_scene.as_ref().is_some_and(|before| {
+            fullmag_authoring::scene_execution_input_identity(before)
+                .ok()
+                .zip(fullmag_authoring::scene_execution_input_identity(&scene_document).ok())
+                .is_some_and(|(before, after)| before == after)
+        });
+        let run_locked = snapshot.runtime_status.is_busy
+            || snapshot.runtime_status.code == "paused"
+            || snapshot.run.as_ref().is_some_and(|run| {
+                !matches!(
+                    run.status.as_str(),
+                    "completed"
+                        | "succeeded"
+                        | "failed"
+                        | "cancelled"
+                        | "stopped"
+                        | "closed"
+                        | "waiting_for_compute"
+                        | "waiting_for_solve"
+                )
+            });
+        if !metadata_only && run_locked {
+            return Err(ApiError::conflict_with_code(
+                "accepted_execution_input_locked",
+                "finish or stop the active run before changing geometry, materials, initial state, stages, runtime, or outputs; your buffer remains intact",
+            ));
+        }
+
+        if retired {
+            if let Some(run) = snapshot.run.as_mut() {
+                snapshot.preclaim_cancelled_run_id = Some(run.run_id.clone());
+                run.status = "cancelled".into();
+            }
+            snapshot.session.status = "awaiting_command".into();
+            snapshot.session.finished_at_unix_ms = 0;
+            snapshot.stage_execution = None;
+            snapshot.simulation_preparation = None;
+            if let Some(live) = snapshot.live_state.as_mut() {
+                live.status = "awaiting_command".into();
+            }
+            crate::session::refresh_runtime_status(snapshot);
+        }
+
+        let region_impact = previous_scene
+            .as_ref()
+            .map(|before| {
+                if metadata_only {
+                    fullmag_authoring::RegionRealizationImpact::default()
+                } else {
+                    fullmag_authoring::classify_region_realization_impact(before, &scene_document)
+                }
+            })
+            .unwrap_or(fullmag_authoring::RegionRealizationImpact {
+                topology: true,
+                membership: true,
+                coefficients: true,
+                initial_state: true,
+            });
+        let previous_mesh_signature = previous_scene.as_ref().map(scene_mesh_signature);
+        let next_revision = previous_scene
+            .as_ref()
+            .map(|current_scene| current_scene.revision.saturating_add(1))
+            .unwrap_or_else(|| scene_document.revision.saturating_add(1).max(1));
+        scene_document.revision = next_revision;
+
+        snapshot.builder_adapter =
+            fullmag_authoring::scene_document_to_script_builder(&scene_document).ok();
+        let domain_changed =
+            previous_mesh_signature.as_ref() != Some(&scene_mesh_signature(&scene_document));
+        if snapshot.scene_history.is_empty() {
+            if let Some(previous) = previous_scene.as_ref() {
+                snapshot.record_scene_history(previous.clone());
+            }
+        }
+        snapshot.record_scene_history(scene_document.clone());
+        snapshot.scene_document = Some(scene_document.clone());
+        snapshot.region_realization_revisions =
+            snapshot.region_realization_revisions.advance(region_impact);
+
+        let allow_live_magnetization_rebuild = !metadata_only
+            && region_impact.initial_state
+            && snapshot
+                .live_state
+                .as_ref()
+                .map(|live_state| {
+                    !matches!(
+                        live_state.status.as_str(),
+                        "running" | "materializing_script"
+                    )
+                })
+                .unwrap_or(true);
+        if allow_live_magnetization_rebuild {
+            let _ = rebuild_live_scene_magnetization(snapshot);
+        }
+        if let Some(damping) = prepared_damping {
+            damping.publish(snapshot);
+        } else if domain_changed && previous_scene.is_some() {
+            crate::live_authored_damping::mark_prepared_domain_changed(snapshot, next_revision);
+        }
+        let previous_preview = snapshot.preview.clone();
+        snapshot.preview = build_preview_state(
+            snapshot,
+            &snapshot.display_selection,
+            &snapshot.preview_config,
+        )
+        .or(previous_preview);
+        snapshot.state_version = snapshot.state_version.wrapping_add(1);
+        if domain_changed {
+            snapshot.mesh_revision = snapshot.mesh_revision.wrapping_add(1).max(1);
+            snapshot.mesh_build_revision = snapshot.mesh_build_revision.wrapping_add(1).max(1);
+        }
+
+        let script_outcome = commit_script_state(snapshot, &scene_document);
+        let scope_header = current_live_publisher_scope_header(state, snapshot);
+        let realtime_snapshot = snapshot.clone();
+        let display_revision = snapshot.display_selection.revision;
+        (
+            scene_document,
+            script_outcome,
+            realtime_snapshot,
+            display_revision,
+            scope_header,
+        )
+    };
+    {
+        let _transition = state.current_live_session_transition.lock().await;
+        let current = state.current_live_state.read().await;
+        let snapshot = current
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        ensure_current_live_request_context(
+            snapshot,
+            context,
+            state.current_live_session_epoch.load(Ordering::Acquire),
+        )?;
+        let realtime_state =
+            current_live_realtime_state_from_snapshot(state, &realtime_snapshot, display_revision)
+                .await;
+        let _ =
+            publish_current_live_realtime_batch_changed(state, &realtime_state, false, 0).await;
+    }
+    Ok((scene_document, script_outcome, scope_header))
 }
 
 async fn commit_current_live_scene_document_with_context(

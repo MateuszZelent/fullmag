@@ -318,10 +318,6 @@ mod script_authoring_state {
             "dsl_schema.v1"
         );
         assert_eq!(
-            status_json["capabilities"]["script_authoring"]["dsl_schema_endpoint"],
-            "/v2/platform/dsl-schema"
-        );
-        assert_eq!(
             status_json["capabilities"]["script_authoring"]["scene_history_capacity"],
             SCENE_HISTORY_CAPACITY
         );
@@ -1037,7 +1033,13 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         assert_eq!(r6.status(), StatusCode::CONFLICT);
         assert_eq!(json_body(r6).await["code"], "scene_stale_revision");
 
-        // 7. Active run lock -> 409 `accepted_execution_input_locked` on physical change.
+        // 7. Active run lock -> 409 `accepted_execution_input_locked` BEFORE spawning Python!
+        let side_effect_marker = root.join("must_not_execute_while_run_locked.txt");
+        let marker_script = format!(
+            "from pathlib import Path\nPath({:?}).write_text('ran')\nraise RuntimeError('must not exec')\n",
+            side_effect_marker.display().to_string()
+        );
+        let marker_sha = crate::script::sha256_hex(marker_script.as_bytes());
         {
             let mut guard = state.current_live_state.write().await;
             let snapshot = guard.as_mut().expect("active session");
@@ -1055,11 +1057,11 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                     .header(AUTHORING_PIN_HEADER, pin_token)
                     .body(Body::from(
                         json!({
-                            "source": edited_source,
+                            "source": marker_script,
                             "base_scene_revision": 3,
                             "consent": {
                                 "executed_by_user": true,
-                                "script_sha256": edited_sha,
+                                "script_sha256": marker_sha,
                                 "script_binding_id": binding_b,
                                 "binding_revision": rev_b
                             }
@@ -1075,14 +1077,20 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
             json_body(r7).await["code"],
             "accepted_execution_input_locked"
         );
+        assert!(
+            !side_effect_marker.exists(),
+            "RUN_LOCKED must reject /apply before spawning any Python subprocess"
+        );
 
-        // 8. Unlock run and execute valid Apply -> commits S3 + S2_applied + provenance + deps!
-        {
+        // 8. Unlock run and execute valid Apply -> commits S3 + S2_applied + provenance + deps
+        //    via shared scene-mutation transaction (bumping mesh_revision on domain change)!
+        let mesh_rev_before = {
             let mut guard = state.current_live_state.write().await;
             let snapshot = guard.as_mut().expect("active session");
             snapshot.runtime_status.is_busy = false;
             snapshot.runtime_status.code = "awaiting_command".to_string();
-        }
+            snapshot.mesh_revision
+        };
         let mut ws_rx = state.current_live_realtime_events.subscribe();
         let r8 = app
             .clone()
@@ -1126,12 +1134,16 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         );
         // Verify original user file on disk stayed byte-identical (R4).
         assert_eq!(fs::read_to_string(&file_b).unwrap(), initial_disk);
-        // Verify local imported dependency `local_params.py` was fingerprinted for Task 7 (Integration Risk #1).
+        // Verify local imported dependency `local_params.py` was fingerprinted AND shared scene
+        // transaction invalidated mesh_revision + rebuilt preview!
         {
             let guard = state.current_live_state.read().await;
-            let applied = guard
-                .as_ref()
-                .unwrap()
+            let snapshot = guard.as_ref().unwrap();
+            assert!(
+                snapshot.mesh_revision > mesh_rev_before,
+                "geometry/domain change on /apply must bump mesh_revision via shared scene transaction"
+            );
+            let applied = snapshot
                 .applied_script
                 .as_ref()
                 .expect("S2_applied stored");
@@ -1182,17 +1194,53 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         scene_rev_5.revision = 5;
         scene_rev_5.scene.name = "current_rev_5".to_string();
         scene_rev_5.materials[0].properties.ms = Some(950e3);
+        scene_rev_5.objects[0].transform.translation = [25e-9, 0.0, 0.0];
 
         let historical_source =
             "import fullmag as fm\nraise RuntimeError('MUST NEVER EXEC ON RESTORE')\nstudy = fm.study('historical_rev_4')\n";
         let historical_sha = crate::script::sha256_hex(historical_source.as_bytes());
         let current_source = "import fullmag as fm\nstudy = fm.study('current_rev_5')\n";
 
-        {
+        let historical_trace = vec![fullmag_script_cst::RuntimeCallSite {
+            scope: "base".to_string(),
+            entity_id: Some("study".to_string()),
+            field_path: "name".to_string(),
+            file: "historical.py".to_string(),
+            f_lineno: 3,
+            callee_name: "fm.study".to_string(),
+            line_ordinal: 0,
+            stack_class: fullmag_script_cst::RuntimeStackClass::DirectModule,
+            user_stack: Vec::new(),
+            evaluated_value: Some(json!("historical_rev_4")),
+        }];
+        let mut historical_deps = BTreeMap::new();
+        historical_deps.insert("local_params.py".to_string(), "11".repeat(32));
+        let mut current_deps = BTreeMap::new();
+        current_deps.insert("newer_params.py".to_string(), "22".repeat(32));
+
+        let mesh_rev_before = {
             let mut guard = state.current_live_state.write().await;
             let snapshot = guard.as_mut().expect("active session");
+            let (binding_id, binding_rev) = snapshot.ensure_script_binding_identity(&ws_dir);
             snapshot.record_scene_history(scene_rev_4.clone());
             snapshot.record_scene_history(scene_rev_5.clone());
+            snapshot.record_script_restore_snapshot(crate::types::PairedScriptRestoreSnapshot {
+                scene_revision: 4,
+                script_revision: 2,
+                scene_document: scene_rev_4.clone(),
+                applied_script: AppliedScriptSnapshot {
+                    source: historical_source.to_string(),
+                    source_sha256: historical_sha.clone(),
+                    disk_sha256_at_apply: None,
+                    scene_revision: 4,
+                    bindings: Vec::new(),
+                    runtime_trace: historical_trace.clone(),
+                    unpatched_scene_drift: false,
+                    dependency_fingerprints: historical_deps.clone(),
+                },
+                script_binding_id: binding_id,
+                binding_revision: binding_rev,
+            });
             snapshot.scene_document = Some(scene_rev_5.clone());
             snapshot.script_revision = 3;
             snapshot.applied_script = Some(AppliedScriptSnapshot {
@@ -1203,9 +1251,10 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 bindings: Vec::new(),
                 runtime_trace: Vec::new(),
                 unpatched_scene_drift: false,
-                dependency_fingerprints: BTreeMap::new(),
+                dependency_fingerprints: current_deps,
             });
-        }
+            snapshot.mesh_revision
+        };
 
         let scope_hdr = session_scope_header_for(&state).await;
         let app = build_v2_router().with_state(state.clone());
@@ -1300,16 +1349,48 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
             "accepted_execution_input_locked"
         );
 
-        // 4. Valid atomic restore -> restores BOTH SceneDocument (rev 6) and S2_applied (rev 4),
-        //    emits thin WS invalidation for BOTH SceneDocument and Script!
+        // 3b. Forged / unverified (scene, script) pair NOT in server-owned restore history -> 409!
         {
             let mut guard = state.current_live_state.write().await;
             let snapshot = guard.as_mut().expect("active session");
             snapshot.runtime_status.is_busy = false;
             snapshot.runtime_status.code = "awaiting_command".to_string();
         }
+        let forged_source = "import fullmag as fm\n# forged source never executed\n";
+        let forged_sha = crate::script::sha256_hex(forged_source.as_bytes());
+        let forged_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/restore")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, &scope_hdr)
+                    .body(Body::from(
+                        json!({
+                            "expected_scene_revision": 5,
+                            "expected_script_revision": 3,
+                            "target_scene_revision": 4,
+                            "applied_source": forged_source,
+                            "applied_source_sha256": forged_sha
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forged_resp.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_body(forged_resp).await["code"],
+            "script_restore_history_expired"
+        );
+
+        // 4. Valid atomic restore -> restores verified server-owned (scene, S2_applied, trace, deps)
+        //    through shared scene transaction (bumping mesh_revision) and emits thin WS invalidation!
         let mut ws_rx = state.current_live_realtime_events.subscribe();
         let ok_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -1343,9 +1424,19 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 snapshot.scene_document.as_ref().unwrap().scene.name,
                 "historical_rev_4"
             );
+            assert!(
+                snapshot.mesh_revision > mesh_rev_before,
+                "geometry change during /restore must bump mesh_revision via shared scene transaction"
+            );
+            let restored = snapshot.applied_script.as_ref().unwrap();
+            assert_eq!(restored.source, historical_source);
             assert_eq!(
-                snapshot.applied_script.as_ref().unwrap().source,
-                historical_source
+                restored.runtime_trace, historical_trace,
+                "/restore must preserve verified historical runtime_trace"
+            );
+            assert_eq!(
+                restored.dependency_fingerprints, historical_deps,
+                "/restore must restore verified historical dependency_fingerprints (not superseded rev 5 deps)"
             );
         }
 
@@ -1365,6 +1456,39 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
             }
             other => panic!("expected ResourceBatchChanged, got {other:?}"),
         }
+
+        // 5. After rebinding (binding_revision bumped), pre-rebind restore snapshot is rejected (409)!
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.binding_revision += 1;
+        }
+        let rebound_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/restore")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, &scope_hdr)
+                    .body(Body::from(
+                        json!({
+                            "expected_scene_revision": 6,
+                            "expected_script_revision": 4,
+                            "target_scene_revision": 4,
+                            "applied_source": historical_source,
+                            "applied_source_sha256": historical_sha
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebound_resp.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_body(rebound_resp).await["code"],
+            "script_restore_history_expired"
+        );
 
         let _ = fs::remove_dir_all(&ws_dir);
     }
@@ -1724,6 +1848,24 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         );
         assert!(ws_rx.try_recv().is_err());
 
+        // 2. Re-attach applied_script baseline matching saved disk bytes, then test external drift
+        //    followed by external revert back to `applied_disk_sha` (clears conflict banner!).
+        let saved_text = "MS = 850e3  # saved from editor before apply\n";
+        let saved_sha = crate::script::sha256_hex(saved_text.as_bytes());
+        {
+            let mut guard = state.current_live_state.write().await;
+            guard.as_mut().unwrap().applied_script = Some(AppliedScriptSnapshot {
+                source: saved_text.to_string(),
+                source_sha256: saved_sha.clone(),
+                disk_sha256_at_apply: Some(saved_sha.clone()),
+                scene_revision: 1,
+                bindings: Vec::new(),
+                runtime_trace: Vec::new(),
+                unpatched_scene_drift: false,
+                dependency_fingerprints: BTreeMap::new(),
+            });
+        }
+
         // External edit changes length & bytes -> triggers thin WS `Script` (`disk_changed`).
         fs::write(&file, b"MS = 950e3  # external editor\n").unwrap();
         assert!(disk::poll_active_script_disk_change_once(&state, &mut tracker).await);
@@ -1744,6 +1886,28 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
                 );
             }
             other => panic!("expected ResourceBatchChanged, got {other:?}"),
+        }
+
+        // Reverting external file back to `applied_disk_sha` MUST also emit thin WS `Script`
+        // so the UI clears its external-drift conflict banner!
+        fs::write(&file, saved_text.as_bytes()).unwrap();
+        assert!(
+            disk::poll_active_script_disk_change_once(&state, &mut tracker).await,
+            "reverting drifted file back to applied_disk_sha must emit WS Script invalidation"
+        );
+        let revert_record = ws_rx
+            .try_recv()
+            .expect("drift-cleared WS event emitted on external revert");
+        let revert_event: LiveRealtimeServerEvent =
+            serde_json::from_str(&revert_record.json).unwrap();
+        match revert_event {
+            LiveRealtimeServerEvent::ResourceBatchChanged { payload, .. } => {
+                assert!(payload.changes.iter().any(|c| {
+                    matches!(c.resource, RealtimeResourceName::Script)
+                        && c.resource_id.as_deref() == Some("disk_changed")
+                }));
+            }
+            other => panic!("expected ResourceBatchChanged on revert, got {other:?}"),
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -1851,6 +2015,75 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
             entries.get(&history_key).map(Vec::as_slice),
             Some(working_v1.as_slice()),
             "previous working source must be archived at {history_key}"
+        );
+
+        // 4. Legacy archive whose primary `source` lives at `project/source/script.py` (no
+        //    separate `project/source.py` or opaque copy yet): updating `applied_source` MUST
+        //    preserve `project/source/script.py` verbatim in `opaque_documents` while writing
+        //    the editable `S2_applied` buffer to `project/source.py`!
+        let legacy_project_id = fullmag_application::ProjectId::new();
+        let mut legacy_envelope = fullmag_application::ProjectEnvelope::blank(
+            legacy_project_id.clone(),
+            "legacy_script_archive_test",
+        )
+        .unwrap();
+        legacy_envelope.source = Some(
+            fullmag_application::OpaqueDocument::new(
+                "project/source/script.py".to_string(),
+                immutable_archive_script.to_vec(),
+            )
+            .unwrap(),
+        );
+        let legacy_zip = fullmag_application::FileProjectRepository::new()
+            .encode_archive(&legacy_envelope)
+            .expect("encode legacy fms");
+        let legacy_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/persistence/projects/authoring")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "display_name": "legacy_script_archive_test.fms",
+                            "archive_base64": STANDARD.encode(&legacy_zip),
+                            "expected_project_id": legacy_project_id.as_str(),
+                            "expected_revision": 0,
+                            "scene_document": scene_map,
+                            "applied_source": working_v2,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_resp.status(), StatusCode::OK);
+        let legacy_body = json_body(legacy_resp).await;
+        let legacy_updated_zip = STANDARD
+            .decode(legacy_body["archive_base64"].as_str().unwrap())
+            .expect("decode updated legacy archive");
+        let mut legacy_archive =
+            zip::ZipArchive::new(std::io::Cursor::new(legacy_updated_zip)).unwrap();
+        let mut legacy_entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for idx in 0..legacy_archive.len() {
+            let mut file = legacy_archive.by_index(idx).unwrap();
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).unwrap();
+            legacy_entries.insert(file.name().to_string(), buf);
+        }
+        assert_eq!(
+            legacy_entries
+                .get("project/source/script.py")
+                .map(Vec::as_slice),
+            Some(immutable_archive_script.as_slice()),
+            "legacy project/source/script.py must be preserved verbatim when moving editable S2_applied to project/source.py"
+        );
+        assert_eq!(
+            legacy_entries.get("project/source.py").map(Vec::as_slice),
+            Some(working_v2.as_bytes()),
+            "editable S2_applied must be persisted at project/source.py"
         );
 
         // 4. Review #198 Important #2: runtime-free `authoring_update` WITHOUT `applied_source`
@@ -2289,5 +2522,1302 @@ body.alpha = 0.01
         );
 
         let _ = fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn patch_commit_persists_s2_applied_r1_without_bumping_scene_revision_tracks_unpatched_drift_and_unblocks_compute() {
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let root = unique_temp_dir("fullmag-patch-commit");
+        let user_dir = root.join("user");
+        let ws_dir = root.join("workspace");
+        let store_root = root.join("submit_store");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        let script_file = user_dir.join("patch_commit_study.py");
+        let source_v1 = r#"import fullmag as fm
+
+# keep-comment-across-r1-commit
+study = fm.study("patch_commit_study")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name="body")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.01
+body.m = fm.texture.uniform(1, 0, 0)
+study.stages.add_relax(max_steps=10, dt=1e-13)
+"#;
+        fs::write(&script_file, source_v1).unwrap();
+
+        let store = fullmag_session::SessionStore::open(&store_root).expect("open store");
+        let profile = fullmag_application::legacy_live_execution_profile();
+        let cat = store.read_execution_profile_catalog().unwrap();
+        let _ = store.publish_execution_profile(cat.revision, "test-patch-commit", profile.clone());
+
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("uniquely owned");
+            state_mut.repo_root = crate::script::repo_root();
+            state_mut.current_workspace_root = ws_dir.clone();
+            state_mut.submit_store_root = Some(store_root.clone());
+        }
+
+        // Lower v1 and install S2_applied + scene rev 1 + scene rev 2 (Ms=925e3) in session state.
+        let exported_v1 = crate::script::export_scene_document_from_source_snapshot(
+            &state.repo_root,
+            &ws_dir,
+            &script_file,
+            source_v1.as_bytes(),
+        )
+        .expect("export v1 scene");
+        let mut scene_v1 = exported_v1.scene_document;
+        let trace_v1 = exported_v1.runtime_trace;
+        scene_v1.revision = 1;
+        scene_v1.study.execution_profile = Some(profile.clone());
+        scene_v1.study.execution_layers = vec![fullmag_ir::ExecutionRequestLayerIR {
+            origin: fullmag_ir::ExecutionFieldOriginIR {
+                kind: fullmag_ir::ExecutionOriginKindIR::Study,
+                location: "test.patch_commit".to_string(),
+            },
+            request: fullmag_ir::ExecutionRequestPatchIR {
+                backend: fullmag_ir::FieldPatch::Value(fullmag_ir::BackendTarget::Fdm),
+                device: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionDevice::Cpu),
+                precision: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionPrecision::Double),
+                mode: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionMode::Strict),
+                resources: fullmag_ir::FieldPatch::Absent,
+            },
+        }];
+
+        let mut scene_v2_val = serde_json::to_value(&scene_v1).unwrap();
+        scene_v2_val["materials"][0]["properties"]["Ms"] = json!(925e3);
+        let mut scene_v2: SceneDocument = serde_json::from_value(scene_v2_val).unwrap();
+        scene_v2.revision = 2;
+
+        let schema = cached_enriched_dsl_schema().unwrap();
+        let bindings_v1 = join_provenance_for_file(
+            source_v1,
+            Some(&script_file.display().to_string()),
+            &schema.schema,
+            &trace_v1,
+        );
+        let v1_sha = crate::script::sha256_hex(source_v1.as_bytes());
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("active session");
+            snapshot.session.script_path = script_file.display().to_string();
+            snapshot.scene_history.clear();
+            snapshot.record_scene_history(scene_v1.clone());
+            snapshot.record_scene_history(scene_v2.clone());
+            snapshot.scene_document = Some(scene_v2.clone());
+            snapshot.script_revision = 1;
+            snapshot.run = None;
+            snapshot.runtime_status.is_busy = false;
+            snapshot.runtime_status.code = "idle".to_string();
+            snapshot.applied_script = Some(AppliedScriptSnapshot {
+                source: source_v1.to_string(),
+                source_sha256: v1_sha.clone(),
+                disk_sha256_at_apply: Some(v1_sha.clone()),
+                scene_revision: 1,
+                bindings: bindings_v1,
+                runtime_trace: trace_v1,
+                unpatched_scene_drift: false,
+                dependency_fingerprints: BTreeMap::new(),
+            });
+            snapshot.ensure_script_binding_identity(&ws_dir);
+        }
+
+        let app = build_v2_router().with_state(state.clone());
+        let scope_hdr = session_scope_header_for(&state).await;
+
+        // 1. Missing x-fullmag-session-scope with commit=true -> 400 missing_session_scope.
+        let no_scope = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "source": source_v1,
+                            "mode": "preview",
+                            "target_scene_revision": 2,
+                            "commit": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_scope.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(no_scope).await["code"], "missing_session_scope");
+
+        // 2. RUN_LOCKED rejects commit=true with 409 accepted_execution_input_locked.
+        {
+            let mut guard = state.current_live_state.write().await;
+            guard.as_mut().unwrap().runtime_status.is_busy = true;
+        }
+        let locked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope_hdr.as_str())
+                    .body(Body::from(
+                        json!({
+                            "source": source_v1,
+                            "mode": "preview",
+                            "target_scene_revision": 2,
+                            "commit": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_body(locked).await["code"],
+            "accepted_execution_input_locked"
+        );
+        {
+            let mut guard = state.current_live_state.write().await;
+            guard.as_mut().unwrap().runtime_status.is_busy = false;
+        }
+
+        // 3. Stale source or stale target_scene_revision -> 409.
+        let stale_src = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope_hdr.as_str())
+                    .body(Body::from(
+                        json!({
+                            "source": format!("{source_v1}\n# stale\n"),
+                            "mode": "preview",
+                            "target_scene_revision": 2,
+                            "commit": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_src.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_body(stale_src).await["code"],
+            "script_patch_source_stale"
+        );
+
+        let stale_rev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope_hdr.as_str())
+                    .body(Body::from(
+                        json!({
+                            "source": source_v1,
+                            "mode": "preview",
+                            "target_scene_revision": 1,
+                            "commit": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_rev.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(stale_rev).await["code"], "scene_stale_revision");
+
+        // 3b. Bypass regression guards for commit=true:
+        //     - omitted target_scene_revision -> 400 script_patch_commit_requires_target_scene_revision
+        //     - non-empty ops -> 400 script_patch_commit_requires_scene_diff
+        //     - non-empty proposed_target_paths -> 400 script_patch_commit_requires_scene_diff
+        //     - mismatched base_scene_revision -> 409 scene_stale_revision
+        let missing_target_rev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope_hdr.as_str())
+                    .body(Body::from(
+                        json!({
+                            "source": source_v1,
+                            "mode": "preview",
+                            "commit": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_target_rev.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_body(missing_target_rev).await["code"],
+            "script_patch_commit_requires_target_scene_revision"
+        );
+
+        let with_ops = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope_hdr.as_str())
+                    .body(Body::from(
+                        json!({
+                            "source": source_v1,
+                            "mode": "preview",
+                            "target_scene_revision": 2,
+                            "commit": true,
+                            "ops": [
+                                {
+                                    "op": "update_value",
+                                    "scope": "object",
+                                    "entity_id": "body",
+                                    "field_path": "Ms",
+                                    "value": 925e3
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_ops.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_body(with_ops).await["code"],
+            "script_patch_commit_requires_scene_diff"
+        );
+
+        let with_paths = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope_hdr.as_str())
+                    .body(Body::from(
+                        json!({
+                            "source": source_v1,
+                            "mode": "preview",
+                            "target_scene_revision": 2,
+                            "commit": true,
+                            "proposed_target_paths": [
+                                {
+                                    "scope": "object",
+                                    "entity_id": "body",
+                                    "field_path": "Ms",
+                                    "value": 925e3
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_paths.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_body(with_paths).await["code"],
+            "script_patch_commit_requires_scene_diff"
+        );
+
+        let forged_base_rev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope_hdr.as_str())
+                    .body(Body::from(
+                        json!({
+                            "source": source_v1,
+                            "mode": "preview",
+                            "base_scene_revision": 2,
+                            "target_scene_revision": 2,
+                            "commit": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forged_base_rev.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_body(forged_base_rev).await["code"],
+            "scene_stale_revision"
+        );
+
+        // Confirm none of the rejected commit bypass attempts mutated S2_applied or script_revision.
+        {
+            let guard = state.current_live_state.read().await;
+            let snapshot = guard.as_ref().unwrap();
+            assert_eq!(snapshot.script_revision, 1);
+            let applied = snapshot.applied_script.as_ref().unwrap();
+            assert_eq!(applied.scene_revision, 1);
+            assert_eq!(applied.source_sha256, v1_sha);
+            assert!(!applied.unpatched_scene_drift);
+        }
+
+        // 4. Clean commit=true persists S2_applied at target_scene_revision=2 WITHOUT
+        //    bumping scene_document.revision, bumps script_revision +1, emits thin WS Script,
+        //    and unblocks Option 1A S2_applied Compute!
+        let mut ws_rx = state.current_live_realtime_events.subscribe();
+        let committed_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope_hdr.as_str())
+                    .body(Body::from(
+                        json!({
+                            "source": source_v1,
+                            "mode": "preview",
+                            "target_scene_revision": 2,
+                            "commit": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(committed_resp.status(), StatusCode::OK);
+        let committed_json = json_body(committed_resp).await;
+        assert_eq!(committed_json["committed"], true);
+        assert_eq!(committed_json["unpatched_scene_drift"], false);
+        assert_eq!(committed_json["script_revision"], 2);
+        assert_eq!(committed_json["target_scene_revision"], 2);
+        let committed_sha = committed_json["source_sha256"]
+            .as_str()
+            .expect("source_sha256")
+            .to_string();
+        assert_eq!(
+            committed_json["patched_source_sha256"].as_str(),
+            Some(committed_sha.as_str())
+        );
+        assert_ne!(committed_sha, v1_sha);
+
+        // Verify WS thin Script invalidation emitted without script body.
+        let ws_record = ws_rx.try_recv().expect("WS Script invalidation expected");
+        assert!(!ws_record.json.contains("patch_commit_study"));
+        let ws_event: LiveRealtimeServerEvent =
+            serde_json::from_str(&ws_record.json).expect("valid realtime WS event");
+        match ws_event {
+            LiveRealtimeServerEvent::ResourceBatchChanged { payload, .. } => {
+                assert!(
+                    payload
+                        .changes
+                        .iter()
+                        .any(|c| matches!(c.resource, RealtimeResourceName::Script) && c.revision == 2),
+                    "expected thin Script invalidation rev=2, got {:?}",
+                    payload.changes
+                );
+            }
+            other => panic!("unexpected WS event: {other:?}"),
+        }
+
+        // Verify server state: scene_document.revision stayed 2, applied_script updated.
+        {
+            let guard = state.current_live_state.read().await;
+            let snapshot = guard.as_ref().unwrap();
+            assert_eq!(snapshot.scene_document.as_ref().unwrap().revision, 2);
+            assert_eq!(snapshot.script_revision, 2);
+            let applied = snapshot.applied_script.as_ref().unwrap();
+            assert_eq!(applied.scene_revision, 2);
+            assert_eq!(applied.source_sha256, committed_sha);
+            assert!(!applied.unpatched_scene_drift);
+            assert!(applied.source.contains("# keep-comment-across-r1-commit"));
+            assert!(applied.source.contains("925"));
+            assert!(
+                snapshot
+                    .script_restore_history
+                    .iter()
+                    .any(|entry| {
+                        entry.applied_script.source_sha256 == committed_sha
+                            && entry.scene_revision == 2
+                    }),
+                "PairedScriptRestoreSnapshot must record committed surgical patch"
+            );
+        }
+
+        // Verify GET /model/script returns the committed patched S2_applied bytes.
+        let get_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/sessions/current/model/script")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_after.status(), StatusCode::OK);
+        let get_after_json = json_body(get_after).await;
+        assert_eq!(get_after_json["source_sha256"], committed_sha);
+        assert_eq!(get_after_json["scene_revision"], 2);
+        assert_eq!(get_after_json["unpatched_scene_drift"], false);
+
+        // Verify Option 1A S2_applied Compute SUCCEEDS cleanly after committed patch!
+        let ctx = crate::capture_current_live_request_context(&state)
+            .await
+            .expect("capture context");
+        let solve_req: crate::schemas::commands::StructuredCommandRequest =
+            serde_json::from_value(json!({ "kind": "solve" })).unwrap();
+        let solve_cmd = crate::router_v2::handlers::simulation::commands::command_from_structured(
+            solve_req,
+            "cmd-after-patch-commit".to_string(),
+            1,
+        );
+        let (accepted, _) = crate::live_accepted_execution::submit_live_command_with_transition(
+            &state,
+            &solve_cmd,
+            &ctx,
+            Some("idem-after-patch-commit".to_string()),
+            None,
+        )
+        .await
+        .expect("Compute after committed surgical patch must NOT fail with 409")
+        .expect("accepted execution returned");
+        let intent = store
+            .read_run_intent(&accepted.run_id)
+            .unwrap()
+            .expect("committed RunIntent");
+        assert_eq!(
+            intent.specification["parameters"]["live_workspace"]["applied_script_source_sha256"],
+            committed_sha
+        );
+        let cat_ref = intent.study_catalog_object_ref.as_deref().unwrap();
+        let cat_bytes = store.cas().get(cat_ref).unwrap().unwrap();
+        let catalog: fullmag_plan::StudyProblemCatalog =
+            serde_json::from_slice(&cat_bytes).unwrap();
+        let problem = catalog.entries()[0].problem();
+        assert_eq!(
+            problem.problem_meta.source_hash.as_deref(),
+            Some(committed_sha.as_str())
+        );
+        assert!(
+            problem
+                .materials
+                .iter()
+                .any(|mat| (mat.saturation_magnetisation - 925e3).abs() < 1e-3),
+            "Compute must execute committed S2_applied with Ms=925e3"
+        );
+
+        // 5. Unpatchable diff with commit=true marks unpatched_scene_drift=true on S2_applied
+        //    and bumps script_revision without mutating scene_document.revision.
+        let mut scene_v3_val = serde_json::to_value(&scene_v2).unwrap();
+        scene_v3_val["objects"][0]["geometry"]["geometry_kind"] = json!("Sphere");
+        let mut scene_v3: SceneDocument = serde_json::from_value(scene_v3_val).unwrap();
+        scene_v3.revision = 3;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.run = None;
+            snapshot.runtime_status.is_busy = false;
+            snapshot.runtime_status.code = "idle".to_string();
+            snapshot.record_scene_history(scene_v3.clone());
+            snapshot.scene_document = Some(scene_v3);
+        }
+        let unpatchable_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope_hdr.as_str())
+                    .body(Body::from(
+                        json!({
+                            "mode": "preview",
+                            "target_scene_revision": 3,
+                            "commit": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unpatchable_resp.status(), StatusCode::OK);
+        let unpatchable_json = json_body(unpatchable_resp).await;
+        assert_eq!(unpatchable_json["committed"], false);
+        assert_eq!(unpatchable_json["unpatched_scene_drift"], true);
+        assert_eq!(unpatchable_json["script_revision"], 3);
+        {
+            let guard = state.current_live_state.read().await;
+            let snapshot = guard.as_ref().unwrap();
+            assert_eq!(snapshot.scene_document.as_ref().unwrap().revision, 3);
+            let applied = snapshot.applied_script.as_ref().unwrap();
+            assert!(applied.unpatched_scene_drift);
+            assert_eq!(applied.scene_revision, 2);
+            assert_eq!(applied.source_sha256, committed_sha);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn get_script_returns_disk_source_and_disk_sha256_on_external_disk_drift() {
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let root = unique_temp_dir("fullmag-get-script-disk-source");
+        let user_dir = root.join("user");
+        let ws_dir = root.join("workspace");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        let script_file = user_dir.join("external_drift.py");
+        let applied_text = "import fullmag as fm\nstudy = fm.study(\"applied_v1\")\n";
+        let applied_sha = crate::script::sha256_hex(applied_text.as_bytes());
+        fs::write(&script_file, applied_text).unwrap();
+
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("uniquely owned");
+            state_mut.current_workspace_root = ws_dir.clone();
+        }
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.session.script_path = script_file.display().to_string();
+            snapshot.script_revision = 1;
+            snapshot.applied_script = Some(AppliedScriptSnapshot {
+                source: applied_text.to_string(),
+                source_sha256: applied_sha.clone(),
+                disk_sha256_at_apply: Some(applied_sha.clone()),
+                scene_revision: 1,
+                bindings: Vec::new(),
+                runtime_trace: Vec::new(),
+                unpatched_scene_drift: false,
+                dependency_fingerprints: BTreeMap::new(),
+            });
+            snapshot.ensure_script_binding_identity(&ws_dir);
+        }
+
+        let app = build_v2_router().with_state(state.clone());
+
+        // 1. Before external edit: disk_drift=false, disk_source omitted/null.
+        let clean_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/sessions/current/model/script")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clean_resp.status(), StatusCode::OK);
+        let clean_json = json_body(clean_resp).await;
+        assert_eq!(clean_json["disk_drift"], false);
+        assert_eq!(clean_json["disk_sha256"], applied_sha);
+        assert!(clean_json.get("disk_source").is_none());
+
+        // 2. External editor modifies disk file: GET /model/script preserves S2_applied in `source`
+        //    and returns real disk text + hash in `disk_source` & `disk_sha256`!
+        let external_text = "import fullmag as fm\n# edited in VS Code\nstudy = fm.study(\"disk_v2\")\n";
+        let external_sha = crate::script::sha256_hex(external_text.as_bytes());
+        fs::write(&script_file, external_text).unwrap();
+
+        let drift_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/sessions/current/model/script")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(drift_resp.status(), StatusCode::OK);
+        let drift_json = json_body(drift_resp).await;
+        assert_eq!(drift_json["source"], applied_text);
+        assert_eq!(drift_json["source_sha256"], applied_sha);
+        assert_eq!(drift_json["disk_drift"], true);
+        assert_eq!(drift_json["disk_sha256"], external_sha);
+        assert_eq!(drift_json["disk_source"], external_text);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn get_script_non_empty_scratch_render_failure_fails_closed_and_export_copies_never_collide() {
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let root = unique_temp_dir("fullmag-scratch-fail-closed");
+        let ws_dir = root.join("workspace");
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        // 1. Export copy paths for two different `model.py` scripts MUST NOT collide.
+        let path_a = dir_a.join("model.py");
+        let path_b = dir_b.join("model.py");
+        fs::write(&path_a, "import fullmag as fm\n# script A\n").unwrap();
+        fs::write(&path_b, "import fullmag as fm\n# script B\n").unwrap();
+        let copy_a = crate::script::managed_export_copy_path(&ws_dir, &path_a);
+        let copy_b = crate::script::managed_export_copy_path(&ws_dir, &path_b);
+        assert_ne!(
+            copy_a, copy_b,
+            "managed export copies for A/model.py and B/model.py must be keyed by binding identity"
+        );
+
+        // 2. Non-empty scratch scene whose canonical render fails MUST fail closed (422),
+        //    NEVER silently stamp an empty starter template as S2_applied!
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("uniquely owned");
+            state_mut.repo_root = crate::script::repo_root();
+            state_mut.current_workspace_root = ws_dir.clone();
+        }
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.session.script_path = String::new();
+            snapshot.applied_script = None;
+            let mut scene = crate::router_v2::tests::sample_scene_document();
+            assert!(!scene.objects.is_empty());
+            scene.objects[0].geometry.geometry_kind = "__unrenderable_geometry__".to_string();
+            snapshot.scene_document = Some(scene);
+        }
+
+        let app = build_v2_router().with_state(state.clone());
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/sessions/current/model/script")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json_body(resp).await["code"], "script_render_failed");
+        {
+            let guard = state.current_live_state.read().await;
+            assert!(
+                guard.as_ref().unwrap().applied_script.is_none(),
+                "failed scratch render must never stamp an empty template into S2_applied"
+            );
+        }
+
+        // 3. Initial read of a `user_file` returns exact original user bytes even if a managed
+        //    export copy already exists in workspace/exports/.
+        fs::create_dir_all(copy_a.parent().unwrap()).unwrap();
+        fs::write(&copy_a, "# stale canonical copy that must not override user_file\n").unwrap();
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.session.script_path = path_a.display().to_string();
+            snapshot.applied_script = None;
+        }
+        let user_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/sessions/current/model/script")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(user_resp.status(), StatusCode::OK);
+        let user_json = json_body(user_resp).await;
+        assert_eq!(user_json["source"], "import fullmag as fm\n# script A\n");
+        assert_eq!(user_json["origin"], "user_file");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn patch_object_insert_fails_closed_on_unemitted_non_default_fields() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let base_scene = crate::router_v2::tests::sample_scene_document();
+        let mut target_scene = base_scene.clone();
+        target_scene.revision = base_scene.revision + 1;
+
+        let mut added = base_scene.objects[0].clone();
+        added.id = "rich_added_layer".to_string();
+        added.name = "rich_added_layer".to_string();
+        added.transform.translation = [15e-9, 0.0, 0.0];
+        added.magnetization_ref = Some("vortex_init".to_string());
+        added.physics_stack = vec![fullmag_authoring::ScriptBuilderMagneticInteractionEntry {
+            kind: fullmag_authoring::ScriptBuilderMagneticInteractionKind::InterfacialDmi,
+            enabled: true,
+            params: None,
+        }];
+        target_scene.objects.push(added);
+
+        let base_source = "import fullmag as fm\nstudy = fm.study('insert_completeness')\nfilm = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name='film')\nfilm.Ms = 800e3\n";
+        let base_sha = crate::script::sha256_hex(base_source.as_bytes());
+        let base_rev = base_scene.revision;
+        let target_rev = target_scene.revision;
+
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.record_scene_history(base_scene.clone());
+            snapshot.record_scene_history(target_scene.clone());
+            snapshot.scene_document = Some(target_scene.clone());
+            snapshot.script_revision = 1;
+            snapshot.applied_script = Some(AppliedScriptSnapshot {
+                source: base_source.to_string(),
+                source_sha256: base_sha.clone(),
+                disk_sha256_at_apply: None,
+                scene_revision: base_rev,
+                bindings: Vec::new(),
+                runtime_trace: Vec::new(),
+                unpatched_scene_drift: false,
+                dependency_fingerprints: BTreeMap::new(),
+            });
+        }
+
+        let app = build_v2_router().with_state(state.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/patch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "base_scene_revision": base_rev,
+                            "target_scene_revision": target_rev,
+                            "source": base_source,
+                            "source_sha256": base_sha,
+                            "mode": "preview",
+                            "ops": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        let unpatchable = body["result"]["unpatchable"]
+            .as_array()
+            .expect("result.unpatchable array");
+        let fields: Vec<&str> = unpatchable
+            .iter()
+            .filter_map(|item| item["field_path"].as_str())
+            .collect();
+        assert!(
+            fields.contains(&"transform"),
+            "non-default transform must fail closed: {fields:?}"
+        );
+        assert!(
+            fields.contains(&"magnetization_ref"),
+            "magnetization_ref must fail closed: {fields:?}"
+        );
+        assert!(
+            fields.contains(&"physics_stack"),
+            "physics_stack must fail closed: {fields:?}"
+        );
+        let edits = body["result"]["edits"]
+            .as_array()
+            .expect("result.edits array");
+        assert!(
+            edits.is_empty(),
+            "must NOT emit partial InsertEntity that silently drops unemitted object fields: {edits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_serializes_concurrent_writes_and_rejects_symlink_via_dirfd() {
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let root = unique_temp_dir("fullmag-save-concurrency");
+        let user_dir = root.join("user");
+        let ws_dir = root.join("workspace");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        let target_file = user_dir.join("concurrent.py");
+        let initial_bytes = "import fullmag as fm\nMS = 800e3\n";
+        let initial_sha = crate::script::sha256_hex(initial_bytes.as_bytes());
+        fs::write(&target_file, initial_bytes).unwrap();
+
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("uniquely owned");
+            state_mut.current_workspace_root = ws_dir.clone();
+        }
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.session.script_path = target_file.display().to_string();
+            snapshot.ensure_script_binding_identity(&ws_dir);
+        }
+
+        let app = build_v2_router().with_state(state.clone());
+        let req_a = Request::builder()
+            .method(Method::POST)
+            .uri("/v2/sessions/current/model/script/save")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "source": "import fullmag as fm\nMS = 810e3\n",
+                    "target": "session_script",
+                    "expected_disk_sha256": initial_sha
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let req_b = Request::builder()
+            .method(Method::POST)
+            .uri("/v2/sessions/current/model/script/save")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "source": "import fullmag as fm\nMS = 820e3\n",
+                    "target": "session_script",
+                    "expected_disk_sha256": initial_sha
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let (resp_a, resp_b) = tokio::join!(app.clone().oneshot(req_a), app.clone().oneshot(req_b));
+        let mut statuses = vec![resp_a.unwrap().status(), resp_b.unwrap().status()];
+        statuses.sort_by_key(|s| s.as_u16());
+        assert_eq!(
+            statuses,
+            vec![StatusCode::OK, StatusCode::CONFLICT],
+            "concurrent /save with identical expected_disk_sha256 must serialize so exactly one succeeds and the second sees 409 conflict"
+        );
+
+        #[cfg(unix)]
+        {
+            let real_outside = root.join("outside_secret.py");
+            fs::write(&real_outside, "SECRET = 1\n").unwrap();
+            let symlink_file = user_dir.join("sym_target.py");
+            std::os::unix::fs::symlink(&real_outside, &symlink_file).unwrap();
+            {
+                let mut guard = state.current_live_state.write().await;
+                let snapshot = guard.as_mut().unwrap();
+                snapshot.session.script_path = symlink_file.display().to_string();
+                snapshot.ensure_script_binding_identity(&ws_dir);
+            }
+            let sym_resp = app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v2/sessions/current/model/script/save")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "source": "OVERWRITTEN = 1\n",
+                                "target": "session_script"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sym_resp.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                json_body(sym_resp).await["code"],
+                "script_path_read_only_in_container"
+            );
+            assert_eq!(fs::read_to_string(&real_outside).unwrap(), "SECRET = 1\n");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn bind_endpoint_rebinds_active_session_from_opaque_workspace_item_id_without_executing_python() {
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let root = unique_temp_dir("fullmag-bind-endpoint");
+        let ws_dir = root.join("workspace");
+        let user_dir = root.join("user_scripts");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&user_dir).unwrap();
+
+        let db_path = root.join("workspace.db");
+        let (ws_db, _) = fullmag_workspace::Workspace::open(&db_path).expect("open temp workspace.db");
+        let script_file = user_dir.join("bound_from_dialog.py");
+        let script_bytes = "import fullmag as fm\nraise RuntimeError('MUST NEVER EXEC ON BIND')\n";
+        let script_sha = crate::script::sha256_hex(script_bytes.as_bytes());
+        fs::write(&script_file, script_bytes).unwrap();
+        let script_receipt = ws_db
+            .record(&fullmag_workspace::RecordEvent::new(
+                fullmag_workspace::ItemKind::Script,
+                &script_file,
+                fullmag_workspace::EventKind::Save,
+                fullmag_workspace::Actor::Desktop,
+            ))
+            .expect("record script item");
+
+        let proj_file = user_dir.join("not_a_script.fms");
+        fs::write(&proj_file, b"zipbytes").unwrap();
+        let proj_receipt = ws_db
+            .record(&fullmag_workspace::RecordEvent::new(
+                fullmag_workspace::ItemKind::Project,
+                &proj_file,
+                fullmag_workspace::EventKind::Save,
+                fullmag_workspace::Actor::Desktop,
+            ))
+            .expect("record project item");
+        drop(ws_db);
+
+        let pin_token = "desktop-bind-pin-99";
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("uniquely owned");
+            state_mut.repo_root = root.join("nonexistent-repo-root");
+            state_mut.current_workspace_root = ws_dir.clone();
+            state_mut.local_compute_operator_token = Some(Arc::<str>::from(pin_token));
+            state_mut.workspace_db_path_override = Some(db_path.clone());
+        }
+
+        let (orig_binding_id, orig_binding_rev) = {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.session.script_path = String::new();
+            snapshot.script_revision = 1;
+            snapshot.ensure_script_binding_identity(&ws_dir)
+        };
+
+        let scope_hdr = session_scope_header_for(&state).await;
+        let app = build_v2_router().with_state(state.clone());
+
+        // 1. Missing session scope -> 400.
+        let r_no_scope = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/bind")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(AUTHORING_PIN_HEADER, pin_token)
+                    .body(Body::from(
+                        json!({ "workspace_item_id": script_receipt.item_id.to_string() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_no_scope.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Missing desktop authoring pin -> 403.
+        let r_no_pin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/bind")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, &scope_hdr)
+                    .body(Body::from(
+                        json!({ "workspace_item_id": script_receipt.item_id.to_string() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_no_pin.status(), StatusCode::FORBIDDEN);
+
+        // 3. Path-like string rejected (R2) -> 400.
+        let r_path = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/bind")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, &scope_hdr)
+                    .header(AUTHORING_PIN_HEADER, pin_token)
+                    .body(Body::from(
+                        json!({ "workspace_item_id": script_file.display().to_string() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_path.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(r_path).await["code"], "script_bind_invalid_item_id");
+
+        // 4. Non-script workspace item -> 400.
+        let r_non_script = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/bind")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, &scope_hdr)
+                    .header(AUTHORING_PIN_HEADER, pin_token)
+                    .body(Body::from(
+                        json!({ "workspace_item_id": proj_receipt.item_id.to_string() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_non_script.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_body(r_non_script).await["code"],
+            "script_bind_invalid_item_kind"
+        );
+
+        // 5. Unknown workspace item -> 404.
+        let r_missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/bind")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, &scope_hdr)
+                    .header(AUTHORING_PIN_HEADER, pin_token)
+                    .body(Body::from(json!({ "workspace_item_id": "999999" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), StatusCode::NOT_FOUND);
+
+        // 5b. Blocked under RUN_LOCKED -> 409 accepted_execution_input_locked!
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.runtime_status.is_busy = true;
+            snapshot.runtime_status.code = "running".to_string();
+        }
+        let r_locked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/bind")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, &scope_hdr)
+                    .header(AUTHORING_PIN_HEADER, pin_token)
+                    .body(Body::from(
+                        json!({ "workspace_item_id": script_receipt.item_id.to_string() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_locked.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_body(r_locked).await["code"],
+            "accepted_execution_input_locked"
+        );
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.runtime_status.is_busy = false;
+            snapshot.runtime_status.code = "awaiting_command".to_string();
+        }
+
+        // 6. Valid opaque workspace script item -> 200 OK, rebinds session, bumps revisions, emits thin WS!
+        let mut ws_rx = state.current_live_realtime_events.subscribe();
+        let r_ok = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/bind")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, &scope_hdr)
+                    .header(AUTHORING_PIN_HEADER, pin_token)
+                    .body(Body::from(
+                        json!({ "workspace_item_id": script_receipt.item_id.to_string() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let ok_json = json_body(r_ok).await;
+        assert_ne!(ok_json["script_binding_id"].as_str(), Some(orig_binding_id.as_str()));
+        assert!(ok_json["binding_revision"].as_u64().unwrap() > orig_binding_rev);
+        assert_eq!(ok_json["script_revision"], 2);
+        assert_eq!(ok_json["disk_sha256"], script_sha);
+
+        {
+            let guard = state.current_live_state.read().await;
+            let snapshot = guard.as_ref().unwrap();
+            assert_eq!(
+                PathBuf::from(&snapshot.session.script_path),
+                fs::canonicalize(&script_file).unwrap()
+            );
+        }
+
+        let ws_record = ws_rx.try_recv().expect("thin WS Script invalidation emitted on /bind");
+        assert!(!ws_record.json.contains("MUST NEVER EXEC ON BIND"));
+        assert!(!ws_record.json.contains("bound_from_dialog.py"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn save_lf_buffer_into_crlf_file_clears_unsaved_to_disk_on_save_and_get() {
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let root = unique_temp_dir("fullmag-save-lf-crlf");
+        let user_dir = root.join("user");
+        let ws_dir = root.join("workspace");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        let script_file = user_dir.join("crlf_study.py");
+        let initial_crlf = "import fullmag as fm\r\nMS = 800e3\r\n";
+        let initial_disk_sha = crate::script::sha256_hex(initial_crlf.as_bytes());
+        fs::write(&script_file, initial_crlf).unwrap();
+
+        // S2_applied holds LF bytes after surgical patch / editor apply, while disk uses CRLF.
+        let applied_lf = "import fullmag as fm\nMS = 900e3\n";
+        let applied_lf_sha = crate::script::sha256_hex(applied_lf.as_bytes());
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("uniquely owned");
+            state_mut.current_workspace_root = ws_dir.clone();
+        }
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.session.script_path = script_file.display().to_string();
+            snapshot.script_revision = 1;
+            snapshot.applied_script = Some(AppliedScriptSnapshot {
+                source: applied_lf.to_string(),
+                source_sha256: applied_lf_sha.clone(),
+                disk_sha256_at_apply: Some(initial_disk_sha.clone()),
+                scene_revision: 1,
+                bindings: Vec::new(),
+                runtime_trace: Vec::new(),
+                unpatched_scene_drift: false,
+                dependency_fingerprints: BTreeMap::new(),
+            });
+            snapshot.ensure_script_binding_identity(&ws_dir);
+        }
+
+        let app = build_v2_router().with_state(state.clone());
+        let save_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/save")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "source": applied_lf,
+                            "target": "session_script",
+                            "expected_disk_sha256": initial_disk_sha
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        let save_json = json_body(save_resp).await;
+        // File on disk preserves CRLF bytes, yet unsaved_to_disk MUST clear to false!
+        assert_eq!(
+            fs::read(&script_file).unwrap(),
+            b"import fullmag as fm\r\nMS = 900e3\r\n"
+        );
+        assert_eq!(save_json["unsaved_to_disk"], false);
+
+        // Subsequent GET /model/script must ALSO report unsaved_to_disk == false & disk_drift == false!
+        let get_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/sessions/current/model/script")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_json = json_body(get_resp).await;
+        assert_eq!(get_json["unsaved_to_disk"], false);
+        assert_eq!(get_json["disk_drift"], false);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_dependency_fingerprints_tracks_imported_geometry_and_fem_domain_mesh_source_field() {
+        let root = unique_temp_dir("fullmag-dep-source-field");
+        let mesh_dir = root.join("mesh");
+        fs::create_dir_all(&mesh_dir).unwrap();
+        let script_path = root.join("fem_imported.py");
+        let stl_path = root.join("shape.stl");
+        let msh_path = mesh_dir.join("domain.msh");
+        fs::write(&script_path, b"import fullmag as fm\n").unwrap();
+        fs::write(&stl_path, b"solid shape\nendsolid shape\n").unwrap();
+        fs::write(&msh_path, b"$MeshFormat\n4.1 0 8\n$EndMeshFormat\n").unwrap();
+
+        let mut scene = crate::router_v2::tests::sample_scene_document();
+        scene.objects[0].geometry.geometry_kind = "imported".to_string();
+        scene.objects[0].geometry.geometry_params = json!({ "source": "shape.stl" });
+        scene.study.fem_domain_mesh = Some(fullmag_authoring::SceneFemDomainMeshReference {
+            source: "mesh/domain.msh".to_string(),
+            sha256: "0".repeat(64),
+            build_requested: false,
+        });
+        scene.study.study_pipeline = Some(serde_json::from_value(json!({
+            "version": "study_pipeline.v1",
+            "nodes": [{
+                "node_kind": "primitive",
+                "id": "relax_0",
+                "label": "Relax",
+                "stage_kind": "relax",
+                "source": "script_imported"
+            }]
+        })).unwrap());
+
+        // Even with empty `runtime_dependencies` (simulating `lightweight_assets=True`),
+        // `collect_dependency_fingerprints` MUST hash both `shape.stl` and `mesh/domain.msh`
+        // while ignoring non-file `"source": "script_imported"`.
+        let deps = diff::collect_dependency_fingerprints(&scene, &[], &[], &script_path);
+        assert_eq!(
+            deps.get("shape.stl").map(String::as_str),
+            Some(crate::script::sha256_hex(b"solid shape\nendsolid shape\n").as_str()),
+            "ImportedGeometry.geometry_params.source must be fingerprinted: {deps:?}"
+        );
+        assert_eq!(
+            deps.get("mesh/domain.msh").map(String::as_str),
+            Some(crate::script::sha256_hex(b"$MeshFormat\n4.1 0 8\n$EndMeshFormat\n").as_str()),
+            "fem_domain_mesh.source must be fingerprinted: {deps:?}"
+        );
+        assert!(
+            !deps.contains_key("script_imported"),
+            "non-file pipeline source enum string must never be fingerprinted: {deps:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

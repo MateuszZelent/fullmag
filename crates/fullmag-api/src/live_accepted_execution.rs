@@ -214,19 +214,33 @@ pub(crate) async fn submit_live_command_with_transition(
         }
     };
 
-    if matches!(command.kind.as_str(), "run" | "relax" | "solve") {
+    if matches!(command.kind.as_str(), "run" | "relax" | "solve") && applied_script.is_some() {
         // ADR 0090 Option 1A + Integration Risk #1: enforce `SCENE_AHEAD_UNPATCHED`
         // (`409 script_scene_unpatched_conflict`) and `dependency_fingerprints`
         // (`409 script_dependency_drift`) BEFORE releasing any held startup study
-        // or falling back to native non-Docker live execution.
-        let _ = resolve_applied_script_execution(
-            applied_script.as_ref(),
-            &scene,
-            source_script_path.as_deref(),
-            None,
-            &state.current_workspace_root,
-            command.allow_canonical_scene_fallback,
-        )?;
+        // or falling back to native non-Docker live execution. Run off the Tokio
+        // async worker thread so reading large STL dependency assets never blocks it.
+        let check_applied = applied_script.clone();
+        let check_scene = scene.clone();
+        let check_script_path = source_script_path.clone();
+        let check_workspace_root = state.current_workspace_root.clone();
+        let allow_fallback = command.allow_canonical_scene_fallback;
+        let _ = tokio::task::spawn_blocking(move || {
+            resolve_applied_script_execution(
+                check_applied.as_ref(),
+                &check_scene,
+                check_script_path.as_deref(),
+                None,
+                &check_workspace_root,
+                allow_fallback,
+            )
+        })
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!(
+                "applied-script pre-gate verification task failed: {error}"
+            ))
+        })??;
     }
 
     if matches!(command.kind.as_str(), "run" | "relax" | "solve")
@@ -1916,7 +1930,9 @@ enum AppliedScriptResolution {
         applied: crate::types::AppliedScriptSnapshot,
         logical_script_path: PathBuf,
         asset_root: Option<PathBuf>,
-        verified_dependencies: BTreeMap<String, Vec<u8>>,
+        /// Verified `(canonical_source_path, expected_sha256)` per relative dependency key
+        /// (stream-hashed with NO 64 MiB cap and without loading large assets into RAM).
+        verified_dependencies: BTreeMap<String, (PathBuf, String)>,
     },
     CanonicalSceneFallback {
         applied: crate::types::AppliedScriptSnapshot,
@@ -2015,10 +2031,12 @@ fn resolve_applied_script_execution(
 /// if any external asset or local imported helper module recorded in
 /// `applied.dependency_fingerprints` changed, became non-regular, escaped
 /// `asset_root`, or disappeared between `/apply` and `Compute`.
+/// Uses streaming chunked SHA-256 (`BufReader`, NO 64 MiB cap) and returns verified
+/// `(canonical_path, expected_sha256)` pairs without loading large assets into RAM.
 fn verify_applied_script_dependency_fingerprints(
     applied: &crate::types::AppliedScriptSnapshot,
     asset_root: Option<&Path>,
-) -> Result<BTreeMap<String, Vec<u8>>, ApiError> {
+) -> Result<BTreeMap<String, (PathBuf, String)>, ApiError> {
     if applied.dependency_fingerprints.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -2076,15 +2094,14 @@ fn verify_applied_script_dependency_fingerprints(
                 ),
             ));
         }
-        let bytes = std::fs::read(&candidate).map_err(|error| {
+        let actual_sha = crate::script::stream_sha256_regular_file(&candidate).map_err(|error| {
             ApiError::conflict_with_code(
                 "script_dependency_drift",
                 format!(
-                    "External dependency `{rel_key}` could not be read before Compute ({error}). Re-apply the script before computing."
+                    "External dependency `{rel_key}` could not be hashed before Compute ({error}). Re-apply the script before computing."
                 ),
             )
         })?;
-        let actual_sha = crate::script::sha256_hex(&bytes);
         if actual_sha != *expected_sha {
             return Err(ApiError::conflict_with_code(
                 "script_dependency_drift",
@@ -2093,7 +2110,7 @@ fn verify_applied_script_dependency_fingerprints(
                 ),
             ));
         }
-        verified.insert(rel_key.clone(), bytes);
+        verified.insert(rel_key.clone(), (resolved, expected_sha.clone()));
     }
     Ok(verified)
 }
@@ -2114,8 +2131,11 @@ impl StagedAppliedScriptCaptureDir {
         workspace_root: &Path,
         logical_script_path: &Path,
         source_bytes: &[u8],
-        verified_dependencies: &BTreeMap<String, Vec<u8>>,
+        verified_dependencies: &BTreeMap<String, (PathBuf, String)>,
     ) -> Result<Self, ApiError> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Write};
+
         std::fs::create_dir_all(workspace_root).map_err(|error| {
             ApiError::internal(format!(
                 "failed to create applied-script capture workspace: {error}"
@@ -2145,7 +2165,8 @@ impl StagedAppliedScriptCaptureDir {
             directory: directory.clone(),
             entry_path: entry_path.clone(),
         };
-        for (rel_key, bytes) in verified_dependencies {
+        let mut buf = [0u8; 64 * 1024];
+        for (rel_key, (src_path, expected_sha)) in verified_dependencies {
             let target = directory.join(rel_key);
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| {
@@ -2154,11 +2175,52 @@ impl StagedAppliedScriptCaptureDir {
                     ))
                 })?;
             }
-            std::fs::write(&target, bytes).map_err(|error| {
+            let mut src_file = std::fs::File::open(src_path).map_err(|error| {
+                ApiError::conflict_with_code(
+                    "script_dependency_drift",
+                    format!(
+                        "External dependency `{rel_key}` could not be opened for staging ({error}). Re-apply the script before computing."
+                    ),
+                )
+            })?;
+            let mut dst_file = std::fs::File::create(&target).map_err(|error| {
                 ApiError::internal(format!(
-                    "failed to stage applied-script dependency `{rel_key}`: {error}"
+                    "failed to create staged applied-script dependency `{rel_key}`: {error}"
                 ))
             })?;
+            let mut hasher = Sha256::new();
+            loop {
+                let n = src_file.read(&mut buf).map_err(|error| {
+                    ApiError::conflict_with_code(
+                        "script_dependency_drift",
+                        format!(
+                            "External dependency `{rel_key}` could not be read while staging ({error}). Re-apply the script before computing."
+                        ),
+                    )
+                })?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                dst_file.write_all(&buf[..n]).map_err(|error| {
+                    ApiError::internal(format!(
+                        "failed to write staged applied-script dependency `{rel_key}`: {error}"
+                    ))
+                })?;
+            }
+            let staged_sha: String = hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            if staged_sha != *expected_sha {
+                return Err(ApiError::conflict_with_code(
+                    "script_dependency_drift",
+                    format!(
+                        "External dependency `{rel_key}` changed while staging immutable compute snapshot (expected {expected_sha}, found {staged_sha}). Re-apply the script before computing."
+                    ),
+                ));
+            }
         }
         std::fs::write(&entry_path, source_bytes).map_err(|error| {
             ApiError::internal(format!(
@@ -2391,7 +2453,7 @@ fn prepare_live_accepted(
         )
     })?;
 
-    crate::script::select_scene_pipeline_tasks(&mut study);
+    crate::script::select_scene_pipeline_tasks(&mut study)?;
     let selected_step_index = match &submission {
         LiveAcceptedSubmission::Command { command, .. } => {
             validate_compute_target(command, scene.revision)?;
@@ -2421,15 +2483,22 @@ fn prepare_live_accepted(
     let source_bound_pipeline = closed_loop
         || (selected_step_id.is_none() && has_sequential_physical_pipeline(scene));
 
-    // ADR 0090 Option 1A: when S2_applied is IN_SYNC, execute the verified applied
-    // Python bytes directly without regenerating from SceneDocument.
-    let mut direct_s2_execution = match &applied_resolution {
-        AppliedScriptResolution::ExecuteDirectly {
-            applied,
-            logical_script_path,
-            asset_root: applied_asset_root,
-            ..
-        } => {
+    // ADR 0090 Option 1A (single-capture guarantee):
+    // - When `source_bound_pipeline == false`, execute `S2_applied` ONCE via
+    //   `applied_script_source_to_study_execution_inputs` (never entering `closed_capture`).
+    // - When `source_bound_pipeline == true`, do NOT run `export-run-config` separately;
+    //   instead stage ONE immutable byte set below and run `capture_startup_script_scene_with_options`
+    //   with `include_run_config = true` ONCE to derive BOTH provenance capture AND `config`!
+    let mut direct_s2_execution = match (&applied_resolution, source_bound_pipeline) {
+        (
+            AppliedScriptResolution::ExecuteDirectly {
+                applied,
+                logical_script_path,
+                asset_root: applied_asset_root,
+                ..
+            },
+            false,
+        ) => {
             let effective_asset_root = applied_asset_root.as_deref().or(asset_root);
             let (mut direct_inputs, mut direct_config) =
                 crate::script::applied_script_source_to_study_execution_inputs(
@@ -2458,9 +2527,7 @@ fn prepare_live_accepted(
             );
             Some((direct_inputs, direct_config))
         }
-        AppliedScriptResolution::None | AppliedScriptResolution::CanonicalSceneFallback { .. } => {
-            None
-        }
+        _ => None,
     };
 
     // Keep these guards in the preparation scope until the final
@@ -2513,9 +2580,24 @@ fn prepare_live_accepted(
             (_, Some(generated), None) => &generated.path,
             _ => return Err(ApiError::internal("closed-loop source preparation lost its owner")),
         };
-        let mut capture = crate::script::capture_startup_script_scene(
-            repo_root, workspace_root, source_path, capture_fdm_stt_stages,
-        )?;
+        let mut capture = if is_direct_s2_applied {
+            // Single Python execution on the immutable staged byte set produces
+            // BOTH `capture.scene` / file inventory AND `capture.config`!
+            crate::script::capture_startup_script_scene_with_options(
+                repo_root,
+                workspace_root,
+                source_path,
+                Some(&requested_execution),
+                true,
+            )?
+        } else {
+            crate::script::capture_startup_script_scene(
+                repo_root,
+                workspace_root,
+                source_path,
+                capture_fdm_stt_stages,
+            )?
+        };
         let entry = capture.manifest["entry_relative_path"].as_str().ok_or_else(|| ApiError::unprocessable("captured source entry missing"))?;
         let source = capture.files.get(entry).ok_or_else(|| ApiError::unprocessable("captured source entry bytes missing"))?;
         let captured_source_sha256 = fullmag_session::hex_sha256(source);
@@ -2523,17 +2605,44 @@ fn prepare_live_accepted(
             .ok_or_else(|| ApiError::unprocessable("captured source scene missing"))?)
             .map_err(|error| ApiError::unprocessable(format!("captured scene invalid: {error}")))?;
         fullmag_authoring::normalize_scene_document_magnetization_assets(&mut captured_scene);
-        let config = if let AppliedScriptResolution::ExecuteDirectly { applied, .. } = &applied_resolution {
+        let config = if let AppliedScriptResolution::ExecuteDirectly {
+            applied,
+            asset_root: applied_asset_root,
+            ..
+        } = &applied_resolution
+        {
             if captured_source_sha256 != applied.source_sha256 {
                 return Err(ApiError::conflict_with_code(
                     "accepted_script_source_changed",
                     "applied script source differs from its immutable capture",
                 ));
             }
-            let mut config = direct_s2_execution
-                .as_mut()
-                .map(|(_, config)| config.clone())
-                .ok_or_else(|| ApiError::internal("direct S2_applied execution config missing"))?;
+            // Verify every captured dependency matches `applied.dependency_fingerprints`
+            // AND re-verify source asset_root dependencies post-execution (Integration Risk #1).
+            for (rel_key, expected_sha) in &applied.dependency_fingerprints {
+                let capture_key = format!("source/{rel_key}");
+                if let Some(captured_bytes) = capture.files.get(&capture_key) {
+                    let captured_dep_sha = fullmag_session::hex_sha256(captured_bytes);
+                    if captured_dep_sha != *expected_sha {
+                        return Err(ApiError::conflict_with_code(
+                            "script_dependency_drift",
+                            format!(
+                                "Captured dependency `{rel_key}` hash ({captured_dep_sha}) differs from applied fingerprint ({expected_sha}). Re-apply the script before computing."
+                            ),
+                        ));
+                    }
+                }
+            }
+            let effective_asset_root = applied_asset_root.as_deref().or(asset_root);
+            let _ = verify_applied_script_dependency_fingerprints(applied, effective_asset_root)?;
+            let mut config = capture
+                .config
+                .take()
+                .ok_or_else(|| ApiError::internal("single-capture S2_applied execution config missing"))?;
+            config.ir.problem_meta.source_hash = Some(applied.source_sha256.clone());
+            for stage in &mut config.stages {
+                stage.ir.problem_meta.source_hash = Some(applied.source_sha256.clone());
+            }
             let problems = std::iter::once(&mut config.ir)
                 .chain(config.stages.iter_mut().map(|stage| &mut stage.ir));
             apply_docker_output_storage_binding(
@@ -2541,6 +2650,11 @@ fn prepare_live_accepted(
                 &effective_scene,
                 source_script_path.as_deref(),
             )?;
+            stamp_applied_script_provenance(
+                std::iter::once(&mut config.ir)
+                    .chain(config.stages.iter_mut().map(|stage| &mut stage.ir)),
+                &applied_resolution,
+            );
             config
         } else {
             if let Some(generated) = generated_scene_source.as_ref() {
@@ -4056,7 +4170,7 @@ mod tests {
         let mut study = fullmag_authoring::scene_document_to_study_plan(
             &scene, "study:p10-selected-b", scene.revision, &defaults,
         ).unwrap();
-        crate::script::select_scene_pipeline_tasks(&mut study);
+        crate::script::select_scene_pipeline_tasks(&mut study).unwrap();
 
         let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
         problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fdm;
@@ -5627,13 +5741,16 @@ mod applied_script_compute {
         scene_revision: u64,
         profile: fullmag_ir::ExecutionProfileIR,
     ) -> (fullmag_authoring::SceneDocument, crate::types::AppliedScriptSnapshot) {
-        let (mut scene, runtime_trace) = crate::script::export_scene_document_from_source_snapshot(
+        let exported = crate::script::export_scene_document_from_source_snapshot(
             repo_root,
             workspace_root,
             logical_script_path,
             source.as_bytes(),
         )
         .expect("export_scene_document_from_source_snapshot should succeed");
+        let mut scene = exported.scene_document;
+        let runtime_trace = exported.runtime_trace;
+        let runtime_dependencies = exported.runtime_dependencies;
         scene.revision = scene_revision;
         scene.study.execution_profile = Some(profile);
         scene.study.execution_layers = vec![fullmag_ir::ExecutionRequestLayerIR {
@@ -5661,7 +5778,7 @@ mod applied_script_compute {
             crate::router_v2::handlers::model::script_authoring::diff::collect_dependency_fingerprints(
                 &scene,
                 &runtime_trace,
-                source,
+                &runtime_dependencies,
                 logical_script_path,
             );
         let source_sha256 = crate::script::sha256_hex(source.as_bytes());
@@ -5787,6 +5904,50 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         assert_eq!(
             live_ws["accepted_provenance"]["source_hash"],
             applied.source_sha256
+        );
+
+        // Critical #1 regression: BOTH `validate_accepted_worker_parameters` AND
+        // `validate_inspection_run_parameters` must accept the real committed S2_applied
+        // RunSpecification (and reject tampered provenance/sha256)!
+        let spec: fullmag_application::RunSpecification =
+            serde_json::from_value(intent.specification.clone()).expect("deserialize S2_applied RunSpec");
+        let step_id = catalog.entries()[0].step_id();
+        crate::accepted_study_worker::validate_accepted_worker_parameters(
+            &spec.parameters,
+            step_id,
+            false,
+            false,
+        )
+        .expect("worker parameter validator must accept S2_applied RunSpecification");
+        crate::accepted_study_worker::validate_inspection_run_parameters(&spec, step_id, false)
+            .expect("inspection parameter validator must accept S2_applied RunSpecification");
+
+        let mut tampered_sha = spec.clone();
+        tampered_sha.parameters["live_workspace"]["applied_script_source_sha256"] =
+            json!("0".repeat(64));
+        assert!(
+            crate::accepted_study_worker::validate_accepted_worker_parameters(
+                &tampered_sha.parameters,
+                step_id,
+                false,
+                false,
+            )
+            .is_err(),
+            "mismatched applied_script_source_sha256 vs accepted_provenance.source_hash must fail"
+        );
+        let mut tampered_identity = spec.clone();
+        tampered_identity.parameters["live_workspace"]["accepted_provenance"]["source_hash"] =
+            json!("0".repeat(64));
+        tampered_identity.parameters["live_workspace"]["applied_script_source_sha256"] =
+            json!("0".repeat(64));
+        assert!(
+            crate::accepted_study_worker::validate_inspection_run_parameters(
+                &tampered_identity,
+                step_id,
+                false,
+            )
+            .is_err(),
+            "inspection validator must reject run_id/study_id digest mismatch when source_hash is altered"
         );
 
         // Verify both loop-generated islands and distinct Ms values survived into ProblemIR.
@@ -6150,6 +6311,26 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
             intent_prov["superseded_applied_source_sha256"],
             applied_drifted.source_sha256
         );
+
+        // Critical #1 regression: BOTH worker and inspection validators must accept the real
+        // committed `canonical_scene_fallback` RunSpecification!
+        let fallback_spec: fullmag_application::RunSpecification =
+            serde_json::from_value(intent.specification.clone())
+                .expect("deserialize canonical_scene_fallback RunSpec");
+        let fallback_step_id = catalog.entries()[0].step_id();
+        crate::accepted_study_worker::validate_accepted_worker_parameters(
+            &fallback_spec.parameters,
+            fallback_step_id,
+            false,
+            false,
+        )
+        .expect("worker parameter validator must accept canonical_scene_fallback RunSpec");
+        crate::accepted_study_worker::validate_inspection_run_parameters(
+            &fallback_spec,
+            fallback_step_id,
+            false,
+        )
+        .expect("inspection parameter validator must accept canonical_scene_fallback RunSpec");
     }
 
     #[tokio::test]
@@ -6323,5 +6504,561 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         let http_del_json: Value =
             serde_json::from_slice(&crate::router_v2::tests::body_bytes(http_del).await).unwrap();
         assert_eq!(http_del_json["code"], "script_dependency_drift");
+    }
+
+    #[test]
+    fn single_capture_multi_stage_compute_runs_python_once_and_tracks_runtime_dependencies() {
+        let repo_root = crate::script::repo_root();
+        let temp = tempfile::tempdir().expect("create temp workspace");
+        let script_dir = temp.path().join("scripts");
+        let workspace_root = temp.path().join("workspace");
+        let store_root = temp.path().join("submit_store");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(&workspace_root).unwrap();
+
+        let helper_b = script_dir.join("helper_b.py");
+        let helper_a = script_dir.join("helper_a.py");
+        let params_json = script_dir.join("params.json");
+        let unused_branch = script_dir.join("unused_branch.py");
+
+        std::fs::write(&helper_b, b"BASE_MS = 815e3\n").unwrap();
+        std::fs::write(&helper_a, b"from helper_b import BASE_MS\nRESOLVED_MS = BASE_MS\n")
+            .unwrap();
+        std::fs::write(&params_json, br#"{"alpha": 0.015}"#).unwrap();
+        std::fs::write(&unused_branch, b"UNUSED = 1\n").unwrap();
+
+        let logical_script_path = script_dir.join("multi_stage_single_capture.py");
+        let source = r#"import json
+import os
+import fullmag as fm
+from helper_a import RESOLVED_MS
+
+if False:
+    import unused_branch
+
+with open(os.path.join(os.path.dirname(__file__), "params.json"), "r", encoding="utf-8") as _pf:
+    _cfg = json.load(_pf)
+
+study = fm.study("multi_stage_single_capture")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+body = study.geometry(fm.Box(80e-9, 40e-9, 5e-9), name="body")
+body.Ms = RESOLVED_MS
+body.Aex = 13e-12
+body.alpha = float(_cfg["alpha"])
+body.m = fm.texture.uniform(1, 0, 0)
+study.solver(dt=1e-13)
+study.stages.add_relax(max_steps=5, dt=1e-13)
+study.stages.add_run(until=1e-12)
+"#
+        .to_string();
+        std::fs::write(&logical_script_path, &source).unwrap();
+
+        let store = open_submit_store(&store_root).expect("open submit store");
+        let profile = published_live_profile(&store);
+        let (scene, applied) = build_applied_snapshot(
+            &repo_root,
+            &workspace_root,
+            &logical_script_path,
+            &source,
+            1,
+            profile,
+        );
+        assert!(
+            applied.dependency_fingerprints.contains_key("helper_a.py"),
+            "direct local import helper_a.py must be fingerprinted: {:?}",
+            applied.dependency_fingerprints
+        );
+        assert!(
+            applied.dependency_fingerprints.contains_key("helper_b.py"),
+            "transitive local import helper_b.py must be fingerprinted: {:?}",
+            applied.dependency_fingerprints
+        );
+        assert!(
+            applied.dependency_fingerprints.contains_key("params.json"),
+            "runtime-read params.json must be fingerprinted: {:?}",
+            applied.dependency_fingerprints
+        );
+        assert!(
+            !applied.dependency_fingerprints.contains_key("unused_branch.py"),
+            "unexecuted `if False: import unused_branch` must NOT be fingerprinted: {:?}",
+            applied.dependency_fingerprints
+        );
+
+        // Mutating an unexecuted branch module must NOT cause false 409!
+        std::fs::write(&unused_branch, b"UNUSED = 999\n").unwrap();
+
+        // Multi-stage `source_bound_pipeline` derives BOTH provenance capture AND config
+        // from ONE single immutable staged capture (audited by accepted_source_capture.py)!
+        let prepared = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-single-capture",
+            &live_context("session:single-capture"),
+            &scene,
+            Some(logical_script_path.clone()),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-single-capture", false),
+                request_idempotency_key: Some("idem-single-capture".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(applied.clone()),
+            false,
+        )
+        .expect("single-capture multi-stage S2_applied Compute must succeed");
+
+        let accepted = commit_prepared_live_accepted(&prepared).expect("commit single-capture run");
+        let (intent, catalog) = load_committed_intent_and_catalog(&store, &accepted.run_id);
+        assert_eq!(catalog.entries().len(), 2);
+        let relax_problem = catalog.entries()[0].problem();
+        let run_problem = catalog.entries()[1].problem();
+        assert!(
+            (relax_problem.materials[0].saturation_magnetisation - 815e3).abs() < 1e-3,
+            "transitive helper_b.py Ms must flow into ProblemIR"
+        );
+        assert!(
+            (run_problem.materials[0].damping - 0.015).abs() < 1e-9,
+            "runtime-read params.json alpha must flow into Run stage ProblemIR (got {})",
+            run_problem.materials[0].damping
+        );
+        assert_eq!(
+            relax_problem.problem_meta.source_hash.as_deref(),
+            Some(applied.source_sha256.as_str())
+        );
+        assert_eq!(
+            run_problem.problem_meta.source_hash.as_deref(),
+            Some(applied.source_sha256.as_str())
+        );
+        assert_eq!(
+            intent.specification["parameters"]["live_workspace"]["accepted_provenance"]
+                ["execution_source"],
+            "s2_applied"
+        );
+        // Immutable single-capture pipeline-source.json must record observed_reads for
+        // helper_a.py, helper_b.py, and params.json!
+        let has_capture_manifest = intent
+            .asset_object_refs
+            .iter()
+            .filter(|(asset_id, _)| !asset_id.starts_with("script-file-"))
+            .filter_map(|(_, cas_ref)| store.cas().get(cas_ref).ok().flatten())
+            .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .any(|doc| {
+                doc.get("capture")
+                    .and_then(|capture| capture.get("observed_reads"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|reads| {
+                        let strs: Vec<&str> = reads.iter().filter_map(Value::as_str).collect();
+                        strs.iter().any(|p| p.ends_with("helper_a.py"))
+                            && strs.iter().any(|p| p.ends_with("helper_b.py"))
+                            && strs.iter().any(|p| p.ends_with("params.json"))
+                    })
+            });
+        assert!(
+            has_capture_manifest,
+            "committed single-capture pipeline-source.json must record capture.observed_reads for helper_a.py, helper_b.py, params.json"
+        );
+
+        // Mutating `params.json` -> 409 script_dependency_drift.
+        std::fs::write(&params_json, br#"{"alpha": 0.099}"#).unwrap();
+        let data_drift = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-data-drift",
+            &live_context("session:data-drift"),
+            &scene,
+            Some(logical_script_path.clone()),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-data-drift", false),
+                request_idempotency_key: Some("idem-data-drift".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(applied.clone()),
+            false,
+        )
+        .err()
+        .expect("mutated params.json must fail closed with 409 script_dependency_drift");
+        assert_eq!(data_drift.status, StatusCode::CONFLICT);
+        assert_eq!(data_drift.code.as_deref(), Some("script_dependency_drift"));
+
+        // Restore params.json and mutate transitive `helper_b.py` -> 409 script_dependency_drift.
+        std::fs::write(&params_json, br#"{"alpha": 0.015}"#).unwrap();
+        std::fs::write(&helper_b, b"BASE_MS = 500e3\n").unwrap();
+        let trans_drift = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-trans-drift",
+            &live_context("session:trans-drift"),
+            &scene,
+            Some(logical_script_path),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-trans-drift", false),
+                request_idempotency_key: Some("idem-trans-drift".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(applied),
+            false,
+        )
+        .err()
+        .expect("mutated transitive helper_b.py must fail closed with 409 script_dependency_drift");
+        assert_eq!(trans_drift.status, StatusCode::CONFLICT);
+        assert_eq!(trans_drift.code.as_deref(), Some("script_dependency_drift"));
+    }
+
+    #[test]
+    fn mumax3_add_run_with_add_save_state_direct_s2_applied_compute_succeeds() {
+        let repo_root = crate::script::repo_root();
+        let temp = tempfile::tempdir().expect("create temp workspace");
+        let script_dir = temp.path().join("scripts");
+        let workspace_root = temp.path().join("workspace");
+        let store_root = temp.path().join("submit_store");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(&workspace_root).unwrap();
+
+        let logical_script_path = script_dir.join("mx3_run_and_save.py");
+        let source = r#"import fullmag as fm
+
+study = fm.study("mx3_run_and_save")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+body = study.geometry(fm.Box(80e-9, 40e-9, 5e-9), name="body")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.01
+body.m = fm.texture.uniform(1, 0, 0)
+study.solver(dt=1e-13)
+study.stages.add_run(until=1e-12)
+study.stages.add_save_state(artifact_name="m_final")
+"#;
+        std::fs::write(&logical_script_path, source).unwrap();
+
+        let store = open_submit_store(&store_root).expect("open submit store");
+        let profile = published_live_profile(&store);
+        let (scene, applied) = build_applied_snapshot(
+            &repo_root,
+            &workspace_root,
+            &logical_script_path,
+            source,
+            1,
+            profile,
+        );
+
+        let prepared = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-mx3-save-state",
+            &live_context("session:mx3-save-state"),
+            &scene,
+            Some(logical_script_path),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-mx3-save-state", false),
+                request_idempotency_key: Some("idem-mx3-save-state".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(applied.clone()),
+            false,
+        )
+        .expect("MuMax3 add_run + add_save_state direct S2_applied Compute must succeed without 422");
+
+        let accepted = commit_prepared_live_accepted(&prepared).expect("commit mx3 save_state run");
+        let (intent, catalog) = load_committed_intent_and_catalog(&store, &accepted.run_id);
+        assert_eq!(catalog.entries().len(), 1);
+        let run_entry = &catalog.entries()[0];
+        let save_actions = run_entry
+            .problem()
+            .problem_meta
+            .runtime_metadata
+            .get("post_stage_save_state_actions")
+            .and_then(Value::as_array)
+            .expect("preceding Run step must retain post_stage_save_state_actions metadata");
+        assert!(
+            save_actions
+                .iter()
+                .any(|item| item["artifact_name"] == "m_final"),
+            "post_stage_save_state_actions must preserve artifact_name=m_final: {save_actions:?}"
+        );
+        assert_eq!(
+            run_entry.problem().problem_meta.source_hash.as_deref(),
+            Some(applied.source_sha256.as_str())
+        );
+        let study_ref = intent
+            .study_object_ref
+            .as_deref()
+            .expect("committed intent must have study_object_ref");
+        let study_bytes = store
+            .cas()
+            .get(study_ref)
+            .expect("read committed StudyPlan")
+            .expect("committed StudyPlan blob must exist");
+        let committed_study: fullmag_authoring::StudyPlan =
+            serde_json::from_slice(&study_bytes).expect("deserialize committed StudyPlan");
+        let run_step = committed_study
+            .steps
+            .iter()
+            .find(|step| step.enabled)
+            .expect("enabled Run step in committed StudyPlan");
+        assert!(
+            run_step.outputs.iter().any(|port| {
+                port.port_id == "m_final"
+                    && port.data_kind == fullmag_authoring::StudyPortDataKind::State
+            }),
+            "StudyPlan Run step must declare named State output port `m_final` so accepted_study_worker persists it: {:?}",
+            run_step.outputs
+        );
+        assert!(
+            run_step.outputs.iter().any(|port| {
+                port.port_id == "final_state"
+                    && port.data_kind == fullmag_authoring::StudyPortDataKind::State
+            }),
+            "StudyPlan Run step must also keep canonical `final_state` State output port: {:?}",
+            run_step.outputs
+        );
+
+        // Critical #2(a): FEM `validate_declared_outputs` AND FDM `collect_runner_study_outputs`
+        // (with budget == exact single-state byte size to prove ZERO double-counting of m_final.json!)
+        // must both accept the committed `add_run` + `add_save_state("m_final")` outputs!
+        crate::accepted_fem_study_worker::validate_declared_outputs(&run_step.outputs)
+            .expect("FEM validate_declared_outputs must accept final_state + aliased m_final");
+        let worker_out_dir = temp.path().join("attempt_outputs");
+        std::fs::create_dir_all(&worker_out_dir).unwrap();
+        let layout = json!({
+            "backend": "fdm",
+            "origin_m": [0.0, 0.0, 0.0],
+            "grid_cells": [1, 1, 1],
+            "cell_size": [1.0e-9, 1.0e-9, 1.0e-9],
+            "total_cell_count": 1,
+            "grid_fingerprint": "a".repeat(64),
+        });
+        let layout_sha256 = fullmag_application::study_state_layout_sha256(&layout).unwrap();
+        let state_bytes = serde_json::to_vec(&json!({
+            "observable": "m",
+            "unit": "1",
+            "step": 1,
+            "time": 1e-12,
+            "solver_dt": 1e-13,
+            "layout": layout,
+            "provenance": {"execution_resolution": {"resolved_backend": "fdm"}},
+            "state_identity": {
+                "schema_version": fullmag_application::MAGNETIZATION_STATE_IDENTITY_SCHEMA,
+                "backend": "fdm",
+                "layout_sha256": layout_sha256,
+                "sample_count": 1,
+            },
+            "values": [[1.0, 0.0, 0.0]],
+        }))
+        .unwrap();
+        std::fs::write(worker_out_dir.join("m_final.json"), &state_bytes).unwrap();
+        let dummy_result = fullmag_runner::RunResult {
+            status: fullmag_runner::RunStatus::Completed,
+            steps: vec![fullmag_runner::StepStats {
+                step: 1,
+                time: 1e-12,
+                dt: 1e-13,
+                e_total: -1e-18,
+                ..fullmag_runner::StepStats::default()
+            }],
+            final_magnetization: vec![[1.0, 0.0, 0.0]],
+            completion: None,
+        };
+        let collected = crate::accepted_study_worker::collect_runner_study_outputs(
+            &run_step.outputs,
+            "default",
+            &dummy_result,
+            &worker_out_dir,
+            state_bytes.len() as u64,
+        )
+        .expect("identical final_state + m_final bytes must NOT double-count against max_output_bytes");
+        assert_eq!(collected.len(), 2);
+        assert!(collected.iter().any(|o| o.port_id == "final_state"));
+        assert!(collected.iter().any(|o| o.port_id == "m_final"));
+
+        // Critical #2(c): Invalid MuMax3 path-like artifact_name ("states/m0.ovf") -> 422!
+        let bad_script_path = script_dir.join("mx3_bad_save_name.py");
+        let bad_source = r#"import fullmag as fm
+
+study = fm.study("mx3_bad_save_name")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+body = study.geometry(fm.Box(80e-9, 40e-9, 5e-9), name="body")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.01
+body.m = fm.texture.uniform(1, 0, 0)
+study.solver(dt=1e-13)
+study.stages.add_run(until=1e-12)
+study.stages.add_save_state(artifact_name="states/m0.ovf")
+"#;
+        std::fs::write(&bad_script_path, bad_source).unwrap();
+        let bad_profile = published_live_profile(&store);
+        let (bad_scene, bad_applied) = build_applied_snapshot(
+            &repo_root,
+            &workspace_root,
+            &bad_script_path,
+            bad_source,
+            1,
+            bad_profile,
+        );
+        let bad_err = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-mx3-bad-save",
+            &live_context("session:mx3-bad-save"),
+            &bad_scene,
+            Some(bad_script_path),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-mx3-bad-save", false),
+                request_idempotency_key: Some("idem-mx3-bad-save".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(bad_applied),
+            false,
+        )
+        .err()
+        .expect("invalid SaveAs path-like artifact_name must fail closed with 422");
+        assert_eq!(bad_err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            bad_err.code.as_deref(),
+            Some("accepted_save_state_artifact_invalid")
+        );
+
+        // Critical #2(b): Multi-stage `add_relax` -> `add_save_state("m_eq")` -> `add_run`
+        // (`source_bound_pipeline == true`!) must compile, preserve `m_eq` on the relax step's
+        // outputs, and pass worker/inspection/FEM validators cleanly!
+        let multi_script_path = script_dir.join("mx3_relax_save_run.py");
+        let multi_source = r#"import fullmag as fm
+
+study = fm.study("mx3_relax_save_run")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+body = study.geometry(fm.Box(80e-9, 40e-9, 5e-9), name="body")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.01
+body.m = fm.texture.uniform(1, 0, 0)
+study.solver(dt=1e-13)
+study.stages.add_relax(max_steps=5, dt=1e-13)
+study.stages.add_save_state(artifact_name="m_eq")
+study.stages.add_run(until=1e-12)
+"#;
+        std::fs::write(&multi_script_path, multi_source).unwrap();
+        let multi_profile = published_live_profile(&store);
+        let (multi_scene, multi_applied) = build_applied_snapshot(
+            &repo_root,
+            &workspace_root,
+            &multi_script_path,
+            multi_source,
+            1,
+            multi_profile,
+        );
+        let multi_prepared = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-mx3-multi-save",
+            &live_context("session:mx3-multi-save"),
+            &multi_scene,
+            Some(multi_script_path),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-mx3-multi-save", false),
+                request_idempotency_key: Some("idem-mx3-multi-save".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(multi_applied),
+            false,
+        )
+        .expect("multi-stage add_relax + add_save_state('m_eq') + add_run must compile cleanly");
+        let multi_accepted =
+            commit_prepared_live_accepted(&multi_prepared).expect("commit multi-stage save_state run");
+        let (multi_intent, multi_catalog) =
+            load_committed_intent_and_catalog(&store, &multi_accepted.run_id);
+        assert_eq!(multi_catalog.entries().len(), 2);
+        let multi_study_bytes = store
+            .cas()
+            .get(multi_intent.study_object_ref.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        let multi_study: fullmag_authoring::StudyPlan =
+            serde_json::from_slice(&multi_study_bytes).unwrap();
+        assert_eq!(multi_study.steps.len(), 2);
+        assert!(
+            multi_study.steps[0].outputs.iter().any(|p| {
+                p.port_id == "m_eq" && p.data_kind == fullmag_authoring::StudyPortDataKind::State
+            }),
+            "compiled multi-stage relax step must preserve m_eq State output port: {:?}",
+            multi_study.steps[0].outputs
+        );
+        crate::accepted_fem_study_worker::validate_declared_outputs(&multi_study.steps[0].outputs)
+            .expect("FEM validate_declared_outputs must accept multi-stage relax final_state + m_eq");
+        let multi_spec: fullmag_application::RunSpecification =
+            serde_json::from_value(multi_intent.specification.clone()).unwrap();
+        crate::accepted_study_worker::validate_accepted_worker_parameters(
+            &multi_spec.parameters,
+            multi_catalog.entries()[0].step_id(),
+            false,
+            false,
+        )
+        .expect("worker validator must accept multi-stage S2_applied RunSpec");
+        crate::accepted_study_worker::validate_inspection_run_parameters(
+            &multi_spec,
+            multi_catalog.entries()[0].step_id(),
+            false,
+        )
+        .expect("inspection validator must accept multi-stage S2_applied RunSpec");
     }
 }
