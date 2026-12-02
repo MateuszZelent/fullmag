@@ -219,16 +219,199 @@ def run_probe(cmd_name: str, case: str, *, mpi_np: int = 1) -> dict[str, Any]:
     return _extract_json(proc.stdout)
 
 
+_FDM_MPI_METRICS = ("rel_u_diff", "rel_v_diff", "rel_e_el_diff", "rel_e_kin_diff", "rel_e_mel_diff")
+
+
 def _fdm_mpi_error(result: dict[str, Any], ranks: int) -> float:
-    if result.get("case") != "mpi_column_halo_g2" or result.get("mpi_ranks") != ranks:
+    if (result.get("case") != "mpi_column_halo_g2" or type(result.get("mpi_ranks")) is not int
+            or result["mpi_ranks"] != ranks):
         raise ValueError(f"G8 MPI expected mpi_column_halo_g2 on {ranks} ranks")
     errors = []
-    for key in ("rel_u_diff", "rel_v_diff", "rel_e_el_diff", "rel_e_mel_diff"):
+    for key in _FDM_MPI_METRICS:
         value = result.get(key)
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError(f"G8 MPI invalid or missing {key} on {ranks} ranks")
         errors.append(value)
     return max(errors)
+
+
+def _integer_list(value: Any, size: int, name: str, minimum: int = 0) -> list[int]:
+    if not isinstance(value, list) or len(value) != size or any(type(x) is not int or x < minimum for x in value):
+        raise ValueError(f"G8 MPI invalid {name}")
+    return value
+
+
+def _finite_vector(value: Any, size: int, name: str) -> np.ndarray:
+    if (not isinstance(value, list) or len(value) != size
+            or any(type(x) not in (int, float) or not math.isfinite(x) for x in value)):
+        raise ValueError(f"G8 MPI invalid {name}")
+    return np.asarray(value, dtype="<f8")
+
+
+def _fem_mpi_field(result: dict[str, Any], ranks: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    for key, expected in (("mumps_blr_icntl28", 2), ("mumps_blr_icntl29", 2), ("mumps_blr_icntl35", 1)):
+        if type(result.get(key)) is not int or result[key] != expected:
+            raise ValueError(f"G8 MPI missing MUMPS BLR evidence {key} at {ranks} ranks")
+    for key in ("mumps_blr_rel_residual", "mumps_blr_force_balance_rel"):
+        value = result.get(key)
+        if type(value) not in (int, float) or not 0 <= value <= 1e-9:
+            raise ValueError(f"G8 MPI invalid {key} at {ranks} ranks")
+
+    field = result.get("mumps_blr_displacement")
+    if not isinstance(field, dict) or field.get("layout") != "parent_vertex_id_ascending_xyz" or field.get("unit") != "m":
+        raise ValueError("G8 MPI requires the full signed FEM displacement. Historical scalar/sample telemetry cannot qualify.")
+    ndof = result.get("global_ndofs")
+    if type(ndof) is not int or ndof <= 0 or ndof % 3:
+        raise ValueError("G8 MPI invalid measured global_ndofs")
+    ids = _integer_list(field.get("parent_vertex_ids"), ndof // 3, "parent_vertex_ids")
+    if any(left >= right for left, right in zip(ids, ids[1:])):
+        raise ValueError("G8 MPI parent_vertex_ids must be unique and increasing")
+    if sum(_integer_list(field.get("owned_dofs_per_rank"), ranks, "owner counts", 1)) != ndof:
+        raise ValueError("G8 MPI owner counts do not cover the global field")
+    xyz = _finite_vector(field.get("xyz_m"), ndof, "xyz_m").reshape(-1, 3)
+    u = _finite_vector(field.get("values_m"), ndof, "values_m").reshape(-1, 3)
+    if np.unique(xyz, axis=0).shape[0] != len(ids):
+        raise ValueError("G8 MPI repeated FEM vertex coordinates")
+    reported_norm = result.get("mumps_blr_u_l2_norm")
+    if (type(reported_norm) not in (int, float) or not math.isfinite(reported_norm) or reported_norm <= 0
+            or not math.isclose(float(np.linalg.norm(u)), reported_norm, rel_tol=1e-13)):
+        raise ValueError("G8 MPI displacement disagrees with the distributed MUMPS norm")
+    # These three physical vertices are sampled independently via the prolonged grid function.
+    points = [[6.0e-6, 3.0e-6, 4.05e-6], [3.0e-6, 6.0e-6, 2.0e-6], [6.0e-6, 6.0e-6, 0.0]]
+    samples = _finite_vector(result.get("mumps_blr_probe_u"), 9, "mumps_blr_probe_u").reshape(3, 3)
+    for point, sample in zip(points, samples):
+        nearest = np.argmin(np.max(np.abs(xyz - point), axis=1))
+        if (not np.allclose(xyz[nearest], point, atol=1e-20, rtol=0)
+                or not np.allclose(u[nearest], sample, atol=0, rtol=1e-13)):
+            raise ValueError("G8 MPI signed displacement disagrees with the physical vertex sample")
+    return np.asarray(ids, dtype="<i8"), xyz, u
+
+
+def _native_sha256(value: Any) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _write_mpi_archive(work_dir: Path, receipt: dict, measurements: dict, arrays: dict) -> tuple[Path, str]:
+    from tempfile import TemporaryDirectory
+    if __package__:
+        from .magnetoelastic_g5_yig_magnon_polaron_anticrossing import write_measurement_archive
+    else:
+        from magnetoelastic_g5_yig_magnon_polaron_anticrossing import write_measurement_archive
+
+    # Compare a complete fresh archive against any previously published evidence for this run set.
+    destination = work_dir / f"g8_mpi_{_native_sha256(receipt)}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=work_dir) as temporary:
+        candidate = Path(temporary) / "candidate"
+        write_measurement_archive(candidate, receipt, measurements)
+        for name, (values, axes, units) in arrays.items():
+            dataset = candidate / "state.zarr" / name
+            dataset.mkdir()
+            (dataset / ".zarray").write_text(json.dumps({
+                "zarr_format": 2, "shape": values.shape, "chunks": values.shape, "dtype": values.dtype.str,
+                "compressor": None, "fill_value": None, "order": "C", "filters": None,
+            }), encoding="utf-8")
+            (dataset / ".zattrs").write_text(json.dumps({"axes": axes, "units": units}), encoding="utf-8")
+            (dataset / ".".join(["0"] * values.ndim)).write_bytes(values.tobytes(order="C"))
+        digest = zarr_tree_sha256(candidate)
+        if not destination.exists():
+            candidate.rename(destination)
+        if not (destination / "state.zarr" / ".zgroup").is_file() or zarr_tree_sha256(destination) != digest:
+            raise ValueError(f"G8 MPI archive does not match the seven measured native runs: {destination}")
+    return destination, digest
+
+
+def _run_mpi_parity(work_dir: Path) -> dict[str, Any]:
+    fdm = "mpi_column_halo_g2"
+    mumps = "mpi_mumps_blr_and_inertia_and_hypre_amg"
+    parmetis = "parmetis_ncon3_yig_ggg_airbox"
+    runs, fields, metrics = [], [], {}
+    fdm_err = fem_err = 0.0
+    reference_ids = reference_xyz = None
+    fdm_counts = None
+    for case, kind, sizes in ((fdm, "halo_parity_telemetry", (1, 2, 4)),
+                              (mumps, "signed_nodal_displacement", (1, 2, 4)),
+                              (parmetis, "partition_telemetry", (4,))):
+        for ranks in sizes:
+            result = run_probe("fdm-cpu-hpc-probe" if case == fdm else "fem-cpu-hpc-probe", case, mpi_np=ranks)
+            if case == mumps and "mumps_blr_displacement" not in result:
+                raise ValueError("Historical MUMPS scalar/sample telemetry cannot qualify G8 signed-field parity")
+            marker = result.get("mpi_ranks" if case == fdm else "mpi_size")
+            if type(marker) is not int or marker != ranks or result.get("case") != case:
+                raise ValueError(f"G8 MPI expected measured native {case} at {ranks} ranks")
+            if case != fdm and result.get("ok") is not True:
+                raise ValueError(f"G8 MPI {case} did not complete on {ranks} ranks")
+            # Preserve the native telemetry verbatim. The three arrays from the FEM field
+            # are stored as typed Zarr datasets, and their native payload hash includes them.
+            telemetry = dict(result)
+            if case == fdm:
+                if result.get("measured_against_serial") is not True:
+                    raise ValueError("G8 MPI requires the native distributed comparison against the serial solution")
+                grid = _integer_list(result.get("mpi_grid"), 3, "FDM MPI Cartesian grid", 1)
+                counts = [result.get(k) for k in ("global_n_dof", "sum_owned_dofs", "global_active_cells", "sum_owned_cells")]
+                if (math.prod(grid) != ranks or any(type(v) is not int or v <= 0 for v in counts)
+                        or counts[0] != counts[1] or counts[2] != counts[3]
+                        or (fdm_counts is not None and counts != fdm_counts)):
+                    raise ValueError("G8 MPI FDM partition does not cover the same global problem")
+                fdm_counts = counts
+                fdm_err = max(fdm_err, _fdm_mpi_error(result, ranks))
+                for key in _FDM_MPI_METRICS:
+                    metrics[f"fdm_np{ranks}_{key}"] = result[key]
+            elif case == mumps:
+                ids, xyz, u = _fem_mpi_field(result, ranks)
+                if not fields:
+                    reference_ids, reference_xyz = ids, xyz
+                elif not np.array_equal(ids, reference_ids) or not np.array_equal(xyz, reference_xyz):
+                    raise ValueError("G8 MPI FEM parent vertex order or geometry differs across runs")
+                fields.append(u)
+                delta = u - fields[0]
+                rel_l2 = float(np.linalg.norm(delta) / np.linalg.norm(fields[0]))
+                rel_inf = float(np.max(np.abs(delta)) / np.max(np.abs(fields[0])))
+                fem_err = max(fem_err, rel_l2, rel_inf)
+                metrics.update({f"fem_mumps_blr_u_l2_np{ranks}": result["mumps_blr_u_l2_norm"],
+                                f"fem_np{ranks}_rel_field_l2": rel_l2, f"fem_np{ranks}_rel_field_linf": rel_inf})
+                telemetry["mumps_blr_displacement"] = {
+                    k: v for k, v in result["mumps_blr_displacement"].items()
+                    if k not in ("parent_vertex_ids", "xyz_m", "values_m")
+                }
+            else:
+                if type(result.get("ncon")) is not int or result["ncon"] != 3:
+                    raise ValueError("G8 MPI missing ParMETIS ncon=3 partition")
+                fm, mech, total = [_integer_list(result.get(key), ranks, key, 1)
+                                   for key in ("rank_fm_elems", "rank_mech_elems", "rank_total_elems")]
+                if sum(fm) >= sum(mech) or any(not f <= m <= t for f, m, t in zip(fm, mech, total)):
+                    raise ValueError("G8 MPI inconsistent ParMETIS material ownership")
+                for key in ("par_submesh_pyramid5_count", "par_submesh_air_only_vertex_count", "facekey_mismatch_count"):
+                    if type(result.get(key)) is not int or result[key] != 0:
+                        raise ValueError(f"G8 MPI invalid ParMETIS {key}")
+            runs.append({"probe": case, "ranks": marker, "evidence_kind": kind,
+                         "native_payload_sha256": _native_sha256(result), "telemetry": telemetry})
+
+    if fdm_err >= 1e-12 or not math.isfinite(fem_err) or fem_err >= 1e-9:
+        raise ValueError(f"G8 MPI rank parity exceeds tolerance (FDM {fdm_err:.3e}, FEM {fem_err:.3e})")
+    metrics.update(fdm_mpi_max_rel_err=fdm_err, fem_mpi_max_rel_err=fem_err)
+    receipt = {"schema": "fullmag.g8.mpi.v1", "fem_rank_axis": [1, 2, 4], "components": ["x", "y", "z"], "runs": runs}
+    archive, digest = _write_mpi_archive(work_dir, receipt, metrics, {
+        "fem_parent_vertex_id": (reference_ids, ["vertex"], "1"),
+        "fem_parent_xyz_m": (reference_xyz, ["vertex", "component"], "m"),
+        "fem_displacement_m": (np.stack(fields).astype("<f8", copy=False), ["mpi_run", "vertex", "component"], "m"),
+    })
+    return {
+        "case_id": "g8_parity_mpi_n1_n2_n4_fdm_and_fem",
+        "geometry": "FDM column halo and FEM clamped YIG/GGG Prism6 bilayer in air",
+        "boundary_conditions": "FDM nonperiodic halo and FEM clamped x=0, traction-free elsewhere",
+        "si_parameters": {"mpi_ranks_tested": [1, 2, 4]},
+        "observable_definition": "FDM native serial-reference errors and FEM signed displacement relative L2 and Linf",
+        "reference_oracle": {"fdm_mpi_bound": 1e-12, "fem_mpi_bound": 1e-9},
+        "measured_value": {**metrics, "parmetis_ncon3_ok": True},
+        "error_norm": {"fdm_mpi_err": fdm_err, "fem_mpi_err": fem_err},
+        "tolerance": {"fdm_mpi": 1e-12, "fem_mpi": 1e-9}, "passed": True,
+        "resolved_execution_lane": "fdm_cpu_native_hpc_mpi + fem_cpu_mumps_blr_mpi",
+        "execution_receipt": {"probes": [fdm, mumps, parmetis], "archive": str(archive),
+                              "runs": [{k: v for k, v in r.items() if k != "telemetry"} for r in runs]},
+        "zarr_archive_sha256": digest,
+    }
 
 
 def _load_zarr_field_last(out_dir: Path, name: str) -> np.ndarray:
@@ -847,51 +1030,11 @@ def _run_part_b_four_lane_and_mpi_parity(work_dir: Path) -> tuple[list[dict[str,
 
     # Parity 4: MPI N = 1, 2, 4 (< 1e-12 FDM column halo, < 1e-9 FEM MUMPS BLR + ParMETIS ncon=3)
     print("[G8] Running MPI N = 1, 2, 4 parity checks (FDM column halo < 1e-12 & FEM MUMPS BLR < 1e-9)...")
-    fdm_mpi_1 = run_probe("fdm-cpu-hpc-probe", "mpi_column_halo_g2", mpi_np=1)
-    fdm_mpi_2 = run_probe("fdm-cpu-hpc-probe", "mpi_column_halo_g2", mpi_np=2)
-    fdm_mpi_4 = run_probe("fdm-cpu-hpc-probe", "mpi_column_halo_g2", mpi_np=4)
-    fdm_mpi_err = max(
-        _fdm_mpi_error(result, ranks)
-        for ranks, result in ((1, fdm_mpi_1), (2, fdm_mpi_2), (4, fdm_mpi_4))
-    )
-    assert fdm_mpi_err < 1.0e-12, f"[G8:MPI_FDM] parity {fdm_mpi_err:.3e} >= 1e-12"
-
-    fem_parmetis = run_probe("fem-cpu-hpc-probe", "parmetis_ncon3_yig_ggg_airbox", mpi_np=4)
-    fem_mumps_1 = run_probe("fem-cpu-hpc-probe", "mpi_mumps_blr_and_inertia_and_hypre_amg", mpi_np=1)
-    fem_mumps_2 = run_probe("fem-cpu-hpc-probe", "mpi_mumps_blr_and_inertia_and_hypre_amg", mpi_np=2)
-    fem_mumps_4 = run_probe("fem-cpu-hpc-probe", "mpi_mumps_blr_and_inertia_and_hypre_amg", mpi_np=4)
-    assert fem_parmetis.get("ok") is True, fem_parmetis
-    u1 = float(fem_mumps_1["mumps_blr_u_l2_norm"])
-    u2 = float(fem_mumps_2["mumps_blr_u_l2_norm"])
-    u4 = float(fem_mumps_4["mumps_blr_u_l2_norm"])
-    fem_mpi_err = max(abs(u2 - u1) / max(abs(u1), 1.0e-30), abs(u4 - u1) / max(abs(u1), 1.0e-30))
-    assert fem_mpi_err < 1.0e-9, f"[G8:MPI_FEM] MUMPS BLR N=1,2,4 parity {fem_mpi_err:.3e} >= 1e-9"
-
-    out_cases.append(
-        {
-            "case_id": "g8_parity_mpi_n1_n2_n4_fdm_and_fem",
-            "geometry": "Distributed 1/2/4-rank FDM column halo + FEM YIG/GGG airbox ParMETIS ncon=3 & MUMPS BLR",
-            "boundary_conditions": "MPI N = 1, 2, 4 ranks (OpenMPI, OMP_NUM_THREADS=1)",
-            "si_parameters": {"mpi_ranks_tested": [1, 2, 4]},
-            "observable_definition": "MPI N=1,2,4 parity: FDM column halo (< 1e-12) and FEM MUMPS BLR (< 1e-9)",
-            "reference_oracle": {"fdm_mpi_bound": 1.0e-12, "fem_mpi_bound": 1.0e-9},
-            "measured_value": {
-                "fdm_mpi_max_rel_err": fdm_mpi_err,
-                "fem_mumps_blr_u_l2_np1": u1,
-                "fem_mumps_blr_u_l2_np2": u2,
-                "fem_mumps_blr_u_l2_np4": u4,
-                "fem_mpi_max_rel_err": fem_mpi_err,
-                "parmetis_ncon3_ok": bool(fem_parmetis.get("ok")),
-            },
-            "error_norm": {"fdm_mpi_err": fdm_mpi_err, "fem_mpi_err": fem_mpi_err},
-            "tolerance": {"fdm_mpi": 1.0e-12, "fem_mpi": 1.0e-9},
-            "passed": True,
-            "resolved_execution_lane": "fdm_cpu_native_hpc_mpi + fem_cpu_mumps_blr_mpi",
-            "execution_receipt": {"probes": ["mpi_4rank_column_halo_parity", "parmetis_ncon3_yig_ggg_airbox", "mpi_mumps_blr_and_inertia_and_hypre_amg"]},
-            "zarr_archive_sha256": r_fem_cpu["sha"],
-        }
-    )
-    print(f"  PASS MPI N=1,2,4 parity: FDM={fdm_mpi_err:.3e} (<1e-12), FEM MUMPS BLR={fem_mpi_err:.3e} (<1e-9)")
+    mpi = _run_mpi_parity(work_dir)
+    out_cases.append(mpi)
+    archives[mpi["case_id"]] = mpi["zarr_archive_sha256"]
+    print(f"  PASS MPI N=1,2,4: FDM={mpi['error_norm']['fdm_mpi_err']:.3e}, "
+          f"FEM signed displacement={mpi['error_norm']['fem_mpi_err']:.3e}")
     return out_cases, archives
 
 

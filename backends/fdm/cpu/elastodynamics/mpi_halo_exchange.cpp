@@ -2837,6 +2837,7 @@ bool MpiCartesianColumnHalo::run_distributed_parity_check(
     out_metrics.rel_e_el_diff = std::fabs(ws_mpi.last_e_el - ws_ref.last_e_el) / std::max(std::fabs(ws_ref.last_e_el), 1.0e-30);
     out_metrics.rel_e_kin_diff = std::fabs(ws_mpi.last_e_kin_el - ws_ref.last_e_kin_el) / std::max(std::fabs(ws_ref.last_e_kin_el), 1.0e-30);
     out_metrics.rel_e_mel_diff = std::fabs(ws_mpi.last_e_mel - ws_ref.last_e_mel) / std::max(std::fabs(ws_ref.last_e_mel), 1.0e-30);
+    out_metrics.measured_against_serial = true;
     ws_mpi.mpi_halo.reset();
 #else
     out_metrics.sum_owned_dofs = my_owned_dofs;

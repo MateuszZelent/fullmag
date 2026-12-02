@@ -18,11 +18,13 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <filesystem>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -4727,6 +4729,7 @@ bool probe_hpc_parmetis_ncon3_yig_ggg_airbox(std::string &out_json, std::string 
     oss << std::setprecision(16)
         << "{"
         << "\"ok\":true,"
+        << "\"case\":\"parmetis_ncon3_yig_ggg_airbox\","
         << "\"mpi_size\":" << pres.mpi_size << ","
         << "\"ncon\":" << pres.ncon << ","
         << "\"interface_adjwgt\":" << pres.interface_adjwgt << ","
@@ -4751,6 +4754,80 @@ bool probe_hpc_parmetis_ncon3_yig_ggg_airbox(std::string &out_json, std::string 
     return true;
 #endif
 }
+
+#ifdef MFEM_USE_MPI
+// The global true-DOF numbers change with the partition. Bind each P1 owner
+// to the same parent vertex and Cartesian component on every communicator.
+struct MumpsProbeDisplacement {
+    std::vector<uint32_t> parent_ids;
+    std::vector<int> owned_dofs;
+    std::vector<double> values;
+};
+
+static bool collect_mumps_probe_displacement(
+    const FemMeshRuntimeState &parent, mfem::ParFiniteElementSpace &fes,
+    const mfem::HypreParVector &solution, MumpsProbeDisplacement &out, std::string &error
+) {
+    std::set<uint32_t> active;
+    for (uint32_t e = 0; e < parent.n_elements; ++e) {
+        if (parent.cell_markers[e] == 1u || parent.cell_markers[e] == 2u) {
+            active.insert(parent.cell_nodes.begin() + parent.cell_offsets[e],
+                          parent.cell_nodes.begin() + parent.cell_offsets[e + 1]);
+        }
+    }
+    out.parent_ids.assign(active.begin(), active.end());
+    const int size = static_cast<int>(3 * active.size()); // fixed 6 x 4 x 3 probe
+    int local_ok = size == fes.GlobalTrueVSize() && solution.Size() == fes.GetTrueVSize();
+    std::map<std::array<double, 3>, size_t> by_point;
+    for (size_t i = 0; i < out.parent_ids.size(); ++i) {
+        const double *p = &parent.nodes_xyz[3u * out.parent_ids[i]];
+        if (!by_point.emplace(std::array<double, 3>{p[0], p[1], p[2]}, i).second) local_ok = 0;
+    }
+    std::vector<int> hits(size, 0), seen(solution.Size(), 0);
+    out.values.assign(size, 0.0);
+    mfem::Array<int> scalar;
+    const auto &mesh = *fes.GetParMesh();
+    for (int v = 0; v < mesh.GetNV(); ++v) {
+        const auto *p = mesh.GetVertex(v);
+        const auto slot = by_point.find({p[0], p[1], p[2]});
+        fes.GetVertexDofs(v, scalar);
+        if (slot == by_point.end() || scalar.Size() != 1 || scalar[0] < 0) {
+            local_ok = 0;
+            continue;
+        }
+        for (int d = 0; d < 3; ++d) {
+            const int tdof = fes.GetLocalTDofNumber(fes.DofToVDof(scalar[0], d));
+            if (tdof < 0) continue; // a different rank owns this component
+            if (tdof >= solution.Size() || !std::isfinite(solution(tdof))) {
+                local_ok = 0;
+                continue;
+            }
+            const size_t j = 3 * slot->second + d;
+            ++seen[tdof];
+            ++hits[j];
+            out.values[j] = solution(tdof);
+        }
+    }
+    const int owned = static_cast<int>(std::count(seen.begin(), seen.end(), 1));
+    if (owned != solution.Size()) local_ok = 0;
+    const MPI_Comm comm = fes.GetComm();
+    int all_ok;
+    MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);
+    if (!all_ok) {
+        error = "MUMPS probe could not map every owned P1 displacement DOF to a unique parent vertex";
+        return false;
+    }
+    MPI_Allreduce(MPI_IN_PLACE, hits.data(), size, MPI_INT, MPI_SUM, comm);
+    if (std::count(hits.begin(), hits.end(), 1) != size) {
+        error = "MUMPS probe displacement has missing or multiply owned global DOFs";
+        return false;
+    }
+    MPI_Allreduce(MPI_IN_PLACE, out.values.data(), size, MPI_DOUBLE, MPI_SUM, comm);
+    out.owned_dofs.resize(fes.GetNRanks());
+    MPI_Allgather(&owned, 1, MPI_INT, out.owned_dofs.data(), 1, MPI_INT, comm);
+    return true;
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Task 12 HPC Probe 4: Distributed MpiMumpsElasticSolver (BLR + Exact Sylvester Inertia)
@@ -4896,6 +4973,8 @@ bool probe_hpc_mpi_mumps_blr_and_inertia_and_hypre_amg(std::string &out_json, st
     MumpsSolveDiagnostics diag_qs{};
     if (!mumps_qs.solve_hypre_par_vector(*K_clamped, b_clamped, u_qs_mumps, diag_qs, error)) return false;
 
+    MumpsProbeDisplacement displacement;
+    if (!collect_mumps_probe_displacement(parent_st, par_fespace, u_qs_mumps, displacement, error)) return false;
     const double u_qs_l2 = par_vec_norm(u_qs_mumps);
     mfem::HypreParVector ku_qs(*b_free);
     K_clamped->Mult(u_qs_mumps, ku_qs);
@@ -5208,9 +5287,10 @@ bool probe_hpc_mpi_mumps_blr_and_inertia_and_hypre_amg(std::string &out_json, st
     }
 
     std::ostringstream oss;
-    oss << std::setprecision(16)
+    oss << std::setprecision(std::numeric_limits<double>::max_digits10)
         << "{"
         << "\"ok\":true,"
+        << "\"case\":\"mpi_mumps_blr_and_inertia_and_hypre_amg\","
         << "\"mpi_size\":" << mpi_size << ","
         << "\"global_ndofs\":" << global_ndofs << ","
         << "\"mumps_blr_icntl28\":" << mumps_qs.applied_icntl28() << ","
@@ -5221,6 +5301,28 @@ bool probe_hpc_mpi_mumps_blr_and_inertia_and_hypre_amg(std::string &out_json, st
         << "\"mumps_blr_force_balance_rel\":" << diag_qs.force_balance_rel << ","
         << "\"mumps_blr_u_l2_norm\":" << u_qs_l2 << ","
         << "\"mumps_blr_elastic_energy_j\":" << e_el_qs << ","
+        << "\"mumps_blr_displacement\":{\"layout\":\"parent_vertex_id_ascending_xyz\",\"unit\":\"m\",";
+    auto write_array = [&](const char *name, const auto &v) {
+        oss << "\"" << name << "\":[";
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i) oss << ",";
+            oss << v[i];
+        }
+        oss << "]";
+    };
+    write_array("parent_vertex_ids", displacement.parent_ids);
+    oss << ",";
+    std::vector<double> parent_xyz;
+    for (const uint32_t v : displacement.parent_ids) {
+        const auto first = parent_st.nodes_xyz.begin() + 3u * v;
+        parent_xyz.insert(parent_xyz.end(), first, first + 3);
+    }
+    write_array("xyz_m", parent_xyz);
+    oss << ",";
+    write_array("owned_dofs_per_rank", displacement.owned_dofs);
+    oss << ",";
+    write_array("values_m", displacement.values);
+    oss << "},"
         << "\"mumps_blr_probe_u\":[";
     for (int k = 0; k < 9; ++k) {
         if (k > 0) oss << ",";

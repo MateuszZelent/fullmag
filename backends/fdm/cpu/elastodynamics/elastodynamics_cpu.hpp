@@ -611,6 +611,7 @@ private:
 
 /* ── 2D Column OpenMPI Decomposition (Px x Py x 1) with Halo g in {1, 2} ── */
 struct MpiHaloParityMetrics {
+    bool measured_against_serial = false;
     int mpi_ranks = 1;
     int mpi_grid[3]{1, 1, 1};
     int halo_width = 1;

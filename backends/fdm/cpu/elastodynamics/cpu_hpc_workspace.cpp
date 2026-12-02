@@ -5509,6 +5509,7 @@ bool cpu_hpc_run_probe(
             const auto maps = inspect_proc_self_maps_omp_hygiene();
             oss << "{\"case\":\"" << cname << "\","
                 << "\"periodic_xy\":" << (is_periodic_xy ? "true" : "false") << ","
+                << "\"measured_against_serial\":" << (pm.measured_against_serial ? "true" : "false") << ","
                 << "\"mpi_ranks\":" << pm.mpi_ranks << ","
                 << "\"mpi_grid\":[" << pm.mpi_grid[0] << "," << pm.mpi_grid[1] << "," << pm.mpi_grid[2] << "],"
                 << "\"halo_width\":" << pm.halo_width << ","

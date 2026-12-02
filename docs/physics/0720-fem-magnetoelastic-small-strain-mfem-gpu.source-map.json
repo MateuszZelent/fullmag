@@ -49,6 +49,8 @@
         "source-fem-cpu-mkl-pardiso",
         "source-fem-cpu-parmetis-ncon3",
         "source-fem-cpu-mumps",
+        "source-fem-mpi-displacement",
+        "source-g8-mpi-field-comparison",
         "source-fem-cpu-mpi-hypre",
         "source-fem-gpu-runtime",
         "source-fem-gpu-cudss",
@@ -171,6 +173,18 @@
       "path": "backends/fem/cpu/mfem/mechanics/mumps_elastic_solver.cpp",
       "symbol": "factorize_hypre_par_matrix",
       "responsibility": "Distributed MPI MUMPS (dmumps_c) direct solver with ParMETIS ordering (ICNTL(28)=2, ICNTL(29)=2), BLR compression (ICNTL(35)=1, CNTL(7)=1e-9), and exact lossless Sylvester inertia (ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0)."
+    },
+    {
+      "id": "source-fem-mpi-displacement",
+      "path": "backends/fem/cpu/mfem/mechanics/mechanics_runtime.cpp",
+      "symbol": "collect_mumps_probe_displacement",
+      "responsibility": "Exports the measured signed Cartesian displacement in parent vertex order and verifies unique ownership of each distributed true DOF in the G8 probe."
+    },
+    {
+      "id": "source-g8-mpi-field-comparison",
+      "path": "examples/validation/magnetoelastic_g8_four_lane_parity.py",
+      "symbol": "_run_mpi_parity",
+      "responsibility": "Compares the signed displacement on one, two and four MPI ranks and stores the contributing FEM and FDM measurements in the G8 archive."
     },
     {
       "id": "source-fem-cpu-mpi-hypre",

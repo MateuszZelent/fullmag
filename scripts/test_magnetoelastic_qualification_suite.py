@@ -328,9 +328,9 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
         from examples.validation.magnetoelastic_g8_four_lane_parity import _fdm_mpi_error
 
         good = dict(case="mpi_column_halo_g2", mpi_ranks=2, rel_u_diff=0.0, rel_v_diff=1e-14,
-                    rel_e_el_diff=0.0, rel_e_mel_diff=0.0)
+                    rel_e_el_diff=0.0, rel_e_kin_diff=0.0, rel_e_mel_diff=0.0)
         self.assertEqual(_fdm_mpi_error(good, 2), 1e-14)
-        for key in ("rel_u_diff", "rel_v_diff", "rel_e_el_diff", "rel_e_mel_diff"):
+        for key in ("rel_u_diff", "rel_v_diff", "rel_e_el_diff", "rel_e_kin_diff", "rel_e_mel_diff"):
             for value in (None, float("nan"), float("inf"), -1.0, True):
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     _fdm_mpi_error(dict(good, **{key: value}), 2)
@@ -338,6 +338,118 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                 _fdm_mpi_error({k: v for k, v in good.items() if k != key}, 2)
         with self.assertRaises(ValueError):
             _fdm_mpi_error(good, 4)
+
+    def test_g8_archive_binds_each_measured_mpi_run_and_signed_field(self) -> None:
+        import hashlib
+        from unittest.mock import patch
+        from examples.validation import magnetoelastic_g8_four_lane_parity as g8
+
+        fdm = "mpi_column_halo_g2"
+        mumps = "mpi_mumps_blr_and_inertia_and_hypre_amg"
+        part = "parmetis_ncon3_yig_ggg_airbox"
+        u = np.array([[0, 0, 0], [1, -3, 5], [-2, 4, 6], [3, 2, -1], [1, -4, 7]], dtype=float) * 1e-9
+        xyz = [[0, 0, 0], [6e-6, 3e-6, 4.05e-6], [3e-6, 6e-6, 2e-6], [6e-6, 6e-6, 0], [2e-6, 0, 0]]
+        def native(probe, case, *, mpi_np):
+            if case == fdm:
+                self.assertEqual(probe, "fdm-cpu-hpc-probe")
+                return dict(case=fdm, measured_against_serial=True, mpi_ranks=mpi_np, mpi_grid=[mpi_np, 1, 1], global_active_cells=16,
+                            sum_owned_cells=16, global_n_dof=52, sum_owned_dofs=52, rel_u_diff=1e-14,
+                            rel_v_diff=0., rel_e_el_diff=0., rel_e_kin_diff=0., rel_e_mel_diff=0.)
+            self.assertEqual(probe, "fem-cpu-hpc-probe")
+            if case == part:
+                return dict(case=part, ok=True, mpi_size=mpi_np, ncon=3, rank_fm_elems=[1]*mpi_np,
+                            rank_mech_elems=[2]*mpi_np, rank_total_elems=[4]*mpi_np,
+                            par_submesh_pyramid5_count=0, par_submesh_air_only_vertex_count=0, facekey_mismatch_count=0)
+            self.assertEqual(case, mumps)
+            measured = u.copy()
+            measured[-1, -1] *= 1 + mpi_np*1e-11
+            field = dict(layout="parent_vertex_id_ascending_xyz", unit="m", parent_vertex_ids=[2, 4, 9, 15, 16],
+                         xyz_m=np.ravel(xyz).tolist(), values_m=measured.ravel().tolist(),
+                         owned_dofs_per_rank=[len(a) for a in np.array_split(u.ravel(), mpi_np)])
+            return dict(case=mumps, ok=True, mpi_size=mpi_np, global_ndofs=u.size,
+                        mumps_blr_icntl28=2, mumps_blr_icntl29=2, mumps_blr_icntl35=1,
+                        mumps_blr_rel_residual=1e-14, mumps_blr_force_balance_rel=2e-14,
+                        mumps_blr_u_l2_norm=float(np.linalg.norm(measured)), mumps_blr_probe_u=measured[1:4].ravel().tolist(),
+                        mumps_blr_displacement=field)
+
+        with TemporaryDirectory() as directory:
+            with patch.object(g8, "run_probe", side_effect=native) as mocked:
+                result = g8._run_mpi_parity(Path(directory))
+            self.assertEqual(mocked.call_count, 7)
+            archive = Path(result["execution_receipt"]["archive"])
+            digest = result["zarr_archive_sha256"]
+            self.assertEqual(digest, g8.zarr_tree_sha256(archive))
+            root = archive / "state.zarr"
+            runs = json.loads((root / ".zattrs").read_text())["runs"]
+            self.assertEqual([(r["probe"], r["ranks"]) for r in runs],
+                             [(case, n) for case in (fdm, mumps) for n in (1, 2, 4)] + [(part, 4)])
+            for entry in runs:
+                self.assertRegex(entry["native_payload_sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual({r["evidence_kind"] for r in runs}, {"halo_parity_telemetry", "signed_nodal_displacement", "partition_telemetry"})
+            arr = root / "fem_displacement_m"
+            self.assertEqual(json.loads((arr / ".zarray").read_text())["shape"], [3, len(u), 3])
+            chunk = arr / "0.0.0"
+            actual = np.fromfile(chunk, dtype="<f8").reshape(3, -1, 3)
+            ids = np.fromfile(root / "fem_parent_vertex_id" / "0", dtype="<i8").tolist()
+            coords = np.fromfile(root / "fem_parent_xyz_m" / "0.0", dtype="<f8").tolist()
+            for entry in runs:
+                case, ranks = entry["probe"], entry["ranks"]
+                restored = dict(entry["telemetry"])
+                if case == mumps:
+                    axis = (1, 2, 4).index(ranks)
+                    restored["mumps_blr_displacement"] = {
+                        **restored["mumps_blr_displacement"], "parent_vertex_ids": ids,
+                        "xyz_m": coords, "values_m": actual[axis].ravel().tolist(),
+                    }
+                cmd = "fdm-cpu-hpc-probe" if case == fdm else "fem-cpu-hpc-probe"
+                self.assertEqual(restored, native(cmd, case, mpi_np=ranks))
+                raw = json.dumps(restored, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                self.assertEqual(hashlib.sha256(raw.encode()).hexdigest(), entry["native_payload_sha256"])
+            self.assertGreater(result["measured_value"]["fem_np4_rel_field_l2"], 0)
+            with patch.object(g8, "run_probe", side_effect=native):
+                self.assertEqual(digest, g8._run_mpi_parity(Path(directory))["zarr_archive_sha256"])
+                chunk.write_bytes((-actual).astype("<f8").tobytes())
+                self.assertNotEqual(digest, g8.zarr_tree_sha256(archive))
+                with self.assertRaisesRegex(ValueError, "archive"):
+                    g8._run_mpi_parity(Path(directory))
+                chunk.unlink()
+                with self.assertRaisesRegex(ValueError, "archive"):
+                    g8._run_mpi_parity(Path(directory))
+
+        def corrupted(case, key, expected):
+            def probe(cmd, name, *, mpi_np):
+                p = native(cmd, name, mpi_np=mpi_np)
+                if name != case or mpi_np != 4:
+                    return p
+                if key == "legacy":
+                    p.pop("mumps_blr_displacement")
+                elif key == "sign":
+                    p["mumps_blr_displacement"]["values_m"][-1] *= -1  # leaves both norm and nine samples intact
+                elif key == "permutation":
+                    v = p["mumps_blr_displacement"]["values_m"]
+                    v[-2], v[-1] = v[-1], v[-2]
+                elif key in ("parent_vertex_ids", "xyz_m", "owned_dofs_per_rank", "values_m"):
+                    p["mumps_blr_displacement"][key] = expected
+                else:
+                    p[key] = expected
+                return p
+            return probe
+
+        for case, key, value in (
+            (mumps, "sign", None), (mumps, "permutation", None), (mumps, "legacy", None),
+            (mumps, "parent_vertex_ids", [2, 9, 4, 15, 16]), (mumps, "parent_vertex_ids", [2, 4, 9, 15, 17]),
+            (mumps, "xyz_m", np.ravel(xyz[::-1]).tolist()), (mumps, "values_m", [float("nan")]*u.size),
+            (mumps, "owned_dofs_per_rank", [5, 5, 4, 2]), (mumps, "mumps_blr_u_l2_norm", 1.0),
+            (mumps, "mumps_blr_probe_u", [-4.]*9), (mumps, "mumps_blr_rel_residual", -1.0),
+            (mumps, "mpi_size", 2), (mumps, "case", fdm), (part, "mpi_size", 1),
+            (part, "rank_mech_elems", [2]*3), (fdm, "mpi_grid", [1, 1, 1]),
+            (fdm, "measured_against_serial", False), (fdm, "sum_owned_dofs", 0), (fdm, "rel_e_kin_diff", float("inf")),
+        ):
+            with self.subTest(case=case, key=key), TemporaryDirectory() as directory:
+                with patch.object(g8, "run_probe", side_effect=corrupted(case, key, value)):
+                    with self.assertRaises(ValueError):
+                        g8._run_mpi_parity(Path(directory))
+                self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_g8_supports_mpi_batch_import_hook(self) -> None:
         g8_source = (REPO_ROOT / G_SCRIPTS[7][1]).read_text(encoding="utf-8")

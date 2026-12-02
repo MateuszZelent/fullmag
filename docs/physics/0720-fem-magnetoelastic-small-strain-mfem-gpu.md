@@ -482,7 +482,16 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
   $\|b - Ax\|_2 \le \tau_{\text{rel}}\|b\|_2 + \tau_{\text{abs}}$ even on skewed scales.
 - **Temporal convergence & `G1`–`G8`:** Damped Central Difference and `Generalized-α` verify
   2nd-order convergence (error ratio $\approx 4.0$ under halving $\Delta t$), plus full `G1`–`G8`
-  and `MPI` rank invariance ($N \in \{1, 2, 4\}$).
+  and MPI rank invariance at $N=1,2,4$.
+- G8 compares the signed clamped MUMPS displacement (m) in global parent-vertex order
+  with $x,y,z$ components per P1 vertex. Each component has exactly one true-DOF owner.
+  Both $\|u_N-u_1\|_2/\|u_1\|_2$ and the maximum componentwise discrepancy scaled by
+  $\|u_1\|_\infty$ must be below $10^{-9}$. The FDM column-halo probe supplies native
+  serial-reference errors for displacement, velocity and elastic, kinetic and magnetoelastic
+  energies below $10^{-12}$. The dedicated measurement archive binds these six runs and the
+  four-rank ParMETIS partition telemetry to their native rank counts and payload hashes.
+  Historical scalar norms and three sampled FEM vertices alone cannot qualify this field gate.
+  The executable check lives in `examples/validation/magnetoelastic_g8_four_lane_parity.py`.
 
 ---
 
