@@ -7,12 +7,16 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import ModuleType
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from fullmag.model import Problem, Relaxation, StageAutosave, TableAutosave, TimeEvolution
 from fullmag.model.antenna_inventory import AntennaAuthoringInventory
 from fullmag.model.structure import MagnetizationAssignment
 from fullmag.runtime.output_storage_lowering import configure_problem_ir_autosave
+
+if TYPE_CHECKING:
+    from fullmag.runtime.provenance import CallSiteRecord
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +177,7 @@ class LoadedProblem:
     workspace_problem: Problem | None = None
     auto_execute_stages: bool = False
     antenna_inventory: AntennaAuthoringInventory = field(default_factory=AntennaAuthoringInventory)
+    provenance_trace: list[CallSiteRecord] = field(default_factory=list)
 
     def has_declared_execution_profile(self) -> bool:
         """Whether any lowered problem in this script uses typed execution intent.
@@ -411,6 +416,7 @@ def load_problem_from_script(
     source_bytes: bytes | None = None,
     material_catalog: Iterable[Mapping[str, object]] | None = None,
     material_catalog_unavailable: bool = False,
+    capture_provenance: bool = False,
 ) -> LoadedProblem:
     import fullmag.world as world
     from fullmag._material_versions import _bind_catalog, _bind_unavailable_catalog
@@ -459,6 +465,13 @@ def load_problem_from_script(
                 .replace("\r\n", "\n")
                 .replace("\r", "\n")
             )
+        recorder = None
+        if capture_provenance:
+            from fullmag.runtime.provenance import capture_provenance as _capture_provenance
+
+            recorder = stack.enter_context(
+                _capture_provenance(source_path, source_text=source_text)
+            )
         code = compile(source_text, str(source_path), "exec", dont_inherit=dont_inherit)
         exec(code, module.__dict__)
         workspace_problem = world.capture_workspace_problem()
@@ -467,12 +480,15 @@ def load_problem_from_script(
             # build() can author declarations itself. Keep capture alive until
             # it returns, and use its returned Problem rather than ambient world.
             workspace_problem, extracted_entrypoint_kind = _extract_problem(module)
+        if recorder is not None and workspace_problem is not None:
+            recorder.bind_problem_objects(workspace_problem)
         execution_problem = workspace_problem
         antenna_inventory = world.capture_antenna_authoring_inventory()
         if workspace_problem is not None:
             workspace_problem = antenna_inventory.merge_into(workspace_problem)
         declared_stages = world.capture_declared_stages()
         captured_stages = world.finish_script_capture()
+        provenance_trace = list(recorder.records) if recorder is not None else []
         if captured_stages:
             loaded_stages = tuple(
                 LoadedStage(
@@ -499,6 +515,7 @@ def load_problem_from_script(
                 workspace_problem=workspace_problem,
                 auto_execute_stages=True,
                 antenna_inventory=antenna_inventory,
+                provenance_trace=provenance_trace,
             )
 
         if declared_stages and workspace_problem is not None:
@@ -526,6 +543,7 @@ def load_problem_from_script(
                 workspace_problem=workspace_problem,
                 auto_execute_stages=False,
                 antenna_inventory=antenna_inventory,
+                provenance_trace=provenance_trace,
             )
 
         if workspace_problem is not None:
@@ -538,6 +556,7 @@ def load_problem_from_script(
                 stages=(),
                 workspace_problem=workspace_problem,
                 antenna_inventory=antenna_inventory,
+                provenance_trace=provenance_trace,
             )
 
 

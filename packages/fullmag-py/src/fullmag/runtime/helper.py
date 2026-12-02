@@ -254,6 +254,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     export_scene.add_argument("--script", required=True, help="Path to Python script.")
     _add_source_snapshot_argument(export_scene)
+    export_scene.add_argument(
+        "--with-provenance",
+        action="store_true",
+        help="Capture lightweight call-site provenance trace and include it as provenance_trace in the exported JSON.",
+    )
 
     rewrite_scene = subparsers.add_parser(
         "rewrite-scene-document",
@@ -374,6 +379,42 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disallow MuMax3 fork/custom extensions not in upstream MuMax3.",
     )
+
+    render_fragment = subparsers.add_parser(
+        "render-domain-fragment",
+        help="Render a single script_builder domain fragment as canonical Python and StatementIR JSON.",
+    )
+    render_fragment.add_argument(
+        "--domain",
+        required=True,
+        help="Canonical script_builder domain name (e.g. geometry_materials, stages).",
+    )
+    render_fragment.add_argument(
+        "--payload-json",
+        required=True,
+        help="Path to a JSON object file containing the domain payload, or '-' to read from stdin.",
+    )
+    render_fragment.add_argument(
+        "--surface",
+        choices=("study", "flat", "build_fn"),
+        default="study",
+        help="Target Fullmag Python authoring surface.",
+    )
+    render_fragment.add_argument(
+        "--style-json",
+        default=None,
+        help="Optional path to a JSON file with StyleHints or Rust DetectedStyle fields, or '-' for stdin.",
+    )
+
+    export_dsl_schema = subparsers.add_parser(
+        "export-dsl-schema",
+        help="Export the single-source dsl_schema.v1 JSON catalog (stdout or --out file).",
+    )
+    export_dsl_schema.add_argument(
+        "--out",
+        default=None,
+        help="Optional output path to write deterministic dsl_schema.v1.json atomically.",
+    )
     return parser
 
 
@@ -440,6 +481,76 @@ def main(argv: Sequence[str] | None = None) -> int:
             _write_json({"schema": "fullmag.ready-antenna-rejection.v1", "message": str(error)})
             return 3
         _write_json({"terms": terms})
+        return 0
+
+    if args.command == "render-domain-fragment":
+        from fullmag.runtime.script_builder.render import render_domain_fragment_payload
+        from fullmag.runtime.script_builder.statement_ir import StyleHints
+
+        max_fragment_input_bytes = 8 * 1024 * 1024
+
+        def _read_bounded_json_object(source_spec: str, label: str) -> dict[str, object]:
+            if source_spec == "-":
+                text = sys.stdin.read(max_fragment_input_bytes + 1)
+                if len(text.encode("utf-8")) > max_fragment_input_bytes:
+                    raise ValueError(f"{label} exceeds 8 MiB limit")
+            else:
+                with Path(source_spec).open("rb") as stream:
+                    raw = stream.read(max_fragment_input_bytes + 1)
+                if len(raw) > max_fragment_input_bytes:
+                    raise ValueError(f"{label} exceeds 8 MiB limit")
+                text = raw.decode("utf-8")
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict):
+                raise ValueError(f"{label} must be a JSON object")
+            return parsed
+
+        try:
+            if args.payload_json == "-" and args.style_json == "-":
+                raise ValueError("cannot read both --payload-json and --style-json from stdin")
+            payload_obj = _read_bounded_json_object(args.payload_json, "payload JSON")
+            style_hints = (
+                StyleHints.from_mapping(_read_bounded_json_object(args.style_json, "style JSON"))
+                if args.style_json is not None
+                else None
+            )
+            result = render_domain_fragment_payload(
+                args.domain,
+                payload_obj,
+                surface=args.surface,
+                style=style_hints,
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as error:
+            _write_json(
+                {
+                    "schema": "fullmag.domain-fragment-rejection.v1",
+                    "domain": args.domain,
+                    "surface": args.surface,
+                    "message": str(error),
+                }
+            )
+            return 3
+        _write_json(result)
+        return 0
+
+    if args.command == "export-dsl-schema":
+        from fullmag.runtime.dsl_schema import (
+            build_dsl_schema_v1,
+            serialize_dsl_schema_v1,
+            write_dsl_schema_v1_snapshot,
+        )
+
+        if args.out:
+            out_path, schema = write_dsl_schema_v1_snapshot(Path(args.out))
+            _write_json(
+                {
+                    "schema_version": schema["schema_version"],
+                    "schema_sha256": schema["schema_sha256"],
+                    "out": str(out_path.resolve()),
+                }
+            )
+            return 0
+        sys.stdout.write(serialize_dsl_schema_v1(build_dsl_schema_v1()))
         return 0
 
     if args.command in {"export-scene-ir", "export-scene-config"}:
@@ -584,6 +695,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "export-scene-document":
         emit_progress(f"Loading Python script {Path(args.script).name}")
         source_bytes = _read_source_snapshot(getattr(args, "source_snapshot", None))
+        with_provenance = bool(getattr(args, "with_provenance", False))
         try:
             loaded = load_problem_from_script(
                 Path(args.script),
@@ -591,6 +703,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 source_bytes=source_bytes,
                 material_catalog=getattr(args, "material_catalog", None),
                 material_catalog_unavailable=getattr(args, "material_catalog_unavailable", False),
+                capture_provenance=with_provenance,
             )
         except Exception as error:
             # The script itself failed for these exact bytes; the caller has
@@ -601,7 +714,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             draft = export_builder_draft(loaded)
         except PinnedFemMeshSourceOutsideRoot as error:
             raise ScriptLoadRejected(error, Path(args.script)) from error
-        print(json.dumps(build_scene_document_from_builder(draft)))
+        scene_payload = build_scene_document_from_builder(draft)
+        if with_provenance:
+            scene_payload = dict(scene_payload)
+            scene_payload["provenance_trace"] = [
+                record.to_dict() for record in getattr(loaded, "provenance_trace", ())
+            ]
+        print(json.dumps(scene_payload))
         emit_progress("Scene document exported")
         return 0
 

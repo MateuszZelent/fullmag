@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-import tempfile
 from pathlib import Path
 from typing import Iterator, Mapping
 
@@ -18,12 +17,14 @@ from fullmag.runtime.output_storage_lowering import (
 from fullmag.model.constraints import FrozenSpins
 from fullmag.model.selection import SelectionDefinition
 from fullmag.runtime.fem_demag_accuracy import validate_fem_demag_accuracy_contract
-from fullmag.runtime.loader import LoadedProblem, load_problem_from_script
+from fullmag.runtime.loader import LoadedProblem
 from fullmag.runtime.run_config_export import RunConfigExportOptions, export_run_config
 from fullmag.runtime.execution_intent import validate_execution_intent_fields
 from fullmag.runtime.scene_document import build_builder_from_scene_document, validate_fem_domain_mesh_reference
 from fullmag.runtime.script_builder import (
-    _enabled_scene_stages, _scene_antenna_stage_sequence, render_scene_document_as_script,
+    _enabled_scene_stages,
+    _scene_antenna_stage_sequence,
+    materialize_loaded_problem,
 )
 
 _SCENE_DOCUMENT_FIELDS = frozenset(
@@ -253,65 +254,66 @@ def _capture_scene_document(
             magnetization_constraints=typed_constraints,
         )
 
-    script_source = render_scene_document_as_script(
+    loaded = materialize_loaded_problem(
         scene,
+        source_root=stable_source_root,
+        lightweight_assets=True,
         include_authored_stages=include_authored_stages,
         include_legacy_relax_stages=include_legacy_relax_stages,
-        _source_root=stable_source_root,
         source_preparation_assets=source_preparation_assets,
     )
-    with tempfile.TemporaryDirectory(prefix="fullmag-scene-problem-ir-") as temporary:
-        script_path = Path(temporary) / "scene_document.py"
-        script_path.write_text(script_source, encoding="utf-8")
-        if source_preparation_assets:
-            script_path = captured_root / "scene_document.py"
-            loaded = load_problem_from_script(script_path, lightweight_assets=True, source_bytes=script_source.encode("utf-8"))
-        else:
-            loaded = load_problem_from_script(script_path, lightweight_assets=True)
-        builder = build_builder_from_scene_document(scene)
-        if include_authored_stages:
-            authored_stages = _enabled_scene_stages(_scene_antenna_stage_sequence(builder))
-        elif include_legacy_relax_stages:
-            authored_stages = [stage for stage in builder.get("stages") or []
-                               if isinstance(stage, Mapping) and str(stage.get("kind") or "relax") == "relax"]
-        else:
-            authored_stages = []
-        if len(authored_stages) != len(loaded.stages):
-            raise ValueError("SceneDocument execution intent requires exact ordered stage snapshots")
-        active_execution_intent = validate_execution_intent_fields(study, context="SceneDocument.study")
-        stage_intents = {}
-        for stage, authored in zip(loaded.stages, authored_stages):
-            active_execution_intent.update(validate_execution_intent_fields(authored, context="SceneDocument stage"))
-            stage_intents[id(stage.problem)] = dict(active_execution_intent)
-        loaded = replace(
-            loaded,
-            problem=attach_scene_semantics(loaded.problem, stage_intents.get(id(loaded.problem))),
-            workspace_problem=(
-                attach_scene_semantics(loaded.workspace_problem)
-                if loaded.workspace_problem is not None
-                else None
-            ),
-            stages=tuple(
-                replace(stage, problem=attach_scene_semantics(stage.problem, stage_intents[id(stage.problem)]))
-                for stage in loaded.stages
-            ),
+    builder = build_builder_from_scene_document(scene)
+    if include_authored_stages:
+        authored_stages = _enabled_scene_stages(_scene_antenna_stage_sequence(builder))
+    elif include_legacy_relax_stages:
+        authored_stages = [
+            stage
+            for stage in builder.get("stages") or []
+            if isinstance(stage, Mapping) and str(stage.get("kind") or "relax") == "relax"
+        ]
+    else:
+        authored_stages = []
+    if len(authored_stages) != len(loaded.stages):
+        raise ValueError("SceneDocument execution intent requires exact ordered stage snapshots")
+    active_execution_intent = validate_execution_intent_fields(study, context="SceneDocument.study")
+    stage_intents = {}
+    for stage, authored in zip(loaded.stages, authored_stages):
+        active_execution_intent.update(
+            validate_execution_intent_fields(authored, context="SceneDocument stage")
         )
-        raw_study_name = scene.get("study_name")
-        stable_source_stem = (
-            raw_study_name.strip()
-            if isinstance(raw_study_name, str) and raw_study_name.strip()
-            else "scene_document"
-        )
-        yield _SceneDocumentCapture(
-            scene=scene,
-            loaded=loaded,
-            backend=backend,
-            device=device,
-            precision=precision,
-            mode=mode,
-            source_root=stable_source_root,
-            source_stem=stable_source_stem,
-        )
+        stage_intents[id(stage.problem)] = dict(active_execution_intent)
+    loaded = replace(
+        loaded,
+        problem=attach_scene_semantics(loaded.problem, stage_intents.get(id(loaded.problem))),
+        workspace_problem=(
+            attach_scene_semantics(loaded.workspace_problem)
+            if loaded.workspace_problem is not None
+            else None
+        ),
+        stages=tuple(
+            replace(
+                stage,
+                problem=attach_scene_semantics(stage.problem, stage_intents[id(stage.problem)]),
+            )
+            for stage in loaded.stages
+        ),
+    )
+    raw_study_name = scene.get("study_name")
+    stable_source_stem = (
+        raw_study_name.strip()
+        if isinstance(raw_study_name, str) and raw_study_name.strip()
+        else "scene_document"
+    )
+    yield _SceneDocumentCapture(
+        scene=scene,
+        loaded=loaded,
+        backend=backend,
+        device=device,
+        precision=precision,
+        mode=mode,
+        source_root=stable_source_root,
+        source_stem=stable_source_stem,
+    )
 
 
 def _scene_capture_to_ir(
