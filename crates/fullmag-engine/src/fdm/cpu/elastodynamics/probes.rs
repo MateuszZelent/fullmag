@@ -194,7 +194,7 @@ fn probe_staggered_energy_partition() -> Result<String, EngineError> {
     }
     let snapshot = engine.reconstruct_cell_observables(&mut state, None, None, 0.0)?;
     Ok(format!("{{\"elastic_density\":{:?},\"kinetic_density\":{:?},\"elastic\":{},\"kinetic\":{}}}",
-        snapshot.eden_el, snapshot.eden_kin_el, snapshot.e_el, snapshot.e_kin_el))
+        snapshot.eden_el, snapshot.eden_kin_el, snapshot.energies.e_el, snapshot.energies.e_kin_el))
 }
 
 fn probe_material_local_rayleigh_bath() -> Result<String, EngineError> {
