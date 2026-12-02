@@ -194,6 +194,10 @@ export default function StatusBarModule() {
     (status) => status.data?.resources.scene_revision ?? null,
     { enabled: liveEnabled },
   );
+  const gpuReservation = useSessionStatusSelector(
+    (status) => status.data?.gpu_reservation ?? null,
+    { enabled: liveEnabled },
+  );
   const method = useSessionStatusSelector(
     (status) => buildStatusBarMethodModel(status.data),
     {
@@ -229,6 +233,7 @@ export default function StatusBarModule() {
     mounted ? currentRun.data : null,
     mounted ? runtimeState : null,
     userSolvePhase,
+    mounted ? gpuReservation : null,
   );
   const compute = useAwaitingComputeCommand({
     enabled: isLiveSession && engine.awaitingCompute,
@@ -369,6 +374,16 @@ export default function StatusBarModule() {
       state: engine.state,
       title: engine.title,
     },
+    ...(gpuReservation?.gpu_uuid
+      ? [
+          {
+            label: "GPU Lease",
+            value: `${gpuReservation.gpu_name ?? gpuReservation.gpu_uuid}`,
+            state: "resolved" as const,
+            title: `Reserved for session (${gpuReservation.gpu_uuid})`,
+          },
+        ]
+      : []),
     {
       label: "Method",
       value: method.label,

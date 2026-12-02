@@ -3,6 +3,7 @@ import type {
   GpuTelemetryResource,
   PlatformCapabilitiesResource,
 } from "@/kernel/api/apiTypes";
+import type { GpuInventoryView } from "@/shared/compute/gpuSelectionModel";
 
 import type { ComputeEnvironment, ComputeRuntimeLane, GpuInfo } from "./types";
 
@@ -105,19 +106,42 @@ export function computeFromTelemetry(
   cpu: CpuTelemetryResource | null,
   gpu: GpuTelemetryResource | null,
   capabilities: PlatformCapabilitiesResource | null,
+  platformGpus: GpuInventoryView | null = null,
 ): ComputeEnvironment | null {
-  if (!cpu && !gpu && !capabilities) return null;
+  if (!cpu && !gpu && !capabilities && !platformGpus) return null;
   const cpuReady = cpu?.status === "available";
   const gpuReady = gpu?.status === "available";
+  const inventoryByIndex = new Map(
+    (platformGpus?.devices ?? []).map((item) => [item.host_index, item]),
+  );
   const gpus: GpuInfo[] = gpuReady
     ? gpu.devices.flatMap((device) => {
         if (!device.name.trim() || !positive(device.memory_total_mb) ||
           !Number.isFinite(device.memory_used_mb)) return [];
         const total = device.memory_total_mb * MEBIBYTE;
         const used = Math.min(total, Math.max(0, device.memory_used_mb * MEBIBYTE));
+        const inv = inventoryByIndex.get(device.index);
         return [{
           name: device.name,
           index: device.index,
+          ...(inv
+            ? {
+                uuid: inv.uuid,
+                computeCapability: `sm_${inv.compute_capability_major}${inv.compute_capability_minor}`,
+                archCompatible: inv.arch_compatible,
+                ...(inv.arch_compatibility_reason
+                  ? { archCompatibilityReason: inv.arch_compatibility_reason }
+                  : {}),
+                ...(inv.reservation
+                  ? {
+                      reservationLabel:
+                        inv.reservation.owner_kind === "compute_run"
+                          ? `Busy · ${inv.reservation.owner_label}`
+                          : `Reserved · ${inv.reservation.owner_label}`,
+                    }
+                  : {}),
+              }
+            : {}),
           vramTotalBytes: total,
           vramFreeBytes: total - used,
           utilizationPercent: clampPercent(device.utilization_gpu_percent),

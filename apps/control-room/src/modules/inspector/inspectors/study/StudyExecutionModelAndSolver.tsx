@@ -6,6 +6,7 @@ import type { SceneResource } from "@/kernel/api/apiTypes";
 import type {
   ActiveLaneCapabilitySnapshot,
 } from "@/kernel/resources/useActiveLaneCapabilities";
+import { DEFAULT_GPU_SELECTION_DRAFT } from "@/shared/compute/gpuSelectionModel";
 
 import { hasStudyExecutionProfile } from "../../panels/StudyExecutionProfileModel";
 import {
@@ -153,6 +154,7 @@ export function buildHydratedStudyExecutionBaseline({
       executionProfile: profileBound ? "bound" : "direct",
       discretization,
       requestedDevice,
+      gpuSelection: globalDraft.gpuSelection ?? DEFAULT_GPU_SELECTION_DRAFT,
       precision,
       qualificationMode,
       cpuThreadsText: globalDraft.requestedCpuThreads ?? "",
@@ -267,6 +269,7 @@ export function applyStudyExecutionDraftToGlobal(
             ...base,
             requestedBackend: preservedBackend,
             requestedDevice: draft.requestedDevice,
+            gpuSelection: draft.gpuSelection,
           requestedPrecision: draft.precision,
           requestedMode: draft.qualificationMode,
           exchangeEnabled: draft.exchangeEnabled,
@@ -384,6 +387,7 @@ export function createFallbackStudyExecutionBaseline(
       executionProfile: "direct",
       discretization: testSnapshot?.discretization ?? "fdm",
       requestedDevice: rawDev,
+      gpuSelection: DEFAULT_GPU_SELECTION_DRAFT,
       precision: testSnapshot?.precision ?? "double",
       qualificationMode: testSnapshot?.qualificationMode ?? "strict",
       cpuThreadsText: "",
