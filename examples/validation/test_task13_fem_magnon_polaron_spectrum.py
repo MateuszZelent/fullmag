@@ -905,12 +905,14 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
         )
         ir_cpl["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": "susceptibility_tensor"})
         if device == "cpu":
-            for unavailable in ("strain_complex", "stress_complex", "mode_hybridization_index"):
+            for unavailable in ("mode_hybridization_index",):
                 requested = json.loads(json.dumps(ir_cpl))
                 requested["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": unavailable})
                 rc, _, rejected_dir, log = run_problem_direct(requested, expect_ok=False)
                 assert rc != 0 and unavailable in log, log
                 assert not (rejected_dir / "response" / "magnetic_response_sweep.v1.json").exists()
+        for name in ("strain_complex", "stress_complex"):
+            ir_cpl["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": name})
         _, _, out_mag, _ = run_problem_direct(ir_mag, until_s=1.0e-12)
         _, _, out_cpl, _ = run_problem_direct(ir_cpl, until_s=1.0e-12)
 
@@ -983,6 +985,29 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
             pairs = np.fromfile(array / "0.0.0", dtype="<f8").reshape(n_nodes, 3, 2)
             displacement = pairs[:, :, 0] + 1j * pairs[:, :, 1]
             nodes = np.asarray(ir_cpl["geometry_assets"]["fem_mesh_assets"][0]["mesh"]["nodes"])
+            mesh = ir_cpl["geometry_assets"]["fem_mesh_assets"][0]["mesh"]
+            tetrahedra = np.asarray(mesh["cells"]["nodes"]).reshape(-1, 4)
+            pos = nodes[tetrahedra]
+            local_u = displacement[tetrahedra]
+            # Independent affine gradient from 3 physical edge vectors, for every Tet4.
+            grad = np.linalg.solve(pos[:, 1:] - pos[:, :1], local_u[:, 1:] - local_u[:, :1])
+            strain = (grad + np.swapaxes(grad, 1, 2)) / 2.0
+            axes = ([0, 1, 2, 1, 0, 0], [0, 1, 2, 2, 2, 1])
+            eps_expected = strain[:, axes[0], axes[1]]
+            sigma = 2.0 * 76.4e9 * eps_expected
+            sigma[:, :3] = (269.0e9 - 107.7e9) * eps_expected[:, :3] + 107.7e9 * np.sum(eps_expected[:, :3], axis=1, keepdims=True)
+            # Uniform m0=+z implies d sigma_yz = B2 delta_my, d sigma_xz = B2 delta_mx.
+            delta_m = pairs_xyz[:, :, 0] + 1j * pairs_xyz[:, :, 1]
+            magnetic_mean = np.mean(delta_m[tetrahedra], axis=1)
+            sigma[:, 3] += 0.696e6 * magnetic_mean[:, 1]
+            sigma[:, 4] += 0.696e6 * magnetic_mean[:, 0]
+            for field, unit, reference in (("strain_complex", "1", eps_expected), ("stress_complex", "Pa", sigma)):
+                group = out_cpl / pt[field]["zarr_array_path"]
+                observed = np.fromfile(group / "0.0.0", dtype="<f8").reshape(len(tetrahedra), 6, 2)
+                attrs = json.loads((group / ".zattrs").read_text())
+                assert attrs["location"] == "parent_mesh_element" and attrs["unit"] == unit
+                actual = observed[..., 0] + 1j * observed[..., 1]
+                np.testing.assert_allclose(actual, reference, rtol=2e-8, atol=2e-12 * max(np.max(np.abs(reference)), 1e-25))
             np.testing.assert_array_equal(displacement[nodes[:, 2] == nodes[:, 2].min()], 0.0)
             expected_mean = np.asarray(pt["mean_delta_u_real_m"]) + 1j * np.asarray(pt["mean_delta_u_imag_m"])
             np.testing.assert_allclose(displacement.mean(axis=0), expected_mean, rtol=2e-12, atol=1e-27)
@@ -1141,6 +1166,9 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
 
     # 5f. Fix Round 1 Targeted Audit Checks (C1 demag=True E2E, C2 weak-block residual unmasking,
     #     C3 non-uniform helical curvature & fail-closed guards, I6 multi-k branch_id)!
+    element_probe = run_magnon_polaron_probe("driven_harmonic_element_tensors", mpi_np=1)
+    assert 0.0 <= element_probe["scaled_strain_error"] < 3e-12, element_probe
+    assert 0.0 <= element_probe["scaled_stress_error"] < 3e-12, element_probe
     fr1 = run_magnon_polaron_probe("fix_round1_audit_checks", mpi_np=1)
     assert fr1["ok"] is True, fr1
     assert fr1["periodic_displacement_envelope_roundtrip"], fr1

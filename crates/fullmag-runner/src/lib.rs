@@ -2963,7 +2963,8 @@ pub fn validate_execution_plan_mechanics_support(
         BackendPlanIR::FemEigen(eigen) => validate_fem_eigen_mechanics_execution_support(eigen),
         BackendPlanIR::FemFrequencyResponse(fr) => {
             if fr.include_mechanics || fr.mechanical_plan.is_some() {
-                frequency_response::validate_coupled_driven_outputs(&plan.output_plan.outputs, fr.is_elastic_only(), false)?;
+                fem::magnon_polaron::validate_harmonic_element_topology(fr, &plan.output_plan.outputs)?;
+                frequency_response::validate_coupled_driven_outputs(&plan.output_plan.outputs, fr.is_elastic_only(), true)?;
             }
             validate_fem_frequency_response_mechanics_execution_support(fr)
         }

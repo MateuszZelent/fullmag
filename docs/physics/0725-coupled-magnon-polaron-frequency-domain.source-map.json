@@ -71,6 +71,7 @@
         "source-fdm-spectral-runner",
         "source-coupled-driven-output-contract",
         "source-fdm-harmonic-stress",
+        "source-fem-harmonic-stress",
         "source-py-fd-stage"
       ]
     }
@@ -113,6 +114,12 @@
       "path": "backends/fem/core/cubic_anisotropy_derivatives.hpp",
       "symbol": "cubic_crystal_derivatives",
       "responsibility": "Magnetic-frame gradient, Hessian and contracted third derivative of Kc1 sigma + Kc2 pi + Kc3 sigma squared for the FEM equilibrium and rotational linearization."
+    },
+    {
+      "id": "source-fem-harmonic-stress",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_slepc.cpp",
+      "symbol": "write_harmonic_element_tensors",
+      "responsibility": "Volume-average shifted gradients, symmetric magnetic stress and complex Kelvin-Voigt or Rayleigh stress on indexed 3D parent elements."
     },
     {
       "id": "source-fdm-harmonic-stress",

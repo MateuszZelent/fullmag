@@ -469,10 +469,12 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     validate_frequency_response_artifact_identity(plan, artifact_identity)?;
     crate::validate_fem_frequency_response_mechanics_execution_support(plan)?;
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
-        validate_coupled_driven_outputs(outputs, plan.is_elastic_only(), false)?;
+        crate::fem::magnon_polaron::validate_harmonic_element_topology(plan, outputs)?;
+        validate_coupled_driven_outputs(outputs, plan.is_elastic_only(), true)?;
         let write_u_complex = requests_displacement_field(outputs, plan.is_elastic_only());
         return crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_frequency_response(
             plan,
+            outputs,
             write_u_complex,
             requests_coupled_susceptibility(outputs),
             output_dir,

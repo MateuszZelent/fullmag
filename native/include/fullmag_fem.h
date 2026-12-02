@@ -5114,6 +5114,20 @@ FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_tracked_v1(
     double *out_tracking_omega_ref_rad_s
 );
 
+/* Optional strain/stress [frequency][parent element][xx,yy,zz,yz,xz,xy][real,imag].
+ * tensor_capacity counts doubles for each non-null output. Shear strain is tensorial.
+ * Inactive elements are zero. The requested backend performs the original driven solve. */
+FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_tensors_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids,
+    uint64_t branch_id_capacity,
+    double *out_tracking_omega_ref_rad_s,
+    double *out_strain, double *out_stress, uint64_t tensor_capacity
+);
+
 FULLMAG_FEM_API int fullmag_fem_magnon_polaron_probe_v1(
     const char *case_name,
     char *out_json,

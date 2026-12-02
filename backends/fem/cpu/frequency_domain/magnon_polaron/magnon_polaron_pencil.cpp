@@ -1570,6 +1570,17 @@ bool assemble_coupled_magnon_polaron_3d(
     ComplexCsrBuilder b_Pphi(n_phi_free, n_phi_free);
     ComplexCsrBuilder b_Aphiq(n_phi_free, n_q);
 
+    auto *fields = opts.harmonic_elements;
+    const bool need_stress = fields && fields->need_stress;
+    // CSR indices are signed 32-bit. P1 tensor rows have at most 8 * 3 columns.
+    if (fields && submesh.GetNE() > (std::numeric_limits<int>::max() - 1) / (6 * 8 * 3)) {
+        error = "FEM harmonic element projection exceeds 32-bit sparse indexing";
+        return false;
+    }
+    const int tensor_rows = fields ? 6 * submesh.GetNE() : 0;
+    ComplexCsrBuilder b_strain(tensor_rows, n_u_free), b_sigma(need_stress ? tensor_rows : 0, n_q);
+    if (need_stress) fields->material_index.resize(submesh.GetNE());
+
     bool any_damping = false;
     if (opts.assemble_uniform_rf) out_pencil.uniform_rf.resize(out_pencil.n_q);
     double fm_volume = 0.0;
@@ -1620,6 +1631,13 @@ bool assemble_coupled_magnon_polaron_3d(
             }
         }
 
+        using NodeStrain = std::array<std::array<Complex, 3>, 6>;
+        using NodeMagStress = std::array<std::array<double, 2>, 6>;
+        std::vector<NodeStrain> int_strain(fields ? nd : 0);
+        std::vector<NodeMagStress> int_magnetic_stress(need_stress ? nd : 0);
+        double element_volume = 0.0;
+        if (need_stress) fields->material_index[e] = static_cast<size_t>(it_mat->second - materials.data());
+
         // Compute static equilibrium u0 gradient, strain eps0_voigt, rotation theta0, and m0 at each qp
         for (int q = 0; q < ir.GetNPoints(); ++q) {
             const mfem::IntegrationPoint &ip = ir.IntPoint(q);
@@ -1627,6 +1645,7 @@ bool assemble_coupled_magnon_polaron_3d(
             const double w = ip.weight * tr->Weight();
             if (w == 0.0) continue;
 
+            if (fields) element_volume += w;
             fe->CalcShape(ip, shape);
             fe->CalcDShape(ip, dshape_ref);
             mfem::Mult(dshape_ref, tr->InverseJacobian(), dshape_phys);
@@ -1771,6 +1790,10 @@ bool assemble_coupled_magnon_polaron_3d(
 
             for (int a = 0; a < nd; ++a) {
                 const auto Ba = build_B(a);
+                if (fields) {
+                    for (int p = 0; p < 6; ++p)
+                        for (int c = 0; c < 3; ++c) int_strain[a][p][c] += w * Ba[p][c];
+                }
                 // Precompute C * Ba [6 x 3]
                 std::array<std::array<Complex, 3>, 6> C_Ba{};
                 for (int p = 0; p < 6; ++p) {
@@ -1960,6 +1983,19 @@ bool assemble_coupled_magnon_polaron_3d(
                 const Vec3 e_i[2] = {fi.e1, fi.e2};
                 const double si = shape(i);
 
+                if (need_stress && mat.mel_kind != MagnetostrictionKind::None) {
+                    constexpr int row[6] = {0, 1, 2, 1, 0, 0}, col[6] = {0, 1, 2, 2, 2, 1};
+                    for (int p = 0; p < 6; ++p) {
+                        for (int a = 0; a < 2; ++a) {
+                            double value = 0.0;
+                            for (int r = 0; r < 3; ++r) {
+                                const auto &ds = d_sigma_dm[r];
+                                value += e_i[a][r] * 0.5 * (ds[row[p]][col[p]] + ds[col[p]][row[p]]);
+                            }
+                            int_magnetic_stress[i][p][a] += w * si * value;
+                        }
+                    }
+                }
                 for (int j = 0; j < nd; ++j) {
                     const int qj_node = q_red_nodes[static_cast<size_t>(j)];
                     if (qj_node < 0) continue;
@@ -2027,6 +2063,22 @@ bool assemble_coupled_magnon_polaron_3d(
                             b_Aqu.add(row_q, col_u, (w * si) * sum);
                         }
                     }
+                }
+            }
+        }
+        if (fields) {
+            if (!(element_volume > 0.0) || !std::isfinite(element_volume)) {
+                error = "FEM harmonic element has invalid integrated volume at submesh element " + std::to_string(e);
+                return false;
+            }
+            for (int a = 0; a < nd; ++a) {
+                for (int p = 0; p < 6; ++p) {
+                    const int row = 6 * e + p;
+                    for (int c = 0; c < 3; ++c)
+                        b_strain.add(row, u_free_idx[a][c], int_strain[a][p][c] / element_volume);
+                    if (need_stress && q_red_nodes[a] >= 0)
+                        for (int t = 0; t < 2; ++t) b_sigma.add(row, 2 * q_red_nodes[a] + t,
+                            {int_magnetic_stress[a][p][t] / element_volume, 0.0});
                 }
             }
         }
@@ -2158,6 +2210,10 @@ bool assemble_coupled_magnon_polaron_3d(
     }
 
     // 5. Finalize all unscaled blocks and enforce exact adjoints A_uq = A_qu^H, A_qphi = -mu0 * A_phiq^H
+    if (fields) {
+        fields->strain_u = b_strain.finalize(false);
+        if (need_stress) fields->magnetic_stress_q = b_sigma.finalize(false);
+    }
     out_pencil.fm_volume_m3 = fm_volume;
     out_pencil.lossless = !any_damping;
 

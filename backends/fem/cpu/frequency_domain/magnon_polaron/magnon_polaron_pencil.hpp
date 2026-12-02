@@ -372,9 +372,19 @@ std::vector<std::vector<int>> track_branches_m_track(
     const std::vector<std::vector<UnscaledModeCertification>> &modes_per_k,
     double omega_ref_rad_s);
 
+/// Volume means on the mechanical submesh. Rows are engineering Voigt components;
+/// columns use the certified solver's reduced, periodic, unconstrained DOFs.
+struct HarmonicElementOperators {
+    bool need_stress = false;
+    ComplexCsrMatrix strain_u;
+    ComplexCsrMatrix magnetic_stress_q;
+    std::vector<size_t> material_index;
+};
+
 /// 3D coupled FEM assembly descriptor.
 struct MagnonPolaron3DAssemblyOptions {
     bool assemble_uniform_rf = false;
+    HarmonicElementOperators *harmonic_elements = nullptr;
     std::array<double, 3> k_rad_per_m{{0.0, 0.0, 0.0}};
     double gamma0_m_a_s = 2.211e5;
     double alpha_uniform = 0.0;

@@ -404,6 +404,84 @@ fn apply_independent_sector_damping_policies(
     (include_mag_damping || include_mech_damping, mech_effective)
 }
 
+pub(crate) fn spectral_object_marker(
+    mesh_parts: &[fullmag_ir::FemMeshPartIR], markers: &[u32], distinct_nonzero_markers: &[u32],
+    object_id: &str, geometry_name: &str, fallback: u32,
+) -> u32 {
+    for part in mesh_parts {
+        let matches = part.object_id.as_deref() == Some(object_id)
+            || part.id == object_id
+            || part.geometry_id.as_deref() == Some(geometry_name);
+        if !matches {
+            continue;
+        }
+        match &part.element_selector {
+            fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
+                if let Some(&m) = markers.iter().find(|&&m| m != 0) {
+                    return m;
+                }
+            }
+            fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
+                let s = *start as usize;
+                let e = s
+                    .saturating_add(*count as usize)
+                    .min(markers.len());
+                if let Some(&m) = markers.get(s..e).into_iter().flatten().find(|&&m| m != 0) {
+                    return m;
+                }
+            }
+            fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. }
+            | fullmag_ir::FemMeshPartSelector::NodeRange { .. } => {}
+        }
+    }
+    if distinct_nonzero_markers.len() == 1 {
+        return distinct_nonzero_markers[0];
+    }
+    if fallback != 0 {
+        fallback
+    } else {
+        distinct_nonzero_markers.first().copied().unwrap_or(1)
+    }
+}
+
+pub(crate) fn requested_element_tensors(outputs: &[fullmag_ir::OutputIR]) -> (bool, bool) {
+    use fullmag_ir::{OutputIR::FrequencyResponseOutput, ResponseObservableIR::{StrainComplex, StressComplex}};
+    (outputs.iter().any(|o| matches!(o, FrequencyResponseOutput { observable: StrainComplex })),
+     outputs.iter().any(|o| matches!(o, FrequencyResponseOutput { observable: StressComplex })))
+}
+
+/// The frequency pencil uses P1 Tet4/Prism6/Hex8 on the mechanical restriction.
+/// A Pyramid5 carrying an air marker simply keeps a zero slot in the parent field.
+pub(crate) fn validate_harmonic_element_topology(plan: &FemFrequencyResponsePlanIR, outputs: &[fullmag_ir::OutputIR])
+    -> Result<(), RunError>
+{
+    if requested_element_tensors(outputs) == (false, false) { return Ok(()); }
+    let mech = plan.mechanical_plan.as_ref().ok_or_else(|| RunError { message: "FEM strain_complex/stress_complex requires a mechanical region".into() })?;
+    if plan.fe_order != 1 {
+        return Err(RunError { message: format!("FEM harmonic element fields require first-order shape functions, requested order {}", plan.fe_order) });
+    }
+    if !plan.mesh.cells.types.contains(&fullmag_ir::FemCellTypeIR::Pyramid5) { return Ok(()); }
+    let markers = &plan.mesh.element_markers;
+    let distinct = markers.iter().copied().filter(|&m| m != 0).collect::<std::collections::BTreeSet<_>>()
+        .into_iter().collect::<Vec<_>>();
+    let mut mechanical = mech.materials_voigt_lab.iter().map(|m|
+        spectral_object_marker(&plan.mesh_parts, markers, &distinct, &m.object_id, &m.geometry_name, u32::from(m.material_id)))
+        .collect::<std::collections::BTreeSet<_>>();
+    if mechanical.is_empty() { mechanical.insert(distinct.first().copied().unwrap_or(1)); }
+    validate_harmonic_cell_roles(&plan.mesh.cells.types, markers, &mechanical)
+}
+
+fn validate_harmonic_cell_roles(types: &[fullmag_ir::FemCellTypeIR], markers: &[u32],
+                                mechanical: &std::collections::BTreeSet<u32>) -> Result<(), RunError> {
+    for (index, kind) in types.iter().enumerate() {
+        let marker = markers.get(index).copied().unwrap_or(1);
+        if *kind == fullmag_ir::FemCellTypeIR::Pyramid5 && mechanical.contains(&marker) {
+            return Err(RunError { message: format!("FEM strain_complex/stress_complex: Pyramid5 element {index} has mechanical material marker {marker}; Pyramid5 is supported only in air") });
+        }
+    }
+    Ok(())
+}
+
 fn validate_coupled_spectral_feature_support(
     context: &str,
     fe_order: u32,
@@ -782,6 +860,7 @@ fn fem_active_physical_volume_m3(mesh: &MeshIR, mesh_parts: &[fullmag_ir::FemMes
 /// or FEM GPU (complex `cuDSS` `CUDSS_C_64F`).
 pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
     plan: &FemFrequencyResponsePlanIR,
+    outputs: &[fullmag_ir::OutputIR],
     write_u_complex: bool,
     susceptibility: bool,
     output_dir: &Path,
@@ -794,6 +873,8 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             message: "Coupled FEM frequency_response requires resolved mechanical_plan".to_string(),
         });
     };
+    validate_harmonic_element_topology(plan, outputs)?;
+    let (write_strain, write_stress) = requested_element_tensors(outputs);
     let n_parent = plan.mesh.nodes.len();
     let u0_nodal = if plan.is_elastic_only() && plan.equilibrium_mechanics.is_none() {
         vec![0.0_f64; 3 * n_parent]
@@ -830,7 +911,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
 
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     {
-        let _ = (mech, u0_nodal, output_dir, periodic_axis_mask, write_u_complex, susceptibility);
+        let _ = (mech, u0_nodal, output_dir, periodic_axis_mask, write_u_complex, write_strain, write_stress, susceptibility);
         return Err(RunError {
             message: "Coupled FEM frequency_response requires native FEM build".to_string(),
         });
@@ -902,7 +983,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             h_rf_re_a_m: h_rf_re,
             h_rf_im_a_m: h_rf_im,
         };
-        let resp = backend.solve_coupled_magnon_polaron_ext(&req)?;
+        let resp = backend.solve_coupled_magnon_polaron_with_element_fields(&req, write_strain, write_stress)?;
 
         let engine_id = if use_gpu {
             "fem_native_gpu"
@@ -920,7 +1001,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         let points_dir = response_dir.join("frequency_points");
         let fd_dir = output_dir.join("frequency_domain");
         if rank0_write {
-            if write_u_complex || !plan.is_elastic_only() {
+            if write_u_complex || write_strain || write_stress || !plan.is_elastic_only() {
                 crate::mtj_sweeps::write_zarr_group(&response_dir.join("field_payloads.zarr"), None)?;
             }
             std::fs::create_dir_all(&points_dir).map_err(|err| RunError {
@@ -1069,6 +1150,34 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                     "unit": "m",
                     "representation": "periodic_bloch_envelope",
                 });
+            }
+            for (name, quantity, unit, field) in [
+                ("strain_complex", "eps", "1", resp.strain_complex.as_ref()),
+                ("stress_complex", "sigma", "Pa", resp.stress_complex.as_ref()),
+            ] {
+                let Some(field) = field else { continue };
+                let n_elem = plan.mesh.cells.len();
+                let group = format!("response/field_payloads.zarr/frequency_{fi:04}");
+                let path = format!("{group}/{name}");
+                let shape = [n_elem, 6, 2];
+                let attrs = serde_json::json!({
+                    "quantity_id": quantity, "unit": unit, "location": "parent_mesh_element",
+                    "axes": ["parent_mesh_element", "tensor_component", "complex"], "component_basis": "global_xyz",
+                    "component_order": ["xx", "yy", "zz", "yz", "xz", "xy"], "complex_order": ["real", "imag"],
+                    "representation": "periodic_bloch_envelope", "bloch_phase_convention": "exp_minus_i_k_dot_r",
+                    "projection": "physical_element_volume_mean_at_assembly_quadrature", "inactive_elements": "zero",
+                    "time_convention": "exp_plus_i_omega_t", "mesh_name": plan.mesh_name,
+                    "k_rad_per_m": k_vecs[0], "frequency_hz": freq_hz, "backend_engine_id": engine_id,
+                    "solver_model": solver_model,
+                });
+                if rank0_write {
+                    let stride = 12 * n_elem;
+                    crate::mtj_sweeps::write_zarr_group(&output_dir.join(&group), None)?;
+                    crate::mtj_sweeps::write_zarr_f64_nd(&output_dir.join(&path), &shape,
+                        &field[fi * stride..(fi + 1) * stride], Some(&attrs))?;
+                }
+                pt_json[name] = serde_json::json!({"zarr_array_path": path, "shape": shape,
+                    "unit": unit, "location": "parent_mesh_element", "representation": "periodic_bloch_envelope"});
             }
             if rank0_write {
                 std::fs::write(
@@ -1555,5 +1664,20 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                 ..ExecutionProvenance::default()
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod harmonic_element_tests {
+    use super::*;
+
+    #[test]
+    fn only_air_transition_pyramids_are_allowed_in_harmonic_element_fields() {
+        use fullmag_ir::FemCellTypeIR::{Hex8, Prism6, Pyramid5, Tet4};
+        let cells = [Hex8, Pyramid5, Prism6, Tet4];
+        let materials = [14, 17].into_iter().collect();
+        validate_harmonic_cell_roles(&cells, &[14, 0, 17, 14], &materials).unwrap();
+        let err = validate_harmonic_cell_roles(&cells, &[14, 17, 17, 14], &materials).unwrap_err();
+        assert!(err.message.contains("Pyramid5 element 1") && err.message.contains("marker 17"));
     }
 }

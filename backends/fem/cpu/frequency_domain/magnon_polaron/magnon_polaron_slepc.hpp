@@ -185,6 +185,7 @@ bool execute_coupled_magnon_polaron_api(
     double *out_mean_delta_u_re_im,
     double *out_disp_amplitude_m,
     uint32_t *out_mode_count_found,
+    double *out_strain, double *out_stress, uint64_t tensor_capacity,
     std::string &error, int32_t *out_max_cudss_pivots = nullptr,
     uint32_t *out_branch_ids = nullptr, double *out_tracking_omega_ref_rad_s = nullptr,
     double *out_susceptibility = nullptr);

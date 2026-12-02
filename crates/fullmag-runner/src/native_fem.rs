@@ -3770,6 +3770,8 @@ pub(crate) struct NativeCoupledMagnonPolaronResponse {
     pub disp_amplitude_m: Vec<f64>,
     pub mean_delta_u_re_im: Vec<f64>,
     pub modes_q_u_re_im: Vec<f64>,
+    pub strain_complex: Option<Vec<f64>>,
+    pub stress_complex: Option<Vec<f64>>,
     pub branch_ids: Vec<u32>,
     pub tracking_omega_ref_rad_s: f64,
     pub stride_doubles: usize,
@@ -5612,6 +5614,14 @@ impl NativeFemBackend {
         &self,
         req: &NativeCoupledMagnonPolaronRequest<'_>,
     ) -> Result<NativeCoupledMagnonPolaronResponse, RunError> {
+        self.solve_coupled_magnon_polaron_with_element_fields(req, false, false)
+    }
+
+    pub(crate) fn solve_coupled_magnon_polaron_with_element_fields(
+        &self,
+        req: &NativeCoupledMagnonPolaronRequest<'_>,
+        write_strain: bool, write_stress: bool,
+    ) -> Result<NativeCoupledMagnonPolaronResponse, RunError> {
         let distinct_nonzero_markers: Vec<u32> = req
             .mesh
             .element_markers
@@ -5621,41 +5631,9 @@ impl NativeFemBackend {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let resolve_object_marker = |object_id: &str, geometry_name: &str, fallback: u32| -> u32 {
-            for part in req.mesh_parts {
-                let matches = part.object_id.as_deref() == Some(object_id)
-                    || part.id == object_id
-                    || part.geometry_id.as_deref() == Some(geometry_name);
-                if !matches {
-                    continue;
-                }
-                match &part.element_selector {
-                    fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
-                        if let Some(&m) = markers.iter().find(|&&m| m != 0) {
-                            return m;
-                        }
-                    }
-                    fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
-                        let s = *start as usize;
-                        let e = s
-                            .saturating_add(*count as usize)
-                            .min(req.mesh.element_markers.len());
-                        if let Some(&m) = req.mesh.element_markers[s..e].iter().find(|&&m| m != 0) {
-                            return m;
-                        }
-                    }
-                    fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. }
-                    | fullmag_ir::FemMeshPartSelector::NodeRange { .. } => {}
-                }
-            }
-            if distinct_nonzero_markers.len() == 1 {
-                return distinct_nonzero_markers[0];
-            }
-            if fallback != 0 {
-                fallback
-            } else {
-                distinct_nonzero_markers.first().copied().unwrap_or(1)
-            }
+        let resolve_object_marker = |object_id: &str, geometry_name: &str, fallback: u32| {
+            crate::fem::magnon_polaron::spectral_object_marker(req.mesh_parts, &req.mesh.element_markers,
+                &distinct_nonzero_markers, object_id, geometry_name, fallback)
         };
 
         let mech = req.mech;
@@ -6032,6 +6010,15 @@ impl NativeFemBackend {
         let n_parent = req.mesh.nodes.len();
         let stride_doubles = 10 * n_parent;
 
+        let tensor_len = if write_strain || write_stress {
+            if !is_driven { return Err(RunError { message: "Element tensor fields require a driven FEM sweep".into() }); }
+            n_items.checked_mul(req.mesh.cells.len()).and_then(|n| n.checked_mul(12))
+                .filter(|&n| n <= isize::MAX as usize / std::mem::size_of::<f64>())
+                .ok_or_else(|| RunError { message: "FEM harmonic element tensor buffer exceeds the address space".into() })?
+        } else { 0 };
+        let mut strain_complex = write_strain.then(|| vec![0.0; tensor_len]);
+        let mut stress_complex = write_stress.then(|| vec![0.0; tensor_len]);
+
         let mut out_omega_re = vec![0.0_f64; n_items];
         let mut out_omega_im = vec![0.0_f64; n_items];
         let mut out_chi_ph = vec![0.0_f64; n_items];
@@ -6103,7 +6090,7 @@ impl NativeFemBackend {
         let mut branch_ids = if is_driven { Vec::new() } else { vec![u32::MAX; n_items] };
         let mut tracking_omega_ref_rad_s = 0.0;
         let rc = unsafe {
-            ffi::fullmag_fem_solve_coupled_magnon_polaron_tracked_v1(
+            ffi::fullmag_fem_solve_coupled_magnon_polaron_tensors_v1(
                 &mp_desc,
                 &mp_ext.base,
                 &mut mp_out,
@@ -6111,6 +6098,9 @@ impl NativeFemBackend {
                 if is_driven { std::ptr::null_mut() } else { branch_ids.as_mut_ptr() },
                 branch_ids.len() as u64,
                 if is_driven { std::ptr::null_mut() } else { &mut tracking_omega_ref_rad_s },
+                strain_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                stress_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                tensor_len as u64,
             )
         };
         if rc != ffi::FULLMAG_FEM_OK {
@@ -6126,6 +6116,8 @@ impl NativeFemBackend {
             disp_amplitude_m: out_disp_amp,
             mean_delta_u_re_im: out_mean_u,
             modes_q_u_re_im: out_modes_q_u,
+            strain_complex,
+            stress_complex,
             branch_ids,
             tracking_omega_ref_rad_s,
             stride_doubles,

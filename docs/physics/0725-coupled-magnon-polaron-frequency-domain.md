@@ -579,3 +579,25 @@ Zarr `delta_m_complex` zawiera bezwymiarową amplitudę
 $\delta\mathbf m=q_1\mathbf e_1+q_2\mathbf e_2$ w bazie globalnej XYZ na tych
 samych węzłach. Oba pola zachowują periodyczną obwiednię Blocha. W FDM
 `m_complex` zawiera tę globalną amplitudę w środkach komórek magnetycznych.
+
+### Zespolone odkształcenie i naprężenie na elementach FEM
+
+Średnia po objętości każdego aktywnego elementu $e$ korzysta z tej samej
+reguły MFEM, transformacji geometrii i klas periodycznych co macierze 3D.
+Dla obwiedni $\exp(-i\mathbf k\cdot\mathbf r)$ przyjmujemy
+$D_k N=\nabla N-i\mathbf k N$ i $\gamma=B_k u$ w konwencji inżynierskiej.
+`strain_complex` publikuje sześć składowych $\langle\epsilon\rangle_e$
+w kolejności $xx,yy,zz,yz,xz,xy$, ze ścinaniami $\gamma_j/2$.
+`stress_complex` publikuje w Pa średnią symetrycznego naprężenia
+$\langle (C+i\omega(\eta+\beta_R C))\gamma+
+\operatorname{sym}(\partial_m\sigma_{mag})\,\delta m\rangle_e$.
+Macierze materiałowe są stałe w obrębie elementu. Pochodna magnetostrykcji,
+interpolowana magnetyzacja równowagowa oraz lokalne ramy styczne korzystają
+z kwadratury sprzężenia magnetosprężystego. Tarcie masowe i antysymetryczne
+naprężenie rotacyjne pozostają w odpowiednich równaniach dynamicznych.
+
+Oba bufory mają osie `[parent_mesh_element, tensor_component, complex]`.
+Poza mechaniczną podsiatką wartości są zerowe. Dla dyskretyzacji pierwszego
+rzędu elementami mechanicznymi mogą być Tet4, Prism6 i Hex8. Pyramid5 jest
+obsługiwany w powietrzu. Pyramid5 z mechanicznym znacznikiem materiałowym
+lub inny niż pierwszy rząd wymaga zatrzymania przed rozwiązaniem.

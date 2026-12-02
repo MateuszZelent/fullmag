@@ -2603,6 +2603,59 @@ bool solve_magnon_polaron_dense_reference(
 // High-Level C ABI v1 Runtime Entrypoint
 // ============================================================================
 
+// q and u have already been unscaled and certified by the requested native lane.
+static bool write_harmonic_element_tensors(
+    const HarmonicElementOperators &operators, const MechanicalSubMeshSpace &space,
+    const std::vector<ElasticRegionMaterial> &materials, const UnscaledDrivenResponsePoint &point,
+    bool damping, double *strain, double *stress, std::string &error)
+{
+    const size_t count = space.mech_elem_to_parent.size();
+    const size_t parent_count = space.n_parent_elements;
+    if (operators.strain_u.n_rows != static_cast<int>(6 * count) ||
+        operators.strain_u.n_cols != static_cast<int>(point.u.size()) ||
+        (stress && (operators.material_index.size() != count ||
+            operators.magnetic_stress_q.n_cols != static_cast<int>(point.q.size())))) {
+        error = "inconsistent native harmonic element or reduced DOF map";
+        return false;
+    }
+    std::vector<Complex> eps, sigma_mag;
+    operators.strain_u.spmv(point.u, eps);
+    if (stress) operators.magnetic_stress_q.spmv(point.q, sigma_mag);
+    if (strain) std::fill_n(strain, 12 * parent_count, 0.0);
+    if (stress) std::fill_n(stress, 12 * parent_count, 0.0);
+    for (size_t e = 0; e < count; ++e) {
+        const size_t pe = space.mech_elem_to_parent[e];
+        if (pe >= parent_count || (stress && operators.material_index[e] >= materials.size())) {
+            error = "invalid native harmonic parent element or material index";
+            return false;
+        }
+        for (size_t p = 0; p < 6; ++p) {
+            const size_t idx = 2 * (6 * pe + p);
+            auto store = [&](double *field, Complex value) {
+                field[idx] = value.real(); field[idx + 1] = value.imag();
+                return std::isfinite(value.real()) && std::isfinite(value.imag());
+            };
+            if (strain && !store(strain, (p < 3 ? 1.0 : 0.5) * eps[6 * e + p])) {
+                error = "nonfinite FEM harmonic strain at parent element " + std::to_string(pe);
+                return false;
+            }
+            if (stress) {
+                const auto &mat = materials[operators.material_index[e]];
+                Complex value = sigma_mag[6 * e + p];
+                for (size_t j = 0; j < 6; ++j) {
+                    const double eta = (mat.has_kelvin_voigt ? mat.eta_lab[p][j] : 0.0) + mat.rayleigh_beta_s * mat.c_lab[p][j];
+                    value += Complex(mat.c_lab[p][j], damping ? point.omega_rad_s * eta : 0.0) * eps[6 * e + j];
+                }
+                if (!store(stress, value)) {
+                    error = "nonfinite FEM harmonic stress at parent element " + std::to_string(pe);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool execute_coupled_magnon_polaron_api(
     fullmag::fem::Context &ctx,
     const fullmag_fem_magnon_polaron_desc_v1 &desc,
@@ -2619,6 +2672,7 @@ bool execute_coupled_magnon_polaron_api(
     double *out_mean_delta_u_re_im,
     double *out_disp_amplitude_m,
     uint32_t *out_mode_count_found,
+    double *out_strain, double *out_stress, uint64_t tensor_capacity,
     std::string &error, int32_t *out_max_cudss_pivots,
     uint32_t *out_branch_ids, double *out_tracking_omega_ref_rad_s, double *out_susceptibility)
 {
@@ -2651,6 +2705,14 @@ bool execute_coupled_magnon_polaron_api(
         return false;
     }
 
+    const bool tensor_fields = out_strain || out_stress;
+    if ((tensor_fields && (!desc.freq_count || !ctx.mesh.n_elements ||
+             ctx.mesh.n_elements > tensor_capacity / (12ull * desc.freq_count) ||
+             ctx.mesh.n_elements > std::numeric_limits<size_t>::max() / sizeof(double) / (12ull * desc.freq_count))) ||
+        (!tensor_fields && tensor_capacity)) {
+        error = "harmonic element tensors require a driven sweep and 12 doubles per parent element per frequency";
+        return false;
+    }
     // Fail-closed C3 checks: never silently downgrade or ignore unsupported active physics!
     if (desc.waveguide_2p5d_axis_z != 0u) {
         error = "fullmag_fem_solve_coupled_magnon_polaron: 2.5D cross-section waveguide E2E C ABI dispatch "
@@ -2906,6 +2968,9 @@ bool execute_coupled_magnon_polaron_api(
 
         opts.assemble_uniform_rf = out_susceptibility || h_rf_a_m[0] != Complex{} ||
                                    h_rf_a_m[1] != Complex{} || h_rf_a_m[2] != Complex{};
+        HarmonicElementOperators element_fields{};
+        element_fields.need_stress = out_stress != nullptr;
+        if (tensor_fields) opts.harmonic_elements = &element_fields;
         CoupledMagnonPolaronPencil pencil;
         if (!assemble_coupled_magnon_polaron_3d(
                 ctx.mesh, mech_space, materials, constraints,
@@ -2957,6 +3022,11 @@ bool execute_coupled_magnon_polaron_api(
 
         for (size_t fi = 0; fi < dres.points.size(); ++fi) {
             const auto &pt = dres.points[fi];
+            if (tensor_fields) {
+                const size_t offset = fi * 12 * static_cast<size_t>(mech_space.n_parent_elements);
+                if (!write_harmonic_element_tensors(element_fields, mech_space, materials, pt, include_damping,
+                        out_strain ? out_strain + offset : nullptr, out_stress ? out_stress + offset : nullptr, error)) return false;
+            }
             if (out.out_omega_re_rad_s != nullptr) out.out_omega_re_rad_s[fi] = pt.omega_rad_s;
             if (out.out_omega_im_rad_s != nullptr) out.out_omega_im_rad_s[fi] = 0.0;
             if (out.out_max_block_residual != nullptr) out.out_max_block_residual[fi] = pt.max_block_residual;
@@ -3661,6 +3731,86 @@ bool probe_fix_round1_audit_checks(std::string &out_json, std::string &error) {
 // Task 13 Probe Router
 // ============================================================================
 
+// A sloped roof gives a non-affine isoparametric map, while the physical affine
+// displacement remains exactly representable. The x-periodic seam folds its nodes.
+static bool probe_driven_harmonic_element_tensors(std::string &json, std::string &error) {
+    constexpr double length = 20e-9, slope = 0.6, kx = 0.7 / length, omega = kTwoPi * 5e9;
+    const std::array<Complex, 3> dy{{{2e-6, -1e-6}, {3e-6, 4e-6}, {-3e-6, 1e-6}}};
+    const std::array<Complex, 3> dz{{{1e-6, 2e-6}, {-2e-6, 3e-6}, {4e-6, -2e-6}}};
+    const std::array<Complex, 3> bias{{{1e-6, 3e-6}, {-4e-6, 2e-6}, {2e-6, -1e-6}}};
+    const Complex qx(0.002, -0.003), qy(-0.001, 0.004);
+    double worst_eps = 0.0, worst_sigma = 0.0;
+    for (bool prism : {false, true}) {
+        auto mesh = build_probe_layered_hex8(1, 1, length, length, {0.0, length}, {1u});
+        if (prism) {
+            mesh.n_elements = 2;
+            mesh.cell_nodes = {0, 1, 3, 4, 5, 7, 0, 3, 2, 4, 7, 6};
+            mesh.cell_offsets = {0, 6, 12};
+            mesh.cell_types.assign(2, FULLMAG_FEM_CELL_PRISM6);
+            mesh.cell_global_ordinals = {0, 1};
+            mesh.cell_markers.assign(2, 1);
+        }
+        for (size_t i = 0; i < mesh.n_nodes; ++i)
+            mesh.nodes_xyz[3*i+2] *= 1.0 + slope * mesh.nodes_xyz[3*i+1] / length;
+        MechanicalSubMeshSpace space;
+        if (!space.build_from_parent(mesh, {1u}, {1u}, 1, error)) return false;
+        MechanicalConstraintSet constraints{};
+        std::vector<ElasticRegionMaterial> materials{make_yig_material(1u, false)};
+        auto &mat = materials.front();
+        mat.has_kelvin_voigt = true;
+        mat.rayleigh_beta_s = 1.5e-12;
+        for (int j = 0; j < 6; ++j) mat.eta_lab[j][j] = 0.1 * (j+1);
+        mat.eta_lab[0][4] = mat.eta_lab[4][0] = 0.05;
+        std::vector<double> m0(3*mesh.n_nodes), u0(3*space.n_mech_vertices);
+        std::fill(m0.begin()+2*mesh.n_nodes, m0.end(), 1.0);
+        MagnonPolaron3DAssemblyOptions opts{};
+        opts.k_rad_per_m = {kx, 0.0, 0.0}; opts.periodic_axis_mask = 1;
+        opts.include_damping = true; opts.h_ext_a_m = {0, 0, 1e5};
+        HarmonicElementOperators fields{}; fields.need_stress = true;
+        opts.harmonic_elements = &fields;
+        CoupledMagnonPolaronPencil pencil;
+        if (!assemble_coupled_magnon_polaron_3d(mesh, space, materials, constraints,
+                m0.data(), u0.data(), opts, pencil, error)) return false;
+        UnscaledDrivenResponsePoint point{};
+        point.omega_rad_s = omega;
+        point.q.resize(pencil.n_q); point.u.resize(pencil.n_u);
+        for (int j = 0; j < pencil.n_q; j += 2) { point.q[j] = qx; point.q[j+1] = qy; }
+        for (size_t i = 0; i < space.n_mech_vertices; ++i) {
+            const size_t p = space.mech_vertex_to_parent[i];
+            for (size_t j = 0; j < 3; ++j) {
+                const int dof = pencil.full_u_dof_to_free[3*i+j];
+                point.u[dof] = length * bias[j] + dy[j] * mesh.nodes_xyz[3*p+1] + dz[j] * mesh.nodes_xyz[3*p+2];
+            }
+        }
+        std::vector<double> eps(12*mesh.n_elements), sigma(12*mesh.n_elements);
+        if (!write_harmonic_element_tensors(fields, space, materials, point, true, eps.data(), sigma.data(), error)) return false;
+        for (size_t e = 0; e < mesh.n_elements; ++e) {
+            // Horizontal triangle/square moments of y and y². Integrate vertically to h(y).
+            const double my = prism ? (e == 0 ? 1.0/3 : 2.0/3) : 0.5;
+            const double my2 = prism ? (e == 0 ? 1.0/6 : 0.5) : 1.0/3;
+            const double h = 1+slope*my;
+            const double ybar = length*(my+slope*my2)/h;
+            const double zbar = 0.5*length*(1+2*slope*my+slope*slope*my2)/h;
+            Complex dx[3]{};
+            for (int j = 0; j < 3; ++j) dx[j] = Complex(0, -kx)*(length*bias[j]+ybar*dy[j]+zbar*dz[j]);
+            const std::array<Complex, 6> gamma{{dx[0], dy[1], dz[2], dy[2]+dz[1], dx[2]+dz[0], dx[1]+dy[0]}};
+            for (int j = 0; j < 6; ++j) {
+                Complex expected = j==3 ? mat.b2_j_m3*qy : (j==4 ? mat.b2_j_m3*qx : Complex{});
+                for (int t = 0; t < 6; ++t) expected += Complex(mat.c_lab[j][t],
+                    omega*(mat.eta_lab[j][t]+mat.rayleigh_beta_s*mat.c_lab[j][t]))*gamma[t];
+                const size_t idx = 12*e+2*j;
+                const Complex actual(sigma[idx], sigma[idx+1]);
+                worst_eps = std::max(worst_eps, std::abs(Complex(eps[idx],eps[idx+1]) - (j<3?1.0:0.5)*gamma[j])/1e-5);
+                worst_sigma = std::max(worst_sigma, std::abs(actual-expected)/1e6);
+            }
+        }
+    }
+    std::ostringstream stream;
+    stream << std::setprecision(16) << "{\"scaled_strain_error\":" << worst_eps << ",\"scaled_stress_error\":" << worst_sigma << "}";
+    json = stream.str();
+    return true;
+}
+
 bool run_fem_magnon_polaron_probe_json(
     const char *case_name,
     std::string &out_json,
@@ -3691,6 +3841,7 @@ bool run_fem_magnon_polaron_probe_json(
     if (c == "floquet_airbox_dynamic_demag_audit") {
         return probe_floquet_airbox_dynamic_demag_audit(out_json, error);
     }
+    if (c == "driven_harmonic_element_tensors") return probe_driven_harmonic_element_tensors(out_json, error);
     if (c == "fix_round1_audit_checks") {
         return probe_fix_round1_audit_checks(out_json, error);
     }
