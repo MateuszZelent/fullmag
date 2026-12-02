@@ -534,6 +534,8 @@ the repository root; the `fullmag` Python package ships the same text.
 
 Mateusz Zelent acknowledges funding from the European Union's Horizon Europe programme under
 HORIZON-MSCA-2024-PF-01, Marie Skłodowska-Curie Grant Agreement No. **101208951 (CNMA)** and the Poznan Supercomputing and Networking Center (Grant No. PL0095-01 and PL0095-02).
+
+| Programme | Action | Grant Agreement | Project | Host Institution |
 |---|---|---|---|---|
 | European Union — **Horizon Europe** | Marie Skłodowska-Curie Actions (`HORIZON-MSCA-2024-PF-01`) | `101208951` | **CNMA** | Fachbereich Physik &amp; OPTIMAS, RPTU Kaiserslautern-Landau |
 
