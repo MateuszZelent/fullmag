@@ -304,6 +304,7 @@ class RegionDef:
     params: dict[str, Any] = field(default_factory=dict)
     texture: Mx3Config | str | None = None
     cells: list[tuple[int, int, int]] = field(default_factory=list)
+    has_geometry: bool = True
 
 
 @dataclass(frozen=True)
@@ -338,6 +339,7 @@ class StageEvent:
     save_filename: str | None = None
     params_snapshot: dict[str, Any] = field(default_factory=dict)
     region_overrides_snapshot: dict[int, dict[str, Any]] = field(default_factory=dict)
+    start_time_s: float = 0.0
 
 
 @dataclass
@@ -359,6 +361,7 @@ class Mx3ModelState:
     m_in_shape_ops: list[tuple[Mx3Shape, Mx3Config, int]] = field(default_factory=list)
     m_set_cell_count: int = 0
     regions: dict[int, RegionDef] = field(default_factory=dict)
+    region_paint_ops: list[tuple[int, Mx3Shape, int]] = field(default_factory=list)
     redef_regions: list[tuple[int, int, int]] = field(default_factory=list)
     couplings: list[ExchangeCouplingDef] = field(default_factory=list)
     b_ext_extra_terms: list[FieldAddTerm] = field(default_factory=list)
@@ -386,6 +389,7 @@ class Mx3ModelState:
     datafiles: dict[str, dict[str, Any]] = field(default_factory=dict)
     current_time_s: float = 0.0
     m_dirty_since_stage: bool = False
+    m_evolved: bool = False
 
 
 def _default_globals() -> dict[str, Any]:
@@ -432,9 +436,9 @@ def _default_globals() -> dict[str, Any]:
         "nodemagspins": 0.0,
         "b1": 0.0,
         "b2": 0.0,
-        "anisu": Mx3Vector(1.0, 0.0, 0.0),
-        "anisc1": Mx3Vector(1.0, 0.0, 0.0),
-        "anisc2": Mx3Vector(0.0, 1.0, 0.0),
+        "anisu": Mx3Vector(0.0, 0.0, 0.0),
+        "anisc1": Mx3Vector(0.0, 0.0, 0.0),
+        "anisc2": Mx3Vector(0.0, 0.0, 0.0),
         "b_ext": Mx3Vector(0.0, 0.0, 0.0),
         "j": Mx3Vector(0.0, 0.0, 0.0),
         "fixedlayer": Mx3Vector(0.0, 0.0, 0.0),

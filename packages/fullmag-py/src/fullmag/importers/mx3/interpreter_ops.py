@@ -371,17 +371,25 @@ class _InterpreterOpsMixin:
             existing = self.state.regions.get(rid)
             params = dict(existing.params) if existing else {}
             texture = existing.texture if existing else None
-            self.state.regions[rid] = RegionDef(rid, shape, line, params=params, texture=texture)
+            cells = list(existing.cells) if existing else []
+            self.state.regions[rid] = RegionDef(
+                rid, shape, line, params=params, texture=texture, cells=cells, has_geometry=True
+            )
+            self.state.region_paint_ops.append((rid, shape, line))
             self.state.supported_statements.append(f"L{line}: DefRegion({rid}, {shape.kind})")
             return None
         if key == "defregioncell":
             rid = safe_int(args[0])
             ix, iy, iz = safe_int(args[1]), safe_int(args[2]), safe_int(args[3])
             reg = self.state.regions.get(rid)
+            cshape = Mx3Shape("Cell", (ix, iy, iz))
             if reg is None:
-                reg = RegionDef(rid, Mx3Shape("Cell", (ix, iy, iz)), line)
+                reg = RegionDef(rid, cshape, line, has_geometry=True)
                 self.state.regions[rid] = reg
+            else:
+                reg.has_geometry = True
             reg.cells.append((ix, iy, iz))
+            self.state.region_paint_ops.append((rid, cshape, line))
             self.state.unsupported.append(
                 UnsupportedItem(
                     line=line,
@@ -530,9 +538,10 @@ class _InterpreterOpsMixin:
             return float(self.state.globals_map.get(wc_key, -1.0)) <= 0.0
         if key in {"run", "runwithoutprecession"}:
             dur = float(args[0])
+            start_t = self.state.current_time_s
             self.state.current_time_s += dur
             self.state.globals_map["t"] = self.state.current_time_s
-            self._snapshot_stage(key, line, duration_s=dur)
+            self._snapshot_stage(key, line, duration_s=dur, start_time_s=start_t)
             if key == "runwithoutprecession":
                 self.state.unsupported.append(
                     UnsupportedItem(
@@ -548,12 +557,13 @@ class _InterpreterOpsMixin:
             return None
         if key == "steps":
             n = safe_int(args[0])
+            start_t = self.state.current_time_s
             fix_dt = float(self.state.globals_map.get("fixdt", 0.0))
             if fix_dt > 0:
                 self.state.current_time_s += n * fix_dt
                 self.state.globals_map["t"] = self.state.current_time_s
             self.state.globals_map["step"] = int(self.state.globals_map.get("step", 0)) + n
-            self._snapshot_stage("steps", line, steps_count=n)
+            self._snapshot_stage("steps", line, steps_count=n, start_time_s=start_t)
             self.state.supported_statements.append(f"L{line}: Steps({n})")
             return None
 
@@ -767,7 +777,7 @@ class _InterpreterOpsMixin:
                 val = self.eval_deferred_and_fix(expr.args[1])
                 reg = self.state.regions.get(rid)
                 if reg is None:
-                    reg = RegionDef(rid, Mx3Shape("Universe"), expr.line)
+                    reg = RegionDef(rid, Mx3Shape("Universe"), expr.line, has_geometry=(rid == 0))
                     self.state.regions[rid] = reg
                 reg.params[rkey] = val
                 self.state.supported_statements.append(f"L{expr.line}: {expr.receiver.name}.SetRegion({rid}, ...)")
@@ -776,14 +786,29 @@ class _InterpreterOpsMixin:
             if mkey == "add" and rkey in (_VECTOR_EXCITATIONS | _SCALAR_EXCITATIONS):
                 self._record_symbol(expr.receiver.name, expr.line, f"{expr.receiver.name}.Add(...)")
                 mask = self.eval_expr(expr.args[0], deferred=False)
+                if isinstance(mask, Mx3Slice):
+                    mask = mask.HostCopy()
                 # IMPORTANT: .Add does NOT call Fix() in MuMax3!
                 mult = self.eval_expr(expr.args[1], deferred=True)
                 term = FieldAddTerm(target=rkey, mask=mask, multiplier=mult, line=expr.line)
                 if rkey == "b_ext":
                     self.state.b_ext_extra_terms.append(term)
+                    self.state.supported_statements.append(f"L{expr.line}: {expr.receiver.name}.Add(...)")
                 else:
                     self.state.scalar_excitation_extra_terms.setdefault(rkey, []).append(term)
-                self.state.supported_statements.append(f"L{expr.line}: {expr.receiver.name}.Add(...)")
+                    self.state.unsupported.append(
+                        UnsupportedItem(
+                            line=expr.line,
+                            text=f"{expr.receiver.name}.Add(...)",
+                            symbol=f"{expr.receiver.name}.Add",
+                            reason=f"{expr.receiver.name}.Add(...) masked/time-dependent excitation is not supported in Fullmag",
+                            status="unsupported",
+                        )
+                    )
+                    if rkey == "j":
+                        self.state.blockers.append(
+                            f"{expr.receiver.name}.Add(...) masked/time-dependent current excitation is not supported in Fullmag"
+                        )
                 return None
 
         receiver = self.eval_expr(expr.receiver, deferred=deferred)
@@ -794,6 +819,7 @@ class _InterpreterOpsMixin:
                 self.state.m_explicit = True
                 self.state.m_initial = args[0]
                 self.state.m_dirty_since_stage = True
+                self.state.m_evolved = not (isinstance(args[0], Mx3Config) and args[0].kind == "Uniform" and not args[0].overlays)
                 self.state.supported_statements.append(f"L{expr.line}: m.Set(...)")
                 return None
             if mkey == "loadfile" and len(args) == 1:
@@ -826,26 +852,30 @@ class _InterpreterOpsMixin:
                 self.state.m_explicit = True
                 self.state.m_initial = ("loadfile", stored_path)
                 self.state.m_dirty_since_stage = True
+                self.state.m_evolved = True
                 self.state.supported_statements.append(f"L{expr.line}: m.LoadFile({fname!r})")
                 return None
             if mkey == "setregion" and len(args) == 2:
                 rid = safe_int(args[0])
                 reg = self.state.regions.get(rid)
                 if reg is None:
-                    reg = RegionDef(rid, Mx3Shape("Universe"), expr.line)
+                    reg = RegionDef(rid, Mx3Shape("Universe"), expr.line, has_geometry=(rid == 0))
                     self.state.regions[rid] = reg
                 reg.texture = args[1]
+                self.state.m_evolved = True
                 self.state.supported_statements.append(f"L{expr.line}: m.SetRegion({rid}, ...)")
                 return None
             if mkey == "setinshape" and len(args) == 2:
                 shape, cfg = args[0], args[1]
                 if isinstance(shape, Mx3Shape) and isinstance(cfg, Mx3Config):
                     self.state.m_in_shape_ops.append((shape, cfg, expr.line))
+                self.state.m_evolved = True
                 self.state.supported_statements.append(f"L{expr.line}: m.SetInShape(...)")
                 return None
             if mkey == "setarray" and len(args) == 1:
                 self.state.m_explicit = True
                 self.state.m_initial = ("set_array", args[0])
+                self.state.m_evolved = True
                 self.state.unsupported.append(
                     UnsupportedItem(
                         line=expr.line,
@@ -858,6 +888,7 @@ class _InterpreterOpsMixin:
                 return None
             if mkey == "setcell":
                 self.state.m_set_cell_count += 1
+                self.state.m_evolved = True
                 if self.state.m_set_cell_count == 1:
                     self.state.unsupported.append(
                         UnsupportedItem(

@@ -42,6 +42,46 @@ def _eval_const_time_expr(expr: TimeExpr) -> float | None:
     return None
 
 
+def _shift_time_expr(expr: TimeExpr, shift_s: float) -> TimeExpr:
+    """Substitute ``t -> (t + shift_s)`` in a symbolic TimeExpr subtree."""
+    if shift_s == 0.0:
+        return expr
+    if isinstance(expr, TimeVarExpr):
+        return BinaryTimeExpr("+", TimeVarExpr(), ConstExpr(float(shift_s)))
+    if isinstance(expr, UnaryTimeExpr):
+        return UnaryTimeExpr(expr.op, _shift_time_expr(expr.operand, shift_s))
+    if isinstance(expr, BinaryTimeExpr):
+        return BinaryTimeExpr(
+            expr.op,
+            _shift_time_expr(expr.left, shift_s),
+            _shift_time_expr(expr.right, shift_s),
+        )
+    if isinstance(expr, CallTimeExpr):
+        return CallTimeExpr(
+            expr.func,
+            tuple(_shift_time_expr(a, shift_s) for a in expr.args),
+        )
+    return expr
+
+
+def _negate_time_expr_or_scalar(val: Any) -> Any:
+    if isinstance(val, TimeExpr):
+        if isinstance(val, ConstExpr):
+            return -float(val.value)
+        if isinstance(val, UnaryTimeExpr) and val.op == "-":
+            return val.operand
+        return UnaryTimeExpr("-", val)
+    return -float(val)
+
+
+def _negate_mx3_vector(vec: Mx3Vector) -> Mx3Vector:
+    return Mx3Vector(
+        _negate_time_expr_or_scalar(vec.x),
+        _negate_time_expr_or_scalar(vec.y),
+        _negate_time_expr_or_scalar(vec.z),
+    )
+
+
 def _match_sinc_pulse(expr: TimeExpr) -> tuple[float, float, float] | None:
     """Match ``amp * sinc(k * (t - t0))`` -> ``(amplitude, cutoff_hz, t0)``."""
     amp = 1.0
@@ -131,6 +171,7 @@ def _emit_uniform_mask_antenna(
     *,
     target_expr: str = '"global"',
     stage_activate: bool = True,
+    time_origin: str = "stage_local",
 ) -> str:
     lx, ly, lz = world_size
     ant_var = f"_{drive_id}_ant"
@@ -142,6 +183,7 @@ def _emit_uniform_mask_antenna(
         f"{ant_var} = study.add_simpleantenna.arbitrary_mask(\n"
         f"    {target_expr},\n"
         f"    shape=fm.Box(({fmt_float(lx)}, {fmt_float(ly)}, {fmt_float(lz)})),\n"
+        f"    time_origin={time_origin!r},\n"
         f'    id="{drive_id}",\n'
         f'    name="{drive_id}",\n'
         f")"
@@ -166,6 +208,9 @@ def _emit_b_ext_vector_drive(
     *,
     stage_activate: bool = False,
     target_expr: str = '"global"',
+    target_region_id: str | None = None,
+    time_origin: str = "absolute",
+    time_shift: float = 0.0,
     line_num: int = 0,
 ) -> list[str]:
     """Emit static study.b_ext, SincPulse RegionalFieldDrive, or MaskAntenna; return active drive IDs."""
@@ -179,7 +224,13 @@ def _emit_b_ext_vector_drive(
                 )
                 return []
             _emit_uniform_mask_antenna(
-                lines, drive_id, tup, world_size, target_expr=target_expr, stage_activate=stage_activate
+                lines,
+                drive_id,
+                tup,
+                world_size,
+                target_expr=target_expr,
+                stage_activate=stage_activate,
+                time_origin=time_origin,
             )
             return [drive_id]
         return []
@@ -187,18 +238,27 @@ def _emit_b_ext_vector_drive(
     comps = (b_val.x, b_val.y, b_val.z)
     static_dc = [0.0, 0.0, 0.0]
     sinc_comps: list[tuple[int, float, float, float]] = []
-    datafile_comps: list[tuple[int, str]] = []
+    datafile_comps: list[tuple[int, str, float]] = []
     analytic_comps: list[tuple[int, TimeExpr]] = []
 
     for idx, comp in enumerate(comps):
         if isinstance(comp, TimeExpr) and comp.depends_on_t():
             sinc_match = _match_sinc_pulse(comp)
-            if sinc_match is not None:
-                sinc_comps.append((idx, *sinc_match))
+            if sinc_match is not None and (sinc_match[2] - time_shift) >= 0.0:
+                amp, cutoff_hz, t0 = sinc_match
+                if amp != 0.0:
+                    sinc_comps.append((idx, amp, cutoff_hz, t0 - time_shift))
             elif isinstance(comp, CallTimeExpr) and comp.func.startswith("__datafile_"):
-                datafile_comps.append((idx, comp.func))
+                datafile_comps.append((idx, comp.func, 1.0))
+            elif (
+                isinstance(comp, UnaryTimeExpr)
+                and comp.op == "-"
+                and isinstance(comp.operand, CallTimeExpr)
+                and comp.operand.func.startswith("__datafile_")
+            ):
+                datafile_comps.append((idx, comp.operand.func, -1.0))
             else:
-                analytic_comps.append((idx, comp))
+                analytic_comps.append((idx, _shift_time_expr(comp, time_shift)))
         else:
             static_dc[idx] = float(comp.value if isinstance(comp, ConstExpr) else comp)
 
@@ -216,8 +276,15 @@ def _emit_b_ext_vector_drive(
                 world_size,
                 target_expr=target_expr,
                 stage_activate=stage_activate,
+                time_origin=time_origin,
             )
             emitted_ids.append(dc_id)
+
+    field_target_code = (
+        "fm.FieldTarget.global_domain()"
+        if target_region_id is None
+        else f'fm.FieldTarget.region("body", {target_region_id!r})'
+    )
 
     for idx, amp, cutoff_hz, t0 in sinc_comps:
         direction = [0.0, 0.0, 0.0]
@@ -228,12 +295,12 @@ def _emit_b_ext_vector_drive(
             f"{drv_var} = fm.RegionalFieldDrive(\n"
             f'    id="{sinc_id}",\n'
             f'    name="{sinc_id}",\n'
-            f"    target=fm.FieldTarget.global_domain(),\n"
+            f"    target={field_target_code},\n"
             f"    amplitude_B_T={fmt_float(abs(amp))},\n"
             f"    direction=({direction[0]}, {direction[1]}, {direction[2]}),\n"
             f"    spatial_profile=fm.UniformFieldProfile(),\n"
             f"    waveform=fm.SincPulse(cutoff_hz={fmt_float(cutoff_hz)}, t0={fmt_float(t0)}),\n"
-            f'    time_origin="absolute",\n'
+            f"    time_origin={time_origin!r},\n"
             f")"
         )
         if stage_activate:
@@ -242,13 +309,13 @@ def _emit_b_ext_vector_drive(
             lines.append(f"study.field_drives.add({drv_var})")
         emitted_ids.append(sinc_id)
 
-    for idx, df_id in datafile_comps:
+    for idx, df_id, sign_dir in datafile_comps:
         meta = state.datafiles.get(df_id, {})
         method = str(meta.get("method", "linear")).lower()
-        pts = list(meta.get("points", []))
+        pts = [(float(px) - time_shift, float(py)) for px, py in meta.get("points", [])]
         if method == "linear" and len(pts) >= 2:
             direction = [0.0, 0.0, 0.0]
-            direction[idx] = 1.0
+            direction[idx] = sign_dir
             pwl_id = f"{drive_id}_pwl_{idx}"
             drv_var = f"_{pwl_id}"
             pts_lit = "[" + ", ".join(f"({fmt_float(px)}, {fmt_float(py)})" for px, py in pts) + "]"
@@ -256,12 +323,12 @@ def _emit_b_ext_vector_drive(
                 f"{drv_var} = fm.RegionalFieldDrive(\n"
                 f'    id="{pwl_id}",\n'
                 f'    name="{pwl_id}",\n'
-                f"    target=fm.FieldTarget.global_domain(),\n"
+                f"    target={field_target_code},\n"
                 f"    amplitude_B_T=1.0,\n"
                 f"    direction=({direction[0]}, {direction[1]}, {direction[2]}),\n"
                 f"    spatial_profile=fm.UniformFieldProfile(),\n"
                 f"    waveform=fm.PiecewiseLinear({pts_lit}),\n"
-                f'    time_origin="absolute",\n'
+                f"    time_origin={time_origin!r},\n"
                 f")"
             )
             if stage_activate:
@@ -303,7 +370,7 @@ def _emit_b_ext_vector_drive(
                 f"{ant_var} = study.add_simpleantenna.arbitrary_mask(\n"
                 f"    {target_expr},\n"
                 f"    shape=fm.Box(({fmt_float(lx)}, {fmt_float(ly)}, {fmt_float(lz)})),\n"
-                f'    time_origin="absolute",\n'
+                f"    time_origin={time_origin!r},\n"
                 f'    id="{drive_id}",\n'
                 f'    name="{drive_id}",\n'
                 f")"
@@ -460,10 +527,32 @@ def _emit_b_ext_add_terms(
             continue
 
         vm_var = f"_vm_b_ext_{idx}"
-        nx, ny, nz = term.mask.size
-        pending_lines.append(
-            f"{vm_var} = study.new_vector_mask(size=({nx}, {ny}, {nz}), cell=({fmt_float(cx)}, {fmt_float(cy)}, {fmt_float(cz)}))"
-        )
+        mx, my, mz = term.mask.size
+        gx, gy, gz = grid_size
+        if mx <= 0 or my <= 0 or mz <= 0:
+            unsupported.append(
+                UnsupportedItem(
+                    term.line,
+                    "B_ext.Add(mask, ...)",
+                    "B_ext.Add",
+                    f"VectorMask has invalid zero/negative shape {(mx, my, mz)}",
+                    "unsupported",
+                )
+            )
+            continue
+        if (mx, my, mz) != (gx, gy, gz):
+            mcx, mcy, mcz = lx / mx, ly / my, lz / mz
+            ox, oy, oz = -0.5 * lx, -0.5 * ly, -0.5 * lz
+            pending_lines.append(
+                f"{vm_var} = study.new_vector_mask("
+                f"size=({mx}, {my}, {mz}), "
+                f"cell=({fmt_float(mcx)}, {fmt_float(mcy)}, {fmt_float(mcz)}), "
+                f"origin=({fmt_float(ox)}, {fmt_float(oy)}, {fmt_float(oz)}))"
+            )
+        else:
+            pending_lines.append(
+                f"{vm_var} = study.new_vector_mask(size=({mx}, {my}, {mz}), cell=({fmt_float(cx)}, {fmt_float(cy)}, {fmt_float(cz)}))"
+            )
         if entries:
             chunk = [
                 f"({ix}, {iy}, {iz}, ({fmt_float(vx * scale_val)}, {fmt_float(vy * scale_val)}, {fmt_float(vz * scale_val)}))"
@@ -526,9 +615,13 @@ def _emit_spin_torque(
     lines: list[str],
     state: Mx3ModelState,
     world_size: tuple[float, float, float] | None,
+    grid_size: tuple[int, int, int] | None,
     unsupported: list[UnsupportedItem],
+    *,
+    params_map: dict[str, Any] | None = None,
+    blockers: list[str] | None = None,
 ) -> None:
-    g = state.globals_map
+    g = params_map if params_map is not None else state.globals_map
     j_val = g.get("j", Mx3Vector(0.0, 0.0, 0.0))
     if isinstance(j_val, Mx3Vector) and j_val.depends_on_t():
         unsupported.append(
@@ -546,7 +639,18 @@ def _emit_spin_torque(
         return
 
     pol = float(g.get("pol", 1.0)) if not isinstance(g.get("pol"), TimeExpr) else 1.0
-    if pol <= 0.0 or pol > 1.0:
+    if pol == 0.0:
+        unsupported.append(
+            UnsupportedItem(
+                0,
+                "Pol = 0",
+                "Pol",
+                "Pol = 0 disables spin-transfer torque in MuMax3; Fullmag ZhangLiSTT/SlonczewskiSTT require 0 < degree <= 1",
+                "partial",
+            )
+        )
+        return
+    if pol < 0.0 or pol > 1.0:
         unsupported.append(
             UnsupportedItem(
                 0,
@@ -561,13 +665,48 @@ def _emit_spin_torque(
     fl_val = g.get("fixedlayer", Mx3Vector(0.0, 0.0, 0.0))
     fl_tup = fl_val.as_float_tuple() if isinstance(fl_val, Mx3Vector) else (0.0, 0.0, 0.0)
     has_fixed_layer = fl_tup is not None and (fl_tup[0] != 0.0 or fl_tup[1] != 0.0 or fl_tup[2] != 0.0)
-    slonczewski_active = has_fixed_layer and not bool(g.get("disableslonczewskitorque", False))
-    xi = float(g.get("xi", 0.0)) if not isinstance(g.get("xi"), TimeExpr) else 0.0
-    zhangli_active = (not bool(g.get("disablezhanglitorque", False))) and (
-        not slonczewski_active or j_tup[0] != 0.0 or j_tup[1] != 0.0 or xi != 0.0
+    slonczewski_active = (
+        has_fixed_layer
+        and (not bool(g.get("disableslonczewskitorque", False)))
+        and (j_tup[2] != 0.0)
     )
+    nx, ny, nz = grid_size or (1, 1, 1)
+    zhangli_nonzero = (not bool(g.get("disablezhanglitorque", False))) and (
+        (j_tup[0] != 0.0 and nx > 1)
+        or (j_tup[1] != 0.0 and ny > 1)
+        or (j_tup[2] != 0.0 and nz > 1)
+    )
+    xi = float(g.get("xi", 0.0)) if not isinstance(g.get("xi"), TimeExpr) else 0.0
 
-    if zhangli_active:
+    if slonczewski_active and zhangli_nonzero:
+        msg = "simultaneous non-zero Zhang-Li and Slonczewski STT exceeds Fullmag's single spin_torque_modules limit"
+        unsupported.append(
+            UnsupportedItem(
+                0,
+                "J + FixedLayer (Zhang-Li + Slonczewski)",
+                "J",
+                msg,
+                "unsupported",
+            )
+        )
+        if blockers is not None:
+            blockers.append(msg)
+        else:
+            state.blockers.append(msg)
+        return
+
+    if zhangli_nonzero:
+        gammall = float(g.get("gammall", 1.7595e11)) if not isinstance(g.get("gammall"), TimeExpr) else 1.7595e11
+        if abs(gammall - 1.7595e11) / 1.7595e11 > 1e-6:
+            unsupported.append(
+                UnsupportedItem(
+                    0,
+                    f"GammaLL = {gammall} with ZhangLiSTT",
+                    "GammaLL",
+                    "MuMax3 Zhang-Li scales by GammaLL/1.7595e11 whereas Fullmag Zhang-Li is independent of GammaLL",
+                    "partial",
+                )
+            )
         lines.append(
             "study.spin_torque(\n"
             "    fm.ZhangLiSTT(\n"
@@ -606,7 +745,9 @@ def _emit_spin_torque(
                 )
             )
             return
-        stack_z = -1.0 if pos_str == "bottom" else 1.0
+        # MuMax3 FIXEDLAYER_TOP (+1) gives dmz/dt > 0 for m=+x, p=+z, Jz>0;
+        # Fullmag signed_normal_current = dot(J, stack_normal) requires stack_z = -1 for top, +1 for bottom.
+        stack_z = 1.0 if pos_str == "bottom" else -1.0
         lines.append(
             "study.spin_torque(\n"
             "    fm.SlonczewskiSTT(\n"

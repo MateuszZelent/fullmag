@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 
-from .emitter_drives import _emit_b_ext_vector_drive
+from .emitter_drives import _emit_b_ext_vector_drive, _negate_mx3_vector
 from .interpreter import Mx3ModelState, RegionDef, UnsupportedItem
-from .values import Mx3Config, Mx3Shape, Mx3Vector, TimeExpr, fmt_float
+from .values import Mx3Config, Mx3Shape, Mx3Vector, TimeExpr, fmt_float, is_time_dependent
 
 _REGION_MATERIAL_ATTR_MAP: dict[str, str] = {
     "msat": "Ms",
@@ -448,6 +448,15 @@ def _emit_texture_expr(
     return expr
 
 
+def _is_nonzero_b_ext(bv: Any) -> bool:
+    if isinstance(bv, Mx3Vector):
+        if is_time_dependent(bv):
+            return True
+        tup = bv.as_float_tuple()
+        return tup is not None and (tup[0] != 0.0 or tup[1] != 0.0 or tup[2] != 0.0)
+    return False
+
+
 def _emit_regions_and_couplings(
     lines: list[str],
     state: Mx3ModelState,
@@ -455,10 +464,24 @@ def _emit_regions_and_couplings(
     cell: tuple[float, float, float],
     grid: tuple[int, int, int],
     unsupported: list[UnsupportedItem],
-) -> None:
+    *,
+    region_overrides: dict[int, dict[str, Any]] | None = None,
+    global_b_ext: Any = None,
+    global_b_ext_varies: bool = False,
+    global_frozen: bool = False,
+    blockers: list[str] | None = None,
+) -> tuple[dict[int, str], list[str]]:
+    target_blockers = blockers if blockers is not None else state.blockers
+    overrides_by_rid = (
+        region_overrides
+        if region_overrides is not None
+        else {rid: rdef.params for rid, rdef in state.regions.items() if rdef.params}
+    )
+
     def _record_skipped_region_effects(rid_num: int, rdef_obj: RegionDef) -> None:
-        if rdef_obj.params:
-            p_list = ", ".join(sorted(rdef_obj.params))
+        r_params = overrides_by_rid.get(rid_num, rdef_obj.params)
+        if r_params:
+            p_list = ", ".join(sorted(r_params))
             unsupported.append(
                 UnsupportedItem(
                     rdef_obj.line,
@@ -479,16 +502,62 @@ def _emit_regions_and_couplings(
                 )
             )
 
+    r0_def = state.regions.get(0)
+    emit_reg_0 = (
+        r0_def is not None
+        and (bool(overrides_by_rid.get(0)) or r0_def.texture is not None)
+    )
+
+    painted_shapes: dict[int, tuple[Mx3Shape, int]] = {}
+    paint_ops = state.region_paint_ops
+    if paint_ops:
+        paint_indices_by_rid: dict[int, list[int]] = {}
+        for p_idx, (p_rid, _p_shape, _p_line) in enumerate(paint_ops):
+            paint_indices_by_rid.setdefault(p_rid, []).append(p_idx)
+        for rid, indices in paint_indices_by_rid.items():
+            if rid == 0 and not emit_reg_0:
+                continue
+            acc: Mx3Shape | None = None
+            prev_idx = -1
+            for idx in indices:
+                p_shape = paint_ops[idx][1]
+                if acc is not None:
+                    for m_idx in range(prev_idx + 1, idx):
+                        m_rid, m_shape, _ = paint_ops[m_idx]
+                        if m_rid != rid:
+                            acc = Mx3Shape("Sub", children=(acc, m_shape))
+                acc = p_shape if acc is None else Mx3Shape("Add", children=(acc, p_shape))
+                prev_idx = idx
+            assert acc is not None
+            if rid != 0 and not emit_reg_0:
+                for m_idx in range(prev_idx + 1, len(paint_ops)):
+                    m_rid, m_shape, _ = paint_ops[m_idx]
+                    if m_rid == 0:
+                        acc = Mx3Shape("Sub", children=(acc, m_shape))
+            painted_shapes[rid] = (acc, prev_idx + 1)
+
     emitted_regions: dict[int, str] = {}
-    for rid, rdef in sorted(state.regions.items()):
-        if rid == 0 and not rdef.params and rdef.texture is None and rdef.shape.kind == "Universe":
+    unfrozen_vars: list[str] = []
+    candidate_items: list[tuple[int, int, RegionDef, Mx3Shape]] = []
+    for rid, rdef in state.regions.items():
+        if rid == 0 and not emit_reg_0:
             continue
-        wl_issue = _shape_region_whitelist_issue(rdef.shape)
+        if rid != 0 and not getattr(rdef, "has_geometry", True):
+            continue
+        if rid in painted_shapes:
+            eff_shape, prio = painted_shapes[rid]
+        else:
+            eff_shape, prio = rdef.shape, (0 if rid == 0 else rid + 1)
+        candidate_items.append((prio, rid, rdef, eff_shape))
+
+    for prio, rid, rdef, eff_shape in sorted(candidate_items, key=lambda x: (x[0], x[1])):
+        active_params = overrides_by_rid.get(rid, rdef.params if region_overrides is None else {})
+        wl_issue = _shape_region_whitelist_issue(eff_shape)
         if wl_issue is not None:
             unsupported.append(
                 UnsupportedItem(
                     rdef.line,
-                    f"DefRegion({rid}, {rdef.shape.kind}(...))",
+                    f"DefRegion({rid}, {eff_shape.kind}(...))",
                     "DefRegion",
                     wl_issue,
                     "unsupported",
@@ -497,14 +566,14 @@ def _emit_regions_and_couplings(
             _record_skipped_region_effects(rid, rdef)
             continue
         r_shape_expr = _emit_shape_expr(
-            rdef.shape, world_size, cell, grid, line=rdef.line, unsupported=unsupported, in_region=True
+            eff_shape, world_size, cell, grid, line=rdef.line, unsupported=unsupported, in_region=True
         )
         if r_shape_expr is None or r_shape_expr == _EMPTY_SHAPE:
             if r_shape_expr == _EMPTY_SHAPE:
                 unsupported.append(
                     UnsupportedItem(
                         rdef.line,
-                        f"DefRegion({rid}, {rdef.shape.kind}(...))",
+                        f"DefRegion({rid}, {eff_shape.kind}(...))",
                         "DefRegion",
                         f"region {rid} has degenerate zero-dimension shape",
                         "partial",
@@ -516,26 +585,87 @@ def _emit_regions_and_couplings(
         emitted_regions[rid] = reg_var
         lines.append(
             f'{reg_var} = body.add_region("region_{rid}", {r_shape_expr}, '
-            f'region_id="{rid}", frame="world", priority={rid})'
+            f'region_id="{rid}", frame="world", priority={prio})'
         )
         needs_sharp = False
-        for pkey, pval in sorted(rdef.params.items()):
+        for pkey, pval in sorted(active_params.items()):
             if pkey == "frozenspins":
-                if isinstance(pval, (int, float)) and float(pval) != 0.0:
-                    lines.append(f'{reg_var}.freeze_spins(id="frozen_region_{rid}")')
+                if isinstance(pval, (int, float)):
+                    if global_frozen and float(pval) == 0.0:
+                        unfrozen_vars.append(reg_var)
+                    elif (not global_frozen) and float(pval) != 0.0:
+                        lines.append(f'{reg_var}.freeze_spins(id="frozen_region_{rid}")')
                 continue
             if pkey == "b_ext":
                 if isinstance(pval, Mx3Vector):
-                    _emit_b_ext_vector_drive(
-                        lines,
-                        f"b_ext_reg_{rid}",
-                        pval,
-                        world_size,
-                        state,
-                        unsupported,
-                        target_expr=reg_var,
-                        line_num=rdef.line,
-                    )
+                    if global_b_ext_varies and isinstance(global_b_ext, Mx3Vector):
+                        msg = "regional B_ext.SetRegion combined with stage-varying global B_ext is not supported"
+                        unsupported.append(
+                            UnsupportedItem(
+                                rdef.line,
+                                f"B_ext.SetRegion({rid}, ...)",
+                                "B_ext.SetRegion",
+                                msg,
+                                "unsupported",
+                            )
+                        )
+                        target_blockers.append(msg)
+                    elif isinstance(global_b_ext, Mx3Vector) and _is_nonzero_b_ext(global_b_ext):
+                        if (not is_time_dependent(pval)) and (not is_time_dependent(global_b_ext)):
+                            r_tup = pval.as_float_tuple() or (0.0, 0.0, 0.0)
+                            g_tup = global_b_ext.as_float_tuple() or (0.0, 0.0, 0.0)
+                            delta = Mx3Vector(
+                                r_tup[0] - g_tup[0],
+                                r_tup[1] - g_tup[1],
+                                r_tup[2] - g_tup[2],
+                            )
+                            if delta.as_float_tuple() != (0.0, 0.0, 0.0):
+                                _emit_b_ext_vector_drive(
+                                    lines,
+                                    f"b_ext_reg_{rid}",
+                                    delta,
+                                    world_size,
+                                    state,
+                                    unsupported,
+                                    target_expr=reg_var,
+                                    target_region_id=str(rid),
+                                    line_num=rdef.line,
+                                )
+                        else:
+                            _emit_b_ext_vector_drive(
+                                lines,
+                                f"b_ext_reg_{rid}",
+                                pval,
+                                world_size,
+                                state,
+                                unsupported,
+                                target_expr=reg_var,
+                                target_region_id=str(rid),
+                                line_num=rdef.line,
+                            )
+                            _emit_b_ext_vector_drive(
+                                lines,
+                                f"b_ext_reg_{rid}_cancel",
+                                _negate_mx3_vector(global_b_ext),
+                                world_size,
+                                state,
+                                unsupported,
+                                target_expr=reg_var,
+                                target_region_id=str(rid),
+                                line_num=rdef.line,
+                            )
+                    else:
+                        _emit_b_ext_vector_drive(
+                            lines,
+                            f"b_ext_reg_{rid}",
+                            pval,
+                            world_size,
+                            state,
+                            unsupported,
+                            target_expr=reg_var,
+                            target_region_id=str(rid),
+                            line_num=rdef.line,
+                        )
                 continue
             if pkey in _REGION_UNSUPPORTED_PARAMS:
                 unsupported.append(
@@ -644,3 +774,4 @@ def _emit_regions_and_couplings(
                 "partial",
             )
         )
+    return emitted_regions, unfrozen_vars

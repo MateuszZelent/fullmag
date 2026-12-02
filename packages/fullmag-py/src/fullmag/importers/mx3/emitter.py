@@ -66,12 +66,104 @@ _SOLVER_STAGE_KINDS = frozenset(
     {"relax", "minimize", "run", "steps", "run_while", "run_without_precession"}
 )
 
+_STAGE_DIFF_KEYS: tuple[str, ...] = (
+    "msat",
+    "aex",
+    "alpha",
+    "ku1",
+    "ku2",
+    "kc1",
+    "kc2",
+    "kc3",
+    "anisu",
+    "anisc1",
+    "anisc2",
+    "dind",
+    "dbulk",
+    "enabledemag",
+    "doprecess",
+    "openbc",
+    "nodemagspins",
+    "frozenspins",
+    "gammall",
+    "temp",
+    "j",
+    "pol",
+    "xi",
+    "lambda",
+    "epsilonprime",
+    "fixedlayer",
+    "fixedlayerposition",
+    "freelayerthickness",
+    "disablezhanglitorque",
+    "disableslonczewskitorque",
+    "solver_id",
+    "fixdt",
+    "mindt",
+    "maxdt",
+    "maxerr",
+    "maxangle",
+    "headroom",
+    "b_ext_extra_count",
+    "pbc",
+    "therm_seed",
+)
+
 _COMMENT_CTRL_RE = re.compile(r"[\r\n\x00\x85\u2028\u2029]+")
 
 
 def _sanitize_comment_text(value: Any) -> str:
     """Collapse newlines/control chars so emitted comments stay single-line comments."""
     return _COMMENT_CTRL_RE.sub(" ", str(value)).strip()
+
+
+def _resolve_scalar_param(
+    snap: dict[str, Any],
+    key: str,
+    label: str,
+    unsupported: list[UnsupportedItem],
+    fallback_env: dict[str, Any],
+    *,
+    eval_time_zero: bool = False,
+) -> float:
+    val = snap.get(key, 0.0)
+    if isinstance(val, TimeExpr):
+        unsupported.append(
+            UnsupportedItem(
+                0,
+                f"{label} = <time_expr>",
+                label,
+                f"time-dependent {label}(t) is not supported in Fullmag",
+                "partial",
+            )
+        )
+        if eval_time_zero:
+            return float(val.eval_at(0.0, lambda k: fallback_env.get(k.lower(), snap.get(k.lower()))))
+        return 0.0
+    return float(val)
+
+
+def _resolve_static_vec(
+    snap: dict[str, Any],
+    key: str,
+    label: str,
+    unsupported: list[UnsupportedItem],
+) -> tuple[float, float, float] | None:
+    v = snap.get(key)
+    if not isinstance(v, Mx3Vector):
+        return None
+    if v.depends_on_t():
+        unsupported.append(
+            UnsupportedItem(
+                0,
+                f"{label} = <time_expr>",
+                label,
+                f"time-dependent {label}(t) is not supported",
+                "partial",
+            )
+        )
+        return None
+    return v.as_float_tuple()
 
 
 @dataclass
@@ -155,12 +247,25 @@ def emit_fullmag_script(
             )
         )
 
-    msat_val = g.get("msat", 0.0)
+    solver_stages = [s for s in state.stages if s.kind in _SOLVER_STAGE_KINDS]
+    first_snap = solver_stages[0].params_snapshot if solver_stages else g
+    first_assigned = first_snap.get("assigned_vars", state.assigned_vars)
+    first_alpha_explicit = bool(first_snap.get("alpha_explicit", state.alpha_explicit))
+    first_pbc = first_snap.get("pbc", state.pbc)
+    first_therm_seed = first_snap.get("therm_seed", state.therm_seed)
+    first_reg_overrides = solver_stages[0].region_overrides_snapshot if solver_stages else None
+
+    msat_val = first_snap.get("msat", 0.0)
+    reg_override_source = (
+        first_reg_overrides.values()
+        if first_reg_overrides is not None
+        else (r.params for r in state.regions.values())
+    )
     msat_is_pos = (
         isinstance(msat_val, (int, float)) and float(msat_val) > 0.0
     ) or any(
-        isinstance(r.params.get("msat"), (int, float)) and float(r.params["msat"]) > 0.0
-        for r in state.regions.values()
+        isinstance(rp.get("msat"), (int, float)) and float(rp["msat"]) > 0.0
+        for rp in reg_override_source
     )
     if isinstance(msat_val, TimeExpr):
         unsupported.append(
@@ -172,17 +277,16 @@ def emit_fullmag_script(
                 "partial",
             )
         )
-        msat_eval = msat_val.eval_at(0.0, lambda k: state.final_env.get(k.lower(), g.get(k.lower())))
+        msat_eval = msat_val.eval_at(0.0, lambda k: state.final_env.get(k.lower(), first_snap.get(k.lower())))
         msat_is_pos = float(msat_eval) > 0.0
     if not msat_is_pos:
         blockers.append("missing positive saturation magnetization Msat")
 
-    solver_stages = [s for s in state.stages if s.kind in _SOLVER_STAGE_KINDS]
     if not solver_stages:
         blockers.append("no Relax(), Minimize(), Run(), or Steps() solver stage")
 
-    dind_val = g.get("dind", 0.0)
-    dbulk_val = g.get("dbulk", 0.0)
+    dind_val = first_snap.get("dind", 0.0)
+    dbulk_val = first_snap.get("dbulk", 0.0)
     dind_num = float(dind_val) if isinstance(dind_val, (int, float)) else 0.0
     dbulk_num = float(dbulk_val) if isinstance(dbulk_val, (int, float)) else 0.0
     if dind_num != 0.0 and dbulk_num != 0.0:
@@ -212,14 +316,14 @@ def emit_fullmag_script(
         )
         lines.append(f"study.cell({fmt_float(cx)}, {fmt_float(cy)}, {fmt_float(cz)})")
 
-        px, py, pz = state.pbc
+        px, py, pz = first_pbc
         if px > 0 or py > 0 or pz > 0:
             lines.append(
                 f"study.pbc(x={px > 0}, y={py > 0}, z={pz > 0}, "
                 f'demag="truncated_images", images=({px}, {py}, {pz}))'
             )
 
-        edge_smooth = int(g.get("edgesmooth", 0))
+        edge_smooth = int(first_snap.get("edgesmooth", 0))
         if edge_smooth > 0:
             bc_mode = "full" if edge_smooth >= 4 else "volume"
             lines.append(f'study.boundary_correction("{bc_mode}")')
@@ -245,73 +349,96 @@ def emit_fullmag_script(
             shape_expr = f"fm.Box(({fmt_float(lx)}, {fmt_float(ly)}, {fmt_float(lz)}))"
         lines.append(f'body = study.geometry({shape_expr}, name="body", object_id="body")')
 
-        # Material scalars
+        # Material scalars (captured from first solver stage when present)
         if isinstance(msat_val, (int, float)) and float(msat_val) > 0.0:
             lines.append(f"body.Ms = {fmt_float(float(msat_val))}")
         elif isinstance(msat_val, TimeExpr):
-            msat_eval = msat_val.eval_at(0.0, lambda k: state.final_env.get(k.lower(), g.get(k.lower())))
+            msat_eval = msat_val.eval_at(0.0, lambda k: state.final_env.get(k.lower(), first_snap.get(k.lower())))
             if float(msat_eval) > 0.0:
                 lines.append(f"body.Ms = {fmt_float(float(msat_eval))}")
 
-        aex_val = g.get("aex", 0.0)
-        if isinstance(aex_val, TimeExpr):
-            unsupported.append(
-                UnsupportedItem(0, "Aex = <time_expr>", "Aex", "time-dependent Aex(t) is not supported", "partial")
-            )
-            aex_num = float(aex_val.eval_at(0.0, lambda k: state.final_env.get(k.lower(), g.get(k.lower()))))
-        else:
-            aex_num = float(aex_val)
-        if "aex" in state.assigned_vars and aex_num == 0.0:
+        aex_num = _resolve_scalar_param(
+            first_snap, "aex", "Aex", unsupported, state.final_env, eval_time_zero=True
+        )
+        if "aex" in first_assigned and aex_num == 0.0:
             lines.append("study.disable_exchange()")
         elif aex_num > 0.0:
             lines.append(f"body.Aex = {fmt_float(aex_num)}")
 
         # Trap 6: MuMax3 defaults alpha=0.0 whereas Fullmag defaults alpha=0.01
-        alpha_val = g.get("alpha", 0.0)
-        if isinstance(alpha_val, TimeExpr):
-            unsupported.append(
-                UnsupportedItem(0, "alpha = <time_expr>", "alpha", "time-dependent alpha(t) is not supported", "partial")
-            )
-            alpha_num = float(alpha_val.eval_at(0.0, lambda k: state.final_env.get(k.lower(), g.get(k.lower()))))
-        else:
-            alpha_num = float(alpha_val)
-        if state.alpha_explicit:
+        alpha_num = _resolve_scalar_param(
+            first_snap, "alpha", "alpha", unsupported, state.final_env, eval_time_zero=True
+        )
+        if first_alpha_explicit:
             lines.append(f"body.alpha = {fmt_float(alpha_num)}")
         else:
             lines.append("body.alpha = 0.0  # MuMax3 defaults alpha to 0.0 (Fullmag defaults to 0.01)")
 
-        for mkey, fattr in (("ku1", "Ku1"), ("ku2", "Ku2"), ("kc1", "Kc1"), ("kc2", "Kc2"), ("kc3", "Kc3"), ("dind", "Dind"), ("dbulk", "Dbulk")):
-            val = g.get(mkey, 0.0)
-            if isinstance(val, TimeExpr):
-                unsupported.append(
-                    UnsupportedItem(0, f"{fattr} = <time_expr>", fattr, f"time-dependent {fattr}(t) is not supported in Fullmag", "partial")
+        ku1_val = _resolve_scalar_param(first_snap, "ku1", "Ku1", unsupported, state.final_env)
+        ku2_val = _resolve_scalar_param(first_snap, "ku2", "Ku2", unsupported, state.final_env)
+        anisu_tup = _resolve_static_vec(first_snap, "anisu", "anisU", unsupported)
+        if ku1_val != 0.0 or ku2_val != 0.0:
+            if (
+                anisu_tup is None
+                or (anisu_tup[0] == 0.0 and anisu_tup[1] == 0.0 and anisu_tup[2] == 0.0)
+                or "anisu" not in first_assigned
+            ):
+                warnings.append(
+                    "Ku1/Ku2 set with zero or unassigned anisU; MuMax3 yields zero uniaxial anisotropy (omitted)."
                 )
-            elif float(val) != 0.0:
-                lines.append(f"body.{fattr} = {fmt_float(float(val))}")
+            else:
+                lines.append(f"body.Ku1 = {fmt_float(ku1_val)}")
+                if ku2_val != 0.0:
+                    lines.append(f"body.Ku2 = {fmt_float(ku2_val)}")
+                lines.append(
+                    f"body.anisU = ({fmt_float(anisu_tup[0])}, {fmt_float(anisu_tup[1])}, {fmt_float(anisu_tup[2])})"
+                )
 
-        for vkey, fattr, default_vec in (
-            ("anisu", "anisU", (1.0, 0.0, 0.0)),
-            ("anisc1", "anisC1", (1.0, 0.0, 0.0)),
-            ("anisc2", "anisC2", (0.0, 1.0, 0.0)),
-        ):
-            v = g.get(vkey)
-            if isinstance(v, Mx3Vector):
-                if v.depends_on_t():
-                    unsupported.append(
-                        UnsupportedItem(0, f"{fattr} = <time_expr>", fattr, f"time-dependent {fattr}(t) is not supported", "partial")
-                    )
-                else:
-                    tup = v.as_float_tuple()
-                    if tup is not None and tup != default_vec and (vkey in state.assigned_vars):
-                        lines.append(
-                            f"body.{fattr} = ({fmt_float(tup[0])}, {fmt_float(tup[1])}, {fmt_float(tup[2])})"
-                        )
+        kc1_val = _resolve_scalar_param(first_snap, "kc1", "Kc1", unsupported, state.final_env)
+        kc2_val = _resolve_scalar_param(first_snap, "kc2", "Kc2", unsupported, state.final_env)
+        kc3_val = _resolve_scalar_param(first_snap, "kc3", "Kc3", unsupported, state.final_env)
+        ac1_tup = _resolve_static_vec(first_snap, "anisc1", "anisC1", unsupported)
+        ac2_tup = _resolve_static_vec(first_snap, "anisc2", "anisC2", unsupported)
+        if kc1_val != 0.0 or kc2_val != 0.0 or kc3_val != 0.0:
+            if (
+                ac1_tup is None
+                or ac2_tup is None
+                or (ac1_tup[0] == 0.0 and ac1_tup[1] == 0.0 and ac1_tup[2] == 0.0)
+                or (ac2_tup[0] == 0.0 and ac2_tup[1] == 0.0 and ac2_tup[2] == 0.0)
+                or "anisc1" not in first_assigned
+                or "anisc2" not in first_assigned
+            ):
+                warnings.append(
+                    "Kc1/Kc2/Kc3 set with zero or unassigned anisC1/anisC2; MuMax3 yields zero cubic anisotropy (omitted)."
+                )
+            else:
+                kc2_emit = kc2_val - 2.0 * kc3_val
+                if kc1_val != 0.0:
+                    lines.append(f"body.Kc1 = {fmt_float(kc1_val)}")
+                if kc2_emit != 0.0:
+                    note = "  # exact unit-sphere conversion Kc2_F = Kc2_M - 2*Kc3_M" if kc3_val != 0.0 else ""
+                    lines.append(f"body.Kc2 = {fmt_float(kc2_emit)}{note}")
+                if kc3_val != 0.0:
+                    lines.append(f"body.Kc3 = {fmt_float(kc3_val)}")
+                lines.append(
+                    f"body.anisC1 = ({fmt_float(ac1_tup[0])}, {fmt_float(ac1_tup[1])}, {fmt_float(ac1_tup[2])})"
+                )
+                lines.append(
+                    f"body.anisC2 = ({fmt_float(ac2_tup[0])}, {fmt_float(ac2_tup[1])}, {fmt_float(ac2_tup[2])})"
+                )
 
-        if not bool(g.get("enabledemag", True)):
+        dind_emit = _resolve_scalar_param(first_snap, "dind", "Dind", unsupported, state.final_env)
+        if dind_emit != 0.0:
+            lines.append(f"body.Dind = {fmt_float(dind_emit)}")
+        dbulk_emit = _resolve_scalar_param(first_snap, "dbulk", "Dbulk", unsupported, state.final_env)
+        if dbulk_emit != 0.0:
+            lines.append(f"body.Dbulk = {fmt_float(dbulk_emit)}")
+
+        if not bool(first_snap.get("enabledemag", True)):
             lines.append("study.disable_demag()")
 
-        # Initial magnetization
-        m_init = state.m_initial
+        # Initial magnetization (use pre-stage magnetization if solver stages exist)
+        m_init = first_snap.get("m_initial", state.m_initial) if solver_stages else state.m_initial
         if m_init is None:
             lines.append("body.m = fm.texture.random(seed=0)  # MuMax3 initializes m to RandomMag() on mesh alloc")
             warnings.append("m omitted in .mx3; defaulted to fm.texture.random(seed=0) matching MuMax3.")
@@ -327,29 +454,58 @@ def emit_fullmag_script(
         else:
             lines.append("body.m = fm.texture.random(seed=0)")
 
-        _emit_regions_and_couplings(lines, state, world_size, cell, grid, unsupported)
+        stage_b_vals = [st.params_snapshot.get("b_ext", Mx3Vector(0.0, 0.0, 0.0)) for st in solver_stages]
+        distinct_b = {_b_val_key(bv) for bv in stage_b_vals}
+        fs_global = first_snap.get("frozenspins", 0.0)
+        global_frozen = isinstance(fs_global, (int, float)) and float(fs_global) != 0.0
 
-        # Global frozen spins, ABC, thermal noise, spin torque
-        fs_global = g.get("frozenspins", 0.0)
+        _emitted_regions, unfrozen_vars = _emit_regions_and_couplings(
+            lines,
+            state,
+            world_size,
+            cell,
+            grid,
+            unsupported,
+            region_overrides=first_reg_overrides,
+            global_b_ext=first_snap.get("b_ext", Mx3Vector(0.0, 0.0, 0.0)),
+            global_b_ext_varies=(len(distinct_b) > 1),
+            global_frozen=global_frozen,
+            blockers=blockers,
+        )
+
+        # Global frozen spins (excluding explicitly unfrozen regions), ABC, thermal noise, spin torque
         frozen_constraint_var: str | None = None
-        if isinstance(fs_global, (int, float)) and float(fs_global) != 0.0:
+        if global_frozen:
             frozen_constraint_var = "_frozen_all"
-            lines.append('_frozen_all = fm.FrozenSpins(id="frozen_all", selector=fm.select.all_magnetic())')
+            if unfrozen_vars:
+                sel_terms = " & ".join(f"~fm.select.in_region(body, {rv})" for rv in unfrozen_vars)
+                lines.append(
+                    f'_frozen_all = fm.FrozenSpins(id="frozen_all", selector=fm.select.all_magnetic() & {sel_terms})'
+                )
+            else:
+                lines.append('_frozen_all = fm.FrozenSpins(id="frozen_all", selector=fm.select.all_magnetic())')
 
         if state.absorbing_boundary is not None:
             _emit_absorbing_boundary(lines, state.absorbing_boundary, unsupported)
 
-        temp_val = g.get("temp", 0.0)
+        temp_val = first_snap.get("temp", 0.0)
         if isinstance(temp_val, TimeExpr):
             unsupported.append(UnsupportedItem(0, "Temp = <time_expr>", "Temp", "time-dependent Temp(t) is not supported", "partial"))
         elif float(temp_val) > 0.0:
-            seed_arg = f", seed={state.therm_seed}" if (state.therm_seed is not None and state.therm_seed > 0) else ", seed=None"
+            seed_arg = f", seed={first_therm_seed}" if (first_therm_seed is not None and first_therm_seed > 0) else ", seed=None"
             lines.append(f"study.thermal_noise({fmt_float(float(temp_val))}{seed_arg})")
 
-        _emit_spin_torque(lines, state, world_size, unsupported)
+        _emit_spin_torque(
+            lines,
+            state,
+            world_size,
+            grid,
+            unsupported,
+            params_map=first_snap,
+            blockers=blockers,
+        )
 
         # Solver settings (Rule 1)
-        first_snap = solver_stages[0].params_snapshot if solver_stages else g
         sid = int(first_snap.get("solver_id", state.solver_id))
         integrator = _SOLVER_ID_MAP.get(sid)
         if integrator is None:
@@ -448,22 +604,73 @@ def emit_fullmag_script(
 
         # Stages & multi-stage B_ext updates (Rule 9 & 12)
         if solver_stages:
-            stage_b_vals = [st.params_snapshot.get("b_ext", Mx3Vector(0.0, 0.0, 0.0)) for st in solver_stages]
             first_b = stage_b_vals[0]
             all_uniform_static = all(
                 isinstance(bv, Mx3Vector) and not bv.depends_on_t() for bv in stage_b_vals
             )
-            distinct_b = {_b_val_key(bv) for bv in stage_b_vals}
+
+            stage_specs_by_idx: dict[int, tuple[tuple[Any, ...], str, float, float]] = {}
+            fm_cum_t = 0.0
+            reported_b_add_reset = False
+            b_add_has_time = any(
+                isinstance(term.multiplier, TimeExpr) and term.multiplier.depends_on_t()
+                for term in state.b_ext_extra_terms
+            )
+            for idx_st, st in enumerate(state.stages):
+                if st.kind not in _SOLVER_STAGE_KINDS:
+                    continue
+                cur_b = st.params_snapshot.get("b_ext", Mx3Vector(0.0, 0.0, 0.0))
+                cur_b_key = _b_val_key(cur_b)
+                has_time_b = isinstance(cur_b, Mx3Vector) and cur_b.depends_on_t()
+                will_run = (
+                    st.kind in {"relax", "minimize"}
+                    or (st.kind in {"run", "run_without_precession"} and float(st.duration_s or 0.0) > 0.0)
+                    or (st.kind == "steps" and float(st.params_snapshot.get("fixdt", 0.0)) > 0.0 and int(st.steps_count or 0) > 0)
+                )
+                clock_offset = float(st.start_time_s) - fm_cum_t
+                if b_add_has_time and abs(clock_offset) > 1e-18 and not reported_b_add_reset:
+                    unsupported.append(
+                        UnsupportedItem(
+                            st.line,
+                            "t = ... with B_ext.Add",
+                            "t",
+                            "mid-run t reset with time-dependent B_ext.Add(...) mask is not supported in Fullmag",
+                            "unsupported",
+                        )
+                    )
+                    reported_b_add_reset = True
+                if has_time_b and abs(clock_offset) > 1e-18:
+                    stage_specs_by_idx[idx_st] = (
+                        cur_b_key,
+                        "stage_local",
+                        round(clock_offset, 24),
+                        float(st.start_time_s),
+                    )
+                else:
+                    stage_specs_by_idx[idx_st] = (cur_b_key, "absolute", 0.0, 0.0)
+                if will_run:
+                    if st.kind in {"run", "run_without_precession"}:
+                        fm_cum_t += float(st.duration_s or 0.0)
+                    elif st.kind == "steps":
+                        fm_cum_t += int(st.steps_count or 0) * float(st.params_snapshot.get("fixdt", 0.0))
+
+            needs_stage_drives = (
+                len(distinct_b) > 1
+                or any(to != "absolute" for (_bk, to, _ob, _st) in stage_specs_by_idx.values())
+            )
 
             active_mask_ant: str | None = None
             active_stage_drive_ids: list[str] = []
             prev_b: Any = None
-            prev_b_key: tuple[Any, ...] = _b_val_key(Mx3Vector(0.0, 0.0, 0.0))
-            if len(distinct_b) == 1:
+            prev_drive_spec: tuple[tuple[Any, ...], str, float] = (
+                _b_val_key(Mx3Vector(0.0, 0.0, 0.0)),
+                "absolute",
+                0.0,
+            )
+            if not needs_stage_drives:
                 if isinstance(first_b, Mx3Vector):
                     _emit_b_ext_vector_drive(lines, "b_ext", first_b, world_size, state, unsupported, stage_activate=False)
                 prev_b = first_b
-                prev_b_key = _b_val_key(first_b)
             elif all_uniform_static:
                 first_tup = first_b.as_float_tuple() or (0.0, 0.0, 0.0)
                 if first_tup != (0.0, 0.0, 0.0):
@@ -472,13 +679,11 @@ def emit_fullmag_script(
                     )
                 prev_b = first_tup
 
-            tol_t = float(g.get("relaxtorquethreshold", -1.0))
+            tol_t = float(first_snap.get("relaxtorquethreshold", -1.0))
             if tol_t <= 0.0:
                 tol_t = 1e-6
-            min_stop = float(g.get("minimizerstop", 1e-6))
-            min_steps = min(max(1, int(g.get("minimizersamples", 10)) * 5000), 500_000)
-            if int(g.get("minimizemaxsteps", 50_000)) > 0:
-                min_steps = min(int(g.get("minimizemaxsteps", 50_000)), 500_000)
+            min_stop = float(first_snap.get("minimizerstop", 1e-6))
+            min_steps = min(max(1, int(first_snap.get("minimizemaxsteps", 1_000_000))), 500_000)
 
             save_counter = 0
             constraints_arg = f", constraints=[{frozen_constraint_var}]" if frozen_constraint_var else ""
@@ -513,21 +718,23 @@ def emit_fullmag_script(
                                 "m = ... (between stages)",
                                 "m",
                                 "mid-pipeline magnetization reassignment between solver stages has no Fullmag stage equivalent (use add_load_state)",
-                                "partial",
+                                "unsupported",
                             )
                         )
-                    changed_scalars = [
-                        pk for pk in ("msat", "aex", "alpha", "ku1", "ku2", "kc1", "dind", "dbulk", "gammall", "temp", "j", "solver_id", "fixdt")
+                    changed_keys = [
+                        pk for pk in _STAGE_DIFF_KEYS
                         if st.params_snapshot.get(pk) != first_snap.get(pk)
                     ]
-                    if changed_scalars:
+                    if first_reg_overrides is not None and st.region_overrides_snapshot != first_reg_overrides:
+                        changed_keys.append("region_overrides")
+                    if changed_keys:
                         unsupported.append(
                             UnsupportedItem(
                                 st.line,
-                                f"mid-stage update ({', '.join(changed_scalars)})",
-                                changed_scalars[0],
-                                f"mid-pipeline mutation of {', '.join(changed_scalars)} between solver stages is not supported by Fullmag stages",
-                                "partial",
+                                f"mid-stage update ({', '.join(changed_keys)})",
+                                changed_keys[0],
+                                f"mid-pipeline mutation of {', '.join(changed_keys)} between solver stages is not supported by Fullmag stages",
+                                "unsupported",
                             )
                         )
                 seen_first_solver = True
@@ -539,7 +746,7 @@ def emit_fullmag_script(
                 )
 
                 cur_b = st.params_snapshot.get("b_ext", Mx3Vector(0.0, 0.0, 0.0))
-                if will_emit_stage and len(distinct_b) > 1:
+                if will_emit_stage and needs_stage_drives:
                     if all_uniform_static and isinstance(cur_b, Mx3Vector):
                         cur_tup = cur_b.as_float_tuple() or (0.0, 0.0, 0.0)
                         if cur_tup != prev_b:
@@ -554,18 +761,28 @@ def emit_fullmag_script(
                                 )
                             prev_b = cur_tup
                     else:
-                        cur_b_key = _b_val_key(cur_b)
-                        if cur_b_key != prev_b_key:
+                        cur_b_key, cur_origin, cur_offset_bucket, cur_shift = stage_specs_by_idx[st_idx]
+                        cur_drive_spec = (cur_b_key, cur_origin, cur_offset_bucket)
+                        if cur_drive_spec != prev_drive_spec:
                             for prev_did in active_stage_drive_ids:
                                 lines.append(f"study.stages.remove_field_drive({prev_did!r})")
                             active_stage_drive_ids.clear()
                             if isinstance(cur_b, Mx3Vector):
                                 active_stage_drive_ids.extend(
                                     _emit_b_ext_vector_drive(
-                                        lines, f"b_ext_s{st_idx}", cur_b, world_size, state, unsupported, stage_activate=True, line_num=st.line
+                                        lines,
+                                        f"b_ext_s{st_idx}",
+                                        cur_b,
+                                        world_size,
+                                        state,
+                                        unsupported,
+                                        stage_activate=True,
+                                        time_origin=cur_origin,
+                                        time_shift=cur_shift if cur_origin == "stage_local" else 0.0,
+                                        line_num=st.line,
                                     )
                                 )
-                            prev_b_key = cur_b_key
+                            prev_drive_spec = cur_drive_spec
 
                 if st.kind == "relax":
                     lines.append(

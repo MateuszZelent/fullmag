@@ -246,20 +246,20 @@ W docelowej architekturze przeglądarka Control Room nie utrzymuje drugiego pars
 Importer przetwarza niezaufane skrypty `.mx3` pochodzące od użytkowników lub z zewnętrznych repozytoriów. Obowiązują następujące twarde granice:
 
 1. **Ochrona przed pętlami nieskończonymi i DoS pamięciowym:**
-   - Domyślne limity w `interpret_mx3`: `max_loop_iterations = 100_000` (na pętlę / łącznie) oraz `max_statements = 500_000`. Przekroczenie rzuca kontrolowany wyjątek `Mx3InterpretError` z numerem linii pętli, bez zawieszania procesu.
-   - Rzadka reprezentacja `Mx3Slice` wraz z progiem kompilacji gęstych masek chroni przed eksplozją pamięci i czasu CPU w wielowymiarowych pętlach wypełniających siatkę.
+   - Domyślne limity w `interpret_mx3` / `parse_mx3`: `max_loop_iterations = 100_000` (na pętlę), `max_statements = 5_000_000` (pokrywa wielokrotne trójwymiarowe pętle siatki korpusu MuMax3, np. ~4,56 mln instrukcji w `1024×16×16`), oraz współdzielony budżet parsera i dyrektywy `source(...)` (`max_source_bytes = 4 MiB`, `max_includes = 64`, `max_include_depth = 16`, `max_nesting_depth = 64`). Przekroczenie rzuca kontrolowany wyjątek `Mx3InterpretError` lub `Mx3SyntaxError`, bez zawieszania procesu ani `RecursionError`.
+   - Rzadka reprezentacja `Mx3Slice` (dopuszczająca nadpisanie istniejących kluczy po osiągnięciu limitu oraz rejestrująca przepełnienie `_sparse_overflow`) chroni przed eksplozją pamięci i cichą utratą danych.
 2. **Całkowity zakaz wykonywania poleceń systemowych (`RunShell`):**
    - Symbol `RunShell(command string)` (dodatek forka `MateuszZelent/3`, wymagający flagi `-insecure` w MuMax3) jest zarejestrowany w `API_REGISTRY` ze statusem `unsupported`.
    - Interpreter nigdy nie używa `os.system`, `subprocess` ani `eval`/`exec`; napotkanie `RunShell(...)` zawsze trafia do `unsupported` z powodem bezpieczeństwa i nigdy nie wykonuje polecenia.
 3. **Bezpieczne zawieranie ścieżek w `source("...")`:**
    - Dyrektywa `source(...)` akceptuje wyłącznie pojedynczy literał łańcuchowy (zgodnie z `script/call.go:22`).
-   - Gdy `resolve_source_directives=False` lub `source_path is None` (np. wywołanie z tekstu przez API), dyrektywa nie dotyka systemu plików i emituje `SourceDirective` raportowany w `unsupported`.
-   - Gdy `resolve_source_directives=True` i `source_path` jest znane:
-     - ścieżka docelowa jest rozwiązywana względem `source_path.parent` za pomocą `Path.resolve()`;
-     - weryfikowane jest `resolved_target.is_relative_to(allowed_root)` (gdzie `allowed_root` to katalog nadrzędny głównego pliku `.mx3`), co **twardo blokuje próby `../` (path traversal) oraz ucieczki przez symlinki** poza katalog wejściowy;
-     - zbiór `_seen_files: frozenset[Path]` wykrywa cykle włączania (`A -> B -> A`), rzucając `Mx3SyntaxError`.
-4. **Bezpieczny odczyt plików danych (`ext_InitGeomFromOVF`, `FunctionFromDatafile`, `readArrayFromFile`):**
-   - W trybie plikowym dopuszcza się wyłącznie odczyt metadanych/danych w obrębie katalogu bazowego (`is_relative_to`) i w ograniczonym rozmiarze; w trybie czysto tekstowym brak pliku na dysku skutkuje bezpiecznym fallbackiem diagnostycznym (`unsupported` lub ostrzeżenie), nigdy błędem wycieku ścieżek systemowych.
+   - Gdy `source_path is None` (np. wywołanie z tekstu przez API), dyrektywa nie dotyka systemu plików i emituje `SourceDirective` raportowany w `unsupported`.
+   - Gdy `source_path` jest znane:
+     - ścieżka docelowa musi być względna i regularnym plikiem mieszczącym się w budżecie `max_source_bytes`, rozwiązywanym względem katalogu głównego skryptu za pomocą `Path.resolve()`;
+     - weryfikowane jest `resolved_target.is_relative_to(allowed_root)` (gdzie `allowed_root` to katalog nadrzędny głównego pliku `.mx3`), co **twardo blokuje ścieżki absolutne, próby `../` (path traversal) oraz ucieczki przez symlinki** poza katalog wejściowy;
+     - zbiór aktywnych przodków `_seen_files: frozenset[Path]` wykrywa cykle włączania (`A -> B -> A`), a współdzielony budżet blokuje nadmierne rozwinięcia diamentowe (`max_includes`), rzucając `Mx3SyntaxError`.
+4. **Bezpieczny odczyt plików danych (`ext_InitGeomFromOVF`, `FunctionFromDatafile`, `readArrayFromFile`, `m.LoadFile`, `LoadFile`, `LoadOvfFile`):**
+   - Wspólny resolver zasobów akceptuje wyłącznie zwykłe pliki regularne bez ścieżek absolutnych, prefiksów dysków, `..` oraz ucieczek przez symlinki poza `source_path.parent`, z twardym limitem `16 MiB`; naruszenia bezpieczeństwa lub nieosiągalne zasoby w `m.LoadFile` blokują wykonanie (`blockers` + `unsupported`), a poprawne ścieżki względne utrwalają kanoniczną ścieżkę zasobu przy eksporcie; w trybie czysto tekstowym brak `source_path` skutkuje bezpieczną diagnostyką (`partial`), nigdy odczytem arbitralnych plików z systemu.
 5. **Izolacja zapisu:**
    - Funkcje wyjściowe (`Save`, `SaveAs`, `Fprintln`, `Snapshot`) nigdy nie tworzą ani nie nadpisują plików podczas translacji.
 
