@@ -1507,6 +1507,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
     outputs: &[fullmag_ir::OutputIR],
     output_dir: &Path,
 ) -> Result<ExecutedRun, RunError> {
+    crate::frequency_response::validate_coupled_driven_outputs(outputs, plan.is_elastic_only())?;
     validate_fdm_frequency_response_execution_support(plan)?;
     let elasto_orig = plan
         .elastodynamics
@@ -1769,7 +1770,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             message: "FDM frequency sweep field size exceeds the address space".into(),
         })?;
         let write_u = crate::frequency_response::requests_displacement_field(outputs, plan.is_elastic_only());
-        let mut out_u = write_u.then(|| vec![0.0_f64; field_len]);
+        let mut out_u = (write_u || plan.is_elastic_only()).then(|| vec![0.0_f64; field_len]);
         let mut out_m_re_im = vec![0.0_f64; field_len];
         let mut out_mean_u = vec![0.0_f64; nf * 6];
         let mut out_disp_amp = vec![0.0_f64; nf];
@@ -1938,7 +1939,6 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             let base_m = fi * 6 * mech_cells;
             /* Extract m_complex strictly on plan.fdm_base.grid (3 * mag_cells) via subgrid offset (ox, oy, oz) */
             let mut m_complex: Vec<[f64; 2]> = Vec::new();
-            let mut max_m_amp = 0.0_f64;
             if !plan.is_elastic_only() {
                 m_complex.reserve(3 * mag_cells);
                 for iz_f in 0..nz_f {
@@ -1953,7 +1953,6 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                                     let re = out_m_re_im[base_m + 6 * c_m + 2 * comp];
                                     let im = out_m_re_im[base_m + 6 * c_m + 2 * comp + 1];
                                     m_complex.push([re, im]);
-                                    max_m_amp = max_m_amp.max((re * re + im * im).sqrt());
                                 }
                             } else {
                                 for _ in 0..3 {
@@ -1965,6 +1964,13 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 }
             }
 
+            let (response_amplitude, response_phase, response_component_index) = if plan.is_elastic_only() {
+                let field = out_u.as_ref().ok_or_else(|| RunError { message: "Missing FDM displacement response".into() })?;
+                let values = &field[fi * field_stride..(fi + 1) * field_stride];
+                crate::frequency_response::coupled_response_peak(values.chunks_exact(2).map(|p| [p[0], p[1]]))?
+            } else {
+                crate::frequency_response::coupled_response_peak(m_complex.iter().copied())?
+            };
             let mean_u_re = [
                 out_mean_u[6 * fi],
                 out_mean_u[6 * fi + 2],
@@ -1988,7 +1994,11 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 "angular_frequency_rad_per_s": omega,
                 "frequency_point_artifact_path": rel_point_path,
                 "m_complex": m_complex,
-                "response_amplitude": max_m_amp,
+                "response_amplitude": response_amplitude,
+                "response_phase": response_phase,
+                "response_phase_status": if response_phase.is_some() { "defined" } else { "undefined_zero_amplitude" },
+                "response_component_index": response_component_index,
+                "response_component_basis": if plan.is_elastic_only() { "displacement_xyz" } else { "global_xyz" },
                 "absorbed_power_w": p_abs_w,
                 "absorbed_power_density": p_abs_density,
                 "active_volume_m3": active_volume_m3,
@@ -2002,7 +2012,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 "residual_l2_norm": out_max_res[fi],
                 "coupled_mechanics": true,
             });
-            if let Some(fields) = &out_u {
+            if let Some(fields) = out_u.as_ref().filter(|_| write_u) {
                 let values = &fields[fi * field_stride..(fi + 1) * field_stride];
                 if values.iter().any(|v| !v.is_finite()) {
                     return Err(RunError { message: format!("Non-finite FDM displacement at frequency index {fi}") });
@@ -2056,6 +2066,8 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 "frequency": "Hz",
                 "angular_frequency": "rad/s",
                 "displacement": "m",
+                "response_amplitude": if plan.is_elastic_only() { "m" } else { "1" },
+                "response_phase": "rad",
                 "absorbed_power": "W",
                 "absorbed_power_density": "W/m^3"
             },

@@ -903,6 +903,13 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
             frequencies_hz=freqs,
             equilibrium_mechanics=certified_eq,
         )
+        if device == "cpu":
+            for unavailable in ("strain_complex", "stress_complex", "susceptibility_tensor", "mode_hybridization_index"):
+                requested = json.loads(json.dumps(ir_cpl))
+                requested["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": unavailable})
+                rc, _, rejected_dir, log = run_problem_direct(requested, expect_ok=False)
+                assert rc != 0 and unavailable in log, log
+                assert not (rejected_dir / "response" / "magnetic_response_sweep.v1.json").exists()
         _, _, out_mag, _ = run_problem_direct(ir_mag, until_s=1.0e-12)
         _, _, out_cpl, _ = run_problem_direct(ir_cpl, until_s=1.0e-12)
 
@@ -930,6 +937,12 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
                 f"(rel_shift={rel_shift:.3e})"
             )
             pt = sweep_cpl["points"][fi]
+            components = np.asarray(pt["m_complex"])
+            phasors = components[:, 0] + 1j * components[:, 1]
+            peak = int(np.argmax(np.abs(phasors)))
+            assert pt["response_component_index"] == peak
+            assert np.isclose(pt["response_phase"], np.angle(phasors[peak]), atol=1e-12)
+
             assert float(pt["max_block_residual"]) <= 1.0e-8, (
                 f"FEM {device.upper()} driven response residual {pt['max_block_residual']} > 1e-8"
             )

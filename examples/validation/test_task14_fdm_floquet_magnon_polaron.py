@@ -990,6 +990,13 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
                 frequencies_hz=freqs,
                 equilibrium_mechanics=certified_eq,
             )
+            if coupled and device == "cpu":
+                for unavailable in ("strain_complex", "stress_complex", "susceptibility_tensor", "mode_hybridization_index"):
+                    requested = json.loads(json.dumps(ir))
+                    requested["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": unavailable})
+                    rc, _, rejected_dir, log = run_problem_direct(requested, expect_ok=False)
+                    assert rc != 0 and unavailable in log, log
+                    assert not (rejected_dir / "response" / "magnetic_response_sweep.v1.json").exists()
             _, _, out_dir, _ = run_problem_direct(ir, expect_ok=True)
             sw_path = out_dir / "response" / "magnetic_response_sweep.v1.json"
             assert sw_path.is_file(), f"Missing {sw_path}"
@@ -1006,6 +1013,12 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
                 assert sw.get("used_gpu") is True, f"GPU Harmonic Balance fell back to CPU: {sw}"
             for pt in sw["points"]:
                 assert float(pt["max_block_residual"]) <= 1.0e-8, pt
+                components = np.asarray(pt["m_complex"])
+                phasors = components[:, 0] + 1j * components[:, 1]
+                peak = int(np.argmax(np.abs(phasors)))
+                assert pt["response_component_index"] == peak
+                assert np.isclose(pt["response_phase"], np.angle(phasors[peak]), atol=1e-12)
+
                 assert float(pt["absorbed_power_w"]) >= -1.0e-22, pt
                 if coupled:
                     assert float(pt["displacement_amplitude_m"]) > 0.0, pt

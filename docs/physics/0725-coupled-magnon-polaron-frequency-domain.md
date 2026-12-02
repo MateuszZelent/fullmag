@@ -329,6 +329,15 @@ acoustic directional power ratios $b_{\text{ac},2}/a_{\text{ac},1}$ ($Z_{\text{a
 
 ---
 
+For a driven scan the reported phase is $\arg z$ in radians of the same complex
+component whose modulus gives `response_amplitude`. The point records the component basis
+and its index. Elastic-only spectra use displacement in metres. Mixed spectra use the
+dimensionless magnetic response. A zero-amplitude phasor has undefined phase, represented
+by JSON null and `undefined_zero_amplitude`. A full susceptibility tensor requires
+independent magnetic drives. The modal $\chi_{\rm ph}$ defined above belongs to
+an eigenpair. The coupled driven solvers reject output requests until their physical
+operator and artifact are available.
+
 (mp-fd-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 

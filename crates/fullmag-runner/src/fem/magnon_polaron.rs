@@ -956,17 +956,23 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
 
             let base = fi * resp.stride_doubles;
             let mut m_complex: Vec<[f64; 2]> = Vec::new();
-            let mut max_m_amp = 0.0_f64;
             if !plan.is_elastic_only() {
                 m_complex.reserve(2 * n_parent);
                 for k in 0..(2 * n_parent) {
                     let re = resp.modes_q_u_re_im[base + 2 * k];
                     let im = resp.modes_q_u_re_im[base + 2 * k + 1];
                     m_complex.push([re, im]);
-                    max_m_amp = max_m_amp.max((re * re + im * im).sqrt());
                 }
             }
 
+            let (response_amplitude, response_phase, response_component_index) = if plan.is_elastic_only() {
+                let start = base + 4 * n_parent;
+                crate::frequency_response::coupled_response_peak(
+                    resp.modes_q_u_re_im[start..start + 6 * n_parent].chunks_exact(2).map(|p| [p[0], p[1]]),
+                )?
+            } else {
+                crate::frequency_response::coupled_response_peak(m_complex.iter().copied())?
+            };
             let rel_point_path = format!("response/frequency_points/frequency_{fi:04}.json");
             point_paths.push(rel_point_path.clone());
 
@@ -977,7 +983,11 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                 "angular_frequency_rad_per_s": omega,
                 "frequency_point_artifact_path": rel_point_path,
                 "m_complex": m_complex,
-                "response_amplitude": max_m_amp,
+                "response_amplitude": response_amplitude,
+                "response_phase": response_phase,
+                "response_phase_status": if response_phase.is_some() { "defined" } else { "undefined_zero_amplitude" },
+                "response_component_index": response_component_index,
+                "response_component_basis": if plan.is_elastic_only() { "displacement_xyz" } else { "local_tangent_frame" },
                 "absorbed_power_w": p_abs,
                 "absorbed_power_density": p_abs_density,
                 "active_volume_m3": active_volume_m3,
@@ -1055,6 +1065,8 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                 "frequency": "Hz",
                 "angular_frequency": "rad/s",
                 "displacement": "m",
+                "response_amplitude": if plan.is_elastic_only() { "m" } else { "1" },
+                "response_phase": "rad",
                 "absorbed_power": "W",
                 "absorbed_power_density": "W/m^3"
             },

@@ -374,6 +374,39 @@ pub(crate) fn validate_frequency_response_artifact_identity(
     Ok(())
 }
 
+pub(crate) fn validate_coupled_driven_outputs(outputs: &[fullmag_ir::OutputIR], elastic_only: bool) -> Result<(), RunError> {
+    use fullmag_ir::ResponseObservableIR::*;
+    for output in outputs {
+        let fullmag_ir::OutputIR::FrequencyResponseOutput { observable } = output else { continue };
+        let reason = match observable {
+            MComplex if elastic_only => "m_complex requires magnetic degrees of freedom",
+            StrainComplex => "strain_complex requires export of the assembled harmonic strain operator",
+            StressComplex => "stress_complex requires the assembled harmonic elastic, viscous and magnetoelastic stress",
+            SusceptibilityTensor => "susceptibility_tensor requires independently solved magnetic right-hand sides for all tensor columns",
+            ModeHybridizationIndex => "mode_hybridization_index is defined for eigenmodes; a forced response has no modal participation index",
+            _ => continue,
+        };
+        return Err(RunError { message: format!("Unsupported coupled frequency_response output: {reason}") });
+    }
+    Ok(())
+}
+
+pub(crate) fn coupled_response_peak(components: impl IntoIterator<Item = [f64; 2]>)
+    -> Result<(f64, Option<f64>, Option<usize>), RunError>
+{
+    let mut result = (0.0, None, None);
+    for (index, [re, im]) in components.into_iter().enumerate() {
+        let amplitude = re.hypot(im);
+        if !amplitude.is_finite() {
+            return Err(RunError { message: "Nonfinite component in coupled frequency_response".into() });
+        }
+        if amplitude > result.0 {
+            result = (amplitude, Some(im.atan2(re)), Some(index));
+        }
+    }
+    Ok(result)
+}
+
 pub(crate) fn requests_displacement_field(outputs: &[fullmag_ir::OutputIR], elastic_only: bool) -> bool {
     outputs.iter().any(|output| matches!(
         output,
@@ -394,6 +427,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
 ) -> Result<ExecutedRun, RunError> {
     crate::validate_fem_frequency_response_mechanics_execution_support(plan)?;
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        validate_coupled_driven_outputs(outputs, plan.is_elastic_only())?;
         let write_u_complex = requests_displacement_field(outputs, plan.is_elastic_only());
         return crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_frequency_response(
             plan,
@@ -5122,6 +5156,25 @@ mod tests {
         let rest = &source[start..];
         let end = rest.find(end_marker).expect(end_marker);
         &rest[..end]
+    }
+
+    #[test]
+    fn coupled_response_observables_and_dominant_phase() {
+        use fullmag_ir::{OutputIR, ResponseObservableIR::*};
+        let output = |observable| [OutputIR::FrequencyResponseOutput { observable }];
+        for observable in [MComplex, UComplex, ResponsePhase, ResponseAmplitude, AbsorbedPowerDensity] {
+            validate_coupled_driven_outputs(&output(observable), false).unwrap();
+        }
+        for (observable, name) in [(StrainComplex, "strain_complex"), (StressComplex, "stress_complex"),
+                                  (SusceptibilityTensor, "susceptibility_tensor"), (ModeHybridizationIndex, "mode_hybridization_index")] {
+            assert!(validate_coupled_driven_outputs(&output(observable), false).unwrap_err().message.contains(name));
+        }
+        let peak = coupled_response_peak([[0.0, -2.0], [-4.0, 3.0], [4.0, -3.0]]).unwrap();
+        assert_eq!(peak.0, 5.0);
+        assert_eq!(peak.1, Some(3.0_f64.atan2(-4.0)));
+        assert_eq!(peak.2, Some(1));
+        assert_eq!(coupled_response_peak([[0.0, 0.0]]).unwrap(), (0.0, None, None));
+        assert!(coupled_response_peak([[f64::NAN, 1.0]]).is_err());
     }
 
     fn test_solver_progress_metadata() -> FrequencyResponseProgressMetadata<'static> {

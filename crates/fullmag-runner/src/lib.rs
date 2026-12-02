@@ -2961,12 +2961,16 @@ pub fn validate_execution_plan_mechanics_support(
         BackendPlanIR::Fem(fem) => validate_fem_plan_mechanics_execution_support(fem),
         BackendPlanIR::FemEigen(eigen) => validate_fem_eigen_mechanics_execution_support(eigen),
         BackendPlanIR::FemFrequencyResponse(fr) => {
+            if fr.include_mechanics || fr.mechanical_plan.is_some() {
+                frequency_response::validate_coupled_driven_outputs(&plan.output_plan.outputs, fr.is_elastic_only())?;
+            }
             validate_fem_frequency_response_mechanics_execution_support(fr)
         }
         BackendPlanIR::FdmEigen(eigen) => {
             fdm::spectral::validate_fdm_eigen_execution_support(eigen)
         }
         BackendPlanIR::FdmFrequencyResponse(fr) => {
+            frequency_response::validate_coupled_driven_outputs(&plan.output_plan.outputs, fr.is_elastic_only())?;
             fdm::spectral::validate_fdm_frequency_response_execution_support(fr)
         }
         BackendPlanIR::AntennaFieldOnly(_)
