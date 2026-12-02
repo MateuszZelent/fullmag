@@ -4884,7 +4884,7 @@ pub(crate) fn plan_fem(
         rotated_interfacial_dmi.is_some(),
         true,
         has_any_mechanics && !problem.study.disables_mechanics(),
-        crate::mechanics::problem_has_bidirectional_mechanics(problem),
+        crate::validate::MechanicalOutputMode::for_problem(problem, resolved_backend),
         problem
             .energy_terms
             .iter()

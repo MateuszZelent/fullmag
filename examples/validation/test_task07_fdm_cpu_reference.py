@@ -1077,6 +1077,7 @@ def check_v2_prescribed_field_and_energy(device: str, precision: str) -> None:
                                                     anisotropy_reference="clamped", include_rotation=False)
     study.exchange()
     study.disable_demag()
+    study.solver(integrator="heun", fix_dt=1.0e-13)
     study.stages.add_run(1.0e-13, mechanics="prescribed_strain")
     ir = study.to_ir(stage_index=0, include_geometry_assets=False)
     ir["mechanical_loads"] = [{"kind": "prescribed_strain", "strain": [strain_xx, 0, 0, 0, 0, 0]}]
@@ -1093,7 +1094,9 @@ def check_v2_prescribed_field_and_energy(device: str, precision: str) -> None:
     np.testing.assert_allclose(h[:, 1:], 0, atol=tol*abs(expected))
     np.testing.assert_allclose(density, (2.0/3)*b1*strain_xx, rtol=tol)
     np.testing.assert_allclose(field_array(load_latest_field(directory, "H_mel")), h, rtol=tol)
-    np.testing.assert_allclose(field_array(load_latest_field(directory, "eden_mel")), density, rtol=tol)
+    mel = load_latest_field(directory, "eden_mel")
+    assert (mel["component_count"], mel["component_order"], mel["location"], mel["scope"]) == (1, "scalar", "sample", "full")
+    np.testing.assert_allclose(field_array(mel), density, rtol=tol)
     np.testing.assert_allclose(summary["final_e_mel"], density.sum()*a**3, rtol=tol)
     np.testing.assert_allclose(summary["final_total_energy"], density.sum()*a**3, rtol=tol)
 

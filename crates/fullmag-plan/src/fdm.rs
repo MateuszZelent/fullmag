@@ -2656,7 +2656,7 @@ fn plan_fdm_elastic_only(
         false,
         false,
         false,
-        true,
+        crate::validate::MechanicalOutputMode::Bidirectional,
         false,
         false,
         false,
@@ -3205,7 +3205,7 @@ pub(crate) fn plan_fdm(
         has_rotated_interfacial_dmi,
         false,
         has_any_mechanics && !problem.study.disables_mechanics(),
-        crate::mechanics::problem_has_bidirectional_mechanics(problem),
+        crate::validate::MechanicalOutputMode::for_problem(problem, resolved_backend),
         problem
             .energy_terms
             .iter()
@@ -5296,7 +5296,7 @@ pub(crate) fn plan_fdm_multilayer(
         rotated_interfacial_dmi.is_some(),
         false,
         has_any_mechanics && !problem.study.disables_mechanics(),
-        crate::mechanics::problem_has_bidirectional_mechanics(problem),
+        crate::validate::MechanicalOutputMode::for_problem(problem, resolved_backend),
         has_elastic_thermal_bath,
         false,
         !problem.field_drives.is_empty(),

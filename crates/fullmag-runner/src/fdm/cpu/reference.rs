@@ -2555,12 +2555,19 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
                 },
                 |target| target - state.time_seconds,
             );
-            let step_evaluation = fdm_step_evaluation_request(
-                plan,
-                state.time_seconds + dt_step,
-                &scalar_schedules,
-                live.as_ref(),
-            );
+            // The final scalar row also needs the energy when only fields were requested.
+            let step_evaluation = if stage_endpoint_reached(
+                state.time_seconds + dt_step, stage_end_time_s, dt_step,
+            ) {
+                EvaluationRequest::Full
+            } else {
+                fdm_step_evaluation_request(
+                    plan,
+                    state.time_seconds + dt_step,
+                    &scalar_schedules,
+                    live.as_ref(),
+                )
+            };
             let use_hard_endpoint_rk45_step = should_use_rk45_hard_endpoint_step(
                 plan.integrator,
                 plan.adaptive_timestep.as_ref(),
@@ -2851,7 +2858,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
             if let Some(next) = report.suggested_next_dt {
                 dt = next;
             }
-            last_step_report = Some(report);
+            last_step_report = matches!(step_evaluation, EvaluationRequest::Full).then_some(report);
             final_abm3_checkpoint = fdm_abm3_checkpoint_value(
                 plan,
                 &problem,
@@ -4197,23 +4204,12 @@ impl<'a> FdmCpuDirectMinimizerAutosaveObserver<'a> {
         direct_metrics.insert("accepted_steps".to_string(), pending.step as f64);
 
         let mut copy_metrics = FieldCopyMetrics::default();
+        let mut direct_fields = DirectFieldSnapshotCache::new(self.problem, &sampled_state);
         for name in pending.fields {
-            let (values, metrics) = flatten_field_snapshot(select_state_observable_field(
-                &observables, &name, true,
-            )?);
+            let (snapshot, metrics) =
+                direct_fields.scheduled_snapshot(name, pending.step, 0.0, Some(&observables))?;
             copy_metrics.add(metrics);
-            self.artifacts.record_field_snapshot(FieldSnapshot {
-                name,
-                step: pending.step,
-                time: sampled_state.time_seconds,
-                solver_dt: 0.0,
-                component_count: 3,
-                component_order: "xyz".into(),
-                location: "sample".into(),
-                scope: "full".into(),
-                revision: pending.step.saturating_add(1),
-                values,
-            })?;
+            self.artifacts.record_field_snapshot(snapshot)?;
         }
         apply_step_field_copy_metrics(&mut stats, copy_metrics);
 
@@ -4378,7 +4374,7 @@ fn record_due_outputs_with_extra_fields(
 
     if due_field_names
         .iter()
-        .all(|(_, name)| direct_field_values_available(name))
+        .all(|(_, name)| scheduled_direct_field_available(name))
         && (!scalar_due || step_report.is_some())
     {
         if let Some(report) = step_report.filter(|_| scalar_due) {
@@ -4410,20 +4406,10 @@ fn record_due_outputs_with_extra_fields(
                     &name,
                 )?;
             }
-            let (values, field_metrics) = flatten_field_snapshot(direct_fields.select(&name)?);
+            let (snapshot, field_metrics) =
+                direct_fields.scheduled_snapshot(name, step, solver_dt, None)?;
             copy_metrics.add(field_metrics);
-            artifacts.record_field_snapshot(FieldSnapshot {
-                name: name.clone(),
-                step,
-                time: state.time_seconds,
-                solver_dt,
-                component_count: 3,
-                component_order: "xyz".into(),
-                location: "sample".into(),
-                scope: "full".into(),
-                revision: step.saturating_add(1),
-                values,
-            })?;
+            artifacts.record_field_snapshot(snapshot)?;
         }
         if has_due_fields {
             advance_due_schedules(field_schedules, state.time_seconds);
@@ -4454,6 +4440,7 @@ fn record_due_outputs_with_extra_fields(
     }
 
     if !due_field_names.is_empty() {
+        let mut direct_fields = DirectFieldSnapshotCache::new(problem, state);
         for (schedule_index, name) in due_field_names {
             if let Some(schedule_index) = schedule_index {
                 artifacts.record_history_field_cause(
@@ -4463,21 +4450,10 @@ fn record_due_outputs_with_extra_fields(
                     &name,
                 )?;
             }
-            let (values, field_metrics) =
-                flatten_field_snapshot(select_state_observable_field(&observables, &name, true)?);
+            let (snapshot, field_metrics) =
+                direct_fields.scheduled_snapshot(name, step, solver_dt, Some(&observables))?;
             copy_metrics.add(field_metrics);
-            artifacts.record_field_snapshot(FieldSnapshot {
-                name: name.clone(),
-                step,
-                time: state.time_seconds,
-                solver_dt,
-                component_count: 3,
-                component_order: "xyz".into(),
-                location: "sample".into(),
-                scope: "full".into(),
-                revision: step.saturating_add(1),
-                values,
-            })?;
+            artifacts.record_field_snapshot(snapshot)?;
         }
         advance_due_schedules(field_schedules, state.time_seconds);
     }
@@ -4633,24 +4609,14 @@ fn record_final_outputs(
     if !need_scalar
         && missing_field_names
             .iter()
-            .all(|name| direct_field_values_available(name))
+            .all(|name| scheduled_direct_field_available(name))
     {
         let mut direct_fields = DirectFieldSnapshotCache::new(problem, state);
         for name in missing_field_names {
-            let (values, field_metrics) = flatten_field_snapshot(direct_fields.select(&name)?);
+            let (snapshot, field_metrics) =
+                direct_fields.scheduled_snapshot(name, step, solver_dt, None)?;
             copy_metrics.add(field_metrics);
-            artifacts.record_field_snapshot(FieldSnapshot {
-                name: name.clone(),
-                step,
-                time: state.time_seconds,
-                solver_dt,
-                component_count: 3,
-                component_order: "xyz".into(),
-                location: "sample".into(),
-                scope: "full".into(),
-                revision: step.saturating_add(1),
-                values,
-            })?;
+            artifacts.record_field_snapshot(snapshot)?;
         }
         if let Some(stats) = steps
             .last_mut()
@@ -4666,7 +4632,7 @@ fn record_final_outputs(
             .is_some_and(|report| same_time(report.time_seconds, state.time_seconds))
         && missing_field_names
             .iter()
-            .all(|name| direct_field_values_available(name))
+            .all(|name| scheduled_direct_field_available(name))
     {
         let report = final_step_report.expect("checked final step report");
         let stats = make_step_stats_from_report(step, report, 0, state.magnetization(), problem);
@@ -4675,20 +4641,10 @@ fn record_final_outputs(
 
         let mut direct_fields = DirectFieldSnapshotCache::new(problem, state);
         for name in missing_field_names {
-            let (values, field_metrics) = flatten_field_snapshot(direct_fields.select(&name)?);
+            let (snapshot, field_metrics) =
+                direct_fields.scheduled_snapshot(name, step, solver_dt, None)?;
             copy_metrics.add(field_metrics);
-            artifacts.record_field_snapshot(FieldSnapshot {
-                name: name.clone(),
-                step,
-                time: state.time_seconds,
-                solver_dt,
-                component_count: 3,
-                component_order: "xyz".into(),
-                location: "sample".into(),
-                scope: "full".into(),
-                revision: step.saturating_add(1),
-                values,
-            })?;
+            artifacts.record_field_snapshot(snapshot)?;
         }
         if let Some(stats) = steps.last_mut() {
             apply_finalization_field_copy_metrics(stats, copy_metrics);
@@ -4711,22 +4667,12 @@ fn record_final_outputs(
         steps.push(stats);
     }
 
+    let mut direct_fields = DirectFieldSnapshotCache::new(problem, state);
     for name in missing_field_names {
-        let (values, field_metrics) =
-            flatten_field_snapshot(select_state_observable_field(&observables, &name, true)?);
+        let (snapshot, field_metrics) =
+            direct_fields.scheduled_snapshot(name, step, solver_dt, Some(&observables))?;
         copy_metrics.add(field_metrics);
-        artifacts.record_field_snapshot(FieldSnapshot {
-            name: name.clone(),
-            step,
-            time: state.time_seconds,
-            solver_dt,
-            component_count: 3,
-            component_order: "xyz".into(),
-            location: "sample".into(),
-            scope: "full".into(),
-            revision: step.saturating_add(1),
-            values,
-        })?;
+        artifacts.record_field_snapshot(snapshot)?;
     }
 
     if let Some(stats) = steps.last_mut() {
@@ -5104,6 +5050,10 @@ fn direct_field_values_available(name: &str) -> bool {
     ) && component.map_or(true, |component| matches!(component, "x" | "y" | "z"))
 }
 
+fn scheduled_direct_field_available(name: &str) -> bool {
+    direct_field_values_available(name) || matches!(name, "eden_mel" | "eden_total")
+}
+
 fn direct_scalar_values_available(name: &str) -> bool {
     matches!(
         name,
@@ -5177,6 +5127,50 @@ impl<'a> DirectFieldSnapshotCache<'a> {
             antenna_field,
             additional_effective_field,
         }
+    }
+
+    fn scheduled_snapshot(
+        &mut self,
+        name: String,
+        step: u64,
+        solver_dt: f64,
+        observed: Option<&StateObservables>,
+    ) -> Result<(FieldSnapshot, FieldCopyMetrics), RunError> {
+        let (values, metrics, component_count, order) = match name.as_str() {
+            "eden_mel" | "eden_total" => {
+                let values = if name == "eden_mel" {
+                    self.problem.magnetoelastic_energy_density(self.state)
+                } else {
+                    self.problem.total_energy_density(self.state)
+                }
+                .map_err(|error| RunError {
+                    message: format!("CPU FDM field '{name}': {error}"),
+                })?;
+                let metrics = FieldCopyMetrics::from_f64_payload(&values, 0);
+                (values, metrics, 1, "scalar")
+            }
+            _ => {
+                let vectors = match observed {
+                    Some(fields) => select_state_observable_field(fields, &name, true)?,
+                    None => self.select(&name)?,
+                };
+                let (values, metrics) = flatten_field_snapshot(vectors);
+                (values, metrics, 3, "xyz")
+            }
+        };
+        let snapshot = FieldSnapshot {
+            name,
+            step,
+            time: self.state.time_seconds,
+            solver_dt,
+            component_count,
+            component_order: order.into(),
+            location: "sample".into(),
+            scope: "full".into(),
+            revision: step.saturating_add(1),
+            values,
+        };
+        Ok((snapshot, metrics))
     }
 
     fn select(&mut self, name: &str) -> Result<Vec<Vector3>, RunError> {
@@ -6417,8 +6411,8 @@ mod tests {
             minimal_telemetry.schema_version,
             "fullmag.fdm.cpu.evaluation.v1"
         );
-        assert_eq!(minimal_telemetry.minimal_step_count, 3);
-        assert_eq!(minimal_telemetry.full_step_count, 0);
+        assert_eq!(minimal_telemetry.minimal_step_count, 2);
+        assert_eq!(minimal_telemetry.full_step_count, 1);
         let minimal_copy = minimal
             .provenance
             .fdm_cpu_step_transaction_telemetry
@@ -6471,8 +6465,8 @@ mod tests {
             .fdm_cpu_evaluation_telemetry
             .expect("CPU evaluation telemetry");
 
-        assert_eq!(evaluation.minimal_step_count, 6);
-        assert_eq!(evaluation.full_step_count, 0);
+        assert_eq!(evaluation.minimal_step_count, 5);
+        assert_eq!(evaluation.full_step_count, 1);
         assert_eq!(
             executed
                 .provenance
@@ -9048,8 +9042,9 @@ mod tests {
     fn default_final_scalar_trace_uses_last_step_report_without_reobserving_state() {
         reset_observe_state_calls();
 
+        let field_apm = 1.0e4;
         let plan = FdmPlanIR {
-            initial_magnetization: fullmag_plan::generate_random_unit_vectors(17, 16),
+            external_field: Some([field_apm, 0.0, 0.0]),
             ..make_test_plan()
         };
 
@@ -9069,6 +9064,13 @@ mod tests {
             ),
             "final scalar row should remain at the requested final time"
         );
+
+        // Uniform +x magnetization parallel to H has zero exchange and torque.
+        // Its Zeeman energy remains -mu0 Ms H V at every accepted step.
+        let volume = plan.cell_size.iter().product::<f64>() * plan.initial_magnetization.len() as f64;
+        let expected = -crate::MU0 * plan.material.saturation_magnetisation * field_apm * volume;
+        let last = executed.result.steps.last().unwrap();
+        assert!((last.e_total - expected).abs() <= 1e-10 * expected.abs());
 
         let observe_calls = observe_state_call_count();
         assert!(

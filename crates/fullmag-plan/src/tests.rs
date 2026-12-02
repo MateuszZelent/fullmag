@@ -4676,6 +4676,28 @@ fn explicit_stage_mechanics_none_disables_v1_and_v2_then_the_next_stage_can_coup
                     }
                     _ => panic!("expected a single-domain FDM or FEM plan"),
                 }
+                // Mode 1 has a sample-density producer on the v2 FDM lanes.
+                problem.study.sampling_mut().outputs = vec![
+                    OutputIR::Field { name: "eden_mel".into(), every_seconds: 1e-12 },
+                    OutputIR::Snapshot { field: "eden_mel".into(), component: "3D".into(), every_seconds: 1e-12, layer: None },
+                ];
+                let expected = stage == 1 && modules && backend == BackendTarget::Fdm;
+                let result = plan(&problem);
+                assert_eq!(result.is_ok(), expected, "eden_mel: {backend:?}, stage={stage}, v2={modules}: {:?}", result.err());
+                if expected {
+                    let mut coupled = problem.clone();
+                    let fullmag_ir::StudyIR::TimeEvolution { mechanics, .. } = &mut coupled.study else { unreachable!() };
+                    *mechanics = Some(MechanicsIR::Elastodynamics { mechanical_dt: Some(1e-14) });
+                    for (component, layer) in [("x", None), ("3D", Some("strip".into()))] {
+                        let output = OutputIR::Snapshot {
+                            field: "eden_mel".into(), component: component.into(), every_seconds: 1e-12, layer,
+                        };
+                        problem.study.sampling_mut().outputs = vec![output.clone()];
+                        coupled.study.sampling_mut().outputs = vec![output];
+                        assert!(plan(&problem).unwrap_err().reasons.iter().any(|r| r.contains("full scalar field")));
+                        plan(&coupled).expect("preserve bidirectional snapshot admission");
+                    }
+                }
             }
         }
     }

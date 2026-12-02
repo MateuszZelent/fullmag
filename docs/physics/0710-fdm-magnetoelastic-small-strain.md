@@ -393,6 +393,12 @@ with per-cell stabilizer $\theta_c$, Kelvin–Mandel CFL bounds (`cfl_safety`, `
 (fdm-mel-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
+- On the FDM CPU reference and native CUDA lanes, a v2 magnetoelastic material in
+  `prescribed_strain` mode exports `eden_mel` in J/m³ for each magnetic sample,
+  in the same order as `H_mel`. A full-field request or an unqualified 3D snapshot
+  needs only the imposed strain and the magnetization. The integral over the
+  magnetic sample volumes contributes to `E_total` even if only fields are saved.
+  Displacement, stress and elastic energy require a mechanical solve.
 - **Requested intent and resolved execution:** Requested `mechanical_scheme` (`auto`, `verlet`,
   `imex_z`, `implicit_hht`) and `mechanical_solver` (`auto`, `direct`, `iterative`) are preserved
   as requested intent while `FdmPlanIR.elastodynamics` and the execution receipt record the
