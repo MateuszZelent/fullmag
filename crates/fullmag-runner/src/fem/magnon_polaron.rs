@@ -1173,6 +1173,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
 pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
     plan: &FemEigenPlanIR,
     use_gpu: bool,
+    outputs: &[fullmag_ir::OutputIR],
 ) -> Result<ExecutedRun, RunError> {
     if plan.precision != ExecutionPrecision::Double {
         return Err(crate::fem_coupled_spectral_pending_error());
@@ -1218,7 +1219,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
 
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     {
-        let _ = (mech, u0_nodal, use_gpu, periodic_axis_mask);
+        let _ = (mech, u0_nodal, use_gpu, outputs, periodic_axis_mask);
         return Err(RunError {
             message: "Coupled FEM eigenmodes requires native FEM build".to_string(),
         });
@@ -1240,7 +1241,9 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
         } else {
             magnetization_aos_to_soa(&plan.equilibrium_magnetization)
         };
-        let k_vecs = expand_k_sampling(plan.k_sampling.as_ref());
+        let samples = crate::eigen::expand_k_sampling(plan.k_sampling.as_ref())
+            .map_err(|message| RunError { message })?;
+        let k_vecs: Vec<_> = samples.iter().map(|sample| sample.k_vector).collect();
         let two_pi = 2.0 * std::f64::consts::PI;
         let (target_omega, omega_min, omega_max, use_sylvester) = match &plan.target {
             EigenTargetIR::Lowest => (0.0, 0.0, 0.0, false),
@@ -1294,6 +1297,31 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
         let mut aux_artifacts = Vec::new();
         let mut mode_metadata_paths = Vec::new();
 
+        let field_selection = if outputs.iter().any(|output| matches!(output, fullmag_ir::OutputIR::EigenMode { .. })) {
+            use crate::eigen::output_selection::{select_coupled_mode_fields, SampleModeId};
+            let mut ids = Vec::new();
+            for (flat, &omega) in resp.omega_re_rad_s.iter().enumerate() {
+                if omega > 0.0 {
+                    let ki = flat / n_req as usize;
+                    let mi = flat % n_req as usize;
+                    ids.push((SampleModeId::new(ki, mi), resp.branch_ids[flat] as usize));
+                }
+            }
+            Some(select_coupled_mode_fields(&samples, outputs, &ids)
+                .map_err(|err| RunError { message: err.to_string() })?)
+        } else {
+            None
+        };
+        let mesh_identity = if field_selection.is_some() {
+            serde_json::json!({
+                "mesh_id": plan.mesh_name,
+                "mesh_generation_id": crate::types::fem_eigen_mesh_generation_id(plan),
+                "topology_fingerprint": plan.mesh.mixed_topology_fingerprint_v3().map_err(|message| RunError { message })?,
+                "indexing": "full_domain_node_order", "node_count": n_parent,
+            })
+        } else {
+            serde_json::Value::Null
+        };
         for (ki, kvec) in k_vecs.iter().enumerate() {
             let mut sample_modes = Vec::new();
             for mi in 0..(n_req as usize) {
@@ -1335,8 +1363,10 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                     (0.0, 0.0, 0.0)
                 };
 
-                let mode_obj = serde_json::json!({
+                let mut mode_obj = serde_json::json!({
                     "sample_index": ki,
+                    "sample_label": samples[ki].label,
+                    "raw_mode_index": mi,
                     "mode_index": mi,
                     "branch_id": b_id,
                     "k_rad_per_m": kvec,
@@ -1359,11 +1389,25 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                     kvec[0], kvec[1], kvec[2], freq_hz, w_re, w_im, chi_ph, max_res
                 ));
                 let mode_rel_path = format!("eigen/modes/sample_{ki:04}/mode_{mi:04}.json");
-                mode_metadata_paths.push(mode_rel_path.clone());
-                aux_artifacts.push(AuxiliaryArtifact {
-                    relative_path: mode_rel_path,
-                    bytes: serde_json::to_vec_pretty(&mode_obj).unwrap_or_default(),
-                });
+                let save_field = field_selection.as_ref().is_some_and(|selection| selection.contains_field_mode(ki, mi));
+                if save_field {
+                    let stride = resp.stride_doubles;
+                    let payload = &resp.modes_q_u_re_im[flat * stride..(flat + 1) * stride];
+                    crate::eigen::coupled_modes::write_fem_mode(
+                        &mut aux_artifacts, &mut mode_obj, ki, mi, n_parent,
+                        &plan.equilibrium_magnetization, payload, &mesh_identity, plan.is_elastic_only(),
+                    )?;
+                    mode_obj["mode_artifact_path"] = serde_json::json!(&mode_rel_path);
+                }
+                if field_selection.is_none() || save_field {
+                    mode_metadata_paths.push(mode_rel_path.clone());
+                    aux_artifacts.push(AuxiliaryArtifact {
+                        relative_path: mode_rel_path,
+                        bytes: serde_json::to_vec_pretty(&mode_obj).map_err(|err| RunError {
+                            message: format!("Failed to serialize coupled mode metadata: {err}"),
+                        })?,
+                    });
+                }
                 if ki == 0 {
                     all_modes.push(mode_obj.clone());
                 }
@@ -1371,6 +1415,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
             }
             samples_json.push(serde_json::json!({
                 "sample_index": ki,
+                "sample_label": samples[ki].label,
                 "k_rad_per_m": kvec,
                 "modes": sample_modes,
             }));

@@ -3237,7 +3237,7 @@ pub(crate) fn execute_fem_eigen_with_producer_identity_and_parallel_policy(
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
         let use_gpu = matches!(execution.lane(), FemEigenExecutionLane::Gpu);
         let mut executed =
-            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu)?;
+            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu, outputs)?;
         execution.bind_execution_provenance(&mut executed.provenance);
         return Ok(executed);
     }
@@ -3349,7 +3349,7 @@ pub(crate) fn execute_fem_eigen_with_progress_and_producer_identity_and_parallel
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
         let use_gpu = matches!(execution.lane(), FemEigenExecutionLane::Gpu);
         let mut executed =
-            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu)?;
+            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu, outputs)?;
         execution.bind_execution_provenance(&mut executed.provenance);
         return Ok(executed);
     }
@@ -3421,7 +3421,7 @@ pub(crate) fn execute_fem_eigen_with_progress_and_stage_handoff_and_producer_ide
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
         let use_gpu = matches!(execution.lane(), FemEigenExecutionLane::Gpu);
         let mut executed =
-            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu)?;
+            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu, outputs)?;
         execution.bind_execution_provenance(&mut executed.provenance);
         return Ok(executed);
     }

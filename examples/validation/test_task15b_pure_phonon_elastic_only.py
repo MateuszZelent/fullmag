@@ -956,12 +956,31 @@ def test_group_1_bulk_la_ta_all_4_lanes(results: dict[str, Any]) -> None:
             damping_policy="ignore",
             bc=fm.FloquetBC(["x_faces", "y_faces", "z_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
         )
+        study.save("mode", indices=[0, 1, 2])
         ir = study.to_ir(stage_index=0, include_geometry_assets=False)
         assert ir["magnets"] == []
         geom_name = ir["geometry"]["entries"][0]["name"]
         ir = _attach_fem_domain_mesh(ir, fem_mesh_bulk, geom_name, marker=1)
         _, _, out_dir, _ = run_ir_direct(ir)
         modes = sorted(_read_spectrum_modes(out_dir), key=lambda m: float(m["frequency_hz"]))
+        from _coupled_mode_payload import field
+        generation = sorted(out_dir.rglob("eigen/spectrum.v2.json"))[-1].parents[1]
+        nodes = fem_mesh_bulk["nodes"]
+        # The physical multiplier on x-paired nodes differs from unity at this k.
+        # Compare the native periodic envelopes before applying that multiplier.
+        x_pairs = [pair for pair in fem_mesh_bulk["periodic_node_pairs"] if pair["pair_id"] == "x_faces"]
+        assert x_pairs and abs(np.exp(-1j * k_val * 20e-9) - 1) > 0.1
+        for saved in (m for m in modes if "mode_fields" in m):
+            u = np.array(field(generation, saved, "u", (len(nodes), 3, 2))).reshape(len(nodes), 3, 2)
+            xyz = np.array(field(generation, saved, "displacement", (len(nodes), 3, 2))).reshape(u.shape)
+            np.testing.assert_array_equal(xyz, u)
+            shared = saved["mode_fields"]["u"]["path"]
+            assert shared == saved["mode_fields"]["displacement"]["path"] == saved["compatibility_binary_payload_path"]
+            assert sorted(p.name for p in (generation / shared).parent.glob("*.bin")) == ["q.bin", "vector.bin"]
+            assert not any(field(generation, saved, "q", (len(nodes), 2, 2))) and np.any(u)
+            for pair in x_pairs:
+                np.testing.assert_array_equal(u[pair["node_a"]], u[pair["node_b"]])
+        assert sum("mode_fields" in m for m in modes) == 3
         assert len(modes) >= 3
         f_ta1 = float(modes[0]["frequency_hz"])
         f_ta2 = float(modes[1]["frequency_hz"])

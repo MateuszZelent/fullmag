@@ -4424,7 +4424,7 @@ fn run_planned_problem_with_artifact_context(
         BackendPlanIR::FdmEigen(eigen) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu)
+            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu, &plan.output_plan.outputs)
         }
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
@@ -5121,7 +5121,7 @@ fn run_planned_problem_with_callback_artifact_context(
         BackendPlanIR::FdmEigen(eigen) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu)
+            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu, &plan.output_plan.outputs)
         }
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
@@ -5954,7 +5954,7 @@ fn run_planned_problem_with_live_preview_artifact_context(
         BackendPlanIR::FdmEigen(eigen) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu)
+            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu, &plan.output_plan.outputs)
         }
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =

@@ -573,6 +573,7 @@ fn c_error_buf_to_string(buf: &[u8]) -> String {
 pub(crate) fn execute_fdm_coupled_eigen(
     plan: &FdmEigenPlanIR,
     use_gpu: bool,
+    outputs: &[fullmag_ir::OutputIR],
 ) -> Result<ExecutedRun, RunError> {
     validate_fdm_eigen_execution_support(plan)?;
     let elasto = plan
@@ -897,6 +898,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
             bc_z_plus,
             mag_damp_include,
             mech_damp_include,
+            outputs,
             use_gpu,
         );
         return Err(RunError {
@@ -1177,7 +1179,9 @@ pub(crate) fn execute_fdm_coupled_eigen(
             [0.0; 3]
         };
 
-        let k_vecs = expand_k_sampling(plan.k_sampling.as_ref());
+        let samples = crate::eigen::expand_k_sampling(plan.k_sampling.as_ref())
+            .map_err(|message| RunError { message })?;
+        let k_vecs: Vec<_> = samples.iter().map(|sample| sample.k_vector).collect();
         let mut k_flat = Vec::with_capacity(3 * k_vecs.len());
         for k in &k_vecs {
             k_flat.extend_from_slice(k);
@@ -1316,6 +1320,35 @@ pub(crate) fn execute_fdm_coupled_eigen(
         let mut aux_artifacts = Vec::new();
         let mut mode_metadata_paths = Vec::new();
 
+        let field_selection = if outputs.iter().any(|output| matches!(output, fullmag_ir::OutputIR::EigenMode { .. })) {
+            use crate::eigen::output_selection::{select_coupled_mode_fields, SampleModeId};
+            let mut ids = Vec::new();
+            for (ki, &found) in out_nf.iter().enumerate() {
+                if found > req_count {
+                    return Err(RunError { message: "FDM native mode count exceeds output capacity".into() });
+                }
+                for mi in 0..found as usize {
+                    ids.push((SampleModeId::new(ki, mi), out_bid[ki * req_count as usize + mi] as usize));
+                }
+            }
+            Some(select_coupled_mode_fields(&samples, outputs, &ids)
+                .map_err(|err| RunError { message: err.to_string() })?)
+        } else {
+            None
+        };
+        let layer_m0: Vec<_> = layers.iter().map(|layer| layer.m0).collect();
+        let magnetic_layers: Vec<_> = layers.iter().enumerate().filter_map(|(index, layer)| {
+            (layer.is_ferromagnet != 0 && layer.ms_a_m > 0.0).then_some(index)
+        }).collect();
+        let mode_grid = crate::eigen::coupled_modes::FdmModeGrid {
+            origin_m: elasto.mech_origin_m,
+            cell_m: elasto.mech_cell_m,
+            m0: &layer_m0,
+            magnetic_layers: &magnetic_layers,
+            periodic_z,
+            fixed_bottom: matches!(bc_z_minus, 1 | 2),
+            fixed_top: matches!(bc_z_plus, 1 | 2),
+        };
         let actual_nq = res.out_n_q_dof as usize;
         let actual_nu = res.out_n_u_dof as usize;
         let nz_u = nz_m as usize;
@@ -1361,8 +1394,10 @@ pub(crate) fn execute_fdm_coupled_eigen(
                 } else {
                     (0.0, 0.0, 0.0)
                 };
-                let mode_obj = serde_json::json!({
+                let mut mode_obj = serde_json::json!({
                     "sample_index": ki,
+                    "sample_label": samples[ki].label,
+                    "raw_mode_index": mi,
                     "mode_index": mi,
                     "branch_id": b_id,
                     "k_rad_per_m": kvec,
@@ -1388,11 +1423,24 @@ pub(crate) fn execute_fdm_coupled_eigen(
                     kvec[0], kvec[1], kvec[2], freq_hz, w_re, w_im, chi_ph, max_res
                 ));
                 let mode_rel_path = format!("eigen/modes/sample_{ki:04}/mode_{mi:04}.json");
-                mode_metadata_paths.push(mode_rel_path.clone());
-                aux_artifacts.push(AuxiliaryArtifact {
-                    relative_path: mode_rel_path,
-                    bytes: serde_json::to_vec_pretty(&mode_obj).unwrap_or_default(),
-                });
+                let save_field = field_selection.as_ref().is_some_and(|selection| selection.contains_field_mode(ki, mi));
+                if save_field {
+                    let payload = &out_modes_qu[slot * mode_stride..(slot + 1) * mode_stride];
+                    crate::eigen::coupled_modes::write_fdm_mode(
+                        &mut aux_artifacts, &mut mode_obj, ki, mi, &mode_grid, *kvec,
+                        actual_nq, actual_nu, payload,
+                    )?;
+                    mode_obj["mode_artifact_path"] = serde_json::json!(&mode_rel_path);
+                }
+                if field_selection.is_none() || save_field {
+                    mode_metadata_paths.push(mode_rel_path.clone());
+                    aux_artifacts.push(AuxiliaryArtifact {
+                        relative_path: mode_rel_path,
+                        bytes: serde_json::to_vec_pretty(&mode_obj).map_err(|err| RunError {
+                            message: format!("Failed to serialize coupled mode metadata: {err}"),
+                        })?,
+                    });
+                }
                 if ki == 0 {
                     all_modes.push(mode_obj.clone());
                 }
@@ -1400,6 +1448,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
             }
             samples_json.push(serde_json::json!({
                 "sample_index": ki,
+                "sample_label": samples[ki].label,
                 "k_rad_per_m": kvec,
                 "modes": sample_modes,
             }));

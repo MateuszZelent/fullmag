@@ -991,6 +991,7 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
             device=device,
             equilibrium_mechanics=certified_eq,
         )
+        ir_eig["study"]["sampling"]["outputs"].append(fm.SaveMode(indices=[1]).to_ir())
         _, _, out_eig, _ = run_problem_direct(ir_eig, until_s=1.0e-12)
         gen_ptr = out_eig / "frequency_domain" / "generation.v2.json"
         if gen_ptr.is_file():
@@ -1008,6 +1009,14 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
         modes = spec.get("modes") or spec.get("samples", [{}])[0].get("modes", [])
         assert len(modes) >= 4, f"Expected >= 4 coupled modes on {device}, got {len(modes)}"
+        assert [m["raw_mode_index"] for m in modes if "mode_fields" in m] == [1]
+        from _coupled_mode_payload import field
+        saved = next(m for m in modes if m["raw_mode_index"] == 1)
+        n_parent = len(ir_eig["geometry_assets"]["fem_mesh_assets"][0]["mesh"]["nodes"])
+        tangent = field(gen_root, saved, "q", (n_parent, 2, 2))
+        displacement = field(gen_root, saved, "u", (n_parent, 3, 2))
+        assert any(tangent) or any(displacement)
+
         for mode in modes:
             chi = float(mode["mode_hybridization_index"])
             res_norm = float(mode["max_block_residual"])
@@ -1322,8 +1331,25 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
         "samples_per_segment": [2],
         "closed": False,
     }
+    ir_mk["study"]["sampling"]["outputs"].extend([
+        fm.SaveMode(indices=[1], branches=[0], sample_indices=[1], sample_labels=["Z"]).to_ir(),
+        fm.SaveMode(all_modes=True, sample_labels=["G"]).to_ir(),
+    ])
     _, _, out_mk, _ = run_problem_direct(ir_mk, until_s=1.0e-12)
     spec_mk = json.loads(sorted(out_mk.rglob("eigen/spectrum.v2.json"))[-1].read_text())
+    from _coupled_mode_payload import check_selected_modes, field
+    gen_root = sorted(out_mk.rglob("eigen/spectrum.v2.json"))[-1].parents[1]
+    expected_nodes = len(ir_mk["geometry_assets"]["fem_mesh_assets"][0]["mesh"]["nodes"])
+    selected = check_selected_modes(gen_root, spec_mk, samples={1, 2}, all_at={0})
+    for mode in selected:
+        assert mode["source_mesh_identity"]["node_count"] == expected_nodes
+        assert mode["spatial_representation"] == "periodic_bloch_envelope"
+        q = np.array(field(gen_root, mode, "q", (expected_nodes, 2, 2))).reshape(expected_nodes, 2, 2)
+        u = field(gen_root, mode, "u", (expected_nodes, 3, 2))
+        xyz = np.array(field(gen_root, mode, "delta_m", (expected_nodes, 3, 2))).reshape(expected_nodes, 3, 2)
+        np.testing.assert_array_equal(xyz[:, :2], q)
+        assert not xyz[:, 2].any()
+        assert np.any(q) or any(u), "Empty parent-node eigenvector"
     csv_mk = sorted(out_mk.rglob("eigen/dispersion.csv"))[-1].read_text()
     diagnostics = json.loads(sorted(out_mk.rglob("eigen/diagnostics/solver.v1.json"))[-1].read_text())
     assert diagnostics["branch_tracking_metric"] == "assembled_magnetic_and_mechanical_mass", diagnostics

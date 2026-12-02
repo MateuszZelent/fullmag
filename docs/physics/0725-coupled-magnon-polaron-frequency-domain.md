@@ -136,6 +136,29 @@ A_{\phi q} & 0 & P
   $N_{\text{aug}} = 2N_{\text{FM}} + N_\phi + 3N_{\text{mech}}$ while preserving exact Hermiticity
   (after scaling row $\phi$ by $-\mu_0$) in the lossless limit $\alpha = 0, D_{uu} = 0$.
 
+`SaveMode` selects eigenfields by raw slot or tracked branch within the requested
+samples. Sample indices and path labels form a union, and `all_modes=True`
+selects every computed mode at those samples. The scalar dispersion retains
+the solver indices. Each selected mode links to little-endian float64 files in
+`eigen/mode_fields/sample_NNNN/mode_NNNN/`. Complex pairs are ordered real then
+imaginary, with time factor $\exp(+i\omega t)$. The native eigenvector has an
+arbitrary common amplitude and phase. The tangent coordinates $q_1,q_2$ are
+dimensionless, and the recovered displacement coordinates are in meters.
+
+FEM publishes the two tangent coordinates and three Cartesian displacement
+components in parent-vertex order. Its Cartesian magnetic view is
+$\delta\mathbf m=q_1\mathbf e_1+q_2\mathbf e_2$ in the native equilibrium frame.
+FDM publishes one lateral Fourier profile through the mechanical stack. The
+origin and cell sizes define the coordinates. Within a reference cell, the
+magnetic pair is at $(1/2,1/2,1/2)$ and the offsets of $u_x,u_y,u_z$ are
+$(0,1/2,1/2)$, $(1/2,0,1/2)$ and $(1/2,1/2,0)$. Passive layers have zero
+magnetic amplitude. Open stacks include both exterior normal faces, with zero
+amplitude on constrained faces. Periodic stacks contain each normal face once.
+For a purely acoustic eigenvector the Cartesian view is displacement. On FDM
+it collocates both faces of each component using its Bloch phase. The three
+native staggered fields can be read independently. The mixed YIG/GGG readback
+is exercised by T14 and the equivalent periodic FEM vertices by T15b.
+
 The FEM nodal field stored by the native ABI is the periodic complex displacement envelope.
 Every member of a periodic equivalence class receives the same reduced amplitude. The physical
 Bloch phasor at node $x$ is the envelope multiplied by $\exp(-i k\cdot x)$.

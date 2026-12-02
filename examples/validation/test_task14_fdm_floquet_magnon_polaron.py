@@ -840,6 +840,8 @@ def test_3_cross_lane_parity_vs_fem_and_yig_ggg_hbar_e2e() -> None:
             ),
             bc=fm.FloquetBC(["x_faces", "y_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
         )
+        s_hb.save("mode", indices=[1], branches=[0], sample_indices=[1], sample_labels=["KX"])
+        s_hb.save("mode", all_modes=True, sample_labels=["G"])
         ir_hb = s_hb.to_ir(stage_index=0, include_geometry_assets=False)
         ir_hb["study"]["equilibrium_mechanics"] = eq_hb
         _, _, hb_out, _ = run_problem_direct(ir_hb, expect_ok=True)
@@ -847,6 +849,24 @@ def test_3_cross_lane_parity_vs_fem_and_yig_ggg_hbar_e2e() -> None:
         assert (hb_out / "eigen" / "dispersion.csv").is_file()
         assert (hb_out / "frequency_domain" / "manifest.v1.json").is_file()
         spec = json.loads((hb_out / "eigen" / "spectrum.v2.json").read_text(encoding="utf-8"))
+        from _coupled_mode_payload import check_selected_modes, field
+        nz = nz_ggg + nz_yig
+        selected = check_selected_modes(hb_out, spec, samples={1, 4}, all_at={0})
+        for mode in selected:
+            entries = mode["mode_fields"]
+            q = np.array(field(hb_out, mode, "q", (nz, 2, 2))).reshape(nz, 2, 2)
+            xyz = np.array(field(hb_out, mode, "delta_m", (nz, 3, 2))).reshape(nz, 3, 2)
+            # m0=z gives e1=x, e2=y. The nonmagnetic substrate has no tangent DOFs.
+            np.testing.assert_array_equal(xyz[:, :2], q)
+            assert not xyz[:, 2].any() and not q[:nz_ggg].any()
+            assert entries["q"]["layout"]["magnetic_layers"] == list(range(nz_ggg, nz))
+            components = []
+            for axis, offset in [("ux", [0.0, 0.5, 0.5]), ("uy", [0.5, 0.0, 0.5]), ("uz", [0.5, 0.5, 0.0])]:
+                assert entries[axis]["layout"]["offset_cell"] == offset
+                components.extend(field(hb_out, mode, axis, (nz + int(axis == "uz"), 2)))
+            uz = field(hb_out, mode, "uz", (nz + 1, 2))
+            assert uz[:2] == (0.0, 0.0), "Bottom clamped z face must be present at zero"
+            assert np.any(q) or any(components), "Empty native eigenvector"
         hbar_specs[device] = spec
         assert len(spec["samples"]) == 5
         # Must find both magnon-like (chi_ph < 0.2) and GGG/YIG phonon overtone (chi_ph > 0.8) modes

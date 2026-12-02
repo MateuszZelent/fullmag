@@ -539,6 +539,21 @@ fn select_eigen_outputs_with_planned_scope(
         planned_sample_ids,
         planned_sample_labels,
     )?;
+    resolve_available_outputs(available, outputs)
+}
+
+/// The coupled solvers return raw indices and tracked branches with their native complex buffers.
+pub(crate) fn select_coupled_mode_fields(
+    samples: &[KSampleDescriptor], outputs: &[OutputIR], ids: &[(SampleModeId, usize)],
+) -> Result<EigenOutputSelection, OutputSelectionError> {
+    validate_eigen_mode_fields(outputs)?;
+    let mut available = AvailableModes::default();
+    for sample in samples { available.add_sample(sample)?; }
+    for &(id, branch) in ids { available.add_mode(id, Some(branch))?; }
+    resolve_available_outputs(available, outputs)
+}
+
+fn resolve_available_outputs(available: AvailableModes, outputs: &[OutputIR]) -> Result<EigenOutputSelection, OutputSelectionError> {
     let mut selection = EigenOutputSelection::default();
     selection.diagnostics_request = eigen_diagnostics_request(outputs);
     let mut mode_requests = Vec::new();
@@ -636,19 +651,11 @@ fn select_eigen_outputs_with_planned_scope(
             .extend(sample_ids.iter().copied());
         let mut request_mode_ids = BTreeSet::new();
 
-        for sample in &available.samples {
-            let sample_index = sample.sample.sample_index;
-            if !sample_ids.contains(&sample_index) {
-                continue;
-            }
-            for mode in &sample.modes {
-                let branch_matches = mode
-                    .branch_id
-                    .is_some_and(|branch_id| requested_branches.contains(&branch_id));
-                if request.all_modes || requested_indices.contains(&mode.raw_mode_index) || branch_matches {
-                    let mode_id = SampleModeId::new(sample_index, mode.raw_mode_index);
-                    request_mode_ids.insert(mode_id);
-                }
+        for (&mode_id, &branch_id) in &available.mode_branches {
+            if sample_ids.contains(&mode_id.sample_index) && (request.all_modes
+                || requested_indices.contains(&mode_id.raw_mode_index)
+                || branch_id.is_some_and(|id| requested_branches.contains(&id))) {
+                request_mode_ids.insert(mode_id);
             }
         }
 
@@ -696,8 +703,9 @@ struct ModeRequest<'a> {
     sample_selector: Option<&'a SampleSelectorIR>,
 }
 
-struct AvailableModes<'a> {
-    samples: Vec<&'a crate::eigen::types::SingleKSolveResult>,
+#[derive(Default)]
+struct AvailableModes {
+    mode_branches: BTreeMap<SampleModeId, Option<usize>>,
     actual_sample_ids: BTreeSet<usize>,
     selectable_sample_ids: BTreeSet<usize>,
     sample_labels: BTreeMap<String, BTreeSet<usize>>,
@@ -705,48 +713,40 @@ struct AvailableModes<'a> {
     branch_ids: BTreeSet<usize>,
 }
 
-impl<'a> AvailableModes<'a> {
+impl AvailableModes {
+    fn add_sample(&mut self, sample: &KSampleDescriptor) -> Result<(), OutputSelectionError> {
+        let index = sample.sample_index;
+        if !self.actual_sample_ids.insert(index) { return Err(OutputSelectionError::DuplicateResultSampleId(index)); }
+        self.selectable_sample_ids.insert(index);
+        if let Some(label) = sample.label.as_deref().map(str::trim).filter(|label| !label.is_empty()) {
+            self.sample_labels.entry(label.to_owned()).or_default().insert(index);
+        }
+        Ok(())
+    }
+
+    fn add_mode(&mut self, id: SampleModeId, branch: Option<usize>) -> Result<(), OutputSelectionError> {
+        if !self.mode_ids.insert(id) {
+            return Err(OutputSelectionError::DuplicateResultModeId { sample_index: id.sample_index, raw_mode_index: id.raw_mode_index });
+        }
+        self.mode_branches.insert(id, branch);
+        if let Some(id) = branch { self.branch_ids.insert(id); }
+        Ok(())
+    }
+
     fn from_result(
-        path_result: &'a PathSolveResult,
+        path_result: &PathSolveResult,
         planned_sample_ids: &BTreeSet<usize>,
         planned_sample_labels: &BTreeMap<String, BTreeSet<usize>>,
     ) -> Result<Self, OutputSelectionError> {
-        let mut samples = Vec::with_capacity(path_result.samples.len());
-        let mut actual_sample_ids = BTreeSet::new();
-        let mut sample_labels = BTreeMap::<String, BTreeSet<usize>>::new();
-        let mut mode_ids = BTreeSet::new();
-        let mut branch_ids = BTreeSet::new();
-
+        let mut available = Self::default();
         for sample in &path_result.samples {
-            let sample_index = sample.sample.sample_index;
-            if !actual_sample_ids.insert(sample_index) {
-                return Err(OutputSelectionError::DuplicateResultSampleId(sample_index));
-            }
-            if let Some(label) = sample.sample.label.as_ref() {
-                let label = label.trim();
-                if !label.is_empty() {
-                    sample_labels
-                        .entry(label.to_string())
-                        .or_default()
-                        .insert(sample_index);
-                }
-            }
+            available.add_sample(&sample.sample)?;
             for mode in &sample.modes {
-                let mode_id = SampleModeId::new(sample_index, mode.raw_mode_index);
-                if !mode_ids.insert(mode_id) {
-                    return Err(OutputSelectionError::DuplicateResultModeId {
-                        sample_index,
-                        raw_mode_index: mode.raw_mode_index,
-                    });
-                }
-                if let Some(branch_id) = mode.branch_id {
-                    branch_ids.insert(branch_id);
-                }
+                available.add_mode(SampleModeId::new(sample.sample.sample_index, mode.raw_mode_index), mode.branch_id)?;
             }
-            samples.push(sample);
         }
         for (label, sample_ids) in planned_sample_labels {
-            sample_labels
+            available.sample_labels
                 .entry(label.clone())
                 .or_default()
                 .extend(sample_ids.iter().copied());
@@ -760,10 +760,9 @@ impl<'a> AvailableModes<'a> {
                 ));
             }
         }
-        branch_ids.extend(branch_table_ids.iter().copied());
+        available.branch_ids.extend(branch_table_ids.iter().copied());
 
-        let mut selectable_sample_ids = actual_sample_ids.clone();
-        selectable_sample_ids.extend(planned_sample_ids.iter().copied());
+        available.selectable_sample_ids.extend(planned_sample_ids.iter().copied());
 
         for branch in &path_result.branches {
             let mut point_ids = BTreeSet::new();
@@ -776,46 +775,29 @@ impl<'a> AvailableModes<'a> {
                         raw_mode_index: point.raw_mode_index,
                     });
                 }
-                let Some(sample) = samples
-                    .iter()
-                    .find(|sample| sample.sample.sample_index == point.sample_index)
-                    .copied()
-                else {
+                if !available.actual_sample_ids.contains(&point.sample_index) {
                     return Err(OutputSelectionError::UnknownBranchPointSample {
-                        branch_id: branch.branch_id,
-                        sample_index: point.sample_index,
+                        branch_id: branch.branch_id, sample_index: point.sample_index,
                     });
-                };
-                let Some(mode) = sample
-                    .modes
-                    .iter()
-                    .find(|mode| mode.raw_mode_index == point.raw_mode_index)
-                else {
+                }
+                let id = SampleModeId::new(point.sample_index, point.raw_mode_index);
+                let Some(&mode_branch) = available.mode_branches.get(&id) else {
                     return Err(OutputSelectionError::UnknownBranchPointMode {
-                        branch_id: branch.branch_id,
-                        sample_index: point.sample_index,
-                        raw_mode_index: point.raw_mode_index,
+                        branch_id: branch.branch_id, sample_index: point.sample_index, raw_mode_index: point.raw_mode_index,
                     });
                 };
-                if mode.branch_id != Some(branch.branch_id) {
+                if mode_branch != Some(branch.branch_id) {
                     return Err(OutputSelectionError::BranchPointIdentityMismatch {
                         branch_id: branch.branch_id,
                         sample_index: point.sample_index,
                         raw_mode_index: point.raw_mode_index,
-                        mode_branch_id: mode.branch_id,
+                        mode_branch_id: mode_branch,
                     });
                 }
             }
         }
 
-        Ok(Self {
-            samples,
-            actual_sample_ids,
-            selectable_sample_ids,
-            sample_labels,
-            mode_ids,
-            branch_ids,
-        })
+        Ok(available)
     }
 
     fn resolve_sample_selector(

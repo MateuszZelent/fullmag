@@ -65,6 +65,7 @@
         "source-fem-mp-unscale-chi",
         "source-fem-mp-m-track",
         "source-fem-actual-branch-mass",
+        "source-coupled-mode-publication",
         "source-fem-mp-runner-runtime",
         "source-fdm-floquet-1d-cpu",
         "source-fdm-spectral-runner",
@@ -153,6 +154,12 @@
       "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_branch_tracking.cpp",
       "symbol": "MTrackSweep::append",
       "responsibility": "Builds reduced magnetic and mechanical mass products of adjacent physical modes for published FEM branch IDs."
+    },
+    {
+      "id": "source-coupled-mode-publication",
+      "path": "crates/fullmag-runner/src/eigen/coupled_modes.rs",
+      "symbol": "write_fdm_mode",
+      "responsibility": "Publishes the selected unscaled q,u eigenvector on staggered FDM faces or FEM parent vertices, including its Cartesian representation."
     },
     {
       "id": "source-fem-mp-m-track",
