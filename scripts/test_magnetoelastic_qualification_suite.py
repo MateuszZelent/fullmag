@@ -748,7 +748,8 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
         slope = b1 / (3 * (c11 - c12))
         check_fem_box_handoff(m, m, field, mesh, free_strain=slope)
         for bad_m, bad_u, message in (
-            (dict(m, values=m["values"][:-1] + [[1.83e-6, 0., 1.]]), field, "magnetization"),
+            (dict(m, values=m["values"][:-1] + [[math.sin(1.83e-6), 0., math.cos(1.83e-6)]]),
+             field, "magnetization differs from spectral"),
             (m, dict(field, layout=dict(field["layout"], explicit_node_indices=order[::-1])), "displacement"),
             (m, dict(field, layout=dict(field["layout"], explicit_node_indices=[0]*8)), "indices"),
             (dict(m, step=1), field, "step/time"), (dict(m, time=1e-12), field, "step/time"),

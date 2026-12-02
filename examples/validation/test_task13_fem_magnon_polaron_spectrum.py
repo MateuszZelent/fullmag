@@ -1211,7 +1211,9 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     assert fr1["nb3_periodic3d_gauge_pin_applied"] is True, fr1
     assert float(fr1["nb3_periodic3d_mode0_res"]) <= 1.0e-8, fr1
 
-    # C1 E2E include_demag=True (YIG thin slab inside 3x3x3 Tet4 airbox, airbox_robin vs no-demag!)
+    # C1 compares the demagnetizing operators linearized about a prescribed perpendicular
+    # magnetization. The finite slab can have local transverse demagnetizing fields.
+    print("  C1 demag operator check at imposed uniform +z (magnetic torque unmeasured)")
     def _make_airbox_tet4_asset(fm_geom_name: str) -> tuple[dict[str, Any], int]:
         # Thin FM slab [20..40, 20..40, 10..15] nm inside [0..60, 0..60, 0..25] nm airbox
         xs = [0.0, 20.0e-9, 40.0e-9, 60.0e-9]
@@ -1328,7 +1330,7 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
             symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0
         )
         slab.magnetoelastic = fm.MagnetoelasticCoupling(
-            kind="cubic", B1=0.348e6, B2=0.696e6, include_rotation=True, anisotropy_reference="stress_free"
+            kind="cubic", B1=0.0, B2=0.696e6, include_rotation=True, anisotropy_reference="stress_free"
         )
         slab.mechanical_bc.clamped(faces=("z-",))
         s.exchange()
@@ -1336,7 +1338,7 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
             s.demag(model="airbox", variant="robin")
         else:
             s.disable_demag()
-        # Strong perpendicular B_ext = 0.35 T so H_ext - N_zz * Ms > 0 (positive Kittel mode!)
+        # The perpendicular bias exceeds mu0*Ms and keeps the reference longitudinal field positive.
         s.b_ext(0.0, 0.0, 0.35)
         s.stages.add_eigenmodes(
             count=2,
@@ -1346,6 +1348,23 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
         )
         ir = s.to_ir(stage_index=0, include_geometry_assets=False)
         ab_asset, n_ab = _make_airbox_tet4_asset(ir["geometry"]["entries"][0]["name"])
+        # u0=0 solves the static mechanical equation if the full initial stress vanishes.
+        law = ir["magnetoelastic_modules"][0]["law"]
+        m0 = np.asarray(ir["magnets"][0]["initial_magnetization"]["preset_params"]["direction"])
+        np.testing.assert_array_equal(m0, [0., 0., 1.])
+
+        def stress(m):
+            mx, my, mz = m
+            return np.r_[law["b1"] * (m*m - 1/3), law["b2"] * np.array([my*mz, mx*mz, mx*my])]
+
+        np.testing.assert_array_equal(stress(m0), np.zeros(6))
+        # For this quadratic stress the difference at +/-45 degrees is exactly
+        # the shear tangent at +z, d(sigma_xz)/d(mx) or d(sigma_yz)/d(my).
+        for tangent, shear in ((np.array([1., 0., 0.]), 4), (np.array([0., 1., 0.]), 3)):
+            difference = stress((m0 + tangent) / np.sqrt(2.)) - stress((m0 - tangent) / np.sqrt(2.))
+            expected = np.zeros(6)
+            expected[shear] = 0.696e6
+            np.testing.assert_allclose(difference, expected, rtol=1e-14, atol=0.)
         u0_path_ab.write_text(json.dumps({"node_count": n_ab, "u0_m": [[0.0, 0.0, 0.0]] * n_ab}))
         ir["geometry_assets"] = ab_asset
         ir["study"]["equilibrium_mechanics"] = {
@@ -1369,10 +1388,10 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
         f_dm = float(spec_dm["modes"][0]["frequency_hz"])
         res_dm = float(spec_dm["modes"][0]["max_block_residual"])
         assert res_dm <= 1.0e-8, f"C1 {dev} demag residual {res_dm:.3e} > 1e-8"
-        # Static out-of-plane demag reduces H_eff = H_ext - N_zz * Ms, lowering FMR frequency noticeably (> 0.5 GHz)!
+        # Measure the frequency shift of the pencil at the same imposed reference state.
         shift_ghz = (f_nd - f_dm) * 1.0e-9
         assert shift_ghz > 0.5, (
-            f"C1 FAILURE on FEM {dev.upper()}: static H_demag0 did not shift perpendicular slab FMR "
+            f"C1 FAILURE on FEM {dev.upper()}: demagnetizing operator did not shift the perpendicular reference mode "
             f"(no_demag={f_nd/1e9:.4f} GHz, demag={f_dm/1e9:.4f} GHz, shift={shift_ghz:.4f} GHz)"
         )
         if dev == "cpu":
