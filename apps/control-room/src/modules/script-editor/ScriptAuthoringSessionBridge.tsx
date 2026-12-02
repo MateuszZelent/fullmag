@@ -351,7 +351,10 @@ export function ScriptAuthoringSessionBridge() {
       (!prevHydrated ||
         prevHydrated.sessionId !== sessionId ||
         !prevHydrated.diskDrift ||
-        prevHydrated.diskSha256 !== incomingDiskSha256);
+        prevHydrated.diskSha256 !== incomingDiskSha256 ||
+        (storeSnap.diskConflict &&
+          typeof scriptData.disk_source === "string" &&
+          storeSnap.diskSource !== scriptData.disk_source));
 
     const isStaleRevision =
       sameSession &&
@@ -388,7 +391,7 @@ export function ScriptAuthoringSessionBridge() {
       diskSha256: incomingDiskSha256,
     };
 
-    // Never regress local surgical patches or locally rebased appliedSceneRevision
+    // Never regress local surgical patches or locally rebased scene revision
     // when disk_drift arrives on the same or older script_revision.
     if (
       sameSession &&
@@ -396,14 +399,9 @@ export function ScriptAuthoringSessionBridge() {
       incomingScriptRev <= storeSnap.scriptRevision &&
       incomingDiskDrift
     ) {
-      const incomingDiskSource = (
-        scriptData as ScriptSourceResponse & { readonly disk_source?: string | null }
-      ).disk_source;
       scriptEditorStore.markDiskConflict({
         diskSha256: incomingDiskSha256 ?? storeSnap.diskSha256,
-        ...(typeof incomingDiskSource === "string"
-          ? { diskSource: incomingDiskSource }
-          : {}),
+        diskSource: scriptData.disk_source ?? null,
       });
       return;
     }
@@ -515,12 +513,14 @@ export function ScriptAuthoringSessionBridge() {
     pendingRebaseAfterSceneRevRef.current = null;
     const expectedBufferRevision = snap.bufferRevision;
     const sourceToPatch = cleanInSync ? snap.appliedSource : snap.bufferSource;
+    const shouldCommit = cleanInSync;
     const controller = new AbortController();
 
     void kernel.api.model
       .patchScript(
         {
           mode: "preview",
+          ...(shouldCommit ? { commit: true } : {}),
           source: sourceToPatch,
           base_scene_revision: snap.appliedSceneRevision,
           target_scene_revision: liveSceneRevision,
@@ -533,11 +533,11 @@ export function ScriptAuthoringSessionBridge() {
       .then(async (response) => {
         if (controller.signal.aborted) return;
         const unpatchable = response.result.unpatchable ?? [];
-        if (unpatchable.length > 0) {
-          scriptEditorStore.markUnpatchedSceneDrift(unpatchable);
-          return;
-        }
         if (approvedRebase && !cleanInSync) {
+          if (unpatchable.length > 0) {
+            scriptEditorStore.markUnpatchedSceneDrift(unpatchable);
+            return;
+          }
           if (
             scriptEditorStore.getSnapshot().bufferRevision !== expectedBufferRevision
           ) {
@@ -550,25 +550,68 @@ export function ScriptAuthoringSessionBridge() {
           });
           return;
         }
-        if (response.result.edits.length === 0) return;
+
+        // Clean IN_SYNC auto-sync (`commit: true`): never claim IN_SYNC unless
+        // the backend persisted S2_applied (`response.committed === true`) cleanly.
+        if (
+          response.unpatched_scene_drift === true ||
+          unpatchable.length > 0 ||
+          response.committed !== true
+        ) {
+          scriptEditorStore.markUnpatchedSceneDrift(
+            unpatchable,
+            response.script_revision,
+          );
+          if (
+            typeof response.script_revision === "number" &&
+            Number.isFinite(response.script_revision)
+          ) {
+            kernel.authoringHistory?.syncScriptRevision(response.script_revision);
+          }
+          return;
+        }
         if (
           scriptEditorStore.getSnapshot().bufferRevision !== expectedBufferRevision
         ) {
+          if (
+            typeof response.script_revision === "number" &&
+            Number.isFinite(response.script_revision)
+          ) {
+            kernel.authoringHistory?.syncScriptRevision(response.script_revision);
+          }
+          refetchScript();
           return;
         }
         const nextSha =
           response.patched_source_sha256 ??
-          (await computeUtf8Sha256Hex(
-            response.result.patched_source ?? sourceToPatch,
-          ));
+          (response.result.edits.length === 0 && response.source_sha256
+            ? response.source_sha256
+            : await computeUtf8Sha256Hex(
+                response.result.patched_source ?? sourceToPatch,
+              ));
         if (controller.signal.aborted) return;
+        if (
+          scriptEditorStore.getSnapshot().bufferRevision !== expectedBufferRevision
+        ) {
+          if (
+            typeof response.script_revision === "number" &&
+            Number.isFinite(response.script_revision)
+          ) {
+            kernel.authoringHistory?.syncScriptRevision(response.script_revision);
+          }
+          refetchScript();
+          return;
+        }
         const patchResult = scriptEditorStore.applySurgicalPatchFromServer({
           edits: response.result.edits,
           expectedBufferRevision,
           newAppliedSourceSha256: nextSha,
           newScriptRevision: response.script_revision,
           newSceneRevision: liveSceneRevision,
-          unsavedToDisk: true,
+          unsavedToDisk:
+            response.result.edits.length > 0
+              ? true
+              : scriptEditorStore.getSnapshot().unsavedToDisk,
         });
         if (patchResult) {
           kernel.authoringHistory?.attachCommittedScriptForSceneRevision({
@@ -577,9 +620,8 @@ export function ScriptAuthoringSessionBridge() {
             scriptAfterSha256: nextSha,
             scriptRevision: response.script_revision,
           });
-        } else {
-          kernel.authoringHistory?.syncScriptRevision(response.script_revision);
         }
+        kernel.authoringHistory?.syncScriptRevision(response.script_revision);
       })
       .catch(() => {
         if (
@@ -593,7 +635,7 @@ export function ScriptAuthoringSessionBridge() {
     return () => {
       controller.abort();
     };
-  }, [liveSceneRevision, kernel.api, kernel.authoringHistory]);
+  }, [liveSceneRevision, kernel.api, kernel.authoringHistory, refetchScript]);
 
   // 9. API-backed host action callbacks.
   const requestR3Consent = useCallback(
@@ -660,7 +702,10 @@ export function ScriptAuthoringSessionBridge() {
         api: kernel.api,
         resources: kernel.resources,
         authoringHistory: kernel.authoringHistory,
+        sessionId: sessionIdRef.current,
         sessionScopeKey: sessionScopeKeyRef.current,
+        authoringPin: authoringPinRef.current,
+        liveScene: liveSceneRef.current,
         consentedExactKeys: consentedExactKeysRef.current,
         consentedBindingKeys: consentedBindingKeysRef.current,
         refetchScript,

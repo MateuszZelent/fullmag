@@ -209,6 +209,7 @@ import {
   MODEL_SCRIPT_PATH,
   MODEL_SCRIPT_ANALYZE_PATH,
   MODEL_SCRIPT_APPLY_PATH,
+  MODEL_SCRIPT_BIND_PATH,
   MODEL_SCRIPT_PATCH_PATH,
   MODEL_SCRIPT_RESTORE_PATH,
   MODEL_SCRIPT_SAVE_PATH,
@@ -565,6 +566,8 @@ import type {
   ScriptAnalyzeResponse,
   ScriptApplyRequest,
   ScriptApplyResponse,
+  ScriptBindRequest,
+  ScriptBindResponse,
   ScriptDiskConflictErrorPayload,
   ScriptPatchRequest,
   ScriptPatchResponse,
@@ -1381,6 +1384,16 @@ export function isScriptSceneUnpatchedConflictError(
     error instanceof ControlRoomApiError &&
     error.status === 409 &&
     error.code === "script_scene_unpatched_conflict"
+  );
+}
+
+export function isScriptRestoreHistoryExpiredError(
+  error: unknown,
+): error is ControlRoomApiError {
+  return (
+    error instanceof ControlRoomApiError &&
+    error.status === 409 &&
+    error.code === "script_restore_history_expired"
   );
 }
 
@@ -3643,6 +3656,17 @@ export class ControlRoomApi {
     ) =>
       this.postJson<ScriptApplyResponse, ScriptApplyRequest>(
         MODEL_SCRIPT_APPLY_PATH,
+        request,
+        options,
+        undefined,
+        scriptAuthoringHeaders(options),
+      ),
+    bindScript: (
+      request: ScriptBindRequest,
+      options?: ScriptApplyOptions,
+    ) =>
+      this.postJson<ScriptBindResponse, ScriptBindRequest>(
+        MODEL_SCRIPT_BIND_PATH,
         request,
         options,
         undefined,

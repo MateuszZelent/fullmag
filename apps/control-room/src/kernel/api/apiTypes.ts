@@ -1011,13 +1011,13 @@ export type ScriptSyncResponse = components["schemas"]["ScriptSyncResponse"] & {
   scene_revision?: number | null;
   fidelity?: ScriptExportFidelity;
 };
-export type ScriptSourceResponse = components["schemas"]["ScriptSourceResponse"] & {
-  canonical?: boolean;
-};
+export type ScriptSourceResponse = components["schemas"]["ScriptSourceResponse"];
 export type DslSchemaResource = components["schemas"]["DslSchema"];
 export type ScriptAnalysisResource = components["schemas"]["ScriptAnalysis"];
 export type ScriptAnalyzeRequest = components["schemas"]["ScriptAnalyzeRequest"];
 export type ScriptAnalyzeResponse = components["schemas"]["ScriptAnalyzeResponse"];
+export type ScriptBindRequest = components["schemas"]["ScriptBindRequest"];
+export type ScriptBindResponse = components["schemas"]["ScriptBindResponse"];
 export type ScriptPatchRequest = components["schemas"]["ScriptPatchRequest"];
 export type ScriptPatchResponse = components["schemas"]["ScriptPatchResponse"];
 export type ScriptExecutionConsent = components["schemas"]["ScriptExecutionConsent"];

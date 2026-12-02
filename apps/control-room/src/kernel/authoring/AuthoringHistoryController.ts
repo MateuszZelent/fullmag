@@ -6,6 +6,7 @@ import type {
   SceneResource,
 } from "../api/apiTypes";
 import { MODEL_SCENE_PATH } from "../api/apiPaths";
+import { isScriptRestoreHistoryExpiredError } from "../api/ControlRoomApi";
 import type { ResourceInvalidationController } from "../resources/ResourceInvalidationController";
 import type { Selection } from "../selection/selectionTypes";
 import {
@@ -166,6 +167,16 @@ function sceneRevision(scene: SceneResource): number | null {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function formatRestoreError(
+  operation: "Undo" | "Redo",
+  error: unknown,
+): string {
+  if (isScriptRestoreHistoryExpiredError(error)) {
+    return `${operation} unavailable: this historical script snapshot expired from server history or the bound script changed. Re-apply the script to continue.`;
+  }
+  return `${operation} failed: ${errorMessage(error)}`;
 }
 
 /**
@@ -430,7 +441,7 @@ export class AuthoringHistoryController {
         status: "completed",
       };
     } catch (error) {
-      return { message: `Undo failed: ${errorMessage(error)}`, status: "failed" };
+      return { message: formatRestoreError("Undo", error), status: "failed" };
     } finally {
       this.pending = false;
       this.notify();
@@ -500,7 +511,7 @@ export class AuthoringHistoryController {
         status: "completed",
       };
     } catch (error) {
-      return { message: `Redo failed: ${errorMessage(error)}`, status: "failed" };
+      return { message: formatRestoreError("Redo", error), status: "failed" };
     } finally {
       this.pending = false;
       this.notify();

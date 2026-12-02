@@ -7,6 +7,7 @@ import {
   isModelMutationCancelledError,
   isScriptDiskConflictError,
   isScriptPathReadOnlyError,
+  isScriptRestoreHistoryExpiredError,
   isScriptSceneUnpatchedConflictError,
   ModelMutationCancelledError,
 } from "./ControlRoomApi";
@@ -18,6 +19,7 @@ import {
   MODEL_READY_ANTENNA_TERMS_PATH,
   MODEL_SCRIPT_ANALYZE_PATH,
   MODEL_SCRIPT_APPLY_PATH,
+  MODEL_SCRIPT_BIND_PATH,
   MODEL_SCRIPT_PATCH_PATH,
   MODEL_SCRIPT_PATH,
   MODEL_SCRIPT_RESTORE_PATH,
@@ -224,6 +226,19 @@ describe("ControlRoomApi script authoring endpoints & No-Divergence Fence", () =
           200,
           instanceHeader,
         ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            script_binding_id: "bind-2",
+            binding_revision: 3,
+            script_revision: 7,
+            disk_sha256: "c".repeat(64),
+            disk_write_policy: "explicit_save_only",
+          },
+          200,
+          instanceHeader,
+        ),
       );
 
     const api = new ControlRoomApi({
@@ -294,6 +309,24 @@ describe("ControlRoomApi script authoring endpoints & No-Divergence Fence", () =
     );
     expect(restored.scene_revision).toBe(7);
     expect(String(fetchMock.mock.calls[5]?.[0])).toContain(MODEL_SCRIPT_RESTORE_PATH);
+
+    const bound = await api.model.bindScript(
+      { workspace_item_id: "42" },
+      {
+        sessionScopeKey: "scope-1",
+        authoringPin: "tauri-pin-token",
+        operatorCapability: "op-cap-token",
+      },
+    );
+    expect(bound.script_binding_id).toBe("bind-2");
+    expect(bound.binding_revision).toBe(3);
+    expect(bound.disk_write_policy).toBe("explicit_save_only");
+    expect(String(fetchMock.mock.calls[6]?.[0])).toContain(MODEL_SCRIPT_BIND_PATH);
+    const bindHeaders = new Headers(fetchMock.mock.calls[6]?.[1]?.headers);
+    expect(bindHeaders.get("x-fullmag-session-scope")).toBe("scope-1");
+    expect(bindHeaders.get(SCRIPT_AUTHORING_PIN_HEADER)).toBe("tauri-pin-token");
+    expect(bindHeaders.get("authorization")).toBe("Bearer op-cap-token");
+    expect(bindHeaders.get(API_INSTANCE_HEADER)).toBe(instanceId);
   });
 
   it("preserves structured 409 script_disk_conflict, 403 script_path_read_only_in_container, and 409 script_scene_unpatched_conflict payloads", async () => {
@@ -325,6 +358,15 @@ describe("ControlRoomApi script authoring endpoints & No-Divergence Fence", () =
           {
             code: "script_scene_unpatched_conflict",
             message: "Unpatched Option-A drift blocks compute",
+          },
+          409,
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            code: "script_restore_history_expired",
+            message: "Verified paired restore snapshot expired",
           },
           409,
         ),
@@ -373,6 +415,19 @@ describe("ControlRoomApi script authoring endpoints & No-Divergence Fence", () =
     });
     const cmdCall = fetchMock.mock.calls[2];
     expect(String(cmdCall?.[0])).toContain(SIMULATION_COMMANDS_PATH);
+
+    await expect(
+      api.model.restoreScript({
+        expected_scene_revision: 6,
+        expected_script_revision: 5,
+        applied_source: "import fullmag as fm\n",
+        applied_source_sha256: "a".repeat(64),
+      }),
+    ).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(ControlRoomApiError);
+      expect(isScriptRestoreHistoryExpiredError(error)).toBe(true);
+      return true;
+    });
   });
 
   it("intercepts mutating /model/* and /meshing/* calls via registerBeforeModelMutationGuard while NEVER intercepting /model/script/*", async () => {
@@ -403,6 +458,7 @@ describe("ControlRoomApi script authoring endpoints & No-Divergence Fence", () =
     expect(isGuardedModelMutationPath(MODEL_FROZEN_SPINS_PREVIEW_ACTIVATE_PATH)).toBe(true);
     expect(isGuardedModelMutationPath(MODEL_SCRIPT_PATH)).toBe(false);
     expect(isGuardedModelMutationPath(MODEL_SCRIPT_ANALYZE_PATH)).toBe(false);
+    expect(isGuardedModelMutationPath(MODEL_SCRIPT_BIND_PATH)).toBe(false);
     expect(isGuardedModelMutationPath(MODEL_SCRIPT_PATCH_PATH)).toBe(false);
     expect(isGuardedModelMutationPath(MODEL_SCRIPT_APPLY_PATH)).toBe(false);
     expect(isGuardedModelMutationPath(MODEL_SCRIPT_SAVE_PATH)).toBe(false);
@@ -435,15 +491,32 @@ describe("ControlRoomApi script authoring endpoints & No-Divergence Fence", () =
       `PUT ${MESHING_OBJECT_POLICY_PATH}`,
     ]);
 
-    // 4. /model/script/* AND non-mutating validation/preview POSTs bypass the fence cleanly!
-    await api.model.patchScript({ mode: "rebase_check", source: "x = 1\n" });
+    // 4. /model/script/* (incl. /bind and /patch commit: true) AND non-mutating validation/preview POSTs bypass the fence cleanly!
+    const commitPatchRes = await api.model.patchScript({
+      mode: "preview",
+      commit: true,
+      source: "x = 1\n",
+      base_scene_revision: 1,
+      target_scene_revision: 2,
+    });
+    expect(commitPatchRes.result.rebase_safe).toBe(true);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        script_binding_id: "bind-3",
+        binding_revision: 2,
+        script_revision: 2,
+        disk_sha256: "e".repeat(64),
+        disk_write_policy: "explicit_save_only",
+      }),
+    );
+    await api.model.bindScript({ workspace_item_id: "7" });
     fetchMock.mockResolvedValueOnce(jsonResponse({ valid: true, issues: [] }));
     await api.model.validateTransport({} as never);
     fetchMock.mockResolvedValueOnce(jsonResponse({ terms: [] }));
     await api.model.readyAntennaTerms({} as never);
     fetchMock.mockResolvedValueOnce(jsonResponse({ preview_id: "prev-1" }));
     await api.model.frozenSpins.createPreview({} as never);
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
     expect(intercepted).toHaveLength(3);
 
     unregister();
@@ -451,6 +524,6 @@ describe("ControlRoomApi script authoring endpoints & No-Divergence Fence", () =
     // 5. After unregistering, /model/* mutation proceeds normally
     fetchMock.mockResolvedValueOnce(jsonResponse({ revision: 2 }));
     await api.model.patchStudy({} as never);
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
   });
 });

@@ -819,6 +819,10 @@ export const MODEL_SCRIPT_APPLY_PATH = openApiV2Path(
   "/v2/sessions/current/model/script/apply",
 );
 
+export const MODEL_SCRIPT_BIND_PATH = openApiV2Path(
+  "/v2/sessions/current/model/script/bind",
+);
+
 export const MODEL_SCRIPT_PATCH_PATH = openApiV2Path(
   "/v2/sessions/current/model/script/patch",
 );

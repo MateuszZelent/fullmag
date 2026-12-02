@@ -749,6 +749,12 @@ export interface ScriptSourceHydrationPayload {
   readonly disk_source?: string | null;
   /** When true, explicitly replaces dirty buffer edits and discards saved EditorState (e.g. Reload from Disk). */
   readonly forceReplaceBuffer?: boolean;
+  /**
+   * When true (e.g. after R2 Save & Bind rebinds the active script without executing Python),
+   * preserves unapplied dirty buffer edits that were just saved to disk while still revoking
+   * R3 execution consent for the new binding identity.
+   */
+  readonly preserveDirtyBufferAcrossRebind?: boolean;
 }
 
 export interface SurgicalPatchApplicationInput {
@@ -1252,7 +1258,7 @@ export class ScriptEditorStore {
     const preserveBuffer =
       !payload.forceReplaceBuffer &&
       !sessionChanged &&
-      !bindingChanged &&
+      (!bindingChanged || Boolean(payload.preserveDirtyBufferAcrossRebind)) &&
       prev.hydrated &&
       prev.bufferSource !== prev.appliedSource;
     const nextBufferSource = preserveBuffer ? prev.bufferSource : payload.source;
@@ -1264,7 +1270,6 @@ export class ScriptEditorStore {
     if (
       payload.forceReplaceBuffer ||
       sessionChanged ||
-      bindingChanged ||
       !preserveBuffer
     ) {
       this.savedEditorState = null;
@@ -1648,8 +1653,15 @@ export class ScriptEditorStore {
     });
   }
 
-  markUnpatchedSceneDrift(items: readonly UnpatchableItem[]): void {
+  markUnpatchedSceneDrift(
+    items: readonly UnpatchableItem[],
+    scriptRevision?: number,
+  ): void {
     const prev = this.state;
+    const nextScriptRevision =
+      scriptRevision !== undefined && Number.isFinite(scriptRevision)
+        ? Math.max(prev.scriptRevision, scriptRevision)
+        : prev.scriptRevision;
     const nextSyncState = deriveScriptSyncState({
       bufferSource: prev.bufferSource,
       appliedSource: prev.appliedSource,
@@ -1661,6 +1673,7 @@ export class ScriptEditorStore {
 
     this.commit({
       ...prev,
+      scriptRevision: nextScriptRevision,
       unpatchedSceneDrift: true,
       unpatchedItems: [...items],
       syncState: nextSyncState,

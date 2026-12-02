@@ -66,6 +66,7 @@ export function buildHydrationPayloadFromResponse(
     readonly liveSceneRevision: number | null;
     readonly forceReplaceBuffer?: boolean;
     readonly overrideDiskDrift?: boolean;
+    readonly preserveDirtyBufferAcrossRebind?: boolean;
   },
 ): ScriptSourceHydrationPayload {
   return {
@@ -82,6 +83,7 @@ export function buildHydrationPayloadFromResponse(
     binding_revision: data.binding_revision ?? 0,
     source_sha256: data.source_sha256 ?? "",
     disk_sha256: data.disk_sha256 ?? null,
+    disk_source: data.disk_source ?? null,
     disk_write_policy: resolveDiskWritePolicy(data.disk_write_policy),
     unsaved_to_disk: Boolean(data.unsaved_to_disk),
     disk_drift:
@@ -91,6 +93,7 @@ export function buildHydrationPayloadFromResponse(
     bindings: data.bindings ?? [],
     unpatched_scene_drift: Boolean(data.unpatched_scene_drift),
     forceReplaceBuffer: options.forceReplaceBuffer,
+    preserveDirtyBufferAcrossRebind: options.preserveDirtyBufferAcrossRebind,
   };
 }
 
@@ -291,7 +294,10 @@ export interface ExecuteSaveScriptDeps {
   readonly api: ControlRoomApi;
   readonly resources: ResourceInvalidationController;
   readonly authoringHistory?: AuthoringHistoryController;
+  readonly sessionId?: string | null;
   readonly sessionScopeKey: string | null;
+  readonly authoringPin?: string | null;
+  readonly liveScene?: SceneResource | null;
   readonly consentedExactKeys: Set<string>;
   readonly consentedBindingKeys: Set<string>;
   readonly refetchScript: () => void;
@@ -320,7 +326,50 @@ export async function executeSaveScript(
           message: "Save & Bind dialog cancelled.",
         };
       }
-      deps.refetchScript();
+      if (typeof deps.api.model?.getScript === "function") {
+        let fresh = await deps.api.model.getScript({ sessionScopeKey: scope });
+        const desktopAlreadyBound =
+          (fresh.script_binding_id ?? "") !== snap.scriptBindingId ||
+          (fresh.binding_revision ?? 0) !== snap.bindingRevision ||
+          resolveDiskWritePolicy(fresh.disk_write_policy) !==
+            "host_dialog_required";
+        if (
+          !desktopAlreadyBound &&
+          typeof deps.api.model?.bindScript === "function"
+        ) {
+          await deps.api.model.bindScript(
+            { workspace_item_id: String(item.id) },
+            {
+              sessionScopeKey: scope,
+              authoringPin: deps.authoringPin,
+            },
+          );
+          fresh = await deps.api.model.getScript({ sessionScopeKey: scope });
+        }
+        clearSessionExecutionConsent(
+          deps.consentedExactKeys,
+          deps.consentedBindingKeys,
+        );
+        scriptEditorStore.hydrateFromServer(
+          buildHydrationPayloadFromResponse(fresh, {
+            sessionId: deps.sessionId ?? snap.sessionId,
+            liveSceneRevision:
+              sceneRevisionOf(deps.liveScene) ?? snap.liveSceneRevision,
+            preserveDirtyBufferAcrossRebind: true,
+          }),
+        );
+        if (
+          typeof fresh.script_revision === "number" &&
+          Number.isFinite(fresh.script_revision)
+        ) {
+          deps.authoringHistory?.syncScriptRevision(fresh.script_revision);
+          deps.resources.invalidate(MODEL_SCRIPT_PATH, fresh.script_revision);
+        } else {
+          deps.refetchScript();
+        }
+      } else {
+        deps.refetchScript();
+      }
       return {
         status: "completed",
         message: `Saved and bound ${item.name || "script file"}.`,
@@ -409,12 +458,9 @@ export async function executeReloadScript(deps: {
     const fresh = await deps.api.model.getScript({
       sessionScopeKey: deps.sessionScopeKey ?? undefined,
     });
-    const serverDiskSource = (
-      fresh as ScriptSourceResponse & { readonly disk_source?: string | null }
-    ).disk_source;
     const resolvedDiskSource =
-      typeof serverDiskSource === "string"
-        ? serverDiskSource
+      typeof fresh.disk_source === "string"
+        ? fresh.disk_source
         : prevSnap.diskSource;
     const hadDiskDrift = Boolean(fresh.disk_drift) || prevSnap.diskConflict;
 

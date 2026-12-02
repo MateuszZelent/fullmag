@@ -13,6 +13,7 @@ import {
   MODEL_SCENE_PATH,
   MODEL_SCRIPT_ANALYZE_PATH,
   MODEL_SCRIPT_APPLY_PATH,
+  MODEL_SCRIPT_BIND_PATH,
   MODEL_SCRIPT_PATCH_PATH,
   MODEL_SCRIPT_PATH,
   MODEL_SCRIPT_RESTORE_PATH,
@@ -100,6 +101,7 @@ const activeMounts: Array<{ root: Root; host: HTMLDivElement }> = [];
 
 afterEach(() => {
   vi.useRealTimers();
+  delete window.__TAURI__;
   for (const item of activeMounts.splice(0)) {
     act(() => {
       item.root.unmount();
@@ -130,6 +132,15 @@ async function waitForCondition(
 function createBridgeHarness(options?: {
   readonly initialSource?: string;
   readonly origin?: "user_file" | "generated" | "project" | "none";
+  readonly diskWritePolicy?:
+    | "direct"
+    | "explicit_save_only"
+    | "export_copy_only"
+    | "host_dialog_required";
+  readonly initialDiskDrift?: boolean;
+  readonly initialDiskSource?: string | null;
+  readonly patchCommitMode?: "commit" | "unpatchable" | "uncommitted";
+  readonly restoreHistoryExpired?: boolean;
   readonly rebaseSafe?: boolean;
   readonly saveDiskConflict?: { readonly actualSha: string; readonly diskSource: string } | null;
   readonly managedCopySaveFlags?: {
@@ -142,17 +153,24 @@ function createBridgeHarness(options?: {
   readonly lifecycleSolverState?: string;
   readonly failCommandSubmit?: string | null;
   readonly deferApply?: boolean;
+  readonly deferPatch?: boolean;
 }) {
   const initialSource = options?.initialSource ?? "import fullmag as fm\nm.Ms = 800e3\n";
-  const origin = options?.origin ?? "user_file";
+  let currentOrigin = options?.origin ?? "user_file";
+  let currentScriptPath = "/state/sessions/sess-live/sim.py";
   let currentScriptSource = initialSource;
   let currentScriptRev = 1;
   let currentSceneRev = 1;
+  let currentBindingId = "bind-live-1";
+  let currentBindingRev = 1;
+  let currentDiskWritePolicy = options?.diskWritePolicy ?? "explicit_save_only";
   let currentDiskSha: string | null = null;
+  let currentDiskSource: string | null = options?.initialDiskSource ?? null;
   let currentManagedCopyPath: string | null = null;
   let currentUnsavedToDisk = false;
-  let currentDiskDrift = false;
+  let currentDiskDrift = options?.initialDiskDrift ?? false;
   let releaseDeferredApply: (() => void) | null = null;
+  let releaseDeferredPatch: (() => void) | null = null;
   const calls: Array<{ method: string; path: string; body?: unknown }> = [];
 
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
@@ -231,19 +249,20 @@ function createBridgeHarness(options?: {
     if (url.pathname === MODEL_SCRIPT_PATH && method === "GET") {
       const sha = await computeUtf8Sha256Hex(currentScriptSource);
       return jsonResponse({
-        script_path: "/state/sessions/sess-live/sim.py",
+        script_path: currentScriptPath,
         source: currentScriptSource,
         bytes: currentScriptSource.length,
-        origin,
+        origin: currentOrigin,
         managed_copy_path: currentManagedCopyPath,
-        canonical: origin !== "user_file",
+        canonical: currentOrigin !== "user_file",
         script_revision: currentScriptRev,
         scene_revision: currentSceneRev,
-        script_binding_id: "bind-live-1",
-        binding_revision: 1,
+        script_binding_id: currentBindingId,
+        binding_revision: currentBindingRev,
         source_sha256: sha,
         disk_sha256: currentDiskSha ?? sha,
-        disk_write_policy: "explicit_save_only",
+        disk_source: currentDiskDrift ? currentDiskSource : null,
+        disk_write_policy: currentDiskWritePolicy,
         unsaved_to_disk: currentUnsavedToDisk,
         disk_drift: currentDiskDrift,
         unpatched_scene_drift: false,
@@ -307,10 +326,48 @@ function createBridgeHarness(options?: {
       }
 
       if (rawBody?.mode === "preview" && rawBody?.target_scene_revision === 2) {
+        if (options?.deferPatch) {
+          await new Promise<void>((resolve) => {
+            releaseDeferredPatch = resolve;
+          });
+        }
         const src = String(rawBody.source ?? "");
+        const isCommit = rawBody?.commit === true;
+        if (isCommit && options?.patchCommitMode === "unpatchable") {
+          currentScriptRev += 1;
+          return jsonResponse({
+            result: {
+              applied_ops: 0,
+              edits: [],
+              patched_source: null,
+              rebase_safe: false,
+              unpatchable: [
+                {
+                  reason: "Expression is computed dynamically",
+                  field_path: "Ms",
+                  entity_id: "mag_1",
+                  span: { start: 21, end: 33 },
+                  line: 2,
+                },
+              ],
+            },
+            derived_ops: [],
+            source_sha256: await computeUtf8Sha256Hex(src),
+            script_revision: currentScriptRev,
+            base_scene_revision: 1,
+            target_scene_revision: 2,
+            committed: false,
+            unpatched_scene_drift: true,
+          });
+        }
         const idx = src.indexOf("800e3");
         if (idx >= 0) {
           const patched = src.replace("800e3", "840e3");
+          const committed = isCommit && options?.patchCommitMode !== "uncommitted";
+          if (committed) {
+            currentScriptSource = patched;
+            currentScriptRev += 1;
+          }
           return jsonResponse({
             result: {
               applied_ops: 1,
@@ -322,18 +379,30 @@ function createBridgeHarness(options?: {
             derived_ops: [],
             source_sha256: await computeUtf8Sha256Hex(src),
             patched_source_sha256: await computeUtf8Sha256Hex(patched),
-            script_revision: currentScriptRev + 1,
+            script_revision: committed ? currentScriptRev : currentScriptRev + 1,
             base_scene_revision: 1,
             target_scene_revision: 2,
+            ...(isCommit
+              ? {
+                  committed,
+                  unpatched_scene_drift: !committed,
+                }
+              : {}),
           });
         }
       }
 
       if (rawBody?.mode === "preview" && rawBody?.target_scene_revision === 3) {
         const src = String(rawBody.source ?? "");
+        const isCommit = rawBody?.commit === true;
         const idx = src.indexOf("840e3");
         if (idx >= 0) {
           const patched = src.replace("840e3", "880e3");
+          const committed = isCommit && options?.patchCommitMode !== "uncommitted";
+          if (committed) {
+            currentScriptSource = patched;
+            currentScriptRev += 1;
+          }
           return jsonResponse({
             result: {
               applied_ops: 1,
@@ -345,9 +414,15 @@ function createBridgeHarness(options?: {
             derived_ops: [],
             source_sha256: await computeUtf8Sha256Hex(src),
             patched_source_sha256: await computeUtf8Sha256Hex(patched),
-            script_revision: currentScriptRev + 2,
+            script_revision: committed ? currentScriptRev : currentScriptRev + 2,
             base_scene_revision: 2,
             target_scene_revision: 3,
+            ...(isCommit
+              ? {
+                  committed,
+                  unpatched_scene_drift: !committed,
+                }
+              : {}),
           });
         }
       }
@@ -441,15 +516,43 @@ function createBridgeHarness(options?: {
       });
     }
 
+    if (url.pathname === MODEL_SCRIPT_BIND_PATH) {
+      currentOrigin = "user_file";
+      currentScriptPath = `/home/user/bound_item_${String(rawBody?.workspace_item_id ?? "0")}.py`;
+      currentBindingId = `bind-item-${String(rawBody?.workspace_item_id ?? "0")}`;
+      currentBindingRev += 1;
+      currentScriptRev += 1;
+      currentDiskWritePolicy = "explicit_save_only";
+      currentDiskSha = "f".repeat(64);
+      currentDiskDrift = false;
+      return jsonResponse({
+        script_binding_id: currentBindingId,
+        binding_revision: currentBindingRev,
+        script_revision: currentScriptRev,
+        disk_sha256: currentDiskSha,
+        disk_write_policy: currentDiskWritePolicy,
+      });
+    }
+
     if (url.pathname === MODEL_SCRIPT_RESTORE_PATH) {
+      if (options?.restoreHistoryExpired) {
+        return jsonResponse(
+          {
+            code: "script_restore_history_expired",
+            message:
+              "no verified server-owned paired (scene, S2_applied) restore snapshot matches this request",
+          },
+          409,
+        );
+      }
       currentScriptSource = String(rawBody?.applied_source ?? currentScriptSource);
       currentScriptRev += 1;
       currentSceneRev += 1;
       return jsonResponse({
         scene_revision: currentSceneRev,
         script_revision: currentScriptRev,
-        script_binding_id: "bind-live-1",
-        binding_revision: 1,
+        script_binding_id: currentBindingId,
+        binding_revision: currentBindingRev,
         source_sha256: String(rawBody?.applied_source_sha256 ?? ""),
         disk_sha256: "d".repeat(64),
         unsaved_to_disk: true,
@@ -531,14 +634,46 @@ function createBridgeHarness(options?: {
     setServerScript: (next: string) => {
       currentScriptSource = next;
     },
-    setServerDiskDrift: (drift: boolean, sha?: string | null) => {
+    setServerDiskDrift: (
+      drift: boolean,
+      sha?: string | null,
+      diskSource?: string | null,
+    ) => {
       currentDiskDrift = drift;
       if (sha !== undefined) currentDiskSha = sha;
+      if (diskSource !== undefined) currentDiskSource = diskSource;
+    },
+    setServerBinding: (next: {
+      readonly scriptPath?: string;
+      readonly bindingId?: string;
+      readonly bindingRevision?: number;
+      readonly scriptRevision?: number;
+      readonly diskSha256?: string | null;
+      readonly diskWritePolicy?:
+        | "direct"
+        | "explicit_save_only"
+        | "export_copy_only"
+        | "host_dialog_required";
+    }) => {
+      if (next.scriptPath !== undefined) currentScriptPath = next.scriptPath;
+      if (next.bindingId !== undefined) currentBindingId = next.bindingId;
+      if (next.bindingRevision !== undefined) currentBindingRev = next.bindingRevision;
+      if (next.scriptRevision !== undefined) currentScriptRev = next.scriptRevision;
+      if (next.diskSha256 !== undefined) currentDiskSha = next.diskSha256;
+      if (next.diskWritePolicy !== undefined) {
+        currentDiskWritePolicy = next.diskWritePolicy;
+      }
+      currentOrigin = "user_file";
     },
     hasDeferredApply: () => releaseDeferredApply !== null,
     releaseApply: () => {
       releaseDeferredApply?.();
       releaseDeferredApply = null;
+    },
+    hasDeferredPatch: () => releaseDeferredPatch !== null,
+    releasePatch: () => {
+      releaseDeferredPatch?.();
+      releaseDeferredPatch = null;
     },
     advanceServerSceneRevision: () => {
       currentSceneRev += 1;
@@ -1306,5 +1441,336 @@ describe("ScriptAuthoringSessionBridge live wiring (Plan D)", () => {
     expect(scriptEditorStore.getSnapshot().rebasedSceneRevision).toBeNull();
     expect(scriptEditorStore.getSnapshot().syncState).toBe("BUFFER_AHEAD");
     expect(scriptEditorStore.getSnapshot().diskConflict).toBe(false);
+  });
+
+  it("sends commit: true on IN_SYNC auto-sync /patch (without ops/proposed_target_paths), commits only when committed === true, and enters SCENE_AHEAD_UNPATCHED on unpatchable/uncommitted responses (#253 Critical #1)", async () => {
+    // 1. Clean IN_SYNC commit: true path
+    const clean = createBridgeHarness({ patchCommitMode: "commit" });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().hydrated,
+      "script hydration (clean commit)",
+    );
+
+    act(() => {
+      clean.advanceServerSceneRevision();
+    });
+    await waitForCondition(
+      () =>
+        scriptEditorStore.getSnapshot().appliedSceneRevision === 2 &&
+        scriptEditorStore.getSnapshot().syncState === "IN_SYNC",
+      "commit: true surgical patch sync",
+    );
+
+    const patchCall = clean.calls.find((c) => c.path === MODEL_SCRIPT_PATCH_PATH);
+    expect(patchCall?.body).toMatchObject({
+      mode: "preview",
+      commit: true,
+      base_scene_revision: 1,
+      target_scene_revision: 2,
+    });
+    expect(
+      (patchCall?.body as Record<string, unknown> | undefined)?.ops,
+    ).toBeUndefined();
+    expect(
+      (patchCall?.body as Record<string, unknown> | undefined)
+        ?.proposed_target_paths,
+    ).toBeUndefined();
+    expect(scriptEditorStore.getSnapshot().appliedSource).toContain("840e3");
+    expect(scriptEditorStore.getSnapshot().scriptRevision).toBe(2);
+
+    // Tear down first mount before testing unpatchable/uncommitted modes
+    for (const item of activeMounts.splice(0)) {
+      act(() => {
+        item.root.unmount();
+      });
+      item.host.remove();
+    }
+    scriptEditorStore.resetForSessionChange(null, { resetPreferences: true });
+
+    // 2. Unpatchable drift (`unpatched_scene_drift: true`, `committed: false`) -> SCENE_AHEAD_UNPATCHED (never IN_SYNC!),
+    //    AND scriptEditorStore.scriptRevision advances so subsequent Apply sends fresh expected_script_revision (#315 #1)
+    const unpatchable = createBridgeHarness({
+      origin: "generated",
+      patchCommitMode: "unpatchable",
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().hydrated,
+      "script hydration (unpatchable)",
+    );
+    act(() => {
+      unpatchable.advanceServerSceneRevision();
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().syncState === "SCENE_AHEAD_UNPATCHED",
+      "SCENE_AHEAD_UNPATCHED on unpatchable commit",
+    );
+    expect(scriptEditorStore.getSnapshot().appliedSceneRevision).toBe(1);
+    expect(scriptEditorStore.getSnapshot().appliedSource).toContain("800e3");
+    expect(scriptEditorStore.getSnapshot().unpatchedItems).toHaveLength(1);
+    expect(scriptEditorStore.getSnapshot().scriptRevision).toBe(2);
+
+    act(() => {
+      scriptEditorStore.dispatchBufferEdit("import fullmag as fm\nm.Ms = 845e3\n");
+    });
+    const applyAfterUnpatchable = await act(async () => invokeScriptApplyToScene());
+    expect(applyAfterUnpatchable.status).toBe("completed");
+    const applyCall = unpatchable.calls.find(
+      (c) => c.path === MODEL_SCRIPT_APPLY_PATH,
+    );
+    expect(
+      (applyCall?.body as { expected_script_revision?: number } | undefined)
+        ?.expected_script_revision,
+    ).toBe(2);
+
+    for (const item of activeMounts.splice(0)) {
+      act(() => {
+        item.root.unmount();
+      });
+      item.host.remove();
+    }
+    scriptEditorStore.resetForSessionChange(null, { resetPreferences: true });
+
+    // 3. Uncommitted (`committed: false`) -> NEVER shows IN_SYNC!
+    const uncommitted = createBridgeHarness({ patchCommitMode: "uncommitted" });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().hydrated,
+      "script hydration (uncommitted)",
+    );
+    act(() => {
+      uncommitted.advanceServerSceneRevision();
+    });
+    await waitForCondition(
+      () => uncommitted.calls.some((c) => c.path === MODEL_SCRIPT_PATCH_PATH),
+      "uncommitted patch request",
+    );
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().syncState === "SCENE_AHEAD_UNPATCHED",
+      "SCENE_AHEAD_UNPATCHED when committed !== true",
+    );
+    expect(scriptEditorStore.getSnapshot().appliedSceneRevision).toBe(1);
+    expect(scriptEditorStore.getSnapshot().appliedSource).toContain("800e3");
+
+    for (const item of activeMounts.splice(0)) {
+      act(() => {
+        item.root.unmount();
+      });
+      item.host.remove();
+    }
+    scriptEditorStore.resetForSessionChange(null, { resetPreferences: true });
+
+    // 4. Mid-flight user buffer edit during committed /patch triggers refetchScript() so
+    //    scriptEditorStore adopts newly committed S2_applied/scriptRevision while keeping dirty buffer (#315 #2)
+    const midFlight = createBridgeHarness({
+      origin: "generated",
+      patchCommitMode: "commit",
+      deferPatch: true,
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().hydrated,
+      "script hydration (mid-flight patch)",
+    );
+    act(() => {
+      midFlight.advanceServerSceneRevision();
+    });
+    await waitForCondition(
+      () => midFlight.hasDeferredPatch(),
+      "deferred commit: true /patch in-flight",
+    );
+    const midFlightUserSource =
+      "import fullmag as fm\nm.Ms = 800e3\n# typed mid-flight\n";
+    act(() => {
+      scriptEditorStore.dispatchBufferEdit(midFlightUserSource);
+    });
+    await act(async () => {
+      midFlight.releasePatch();
+      await Promise.resolve();
+    });
+    await waitForCondition(
+      () =>
+        scriptEditorStore.getSnapshot().appliedSource.includes("840e3") &&
+        scriptEditorStore.getSnapshot().scriptRevision === 2 &&
+        scriptEditorStore.getSnapshot().appliedSceneRevision === 2,
+      "refetchScript reconciles committed S2_applied after mid-flight edit",
+    );
+    expect(scriptEditorStore.getSnapshot().bufferSource).toBe(midFlightUserSource);
+    expect(scriptEditorStore.getSnapshot().syncState).toBe("BUFFER_AHEAD");
+  });
+
+  it("hydrates ScriptSourceResponse.disk_source on WS disk_changed for immediate Compare Diff, reloads disk_source into buffer keeping S2_applied untouched, and fails closed when disk_source is null (#253 Critical #3)", async () => {
+    const externalDiskSource = "import fullmag as fm\nm.Ms = 620e3\n# edited outside\n";
+    const { bus, setServerDiskDrift } = createBridgeHarness({
+      origin: "user_file",
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().hydrated,
+      "script hydration",
+    );
+
+    // 1. WS disk_changed refetches GET /model/script with disk_drift=true & disk_source populated -> Compare Diff works immediately!
+    setServerDiskDrift(true, "c".repeat(64), externalDiskSource);
+    act(() => {
+      bus.emit("script:disk-changed", { revision: 2, sessionId: "sess-live" });
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().diskSource === externalDiskSource,
+      "disk_source populated on WS disk_changed",
+    );
+    expect(scriptEditorStore.getSnapshot().diskConflict).toBe(true);
+    expect(scriptEditorStore.getSnapshot().appliedSource).toContain("800e3");
+
+    // 2. Reload from Disk loads real disk_source into bufferSource while preserving S2_applied (BUFFER_AHEAD + consent cleared)
+    const reloadOk = await act(async () => invokeScriptReloadFromDisk());
+    expect(reloadOk.status).toBe("completed");
+    expect(scriptEditorStore.getSnapshot().bufferSource).toBe(externalDiskSource);
+    expect(scriptEditorStore.getSnapshot().appliedSource).toContain("800e3");
+    expect(scriptEditorStore.getSnapshot().syncState).toBe("BUFFER_AHEAD");
+    expect(scriptEditorStore.getSnapshot().diskConflict).toBe(false);
+
+    // 3. Fail closed when disk_drift === true and disk_source is null (e.g. >8 MiB / unreadable)
+    setServerDiskDrift(true, "d".repeat(64), null);
+    act(() => {
+      bus.emit("script:disk-changed", { revision: 3, sessionId: "sess-live" });
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().diskSha256 === "d".repeat(64),
+      "disk_drift with null disk_source",
+    );
+    expect(scriptEditorStore.getSnapshot().diskSource).toBeNull();
+    const reloadFailed = await act(async () => invokeScriptReloadFromDisk());
+    expect(reloadFailed.status).toBe("failed");
+    expect(reloadFailed.message).toContain("unavailable");
+  });
+
+  it("refreshes GET /model/script immediately after host_dialog_required Save & Bind without double-binding when desktop confirmed, falls back to /model/script/bind when unconfirmed, and preserves dirty buffer edits", async () => {
+    const { calls, setServerBinding } = createBridgeHarness({
+      origin: "generated",
+      diskWritePolicy: "host_dialog_required",
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().hydrated,
+      "script hydration (host_dialog_required)",
+    );
+    expect(scriptEditorStore.getSnapshot().diskWritePolicy).toBe(
+      "host_dialog_required",
+    );
+
+    // Edit buffer before Save & Bind -> dirty edits must NOT be clobbered by rebind refresh
+    const dirtySource = "import fullmag as fm\nm.Ms = 950e3\n# unsaved edit\n";
+    act(() => {
+      scriptEditorStore.dispatchBufferEdit(dirtySource);
+    });
+
+    // Case A: Modern desktop already confirmed POST /model/script/bind over loopback
+    const invokeSpy = vi.fn(async (command: string) => {
+      if (command === "script_save_and_bind") {
+        setServerBinding({
+          scriptPath: "/home/user/bound_desktop.py",
+          bindingId: "bind-desktop-42",
+          bindingRevision: 2,
+          scriptRevision: 2,
+          diskSha256: "e".repeat(64),
+          diskWritePolicy: "explicit_save_only",
+        });
+        return {
+          id: 42,
+          kind: "script",
+          path: "/home/user/bound_desktop.py",
+          name: "bound_desktop.py",
+          status: "ready",
+        };
+      }
+      return null;
+    });
+    window.__TAURI__ = { core: { invoke: invokeSpy as never } };
+
+    const desktopRes = await act(async () =>
+      invokeScriptSaveToDisk("session_script"),
+    );
+    expect(desktopRes.status).toBe("completed");
+    expect(calls.filter((c) => c.path === MODEL_SCRIPT_BIND_PATH)).toHaveLength(0);
+    expect(scriptEditorStore.getSnapshot().scriptBindingId).toBe("bind-desktop-42");
+    expect(scriptEditorStore.getSnapshot().bindingRevision).toBe(2);
+    expect(scriptEditorStore.getSnapshot().diskWritePolicy).toBe(
+      "explicit_save_only",
+    );
+    expect(scriptEditorStore.getSnapshot().diskSha256).toBe("e".repeat(64));
+    expect(scriptEditorStore.getSnapshot().bufferSource).toBe(dirtySource);
+    expect(scriptEditorStore.getSnapshot().syncState).toBe("BUFFER_AHEAD");
+
+    // Case B: Desktop did NOT confirm bind yet -> renderer invokes POST /model/script/bind once & refreshes
+    for (const item of activeMounts.splice(0)) {
+      act(() => {
+        item.root.unmount();
+      });
+      item.host.remove();
+    }
+    scriptEditorStore.resetForSessionChange(null, { resetPreferences: true });
+
+    const fallback = createBridgeHarness({
+      origin: "generated",
+      diskWritePolicy: "host_dialog_required",
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().hydrated,
+      "script hydration (fallback bind)",
+    );
+    const fallbackInvokeSpy = vi.fn(async (command: string) => {
+      if (command === "script_save_and_bind") {
+        return {
+          id: 77,
+          kind: "script",
+          path: "/home/user/bound_item_77.py",
+          name: "bound_item_77.py",
+          status: "ready",
+        };
+      }
+      return null;
+    });
+    window.__TAURI__ = { core: { invoke: fallbackInvokeSpy as never } };
+
+    const fallbackRes = await act(async () =>
+      invokeScriptSaveToDisk("session_script"),
+    );
+    expect(fallbackRes.status).toBe("completed");
+    const bindCalls = fallback.calls.filter(
+      (c) => c.path === MODEL_SCRIPT_BIND_PATH,
+    );
+    expect(bindCalls).toHaveLength(1);
+    expect(bindCalls[0]?.body).toEqual({ workspace_item_id: "77" });
+    expect(scriptEditorStore.getSnapshot().scriptBindingId).toBe("bind-item-77");
+    expect(scriptEditorStore.getSnapshot().bindingRevision).toBe(2);
+    expect(scriptEditorStore.getSnapshot().diskWritePolicy).toBe(
+      "explicit_save_only",
+    );
+  });
+
+  it("surfaces a clean readable error without unhandled rejection when /model/script/restore returns 409 script_restore_history_expired", async () => {
+    const { authoringHistory, calls } = createBridgeHarness({
+      origin: "generated",
+      restoreHistoryExpired: true,
+    });
+    await waitForCondition(
+      () => scriptEditorStore.getSnapshot().hydrated,
+      "script hydration",
+    );
+
+    act(() => {
+      scriptEditorStore.dispatchBufferEdit("import fullmag as fm\nm.Ms = 930e3\n");
+    });
+    const applyRes = await act(async () => invokeScriptApplyToScene());
+    expect(applyRes.status).toBe("completed");
+    expect(authoringHistory.canUndo()).toBe(true);
+
+    const undoRes = await act(async () =>
+      authoringHistory.undo(
+        "session=sess-live&epoch=epoch-1&request_scope_epoch=req-1",
+      ),
+    );
+    expect(calls.filter((c) => c.path === MODEL_SCRIPT_RESTORE_PATH)).toHaveLength(1);
+    expect(undoRes.status).toBe("failed");
+    expect(undoRes.message).toContain("expired");
+    expect(undoRes.message).toContain("Re-apply");
+    expect(authoringHistory.getSnapshot().pending).toBe(false);
+    expect(authoringHistory.canUndo()).toBe(true);
   });
 });
