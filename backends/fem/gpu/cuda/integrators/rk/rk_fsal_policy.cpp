@@ -17,6 +17,7 @@
 #include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
 
 #include "context.hpp"
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -101,6 +102,7 @@ bool gpu_rk_rhs_allows_fsal_k0_reuse(const Context &ctx)
     if (ctx.thermal_brown.temperature > 0.0 ||
         ctx.oersted.has_stage_callback ||
         ctx.stage_transport.has_stage_callback ||
+        gpu_mechanics_is_active(ctx) ||
         gpu_rk_has_discontinuous_or_host_drive(ctx)) {
         return false;
     }
@@ -137,6 +139,7 @@ uint64_t gpu_rk_fsal_operator_signature(const Context &ctx) noexcept
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.anisotropy.uniaxial_enabled));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.anisotropy.cubic_enabled));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.magnetoelastic.enabled));
+    signature = mix_signature(signature, gpu_mechanics_config_signature(ctx));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.magnetoelastic.uniform_strain));
     signature = mix_signature(signature, ctx.magnetoelastic.strain_revision);
     signature = mix_double(signature, ctx.magnetoelastic.b1);

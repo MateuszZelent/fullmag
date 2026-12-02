@@ -20,6 +20,7 @@ import type {
   DomainMetaResource,
   FdmRegionMembershipResource,
   FieldVectorQuery,
+  FieldVectorResponseMetadata,
   FieldCatalogResource,
   FieldMetaResource,
   LiveStatusResource,
@@ -232,6 +233,7 @@ import {
   refreshViewport3DLiveFemDomainResources,
   retryViewport3DFieldDomainMismatch,
   safeViewport3DDomainGenerationId,
+  type Viewport3DFieldDomainIdentity,
 } from "../model/viewport3DFieldDomainCompatibility";
 import { buildFdmVectorSampledCellIndices, createFdmVectorOnlyBuildInput, resolveFdmVectorGlyphScaleForCellSize, resolveFdmVectorGlyphSamplingSpacingScale, useFdmCuboidBuildResult, useFdmCuboidBuildResults, type FdmCuboidInstanceModel } from "../layers/FdmCuboidLayer";
 import { buildFdmVectorSegments, type FdmCuboidAsyncBuildEntry } from "../layers/FdmCuboidLayer.model";
@@ -548,6 +550,100 @@ const EMPTY_FDM_MULTILAYER_AIRBOX_FIELD_REQUEST: Viewport3DFieldResourceRequest 
   query: { component: "full", scope_id: "airbox", scope_kind: "airbox" },
   requestId: "fdm-multilayer-airbox:idle",
 };
+const MECHANICAL_DISPLACEMENT_WARP_FIELD_REQUEST: Viewport3DFieldResourceRequest = {
+  consumers: ["viewport-3d:mechanical-warp"],
+  quantityId: "u",
+  query: { component: "full", scope_kind: "mechanical_domain" },
+  requestId: "mechanical-warp:u",
+};
+const MECHANICAL_DISPLACEMENT_WARP_FIELD_REQUEST_OPTIONS: Viewport3DFieldVectorRequestOptions =
+  Object.freeze({
+    notifyOnError: false,
+    retainCachedOnNotApplicable: false,
+  });
+
+/**
+ * Gate the mechanical displacement warp carrier (`u`) against the active
+ * discretization's current domain generation, mesh topology, and availability.
+ * Prevents stale cached `u` buffers (for example after remeshing in the same
+ * session or when `u` becomes unavailable) from deforming unrelated vertices.
+ */
+export function resolveViewport3DMechanicalDisplacementField({
+  discretization,
+  enabled,
+  fdmDomain,
+  femTopology,
+  fieldVector,
+  responseMetadata,
+  status,
+}: {
+  discretization: "fdm" | "fem" | null;
+  enabled: boolean;
+  fdmDomain: Viewport3DFieldDomainIdentity | null;
+  femTopology: Pick<
+    Viewport3DTopologyRenderModel,
+    "meshGenerationId" | "meshRevision" | "meshTopologyHash" | "nodeCount"
+  > | null;
+  fieldVector: DecodedFieldVector | null;
+  responseMetadata?: FieldVectorResponseMetadata | null;
+  status: ResourceStatus;
+}): DecodedFieldVector | null {
+  if (!enabled || !fieldVector) return null;
+  if (status !== "ready" && status !== "stale") return null;
+  if (
+    resolveCanonicalQuantityId(fieldVector.quantityId) !== "u" ||
+    fieldVector.nComp !== 3
+  ) {
+    return null;
+  }
+  const responseDomainGenerationId = resolveTrustedViewport3DResponseDomainGenerationId(
+    fieldVector,
+    responseMetadata,
+  );
+  if (discretization === "fdm") {
+    if (!fdmDomain) return null;
+    const compatibility = resolveViewport3DFieldDomainCompatibility({
+      domain: fdmDomain,
+      field: fieldVector,
+      responseDomainGenerationId,
+    });
+    return compatibility.status === "compatible" ? fieldVector : null;
+  }
+  if (discretization === "fem") {
+    if (!femTopology) return null;
+    const femDomain: Viewport3DFieldDomainIdentity = {
+      discretization: "fem",
+      domainGenerationId: femTopology.meshGenerationId,
+      meshTopologyHash: femTopology.meshTopologyHash,
+      meshTopologyRevision:
+        femTopology.meshRevision == null
+          ? null
+          : String(femTopology.meshRevision),
+      pointCount: femTopology.nodeCount,
+    };
+    const compatibility = resolveViewport3DFieldDomainCompatibility({
+      domain: femDomain,
+      field: fieldVector,
+      responseDomainGenerationId,
+    });
+    if (compatibility.status !== "compatible") return null;
+    if (
+      femDomain.meshTopologyHash !== null &&
+      fieldVector.meshTopologyHash == null
+    ) {
+      return null;
+    }
+    if (
+      fieldVector.nodeIndices == null &&
+      femDomain.pointCount > 0 &&
+      fieldVector.pointCount !== femDomain.pointCount
+    ) {
+      return null;
+    }
+    return fieldVector;
+  }
+  return null;
+}
 const FDM_AIRBOX_VOXEL_TOPOGRAPHY = {
   amplitudeCells: 0,
   component: "z" as const,
@@ -5246,6 +5342,16 @@ export function useViewport3DSceneModel({
         ),
       ),
   );
+  const mechanicalWarpDisplacementEnabled =
+    liveViewportResourcesEnabled &&
+    !savedSelectionActive &&
+    commandState.widgets.mechanicalWarpScale > 0 &&
+    Boolean(availableFieldQuantityIds?.has("u"));
+  const mechanicalWarpDisplacementField = useViewport3DFieldVectorRequest(
+    MECHANICAL_DISPLACEMENT_WARP_FIELD_REQUEST,
+    mechanicalWarpDisplacementEnabled,
+    MECHANICAL_DISPLACEMENT_WARP_FIELD_REQUEST_OPTIONS,
+  );
   const magneticPartFieldVectors = useViewport3DPartFieldVectors(
     magneticPartFieldQueries,
     liveViewportResourcesEnabled &&
@@ -8422,6 +8528,7 @@ export function useViewport3DSceneModel({
   const { refetch: refreshDomainManifest } = sharedDomainManifest;
   const { refetch: refreshDomainTopology } = topology;
   const { refetch: refreshMagneticPartFields } = magneticPartFieldVectors;
+  const { refetch: refreshMechanicalWarpField } = mechanicalWarpDisplacementField;
   const { refetch: refreshTargetQuantityFields } = targetQuantityFieldVectors;
   const { refetch: refreshAirboxFieldVectors } = airboxFieldVectors;
   const { refetch: refreshPrimaryField } = fieldVector;
@@ -8431,6 +8538,7 @@ export function useViewport3DSceneModel({
       domainManifest: refreshDomainManifest,
       domainMeta: refreshDomainMeta,
       magneticPartFields: refreshMagneticPartFields,
+      mechanicalWarpField: refreshMechanicalWarpField,
       targetQuantityFields: refreshTargetQuantityFields,
       topology: refreshDomainTopology,
     });
@@ -8440,6 +8548,7 @@ export function useViewport3DSceneModel({
     refreshDomainMeta,
     refreshDomainTopology,
     refreshMagneticPartFields,
+    refreshMechanicalWarpField,
     refreshTargetQuantityFields,
   ]);
   const fieldDomainIssue = useMemo<Viewport3DFieldDataIssue | null>(() => {
@@ -8495,6 +8604,30 @@ export function useViewport3DSceneModel({
     fieldDataIssue: fieldDataIssue ?? fieldDomainIssue,
     status,
   });
+
+  const mechanicalDisplacementField = useMemo(
+    () =>
+      resolveViewport3DMechanicalDisplacementField({
+        discretization: viewportDataDiscretization,
+        enabled: mechanicalWarpDisplacementEnabled,
+        fdmDomain: fdmLaneActive ? fdmFieldDomainIdentity : null,
+        femTopology: femLaneActive ? fieldCompatibleTopologyRenderModel : null,
+        fieldVector: mechanicalWarpDisplacementField.data,
+        responseMetadata: mechanicalWarpDisplacementField.responseMetadata,
+        status: mechanicalWarpDisplacementField.status,
+      }),
+    [
+      fdmFieldDomainIdentity,
+      fdmLaneActive,
+      femLaneActive,
+      fieldCompatibleTopologyRenderModel,
+      mechanicalWarpDisplacementEnabled,
+      mechanicalWarpDisplacementField.data,
+      mechanicalWarpDisplacementField.responseMetadata,
+      mechanicalWarpDisplacementField.status,
+      viewportDataDiscretization,
+    ],
+  );
 
   return {
     artifactInspectionDefinitions: !savedSelectionActive && scene.status === "ready" ? scene.data?.antenna_field_solve_stages ?? [] : [],
@@ -8636,6 +8769,7 @@ export function useViewport3DSceneModel({
     magnetizationTexturePreviews: savedSelectionActive
       ? new Map()
       : magnetizationTexturePreviews,
+    mechanicalDisplacementField,
     maxVectorGlyphs: clampViewport3DInteractiveVectorBudget(
       fdmSettings.vectorBudget,
       maxInteractiveVectorGlyphs,

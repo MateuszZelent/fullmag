@@ -11,6 +11,12 @@ pub mod shared;
 pub use demo::{run_reference_exchange_demo, ReferenceDemoReport};
 pub use oracle::constant_z_field_llg_from_positive_x;
 
+pub use cpu::elastodynamics::{
+    step_dp45_hermite_coupled, step_rk23_hermite_coupled, CoupledMechanicsTarget,
+    CoupledMultirateStepConfig, CoupledMultirateStepOutcome, FdmCpuElastodynamicsEngine,
+    MechanicalEnergySummary, MultilayerMagneticMapping, ReconstructedCellMechanics,
+    SingleGridMagneticMapping, StaggeredMechanicalState,
+};
 pub use cpu::fft::{
     compute_newell_kernel_spectra, compute_newell_kernel_spectra_thin_film_2d,
     compute_periodic_newell_kernel_spectra, try_compute_periodic_newell_kernel_spectra,

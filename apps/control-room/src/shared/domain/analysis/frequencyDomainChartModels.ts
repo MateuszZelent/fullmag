@@ -352,6 +352,7 @@ export interface FrequencyDomainChartPoint {
   breakBefore?: boolean;
   label?: string | null;
   linewidthHz?: number | null;
+  modeHybridizationIndex?: number | null;
   rowIndex: number;
   x: number;
   y: number;
@@ -384,6 +385,7 @@ export interface EigenSpectrumPoint {
    */
   modeFieldAvailable?: boolean;
   modeFieldResourceKey: string | null;
+  modeHybridizationIndex?: number | null;
   modeId: string | null;
   rawModeIndex: number;
   residualNorm: number | null;
@@ -402,6 +404,7 @@ export interface EigenSpectrumPayloadMode {
   modeFieldId: string | null;
   modeFieldAvailable?: boolean;
   modeFieldResourceKey: string | null;
+  modeHybridizationIndex?: number | null;
   modeId: string | null;
   rawModeIndex: number;
   residualNorm: number | null;
@@ -423,6 +426,7 @@ export interface EigenDispersionPoint {
   modeFieldId: string | null;
   modeFieldAvailable?: boolean;
   modeFieldResourceKey: string | null;
+  modeHybridizationIndex?: number | null;
   overlap: number | null;
   pathS: number;
   rawModeIndex: number;
@@ -443,6 +447,7 @@ export interface EigenBranchPoint {
   modeFieldId: string | null;
   modeFieldAvailable?: boolean;
   modeFieldResourceKey: string | null;
+  modeHybridizationIndex?: number | null;
   overlapPrev: number | null;
   pathS?: number | null;
   rawModeIndex: number;
@@ -1017,6 +1022,11 @@ export function readEigenSpectrumPayload(
     const residualRelativeL2 = nonnegativeFiniteNumber(
       item.residual_relative_l2 ?? item.residualRelativeL2,
     );
+    const modeHybridizationIndex = finiteNumber(
+      item.mode_hybridization_index ??
+        item.modeHybridizationIndex ??
+        item.chi_ph,
+    );
     return [{
       branchId: stringValue(item.branch_id ?? item.branchId),
       dampingRateHz: finiteModalScalar(item.damping_rate_hz ?? item.dampingRateHz),
@@ -1037,6 +1047,7 @@ export function readEigenSpectrumPayload(
       modeFieldId,
       modeFieldAvailable,
       modeFieldResourceKey: modeFieldAvailable ? rawModeFieldResourceKey : null,
+      ...(modeHybridizationIndex != null ? { modeHybridizationIndex } : {}),
       modeId,
       rawModeIndex,
       residualNorm: finiteNumber(item.residual_norm ?? item.relative_residual_norm),
@@ -1166,6 +1177,9 @@ function computeEigenSpectrumChartModel(
       modeFieldId: mode.modeFieldId,
       modeFieldAvailable: mode.modeFieldAvailable,
       modeFieldResourceKey: mode.modeFieldResourceKey,
+      ...(mode.modeHybridizationIndex !== undefined
+        ? { modeHybridizationIndex: mode.modeHybridizationIndex }
+        : {}),
       modeId: mode.modeId,
       rawModeIndex: mode.rawModeIndex,
       residualNorm: mode.residualNorm,
@@ -1324,6 +1338,9 @@ function computeEigenDispersionChartModel(
             : {}),
           ...(point.sampleLabel ? { label: point.sampleLabel } : {}),
           ...(point.linewidthHz != null ? { linewidthHz: point.linewidthHz } : {}),
+          ...(point.modeHybridizationIndex != null
+            ? { modeHybridizationIndex: point.modeHybridizationIndex }
+            : {}),
           rowIndex,
           x: point.pathS,
           y: point.frequencyHz / frequencyScale.divisor,
@@ -1648,6 +1665,12 @@ function computeEigenBranchesModel(
       const pathS = finiteNumber(
         point?.path_s_rad_per_m ?? point?.pathS ?? point?.path_s,
       ) ?? dispersionPoint?.pathS;
+      const modeHybridizationIndex =
+        finiteNumber(
+          point?.mode_hybridization_index ??
+            point?.modeHybridizationIndex ??
+            point?.chi_ph,
+        ) ?? dispersionPoint?.modeHybridizationIndex;
       points.push({
         frequencyImagHz: finiteNumber(
           point?.frequency_imag_hz ?? point?.frequencyImagHz,
@@ -1657,6 +1680,7 @@ function computeEigenBranchesModel(
         modeFieldId,
         modeFieldAvailable,
         modeFieldResourceKey: modeFieldAvailable ? rawModeFieldResourceKey : null,
+        ...(modeHybridizationIndex != null ? { modeHybridizationIndex } : {}),
         overlapPrev: finiteNumber(point?.overlap_prev ?? point?.overlapPrev),
         ...(pathS != null ? { pathS } : {}),
         rawModeIndex,
@@ -2382,21 +2406,42 @@ function applyBranchIdentityFromBranches(
   branches: readonly EigenBranch[],
 ): EigenDispersionPoint[] {
   if (branches.length === 0) return [...points];
-  const branchIdByPoint = new Map<string, string>();
+  const branchInfoByPoint = new Map<
+    string,
+    { branchId: string; modeHybridizationIndex?: number | null }
+  >();
   for (const branch of branches) {
     for (const point of branch.points) {
-      branchIdByPoint.set(
+      branchInfoByPoint.set(
         dispersionPointIdentityKey(point.sampleIndex, point.rawModeIndex),
-        branch.branchId,
+        {
+          branchId: branch.branchId,
+          ...(point.modeHybridizationIndex != null
+            ? { modeHybridizationIndex: point.modeHybridizationIndex }
+            : {}),
+        },
       );
     }
   }
   return points.map((point) => {
-    if (point.branchId) return point;
-    const branchId = branchIdByPoint.get(
+    const info = branchInfoByPoint.get(
       dispersionPointIdentityKey(point.sampleIndex, point.rawModeIndex),
     );
-    return branchId ? { ...point, branchId } : point;
+    if (!info) return point;
+    const branchId = point.branchId ?? info.branchId;
+    const modeHybridizationIndex =
+      point.modeHybridizationIndex ?? info.modeHybridizationIndex;
+    if (
+      branchId === point.branchId &&
+      modeHybridizationIndex === point.modeHybridizationIndex
+    ) {
+      return point;
+    }
+    return {
+      ...point,
+      branchId,
+      ...(modeHybridizationIndex != null ? { modeHybridizationIndex } : {}),
+    };
   });
 }
 
@@ -2483,6 +2528,9 @@ function parseDispersionCsvUncached(csv: string): {
     const kx = finiteCsvNumber(row.kx_rad_per_m);
     const ky = finiteCsvNumber(row.ky_rad_per_m);
     const kz = finiteCsvNumber(row.kz_rad_per_m);
+    const modeHybridizationIndex = finiteCsvNumber(
+      row.mode_hybridization_index ?? row.modeHybridizationIndex ?? row.chi_ph,
+    );
     points.push({
       ...(sampleId ? { sampleId } : {}),
       ...(modeId ? { modeId } : {}),
@@ -2500,6 +2548,7 @@ function parseDispersionCsvUncached(csv: string): {
       modeFieldId,
       modeFieldAvailable,
       modeFieldResourceKey: modeFieldAvailable ? rawModeFieldResourceKey : null,
+      ...(modeHybridizationIndex != null ? { modeHybridizationIndex } : {}),
       overlap: finiteCsvNumber(row.overlap_score ?? row.overlapScore ?? row.overlap),
       pathS,
       rawModeIndex,

@@ -23,6 +23,8 @@ export interface Viewport3DAppearancePreferences {
   aoRadius: number;
   exportBackground: Viewport3DExportBackground;
   exportAnnotations: boolean;
+  exportOrientationWidgets: boolean;
+  exportAlignToAxis: boolean;
 }
 
 export type Viewport3DAppearanceSection =
@@ -51,6 +53,8 @@ export const DEFAULT_VIEWPORT_3D_APPEARANCE_PREFERENCES = Object.freeze({
   aoRadius: 0.02,
   exportBackground: "view",
   exportAnnotations: true,
+  exportOrientationWidgets: false,
+  exportAlignToAxis: false,
 } satisfies Viewport3DAppearancePreferences);
 
 export interface Viewport3DEffectDiagnostic {
@@ -162,6 +166,8 @@ export function normalizeViewport3DAppearancePreferences(
     aoRadius: numericValue(record.aoRadius, APPEARANCE_NUMERIC_BOUNDS.aoRadius, defaults.aoRadius),
     exportBackground: enumValue(record.exportBackground, APPEARANCE_ENUMS.exportBackground, defaults.exportBackground),
     exportAnnotations: booleanValue(record.exportAnnotations, defaults.exportAnnotations),
+    exportOrientationWidgets: booleanValue(record.exportOrientationWidgets, defaults.exportOrientationWidgets),
+    exportAlignToAxis: booleanValue(record.exportAlignToAxis, defaults.exportAlignToAxis),
   };
 }
 
@@ -191,6 +197,8 @@ export function applyViewport3DAppearancePatch(
   if (isFiniteNumber(record.aoRadius)) next.aoRadius = clamp(record.aoRadius, APPEARANCE_NUMERIC_BOUNDS.aoRadius);
   if (isEnumValue(record.exportBackground, APPEARANCE_ENUMS.exportBackground)) next.exportBackground = record.exportBackground;
   if (typeof record.exportAnnotations === "boolean") next.exportAnnotations = record.exportAnnotations;
+  if (typeof record.exportOrientationWidgets === "boolean") next.exportOrientationWidgets = record.exportOrientationWidgets;
+  if (typeof record.exportAlignToAxis === "boolean") next.exportAlignToAxis = record.exportAlignToAxis;
 
   return next;
 }

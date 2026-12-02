@@ -675,6 +675,9 @@ jobs:
           cargo test -p fullmag-runtime-control --lib worker_inbox::tests
           cargo test -p fullmag-api --bin fullmag-runtime-service orphan_teardown_
           python3 -B scripts/ci/run_exact_cargo_test.py -p fullmag-runtime-control --lib claim::host_binding_tests::fresh_v2_host_claim_receives_the_canonical_runtime_generation_binding -- --exact
+          python3 -B scripts/test_cuda_wait_mode_provenance_source.py
+          cargo test --locked -p fullmag-runner --lib cuda_wait_mode_provenance_tests -- --nocapture
+          cargo test --locked -p fullmag-runner --lib fdm_gpu_execution_receipt_contract_tests -- --nocapture
           cargo test -p fullmag-runner --lib fem_gpu_execution_receipt_contract_tests
           cargo test -p fullmag-session --lib host_resource_ledger
           cargo test -p fullmag-runtime-control --lib compute_node_probe

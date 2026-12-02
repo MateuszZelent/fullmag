@@ -162,6 +162,10 @@ def _resolve_gmsh_thread_count(requested_threads: int | None = None) -> int:
                     return parsed
             except ValueError:
                 pass
+    if os.environ.get("FULLMAG_MPI_BATCH") == "1" or int(os.environ.get("OMPI_COMM_WORLD_SIZE", "1") or "1") > 1:
+        # Force single-threaded deterministic Gmsh meshing across MPI ranks so every
+        # rank authors bit-for-bit identical node/element counts before distributed solves.
+        return 1
     if requested_threads is not None and requested_threads >= 1:
         return requested_threads
     cpu_total = os.cpu_count() or 1

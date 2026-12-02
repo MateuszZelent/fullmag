@@ -1,6 +1,7 @@
 import { createElement } from "react";
 
 import type {
+  JsonObject,
   ObjectInteractionResource,
   PhysicsGraphModuleResource,
   SceneResource,
@@ -21,6 +22,7 @@ import {
   activeObjectScopedDmiKind,
   asJsonRecord,
   findObjectPhysicsStackEntry,
+  findSceneMechanicsModule,
   formatGraphAppliesTo,
   formatGraphCapability,
   isRestFetchableInteractionKind,
@@ -31,6 +33,11 @@ import {
   type GraphModuleProvenanceSummary,
   type PhysicsModuleDraft,
 } from "./physicsShared";
+import {
+  DEFAULT_VISCOSITY_VOIGT_21_PA_S,
+  DEFAULT_VOIGT_21_UPPER_TRIANGLE_PA,
+  validateStiffnessTensorSpd,
+} from "./ElasticityModuleCard";
 
 export const effectiveFieldMath = createElement(
   "math",
@@ -92,6 +99,7 @@ export function hydratePhysicsModuleBaseline(input: {
   physicsGraphStatus: string;
   physicsModuleId: string | undefined;
   rawKind: string;
+  scene?: SceneResource | null;
   sceneObj: SceneObject | undefined;
   sceneStudy: unknown;
   scopeKind: "global" | "object";
@@ -109,6 +117,7 @@ export function hydratePhysicsModuleBaseline(input: {
     physicsGraphStatus,
     physicsModuleId,
     rawKind,
+    scene,
     sceneObj,
     sceneStudy,
     scopeKind,
@@ -120,6 +129,11 @@ export function hydratePhysicsModuleBaseline(input: {
   const matched = moduleKind
     ? findObjectPhysicsStackEntry(sceneObj, moduleKind)
     : null;
+  const sceneMechanicsFallback =
+    scopeKind === "object" &&
+    (moduleKind === "elasticity" || moduleKind === "magnetoelastic")
+      ? findSceneMechanicsModule(scene, objectId ?? sceneObj?.id, moduleKind)
+      : null;
   const fetchedResource =
     scopeKind === "object" &&
     isRestFetchableInteractionKind(moduleKind) &&
@@ -127,8 +141,14 @@ export function hydratePhysicsModuleBaseline(input: {
     objectInteractionData
       ? objectInteractionData
       : null;
-  const params =
-    asJsonRecord(fetchedResource?.params ?? matched?.params ?? matched) ?? {};
+  const rawParamsSource =
+    asJsonRecord(
+      fetchedResource?.params ??
+        matched?.params ??
+        matched ??
+        sceneMechanicsFallback,
+    ) ?? null;
+  const params = rawParamsSource ?? {};
 
   const readV3 = (
     v: unknown,
@@ -221,6 +241,9 @@ export function hydratePhysicsModuleBaseline(input: {
   } else if (matched) {
     present = true;
     enabled = matched.enabled !== false;
+  } else if (sceneMechanicsFallback) {
+    present = true;
+    enabled = true;
   } else if (moduleKind === "exchange" || moduleKind === "demag") {
     present = true;
     enabled = physicsActivation !== "inactive";
@@ -259,6 +282,52 @@ export function hydratePhysicsModuleBaseline(input: {
       !selectedGraphModule,
   );
 
+  const stiffnessRec = asJsonRecord(params.stiffness);
+  const dampingRec = asJsonRecord(params.damping);
+  const lawRec = asJsonRecord(params.law);
+  const elasticSymmetryRaw =
+    typeof stiffnessRec?.symmetry === "string" ? stiffnessRec.symmetry : "cubic";
+  const elasticSymmetry = (
+    elasticSymmetryRaw === "isotropic" ||
+    elasticSymmetryRaw === "cubic" ||
+    elasticSymmetryRaw === "hexagonal" ||
+    elasticSymmetryRaw === "trigonal_3m" ||
+    elasticSymmetryRaw === "tetragonal_4mmm" ||
+    elasticSymmetryRaw === "orthorhombic" ||
+    elasticSymmetryRaw === "anisotropic_voigt_21"
+      ? elasticSymmetryRaw
+      : "cubic"
+  );
+  const dampingKindRaw =
+    typeof dampingRec?.kind === "string" ? dampingRec.kind : "none";
+  const elasticDampingKind = (
+    dampingKindRaw === "none" ||
+    dampingKindRaw === "mass_proportional" ||
+    dampingKindRaw === "kelvin_voigt" ||
+    dampingKindRaw === "rayleigh" ||
+    dampingKindRaw === "combined"
+      ? dampingKindRaw
+      : "none"
+  );
+  const lawKindRaw = typeof lawRec?.kind === "string" ? lawRec.kind : "cubic";
+  const melLawKind =
+    lawKindRaw === "isotropic" || lawKindRaw === "hexagonal" ? lawKindRaw : "cubic";
+
+  const readNumber21 = (
+    v: unknown,
+    fallback: readonly number[],
+  ): readonly number[] => {
+    if (!Array.isArray(v) || v.length !== 21) return [...fallback];
+    const parsed = v.map((entry) => Number(entry));
+    return parsed.every((n) => Number.isFinite(n)) ? parsed : [...fallback];
+  };
+  const readFinite = (v: unknown, fallback: number): number =>
+    typeof v === "number" && Number.isFinite(v) ? v : fallback;
+
+  const clonedRawParams: JsonObject | null = rawParamsSource
+    ? (JSON.parse(JSON.stringify(rawParamsSource)) as JsonObject)
+    : null;
+
   return {
     moduleId: physicsModuleId ?? rawKind,
     rawKind,
@@ -295,11 +364,45 @@ export function hydratePhysicsModuleBaseline(input: {
         : typeof props.Dbulk === "number"
           ? props.Dbulk
           : 1.0e-3,
-    b1: typeof params.b1 === "number" ? params.b1 : -12.5e6,
-    b2: typeof params.b2 === "number" ? params.b2 : -4.3e6,
-    c11: typeof params.c11 === "number" ? params.c11 : 210e9,
-    c12: typeof params.c12 === "number" ? params.c12 : 130e9,
-    c44: typeof params.c44 === "number" ? params.c44 : 80e9,
+    b1: readFinite(lawRec?.b1 ?? lawRec?.b1_pa ?? params.b1, 3.48e5),
+    b2: readFinite(lawRec?.b2 ?? lawRec?.b2_pa ?? params.b2, 6.96e5),
+    melB3Pa: readFinite(lawRec?.b3_pa ?? params.b3_pa, 0),
+    melB4Pa: readFinite(lawRec?.b4_pa ?? params.b4_pa, 0),
+    melLawKind,
+    melLambdaS: readFinite(lawRec?.lambda_s ?? params.lambda_s, 20e-6),
+    melIncludeLatticeRotation: params.include_lattice_rotation !== false,
+    melAnisotropyReference:
+      params.anisotropy_reference === "clamped" ? "clamped" : "stress_free",
+    rawMagnetoelasticParams:
+      moduleKind === "magnetoelastic" ? clonedRawParams : null,
+    elasticSymmetry,
+    elasticDensityKgM3: readFinite(params.density_kg_m3, 5170),
+    elasticLambdaPa: readFinite(stiffnessRec?.lambda_pa, 107.7e9),
+    elasticMuPa: readFinite(stiffnessRec?.mu_pa, 76.4e9),
+    elasticDampingKind,
+    elasticRayleighAlphaPerS: readFinite(dampingRec?.alpha_r_per_s, 0),
+    elasticRayleighBetaS: readFinite(dampingRec?.beta_r_s, 0),
+    elasticMassProportionalEtaPerS: readFinite(dampingRec?.eta_m_per_s, 0),
+    elasticKelvinVoigtViscosityPaS: readNumber21(
+      dampingRec?.viscosity_voigt_pa_s,
+      DEFAULT_VISCOSITY_VOIGT_21_PA_S,
+    ),
+    elasticThermalBathEnabled: params.thermal_bath_enabled === true,
+    rawElasticityParams: moduleKind === "elasticity" ? clonedRawParams : null,
+    c11: readFinite(stiffnessRec?.c11_pa ?? params.c11, 269e9),
+    c12: readFinite(stiffnessRec?.c12_pa ?? params.c12, 107.7e9),
+    c13: readFinite(stiffnessRec?.c13_pa, 107.7e9),
+    c14: readFinite(stiffnessRec?.c14_pa, 0),
+    c22: readFinite(stiffnessRec?.c22_pa, 269e9),
+    c23: readFinite(stiffnessRec?.c23_pa, 107.7e9),
+    c33: readFinite(stiffnessRec?.c33_pa, 269e9),
+    c44: readFinite(stiffnessRec?.c44_pa ?? params.c44, 76.4e9),
+    c55: readFinite(stiffnessRec?.c55_pa, 76.4e9),
+    c66: readFinite(stiffnessRec?.c66_pa, 76.4e9),
+    elasticUpperTrianglePa: readNumber21(
+      stiffnessRec?.upper_triangle_pa,
+      DEFAULT_VOIGT_21_UPPER_TRIANGLE_PA,
+    ),
     voigtExx: strain6
       ? strain6[0]
       : typeof params.exx === "number"
@@ -364,15 +467,52 @@ export function evaluatePhysicsModuleConflictOrLaneError(
   if (interactionDiscretization === "unknown") {
     return "Physics interaction lane is unresolved; resolve FDM or FEM before editing.";
   }
-  if (d.moduleKind === "magnetoelastic") {
+  if (d.moduleKind === "magnetoelastic" || d.moduleKind === "elasticity") {
     const avail = interactionAvailabilityForDiscretization(
-      "magnetoelastic",
+      d.moduleKind,
       interactionDiscretization,
     );
-    return (
-      avail.reason ??
-      "Magnetoelastic coupling is backend-supported in FEM prescribed-strain plans, but browser strain-resource authoring is deferred."
-    );
+    if (avail.status !== "supported") {
+      return (
+        avail.reason ??
+        `${d.moduleKind} is unavailable in the current discretization lane.`
+      );
+    }
+  }
+  if (d.moduleKind === "elasticity" && d.present && d.enabled) {
+    if (!(d.elasticDensityKgM3 > 0)) {
+      return "Mass density ρ must be strictly positive.";
+    }
+    const spdError = validateStiffnessTensorSpd({
+      symmetry: d.elasticSymmetry,
+      lambdaPa: d.elasticLambdaPa,
+      muPa: d.elasticMuPa,
+      c11: d.c11,
+      c12: d.c12,
+      c13: d.c13,
+      c14: d.c14,
+      c22: d.c22,
+      c23: d.c23,
+      c33: d.c33,
+      c44: d.c44,
+      c55: d.c55,
+      c66: d.c66,
+      upperTrianglePa: d.elasticUpperTrianglePa,
+    });
+    if (spdError) return spdError;
+    if (
+      d.elasticDampingKind === "rayleigh" &&
+      (d.elasticRayleighAlphaPerS < 0 || d.elasticRayleighBetaS < 0)
+    ) {
+      return "Rayleigh damping coefficients α_R and β_R must be non-negative.";
+    }
+    if (
+      (d.elasticDampingKind === "mass_proportional" ||
+        d.elasticDampingKind === "combined") &&
+      d.elasticMassProportionalEtaPerS < 0
+    ) {
+      return "Mass-proportional damping η_m must be non-negative.";
+    }
   }
   const opId = activeLaneOperationIdForModule(d.moduleKind);
   if (opId && activeLane) {

@@ -1,0 +1,1580 @@
+#ifndef FULLMAG_FDM_GPU_CUDA_ELASTODYNAMICS_HPP
+#define FULLMAG_FDM_GPU_CUDA_ELASTODYNAMICS_HPP
+
+/*
+ * elastodynamics_gpu.hpp — Native CUDA FDM GPU Elastodynamics Engine (`fdm_gpu_cuda`).
+ *
+ * Implements the race-free 3.5D ping-pong Virieux staggered-grid elastodynamics
+ * architecture from:
+ *   - 03-implementacja-numeryczna-fdm-i-optymalizacja-gpu-cpu.md (§§1–4)
+ *   - docs/physics/0710-fdm-magnetoelastic-small-strain.md
+ *   - Reference Rust oracle: crates/fullmag-engine/src/fdm/cpu/elastodynamics/
+ *
+ * Key invariants enforced across all 9 modules:
+ *   1. All device workspace allocations occur strictly during setup inside
+ *      `fullmag_fdm_context_bind_elastodynamics_v1` / `_ext_v1` via
+ *      `context_gpu_workspace_cuda_malloc`, so `step_device_allocation_count == 0`.
+ *   2. Every CUDA host<->device transfer uses ONLY `fullmag_fdm_receipt_cuda_memcpy`
+ *      or `fullmag_fdm_receipt_cuda_memcpy_async` (transfer manifest clean).
+ *   3. Zero hot-loop full-vector D2H transfers (`hot_loop_full_vector_d2h_bytes == 0`).
+ *   4. Operator residency bits 19..22 are set in required/device/executed masks.
+ *   5. Guard-band padded displacement/velocity layout:
+ *        pad_x = E_128 (16 for FP64, 32 for FP32),
+ *        pitch_y = ny + 3, nz_alloc = nz + 3.
+ *   6. Exact discrete parity (< 1e-11 in FP64) with Task 7 `fdm_cpu_reference`.
+ */
+
+#include "../../../include/context.hpp"
+
+#include <cuda_runtime.h>
+#include <cufft.h>
+#if defined(FULLMAG_FDM_CUDSS_ENABLED) && FULLMAG_FDM_CUDSS_ENABLED
+#include <cudss.h>
+#else
+using cudssHandle_t = void *;
+using cudssConfig_t = void *;
+using cudssData_t = void *;
+using cudssMatrix_t = void *;
+#endif
+
+#include <cstdint>
+#include <vector>
+
+namespace fullmag {
+namespace fdm {
+namespace elastodynamics {
+
+/* ── Physical constants ── */
+static constexpr double kMu0 = 1.25663706212e-6;
+static constexpr double kPi = 3.14159265358979323846;
+static constexpr double kBoltzmann = 1.380649e-23;
+
+/* Internal aliases mapped cleanly onto the frozen fullmag_fdm.h ABI v1 enums */
+static constexpr uint32_t FULLMAG_FDM_MECH_MODE_PRESCRIBED_STRAIN = FULLMAG_FDM_MECH_MODE_PRESCRIBED;
+static constexpr uint32_t FULLMAG_FDM_MECH_MODE_ELASTODYNAMIC     = FULLMAG_FDM_MECH_MODE_VERLET_SUBCYC;
+static constexpr uint32_t FULLMAG_FDM_MECH_SCHEME_VERLET          = FULLMAG_FDM_MECH_MODE_VERLET_SUBCYC;
+static constexpr uint32_t FULLMAG_FDM_MECH_SCHEME_IMEX_Z          = FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI;
+static constexpr uint32_t FULLMAG_FDM_MECH_SCHEME_IMPLICIT_HHT    = FULLMAG_FDM_MECH_MODE_IMPLICIT_HHT;
+static constexpr uint32_t FULLMAG_FDM_MECH_SOLVER_AUTO            = FULLMAG_FDM_LINEAR_SOLVER_AUTO;
+static constexpr uint32_t FULLMAG_FDM_MECH_SOLVER_DIRECT          = FULLMAG_FDM_LINEAR_SOLVER_DIRECT_CUDSS_MKL;
+static constexpr uint32_t FULLMAG_FDM_MECH_SOLVER_SPECTRAL_Z_THOMAS_PCG = FULLMAG_FDM_LINEAR_SOLVER_SPECTRAL_Z_PCG;
+static constexpr uint32_t FULLMAG_FDM_MECH_SOLVER_GEOMETRIC_MG    = FULLMAG_FDM_LINEAR_SOLVER_GEOMETRIC_MG;
+static constexpr uint32_t FULLMAG_FDM_MECH_SOLVER_ITERATIVE       = 4u;
+static constexpr uint32_t FULLMAG_FDM_MECH_BC_ROLLER_SYMMETRY     = FULLMAG_FDM_MECH_BC_ROLLER_SYM;
+static constexpr uint32_t FULLMAG_FDM_MECH_BC_PRESCRIBED_TRACTION = FULLMAG_FDM_MECH_BC_TRACTION_DRIVE;
+static constexpr uint32_t FULLMAG_FDM_MECH_BC_LYSMER_KUHLEMEYER   = 7u;
+static constexpr uint32_t FULLMAG_FDM_MECH_BC_PRESCRIBED_DISP     = 8u;
+
+inline void fullmag_fdm_mark_device_operator(Context &ctx, uint64_t operator_mask) {
+    fullmag_fdm_note_operator_device_execution(ctx, operator_mask);
+}
+
+/* ── Guard-band alignment constants (128-byte cache-line aligned) ── */
+static constexpr uint32_t kGuardAlignFp64 = 16u; /* 16 * 8 B = 128 B */
+static constexpr uint32_t kGuardAlignFp32 = 32u; /* 32 * 4 B = 128 B */
+
+/* ── Edge families (match Task 7 EdgeFamily: 0=Yz, 1=Xz, 2=Xy) ── */
+enum EdgeFamilyId : uint8_t {
+    kEdgeYz = 0, /* shear Voigt index 3 (eps_yz), axes p=1 (y), q=2 (z) */
+    kEdgeXz = 1, /* shear Voigt index 4 (eps_xz), axes p=0 (x), q=2 (z) */
+    kEdgeXy = 2, /* shear Voigt index 5 (eps_xy), axes p=0 (x), q=1 (y) */
+};
+
+/* ── Edge closure kinds (1-to-1 match with Task 7 EdgeClosureKind) ── */
+enum EdgeClosureKindId : uint8_t {
+    kEdgeAir = 0,
+    kEdgeInterior = 1,
+    kEdgeDirichletQ = 2,
+    kEdgeDirichletP = 3,
+    kEdgeCornerBothDirichlet = 4,
+    kEdgeGhostQ = 5,
+    kEdgeGhostP = 6,
+    kEdgeCornerBothFree = 7,
+};
+
+/* ── Magnetostriction law kinds (1-to-1 match with Task 7 MagnetostrictionLawIR) ── */
+enum MelLawKindId : uint8_t {
+    kMelNone = 0,
+    kMelCubic = 1,
+    kMelIsotropic = 2,
+    kMelHexagonal = 3,
+};
+
+/* ── Extended cell-reconstructed mechanical field IDs for snapshot readback ── */
+enum MechFieldSnapshotId : uint32_t {
+    kMechFieldU = 0,          /* 3 components (m) */
+    kMechFieldUDot = 1,       /* 3 components (m/s) */
+    kMechFieldEps = 2,        /* 6 components tensor shear [xx,yy,zz,yz,xz,xy] */
+    kMechFieldSigma = 3,      /* 6 components symmetric Cauchy stress [Pa] */
+    kMechFieldEdenEl = 4,     /* 1 component elastic energy density [J/m^3] */
+    kMechFieldEdenMel = 5,    /* 1 component magnetoelastic energy density [J/m^3] */
+    kMechFieldEdenKinEl = 6,  /* 1 component kinetic energy density [J/m^3] */
+    kMechFieldOmegaRot = 7,   /* 3 components [omega_yz, omega_xz, omega_xy] */
+    kMechFieldSigmaRot = 8,   /* 3 components [sigma_rot_yz, sigma_rot_xz, sigma_rot_xy] */
+    kMechFieldHMel = 9,       /* 3 components on magnetic grid (single-grid or concatenated multilayer) [A/m] */
+};
+
+/* ── Device material table entry (1-based indexed; 0 = air/void) ── */
+struct DeviceElasticMaterial {
+    double c_voigt[6][6];
+    double delta_c_anis[6][6];
+    double eta_voigt[6][6];
+    double delta_eta_anis[6][6];
+    double crystal_rot[3][3];
+    double bond_m_sigma[6][6];
+    /* PlaneStress2D 3x3 Schur condensation: C_2d = C_in - C_io * C_oo^-1 * C_oi */
+    double ps2d_c_oo_inv[3][3];
+    double ps2d_c_in_eff[3][3];
+    double ps2d_eta_in_eff[3][3];
+    double ps2d_c_io[3][3];
+    double rho;
+    double alpha_m;
+    double beta_k;
+    double b1;
+    double b2;
+    double b3;
+    double b4;
+    double iso_b_pa;
+    double ms;
+    double v_max;
+    double theta_c_plan;
+    double alpha_z;
+    double alpha_kv_z;
+    double delta_kc1_ms;
+    double ku1;
+    double ku2;
+    double u_axis[3];
+    double kc1;
+    double kc2;
+    double kc3;
+    double c1[3];
+    double c2[3];
+    double c3[3];
+    uint32_t material_id;
+    uint8_t mel_law_kind;
+    uint8_t has_kv;
+    uint8_t has_aniso_kv;
+    uint8_t is_magnetic;
+    uint8_t include_rotation;
+    uint8_t anisotropy_reference_stress_free;
+    uint8_t has_uniaxial;
+    uint8_t has_cubic;
+    uint8_t thermal_bath;
+    uint8_t has_aniso_coupling; /* non-zero off-block C_{ij} */
+    uint8_t pad0[2];
+};
+
+/* ── Staggered face metadata (active face arrays indexed by ix, iy, iz) ── */
+struct DeviceFaceInfo {
+    int32_t c_minus;        /* -1 if outside/air */
+    int32_t c_plus;         /* -1 if outside/air */
+    int32_t dof_idx;        /* -1 if inactive or Dirichlet */
+    int32_t comp_id;        /* connected-component id for RBM nullspace (-1 if clamped) */
+    double mass;
+    double control_volume;
+    double rayleigh_damping;
+    double abl_damping;
+    double impedance_normal;
+    double dirichlet_value;
+    double static_force_n;  /* static surface traction + body force [N] */
+    uint8_t active;
+    uint8_t is_dirichlet;
+    int8_t outward_sign;    /* -1 on minus boundary, +1 on plus boundary, 0 interior */
+    uint8_t pad0;
+};
+
+/* ── Staggered edge metadata (3 families: Yz=0, Xz=1, Xy=2) ── */
+struct DeviceEdgeInfo {
+    int32_t cells[4];            /* incident active mechanical cells (up to 4) */
+    int32_t opp_corner_cells[4]; /* inverse adjoint links for Theorem 1.1 corner rotation transpose */
+    int32_t f_p_m;               /* compact face index of u_p on q- side (-1 if missing) */
+    int32_t f_p_p;               /* compact face index of u_p on q+ side (-1 if missing) */
+    int32_t f_q_m;               /* compact face index of u_q on p- side (-1 if missing) */
+    int32_t f_q_p;               /* compact face index of u_q on p+ side (-1 if missing) */
+    int32_t ghost_idx;           /* index in ghost_edges [0..n_ghost), -1 if not ghost */
+    int32_t opp_edge_idx;        /* opposite interior edge index for CornerBothFree (-1 if none) */
+    double volume;               /* edge control volume (n_mech / 4) * vc */
+    double c_eff;                /* harmonic shear modulus */
+    double eta_eff;              /* harmonic shear viscosity */
+    double u_dirichlet_p;
+    double u_dirichlet_q;
+    double static_t_p_on_q;      /* static tangential traction on q-face [Pa] */
+    double static_t_q_on_p;      /* static tangential traction on p-face [Pa] */
+    double impedance_p;          /* Lysmer-Kuhlemeyer tangential impedance on q-face */
+    double impedance_q;          /* Lysmer-Kuhlemeyer tangential impedance on p-face */
+    uint8_t family;              /* 0=Yz, 1=Xz, 2=Xy */
+    uint8_t kind;                /* EdgeClosureKindId */
+    uint8_t n_mech;              /* number of active incident cells (0..4) */
+    uint8_t opp_corner_count;    /* number of CornerBothFree edges copying this edge's rotation */
+    int8_t sign_q;               /* +1 if free on q+, -1 if free on q-, 0 otherwise */
+    int8_t sign_p;               /* +1 if free on p+, -1 if free on p-, 0 otherwise */
+    uint8_t pad0[2];
+};
+
+/* ── Compact ghost edge entry (only O(N^{2/3}) boundary edges!) ── */
+struct DeviceGhostEdgeRef {
+    uint8_t family;
+    uint8_t pad0;
+    uint16_t pad1;
+    int32_t edge_idx;
+    int32_t primary_cell;
+    int32_t primary_mat;
+    double static_t_p_on_q;  /* static tangential traction on q-face [Pa] */
+    double static_t_q_on_p;  /* static tangential traction on p-face [Pa] */
+};
+
+/* ── Guard-band padded displacement/velocity vector triple ── */
+struct PaddedFaceFieldFp64 {
+    double *x = nullptr; /* size = nz_alloc * pitch_y * pitch_x_fx */
+    double *y = nullptr; /* size = nz_alloc * pitch_y_fy * pitch_x */
+    double *z = nullptr; /* size = nz_alloc_fz * pitch_y * pitch_x */
+};
+
+struct PaddedFaceFieldFp32 {
+    float *x = nullptr;
+    float *y = nullptr;
+    float *z = nullptr;
+};
+
+/* ── Device Multilayer Overlap Push/Pull Maps (exact partial-fill volume weights) ── */
+struct DeviceOverlapEntry {
+    uint32_t layer_idx;
+    uint32_t src_idx;
+    double weight;
+};
+
+struct DeviceMultilayerPushMap {
+    /* For each mech_cell c in [0, n_cells): entries[offsets[c]..offsets[c+1]) */
+    uint32_t *offsets = nullptr;
+    DeviceOverlapEntry *entries = nullptr;
+    double *total_weight = nullptr; /* per mech_cell total magnetic overlap fraction */
+    uint64_t entry_count = 0;
+    bool active = false;
+};
+
+struct DeviceMultilayerPullMap {
+    /* For each layer L, for each mag_cell i: entries[offsets[i]..offsets[i+1]) */
+    std::vector<uint32_t *> layer_offsets;
+    std::vector<DeviceOverlapEntry *> layer_entries;
+    std::vector<uint64_t> layer_entry_counts;
+    std::vector<uint64_t> layer_cell_counts;
+    bool active = false;
+};
+
+/* ── ADE-CFS-PML axis parameters & sparse device state ── */
+struct DevicePmlAxis {
+    uint8_t active_minus;
+    uint8_t active_plus;
+    uint16_t pad0;
+    uint32_t pad1;
+    double width_m;
+    double d_max;
+    double kappa_max;
+    double alpha_max;
+    double poly_order;
+    double axis_min_m;
+    double axis_max_m;
+};
+
+struct DeviceAdeCfsPmlState {
+    bool enabled = false;
+    DevicePmlAxis axes[3]{};
+    double *psi_cell_eps = nullptr;    /* 3 * n_cells */
+    double *psi_edge_gamma[3]{};       /* 2 * n_edges[fam] */
+    double *psi_face_x = nullptr;      /* 3 * n_fx */
+    double *psi_face_y = nullptr;      /* 3 * n_fy */
+    double *psi_face_z = nullptr;      /* 3 * n_fz */
+    /* Rollback & predictor copies */
+    double *psi_cell_eps_pre = nullptr;
+    double *psi_edge_gamma_pre[3]{};
+    double *psi_face_x_pre = nullptr;
+    double *psi_face_y_pre = nullptr;
+    double *psi_face_z_pre = nullptr;
+    double *psi_cell_eps_pred = nullptr;
+    double *psi_edge_gamma_pred[3]{};
+    double *psi_face_x_pred = nullptr;
+    double *psi_face_y_pred = nullptr;
+    double *psi_face_z_pred = nullptr;
+};
+
+/* ── Compiled Acoustic Drives on Device ── */
+struct DeviceDriveFaceEntry {
+    uint8_t axis;
+    uint8_t pad0;
+    uint16_t pad1;
+    uint32_t drive_idx;
+    uint32_t face_idx;
+    uint32_t pad2;
+    double re_force_n;
+    double im_force_n;
+};
+
+struct DeviceDriveGhostEntry {
+    uint32_t drive_idx;
+    uint32_t ghost_idx;
+    double re_tp;
+    double im_tp;
+    double re_tq;
+    double im_tq;
+};
+
+struct DeviceDriveCellStressEntry {
+    uint32_t drive_idx;
+    uint32_t cell_idx;
+    double peak_iso_stress_pa;
+};
+
+struct DeviceAcousticDriveMeta {
+    uint32_t kind;        /* 0=IDT, 1=ThomsenLaser, 2=Harmonic */
+    uint32_t env_kind;    /* 0=None(1.0), 1=Constant, 2=Sinusoidal, 3=Pulse, 4=PiecewiseLinear, 5=Sinc, 6=Tabulated */
+    uint32_t interp_mode; /* 0=Linear, 1=Previous */
+    uint32_t extrap_mode; /* 0=Zero, 1=Hold, 2=Error */
+    double frequency_hz;
+    double phase_rad;
+    double t0_s;
+    double tau_rise_s;
+    double tau_cool_s;
+    double env_p0;
+    double env_p1;
+    double env_p2;
+    double env_p3;
+    uint32_t table_offset;
+    uint32_t table_count;
+};
+
+struct DeviceAcousticDrives {
+    std::vector<DeviceAcousticDriveMeta> host_meta;
+    std::vector<double> host_table_t;
+    std::vector<double> host_table_v;
+    DeviceAcousticDriveMeta *d_meta = nullptr;
+    double *d_table_t = nullptr;
+    double *d_table_v = nullptr;
+    uint32_t meta_count = 0;
+    DeviceDriveFaceEntry *d_face_entries = nullptr;
+    DeviceDriveGhostEntry *d_ghost_entries = nullptr;
+    DeviceDriveCellStressEntry *d_cell_entries = nullptr;
+    uint32_t face_entry_count = 0;
+    uint32_t ghost_entry_count = 0;
+    uint32_t cell_entry_count = 0;
+    /* Pre-allocated per-drive time multipliers [2 * n_drives] = (re_factor, im_factor) */
+    double *d_drive_factors = nullptr;
+    std::vector<double> host_drive_factors;
+    bool has_any = false;
+    bool has_cell_stresses = false;
+    bool has_ghost_tractions = false;
+    bool has_face_forces = false;
+};
+
+/* ── Multi-component RBM nullspace metadata (up to 6 basis modes per free component) ── */
+struct RbmComponentBasis {
+    int32_t comp_id = 0;
+    uint32_t n_modes = 0; /* 0..6 orthonormal basis vectors */
+    /* Orthonormal basis vectors stored on device as [mode * n_dof + dof] */
+};
+
+struct DeviceRbmNullspace {
+    uint32_t total_modes = 0;
+    double *d_basis = nullptr;      /* total_modes * n_dof (orthonormalized on active free DOFs) */
+    double *d_dots = nullptr;       /* total_modes scratch */
+    std::vector<int32_t> pinned_dofs; /* 3-2-1 pinned DOFs for direct SPD factorization */
+    bool has_any = false;
+};
+
+/* ── cuDSS Direct SPD Solver (`elastic_cudss_solver.cu`) ── */
+struct FdmElasticCudssSolver {
+    bool initialized = false;
+    uint32_t n_dof = 0;
+    uint64_t nnz_lower = 0;
+    uint64_t estimated_vram_bytes = 0;
+    cudssHandle_t handle = nullptr;
+    cudssConfig_t config = nullptr;
+    cudssData_t data = nullptr;
+    cudssMatrix_t mat_a = nullptr;
+    cudssMatrix_t vec_b = nullptr;
+    cudssMatrix_t vec_x = nullptr;
+    /* Morton permutation maps: perm[orig_dof] = permuted_dof, inv_perm[perm_dof] = orig_dof */
+    int32_t *d_perm = nullptr;
+    int32_t *d_inv_perm = nullptr;
+    int32_t *d_row_ptr = nullptr;
+    int32_t *d_col_idx = nullptr;
+    double *d_values = nullptr;
+    double *d_b_perm = nullptr;
+    double *d_x_perm = nullptr;
+    /* Unpermuted DOF RHS/solution scratch */
+    double *d_rhs = nullptr;
+    double *d_sol = nullptr;
+    double *d_res_scratch = nullptr;
+    /* Pre-created device-side events for zero-stall non-blocking stream handoff */
+    cudaEvent_t ev_pre = nullptr;
+    cudaEvent_t ev_post = nullptr;
+};
+
+/* ── Matrix-Free Geometric Multigrid & Spectral Z-Thomas PCG (`geometric_mg_and_spectral_pcg.cu`) ── */
+struct GeometricMgLevel {
+    uint32_t nx = 0, ny = 0, nz = 0;
+    uint32_t n_dof = 0;
+    uint32_t parent_n_dof = 0;
+    uint32_t nnz = 0;
+    double omega = 0.5;
+    /* Prolongation/restriction map from parent level (length = parent_n_dof) */
+    int32_t *d_fine_to_coarse = nullptr;
+    /* Sparse symmetric Galerkin coarse operator A_l = P_{l-1}^T A_{l-1} P_{l-1} in CSR */
+    int32_t *d_row_ptr = nullptr;
+    int32_t *d_col_idx = nullptr;
+    double *d_vals = nullptr;
+    /* Coarse diagonal inverse and recursive V-cycle work buffers */
+    double *d_diag_inv = nullptr;
+    double *d_x = nullptr;
+    double *d_b = nullptr;
+    double *d_r = nullptr;
+    double *d_tmp = nullptr;
+};
+
+struct FdmGeometricMgSolver {
+    bool initialized = false;
+    uint32_t n_dof = 0;
+    double omega_fine = 0.5;
+    /* Diagonal smoother inverse (pre-allocated at setup -> 0 step allocations!) */
+    double *d_diag_inv = nullptr;
+    /* PCG scratch vectors (pre-allocated at setup -> 0 step allocations!) */
+    double *d_r = nullptr;
+    double *d_z = nullptr;
+    double *d_p = nullptr;
+    double *d_ap = nullptr;
+    double *d_b = nullptr;
+    double *d_x = nullptr;
+    double *d_vtmp = nullptr;
+    double *d_reduce = nullptr;
+    /* Coarse hierarchy for recursive multi-level V-cycle MG */
+    std::vector<GeometricMgLevel> levels;
+};
+
+struct FdmSpectralZThomasPcgSolver {
+    bool initialized = false;
+    uint32_t n_dof = 0;
+    uint32_t nx = 0, ny = 0, nz = 0;
+    uint32_t nx_half = 0; /* nx/2 + 1 */
+    double c11_ref = 0.0, c12_ref = 0.0, c44_ref = 0.0;
+    /* 2D cuFFT plans (created ONCE during setup with manual work area!) */
+    cufftHandle fft_r2c = 0;
+    cufftHandle fft_c2r = 0;
+    void *d_fft_work = nullptr;
+    bool fft_plans_valid = false;
+    /* Spectral scratch arrays */
+    double *d_real_xy = nullptr;             /* 3 * nz * nx * ny */
+    cufftDoubleComplex *d_freq_xy = nullptr; /* 3 * nz * nx_half * ny */
+    cufftDoubleComplex *d_block_dl = nullptr;
+    cufftDoubleComplex *d_block_dd = nullptr;
+    cufftDoubleComplex *d_block_du = nullptr;
+    cufftDoubleComplex *d_block_rhs = nullptr;
+    /* PCG scratch */
+    double *d_r = nullptr;
+    double *d_z = nullptr;
+    double *d_p = nullptr;
+    double *d_ap = nullptr;
+    double *d_b = nullptr;
+    double *d_x = nullptr;
+    double *d_reduce = nullptr;
+};
+
+/* ── IMEX-z Batched 3-Scalar Thomas / Cyclic-Thomas Workspace (`imex_z_thomas.cu`) ── */
+struct FdmImexZWorkspace {
+    bool initialized = false;
+    bool periodic_z = false;
+    double alpha_z = 1.0;
+    double alpha_kv_z = 1.0;
+    double cached_dt = -1.0;
+    double cached_dt_pre = -1.0;
+    double cached_dt_pred = -1.0;
+    /* Batched z-line tridiagonal coefficients for (u_x, u_y, u_z) columns */
+    double *d_fx_a = nullptr, *d_fx_b = nullptr, *d_fx_c = nullptr;
+    double *d_fy_a = nullptr, *d_fy_b = nullptr, *d_fy_c = nullptr;
+    double *d_fz_a = nullptr, *d_fz_b = nullptr, *d_fz_c = nullptr;
+    /* Scratch for Thomas / Sherman-Morrison cyclic solve (arbitrary nz!) & PC2 stage */
+    double *d_scratch_fx = nullptr, *d_scratch_fy = nullptr, *d_scratch_fz = nullptr;
+    double *d_scratch2_fx = nullptr, *d_scratch2_fy = nullptr, *d_scratch2_fz = nullptr;
+    double *d_cyc_w_fx = nullptr, *d_cyc_w_fy = nullptr, *d_cyc_w_fz = nullptr;
+    double *d_cyc_y_fx = nullptr, *d_cyc_y_fy = nullptr, *d_cyc_y_fz = nullptr;
+    double *d_rhs_fx = nullptr, *d_rhs_fy = nullptr, *d_rhs_fz = nullptr;
+    double *d_v_stage_x = nullptr, *d_v_stage_y = nullptr, *d_v_stage_z = nullptr;
+    double *d_f_rem0_x = nullptr, *d_f_rem0_y = nullptr, *d_f_rem0_z = nullptr;
+    double *d_f_el0_x = nullptr, *d_f_el0_y = nullptr, *d_f_el0_z = nullptr;
+    double *d_u_prev_x = nullptr, *d_u_prev_y = nullptr, *d_u_prev_z = nullptr;
+    double *d_u_prev_pre_x = nullptr, *d_u_prev_pre_y = nullptr, *d_u_prev_pre_z = nullptr;
+    double *d_u_prev_pred_x = nullptr, *d_u_prev_pred_y = nullptr, *d_u_prev_pred_z = nullptr;
+    bool has_u_prev = false;
+    bool has_u_prev_pre = false;
+    bool has_u_prev_pred = false;
+};
+
+/* ── Implicit HHT-alpha Matrix-Free PCG Workspace (`implicit_hht_gpu.cu`) ── */
+struct FdmImplicitHhtWorkspace {
+    bool initialized = false;
+    uint32_t n_dof = 0;
+    double alpha_hht = -0.05;
+    double beta_nm = 0.275625;  /* (1 - alpha_hht)^2 / 4 */
+    double gamma_nm = 0.55;     /* 0.5 - alpha_hht */
+    /* Acceleration state a^n on faces + rollback/predictor copies */
+    double *d_ax = nullptr, *d_ay = nullptr, *d_az = nullptr;
+    double *d_ax_pre = nullptr, *d_ay_pre = nullptr, *d_az_pre = nullptr;
+    double *d_ax_pred = nullptr, *d_ay_pred = nullptr, *d_az_pred = nullptr;
+    bool accel_initialized = false;
+    bool accel_init_pre = false;
+    bool accel_init_pred = false;
+    /* PCG scratch on active DOFs */
+    double *d_rhs = nullptr;
+    double *d_du = nullptr;
+    double *d_r = nullptr;
+    double *d_z = nullptr;
+    double *d_p = nullptr;
+    double *d_ap = nullptr;
+    double *d_diag_inv = nullptr;
+    double *d_reduce = nullptr;
+    /* Trial face buffers for matrix-free A*p */
+    double *d_tmp_ux = nullptr, *d_tmp_uy = nullptr, *d_tmp_uz = nullptr;
+    double *d_tmp_vx = nullptr, *d_tmp_vy = nullptr, *d_tmp_vz = nullptr;
+    double *d_tmp_fx = nullptr, *d_tmp_fy = nullptr, *d_tmp_fz = nullptr;
+};
+
+/* ── Master GPU Elastodynamics Workspace owned by Context ── */
+struct ElastodynamicsDeviceWorkspace {
+    /* Core plan configuration */
+    uint32_t mode = FULLMAG_FDM_MECH_MODE_PRESCRIBED_STRAIN;
+    uint32_t scheme = FULLMAG_FDM_MECH_SCHEME_VERLET;
+    uint32_t solver_requested = FULLMAG_FDM_MECH_SOLVER_AUTO;
+    uint32_t solver_resolved = FULLMAG_FDM_MECH_SOLVER_DIRECT;
+    uint32_t precision = FULLMAG_FDM_PRECISION_DOUBLE;
+    bool plane_stress_2d = false;
+    bool include_rotation = false;
+    bool has_any_kv = false;
+    bool has_any_aniso_coupling = false;
+    bool has_omega_air = false;
+    bool thermal_bath_active = false;
+    uint64_t thermal_seed = 0;
+    double temperature_k = 0.0;
+    double dt_mech_s = 1.0e-13;
+    double elastic_rtol = 1.0e-11;
+    uint32_t elastic_max_iter = 2000;
+    /* 0.0 means unspecified -> precision-specific integrator fallback (FP64/FP32) remains active */
+    double adaptive_u_atol_m = 0.0;
+    double adaptive_u_rtol = 0.0;
+    uint32_t subcycle_step_id = 0;
+    uint32_t subcycle_step_id_pre = 0;
+    uint32_t subcycle_step_id_pred = 0;
+
+    /* Mechanical staggered grid geometry */
+    uint32_t nx = 0, ny = 0, nz = 0;
+    uint32_t fx_nx = 0, fy_ny = 0, fz_nz = 0;
+    uint64_t n_cells = 0;
+    uint64_t n_fx = 0, n_fy = 0, n_fz = 0;
+    uint64_t n_edges[3]{};
+    uint32_t edge_dims[3][3]{};
+    uint32_t n_ghost = 0;
+    uint32_t n_dof = 0;
+    double dx = 0.0, dy = 0.0, dz = 0.0;
+    double inv_dx = 0.0, inv_dy = 0.0, inv_dz = 0.0;
+    double vc = 0.0;
+    double origin[3]{};
+    uint8_t periodic[3]{};
+    uint32_t mag_subgrid_offset[3]{};
+
+    /* Guard-band padded dimensions (03 §4.1) */
+    uint32_t pad_x = kGuardAlignFp64;
+    uint32_t pitch_x_fx = 0;
+    uint32_t pitch_x_cell = 0;
+    uint32_t pitch_y_cell = 0;
+    uint32_t pitch_y_fy = 0;
+    uint32_t nz_alloc_cell = 0;
+    uint32_t nz_alloc_fz = 0;
+    uint64_t padded_fx_count = 0;
+    uint64_t padded_fy_count = 0;
+    uint64_t padded_fz_count = 0;
+
+    /* Materials (1-based: index 0 unused/air) */
+    uint32_t material_count = 0;
+    DeviceElasticMaterial *d_materials = nullptr;
+    std::vector<DeviceElasticMaterial> h_materials;
+
+    /* Cell arrays */
+    uint16_t *d_material_id_mask = nullptr;
+    double *d_theta_cell = nullptr;
+    double *d_static_cell_stress_voigt = nullptr; /* 6 * n_cells */
+    double *d_anis_cell_shear_buf = nullptr;      /* 3 * n_cells (gamma_yz, gamma_xz, gamma_xy) */
+
+    /* Staggered face & edge topology arrays */
+    DeviceFaceInfo *d_faces_x = nullptr;
+    DeviceFaceInfo *d_faces_y = nullptr;
+    DeviceFaceInfo *d_faces_z = nullptr;
+    DeviceEdgeInfo *d_edges[3]{};
+    DeviceGhostEdgeRef *d_ghost_edges = nullptr;
+
+    /* Active DOF -> (axis, face_idx) map for linear solvers */
+    uint8_t *d_dof_axis = nullptr;
+    int32_t *d_dof_face_idx = nullptr;
+
+    /* Primary & Ping-Pong padded FP64 state buffers */
+    PaddedFaceFieldFp64 u{};
+    PaddedFaceFieldFp64 v{};
+    PaddedFaceFieldFp64 u_next{};
+    PaddedFaceFieldFp64 v_next{};
+    /* Compact force buffers (n_fx, n_fy, n_fz) */
+    double *d_fx = nullptr, *d_fy = nullptr, *d_fz = nullptr;
+    bool forces_valid = false;
+    bool forces_valid_pre = false;
+    bool forces_valid_pred = false;
+    double *d_fx_pre = nullptr, *d_fy_pre = nullptr, *d_fz_pre = nullptr;
+    double *d_fx_pred = nullptr, *d_fy_pred = nullptr, *d_fz_pred = nullptr;
+
+    /* Rollback & Hermite predictor state copies */
+    PaddedFaceFieldFp64 u_pre_step{};
+    PaddedFaceFieldFp64 v_pre_step{};
+    PaddedFaceFieldFp64 u_pred{};
+    PaddedFaceFieldFp64 v_pred{};
+    /* Dedicated matrix-free matvec & ghost-operator scratch (never aliases u_next or u_pred!) */
+    PaddedFaceFieldFp64 u_matvec_scratch{};
+    PaddedFaceFieldFp64 u_zero_scratch{};
+
+    /* FP32 incremental perturbation state (verlet_3p5d_fp32.cu) */
+    PaddedFaceFieldFp64 u_ref_fp64{};
+    PaddedFaceFieldFp32 du_fp32{};
+    PaddedFaceFieldFp32 v_fp32{};
+    PaddedFaceFieldFp32 du_next_fp32{};
+    PaddedFaceFieldFp32 v_next_fp32{};
+    PaddedFaceFieldFp32 du_pre_fp32{};
+    PaddedFaceFieldFp32 v_pre_fp32{};
+    PaddedFaceFieldFp32 du_pred_fp32{};
+    PaddedFaceFieldFp32 v_pred_fp32{};
+
+    /* Boundary ghost shear & BDF2 history buffers */
+    double *d_bdy_ghost_gamma_buf = nullptr;      /* n_ghost */
+    double *d_bdy_ghost_gamma_scratch = nullptr;  /* n_ghost (dedicated matvec / IMEX-z scratch!) */
+    double *d_bdy_eps_hist_buf = nullptr;         /* 2 * n_ghost: [eps^n, eps^{n-1}] */
+    uint32_t bdf2_valid_steps = 0;
+    double bdf2_last_dt = 0.0;
+    double *d_bdy_ghost_gamma_pre = nullptr;
+    double *d_bdy_eps_hist_pre = nullptr;
+    uint32_t bdf2_valid_steps_pre = 0;
+    double bdf2_last_dt_pre = 0.0;
+    double *d_bdy_ghost_gamma_pred = nullptr;
+    double *d_bdy_eps_hist_pred = nullptr;
+    uint32_t bdf2_valid_steps_pred = 0;
+    double bdf2_last_dt_pred = 0.0;
+    /* Dynamic tangential traction scratch [2 * n_ghost] = (t_p_on_q, t_q_on_p) */
+    double *d_bdy_dyn_traction = nullptr;
+    /* Pre-allocated coupled ghost closure (Variant A Jacobi + Variant B PCG) scratch */
+    double *d_ghost_edot_buf = nullptr;           /* n_ghost */
+    double *d_ghost_rhs = nullptr;                /* n_ghost */
+    double *d_ghost_diag = nullptr;               /* n_ghost */
+    double *d_ghost_r = nullptr;                  /* n_ghost */
+    double *d_ghost_z = nullptr;                  /* n_ghost */
+    double *d_ghost_p = nullptr;                  /* n_ghost */
+    double *d_ghost_ap = nullptr;                 /* n_ghost */
+    double *d_ghost_scalars = nullptr;            /* 8 doubles: [rhs2, res2, rz, rz_new, pap, alpha, beta, converged] */
+
+    /* Scratch cell/edge stress & kinematics buffers (all pre-allocated!) */
+    double *d_cell_eps_voigt = nullptr;    /* 6 * n_cells */
+    double *d_cell_edot_voigt = nullptr;   /* 6 * n_cells */
+    double *d_cell_omega = nullptr;        /* 3 * n_cells */
+    double *d_cell_anis_shear = nullptr;   /* 3 * n_cells [yz, xz, xy] */
+    double *d_cell_mel_rot = nullptr;      /* 3 * n_cells [yz, xz, xy] */
+    double *d_cell_drive_stress = nullptr; /* 6 * n_cells */
+    double *d_cell_sigma_norm = nullptr;   /* 3 * n_cells */
+    double *d_cell_sigma_voigt = nullptr;  /* 6 * n_cells (observables / full stress) */
+    double *d_cell_m_mech = nullptr;       /* 3 * n_cells (mapped magnetization on mech grid) */
+    double *d_cell_m_stage_a = nullptr;    /* 3 * n_cells (interpolant endpoint A) */
+    double *d_cell_m_stage_b = nullptr;    /* 3 * n_cells (interpolant endpoint B) */
+    double *d_cell_dm_stage_a = nullptr;   /* 3 * n_cells (scratch A) */
+    double *d_cell_dm_stage_b = nullptr;   /* 3 * n_cells (scratch B) */
+    double *d_hermite_m0 = nullptr;        /* 3 * n_cells (Hermite endpoint m0, never aliased!) */
+    double *d_hermite_h_dm0 = nullptr;     /* 3 * n_cells (Hermite h*dm0, never aliased!) */
+    double *d_hermite_m1 = nullptr;        /* 3 * n_cells (Hermite endpoint m1, never aliased!) */
+    double *d_hermite_h_dm1 = nullptr;     /* 3 * n_cells (Hermite h*dm1, never aliased!) */
+    double *d_cell_h_mel_mech = nullptr;   /* 3 * n_cells */
+    double *d_cell_eden_el = nullptr;      /* n_cells */
+    double *d_cell_eden_mel = nullptr;     /* n_cells */
+    double *d_cell_eden_kin = nullptr;     /* n_cells */
+    double *d_edge_eps[3]{};
+    double *d_edge_eps_rate[3]{};
+    double *d_edge_omega[3]{};
+    double *d_edge_sigma_sym[3]{};
+    double *d_edge_sigma_rot[3]{};
+
+    /* Single-grid magnetic H_mel buffers (fused inside demag_fp64 / demag_fp32) */
+    void *d_mag_h_mel_x = nullptr;
+    void *d_mag_h_mel_y = nullptr;
+    void *d_mag_h_mel_z = nullptr;
+    /* Multilayer per-layer H_mel buffers (fused inside multilayer_effective_field) */
+    std::vector<void *> d_layer_h_mel_x;
+    std::vector<void *> d_layer_h_mel_y;
+    std::vector<void *> d_layer_h_mel_z;
+    std::vector<uint64_t> layer_cell_counts;
+
+    /* Multilayer exact volume-weighted overlap maps */
+    DeviceMultilayerPushMap push_map{};
+    DeviceMultilayerPullMap pull_map{};
+
+    /* Absorbers, drives, RBM nullspace, and sub-solvers */
+    DeviceAdeCfsPmlState pml{};
+    DeviceAcousticDrives drives{};
+    DeviceRbmNullspace rbm{};
+    FdmElasticCudssSolver cudss{};
+    FdmGeometricMgSolver gmg{};
+    FdmSpectralZThomasPcgSolver spectral_pcg{};
+    FdmImexZWorkspace imex_z{};
+    FdmImplicitHhtWorkspace hht{};
+
+    /* Reduction scratch & latest scalar observables (host-cached) */
+    double *d_energy_reduce = nullptr; /* 8 doubles: [e_el, e_kin, e_mel, max_u, max_eps, eta_u, res_num, res_den] */
+    double last_e_el = 0.0;
+    double last_e_kin_el = 0.0;
+    double last_e_mel = 0.0;
+    double last_residual_norm = 0.0;
+    double last_max_disp_m = 0.0;
+    double last_max_strain = 0.0;
+    double last_eta_u = 0.0;
+
+    /* Host topology copies retained for CSR assembly / checkpoint size queries */
+    std::vector<uint16_t> h_material_id_mask;
+    std::vector<double> h_theta_cell;
+    std::vector<DeviceFaceInfo> h_faces_x;
+    std::vector<DeviceFaceInfo> h_faces_y;
+    std::vector<DeviceFaceInfo> h_faces_z;
+    std::vector<DeviceEdgeInfo> h_edges[3];
+    std::vector<DeviceGhostEdgeRef> h_ghost_edges;
+    std::vector<uint8_t> h_dof_axis;
+    std::vector<int32_t> h_dof_face_idx;
+
+    /* Coupled adaptive DP45 graph state (adaptive_graph.cu) */
+    cudaGraph_t coupled_verlet_step_graph = nullptr;
+    cudaGraphExec_t coupled_verlet_step_exec = nullptr;
+    double *coupled_graph_bound_ux = nullptr;
+    double *coupled_graph_bound_vx = nullptr;
+    bool coupled_graph_valid = false;
+    uint64_t coupled_graph_launch_count = 0;
+
+    /* Inline padded index helpers */
+    __host__ __device__ inline uint64_t idx_fx(uint32_t ix, uint32_t iy, uint32_t iz) const {
+        return (static_cast<uint64_t>(iz) + 1u) * pitch_y_cell * pitch_x_fx +
+               (static_cast<uint64_t>(iy) + 1u) * pitch_x_fx +
+               (pad_x + ix);
+    }
+    __host__ __device__ inline uint64_t idx_fy(uint32_t ix, uint32_t iy, uint32_t iz) const {
+        return (static_cast<uint64_t>(iz) + 1u) * pitch_y_fy * pitch_x_cell +
+               (static_cast<uint64_t>(iy) + 1u) * pitch_x_cell +
+               (pad_x + ix);
+    }
+    __host__ __device__ inline uint64_t idx_fz(uint32_t ix, uint32_t iy, uint32_t iz) const {
+        return (static_cast<uint64_t>(iz) + 1u) * pitch_y_cell * pitch_x_cell +
+               (static_cast<uint64_t>(iy) + 1u) * pitch_x_cell +
+               (pad_x + ix);
+    }
+};
+
+/* ── Extended host-side binding payload (passed via append-only C API helper) ── */
+struct ElastodynamicsExtendedBinding {
+    double mech_origin_m[3]{};
+    uint32_t mag_subgrid_offset[3]{};
+    double dt_mech_s = 0.0;
+    uint32_t solver_override = 0; /* 0 = use desc.linear_solver, 4 = Iterative(auto GMG/Spectral) */
+    uint8_t periodic_override[3]{};
+    bool has_periodic_override = false;
+    bool plane_stress_2d = false;
+    bool include_rotation = false;
+    bool thermal_bath = false;
+    double temperature_k = 0.0;
+    uint64_t thermal_seed = 0;
+    /* Optional uint16_t per-cell material mask (>255 materials) */
+    const uint16_t *material_id_u16 = nullptr;
+    /* Optional per-cell theta_c overrides (length n_cells if non-null) */
+    const double *theta_cell_override = nullptr;
+    /* Optional per-material anisotropy/delta_kc1/alpha_z/alpha_kv_z/crystal_rot/ms/beta_k extensions */
+    const double *mat_ms = nullptr;
+    const double *mat_beta_k = nullptr;
+    const double *mat_alpha_z = nullptr;
+    const double *mat_alpha_kv_z = nullptr;
+    const double *mat_delta_kc1_ms = nullptr;
+    const double *mat_theta_c = nullptr;
+    const double *mat_crystal_rot = nullptr; /* 9 * n_mat row-major 3x3 */
+    const uint8_t *mat_mel_law_kind = nullptr;
+    const double *mat_b3 = nullptr;
+    const double *mat_b4 = nullptr;
+    const double *mat_iso_b = nullptr;
+    const uint8_t *mat_include_rotation = nullptr;
+    const uint8_t *mat_is_ferromagnet = nullptr;
+    const uint8_t *mat_aniso_ref_stress_free = nullptr;
+    const uint8_t *mat_thermal_bath = nullptr;
+    const double *mat_ku1 = nullptr;
+    const double *mat_ku2 = nullptr;
+    const double *mat_u_axis = nullptr; /* 3 * n_mat */
+    const double *mat_kc1 = nullptr;
+    const double *mat_kc2 = nullptr;
+    const double *mat_kc3 = nullptr;
+    const double *mat_c1 = nullptr; /* 3 * n_mat */
+    const double *mat_c2 = nullptr; /* 3 * n_mat */
+    const double *mat_c3 = nullptr; /* 3 * n_mat */
+    const uint8_t *mat_has_uniaxial = nullptr;
+    const uint8_t *mat_has_cubic = nullptr;
+    /* Optional per-BC static traction [3 * n_bc] or target displacement [3 * n_bc] */
+    const uint32_t *bc_kind_override = nullptr;
+    const double *bc_pml_width_m = nullptr;
+    const double *bc_vec_values = nullptr;
+    const double *bc_impedance_vals = nullptr; /* 2 * n_bc: (Z_p, Z_s) */
+    const uint8_t *bc_faces_mask = nullptr;    /* 6 * n_bc: [x-,x+,y-,y+,z-,z+] */
+    /* Optional per-face ABL damping rates [s^-1] */
+    const double *abl_face_x = nullptr;
+    const double *abl_face_y = nullptr;
+    const double *abl_face_z = nullptr;
+    /* Optional static per-cell eigenstress (6 * n_cells), per-face forces, ghost tractions */
+    const double *static_cell_stress_voigt = nullptr;
+    const double *static_face_force_x = nullptr;
+    const double *static_face_force_y = nullptr;
+    const double *static_face_force_z = nullptr;
+    /* Optional per-BC owner material id (0 = global) */
+    const uint32_t *bc_owner_material_id = nullptr;
+    /* Optional multilayer overlap table entries */
+    uint32_t push_entry_count = 0;
+    const uint32_t *push_offsets = nullptr;   /* n_cells + 1 */
+    const uint32_t *push_layer_idx = nullptr;
+    const uint32_t *push_mag_cell = nullptr;
+    const double *push_weights = nullptr;
+    uint32_t pull_layer_count = 0;
+    const uint32_t *const *pull_offsets = nullptr;
+    const uint32_t *const *pull_mech_cell = nullptr;
+    const double *const *pull_weights = nullptr;
+    const uint64_t *pull_layer_cell_counts = nullptr;
+    /* Optional compiled acoustic drives */
+    uint32_t drive_meta_count = 0;
+    const DeviceAcousticDriveMeta *drive_meta = nullptr;
+    uint32_t drive_table_count = 0;
+    const double *drive_table_t = nullptr;
+    const double *drive_table_v = nullptr;
+    uint32_t drive_face_count = 0;
+    const DeviceDriveFaceEntry *drive_face_entries = nullptr;
+    uint32_t drive_ghost_count = 0;
+    const DeviceDriveGhostEntry *drive_ghost_entries = nullptr;
+    uint32_t drive_cell_count = 0;
+    const DeviceDriveCellStressEntry *drive_cell_entries = nullptr;
+};
+
+/* ============================================================================
+ * Module Entrypoints Across the 9 CUDA Translation Units
+ * ============================================================================ */
+
+/* 1. workspace.cu */
+bool elasto_bind_workspace(
+    Context &ctx,
+    const fullmag_fdm_elastodynamics_desc_v1 &desc,
+    const ElastodynamicsExtendedBinding *ext);
+void elasto_free_workspace(Context &ctx);
+bool elasto_push_magnetization_to_mech(
+    Context &ctx,
+    const DeviceVectorField &m_single,
+    double *d_m_mech_out,
+    cudaStream_t stream);
+bool elasto_push_multilayer_m_to_mech(
+    Context &ctx,
+    double *d_m_mech_out,
+    cudaStream_t stream);
+bool elasto_compute_h_mel_and_energies(
+    Context &ctx,
+    double time_s,
+    bool write_mag_h_mel,
+    cudaStream_t stream);
+bool elasto_reconstruct_and_copy_field_f64(
+    Context &ctx,
+    uint32_t field_id,
+    double *host_out,
+    uint64_t host_len);
+bool elasto_get_scalars(
+    Context &ctx,
+    double &e_el,
+    double &e_kin_el,
+    double &e_mel,
+    double &residual_norm,
+    double &max_disp_m,
+    double &max_strain);
+bool elasto_snapshot_state_to_pre_step(Context &ctx, cudaStream_t stream);
+bool elasto_restore_state_from_pre_step(Context &ctx, cudaStream_t stream);
+bool elasto_snapshot_state_to_pred(Context &ctx, cudaStream_t stream);
+bool elasto_restore_state_from_pred(Context &ctx, cudaStream_t stream);
+uint64_t elasto_checkpoint_payload_bytes(const Context &ctx);
+bool elasto_checkpoint_validate_raw(const Context &ctx, const std::byte *src, uint64_t bytes);
+bool elasto_checkpoint_export_raw(Context &ctx, std::byte *dst, uint64_t capacity);
+bool elasto_checkpoint_import_raw(Context &ctx, const std::byte *src, uint64_t bytes);
+bool context_ensure_coupled_elasto_rollback_graph(Context &ctx);
+bool context_launch_coupled_elasto_rollback_graph(Context &ctx, cudaStream_t stream);
+
+/* 2. verlet_3p5d_fp64.cu */
+bool elasto_evaluate_forces_fp64(
+    Context &ctx,
+    const double *d_m_mech,
+    double time_s,
+    double dt_step,
+    bool update_bdf2_hist,
+    bool advance_pml,
+    cudaStream_t stream);
+bool elasto_solve_boundary_ghost_shear_fp64(
+    Context &ctx,
+    const double *d_m_mech,
+    double time_s,
+    double dt_step,
+    bool update_bdf2_hist,
+    cudaStream_t stream);
+bool elasto_solve_boundary_ghost_closure_ex(
+    Context &ctx,
+    const double *ux,
+    const double *uy,
+    const double *uz,
+    const double *vx,
+    const double *vy,
+    const double *vz,
+    const double *d_m_mech,
+    double dt_step,
+    bool use_visc_bdf,
+    bool viscous_only,
+    bool linear_homogeneous_only,
+    double linear_viscous_ratio,
+    bool homogeneous_dirichlet,
+    bool include_static_loads,
+    bool has_dyn_traction,
+    bool has_cell_drive,
+    double *ghost_eps_out,
+    cudaStream_t stream);
+bool elasto_eval_pure_viscous_forces_fp64(
+    Context &ctx,
+    const double *vx,
+    const double *vy,
+    const double *vz,
+    double *d_fx_out,
+    double *d_fy_out,
+    double *d_fz_out,
+    cudaStream_t stream);
+bool elasto_commit_bdf2_ghost_history_fp64(
+    Context &ctx,
+    double dt_step,
+    cudaStream_t stream);
+bool elasto_verlet_substep_fp64(
+    Context &ctx,
+    const double *d_m_start,
+    const double *d_m_end,
+    double t_start,
+    double dt_sub,
+    cudaStream_t stream);
+bool elasto_advance_stage_subcycled(
+    Context &ctx,
+    double t_start,
+    double dt_stage,
+    const double *d_m_start,
+    const double *d_m_end,
+    cudaStream_t stream);
+bool elasto_advance_hermite_corrector_on_stages(
+    Context &ctx,
+    double t_start,
+    double h_step,
+    const double *stage_c,
+    uint32_t stage_count,
+    const double *d_m0,
+    const double *d_h_dm0,
+    const double *d_m1,
+    const double *d_h_dm1,
+    double atol_u,
+    double rtol_u,
+    double &out_eta_u,
+    cudaStream_t stream);
+bool elasto_eval_cubic_hermite_m(
+    Context &ctx,
+    const double *d_m0,
+    const double *d_h_dm0,
+    const double *d_m1,
+    const double *d_h_dm1,
+    double theta,
+    double *d_m_out,
+    cudaStream_t stream);
+
+/* 3. verlet_3p5d_fp32.cu */
+bool elasto_sync_fp32_from_fp64(Context &ctx, cudaStream_t stream);
+bool elasto_sync_fp64_from_fp32(Context &ctx, cudaStream_t stream);
+bool elasto_verlet_substep_fp32(
+    Context &ctx,
+    const double *d_m_start,
+    const double *d_m_end,
+    double t_start,
+    double dt_sub,
+    cudaStream_t stream);
+
+/* 4. imex_z_thomas.cu */
+bool elasto_imex_z_init(Context &ctx);
+void elasto_imex_z_free(Context &ctx);
+bool elasto_imex_z_substep_fp64(
+    Context &ctx,
+    const double *d_m_start,
+    const double *d_m_end,
+    double t_start,
+    double dt_sub,
+    cudaStream_t stream);
+
+/* 5. implicit_hht_gpu.cu */
+bool elasto_hht_init(Context &ctx);
+void elasto_hht_free(Context &ctx);
+bool elasto_hht_substep_fp64(
+    Context &ctx,
+    const double *d_m_start,
+    const double *d_m_end,
+    double t_start,
+    double dt_sub,
+    cudaStream_t stream);
+
+/* 6. absorbers_drives_fdt.cu */
+bool elasto_absorbers_drives_init(
+    Context &ctx,
+    const fullmag_fdm_elastodynamics_desc_v1 &desc,
+    const ElastodynamicsExtendedBinding *ext);
+void elasto_absorbers_drives_free(Context &ctx);
+bool elasto_eval_drives_at_time(
+    Context &ctx,
+    double time_s,
+    cudaStream_t stream);
+bool elasto_apply_drive_cell_stresses(
+    Context &ctx,
+    double *d_cell_sigma_norm,
+    cudaStream_t stream);
+bool elasto_apply_drive_cell_stresses_voigt(
+    Context &ctx,
+    double *d_cell_drive_stress_voigt,
+    cudaStream_t stream);
+bool elasto_apply_drive_face_forces(
+    Context &ctx,
+    double *d_fx,
+    double *d_fy,
+    double *d_fz,
+    cudaStream_t stream);
+bool elasto_apply_drive_ghost_tractions(
+    Context &ctx,
+    double *d_bdy_dyn_traction,
+    cudaStream_t stream);
+bool elasto_apply_pml_strain_stretch(
+    Context &ctx,
+    double *d_cell_eps_voigt,
+    double dt_step,
+    bool advance_memory,
+    cudaStream_t stream);
+bool elasto_apply_pml_edge_stretch(
+    Context &ctx,
+    double dt_step,
+    bool advance_memory,
+    cudaStream_t stream);
+bool elasto_apply_pml_stress_divergence(
+    Context &ctx,
+    double *d_fx,
+    double *d_fy,
+    double *d_fz,
+    double dt_step,
+    bool advance_memory,
+    cudaStream_t stream);
+bool elasto_add_fdt_langevin_half_kick(
+    Context &ctx,
+    double dt_sub,
+    uint32_t step_id,
+    uint32_t half_kick_id,
+    cudaStream_t stream);
+
+/* 7. elastic_cudss_solver.cu */
+bool elasto_rbm_build(Context &ctx);
+void elasto_rbm_free(Context &ctx);
+bool elasto_rbm_project_dof_vector(
+    Context &ctx,
+    double *d_vec,
+    cudaStream_t stream);
+bool elasto_cudss_init(Context &ctx);
+void elasto_cudss_free(Context &ctx);
+bool elasto_cudss_solve(
+    Context &ctx,
+    const double *d_m_mech,
+    double time_s,
+    cudaStream_t stream);
+
+/* 8. geometric_mg_and_spectral_pcg.cu */
+bool elasto_gmg_init(Context &ctx);
+void elasto_gmg_free(Context &ctx);
+bool elasto_gmg_solve(
+    Context &ctx,
+    const double *d_m_mech,
+    double time_s,
+    cudaStream_t stream);
+bool elasto_spectral_pcg_init(Context &ctx);
+void elasto_spectral_pcg_free(Context &ctx);
+bool elasto_spectral_pcg_solve(
+    Context &ctx,
+    const double *d_m_mech,
+    double time_s,
+    cudaStream_t stream);
+
+/* Unified quasistatic dispatcher (direct cuDSS / GeometricMG / SpectralZThomasPCG) */
+bool elasto_solve_quasistatic(
+    Context &ctx,
+    double time_s,
+    bool is_multilayer,
+    cudaStream_t stream);
+
+/* Matrix-free K_h * x (and (K_h + ratio * C_KV) * x) operator (shared by GMG, SpectralPCG, HHT, cuDSS PCG) */
+bool elasto_apply_stiffness_matvec(
+    Context &ctx,
+    const double *d_x_dof,
+    double *d_y_dof,
+    cudaStream_t stream);
+bool elasto_apply_stiffness_matvec_ex(
+    Context &ctx,
+    const double *d_x_dof,
+    double *d_y_dof,
+    double linear_viscous_ratio,
+    cudaStream_t stream);
+bool elasto_assemble_quasistatic_rhs(
+    Context &ctx,
+    const double *d_m_mech,
+    double time_s,
+    double *d_rhs_dof,
+    cudaStream_t stream);
+bool elasto_scatter_dof_to_padded_u(
+    Context &ctx,
+    const double *d_x_dof,
+    cudaStream_t stream);
+bool elasto_gather_padded_u_to_dof(
+    Context &ctx,
+    double *d_x_dof,
+    cudaStream_t stream);
+
+/* ============================================================================
+ * Shared Inline Host/Device Staggered Geometry & Physics Primitives
+ * ============================================================================ */
+
+struct PaddedGridDims {
+    uint32_t nx, ny, nz;
+    uint32_t fx_nx, fy_ny, fz_nz;
+    uint32_t pad_x;
+    uint32_t pitch_x_fx, pitch_x_cell;
+    uint32_t pitch_y_cell, pitch_y_fy;
+    uint8_t periodic[3];
+    double inv_dx, inv_dy, inv_dz, vc;
+
+    __host__ __device__ inline uint64_t idx_fx_xyz(uint32_t ix, uint32_t iy, uint32_t iz) const {
+        return (static_cast<uint64_t>(iz) + 1u) * pitch_y_cell * pitch_x_fx +
+               (static_cast<uint64_t>(iy) + 1u) * pitch_x_fx + (pad_x + ix);
+    }
+    __host__ __device__ inline uint64_t idx_fy_xyz(uint32_t ix, uint32_t iy, uint32_t iz) const {
+        return (static_cast<uint64_t>(iz) + 1u) * pitch_y_fy * pitch_x_cell +
+               (static_cast<uint64_t>(iy) + 1u) * pitch_x_cell + (pad_x + ix);
+    }
+    __host__ __device__ inline uint64_t idx_fz_xyz(uint32_t ix, uint32_t iy, uint32_t iz) const {
+        return (static_cast<uint64_t>(iz) + 1u) * pitch_y_cell * pitch_x_cell +
+               (static_cast<uint64_t>(iy) + 1u) * pitch_x_cell + (pad_x + ix);
+    }
+    __host__ __device__ inline uint64_t compact_fx_to_padded(int32_t f) const {
+        uint32_t u = static_cast<uint32_t>(f);
+        uint32_t ix = u % fx_nx;
+        uint32_t rem = u / fx_nx;
+        uint32_t iy = rem % ny;
+        uint32_t iz = rem / ny;
+        return idx_fx_xyz(ix, iy, iz);
+    }
+    __host__ __device__ inline uint64_t compact_fy_to_padded(int32_t f) const {
+        uint32_t u = static_cast<uint32_t>(f);
+        uint32_t ix = u % nx;
+        uint32_t rem = u / nx;
+        uint32_t iy = rem % fy_ny;
+        uint32_t iz = rem / fy_ny;
+        return idx_fy_xyz(ix, iy, iz);
+    }
+    __host__ __device__ inline uint64_t compact_fz_to_padded(int32_t f) const {
+        uint32_t u = static_cast<uint32_t>(f);
+        uint32_t ix = u % nx;
+        uint32_t rem = u / nx;
+        uint32_t iy = rem % ny;
+        uint32_t iz = rem / ny;
+        return idx_fz_xyz(ix, iy, iz);
+    }
+    __host__ __device__ inline double read_u(
+        uint8_t axis, int32_t compact_f,
+        const double *ux, const double *uy, const double *uz) const
+    {
+        if (axis == 0) return ux[compact_fx_to_padded(compact_f)];
+        if (axis == 1) return uy[compact_fy_to_padded(compact_f)];
+        return uz[compact_fz_to_padded(compact_f)];
+    }
+    __host__ __device__ inline double read_u_f32_plus_ref(
+        uint8_t axis, int32_t compact_f,
+        const double *u_ref_x, const double *u_ref_y, const double *u_ref_z,
+        const float *du_x, const float *du_y, const float *du_z) const
+    {
+        if (axis == 0) {
+            uint64_t p = compact_fx_to_padded(compact_f);
+            return u_ref_x[p] + static_cast<double>(du_x[p]);
+        }
+        if (axis == 1) {
+            uint64_t p = compact_fy_to_padded(compact_f);
+            return u_ref_y[p] + static_cast<double>(du_y[p]);
+        }
+        uint64_t p = compact_fz_to_padded(compact_f);
+        return u_ref_z[p] + static_cast<double>(du_z[p]);
+    }
+};
+
+inline PaddedGridDims make_padded_dims(const ElastodynamicsDeviceWorkspace &ws) {
+    PaddedGridDims d{};
+    d.nx = ws.nx; d.ny = ws.ny; d.nz = ws.nz;
+    d.fx_nx = ws.fx_nx; d.fy_ny = ws.fy_ny; d.fz_nz = ws.fz_nz;
+    d.pad_x = ws.pad_x;
+    d.pitch_x_fx = ws.pitch_x_fx;
+    d.pitch_x_cell = ws.pitch_x_cell;
+    d.pitch_y_cell = ws.pitch_y_cell;
+    d.pitch_y_fy = ws.pitch_y_fy;
+    d.periodic[0] = ws.periodic[0];
+    d.periodic[1] = ws.periodic[1];
+    d.periodic[2] = ws.periodic[2];
+    d.inv_dx = ws.inv_dx; d.inv_dy = ws.inv_dy; d.inv_dz = ws.inv_dz; d.vc = ws.vc;
+    return d;
+}
+
+__host__ __device__ inline bool solve_3x3_device(
+    const double a_in[3][3],
+    const double b_in[3],
+    double x_out[3])
+{
+    double a[3][4];
+    for (int i = 0; i < 3; ++i) {
+        a[i][0] = a_in[i][0];
+        a[i][1] = a_in[i][1];
+        a[i][2] = a_in[i][2];
+        a[i][3] = b_in[i];
+    }
+    for (int col = 0; col < 3; ++col) {
+        int piv = col;
+        double best = fabs(a[col][col]);
+        for (int r = col + 1; r < 3; ++r) {
+            double v = fabs(a[r][col]);
+            if (v > best) { best = v; piv = r; }
+        }
+        if (best <= 1.0e-30) {
+            x_out[0] = x_out[1] = x_out[2] = 0.0;
+            return false;
+        }
+        if (piv != col) {
+            for (int k = col; k < 4; ++k) {
+                double tmp = a[col][k];
+                a[col][k] = a[piv][k];
+                a[piv][k] = tmp;
+            }
+        }
+        double inv_p = 1.0 / a[col][col];
+        for (int r = col + 1; r < 3; ++r) {
+            double f = a[r][col] * inv_p;
+            for (int k = col + 1; k < 4; ++k) {
+                a[r][k] -= f * a[col][k];
+            }
+        }
+    }
+    for (int i = 2; i >= 0; --i) {
+        double s = a[i][3];
+        for (int j = i + 1; j < 3; ++j) s -= a[i][j] * x_out[j];
+        x_out[i] = s / a[i][i];
+    }
+    return true;
+}
+
+/* Exact traceless v2 symmetric magnetoelastic stress + energy + de/dm in lab frame
+ * (1-to-1 match with Task 7 ElasticMaterialRuntime::eval_symmetric_mel). */
+__host__ __device__ inline void eval_symmetric_mel_device(
+    const DeviceElasticMaterial &mat,
+    const double m_lab[3],
+    const double e_voigt_lab[6],
+    double &e_mel_out,
+    double sig_lab_out[6],
+    double de_dm_lab_out[3])
+{
+    e_mel_out = 0.0;
+    for (int i = 0; i < 6; ++i) sig_lab_out[i] = 0.0;
+    de_dm_lab_out[0] = de_dm_lab_out[1] = de_dm_lab_out[2] = 0.0;
+    if (mat.mel_law_kind == kMelNone) return;
+
+    const double m_c[3] = {
+        mat.crystal_rot[0][0] * m_lab[0] + mat.crystal_rot[1][0] * m_lab[1] + mat.crystal_rot[2][0] * m_lab[2],
+        mat.crystal_rot[0][1] * m_lab[0] + mat.crystal_rot[1][1] * m_lab[1] + mat.crystal_rot[2][1] * m_lab[2],
+        mat.crystal_rot[0][2] * m_lab[0] + mat.crystal_rot[1][2] * m_lab[1] + mat.crystal_rot[2][2] * m_lab[2],
+    };
+    double e_c[6];
+    for (int j = 0; j < 6; ++j) {
+        double s = 0.0;
+        for (int i = 0; i < 6; ++i) s += mat.bond_m_sigma[i][j] * e_voigt_lab[i];
+        e_c[j] = s;
+    }
+    const double e11 = e_c[0], e22 = e_c[1], e33 = e_c[2];
+    const double eps23 = 0.5 * e_c[3], eps13 = 0.5 * e_c[4], eps12 = 0.5 * e_c[5];
+    const double m1 = m_c[0], m2 = m_c[1], m3 = m_c[2];
+    constexpr double kThird = 1.0 / 3.0;
+
+    double sig_c[6]{};
+    double dm_c[3]{};
+    if (mat.mel_law_kind == kMelCubic) {
+        const double b1 = mat.b1, b2 = mat.b2;
+        sig_c[0] = b1 * (m1 * m1 - kThird);
+        sig_c[1] = b1 * (m2 * m2 - kThird);
+        sig_c[2] = b1 * (m3 * m3 - kThird);
+        sig_c[3] = b2 * m2 * m3;
+        sig_c[4] = b2 * m1 * m3;
+        sig_c[5] = b2 * m1 * m2;
+        dm_c[0] = 2.0 * b1 * e11 * m1 + 2.0 * b2 * (eps12 * m2 + eps13 * m3);
+        dm_c[1] = 2.0 * b1 * e22 * m2 + 2.0 * b2 * (eps12 * m1 + eps23 * m3);
+        dm_c[2] = 2.0 * b1 * e33 * m3 + 2.0 * b2 * (eps13 * m1 + eps23 * m2);
+    } else if (mat.mel_law_kind == kMelIsotropic) {
+        const double b = mat.iso_b_pa;
+        sig_c[0] = b * (m1 * m1 - kThird);
+        sig_c[1] = b * (m2 * m2 - kThird);
+        sig_c[2] = b * (m3 * m3 - kThird);
+        sig_c[3] = b * m2 * m3;
+        sig_c[4] = b * m1 * m3;
+        sig_c[5] = b * m1 * m2;
+        dm_c[0] = 2.0 * b * (e11 * m1 + eps12 * m2 + eps13 * m3);
+        dm_c[1] = 2.0 * b * (e22 * m2 + eps12 * m1 + eps23 * m3);
+        dm_c[2] = 2.0 * b * (e33 * m3 + eps13 * m1 + eps23 * m2);
+    } else if (mat.mel_law_kind == kMelHexagonal) {
+        const double b1 = mat.b1, b2 = mat.b2, b3 = mat.b3, b4 = mat.b4;
+        sig_c[0] = b1 * (m1 * m1 - kThird) + b2 * (m3 * m3 - kThird);
+        sig_c[1] = b1 * (m2 * m2 - kThird) + b2 * (m3 * m3 - kThird);
+        sig_c[2] = b3 * (m3 * m3 - kThird);
+        sig_c[3] = b4 * m2 * m3;
+        sig_c[4] = b4 * m1 * m3;
+        sig_c[5] = b1 * m1 * m2;
+        dm_c[0] = 2.0 * b1 * (e11 * m1 + eps12 * m2) + 2.0 * b4 * eps13 * m3;
+        dm_c[1] = 2.0 * b1 * (e22 * m2 + eps12 * m1) + 2.0 * b4 * eps23 * m3;
+        dm_c[2] = 2.0 * b2 * (e11 + e22) * m3 + 2.0 * b3 * e33 * m3
+                  + 2.0 * b4 * (eps13 * m1 + eps23 * m2);
+    }
+
+    e_mel_out = sig_c[0] * e_c[0] + sig_c[1] * e_c[1] + sig_c[2] * e_c[2]
+              + sig_c[3] * e_c[3] + sig_c[4] * e_c[4] + sig_c[5] * e_c[5];
+
+    for (int i = 0; i < 6; ++i) {
+        double s = 0.0;
+        for (int j = 0; j < 6; ++j) s += mat.bond_m_sigma[i][j] * sig_c[j];
+        sig_lab_out[i] = s;
+    }
+    for (int i = 0; i < 3; ++i) {
+        de_dm_lab_out[i] = mat.crystal_rot[i][0] * dm_c[0]
+                         + mat.crystal_rot[i][1] * dm_c[1]
+                         + mat.crystal_rot[i][2] * dm_c[2];
+    }
+}
+
+__host__ __device__ inline void eval_symmetric_mel_stress_only_device(
+    const DeviceElasticMaterial &mat,
+    const double m_lab[3],
+    double sig_lab_out[6])
+{
+    double zero_e[6]{};
+    double e_dummy = 0.0;
+    double dm_dummy[3]{};
+    eval_symmetric_mel_device(mat, m_lab, zero_e, e_dummy, sig_lab_out, dm_dummy);
+}
+
+/* Exact Melcher O(omega^2) rotational anisotropy energy, antisymmetric stress
+ * sigma_rot = [sigma_rot_yz, sigma_rot_xz, sigma_rot_xy] and dE_rot/dm
+ * matching Task 7 eval_cell_rotational_mel! */
+__host__ __device__ inline void eval_rotational_mel_device(
+    const DeviceElasticMaterial &mat,
+    const double m_lab[3],
+    const double omega_vec[3], /* [omega_yz, omega_xz, omega_xy] */
+    double &e_rot_out,
+    double sig_rot_out[3],
+    double de_dm_out[3])
+{
+    e_rot_out = 0.0;
+    sig_rot_out[0] = sig_rot_out[1] = sig_rot_out[2] = 0.0;
+    de_dm_out[0] = de_dm_out[1] = de_dm_out[2] = 0.0;
+    if (!mat.include_rotation || (!mat.has_uniaxial && !mat.has_cubic)) return;
+
+    /* Antisymmetric rotation tensor W_pq = omega_pq:
+     *   W = [[0, omega_xy, omega_xz], [-omega_xy, 0, omega_yz], [-omega_xz, -omega_yz, 0]]
+     *   delta m = -W * m (rotation of crystal axes by +W rotates m in crystal frame by -W)
+     *   and O(omega^2) term +0.5 * W^2 * m preserves |m'|=1 to O(omega^2)! */
+    const double wyz = omega_vec[0];
+    const double wxz = omega_vec[1];
+    const double wxy = omega_vec[2];
+    const double mx = m_lab[0], my = m_lab[1], mz = m_lab[2];
+
+    /* Wm = W * m */
+    const double wmx =  wxy * my + wxz * mz;
+    const double wmy = -wxy * mx + wyz * mz;
+    const double wmz = -wxz * mx - wyz * my;
+    /* W2m = W * (W * m) */
+    const double w2mx =  wxy * wmy + wxz * wmz;
+    const double w2my = -wxy * wmx + wyz * wmz;
+    const double w2mz = -wxz * wmx - wyz * wmy;
+
+    const double mp[3] = {
+        mx - wmx + 0.5 * w2mx,
+        my - wmy + 0.5 * w2my,
+        mz - wmz + 0.5 * w2mz,
+    };
+
+    auto eval_aniso_at = [&](const double mv[3], double &e_val, double g[3]) {
+        e_val = 0.0;
+        g[0] = g[1] = g[2] = 0.0;
+        if (mat.has_uniaxial) {
+            const double md = mv[0] * mat.u_axis[0] + mv[1] * mat.u_axis[1] + mv[2] * mat.u_axis[2];
+            const double s2 = 1.0 - md * md;
+            e_val += mat.ku1 * s2 + mat.ku2 * s2 * s2;
+            const double d = -2.0 * (mat.ku1 + 2.0 * mat.ku2 * s2) * md;
+            g[0] += d * mat.u_axis[0];
+            g[1] += d * mat.u_axis[1];
+            g[2] += d * mat.u_axis[2];
+        }
+        if (mat.has_cubic) {
+            const double m1 = mv[0] * mat.c1[0] + mv[1] * mat.c1[1] + mv[2] * mat.c1[2];
+            const double m2 = mv[0] * mat.c2[0] + mv[1] * mat.c2[1] + mv[2] * mat.c2[2];
+            const double m3 = mv[0] * mat.c3[0] + mv[1] * mat.c3[1] + mv[2] * mat.c3[2];
+            const double a1 = m1 * m1, a2 = m2 * m2, a3 = m3 * m3;
+            const double p2 = a1 * a2 + a2 * a3 + a3 * a1;
+            const double p3 = a1 * a2 * a3;
+            e_val += mat.kc1 * p2 + mat.kc2 * p3 + mat.kc3 * p2 * p2;
+            const double c_p2 = 2.0 * (mat.kc1 + 2.0 * mat.kc3 * p2);
+            const double d1 = c_p2 * m1 * (a2 + a3) + 2.0 * mat.kc2 * m1 * a2 * a3;
+            const double d2 = c_p2 * m2 * (a1 + a3) + 2.0 * mat.kc2 * m2 * a1 * a3;
+            const double d3 = c_p2 * m3 * (a1 + a2) + 2.0 * mat.kc2 * m3 * a1 * a2;
+            g[0] += d1 * mat.c1[0] + d2 * mat.c2[0] + d3 * mat.c3[0];
+            g[1] += d1 * mat.c1[1] + d2 * mat.c2[1] + d3 * mat.c3[1];
+            g[2] += d1 * mat.c1[2] + d2 * mat.c2[2] + d3 * mat.c3[2];
+        }
+    };
+
+    double e0 = 0.0, g0[3]{};
+    double ep = 0.0, gp[3]{};
+    eval_aniso_at(m_lab, e0, g0);
+    eval_aniso_at(mp, ep, gp);
+    e_rot_out = ep - e0;
+
+    /* Exact derivative d(ep)/d(w_k) via chain rule d(mp)/d(w_k):
+     *   d(mp)/d(w) = -dW*m + 0.5*(dW*(W*m) + W*(dW*m))
+     * Note sigma_rot_pq = 0.5 * d(e_rot)/d(omega_pq) since W_pq enters both (p,q) and (q,p).
+     * Wait: in Virieux divergence, f_p += d_q(sigma_sym_pq + sigma_rot_pq),
+     * and omega_pq = 0.5*(d_q u_p - d_p u_q), so delta E = sum sigma_rot_pq * (2 * delta omega_pq)
+     * => sigma_rot_pq = 0.5 * d(e_rot)/d(omega_pq)! */
+    const double dmp_dwyz[3] = {
+        0.5 * (wxy * mz - wxz * my),
+        -mz + 0.5 * (wmy * 0.0 + (-wxy * 0.0 + wxz * 0.0) + wmz * 1.0 - wyz * my - wxz * mx),
+        my + 0.5 * (-wmy - wyz * mz)
+    };
+    /* Clean exact chain rule for each k in {wyz, wxz, wxy}: */
+    auto apply_dW = [](int k, const double v[3], double out[3]) {
+        if (k == 0) { /* dW/d(wyz): (1,2)=+1, (2,1)=-1 */
+            out[0] = 0.0; out[1] = v[2]; out[2] = -v[1];
+        } else if (k == 1) { /* dW/d(wxz): (0,2)=+1, (2,0)=-1 */
+            out[0] = v[2]; out[1] = 0.0; out[2] = -v[0];
+        } else { /* dW/d(wxy): (0,1)=+1, (1,0)=-1 */
+            out[0] = v[1]; out[1] = -v[0]; out[2] = 0.0;
+        }
+    };
+    const double wm[3] = {wmx, wmy, wmz};
+    for (int k = 0; k < 3; ++k) {
+        double dWm[3], dW_Wm[3], W_dWm[3];
+        apply_dW(k, m_lab, dWm);
+        apply_dW(k, wm, dW_Wm);
+        W_dWm[0] =  wxy * dWm[1] + wxz * dWm[2];
+        W_dWm[1] = -wxy * dWm[0] + wyz * dWm[2];
+        W_dWm[2] = -wxz * dWm[0] - wyz * dWm[1];
+        double dmp[3] = {
+            -dWm[0] + 0.5 * (dW_Wm[0] + W_dWm[0]),
+            -dWm[1] + 0.5 * (dW_Wm[1] + W_dWm[1]),
+            -dWm[2] + 0.5 * (dW_Wm[2] + W_dWm[2]),
+        };
+        const double de_dw = gp[0] * dmp[0] + gp[1] * dmp[1] + gp[2] * dmp[2];
+        sig_rot_out[k] = 0.5 * de_dw;
+    }
+    (void)dmp_dwyz;
+
+    /* Exact derivative d(e_rot)/d(m_lab) = (I - W + 0.5*W^2)^T * gp - g0
+     * Since W^T = -W, (I - W + 0.5*W^2)^T = I + W + 0.5*W^2! */
+    const double wgp[3] = {
+         wxy * gp[1] + wxz * gp[2],
+        -wxy * gp[0] + wyz * gp[2],
+        -wxz * gp[0] - wyz * gp[1],
+    };
+    const double w2gp[3] = {
+         wxy * wgp[1] + wxz * wgp[2],
+        -wxy * wgp[0] + wyz * wgp[2],
+        -wxz * wgp[0] - wyz * wgp[1],
+    };
+    de_dm_out[0] = (gp[0] + wgp[0] + 0.5 * w2gp[0]) - g0[0];
+    de_dm_out[1] = (gp[1] + wgp[1] + 0.5 * w2gp[1]) - g0[1];
+    de_dm_out[2] = (gp[2] + wgp[2] + 0.5 * w2gp[2]) - g0[2];
+}
+
+/* L-stable scalar BDF2 / BDF1 viscoelastic free-surface closure (03:483-484). */
+__host__ __device__ inline double bdf_step_scalar_device(
+    double c55, double eta55, double r_np1,
+    double eps_n, double eps_nm1, double dt, bool use_bdf2)
+{
+    if (eta55 == 0.0 || dt <= 0.0) {
+        return r_np1 / (2.0 * c55);
+    }
+    if (use_bdf2) {
+        return (r_np1 + (eta55 / dt) * (4.0 * eps_n - eps_nm1))
+               / (2.0 * c55 + 3.0 * eta55 / dt);
+    }
+    return (r_np1 + (2.0 * eta55 / dt) * eps_n)
+           / (2.0 * c55 + 2.0 * eta55 / dt);
+}
+
+/* Exact known edge velocity/displacement gradients (g1 = d_q u_p, g2 = d_p u_q). */
+__host__ __device__ inline void edge_known_gammas_device(
+    const DeviceEdgeInfo &e,
+    const PaddedGridDims &dims,
+    const double *ux, const double *uy, const double *uz,
+    bool homogeneous_dirichlet,
+    double &g1_out, double &g2_out)
+{
+    const uint8_t p = (e.family == kEdgeYz) ? 1u : 0u;
+    const uint8_t q = (e.family == kEdgeXy) ? 1u : 2u;
+    const double inv_dq = (q == 0u) ? dims.inv_dx : ((q == 1u) ? dims.inv_dy : dims.inv_dz);
+    const double inv_dp = (p == 0u) ? dims.inv_dx : ((p == 1u) ? dims.inv_dy : dims.inv_dz);
+    const double ud_p = homogeneous_dirichlet ? 0.0 : e.u_dirichlet_p;
+    const double ud_q = homogeneous_dirichlet ? 0.0 : e.u_dirichlet_q;
+
+    g1_out = 0.0;
+    g2_out = 0.0;
+    if (e.kind == kEdgeInterior || e.kind == kEdgeDirichletP || e.kind == kEdgeGhostP) {
+        if (e.f_p_m >= 0 && e.f_p_p >= 0) {
+            g1_out = (dims.read_u(p, e.f_p_p, ux, uy, uz) - dims.read_u(p, e.f_p_m, ux, uy, uz)) * inv_dq;
+        } else if (e.f_p_m >= 0) {
+            g1_out = 2.0 * (ud_p - dims.read_u(p, e.f_p_m, ux, uy, uz)) * inv_dq;
+        } else if (e.f_p_p >= 0) {
+            g1_out = 2.0 * (dims.read_u(p, e.f_p_p, ux, uy, uz) - ud_p) * inv_dq;
+        }
+    } else if (e.kind == kEdgeDirichletQ || e.kind == kEdgeCornerBothDirichlet) {
+        if (e.f_p_m >= 0) {
+            g1_out = 2.0 * (ud_p - dims.read_u(p, e.f_p_m, ux, uy, uz)) * inv_dq;
+        } else if (e.f_p_p >= 0) {
+            g1_out = 2.0 * (dims.read_u(p, e.f_p_p, ux, uy, uz) - ud_p) * inv_dq;
+        }
+    }
+
+    if (e.kind == kEdgeInterior || e.kind == kEdgeDirichletQ || e.kind == kEdgeGhostQ) {
+        if (e.f_q_m >= 0 && e.f_q_p >= 0) {
+            g2_out = (dims.read_u(q, e.f_q_p, ux, uy, uz) - dims.read_u(q, e.f_q_m, ux, uy, uz)) * inv_dp;
+        } else if (e.f_q_m >= 0) {
+            g2_out = 2.0 * (ud_q - dims.read_u(q, e.f_q_m, ux, uy, uz)) * inv_dp;
+        } else if (e.f_q_p >= 0) {
+            g2_out = 2.0 * (dims.read_u(q, e.f_q_p, ux, uy, uz) - ud_q) * inv_dp;
+        }
+    } else if (e.kind == kEdgeDirichletP || e.kind == kEdgeCornerBothDirichlet) {
+        if (e.f_q_m >= 0) {
+            g2_out = 2.0 * (ud_q - dims.read_u(q, e.f_q_m, ux, uy, uz)) * inv_dp;
+        } else if (e.f_q_p >= 0) {
+            g2_out = 2.0 * (dims.read_u(q, e.f_q_p, ux, uy, uz) - ud_q) * inv_dp;
+        }
+    }
+}
+
+} // namespace elastodynamics
+} // namespace fdm
+} // namespace fullmag
+
+#endif /* FULLMAG_FDM_GPU_CUDA_ELASTODYNAMICS_HPP */

@@ -1078,6 +1078,7 @@ pub(crate) struct NativeFdmBackend {
     stats_policy: NativeStatsPolicy,
     rotated_dmi_only: bool,
     centered_aligned_multilayer: bool,
+    has_elastodynamics: bool,
 }
 
 #[cfg(feature = "cuda")]
@@ -1941,6 +1942,21 @@ impl NativeFdmBackend {
         } else {
             None
         };
+        let mut has_elastodynamics = false;
+        if let Some(elasto) = plan.elastodynamics.as_ref() {
+            if elasto.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
+                if let Err(err) = super::elastodynamics_binding::bind_elastodynamics_to_handle(
+                    handle,
+                    elasto,
+                    None,
+                    Some(plan),
+                ) {
+                    unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                    return Err(err);
+                }
+                has_elastodynamics = true;
+            }
+        }
         Ok(Self {
             handle,
             cell_count,
@@ -1960,6 +1976,7 @@ impl NativeFdmBackend {
                 && plan.interfacial_dmi.is_none()
                 && plan.bulk_dmi.is_none(),
             centered_aligned_multilayer,
+            has_elastodynamics,
         })
     }
 
@@ -2021,6 +2038,9 @@ impl NativeFdmBackend {
         // This is the last typed boundary before the dense carrier is flattened
         // into nullable ABI pointers. Never let malformed or stale selection
         // evidence reach a device probe, allocation, or native repair path.
+        super::elastodynamics_binding::ensure_cuda_elastodynamics_supported(
+            plan.elastodynamics.as_ref(),
+        )?;
         validate_native_frozen_spins_plan(plan)?;
         crate::antenna_fields::validate_fdm_antenna_sample_counts(
             plan,
@@ -2793,6 +2813,21 @@ impl NativeFdmBackend {
                 return Err(RunError { message });
             }
         }
+        let mut has_elastodynamics = false;
+        if let Some(elasto) = plan.elastodynamics.as_ref() {
+            if elasto.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
+                if let Err(err) = super::elastodynamics_binding::bind_elastodynamics_to_handle(
+                    handle,
+                    elasto,
+                    Some(plan),
+                    None,
+                ) {
+                    unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                    return Err(err);
+                }
+                has_elastodynamics = true;
+            }
+        }
         Ok(Self {
             handle,
             cell_count: m_flat.len() / 3,
@@ -2813,7 +2848,162 @@ impl NativeFdmBackend {
                 && plan.interfacial_dmi.is_none()
                 && plan.bulk_dmi.is_none(),
             centered_aligned_multilayer: false,
+            has_elastodynamics,
         })
+    }
+
+    pub(crate) fn has_elastodynamics(&self) -> bool {
+        self.has_elastodynamics
+    }
+
+    pub(crate) fn get_mech_scalars(&self) -> Result<(f64, f64, f64, f64, f64, f64), RunError> {
+        if !self.has_elastodynamics {
+            return Ok((0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        }
+        let mut e_el = 0.0;
+        let mut e_kin_el = 0.0;
+        let mut e_mel = 0.0;
+        let mut res = 0.0;
+        let mut max_u = 0.0;
+        let mut max_eps = 0.0;
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_get_mech_scalars_v1(
+                self.handle,
+                &mut e_el,
+                &mut e_kin_el,
+                &mut e_mel,
+                &mut res,
+                &mut max_u,
+                &mut max_eps,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("fullmag_fdm_backend_get_mech_scalars_v1 failed"));
+        }
+        Ok((e_el, e_kin_el, e_mel, res, max_u, max_eps))
+    }
+
+    pub(crate) fn copy_mech_field_f64(
+        &self,
+        field_id: u32,
+        len: usize,
+    ) -> Result<Vec<f64>, RunError> {
+        let mut out = vec![0.0_f64; len];
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_copy_mech_field_f64_v1(
+                self.handle,
+                field_id,
+                out.as_mut_ptr(),
+                len as u64,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("fullmag_fdm_backend_copy_mech_field_f64_v1 failed"));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn solve_mech_quasistatic(&mut self, time_s: f64) -> Result<(), RunError> {
+        if !self.has_elastodynamics {
+            return Ok(());
+        }
+        let rc = unsafe { ffi::fullmag_fdm_backend_solve_mech_quasistatic_v1(self.handle, time_s) };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("fullmag_fdm_backend_solve_mech_quasistatic_v1 failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn create_elastic_only(plan: &fullmag_ir::FdmPlanIR) -> Result<Self, RunError> {
+        let Some(elasto) = plan.elastodynamics.as_ref() else {
+            return Err(RunError {
+                message: "CUDA elastic_only plan missing FdmElastodynamicsPlanIR".to_string(),
+            });
+        };
+        let precision_u32 = match plan.precision {
+            fullmag_ir::ExecutionPrecision::Single => {
+                ffi::fullmag_fdm_precision::FULLMAG_FDM_PRECISION_SINGLE as u32
+            }
+            fullmag_ir::ExecutionPrecision::Double => {
+                ffi::fullmag_fdm_precision::FULLMAG_FDM_PRECISION_DOUBLE as u32
+            }
+        };
+        let mut handle: *mut ffi::fullmag_fdm_backend = std::ptr::null_mut();
+        let rc = unsafe {
+            ffi::fullmag_fdm_context_create_elastic_only_v1(precision_u32, &mut handle)
+        };
+        if rc != ffi::FULLMAG_FDM_OK || handle.is_null() {
+            return Err(RunError {
+                message: format!("fullmag_fdm_context_create_elastic_only_v1 failed (rc={rc})"),
+            });
+        }
+        if let Err(err) = super::elastodynamics_binding::bind_elastodynamics_to_handle(
+            handle,
+            elasto,
+            Some(plan),
+            None,
+        ) {
+            unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+            return Err(err);
+        }
+        Ok(Self {
+            handle,
+            cell_count: 0,
+            active_mask: None,
+            ms_field: None,
+            frozen_mask: None,
+            precision: plan.precision,
+            precision_policy: plan.precision_policy.clone(),
+            damping: 0.0,
+            precession_enabled: false,
+            gpu_transport_bound: false,
+            adaptive_timestep_enabled: false,
+            stats_policy: NativeStatsPolicy::none(1),
+            rotated_dmi_only: false,
+            centered_aligned_multilayer: false,
+            has_elastodynamics: true,
+        })
+    }
+
+    pub(crate) fn step_mech_only(
+        &mut self,
+        start_time_s: f64,
+        dt_s: f64,
+    ) -> Result<(), RunError> {
+        if !self.has_elastodynamics {
+            return Ok(());
+        }
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_step_mech_only_v1(self.handle, start_time_s, dt_s)
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("fullmag_fdm_backend_step_mech_only_v1 failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fsal_rhs_evaluations_saved(&self) -> u64 {
+        let mut telemetry = ffi::fullmag_fdm_fsal_telemetry_v2 {
+            abi_version: ffi::FULLMAG_FDM_FSAL_TELEMETRY_ABI_V2,
+            struct_size: std::mem::size_of::<ffi::fullmag_fdm_fsal_telemetry_v2>() as u32,
+            fsal_reused: 0,
+            fsal_invalidation_reason: ffi::FULLMAG_FDM_FSAL_INVALIDATION_NONE,
+            fsal_invalidation_count: 0,
+            rhs_evaluations_saved: 0,
+            thermal_rng_draws: 0,
+            accepted_step_index: 0,
+            stale_publication_count: 0,
+            transaction_commit_count: 0,
+            invalidation_reason_counts: [0; ffi::FULLMAG_FDM_FSAL_INVALIDATION_REASON_COUNT],
+        };
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_get_fsal_telemetry_v2(self.handle, &mut telemetry)
+        };
+        if rc == ffi::FULLMAG_FDM_OK {
+            telemetry.rhs_evaluations_saved
+        } else {
+            0
+        }
     }
 
     fn split_dmi_energy(&self, aggregate_dmi_energy: f64) -> (f64, f64) {
@@ -2991,6 +3181,22 @@ impl NativeFdmBackend {
             },
             ..StepStats::default()
         };
+        if self.has_elastodynamics && self.stats_policy.mode == NativeStatsMode::Full {
+            let (e_el, e_kin_el, e_mel, res, _, _) = self.get_mech_scalars()?;
+            step_stats.e_el = e_el;
+            step_stats.e_kin_el = e_kin_el;
+            step_stats.e_mel = e_mel;
+            step_stats.elastic_residual_norm = res;
+            step_stats.e_total = step_stats.e_ex
+                + step_stats.e_demag
+                + step_stats.e_ext
+                + step_stats.e_ani
+                + step_stats.e_dmi
+                + step_stats.e_rotated_dmi
+                + e_mel
+                + e_el
+                + e_kin_el;
+        }
         step_stats.per_object_scalars = single_object_scalars("free", &step_stats);
         Ok(Some(step_stats))
     }
@@ -4398,7 +4604,7 @@ impl NativeFdmBackend {
         let native_metrics =
             validate_native_step_metrics(stats.max_torque_Apm, stats.max_rhs_amplitude)?;
         let (e_dmi, e_rotated_dmi) = self.split_dmi_energy(stats.dmi_energy_joules);
-        Ok(StepStats {
+        let mut step_stats = StepStats {
             step: stats.step,
             time: stats.time_seconds,
             dt: stats.dt_seconds,
@@ -4421,7 +4627,24 @@ impl NativeFdmBackend {
             hot_loop_control_scalar_d2h_bytes: stats.hot_loop_control_scalar_d2h_bytes,
             hot_loop_control_scalar_host_sync_count: stats.hot_loop_control_scalar_host_sync_count,
             ..StepStats::default()
-        })
+        };
+        if self.has_elastodynamics {
+            let (e_el, e_kin_el, e_mel, res, _, _) = self.get_mech_scalars()?;
+            step_stats.e_el = e_el;
+            step_stats.e_kin_el = e_kin_el;
+            step_stats.e_mel = e_mel;
+            step_stats.elastic_residual_norm = res;
+            step_stats.e_total = step_stats.e_ex
+                + step_stats.e_demag
+                + step_stats.e_ext
+                + step_stats.e_ani
+                + step_stats.e_dmi
+                + step_stats.e_rotated_dmi
+                + e_mel
+                + e_el
+                + e_kin_el;
+        }
+        Ok(step_stats)
     }
 
     pub fn snapshot_step_stats(&mut self, grid: [u32; 3]) -> Result<StepStats, RunError> {
@@ -5259,6 +5482,7 @@ mod tests {
             stats_policy: NativeStatsPolicy::full(1),
             rotated_dmi_only: false,
             centered_aligned_multilayer: false,
+            has_elastodynamics: false,
         };
         let request = LivePreviewRequest {
             quantity: "frozen_spins".to_string(),

@@ -43,6 +43,7 @@ struct FemMeshRuntimeState {
     // Stable content revision for the local-node periodic reduction map.
     uint64_t periodic_map_revision = 0;
     std::unordered_set<uint32_t> periodic_boundary_marker_set;
+    std::unordered_set<uint32_t> non_magnetic_solid_markers;
     std::vector<uint8_t> magnetic_element_mask;
     std::vector<uint8_t> magnetic_node_mask;
     std::vector<double> node_volumes;
@@ -106,7 +107,8 @@ bool validate_supported_physics_topology(
 bool validate_mixed_body_certificate_v2(
     const fullmag_fem_plan_desc &plan,
     const fullmag_fem_mixed_body_certificate_v2 *certificate,
-    std::string &error);
+    std::string &error,
+    const std::unordered_set<uint32_t> *non_magnetic_solid_markers = nullptr);
 
 /*
  * Initialize magnetic element and node masks from imported FEM mesh markers.

@@ -95,6 +95,7 @@ mod tests {
             hot_loop_compute_h2d_bytes: 0,
             hot_loop_compute_d2h_bytes: 0,
             hot_loop_compute_host_sync_count: 0,
+            cuda_wait_mode: None,
             accounting_valid: true,
         };
         let mut terminal_side_effects = 0;
@@ -435,10 +436,12 @@ pub(crate) fn finalize_native_fem_relaxation(
     if engine == FemEngine::NativeGpu {
         if let Some(receipt_request) = finalization.fem_gpu_receipt_request.as_deref() {
             let native_receipt = backend.gpu_execution_receipt()?;
+            let cuda_wait_mode = backend.cuda_wait_mode_provenance()?;
             if plan.relaxation.as_ref().is_some_and(|control| {
                 super::algorithm::is_direct_minimizer(control.algorithm)
             }) {
-                let receipt = native_receipt.into_minimizer_provenance(receipt_request)?;
+                let mut receipt = native_receipt.into_minimizer_provenance(receipt_request)?;
+                receipt.accounting.cuda_wait_mode = Some(cuda_wait_mode);
                 if receipt_request == "strict_device" {
                     let initial_torque_convergence = final_stats.step == 0
                         && finalization.terminal_stats.as_ref().is_some_and(|stats| stats.step == 0)
@@ -464,7 +467,8 @@ pub(crate) fn finalize_native_fem_relaxation(
                 }
                 final_provenance.fem_gpu_minimizer_execution_receipt = Some(receipt);
             } else {
-                let receipt = native_receipt.into_provenance(receipt_request);
+                let mut receipt = native_receipt.into_provenance(receipt_request);
+                receipt.cuda_wait_mode = Some(cuda_wait_mode);
                 run_after_strict_receipt_gate(&receipt, receipt_request, || {
                     final_provenance.fem_gpu_execution_receipt = Some(receipt.clone())
                 })?;
@@ -767,6 +771,16 @@ pub(crate) fn finalize_native_fem_relaxation(
                 final_stats.time,
                 final_stats.dt,
             )?)?;
+        } else if backend.has_cpu_mechanics()
+            && super::snapshots::is_mechanics_field_snapshot(&name)
+        {
+            artifacts.record_field_snapshot(super::snapshots::build_mechanics_field_snapshot(
+                backend,
+                &name,
+                final_stats.step,
+                final_stats.time,
+                final_stats.dt,
+            )?)?;
         } else if artifacts.is_streaming() {
             let snapshot = backend.begin_field_snapshot(
                 &name,
@@ -812,6 +826,22 @@ pub(crate) fn finalize_native_fem_relaxation(
                     final_stats.time,
                     final_stats.dt,
                 )?)?;
+            }
+        } else if backend.has_cpu_mechanics()
+            && super::snapshots::is_mechanics_field_snapshot(&schedule.name)
+        {
+            let snap = super::snapshots::build_mechanics_field_snapshot(
+                backend,
+                &schedule.name,
+                final_stats.step,
+                final_stats.time,
+                final_stats.dt,
+            )?;
+            if copy_diagnostic {
+                diagnostic_field_snapshots.push(snap.clone());
+            }
+            if enqueue_payload {
+                artifacts.record_field_snapshot(snap)?;
             }
         } else if artifacts.is_streaming() {
             if enqueue_payload {
@@ -936,6 +966,12 @@ pub(crate) fn finalize_native_fem_relaxation(
         finalization_field_copy_bytes.saturating_add(vector3_f64_bytes(final_magnetization.len()));
     let mut diagnostic_steps = artifacts.take_solver_steps();
     let final_cpu_fixed_coupling = backend.cpu_fixed_coupling_telemetry()?;
+    let final_mech_solver = if backend.has_cpu_mechanics() {
+        backend.mechanics_resolved_linear_solver()?
+    } else {
+        None
+    };
+    let mut replace_provenance = false;
     if final_cpu_fixed_coupling.is_some() {
         final_stats.cpu_fixed_coupling = final_cpu_fixed_coupling.clone();
         if let Some(last) = steps.last_mut() {
@@ -945,6 +981,13 @@ pub(crate) fn finalize_native_fem_relaxation(
             last.cpu_fixed_coupling = final_cpu_fixed_coupling.clone();
         }
         final_provenance.cpu_fixed_coupling = final_cpu_fixed_coupling;
+        replace_provenance = true;
+    }
+    if final_mech_solver.is_some() && final_provenance.resolved_linear_solver != final_mech_solver {
+        final_provenance.resolved_linear_solver = final_mech_solver;
+        replace_provenance = true;
+    }
+    if replace_provenance {
         artifacts.replace_provenance_synchronously(final_provenance)?;
     }
     let (mut field_snapshots, field_snapshot_count, provenance) = artifacts.finish();

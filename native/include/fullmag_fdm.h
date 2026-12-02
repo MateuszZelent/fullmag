@@ -26,7 +26,9 @@
 #ifndef FULLMAG_FDM_H
 #define FULLMAG_FDM_H
 
+#include <stddef.h>
 #include <stdint.h>
+#include "fullmag_cuda_wait_mode.h"
 #include "fullmag/fdm/transport/gpu_abi_v1.h"
 #include "mtj_abi_v1.h"
 
@@ -45,6 +47,7 @@ extern "C" {
 #define FULLMAG_FDM_ERR_ABI -6
 #define FULLMAG_FDM_ERR_MTJ_BREAKDOWN -7
 #define FULLMAG_FDM_ERR_MTJ_NUMERICAL -8
+#define FULLMAG_FDM_ERR_UNSUPPORTED -9
 
 /*
  * Region ids are unbounded uint32 values. Exchange between regions is carried
@@ -59,6 +62,9 @@ extern "C" {
 #define FULLMAG_FDM_CAPABILITY_HOST_MULTIPLIER_DRIVES_V1 (UINT64_C(1) << 1)
 /* Multilayer MTJ FVM charge, MgO Robin barrier, VCMA, STT, Oersted, and circuit DAE v1. */
 #define FULLMAG_FDM_CAPABILITY_MTJ_TRANSPORT_CIRCUIT_V1 (UINT64_C(1) << 2)
+/* Append-only elastodynamics / coupled magnetoelastic ABI v1. */
+#define FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 UINT32_C(1)
+#define FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 (UINT64_C(1) << 3)
 #define FULLMAG_FDM_PLAN_DESC_ABI_V2 UINT32_C(2)
 #define FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_LAYERS_ABI_V1 UINT32_C(1)
@@ -2171,6 +2177,11 @@ int fullmag_fdm_backend_execution_receipt_v2(
     fullmag_fdm_backend *handle,
     fullmag_fdm_execution_receipt_v2 *out_receipt);
 
+/** Query the effective CUDA wait scheduling mode captured at backend creation. */
+int fullmag_fdm_backend_get_cuda_wait_mode_provenance_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_cuda_wait_mode_provenance_v1 *out_provenance);
+
 /**
  * Return the last error message, or NULL if no error.
  * The pointer is valid until the next API call on this handle.
@@ -2751,6 +2762,691 @@ fullmag_fdm_cpu_oersted_abi_layout_manifest_get_v1(void);
 int fullmag_fdm_cpu_oersted_solve_v1(
     const fullmag_fdm_cpu_oersted_request_v1 *request,
     fullmag_fdm_cpu_oersted_result_v1 *result);
+
+/* ── Append-only FDM Elastodynamics, Floquet 1D & CPU HPC ABI v1 ── */
+
+typedef enum {
+    FULLMAG_FDM_MECH_MODE_DISABLED       = 0,
+    FULLMAG_FDM_MECH_MODE_PRESCRIBED     = 1, /* Mode 1: prescribed strain */
+    FULLMAG_FDM_MECH_MODE_QUASISTATIC    = 2, /* Mode 2: div(sigma_tot) = 0 (cuDSS / PARDISO / GMG) */
+    FULLMAG_FDM_MECH_MODE_VERLET_SUBCYC  = 3, /* Mode 3a: explicit Velocity-Verlet + Hermite FSAL multirate */
+    FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI    = 4, /* Mode 3b: IMEX-z (beta_z=1/2) with scalar Thomas */
+    FULLMAG_FDM_MECH_MODE_IMPLICIT_HHT   = 5, /* Mode 3c: 3D HHT-alpha / Newmark-beta */
+} fullmag_fdm_mech_mode;
+
+typedef enum {
+    FULLMAG_FDM_MECH_LAYOUT_VIRIEUX_SPLIT_ANIS = 1, /* Default production staggered grid (Nz >= 2) */
+    FULLMAG_FDM_MECH_LAYOUT_LEBEDEV_4GRID      = 2, /* Optional 4-subgrid for strong contrasts */
+    FULLMAG_FDM_MECH_LAYOUT_PLANE_STRESS_2D    = 3, /* 2D membrane reduction for Nz == 1 monolayers */
+} fullmag_fdm_mech_layout;
+
+typedef enum {
+    FULLMAG_FDM_LINEAR_SOLVER_AUTO             = 0,
+    FULLMAG_FDM_LINEAR_SOLVER_DIRECT_CUDSS_MKL = 1, /* cuDSS Cholesky on GPU / MKL PARDISO on CPU */
+    FULLMAG_FDM_LINEAR_SOLVER_SPECTRAL_Z_PCG   = 2, /* Only for PBC/Roller without Omega_air voids */
+    FULLMAG_FDM_LINEAR_SOLVER_GEOMETRIC_MG     = 3, /* Matrix-free GMG with z-line smoother */
+} fullmag_fdm_mech_linear_solver;
+
+typedef struct fullmag_fdm_elastic_material_v1 {
+    double density_kg_m3;               /* Mass density rho [kg/m^3] */
+    double c_voigt_upper_pa[21];        /* Upper triangle of 6x6 stiffness C' row-major [Pa] */
+    double eta_voigt_upper_pas[21];     /* Upper triangle of 6x6 Kelvin-Voigt viscosity [Pa*s] */
+    double rayleigh_gamma_inv_s;        /* Mass-proportional Rayleigh damping [1/s] */
+    double b_mel_sym_pa[6];             /* Magnetoelastic constants (B1, B2 or B1..B4 hex) [Pa] */
+    double crystal_rot_row_major[9];    /* Crystal axis rotation matrix R_c 3x3 */
+    uint32_t symmetry_class;            /* Isotropic / Cubic / Hexagonal / Trigonal / Triclinic */
+    uint32_t reserved0;
+} fullmag_fdm_elastic_material_v1;
+
+typedef enum {
+    FULLMAG_FDM_MECH_BC_TRACTION_FREE  = 0,
+    FULLMAG_FDM_MECH_BC_CLAMPED        = 1,
+    FULLMAG_FDM_MECH_BC_ROLLER_SYM     = 2,
+    FULLMAG_FDM_MECH_BC_PERIODIC       = 3,
+    FULLMAG_FDM_MECH_BC_TRACTION_DRIVE = 4,
+    FULLMAG_FDM_MECH_BC_SPONGE_ABL     = 5,
+    FULLMAG_FDM_MECH_BC_ADE_CFS_PML    = 6,
+} fullmag_fdm_mech_bc_kind;
+
+typedef struct fullmag_fdm_mech_bc_desc_v1 {
+    uint32_t face_id;                   /* 0=-X, 1=+X, 2=-Y, 3=+Y, 4=-Z, 5=+Z */
+    fullmag_fdm_mech_bc_kind kind;
+    uint32_t absorber_cells;            /* ABL / ADE-CFS-PML width in cells */
+    uint32_t drive_expr_id;             /* Time-drive identifier (e.g. IDT SAW) */
+    double target_reflection;           /* Target R_0 (e.g. 1e-4 for ABL, 1e-6 for PML) */
+    double cfs_f0_hz;                   /* Reference frequency f_0 for ADE-CFS-PML [Hz] */
+    double prescribed_value[3];         /* Constant u_D [m] or traction amplitude t_0 [Pa] */
+} fullmag_fdm_mech_bc_desc_v1;
+
+typedef struct fullmag_fdm_acoustic_drive_desc_v1 {
+    uint32_t drive_kind;                /* 1=IdtSurface, 2=PicosecondLaserStrain, 3=HarmonicTraction */
+    uint32_t face_id;                   /* 0=-X..5=+Z */
+    double geometry_params[8];          /* center[3], dir[3], pitch_m, aperture_m or depth_m, spot_r */
+    double waveform_params[8];          /* amp[3], freq_hz, phase_rad, t0_s, tau_rise_s, tau_cool_s */
+} fullmag_fdm_acoustic_drive_desc_v1;
+
+typedef struct fullmag_fdm_mech_checkpoint_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint64_t pitched_element_count;
+    void *u_xyz_host;                   /* Face displacement buffer (f32 or f64 per context) */
+    void *v_xyz_host;                   /* Face velocity buffer */
+    void *pml_psi_host;                 /* Optional ADE-CFS-PML memory + BDF2 boundary history */
+    uint64_t pml_psi_bytes;
+} fullmag_fdm_mech_checkpoint_v1;
+
+typedef struct fullmag_fdm_elastodynamics_desc_v1 {
+    uint32_t abi_version;               /* FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 */
+    uint32_t struct_size;               /* sizeof(fullmag_fdm_elastodynamics_desc_v1) */
+    fullmag_fdm_mech_mode mode;
+    fullmag_fdm_mech_layout layout;
+    fullmag_fdm_mech_linear_solver linear_solver;
+    fullmag_fdm_grid_desc mech_grid;
+    uint32_t mag_subgrid_offset[3];
+    uint32_t include_rotational_mel;
+    double hht_alpha;
+    double cfl_safety;
+    double linear_tol;
+    double adaptive_u_atol_m;
+    double adaptive_u_rtol;
+    double thermal_temperature_k;
+    uint64_t thermal_rng_seed;
+    uint32_t linear_max_iter;
+    uint32_t material_count;
+    const fullmag_fdm_elastic_material_v1 *materials;
+    const uint8_t *domain_mask;
+    const uint8_t *material_id;
+    uint64_t cell_count;
+    const fullmag_fdm_mech_bc_desc_v1 *boundary_conditions;
+    uint32_t boundary_condition_count;
+    uint32_t acoustic_drive_count;
+    const fullmag_fdm_acoustic_drive_desc_v1 *acoustic_drives;
+} fullmag_fdm_elastodynamics_desc_v1;
+
+typedef struct fullmag_fdm_floquet_1d_desc_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    const fullmag_fdm_elastodynamics_desc_v1 *elastodynamics;
+    const double *m0_layers_xyz;        /* 3 * nz_mag */
+    const double *u0_layers_xyz;        /* 3 * (nz_mech + 1) */
+    const double *k_xy_rad_per_m;       /* 2 * k_point_count */
+    double gyromagnetic_ratio;
+    double gilbert_alpha;
+    double external_field_a_per_m[3];
+    uint32_t nz_mag;
+    uint32_t nz_mech;
+    uint32_t k_point_count;
+    uint32_t requested_mode_count;
+} fullmag_fdm_floquet_1d_desc_v1;
+
+typedef struct fullmag_fdm_floquet_1d_result_v1 {
+    double *out_omega_re_rad_s;         /* k_point_count * requested_mode_count */
+    double *out_omega_im_rad_s;         /* k_point_count * requested_mode_count */
+    double *out_hybridization_chi_ph;   /* k_point_count * requested_mode_count */
+    double *out_eigenvectors_re_im;     /* optional z-profiles (NULL when omitted) */
+} fullmag_fdm_floquet_1d_result_v1;
+
+#if defined(__cplusplus)
+static_assert(static_cast<uint64_t>(FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_VERLET) == (UINT64_C(1) << 19),
+              "FDM elastodynamics Verlet operator bit mismatch");
+static_assert(static_cast<uint64_t>(FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_IMEX_Z) == (UINT64_C(1) << 20),
+              "FDM elastodynamics IMEX-z operator bit mismatch");
+static_assert(static_cast<uint64_t>(FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE) == (UINT64_C(1) << 21),
+              "FDM mechanics direct solve operator bit mismatch");
+static_assert(static_cast<uint64_t>(FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE) == (UINT64_C(1) << 22),
+              "FDM mechanics iterative solve operator bit mismatch");
+
+static_assert(sizeof(fullmag_fdm_mech_mode) == 4, "fullmag_fdm_mech_mode size mismatch");
+static_assert(sizeof(fullmag_fdm_mech_layout) == 4, "fullmag_fdm_mech_layout size mismatch");
+static_assert(sizeof(fullmag_fdm_mech_linear_solver) == 4, "fullmag_fdm_mech_linear_solver size mismatch");
+static_assert(sizeof(fullmag_fdm_mech_bc_kind) == 4, "fullmag_fdm_mech_bc_kind size mismatch");
+
+static_assert(sizeof(fullmag_fdm_elastic_material_v1) == 480, "fullmag_fdm_elastic_material_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_elastic_material_v1) == 8, "fullmag_fdm_elastic_material_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_elastic_material_v1, density_kg_m3) == 0, "density_kg_m3 offset");
+static_assert(offsetof(fullmag_fdm_elastic_material_v1, c_voigt_upper_pa) == 8, "c_voigt_upper_pa offset");
+static_assert(offsetof(fullmag_fdm_elastic_material_v1, eta_voigt_upper_pas) == 176, "eta_voigt_upper_pas offset");
+static_assert(offsetof(fullmag_fdm_elastic_material_v1, rayleigh_gamma_inv_s) == 344, "rayleigh_gamma_inv_s offset");
+static_assert(offsetof(fullmag_fdm_elastic_material_v1, b_mel_sym_pa) == 352, "b_mel_sym_pa offset");
+static_assert(offsetof(fullmag_fdm_elastic_material_v1, crystal_rot_row_major) == 400, "crystal_rot_row_major offset");
+static_assert(offsetof(fullmag_fdm_elastic_material_v1, symmetry_class) == 472, "symmetry_class offset");
+static_assert(offsetof(fullmag_fdm_elastic_material_v1, reserved0) == 476, "reserved0 offset");
+
+static_assert(sizeof(fullmag_fdm_mech_bc_desc_v1) == 56, "fullmag_fdm_mech_bc_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_mech_bc_desc_v1) == 8, "fullmag_fdm_mech_bc_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_mech_bc_desc_v1, face_id) == 0, "face_id offset");
+static_assert(offsetof(fullmag_fdm_mech_bc_desc_v1, kind) == 4, "kind offset");
+static_assert(offsetof(fullmag_fdm_mech_bc_desc_v1, absorber_cells) == 8, "absorber_cells offset");
+static_assert(offsetof(fullmag_fdm_mech_bc_desc_v1, drive_expr_id) == 12, "drive_expr_id offset");
+static_assert(offsetof(fullmag_fdm_mech_bc_desc_v1, target_reflection) == 16, "target_reflection offset");
+static_assert(offsetof(fullmag_fdm_mech_bc_desc_v1, cfs_f0_hz) == 24, "cfs_f0_hz offset");
+static_assert(offsetof(fullmag_fdm_mech_bc_desc_v1, prescribed_value) == 32, "prescribed_value offset");
+
+static_assert(sizeof(fullmag_fdm_acoustic_drive_desc_v1) == 136, "fullmag_fdm_acoustic_drive_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_acoustic_drive_desc_v1) == 8, "fullmag_fdm_acoustic_drive_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_acoustic_drive_desc_v1, drive_kind) == 0, "drive_kind offset");
+static_assert(offsetof(fullmag_fdm_acoustic_drive_desc_v1, face_id) == 4, "face_id offset");
+static_assert(offsetof(fullmag_fdm_acoustic_drive_desc_v1, geometry_params) == 8, "geometry_params offset");
+static_assert(offsetof(fullmag_fdm_acoustic_drive_desc_v1, waveform_params) == 72, "waveform_params offset");
+
+static_assert(sizeof(fullmag_fdm_mech_checkpoint_v1) == 48, "fullmag_fdm_mech_checkpoint_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_mech_checkpoint_v1) == 8, "fullmag_fdm_mech_checkpoint_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_mech_checkpoint_v1, abi_version) == 0, "abi_version offset");
+static_assert(offsetof(fullmag_fdm_mech_checkpoint_v1, struct_size) == 4, "struct_size offset");
+static_assert(offsetof(fullmag_fdm_mech_checkpoint_v1, pitched_element_count) == 8, "pitched_element_count offset");
+static_assert(offsetof(fullmag_fdm_mech_checkpoint_v1, u_xyz_host) == 16, "u_xyz_host offset");
+static_assert(offsetof(fullmag_fdm_mech_checkpoint_v1, v_xyz_host) == 24, "v_xyz_host offset");
+static_assert(offsetof(fullmag_fdm_mech_checkpoint_v1, pml_psi_host) == 32, "pml_psi_host offset");
+static_assert(offsetof(fullmag_fdm_mech_checkpoint_v1, pml_psi_bytes) == 40, "pml_psi_bytes offset");
+
+static_assert(sizeof(fullmag_fdm_elastodynamics_desc_v1) == 200, "fullmag_fdm_elastodynamics_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_elastodynamics_desc_v1) == 8, "fullmag_fdm_elastodynamics_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, abi_version) == 0, "abi_version offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, struct_size) == 4, "struct_size offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, mode) == 8, "mode offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, layout) == 12, "layout offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, linear_solver) == 16, "linear_solver offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, mech_grid) == 24, "mech_grid offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, mag_subgrid_offset) == 64, "mag_subgrid_offset offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, include_rotational_mel) == 76, "include_rotational_mel offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, hht_alpha) == 80, "hht_alpha offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, cfl_safety) == 88, "cfl_safety offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, linear_tol) == 96, "linear_tol offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, adaptive_u_atol_m) == 104, "adaptive_u_atol_m offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, adaptive_u_rtol) == 112, "adaptive_u_rtol offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, thermal_temperature_k) == 120, "thermal_temperature_k offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, thermal_rng_seed) == 128, "thermal_rng_seed offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, linear_max_iter) == 136, "linear_max_iter offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, material_count) == 140, "material_count offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, materials) == 144, "materials offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, domain_mask) == 152, "domain_mask offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, material_id) == 160, "material_id offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, cell_count) == 168, "cell_count offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, boundary_conditions) == 176, "boundary_conditions offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, boundary_condition_count) == 184, "boundary_condition_count offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, acoustic_drive_count) == 188, "acoustic_drive_count offset");
+static_assert(offsetof(fullmag_fdm_elastodynamics_desc_v1, acoustic_drives) == 192, "acoustic_drives offset");
+
+static_assert(sizeof(fullmag_fdm_floquet_1d_desc_v1) == 96, "fullmag_fdm_floquet_1d_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_floquet_1d_desc_v1) == 8, "fullmag_fdm_floquet_1d_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_floquet_1d_desc_v1, abi_version) == 0, "abi_version offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_desc_v1, struct_size) == 4, "struct_size offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_desc_v1, elastodynamics) == 8, "elastodynamics offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_desc_v1, m0_layers_xyz) == 16, "m0_layers_xyz offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_desc_v1, u0_layers_xyz) == 24, "u0_layers_xyz offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_desc_v1, k_xy_rad_per_m) == 32, "k_xy_rad_per_m offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_desc_v1, gyromagnetic_ratio) == 40, "gyromagnetic_ratio offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_desc_v1, gilbert_alpha) == 48, "gilbert_alpha offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_desc_v1, external_field_a_per_m) == 56, "external_field_a_per_m offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_desc_v1, nz_mag) == 80, "nz_mag offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_desc_v1, nz_mech) == 84, "nz_mech offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_desc_v1, k_point_count) == 88, "k_point_count offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_desc_v1, requested_mode_count) == 92, "requested_mode_count offset");
+
+static_assert(sizeof(fullmag_fdm_floquet_1d_result_v1) == 32, "fullmag_fdm_floquet_1d_result_v1 size mismatch");
+static_assert(alignof(fullmag_fdm_floquet_1d_result_v1) == 8, "fullmag_fdm_floquet_1d_result_v1 align mismatch");
+static_assert(offsetof(fullmag_fdm_floquet_1d_result_v1, out_omega_re_rad_s) == 0, "out_omega_re_rad_s offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_result_v1, out_omega_im_rad_s) == 8, "out_omega_im_rad_s offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_result_v1, out_hybridization_chi_ph) == 16, "out_hybridization_chi_ph offset");
+static_assert(offsetof(fullmag_fdm_floquet_1d_result_v1, out_eigenvectors_re_im) == 24, "out_eigenvectors_re_im offset");
+#endif
+
+typedef struct fullmag_fdm_cpu_hpc_backend fullmag_fdm_cpu_hpc_backend;
+
+int fullmag_fdm_context_bind_elastodynamics_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_elastodynamics_desc_v1 *desc);
+int fullmag_fdm_get_mech_checkpoint_v1(
+    const fullmag_fdm_backend *handle,
+    fullmag_fdm_mech_checkpoint_v1 *out_ckpt);
+int fullmag_fdm_set_mech_checkpoint_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mech_checkpoint_v1 *ckpt);
+int fullmag_fdm_solve_floquet_1d_v1(
+    const fullmag_fdm_floquet_1d_desc_v1 *desc,
+    fullmag_fdm_floquet_1d_result_v1 *out);
+int fullmag_fdm_cpu_hpc_backend_create_v1(
+    const fullmag_fdm_elastodynamics_desc_v1 *desc,
+    fullmag_fdm_cpu_hpc_backend **out_handle);
+int fullmag_fdm_cpu_hpc_solve_quasistatic_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_soa,
+    double *out_u_soa,
+    double *out_rel_residual);
+int fullmag_fdm_cpu_hpc_step_elastodynamics_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_start_soa,
+    const double *dm_dt_soa,
+    double t0_s,
+    double dt_stage_s,
+    double *out_h_mel_soa,
+    double *out_eta_u);
+void fullmag_fdm_cpu_hpc_backend_destroy_v1(
+    fullmag_fdm_cpu_hpc_backend *handle);
+
+/* ============================================================================
+ * Append-only FDM GPU Elastodynamics Extended Binding & Runtime Helpers (v1)
+ * ============================================================================ */
+
+#define FULLMAG_FDM_MECH_FIELD_U 0u
+#define FULLMAG_FDM_MECH_FIELD_U_DOT 1u
+#define FULLMAG_FDM_MECH_FIELD_EPS 2u
+#define FULLMAG_FDM_MECH_FIELD_SIGMA 3u
+#define FULLMAG_FDM_MECH_FIELD_EDEN_EL 4u
+#define FULLMAG_FDM_MECH_FIELD_EDEN_MEL 5u
+#define FULLMAG_FDM_MECH_FIELD_EDEN_KIN_EL 6u
+#define FULLMAG_FDM_MECH_FIELD_OMEGA_ROT 7u
+#define FULLMAG_FDM_MECH_FIELD_SIGMA_ROT 8u
+#define FULLMAG_FDM_MECH_FIELD_H_MEL 9u
+
+typedef struct fullmag_fdm_drive_face_entry_v1 {
+    uint8_t axis;
+    uint8_t pad0;
+    uint16_t pad1;
+    uint32_t drive_idx;
+    uint32_t face_idx;
+    uint32_t pad2;
+    double re_force_n;
+    double im_force_n;
+} fullmag_fdm_drive_face_entry_v1;
+
+typedef struct fullmag_fdm_drive_ghost_entry_v1 {
+    uint32_t drive_idx;
+    uint32_t ghost_idx;
+    double re_tp;
+    double im_tp;
+    double re_tq;
+    double im_tq;
+} fullmag_fdm_drive_ghost_entry_v1;
+
+typedef struct fullmag_fdm_drive_cell_entry_v1 {
+    uint32_t drive_idx;
+    uint32_t cell_idx;
+    double peak_iso_stress_pa;
+} fullmag_fdm_drive_cell_entry_v1;
+
+typedef struct fullmag_fdm_drive_meta_v1 {
+    uint32_t kind;
+    uint32_t env_kind;
+    uint32_t interp_mode;
+    uint32_t extrap_mode;
+    double frequency_hz;
+    double phase_rad;
+    double t0_s;
+    double tau_rise_s;
+    double tau_cool_s;
+    double env_p0;
+    double env_p1;
+    double env_p2;
+    double env_p3;
+    uint32_t table_offset;
+    uint32_t table_count;
+} fullmag_fdm_drive_meta_v1;
+
+typedef struct fullmag_fdm_elastodynamics_ext_desc_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    double mech_origin_m[3];
+    uint32_t mag_subgrid_offset[3];
+    uint32_t solver_override;
+    double dt_mech_s;
+    uint8_t periodic_override[3];
+    uint8_t has_periodic_override;
+    uint8_t plane_stress_2d;
+    uint8_t include_rotation;
+    uint8_t thermal_bath;
+    uint8_t pad0;
+    double temperature_k;
+    uint64_t thermal_seed;
+    const uint16_t *material_id_u16;
+    const double *theta_cell_override;
+    const double *mat_ms;
+    const double *mat_beta_k;
+    const double *mat_alpha_z;
+    const double *mat_alpha_kv_z;
+    const double *mat_delta_kc1_ms;
+    const double *mat_theta_c;
+    const double *mat_crystal_rot;
+    const uint8_t *mat_mel_law_kind;
+    const double *mat_b3;
+    const double *mat_b4;
+    const double *mat_iso_b;
+    const uint8_t *mat_include_rotation;
+    const uint8_t *mat_is_ferromagnet;
+    const uint8_t *mat_aniso_ref_stress_free;
+    const uint8_t *mat_thermal_bath;
+    const double *mat_ku1;
+    const double *mat_ku2;
+    const double *mat_u_axis;
+    const double *mat_kc1;
+    const double *mat_kc2;
+    const double *mat_kc3;
+    const double *mat_c1;
+    const double *mat_c2;
+    const double *mat_c3;
+    const uint8_t *mat_has_uniaxial;
+    const uint8_t *mat_has_cubic;
+    const uint32_t *bc_kind_override;
+    const double *bc_pml_width_m;
+    const double *bc_vec_values;
+    const double *bc_impedance_vals;
+    const uint8_t *bc_faces_mask;
+    const uint32_t *bc_owner_material_id;
+    const double *abl_face_x;
+    const double *abl_face_y;
+    const double *abl_face_z;
+    const double *static_cell_stress_voigt;
+    const double *static_face_force_x;
+    const double *static_face_force_y;
+    const double *static_face_force_z;
+    uint32_t push_entry_count;
+    uint32_t pull_layer_count;
+    const uint32_t *push_offsets;
+    const uint32_t *push_layer_idx;
+    const uint32_t *push_mag_cell;
+    const double *push_weights;
+    const uint32_t *const *pull_offsets;
+    const uint32_t *const *pull_mech_cell;
+    const double *const *pull_weights;
+    const uint64_t *pull_layer_cell_counts;
+    uint32_t drive_meta_count;
+    uint32_t drive_table_count;
+    uint32_t drive_face_count;
+    uint32_t drive_ghost_count;
+    uint32_t drive_cell_count;
+    uint32_t pad1;
+    const fullmag_fdm_drive_meta_v1 *drive_meta;
+    const double *drive_table_t;
+    const double *drive_table_v;
+    const fullmag_fdm_drive_face_entry_v1 *drive_face_entries;
+    const fullmag_fdm_drive_ghost_entry_v1 *drive_ghost_entries;
+    const fullmag_fdm_drive_cell_entry_v1 *drive_cell_entries;
+} fullmag_fdm_elastodynamics_ext_desc_v1;
+
+int fullmag_fdm_context_bind_elastodynamics_ext_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_elastodynamics_desc_v1 *desc,
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *ext);
+int fullmag_fdm_backend_get_mech_scalars_v1(
+    const fullmag_fdm_backend *handle,
+    double *out_e_el,
+    double *out_e_kin_el,
+    double *out_e_mel,
+    double *out_residual_norm,
+    double *out_max_disp_m,
+    double *out_max_strain);
+int fullmag_fdm_backend_copy_mech_field_f64_v1(
+    const fullmag_fdm_backend *handle,
+    uint32_t field_id,
+    double *out_host,
+    uint64_t out_len);
+int fullmag_fdm_backend_solve_mech_quasistatic_v1(
+    fullmag_fdm_backend *handle,
+    double time_s);
+int fullmag_fdm_context_create_elastic_only_v1(
+    uint32_t precision,
+    fullmag_fdm_backend **out_handle);
+int fullmag_fdm_backend_step_mech_only_v1(
+    fullmag_fdm_backend *handle,
+    double start_time_s,
+    double dt_s);
+int fullmag_fdm_gpu_mechanics_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_cap);
+
+/* ============================================================================
+ * Append-only ADR-0032 Native CPU HPC Elastodynamics Helpers (v1)
+ * (`fdm_cpu_native_hpc`: AVX-512 64x8x8 + OpenMP + MKL PARDISO + OpenMPI)
+ * ============================================================================ */
+
+int fullmag_fdm_cpu_hpc_backend_create_ext_v1(
+    const fullmag_fdm_elastodynamics_desc_v1 *desc,
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *ext,
+    fullmag_fdm_cpu_hpc_backend **out_handle);
+int fullmag_fdm_cpu_hpc_solve_quasistatic_at_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_mech_aos,
+    double time_s,
+    double *out_rel_residual);
+int fullmag_fdm_cpu_hpc_advance_stage_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    double t_start_s,
+    double dt_stage_s,
+    const double *m_start_aos,
+    const double *m_end_aos);
+int fullmag_fdm_cpu_hpc_advance_hermite_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    double t_start_s,
+    double h_step_s,
+    const double *m0_aos,
+    const double *h_dm0_aos,
+    const double *m1_aos,
+    const double *h_dm1_aos,
+    double atol_u,
+    double rtol_u,
+    double *out_eta_u);
+int fullmag_fdm_cpu_hpc_eval_h_mel_and_energies_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_mech_aos,
+    double time_s,
+    double *out_h_mel_aos,
+    double *out_e_el,
+    double *out_e_kin_el,
+    double *out_e_mel,
+    double *out_residual_norm,
+    double *out_max_disp_m,
+    double *out_max_strain);
+int fullmag_fdm_cpu_hpc_snapshot_save_v1(
+    fullmag_fdm_cpu_hpc_backend *handle);
+int fullmag_fdm_cpu_hpc_snapshot_restore_v1(
+    fullmag_fdm_cpu_hpc_backend *handle);
+int fullmag_fdm_cpu_hpc_copy_mech_field_f64_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle,
+    uint32_t field_id,
+    double *out_host,
+    uint64_t out_len);
+int fullmag_fdm_cpu_hpc_get_runtime_info_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle,
+    char *out_json,
+    uint64_t out_cap);
+int fullmag_fdm_cpu_hpc_run_mpi_parity_check_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_mech_aos,
+    uint32_t n_steps,
+    double dt_sub_s,
+    char *out_json,
+    uint64_t out_cap);
+int fullmag_fdm_cpu_hpc_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_cap);
+int fullmag_fdm_cpu_hpc_advance_hermite_stages_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    double t_start_s,
+    double h_step_s,
+    const double *stage_nodes,
+    uint32_t stage_node_count,
+    const double *m0_aos,
+    const double *h_dm0_aos,
+    const double *m1_aos,
+    const double *h_dm1_aos,
+    double atol_u,
+    double rtol_u,
+    double *out_eta_u);
+
+/* ============================================================================
+ * Append-only Task 14 FDM Spectral Solvers ABI (v1)
+ *   - 1D-in-z Virieux Floquet-Bloch multilayer eigensolver (MKL zgeev / cusolverDnXgeev)
+ *   - 3D Virieux Harmonic Balance driven response (MKL PARDISO mtype=13 / cuDSS CUDSS_C_64F)
+ * ============================================================================ */
+
+#define FULLMAG_FDM_FLOQUET_1D_EXT_ABI_V1 1u
+#define FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1 1u
+
+typedef struct fullmag_fdm_floquet_1d_layer_v1 {
+    double m0[3];
+    double eps0_voigt[6];
+    double rot0_xyz[3];
+    double ms_a_m;
+    double aex_j_m;
+    double aex_z_plus;
+    double alpha_llg;
+    double h_ext[3];
+    double ku1_j_m3;
+    double ku2_j_m3;
+    double anis_u[3];
+    double kc1_j_m3;
+    double kc2_j_m3;
+    double kc3_j_m3;
+    double cubic_c1[3];
+    double cubic_c2[3];
+    double cubic_c3[3];
+    double c_voigt_lab[36];
+    double eta_kv_voigt_lab[36];
+    double rho_kg_m3;
+    double eta_mass_1_s;
+    double beta_k_s;
+    double b1_pa;
+    double b2_pa;
+    double b3_pa;
+    double b4_pa;
+    double iso_b_pa;
+    double delta_kc1_ms_j_m3;
+    double crystal_rot_row_major[9];
+    uint32_t mel_law_kind;
+    uint32_t is_ferromagnet;
+    uint32_t include_rotation;
+    uint32_t aniso_ref_stress_free;
+    uint32_t has_uniaxial;
+    uint32_t has_cubic;
+} fullmag_fdm_floquet_1d_layer_v1;
+
+typedef struct fullmag_fdm_floquet_1d_ext_desc_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t nz;
+    uint32_t use_gpu;
+    uint32_t include_demag;
+    uint32_t include_exchange;
+    uint32_t include_mechanics;
+    uint32_t periodic_z;
+    uint32_t bc_z_minus;
+    uint32_t bc_z_plus;
+    uint32_t target_kind;
+    uint32_t requested_mode_count;
+    uint32_t k_point_count;
+    uint32_t include_k_rot_uu;
+    double dx_m;
+    double dy_m;
+    double dz_m;
+    double gamma0_m_a_s;
+    double lk_impedance_z_minus[3];
+    double lk_impedance_z_plus[3];
+    double target_omega_rad_s;
+    double omega_min_rad_s;
+    double omega_max_rad_s;
+    double modal_residual_tol;
+    const fullmag_fdm_floquet_1d_layer_v1 *layers;
+    const double *k_vectors_rad_per_m;
+} fullmag_fdm_floquet_1d_ext_desc_v1;
+
+typedef struct fullmag_fdm_floquet_1d_ext_result_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t capacity_modes_per_k;
+    uint32_t mode_stride_doubles;
+    double *out_omega_re_rad_s;
+    double *out_omega_im_rad_s;
+    double *out_chi_ph;
+    double *out_eps_q;
+    double *out_eps_u;
+    double *out_eps_v;
+    double *out_max_block_residual;
+    uint32_t *out_branch_id;
+    uint32_t *out_modes_found_per_k;
+    double *out_modes_q_u_re_im;
+    uint32_t out_used_gpu;
+    uint32_t out_n_q_dof;
+    uint32_t out_n_u_dof;
+    uint32_t out_total_modes_found;
+    double out_raw_si_scale_ratio;
+    double out_scaled_scale_ratio;
+} fullmag_fdm_floquet_1d_ext_result_v1;
+
+typedef struct fullmag_fdm_harmonic_balance_3d_desc_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    const fullmag_fdm_elastodynamics_desc_v1 *mech_desc;
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *mech_ext;
+    uint32_t use_gpu;
+    uint32_t include_demag;
+    uint32_t include_exchange;
+    uint32_t include_mechanics;
+    uint32_t include_mag_damping;
+    uint32_t include_mech_damping;
+    uint32_t freq_count;
+    uint32_t pad0;
+    double gamma0_m_a_s;
+    double k_vector_rad_per_m[3];
+    double h_ext_a_m[3];
+    double h_rf_re_a_m[3];
+    double h_rf_im_a_m[3];
+    const double *m0_aos;
+    const double *u0_cell_aos;
+    const double *ms_cell;
+    const double *aex_cell;
+    const double *alpha_cell;
+    const double *h_ext_cell_aos;
+    const double *h_rf_cell_re_im;
+    const double *ku1_cell;
+    const double *ku2_cell;
+    const double *anis_u_cell_aos;
+    const double *kc1_cell;
+    const double *kc2_cell;
+    const double *kc3_cell;
+    const double *cubic_c1_cell_aos;
+    const double *cubic_c2_cell_aos;
+    const double *cubic_c3_cell_aos;
+    const double *frequencies_hz;
+} fullmag_fdm_harmonic_balance_3d_desc_v1;
+
+typedef struct fullmag_fdm_harmonic_balance_3d_result_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t freq_count;
+    uint32_t n_cells;
+    double *out_m_complex_re_im;
+    double *out_q_complex_re_im;
+    double *out_mean_delta_u_re_im;
+    double *out_disp_amplitude_m;
+    double *out_absorbed_power_w;
+    double *out_eps_q;
+    double *out_eps_u;
+    double *out_max_block_residual;
+    uint64_t out_cudss_npivots_total;
+    uint32_t out_used_gpu;
+    uint32_t out_n_q_dof;
+    uint32_t out_n_u_dof;
+    uint32_t out_n_ghost_dof;
+} fullmag_fdm_harmonic_balance_3d_result_v1;
+
+int fullmag_fdm_solve_floquet_1d_ext_v1(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 *desc,
+    fullmag_fdm_floquet_1d_ext_result_v1 *out,
+    char *err_buf,
+    uint64_t err_cap);
+
+int fullmag_fdm_solve_harmonic_balance_3d_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    char *err_buf,
+    uint64_t err_cap);
+
+int fullmag_fdm_spectral_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_cap);
 
 #ifdef __cplusplus
 }

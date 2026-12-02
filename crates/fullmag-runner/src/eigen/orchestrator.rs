@@ -580,6 +580,10 @@ mod tests {
             k0_kittel_validation: None,
             solver_policy: None,
             magnetostatic_bc: Default::default(),
+            include_mechanics: false,
+            mechanical_plan: None,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         }
     }
 

@@ -1470,6 +1470,8 @@ fn insert_field_headers(
         ComponentSelection::Magnitude => "magnitude".to_string(),
         ComponentSelection::Frobenius => "frobenius".to_string(),
         ComponentSelection::SpinFlow(spin) => format!("spin_flow_{}", ["x", "y", "z"][*spin]),
+        ComponentSelection::Trace => "trace".to_string(),
+        ComponentSelection::VonMises => "von_mises".to_string(),
         ComponentSelection::MagnitudeSquared => "magnitude_squared".to_string(),
         ComponentSelection::AbsIndex(i) => format!("abs_c{}", i),
         ComponentSelection::Index(i) => format!("c{}", i),
@@ -3059,8 +3061,14 @@ fn target_quantity_support(
     if capability_supports_quantity(snapshot, spec.id.as_str()) == Some(false) {
         return (false, Some("quantity_not_supported"));
     }
-    if scope_kind == "airbox" && spec.domain.as_str() == "magnetic_only" {
-        return (false, Some("quantity_domain_mismatch"));
+    match spec.domain {
+        fullmag_quantities::QuantityDomain::MechanicalDomain
+        | fullmag_quantities::QuantityDomain::MagneticOnly => {
+            if scope_kind == "airbox" {
+                return (false, Some("quantity_domain_mismatch"));
+            }
+        }
+        fullmag_quantities::QuantityDomain::FullDomain => {}
     }
     if scope_kind != "airbox" && quantity_spatial_domain(spec.id.as_str()) == "airbox_only" {
         return (false, Some("quantity_domain_mismatch"));
@@ -3235,12 +3243,18 @@ pub async fn get_field_meta(
         .map(|s| s.shape.as_api_kind().to_string())
         .unwrap_or_else(|| "vector_field".into());
     let unit = quantity_unit(quantity_id).to_string();
-    if query.scope_kind.as_deref() == Some("airbox")
-        && quantity_spatial_domain(quantity_id) == "magnetic_only"
-    {
-        return Err(ApiError::unprocessable(format!(
-            "unsupported_scope: field '{quantity_id}' is not available on airbox scope"
-        )));
+    if let Some(spec) = spec {
+        match spec.domain {
+            fullmag_quantities::QuantityDomain::MechanicalDomain
+            | fullmag_quantities::QuantityDomain::MagneticOnly => {
+                if query.scope_kind.as_deref() == Some("airbox") {
+                    return Err(ApiError::unprocessable(format!(
+                        "unsupported_scope: field '{quantity_id}' is not available on airbox scope"
+                    )));
+                }
+            }
+            fullmag_quantities::QuantityDomain::FullDomain => {}
+        }
     }
     let live_location = spec
         .and_then(|spec| super::quantities::gpu_m1_live_preview_spec(snapshot, spec))
@@ -3940,6 +3954,7 @@ enum ResolvedFieldScopeDomain {
     Air,
     Conductive,
     Magnetic,
+    NonMagneticSolid,
 }
 
 impl ResolvedFieldScope {
@@ -3984,6 +3999,7 @@ fn resolve_field_scope(
     quantity_id: &str,
     resolved_field: Option<&ResolvedSpatialField<'_>>,
 ) -> Result<Option<ResolvedFieldScope>, ApiError> {
+    let quantity_domain = quantity_spec(quantity_id).map(|spec| spec.domain);
     let geometry_scope = resolve_field_geometry_scope(query)?;
     let Some(scope_kind) = query
         .scope_kind
@@ -3993,8 +4009,24 @@ fn resolve_field_scope(
     else {
         return Ok(None);
     };
-    if scope_kind == "full" {
+    if scope_kind == "full"
+        || (scope_kind == "mechanical_domain"
+            && quantity_domain == Some(fullmag_quantities::QuantityDomain::MechanicalDomain))
+    {
         return Ok(None);
+    }
+    if scope_kind == "airbox"
+        && matches!(
+            quantity_domain,
+            Some(
+                fullmag_quantities::QuantityDomain::MechanicalDomain
+                    | fullmag_quantities::QuantityDomain::MagneticOnly
+            )
+        )
+    {
+        return Err(ApiError::unprocessable(format!(
+            "unsupported_scope: field '{quantity_id}' is not available on airbox scope"
+        )));
     }
     if let Some(ResolvedSpatialField {
         carrier:
@@ -4104,8 +4136,13 @@ fn resolve_field_scope(
         }
         let scope =
             resolve_fdm_field_scope(query, snapshot, raw_point_count, scope_kind, geometry_scope)?;
-        if quantity_spatial_domain(quantity_id) == "magnetic_only"
-            && scope.domain == ResolvedFieldScopeDomain::Air
+        if matches!(
+            quantity_domain,
+            Some(
+                fullmag_quantities::QuantityDomain::MagneticOnly
+                    | fullmag_quantities::QuantityDomain::MechanicalDomain
+            )
+        ) && scope.domain == ResolvedFieldScopeDomain::Air
         {
             return Err(ApiError::not_found(format!(
                 "field '{quantity_id}' is not available on airbox grid scope"
@@ -4153,36 +4190,58 @@ fn resolve_field_scope(
             )));
         }
     };
-    if quantity_spatial_domain(quantity_id) == "magnetic_only"
-        && scope.domain == ResolvedFieldScopeDomain::Air
+    if matches!(
+        quantity_domain,
+        Some(
+            fullmag_quantities::QuantityDomain::MagneticOnly
+                | fullmag_quantities::QuantityDomain::MechanicalDomain
+        )
+    ) && scope.domain == ResolvedFieldScopeDomain::Air
     {
         return Err(ApiError::unprocessable(format!(
             "unsupported_scope: field '{quantity_id}' is not available on airbox mesh scope"
         )));
     }
-    let node_indices = scope
+    if matches!(
+        quantity_domain,
+        Some(fullmag_quantities::QuantityDomain::MagneticOnly)
+    ) && scope.domain == ResolvedFieldScopeDomain::NonMagneticSolid
+    {
+        return Err(ApiError::unprocessable(format!(
+            "unsupported_scope: magnetic field '{quantity_id}' is not available on non-magnetic solid mesh scope"
+        )));
+    }
+    let raw_node_indices = scope
         .node_indices
         .into_iter()
         .filter(|index| *index < mesh.nodes.len())
         .collect::<Vec<_>>();
-    let value_indices =
-        if !current_fem_damping_uses_nodes(snapshot, quantity_id)
-            && quantity_spec(quantity_id).is_some_and(|spec| spec.location.as_str() == "cell") {
-            node_indices
-                .iter()
-                .copied()
+    let carrier_is_fem_nodes = matches!(
+        resolved_field.map(|field| &field.carrier),
+        Some(SpatialFieldCarrier::FemNodes { .. })
+    );
+    let (node_indices, value_indices) =
+        if !carrier_is_fem_nodes
+            && !current_fem_damping_uses_nodes(snapshot, quantity_id)
+            && quantity_spec(quantity_id).is_some_and(|spec| spec.location.as_str() == "cell")
+        {
+            let filtered = raw_node_indices
+                .into_iter()
                 .filter(|index| *index < raw_point_count)
-                .collect()
+                .collect::<Vec<_>>();
+            (filtered.clone(), filtered)
         } else {
-            mapping
-                .cloned()
-                .unwrap_or(resolve_fem_node_mapping(
-                    mesh,
-                    quantity_id,
-                    raw_point_count,
-                )?)
-                .value_indices_for_global_entities(&node_indices)
+            let effective_mapping = match mapping {
+                Some(existing) => existing.clone(),
+                None => resolve_fem_node_mapping(mesh, quantity_id, raw_point_count)?,
+            };
+            effective_mapping.global_and_value_indices_for_global_entities(&raw_node_indices)
         };
+    if node_indices.is_empty() {
+        return Err(ApiError::unprocessable(format!(
+            "unsupported_scope: field '{quantity_id}' has no mapped samples on scope '{scope_kind}'"
+        )));
+    }
     Ok(Some(ResolvedFieldScope {
         node_indices,
         value_indices,
@@ -4335,12 +4394,20 @@ fn resolve_fdm_field_scope_from_carrier(
     } else {
         ResolvedFieldScopeDomain::Magnetic
     };
-    if quantity_spatial_domain(quantity_id) == "magnetic_only"
-        && domain == ResolvedFieldScopeDomain::Air
-    {
-        return Err(ApiError::unprocessable(format!(
-            "unsupported_scope: field '{quantity_id}' is not available on airbox grid scope"
-        )));
+    if let Some(spec) = quantity_spec(quantity_id) {
+        match spec.domain {
+            fullmag_quantities::QuantityDomain::MechanicalDomain
+            | fullmag_quantities::QuantityDomain::MagneticOnly
+                if domain == ResolvedFieldScopeDomain::Air =>
+            {
+                return Err(ApiError::unprocessable(format!(
+                    "unsupported_scope: field '{quantity_id}' is not available on airbox grid scope"
+                )));
+            }
+            fullmag_quantities::QuantityDomain::MechanicalDomain
+            | fullmag_quantities::QuantityDomain::MagneticOnly
+            | fullmag_quantities::QuantityDomain::FullDomain => {}
+        }
     }
     Ok(ResolvedFieldScope {
         domain,
@@ -4787,26 +4854,60 @@ fn object_segment_ids_match(
             .unwrap_or(false)
 }
 
+fn is_air_fem_part(part: &fullmag_runner::FemMeshPartPayload) -> bool {
+    matches!(part.role.as_str(), "air" | "airbox")
+        || matches!(part.object_id.as_deref(), Some("__air__" | "airbox"))
+        || matches!(part.id.as_str(), "__air__" | "airbox")
+}
+
+fn fem_part_scope_domain(part: &fullmag_runner::FemMeshPartPayload) -> ResolvedFieldScopeDomain {
+    if is_air_fem_part(part) {
+        ResolvedFieldScopeDomain::Air
+    } else if matches!(
+        part.role.as_str(),
+        "solid"
+            | "solid_object"
+            | "non_magnetic"
+            | "non_magnetic_solid"
+            | "substrate"
+            | "mechanical_solid"
+            | "elastic_solid"
+    ) {
+        ResolvedFieldScopeDomain::NonMagneticSolid
+    } else {
+        ResolvedFieldScopeDomain::Magnetic
+    }
+}
+
+fn part_matches_object_id(part: &fullmag_runner::FemMeshPartPayload, object_id: &str) -> bool {
+    part.object_id
+        .as_deref()
+        .map(|id| object_ids_match(id, object_id))
+        .unwrap_or(false)
+        || part
+            .geometry_id
+            .as_deref()
+            .map(|id| object_ids_match(id, object_id))
+            .unwrap_or(false)
+        || object_ids_match(&part.id, object_id)
+}
+
 fn resolve_object_scope(
     mesh: &FemMeshPayload,
     object_id: &str,
 ) -> Result<ResolvedFieldScope, ApiError> {
-    if let Some(part) = mesh.mesh_parts.iter().find(|part| {
-        part.role == "magnetic_object"
-            && (part
-                .object_id
-                .as_deref()
-                .map(|id| object_ids_match(id, object_id))
-                .unwrap_or(false)
-                || part
-                    .geometry_id
-                    .as_deref()
-                    .map(|id| object_ids_match(id, object_id))
-                    .unwrap_or(false)
-                || object_ids_match(&part.id, object_id))
-    }) {
+    let matched_part = mesh
+        .mesh_parts
+        .iter()
+        .find(|part| part.role == "magnetic_object" && part_matches_object_id(part, object_id))
+        .or_else(|| {
+            mesh.mesh_parts
+                .iter()
+                .find(|part| !is_air_fem_part(part) && part_matches_object_id(part, object_id))
+        });
+    if let Some(part) = matched_part {
         return Ok(ResolvedFieldScope {
-            domain: ResolvedFieldScopeDomain::Magnetic,
+            domain: fem_part_scope_domain(part),
             kind: "object".to_string(),
             id: Some(object_id.to_string()),
             node_indices: node_indices_for_part(part),
@@ -4990,11 +5091,7 @@ fn resolve_part_scope(
         .find(|part| part.id == part_id)
         .ok_or_else(|| ApiError::not_found(format!("mesh part not found: {part_id}")))?;
     Ok(ResolvedFieldScope {
-        domain: if part.role == "air" {
-            ResolvedFieldScopeDomain::Air
-        } else {
-            ResolvedFieldScopeDomain::Magnetic
-        },
+        domain: fem_part_scope_domain(part),
         kind: public_kind.to_string(),
         id: Some(part.id.clone()),
         node_indices: node_indices_for_part(part),
@@ -5763,10 +5860,16 @@ async fn get_field_vector_unfenced(
             Some(_) => FieldVectorIndexing::ExplicitNodeIndices,
             None => FieldVectorIndexing::FullDomain,
         });
+    let is_mechanical_domain = quantity_spec(quantity_id)
+        .is_some_and(|spec| spec.domain == fullmag_quantities::QuantityDomain::MechanicalDomain);
     let scope_kind_for_metadata = resolved_scope
         .as_ref()
         .map(|scope| scope.kind.as_str())
-        .unwrap_or("full");
+        .unwrap_or(if is_mechanical_domain {
+            "mechanical_domain"
+        } else {
+            "full"
+        });
     let scope_id_for_metadata = resolved_scope
         .as_ref()
         .and_then(|scope| scope.id.as_deref())
@@ -5774,6 +5877,8 @@ async fn get_field_vector_unfenced(
     let node_indices_token = field_node_indices_cache_token(field_node_indices_u32.as_deref());
     let membership_token = if airbox_field.is_some() {
         format!(":airbox_membership=active_cells.v1:{node_indices_token}")
+    } else if is_mechanical_domain {
+        format!(":mechanical_domain_v5:{scope_kind_for_metadata}:{node_indices_token}")
     } else if resolved_scope.as_ref().is_some_and(|scope| scope.domain == ResolvedFieldScopeDomain::Conductive) {
         format!(":conductor_membership={node_indices_token}")
     } else {
@@ -5804,6 +5909,8 @@ async fn get_field_vector_unfenced(
         ComponentSelection::Magnitude => "magnitude".to_string(),
         ComponentSelection::Frobenius => "frobenius".to_string(),
         ComponentSelection::SpinFlow(spin) => format!("spin_flow_{}", ["x", "y", "z"][*spin]),
+        ComponentSelection::Trace => "trace".to_string(),
+        ComponentSelection::VonMises => "von_mises".to_string(),
         ComponentSelection::MagnitudeSquared => "magnitude_squared".to_string(),
         ComponentSelection::AbsIndex(i) => format!("abs_c{}", i),
         ComponentSelection::Index(i) => format!("c{}", i),
@@ -5813,7 +5920,7 @@ async fn get_field_vector_unfenced(
         session_id.as_str(),
         field_revision,
         gen_revision,
-        &format!("{comp_key}:{scope_token}{sample_token}{snapshot_token}{topology_cache_token}{observation_token}"),
+        &format!("{comp_key}:{scope_token}{sample_token}{snapshot_token}{topology_cache_token}{membership_token}{observation_token}"),
     );
     {
         let mut proj_cache = state.quantity_data_plane.projection_cache.lock().await;
@@ -5843,6 +5950,12 @@ async fn get_field_vector_unfenced(
             );
             insert_field_vector_carrier_revision_header(&mut resp, carrier_revision);
             insert_scope_headers(&mut resp, resolved_scope.as_ref());
+            if resolved_scope.is_none() && scope_kind_for_metadata == "mechanical_domain" {
+                if let Ok(value) = HeaderValue::from_str("mechanical_domain") {
+                    resp.headers_mut()
+                        .insert(axum::http::HeaderName::from_static(HDR_SCOPE_KIND), value);
+                }
+            }
             insert_snapshot_header(&mut resp, requested_snapshot_id);
             insert_authored_vector_frame_header(&mut resp, authored_frame_id.as_deref());
             return Ok(resp);
@@ -5865,33 +5978,97 @@ async fn get_field_vector_unfenced(
         scoped_grid
     };
 
-    let binary = if let (Some(topology_hash_bytes), Some(topology_hash)) =
-        (topology_hash_bytes, topology_hash.as_deref())
-    {
-        let indexing = field_indexing.unwrap_or(FieldVectorIndexing::FullDomain);
-        let metadata = FieldVectorBinaryMetadata {
-            domain_generation_id: &gen_id,
-            mesh_topology_revision: topology_revision,
-            mesh_topology_hash: topology_hash_bytes,
-            scope_kind: scope_kind_for_metadata,
-            scope_id: scope_id_for_metadata,
-            indexing,
-            node_indices: field_node_indices_u32.as_deref().unwrap_or(&[]),
+    let (binary, encoding_version, response_indexing, response_node_index_count) =
+        if is_mechanical_domain {
+            if let (Some(topology_hash_bytes), Some(topology_hash)) =
+                (topology_hash_bytes, topology_hash.as_deref())
+            {
+                let indexing = field_indexing.unwrap_or(FieldVectorIndexing::FullDomain);
+                let metadata = FieldVectorBinaryMetadata {
+                    domain_generation_id: if gen_id.is_empty() { "mechanical" } else { &gen_id },
+                    mesh_topology_revision: topology_revision,
+                    mesh_topology_hash: topology_hash_bytes,
+                    scope_kind: scope_kind_for_metadata,
+                    scope_id: scope_id_for_metadata,
+                    indexing,
+                    node_indices: field_node_indices_u32.as_deref().unwrap_or(&[]),
+                };
+                let binary = serialize_field_vector_binary_v5(
+                    quantity_id,
+                    out_n_comp,
+                    out_grid,
+                    &projected,
+                    &metadata,
+                    None,
+                )
+                .map_err(ApiError::internal)?;
+                debug_assert!(!topology_hash.is_empty());
+                (
+                    binary,
+                    5u8,
+                    Some(indexing),
+                    field_node_indices_u32.as_ref().map(Vec::len),
+                )
+            } else {
+                let metadata = FieldVectorBinaryMetadata {
+                    domain_generation_id: if gen_id.is_empty() { "mechanical" } else { &gen_id },
+                    mesh_topology_revision: 0,
+                    mesh_topology_hash: [0; 32],
+                    scope_kind: scope_kind_for_metadata,
+                    scope_id: scope_id_for_metadata,
+                    indexing: FieldVectorIndexing::LegacyCountOnly,
+                    node_indices: &[],
+                };
+                let binary = serialize_field_vector_binary_v5(
+                    quantity_id,
+                    out_n_comp,
+                    out_grid,
+                    &projected,
+                    &metadata,
+                    None,
+                )
+                .map_err(ApiError::internal)?;
+                (
+                    binary,
+                    5u8,
+                    Some(FieldVectorIndexing::LegacyCountOnly),
+                    Some(0),
+                )
+            }
+        } else if let (Some(topology_hash_bytes), Some(topology_hash)) =
+            (topology_hash_bytes, topology_hash.as_deref())
+        {
+            let indexing = field_indexing.unwrap_or(FieldVectorIndexing::FullDomain);
+            let metadata = FieldVectorBinaryMetadata {
+                domain_generation_id: &gen_id,
+                mesh_topology_revision: topology_revision,
+                mesh_topology_hash: topology_hash_bytes,
+                scope_kind: scope_kind_for_metadata,
+                scope_id: scope_id_for_metadata,
+                indexing,
+                node_indices: field_node_indices_u32.as_deref().unwrap_or(&[]),
+            };
+            let binary = serialize_field_vector_binary_v3(
+                quantity_id,
+                out_n_comp,
+                out_grid,
+                &projected,
+                &metadata,
+            )
+            .map_err(ApiError::internal)?;
+            debug_assert!(!topology_hash.is_empty());
+            (
+                binary,
+                3u8,
+                field_indexing,
+                field_node_indices_u32.as_ref().map(Vec::len),
+            )
+        } else {
+            let binary =
+                serialize_field_vector_binary_v2(quantity_id, out_n_comp, out_grid, &projected)
+                    .map_err(ApiError::internal)?;
+            (binary, 2u8, field_indexing, field_node_indices_u32.as_ref().map(Vec::len))
         };
-        let binary = serialize_field_vector_binary_v3(
-            quantity_id,
-            out_n_comp,
-            out_grid,
-            &projected,
-            &metadata,
-        )
-        .map_err(ApiError::internal)?;
-        debug_assert!(!topology_hash.is_empty());
-        binary
-    } else {
-        serialize_field_vector_binary_v2(quantity_id, out_n_comp, out_grid, &projected)
-            .map_err(ApiError::internal)?
-    };
 
     // P4: populate projection cache
     {
@@ -5914,13 +6091,19 @@ async fn get_field_vector_unfenced(
     );
     insert_field_vector_binary_headers(
         &mut resp,
-        if topology_hash.is_some() { 3 } else { 2 },
+        encoding_version,
         topology_hash.as_deref(),
-        field_indexing,
-        field_node_indices_u32.as_ref().map(Vec::len),
+        response_indexing,
+        response_node_index_count,
     );
     insert_field_vector_carrier_revision_header(&mut resp, carrier_revision);
     insert_scope_headers(&mut resp, resolved_scope.as_ref());
+    if resolved_scope.is_none() && scope_kind_for_metadata == "mechanical_domain" {
+        if let Ok(value) = HeaderValue::from_str("mechanical_domain") {
+            resp.headers_mut()
+                .insert(axum::http::HeaderName::from_static(HDR_SCOPE_KIND), value);
+        }
+    }
     insert_snapshot_header(&mut resp, requested_snapshot_id);
     insert_authored_vector_frame_header(&mut resp, authored_frame_id.as_deref());
 
@@ -8179,6 +8362,8 @@ fn component_label(c: &ComponentSelection) -> String {
         ComponentSelection::Magnitude => "magnitude".into(),
         ComponentSelection::Frobenius => "frobenius".into(),
         ComponentSelection::SpinFlow(spin) => format!("spin_flow_{}", ["x", "y", "z"][*spin]),
+        ComponentSelection::Trace => "trace".into(),
+        ComponentSelection::VonMises => "von_mises".into(),
         ComponentSelection::MagnitudeSquared => "magnitude_squared".into(),
         ComponentSelection::AbsIndex(i) => format!("abs_c{}", i),
         ComponentSelection::Index(i) => format!("c{}", i),

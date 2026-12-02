@@ -15,6 +15,7 @@
 #include "cpu/mfem/interactions/stt.hpp"
 #include "cpu/mfem/interactions/sot.hpp"
 #include "cpu/mfem/interactions/transport_stage.hpp"
+#include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/integrators/adaptive_dt.hpp"
 #include "cpu/mfem/integrators/llg_rhs.hpp"
 #include "cpu/mfem/integrators/rk_explicit.hpp"
@@ -34,6 +35,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -71,6 +73,9 @@ bool rk_rhs_allows_fsal_reuse(const fullmag::fem::Context &ctx)
         if (!oersted_allows || !transport_allows) {
             return false;
         }
+    }
+    if (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active) {
+        return false;
     }
     return true;
 }
@@ -223,7 +228,81 @@ bool context_step_explicit_rk_mfem(
         attempt_cache = ws.attempt_checkpoint.get();
     }
 
+    const bool mech_elasto_active =
+        ctx.cpu_mechanics != nullptr &&
+        ctx.cpu_mechanics->active &&
+        ctx.cpu_mechanics->mode == kFemMechModeElastodynamic;
+    const double mech_explicit_dt_cap =
+        (adaptive && mech_elasto_active && ctx.cpu_mechanics->dynamic_stepper.is_explicit() &&
+         std::isfinite(ctx.cpu_mechanics->dynamic_stepper.dt_cfl_s()) &&
+         ctx.cpu_mechanics->dynamic_stepper.dt_cfl_s() > 0.0)
+            ? (0.90 * ctx.cpu_mechanics->dynamic_stepper.dt_cfl_s())
+            : std::numeric_limits<double>::infinity();
+    if (std::isfinite(mech_explicit_dt_cap) && dt > mech_explicit_dt_cap) {
+        dt = mech_explicit_dt_cap;
+        ctx.adaptive_dt.current_dt = dt;
+    }
+
+    // RAII transaction scope guard: guarantees atomic rollback of all elastodynamic state
+    // across EVERY early return, error, interrupt, or failure-injection exit path!
+    struct MechStepScopeGuard {
+        FemCpuMechanicsRuntime *rt = nullptr;
+        bool active = false;
+        bool committed = false;
+        ElastodynamicsStateBackup backup{};
+        mfem::Vector prev_u_curr;
+        mfem::Vector prev_v_curr;
+        double prev_e_el = 0.0;
+        double prev_e_kin = 0.0;
+        double prev_e_mel = 0.0;
+        double prev_res = 0.0;
+
+        void init(FemCpuMechanicsRuntime *runtime_ptr, bool is_active) {
+            rt = runtime_ptr;
+            active = is_active && (rt != nullptr);
+            if (active) {
+                backup = rt->dynamic_stepper.save_state();
+                prev_u_curr = rt->u_curr;
+                prev_v_curr = rt->v_curr;
+                prev_e_el = rt->e_el_j;
+                prev_e_kin = rt->e_kin_el_j;
+                prev_e_mel = rt->e_mel_j;
+                prev_res = rt->elastic_residual_norm;
+            }
+        }
+        void restore() {
+            if (active && rt != nullptr) {
+                rt->has_stage_u_override = false;
+                rt->dynamic_stepper.restore_state(backup);
+                rt->u_curr = prev_u_curr;
+                rt->v_curr = prev_v_curr;
+                rt->e_el_j = prev_e_el;
+                rt->e_kin_el_j = prev_e_kin;
+                rt->e_mel_j = prev_e_mel;
+                rt->elastic_residual_norm = prev_res;
+            }
+        }
+        void commit() { committed = true; }
+        ~MechStepScopeGuard() {
+            if (!committed) {
+                restore();
+            } else if (active && rt != nullptr) {
+                rt->has_stage_u_override = false;
+            }
+        }
+    };
+    MechStepScopeGuard mech_guard;
+    mech_guard.init(ctx.cpu_mechanics, mech_elasto_active);
+    auto reset_mech_stage_override = [&]() {
+        if (mech_elasto_active) {
+            ctx.cpu_mechanics->has_stage_u_override = false;
+        }
+    };
+
     for (;;) {
+        if (mech_elasto_active) {
+            mech_guard.restore();
+        }
         ctx.adaptive_dt.current_dt = dt;
         if (!begin_oersted_stage_attempt(
                 ctx,
@@ -246,6 +325,9 @@ bool context_step_explicit_rk_mfem(
             return false;
         }
         const uint32_t demag_solves_before_attempt = ctx.poisson_demag.solves_current_step;
+        const double pre_attempt_prev_error_norm = ctx.adaptive_dt.prev_error_norm;
+        const bool pre_attempt_has_prev_error_norm = ctx.adaptive_dt.has_prev_error_norm;
+        const size_t attempt_trace_pre_size = ctx.stepper.attempt_trace.records.size();
         const uint32_t rhs_before_attempt = total_rhs;
         if (adaptive && !attempt_cache->capture(error)) {
             return false;
@@ -256,6 +338,11 @@ bool context_step_explicit_rk_mfem(
         if (tab.fsal && fsal_reuse_allowed && ws.fsal_valid) {
             fsal_used = true;
         } else {
+            if (mech_elasto_active) {
+                ctx.cpu_mechanics->dynamic_stepper.predict_displacement_at_stage(
+                    tab.c[0], dt, ctx.cpu_mechanics->u_stage_override);
+                ctx.cpu_mechanics->has_stage_u_override = true;
+            }
             double exchange_energy_s0 = 0.0;
             double demag_energy_s0 = 0.0;
             if (!evaluate_rk_stage_rhs(
@@ -284,6 +371,11 @@ bool context_step_explicit_rk_mfem(
         }
 
         for (int s = 1; s < tab.stages; ++s) {
+            if (mech_elasto_active) {
+                ctx.cpu_mechanics->dynamic_stepper.predict_displacement_at_stage(
+                    tab.c[s], dt, ctx.cpu_mechanics->u_stage_override);
+                ctx.cpu_mechanics->has_stage_u_override = true;
+            }
             for (size_t i = 0; i < dof_len; ++i) {
                 double accum = 0.0;
                 for (int j = 0; j < s; ++j) {
@@ -415,7 +507,7 @@ bool context_step_explicit_rk_mfem(
                         ? RkAttemptDecision::Retry
                         : RkAttemptDecision::Failed,
                 static_cast<uint32_t>(result.reason) + 1u,
-                result.dt_next,
+                std::min(result.dt_next, mech_explicit_dt_cap),
                 ctx.poisson_demag.solves_current_step - demag_solves_before_attempt,
                 static_cast<uint32_t>(std::max(0, ctx.poisson_demag.last_iterations)),
                 ctx.poisson_demag.last_residual,
@@ -444,7 +536,7 @@ bool context_step_explicit_rk_mfem(
                     return false;
                 }
                 attempt_identity += 1u;
-                dt = result.dt_next;
+                dt = std::min(result.dt_next, mech_explicit_dt_cap);
                 ctx.base_plan.dt_seconds = dt;
                 ctx.adaptive_dt.current_dt = dt;
                 ws.fsal_valid = false;
@@ -459,9 +551,10 @@ bool context_step_explicit_rk_mfem(
                 ws.fsal_valid = false;
                 return true;
             }
+            const double suggested_dt = std::min(result.dt_next, mech_explicit_dt_cap);
             stats.error_estimate = acceptance_metric;
-            stats.dt_suggested = result.dt_next;
-            ctx.base_plan.dt_seconds = result.dt_next;
+            stats.dt_suggested = suggested_dt;
+            ctx.base_plan.dt_seconds = suggested_dt;
         } else {
             if (!compute_adaptive_attempt_guard_metric(
                     ctx.adaptive_dt,
@@ -510,6 +603,313 @@ bool context_step_explicit_rk_mfem(
         }
         if (ctx.frozen_spins.enabled()) {
             ctx.frozen_spins.project_onto_reference(ws.m_candidate);
+        }
+        reset_mech_stage_override();
+
+        // Advance FEM CPU bidirectional elastodynamics across [t_n, t_n + dt],
+        // with optional 1-iteration Defect Correction (cubic Hermite U(s)) for implicit Generalized-alpha.
+        if (mech_elasto_active) {
+            auto &rt = *ctx.cpu_mechanics;
+            const uint32_t n_nodes = ctx.mesh.n_nodes;
+            std::vector<double> m_cand_soa(3u * static_cast<size_t>(n_nodes));
+            for (uint32_t i = 0; i < n_nodes; ++i) {
+                m_cand_soa[0u * n_nodes + i] = ws.m_candidate[3u * i + 0u];
+                m_cand_soa[1u * n_nodes + i] = ws.m_candidate[3u * i + 1u];
+                m_cand_soa[2u * n_nodes + i] = ws.m_candidate[3u * i + 2u];
+            }
+            ElastodynamicsStepDiagnostics mech_diag{};
+            if (!rt.dynamic_stepper.advance_step(
+                    ctx.state.current_time + dt,
+                    dt,
+                    m_cand_soa.data(),
+                    n_nodes,
+                    nullptr,
+                    mech_diag,
+                    error)) {
+                ws.fsal_valid = false;
+                return false;
+            }
+            bool retry_after_dc = false;
+            if (rt.strong_coupling_corrector && !rt.dynamic_stepper.is_explicit()) {
+                const mfem::Vector u_pred_end(rt.dynamic_stepper.u());
+                const mfem::Vector v_pred_end(rt.dynamic_stepper.v());
+                rt.dynamic_stepper.restore_state(mech_guard.backup);
+                // Re-evaluate RK stages with cubic Hermite displacement trajectory U(c_s).
+                for (int s = 0; s < tab.stages; ++s) {
+                    GeneralizedAlphaStepper::hermite_interpolate_displacement(
+                        mech_guard.backup.u, mech_guard.backup.v, u_pred_end, v_pred_end,
+                        tab.c[s], dt, rt.u_stage_override);
+                    rt.has_stage_u_override = true;
+                    if (s == 0) {
+                        if (!evaluate_rk_stage_rhs(
+                                ctx, ctx.state.m_xyz, ctx.state.current_time,
+                                stage_identity(target_step, attempt_identity, 0x100u),
+                                ws, ws.k[0], nullptr, nullptr, nullptr, &timings, error)) {
+                            ws.fsal_valid = false;
+                            if (ctx.interrupt.step_interrupted) {
+                                return true;
+                            }
+                            return false;
+                        }
+                    } else {
+                        for (size_t i = 0; i < dof_len; ++i) {
+                            double accum = 0.0;
+                            for (int j = 0; j < s; ++j) {
+                                accum += tab.a[s][j] * ws.k[j][i];
+                            }
+                            ws.m_stage[i] = ctx.state.m_xyz[i] + dt * accum;
+                        }
+                        if (!normalize_active_magnetization_aos(ctx, ws.m_stage, error) ||
+                            !project_static_periodic_aos_checked(ctx, ws.m_stage, error)) {
+                            ws.fsal_valid = false;
+                            return false;
+                        }
+                        if (ctx.frozen_spins.enabled()) {
+                            ctx.frozen_spins.project_onto_reference(ws.m_stage);
+                        }
+                        if (!evaluate_rk_stage_rhs(
+                                ctx, ws.m_stage, ctx.state.current_time + tab.c[s] * dt,
+                                stage_identity(target_step, attempt_identity, 0x100u + static_cast<uint64_t>(s)),
+                                ws, ws.k[s], nullptr, nullptr, nullptr, &timings, error)) {
+                            ws.fsal_valid = false;
+                            if (ctx.interrupt.step_interrupted) {
+                                return true;
+                            }
+                            return false;
+                        }
+                    }
+                    total_rhs += 1;
+                }
+                rt.has_stage_u_override = false;
+                for (size_t i = 0; i < dof_len; ++i) {
+                    double accum = 0.0;
+                    for (int s = 0; s < tab.stages; ++s) {
+                        accum += tab.b_hi[s] * ws.k[s][i];
+                    }
+                    ws.m_candidate[i] = ctx.state.m_xyz[i] + dt * accum;
+                }
+                if (!project_static_periodic_aos_checked(ctx, ws.m_candidate, error)) {
+                    ws.fsal_valid = false;
+                    return false;
+                }
+                if (ctx.frozen_spins.enabled()) {
+                    ctx.frozen_spins.project_onto_reference(ws.m_candidate);
+                }
+
+                // Re-evaluate adaptive error norm and candidate guard metrics AFTER Defect Correction!
+                // Replace the premature predictor attempt_trace record in-place so attempt_trace
+                // never retains phantom/duplicate Accepted entries when DC retries or updates metrics.
+                const auto update_dc_attempt_record = [&](
+                    double final_eta,
+                    const AdaptiveAttemptGuardMetrics &final_guard,
+                    RkAttemptDecision final_decision,
+                    uint32_t final_reason,
+                    double final_dt_next,
+                    const AdaptiveErrorNormMetrics *final_norm_metrics) {
+                    if (attempt_trace_pre_size >= ctx.stepper.attempt_trace.records.size()) {
+                        return;
+                    }
+                    ctx.stepper.attempt_trace.records.resize(attempt_trace_pre_size + 1u);
+                    auto &rec = ctx.stepper.attempt_trace.records[attempt_trace_pre_size];
+                    rec.eta = final_eta;
+                    rec.max_norm_defect = final_guard.max_norm_defect;
+                    rec.max_spin_rotation = final_guard.max_spin_rotation;
+                    rec.decision = final_decision;
+                    rec.reason = final_reason;
+                    rec.dt_next_seconds = final_dt_next;
+                    rec.demag_solve_count =
+                        ctx.poisson_demag.solves_current_step - demag_solves_before_attempt;
+                    rec.demag_linear_iterations =
+                        static_cast<uint32_t>(std::max(0, ctx.poisson_demag.last_iterations));
+                    rec.demag_linear_residual = ctx.poisson_demag.last_residual;
+                    rec.rhs_evaluations = total_rhs - rhs_before_attempt;
+                    if (final_norm_metrics != nullptr) {
+                        rec.error_norm_type = 2u; // mass_weighted_rms
+                        rec.active_node_count = final_norm_metrics->active_node_count;
+                        rec.active_measure = final_norm_metrics->active_measure;
+                        rec.normalization_denominator =
+                            final_norm_metrics->normalization_denominator;
+                        rec.max_scaled_error = final_norm_metrics->max_scaled_error;
+                        rec.weighted_rms_error = final_norm_metrics->weighted_rms_error;
+                    }
+                };
+                if (adaptive) {
+                    for (size_t i = 0; i < dof_len; ++i) {
+                        double err_accum = 0.0;
+                        for (int s = 0; s < tab.stages; ++s) {
+                            err_accum += (tab.b_hi[s] - tab.b_lo[s]) * ws.k[s][i];
+                        }
+                        ws.err[i] = dt * err_accum;
+                    }
+                    const std::vector<double> *norm_weights =
+                        &ctx.integration_weights.mfem_lumped_mass;
+                    if (norm_weights->empty()) {
+                        norm_weights = &ctx.mesh.node_volumes;
+                    }
+                    AdaptiveErrorNormMetrics dc_norm_metrics{};
+                    const double dc_err_norm = compute_adaptive_error_norm_mass_weighted(
+                        ws.err,
+                        ctx.state.m_xyz,
+                        ws.m_candidate,
+                        *norm_weights,
+                        ctx.mesh.magnetic_node_mask,
+                        frozen_node_mask,
+                        ctx.adaptive_dt.atol,
+                        ctx.adaptive_dt.rtol,
+                        &dc_norm_metrics);
+                    AdaptiveAttemptGuardMetrics dc_guard{};
+                    double dc_acceptance = 0.0;
+                    if (!compute_adaptive_attempt_guard_metric(
+                            ctx.adaptive_dt,
+                            dc_err_norm,
+                            ctx.state.m_xyz,
+                            ws.m_candidate,
+                            ctx.mesh.magnetic_node_mask,
+                            frozen_node_mask,
+                            dc_acceptance,
+                            dc_guard,
+                            error)) {
+                        ctx.adaptive_dt.prev_error_norm = pre_attempt_prev_error_norm;
+                        ctx.adaptive_dt.has_prev_error_norm = pre_attempt_has_prev_error_norm;
+                        update_dc_attempt_record(
+                            dc_acceptance,
+                            dc_guard,
+                            RkAttemptDecision::Failed,
+                            0u,
+                            dt,
+                            &dc_norm_metrics);
+                        ws.fsal_valid = false;
+                        error = "adaptive RK defect-correction guard failed: " + error;
+                        return false;
+                    }
+                    // Restore pre-attempt PI controller history BEFORE evaluating post-DC adaptive_pi_step
+                    // so PI sees the real previous accepted step's error (never the predictor error).
+                    ctx.adaptive_dt.prev_error_norm = pre_attempt_prev_error_norm;
+                    ctx.adaptive_dt.has_prev_error_norm = pre_attempt_has_prev_error_norm;
+                    auto dc_result = adaptive_pi_step(ctx, dt, dc_acceptance, tab.order_est);
+                    const double dc_dt_next = std::min(dc_result.dt_next, mech_explicit_dt_cap);
+                    if (dc_result.kind == adaptive::AdaptiveDecisionKind::failed) {
+                        ctx.adaptive_dt.prev_error_norm = pre_attempt_prev_error_norm;
+                        ctx.adaptive_dt.has_prev_error_norm = pre_attempt_has_prev_error_norm;
+                        update_dc_attempt_record(
+                            dc_acceptance,
+                            dc_guard,
+                            RkAttemptDecision::Failed,
+                            static_cast<uint32_t>(dc_result.reason) + 1u,
+                            dc_dt_next,
+                            &dc_norm_metrics);
+                        ws.fsal_valid = false;
+                        error = std::string("adaptive RK defect-correction decision failed: ") +
+                            adaptive::adaptive_decision_reason_id(dc_result.reason);
+                        return false;
+                    }
+                    if (dc_result.kind == adaptive::AdaptiveDecisionKind::retry) {
+                        ctx.adaptive_dt.prev_error_norm = pre_attempt_prev_error_norm;
+                        ctx.adaptive_dt.has_prev_error_norm = pre_attempt_has_prev_error_norm;
+                        update_dc_attempt_record(
+                            dc_acceptance,
+                            dc_guard,
+                            RkAttemptDecision::Retry,
+                            static_cast<uint32_t>(dc_result.reason) + 1u,
+                            dc_dt_next,
+                            &dc_norm_metrics);
+                        attempt_cache->restore_preserving_attempt_counters();
+                        if (!rollback_transport_stage_attempt(ctx, error) ||
+                            !rollback_oersted_stage_attempt(ctx, error)) {
+                            ws.fsal_valid = false;
+                            return false;
+                        }
+                        attempt_identity += 1u;
+                        dt = dc_dt_next;
+                        ctx.base_plan.dt_seconds = dt;
+                        ctx.adaptive_dt.current_dt = dt;
+                        ws.fsal_valid = false;
+                        rejected += 1;
+                        if (rejected > ctx.adaptive_dt.max_reject) {
+                            error = "adaptive RK exceeded adaptive_config.max_reject after defect correction";
+                            return false;
+                        }
+                        retry_after_dc = true;
+                    } else {
+                        update_dc_attempt_record(
+                            dc_acceptance,
+                            dc_guard,
+                            RkAttemptDecision::Accepted,
+                            static_cast<uint32_t>(dc_result.reason) + 1u,
+                            dc_dt_next,
+                            &dc_norm_metrics);
+                        stats.error_estimate = dc_acceptance;
+                        stats.dt_suggested = dc_dt_next;
+                        ctx.base_plan.dt_seconds = dc_dt_next;
+                    }
+                } else {
+                    AdaptiveAttemptGuardMetrics dc_guard{};
+                    double dc_acceptance = 0.0;
+                    if (!compute_adaptive_attempt_guard_metric(
+                            ctx.adaptive_dt,
+                            0.0,
+                            ctx.state.m_xyz,
+                            ws.m_candidate,
+                            ctx.mesh.magnetic_node_mask,
+                            frozen_node_mask,
+                            dc_acceptance,
+                            dc_guard,
+                            error)) {
+                        update_dc_attempt_record(
+                            dc_acceptance, dc_guard, RkAttemptDecision::Failed, 0u, dt, nullptr);
+                        ws.fsal_valid = false;
+                        error = "fixed RK defect-correction guard failed: " + error;
+                        return false;
+                    }
+                    update_dc_attempt_record(
+                        dc_acceptance, dc_guard, RkAttemptDecision::Accepted, 1u, dt, nullptr);
+                }
+
+                if (!retry_after_dc) {
+                    if (!normalize_active_magnetization_aos(ctx, ws.m_candidate, error) ||
+                        !project_static_periodic_aos_checked(ctx, ws.m_candidate, error)) {
+                        ws.fsal_valid = false;
+                        return false;
+                    }
+                    if (ctx.frozen_spins.enabled()) {
+                        ctx.frozen_spins.project_onto_reference(ws.m_candidate);
+                    }
+                    for (uint32_t i = 0; i < n_nodes; ++i) {
+                        m_cand_soa[0u * n_nodes + i] = ws.m_candidate[3u * i + 0u];
+                        m_cand_soa[1u * n_nodes + i] = ws.m_candidate[3u * i + 1u];
+                        m_cand_soa[2u * n_nodes + i] = ws.m_candidate[3u * i + 2u];
+                    }
+                    if (!rt.dynamic_stepper.advance_step(
+                            ctx.state.current_time + dt,
+                            dt,
+                            m_cand_soa.data(),
+                            n_nodes,
+                            nullptr,
+                            mech_diag,
+                            error)) {
+                        ws.fsal_valid = false;
+                        return false;
+                    }
+                }
+            }
+            if (retry_after_dc) {
+                continue;
+            }
+            rt.u_curr = rt.dynamic_stepper.u();
+            rt.v_curr = rt.dynamic_stepper.v();
+            rt.e_el_j = mech_diag.e_el_j;
+            rt.e_kin_el_j = mech_diag.e_kin_el_j;
+            rt.elastic_residual_norm = mech_diag.linear_rel_residual;
+            rt.max_pcg_iters = std::max({
+                rt.max_pcg_iters,
+                static_cast<uint32_t>(std::max(0, mech_diag.linear_iterations)),
+                rt.dynamic_stepper.max_pcg_iters(),
+            });
+            rt.dt_refactor_count = rt.dynamic_stepper.dt_refactor_count();
+            if (!mech_diag.resolved_linear_solver.empty()) {
+                rt.resolved_linear_solver = mech_diag.resolved_linear_solver;
+            }
+            final_stage_cache_valid = false;
         }
         if (final_stage_cache_valid) {
             auto &validity = ws.endpoint_telemetry.cache_validity;
@@ -615,6 +1015,7 @@ bool context_step_explicit_rk_mfem(
         ws.fsal_valid = false;
         return false;
     }
+    mech_guard.commit();
     ctx.state.m_xyz.swap(ws.m_candidate);
     if (ctx.frozen_spins.enabled()) {
         ctx.frozen_spins.project_onto_reference(ctx.state.m_xyz);

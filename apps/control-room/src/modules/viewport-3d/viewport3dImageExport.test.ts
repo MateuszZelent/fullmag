@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DataUtils, PerspectiveCamera, SRGBColorSpace, Vector2, Vector4, WebGLRenderTarget } from "three";
+import { DataUtils, OrthographicCamera, PerspectiveCamera, SRGBColorSpace, Vector2, Vector3, Vector4, WebGLRenderTarget } from "three";
 
 import {
   captureViewport3DImage,
@@ -166,6 +166,85 @@ describe("unpremultiplySrgbChannel", () => {
 });
 
 describe("captureViewport3DImage", () => {
+  it.each([
+    [true, undefined, 1 << 31],
+    [false, true, 1 << 30],
+    [true, true, (1 << 31) | (1 << 30)],
+  ] as const)("draws the requested overlays independently (%s, %s)", async (annotations, orientationWidgets, mask) => {
+    const canvas = captureCanvas();
+    const renderer = rendererFor();
+    const camera = new PerspectiveCamera();
+    const masks: number[] = [];
+    renderer.render.mockImplementation(() => { masks.push(camera.layers.mask); });
+    register(canvas, { camera, renderer: renderer as never, scene: {} as never });
+
+    await captureViewport3DImage(canvas, { background: "view", annotations, orientationWidgets });
+
+    expect(masks).toEqual([1, mask]);
+    expect(camera.layers.mask).toBe(1);
+  });
+
+  it.each(["perspective", "orthographic"] as const)("centers a %s capture on the nearest axis and restores the camera", async (projection) => {
+    const canvas = captureCanvas();
+    const renderer = rendererFor();
+    const camera = projection === "perspective"
+      ? new PerspectiveCamera(38, 1.9, 0.1, 200)
+      : new OrthographicCamera(-12, 12, 7, -7, 0.1, 200);
+    camera.position.set(13, 17, 100);
+    camera.up.set(1, 0, 0);
+    camera.lookAt(0, 0, 0);
+    const original = camera.clone(false);
+    const bounds = { center: [4, -2, 7], size: [3, 4, 0.5], radius: 2.6 } as const;
+    renderer.render.mockImplementation(() => {
+      const direction = camera.getWorldDirection(new Vector3());
+      expect(direction.distanceTo(new Vector3(0, 0, -1))).toBeLessThan(1e-10);
+      expect(camera.up.toArray()).toEqual([0, 1, 0]);
+      const center = new Vector3(...bounds.center).project(camera);
+      expect(center.x).toBeCloseTo(0);
+      expect(center.y).toBeCloseTo(0);
+      const corner = new Vector3(5.5, 0, 7.25).project(camera);
+      expect(Math.abs(corner.x)).toBeLessThan(1);
+      expect(Math.abs(corner.y)).toBeLessThan(1);
+      expect(Math.abs(corner.z)).toBeLessThan(1);
+    });
+    register(canvas, { camera, renderer: renderer as never, scene: {} as never, bounds: {
+      center: [...bounds.center], size: [...bounds.size], radius: bounds.radius,
+    } });
+
+    await captureViewport3DImage(canvas, { background: "transparent", annotations: false, alignToAxis: true });
+
+    expect(camera.position).toEqual(original.position);
+    expect(camera.quaternion.toArray()).toEqual(original.quaternion.toArray());
+    expect(camera.up).toEqual(original.up);
+    expect(camera.projectionMatrix).toEqual(original.projectionMatrix);
+  });
+
+  it("restores the original pose before redrawing the live composed frame after an export failure", async () => {
+    const canvas = captureCanvas();
+    const renderer = rendererFor();
+    const camera = new PerspectiveCamera();
+    camera.position.set(-20, 2, 5);
+    camera.lookAt(0, 0, 0);
+    const original = camera.clone(false);
+    const pipeline = { resize: vi.fn(), render: vi.fn().mockImplementationOnce(() => {
+      expect(camera.getWorldDirection(new Vector3()).x).toBeCloseTo(1);
+      throw new Error("failed export draw");
+    }).mockImplementationOnce(() => {
+      expect(camera.position).toEqual(original.position);
+      expect(camera.quaternion.toArray()).toEqual(original.quaternion.toArray());
+    }) };
+    register(canvas, { camera, renderer: renderer as never, scene: {} as never, bounds: {
+      center: [1, 2, 3], size: [4, 5, 6], radius: 5,
+    } });
+    unregister.push(registerViewport3DCapturePipeline(canvas, pipeline));
+
+    await expect(captureViewport3DImage(canvas, { background: "view", annotations: false, alignToAxis: true }))
+      .rejects.toThrow("failed export draw");
+
+    expect(pipeline.render).toHaveBeenCalledTimes(2);
+    expect(camera.projectionMatrix).toEqual(original.projectionMatrix);
+  });
+
   it("reports a lost WebGL context with an actionable error", async () => {
     const canvas = captureCanvas();
     const renderer = rendererFor();
@@ -321,8 +400,8 @@ describe("captureViewport3DImage", () => {
     expect(blob.type).toBe("image/png");
     expect(fakeDocument.createdCanvases[0]).toMatchObject({ width: 16 * scale, height: 12 * scale });
     expect(pipeline.resize).toHaveBeenNthCalledWith(1, 16 * scale, 12 * scale);
-    expect(pipeline.render).toHaveBeenNthCalledWith(1, { annotations: true, pixels: true });
-    expect(pipeline.render).toHaveBeenLastCalledWith({ annotations: true });
+    expect(pipeline.render).toHaveBeenNthCalledWith(1, { overlayMask: 1 << 31, pixels: true });
+    expect(pipeline.render).toHaveBeenLastCalledWith({ overlayMask: (1 << 31) | (1 << 30) });
     expect(renderer.setPixelRatio).toHaveBeenNthCalledWith(1, 1);
     expect(renderer.setPixelRatio).toHaveBeenLastCalledWith(1.5);
     expect(renderer.setSize).toHaveBeenNthCalledWith(1, 16 * scale, 12 * scale, false);
@@ -346,7 +425,7 @@ describe("captureViewport3DImage", () => {
     await captureViewport3DImage(canvas, { background, annotations: false, scale: 2 });
 
     expect(pipeline.render).toHaveBeenCalledTimes(2);
-    expect(pipeline.render).toHaveBeenNthCalledWith(1, { annotations: false, pixels: true });
+    expect(pipeline.render).toHaveBeenNthCalledWith(1, { overlayMask: 0, pixels: true });
     expect(scene.background).toBe(originalBackground);
     expect(renderer.getClearAlpha()).toBe(0.5);
     expect(renderer.render).toHaveBeenCalledTimes(background === "transparent" ? 1 : 0);
@@ -384,11 +463,11 @@ describe("captureViewport3DImage", () => {
     const source = { camera, renderer: renderer as never, scene: scene as never };
     const pipeline = {
       resize: vi.fn(),
-      render: vi.fn(({ annotations }: { annotations: boolean }) => {
+      render: vi.fn(({ overlayMask }: { overlayMask: number }) => {
         if (pipeline.render.mock.calls.length === 1) {
           expect(scene.background).toBeNull();
           expect(renderer.getClearAlpha()).toBe(0);
-          expect(annotations).toBe(false);
+          expect(overlayMask).toBe(0);
         }
       }),
     };
@@ -434,7 +513,7 @@ describe("captureViewport3DImage", () => {
     await captureViewport3DImage(canvas, { background, annotations: false });
 
     const image = fakeDocument.context.putImageData.mock.calls.at(-1)?.[0] as ImageData;
-    expect(pipeline.render).toHaveBeenNthCalledWith(1, { annotations: false, pixels: true });
+    expect(pipeline.render).toHaveBeenNthCalledWith(1, { overlayMask: 0, pixels: true });
     expect(image.data[0]).toBe(188);
     expect(image.data[1]).toBe(99);
     expect(image.data[3]).toBe(64);
@@ -521,8 +600,8 @@ describe("captureViewport3DImage", () => {
       expect(canvas.height).toBe(18);
       expect(scene.background).toBe(originalBackground);
       expect(camera.layers.mask).toBe(originalMask);
-      expect(pipeline.render).toHaveBeenNthCalledWith(1, { annotations: false, pixels: true });
-      expect(pipeline.render).toHaveBeenLastCalledWith({ annotations: true });
+      expect(pipeline.render).toHaveBeenNthCalledWith(1, { overlayMask: 0, pixels: true });
+      expect(pipeline.render).toHaveBeenLastCalledWith({ overlayMask: (1 << 31) | (1 << 30) });
     },
   );
 
@@ -537,7 +616,7 @@ describe("captureViewport3DImage", () => {
 
     await captureViewport3DImage(canvas, { background: "view", annotations: false, scale: 2 });
 
-    expect(pipeline.render).toHaveBeenNthCalledWith(1, { annotations: false, pixels: true });
+    expect(pipeline.render).toHaveBeenNthCalledWith(1, { overlayMask: 0, pixels: true });
     expect(canvas.closest(".fm-viewport-3d")?.querySelector).not.toHaveBeenCalled();
   });
 
@@ -608,8 +687,8 @@ describe("captureViewport3DImage", () => {
     expect(canvas.width).toBe(24);
     expect(canvas.height).toBe(18);
     expect(pipeline.resize).toHaveBeenLastCalledWith(24, 18);
-    expect(pipeline.render).toHaveBeenNthCalledWith(1, { annotations: false, pixels: true });
-    expect(pipeline.render).toHaveBeenLastCalledWith({ annotations: true });
+    expect(pipeline.render).toHaveBeenNthCalledWith(1, { overlayMask: 0, pixels: true });
+    expect(pipeline.render).toHaveBeenLastCalledWith({ overlayMask: (1 << 31) | (1 << 30) });
   });
 
   it("restores the renderer and live pipeline when PNG encoding fails", async () => {
@@ -628,8 +707,8 @@ describe("captureViewport3DImage", () => {
     expect(renderer.getSize(new Vector2()).toArray()).toEqual([16, 12]);
     expect(canvas.width).toBe(24);
     expect(canvas.height).toBe(18);
-    expect(pipeline.render).toHaveBeenNthCalledWith(1, { annotations: false, pixels: true });
-    expect(pipeline.render).toHaveBeenLastCalledWith({ annotations: true });
+    expect(pipeline.render).toHaveBeenNthCalledWith(1, { overlayMask: 0, pixels: true });
+    expect(pipeline.render).toHaveBeenLastCalledWith({ overlayMask: (1 << 31) | (1 << 30) });
   });
 
   it("does not let an old pipeline cleanup remove a replacement pipeline", async () => {

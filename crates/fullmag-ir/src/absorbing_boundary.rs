@@ -275,6 +275,26 @@ pub fn validate_absorbing_boundary_config(
     config: &AbsorbingBoundaryIR,
     errors: &mut Vec<String>,
 ) {
+    validate_absorbing_boundary_config_inner(path, config, false, errors);
+}
+
+pub fn validate_elastic_absorbing_boundary_layer(
+    path: &str,
+    layer: &SpatialAbsorbingLayerIR,
+    errors: &mut Vec<String>,
+) {
+    let config = AbsorbingBoundaryIR::Layers(crate::AbsorbingBoundaryLayersIR {
+        layers: vec![layer.clone()],
+    });
+    validate_absorbing_boundary_config_inner(path, &config, true, errors);
+}
+
+fn validate_absorbing_boundary_config_inner(
+    path: &str,
+    config: &AbsorbingBoundaryIR,
+    allow_target_reflection: bool,
+    errors: &mut Vec<String>,
+) {
     let layers = match config {
         AbsorbingBoundaryIR::Legacy(layer) => {
             return validate_absorbing_boundary(path, layer, errors);
@@ -311,6 +331,31 @@ pub fn validate_absorbing_boundary_config(
             layer.expression.as_deref(),
             errors,
         );
+        if allow_target_reflection {
+            if let Some(refl) = layer.target_reflection {
+                if !refl.is_finite() || refl <= 0.0 || refl >= 1.0 {
+                    errors.push(format!(
+                        "{path}.target_reflection must be finite and strictly in (0, 1)"
+                    ));
+                }
+                if layer.max_damping > 0.0 {
+                    errors.push(format!(
+                        "{path}: cannot specify both target_reflection and positive max_damping"
+                    ));
+                }
+            }
+        } else {
+            if layer.target_reflection.is_some() {
+                errors.push(format!(
+                    "magnetic_absorbing_boundary_does_not_support_target_reflection: {path}.target_reflection is only supported on elastic absorbing boundaries; specify positive max_damping on magnetic absorbing boundaries"
+                ));
+            }
+            if layer.max_damping.is_finite() && layer.max_damping <= 0.0 {
+                errors.push(format!(
+                    "magnetic_absorbing_boundary_does_not_support_target_reflection: {path}.max_damping must be finite and > 0 for magnetic absorbing boundaries"
+                ));
+            }
+        }
         let finite = |p: &[f64; 3]| p.iter().all(|v| v.is_finite());
         let axis_ok = |p: &[f64; 3]| finite(p) && p.iter().any(|v| *v != 0.0);
         match &layer.geometry {

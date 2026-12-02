@@ -24,6 +24,11 @@ import {
 } from "./fullmagChartTokens";
 import type { ChartScientificTrust } from "./chartScientificTrust";
 import { resolveStageLabelForX } from "./chartAxisInteraction";
+import {
+  interpolateHybridizationColor,
+  meanHybridizationIndex,
+  type HybridizationColorStops,
+} from "@/shared/domain/analysis/hybridizationColorScale";
 
 const MAX_TOTAL_INTERACTIVE_LINE_POINTS = 5_000;
 
@@ -87,6 +92,7 @@ export interface ChartRenderPoint {
   branchId?: string | null;
   breakBefore?: boolean;
   itemId?: string | null;
+  modeHybridizationIndex?: number | null;
   rowIndex: number;
   sampleId?: string | null;
   x: number;
@@ -575,11 +581,30 @@ export function chartRenderModelToEChartsOption(
   // Auto-scale axes
   const xScale = computeXScale(model);
   const yScales = computeYScales(model, normalizedYAxes);
+  const hybridizationStops: HybridizationColorStops | null =
+    palette.length >= 6
+      ? {
+          magnon: palette[0]!,
+          polaron: palette[4]!,
+          phonon: palette[5]!,
+        }
+      : null;
   const seriesByDisplayName = new Map<string, { series: ChartRenderSeries; color: string }>();
   const seriesColors: string[] = [];
+  const seriesHybridization: boolean[] = [];
   model.series.forEach((series, visibleIndex) => {
-    const color = chartSeriesColor(series, visibleIndex, resolvedTokens) ?? resolvedTokens.accent;
+    const seriesMeanChiPh = hybridizationStops
+      ? meanHybridizationIndex(
+          series.points.map((point) => point.modeHybridizationIndex),
+        )
+      : null;
+    const hasHybridizationColoring =
+      hybridizationStops !== null && seriesMeanChiPh !== null;
+    const color = hasHybridizationColoring
+      ? interpolateHybridizationColor(seriesMeanChiPh, hybridizationStops)
+      : (chartSeriesColor(series, visibleIndex, resolvedTokens) ?? resolvedTokens.accent);
     seriesColors.push(color);
+    seriesHybridization.push(hasHybridizationColoring);
     seriesByDisplayName.set(seriesDisplayName(series, yScales), { series, color });
   });
 
@@ -748,6 +773,7 @@ export function chartRenderModelToEChartsOption(
     legend: { show: false },
 
     series: model.series.map((series, visibleIndex) => {
+      const hasHybridizationColoring = seriesHybridization[visibleIndex] ?? false;
       const color = seriesColors[visibleIndex];
       const axisScaleMode = resolveAxisScaleMode(model, series.yAxis);
       const isLogSeries = axisScaleMode === "log";
@@ -758,7 +784,13 @@ export function chartRenderModelToEChartsOption(
         series.selectable !== false &&
         linePointTargetsWithinBudget;
 
-      const dataPoints: Array<[number, number | null, number | null]> = [];
+      const dataPoints: Array<
+        | [number, number | null, number | null]
+        | {
+            value: [number, number | null, number | null, number];
+            itemStyle: { color: string };
+          }
+      > = [];
       for (const point of series.points) {
         if (series.kind === "line" && point.breakBefore) {
           dataPoints.push([point.x, null, null]);
@@ -767,7 +799,24 @@ export function chartRenderModelToEChartsOption(
           !Number.isFinite(point.y) || (isLogSeries && point.y <= 0)
             ? null
             : point.y;
-        dataPoints.push([point.x, safeY, safeY === null ? null : point.rowIndex]);
+        const safeRowIndex = safeY === null ? null : point.rowIndex;
+        if (
+          hasHybridizationColoring &&
+          hybridizationStops &&
+          point.modeHybridizationIndex != null &&
+          Number.isFinite(point.modeHybridizationIndex)
+        ) {
+          const pointColor = interpolateHybridizationColor(
+            point.modeHybridizationIndex,
+            hybridizationStops,
+          );
+          dataPoints.push({
+            value: [point.x, safeY, safeRowIndex, point.modeHybridizationIndex],
+            itemStyle: { color: pointColor },
+          });
+        } else {
+          dataPoints.push([point.x, safeY, safeRowIndex]);
+        }
       }
 
       const lineWidth = isHighlighted ? 2.25 : series.emphasized ? 2.0 : 1.8;
@@ -806,11 +855,15 @@ export function chartRenderModelToEChartsOption(
         // `showSymbol: false` removes LineView's per-datum event targets. Keep
         // bounded lines point-selectable with transparent (but hit-testable)
         // fills; opacity zero is culled by ZRender and cannot receive clicks.
-        itemStyle: linePointHitTargets
-          ? { color: "transparent" }
-          : color
+        itemStyle: hasHybridizationColoring
+          ? color
             ? { color, ...(isDimmed ? { opacity: 0.2 } : {}) }
-            : undefined,
+            : undefined
+          : linePointHitTargets
+            ? { color: "transparent" }
+            : color
+              ? { color, ...(isDimmed ? { opacity: 0.2 } : {}) }
+              : undefined,
         lineStyle,
         ...(areaStyle ? { areaStyle } : {}),
         ...(attachDecorations && markLineData.length > 0
@@ -828,9 +881,17 @@ export function chartRenderModelToEChartsOption(
         name: seriesDisplayName(series, yScales),
         progressive: 0,
         silent: series.selectable === false,
-        showSymbol: series.kind === "scatter" || linePointHitTargets,
+        showSymbol:
+          series.kind === "scatter" ||
+          hasHybridizationColoring ||
+          linePointHitTargets,
         symbol: "circle",
-        symbolSize: series.kind === "line" ? 2 : 4,
+        symbolSize:
+          hasHybridizationColoring
+            ? 5
+            : series.kind === "line"
+              ? 2
+              : 4,
         type: series.kind,
         yAxisIndex: series.yAxis,
       };
@@ -890,9 +951,18 @@ export function chartRenderModelToEChartsOption(
             : Array.isArray(p.value)
               ? sanitizeLabelText(String(p.value[1] ?? "—"))
               : "—";
+          const rawChiPh =
+            Array.isArray(p.value) &&
+            typeof p.value[3] === "number" &&
+            Number.isFinite(p.value[3])
+              ? p.value[3]
+              : null;
+          const chiSuffix = rawChiPh !== null ? ` (χ_ph = ${rawChiPh.toFixed(3)})` : "";
           const swatchColor =
-            match?.color ??
-            (typeof p.color === "string" && p.color !== "transparent" ? p.color : resolvedTokens.accent);
+            rawChiPh !== null && typeof p.color === "string" && p.color !== "transparent"
+              ? p.color
+              : (match?.color ??
+                (typeof p.color === "string" && p.color !== "transparent" ? p.color : resolvedTokens.accent));
           const rawLabel = match?.series.symbolLabel ?? match?.series.label ?? p.seriesName ?? "";
           const formattedLabelHtml = formatPhysicsSymbolHtml(rawLabel);
           const axisTagHtml = hasTwinY
@@ -906,7 +976,7 @@ export function chartRenderModelToEChartsOption(
                 `<span style="font-family:${escapeHtml(fontSymbol)};font-style:italic;font-size:12px;">${formattedLabelHtml}</span>` +
                 axisTagHtml +
               `</span>` +
-              `<strong style="font-weight:600;color:${escapeHtml(textPrimary)};font-family:${escapeHtml(fontMono)};font-size:11px;font-variant-numeric:tabular-nums;">${escapeHtml(yVal)}</strong>` +
+              `<strong style="font-weight:600;color:${escapeHtml(textPrimary)};font-family:${escapeHtml(fontMono)};font-size:11px;font-variant-numeric:tabular-nums;">${escapeHtml(`${yVal}${chiSuffix}`)}</strong>` +
             `</div>`,
           );
         }

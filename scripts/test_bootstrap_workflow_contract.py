@@ -306,6 +306,26 @@ jobs:
                 exec(source, {})
             output.assert_not_called()
 
+    def test_cuda_wait_mode_provenance_contracts_run_in_rust_receipt_gate(self) -> None:
+        workflow = yaml.safe_load((ROOT / ".github/workflows/bootstrap-rust.yml").read_text())
+        steps = workflow["jobs"]["rust-contracts"]["steps"]
+        receipt_gate = next(
+            step
+            for step in steps
+            if step.get("name") == "Run Docker accepted FEM GPU and host admission contracts"
+        )
+        run = receipt_gate.get("run", "")
+        expected = [
+            "python3 -B scripts/test_cuda_wait_mode_provenance_source.py",
+            "cargo test --locked -p fullmag-runner --lib cuda_wait_mode_provenance_tests -- --nocapture",
+            "cargo test --locked -p fullmag-runner --lib fdm_gpu_execution_receipt_contract_tests -- --nocapture",
+            "cargo test -p fullmag-runner --lib fem_gpu_execution_receipt_contract_tests",
+        ]
+        for command in expected:
+            self.assertIn(command, run)
+        positions = [run.index(command) for command in expected]
+        self.assertEqual(positions, sorted(positions))
+
     def test_texture_compatibility_regressions_run_in_required_contract_jobs(self) -> None:
         workflow = (ROOT / ".github/workflows/bootstrap-python.yml").read_text()
         gate = (ROOT / "scripts/ci/run_frontend3d_required_gate.sh").read_text()

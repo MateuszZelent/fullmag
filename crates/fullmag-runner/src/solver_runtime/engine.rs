@@ -8,6 +8,8 @@ use crate::types::ResolvedFallback;
 pub(crate) enum FdmEngine {
     /// CPU reference engine (fullmag-engine).
     CpuReference,
+    /// Explicit ADR-0032 native CPU HPC engine (AVX-512 + OpenMP + MKL PARDISO + OpenMPI).
+    CpuNativeHpc,
     /// Native CUDA FDM backend.
     CudaFdm,
 }
@@ -55,6 +57,7 @@ pub(crate) struct DispatchEngineResolution {
 pub(crate) fn fdm_engine_id(engine: FdmEngine) -> &'static str {
     match engine {
         FdmEngine::CpuReference => "fdm_cpu_reference",
+        FdmEngine::CpuNativeHpc => "fdm_cpu_native_hpc",
         FdmEngine::CudaFdm => "fdm_cuda",
     }
 }

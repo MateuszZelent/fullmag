@@ -36,6 +36,7 @@ describe("downloadSavedPlaybackPng", () => {
       exportAnnotations: false,
       exportBackground: "transparent",
       exportScale: 4,
+      exportAlignToAxis: true,
     });
 
     await downloadSavedPlaybackPng(canvas, "saved-study.png");
@@ -44,6 +45,7 @@ describe("downloadSavedPlaybackPng", () => {
       annotations: false,
       background: "transparent",
       scale: 4,
+      alignToAxis: true,
     });
     expect(append).toHaveBeenCalledWith(link);
     expect(link.href).toBe("blob:saved-playback");

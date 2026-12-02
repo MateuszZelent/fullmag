@@ -1654,6 +1654,7 @@ describe("ribbon structure", () => {
       { interactionId: "uniaxial_anisotropy" },
       { interactionId: "cubic_anisotropy" },
       { interactionId: "oersted_field" },
+      { interactionId: "elasticity" },
       { interactionId: "magnetoelastic" },
     ]);
 

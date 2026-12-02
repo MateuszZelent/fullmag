@@ -211,6 +211,7 @@ function SavedFolderPlayback({ source }: { source: SavedFolderPlaybackSelection 
         onCommand={onCommand}
         onExportPng={exportSavedFolderPng}
         onModeChange={setViewport3DExportMode}
+        orientationWidgetsAvailable={false}
         sourceRevisionKey={`${source.itemId}:${stage?.stage_id ?? ""}:${index}:${source.component}:${String(source.colorLimit)}:${String(currentReady)}`}
         visible={inspectorDestination.context === "export"}
       />,
@@ -309,6 +310,7 @@ function StudyResultPlayback({ source }: { source: SavedStudyPlaybackSelection }
           onCommand={onCommand}
           onExportPng={exportSavedStudyPng}
           onModeChange={setViewport3DExportMode}
+          orientationWidgetsAvailable={false}
           sourceRevisionKey={`${source.name}:${source.studyResult.source.case_id}:${source.component}:${String(ready)}`}
           visible={inspectorDestination.context === "export"}
         />,
@@ -350,6 +352,11 @@ function SavedPlaybackCanvas({
       near: radius / 10000, far: radius * 100, fov: 45,
     };
   }, [geometry]);
+  const captureBounds = useMemo(() => ({
+    center: geometry.center,
+    size: geometry.size,
+    radius: Math.hypot(...geometry.size) / 2,
+  }), [geometry]);
   return (
     <Viewport3DExportMenu onCommand={onCommand}>
       <div ref={containerRef} className="fm-saved-playback-canvas" tabIndex={0} role="region" aria-label="Saved result 3D view">
@@ -357,7 +364,7 @@ function SavedPlaybackCanvas({
           <Viewport3DCanvas camera={camera} className="fm-viewport-3d" frameloop="demand" gl={{ preserveDrawingBuffer: true, antialias: true }}
             style={{ background: typeof background === "string" ? background : "var(--fm-bg-viewport)" }}>
             {sceneBackground ? <primitive attach="background" object={sceneBackground} /> : null}
-            <Viewport3DCaptureSource />
+            <Viewport3DCaptureSource bounds={captureBounds} />
             <SavedCamera geometry={geometry} frameIndex={frameIndex} />
             {geometry.kind === "instances" ? <SavedGridLayer geometry={geometry} colors={colors} /> : null}
             {geometry.kind === "grids" ? geometry.grids.map((grid) => (

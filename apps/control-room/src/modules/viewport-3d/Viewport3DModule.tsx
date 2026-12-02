@@ -383,6 +383,8 @@ async function completePendingViewport3DCapture(
       scale: appearance.exportScale,
       background: appearance.exportBackground,
       annotations: appearance.exportAnnotations,
+      orientationWidgets: appearance.exportOrientationWidgets,
+      alignToAxis: appearance.exportAlignToAxis,
     });
     url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -2286,6 +2288,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
             bounds={artifactBounds}
             selectionBounds={ownUniverseInspection ? artifactBounds : sceneProps.selectionBounds}
             fieldModel={artifactField.historical ? null : sceneProps.fieldModel}
+            mechanicalDisplacementField={artifactField.historical ? null : sceneProps.mechanicalDisplacementField}
             fdmVectorSegments={artifactField.historical ? null : sceneProps.fdmVectorSegments}
             fdmVectorColors={artifactField.historical ? null : sceneProps.fdmVectorColors}
             adoptionRegistry={visualizationDebugAdoptionRegistry}

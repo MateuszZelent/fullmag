@@ -5,6 +5,7 @@ pub(crate) mod gpu;
 pub(crate) mod live_layout;
 pub(crate) mod multilayer;
 pub(crate) mod schedules;
+pub(crate) mod spectral;
 
 #[cfg(feature = "cuda")]
 use crate::types::FdmFftExecutionProvenance;
@@ -693,6 +694,7 @@ mod tests {
                 estimated_kernel_bytes: 2_304,
                 warnings: Vec::new(),
             },
+            elastodynamics: None,
         };
         let topology_tokens = fullmag_ir::fdm_multilayer_topology_tokens(&plan.mode, &plan.layers);
         plan.grid_certificate = Some(

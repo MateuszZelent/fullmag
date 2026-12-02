@@ -13,7 +13,10 @@ use sha2::{Digest, Sha256};
 use crate::{
     error::ApiError,
     field_render_png::{encode_direction_png, encode_scalar_png, AutoScaleMode, DIRECTION_COLORMAP},
-    field_store::serialize_field_vector_binary_v2,
+    field_store::{
+        serialize_field_vector_binary_v2, serialize_field_vector_binary_v5,
+        FieldVectorBinaryMetadata, FieldVectorIndexing,
+    },
     planar_sampling::{
         resolve_authored_planar_source, resolve_default_planar_source_at_position,
         resolve_spatial_target, FemNodePlaneStops,
@@ -633,10 +636,51 @@ async fn build_planar_field_from_source(
             "quantity_unavailable: quantity '{quantity_id}' is unknown"
         ))
     })?;
-    if matches!(&source, PlanarDataSource::Default)
-        && spec.domain == fullmag_quantities::QuantityDomain::MagneticOnly
-    {
-        target_definition = fullmag_ir::MonitorTargetIR::MagneticDomain;
+    match spec.domain {
+        fullmag_quantities::QuantityDomain::MechanicalDomain => {
+            if query.scope_kind.as_deref() == Some("airbox") {
+                return Err(ApiError::unprocessable(format!(
+                    "unsupported_scope: planar field '{quantity_id}' is not available on airbox scope"
+                )));
+            }
+            if query.scope_kind.as_deref() == Some("mesh_part") {
+                if let Some(scope_id) = query.scope_id.as_deref() {
+                    let is_air_part = snapshot.fem_mesh.as_ref().is_some_and(|mesh| {
+                        mesh.mesh_parts.iter().any(|part| {
+                            part.id == scope_id
+                                && (matches!(part.role.as_str(), "air" | "airbox")
+                                    || matches!(
+                                        part.object_id.as_deref(),
+                                        Some("__air__" | "airbox")
+                                    )
+                                    || matches!(part.id.as_str(), "__air__" | "airbox"))
+                        })
+                    });
+                    if is_air_part {
+                        return Err(ApiError::unprocessable(format!(
+                            "unsupported_scope: planar field '{quantity_id}' is not available on airbox mesh part '{scope_id}'"
+                        )));
+                    }
+                }
+            }
+        }
+        fullmag_quantities::QuantityDomain::MagneticOnly => {
+            if query.scope_kind.as_deref() == Some("mechanical_domain") {
+                return Err(ApiError::unprocessable(format!(
+                    "unsupported_scope: planar field '{quantity_id}' does not belong to mechanical_domain"
+                )));
+            }
+            if matches!(&source, PlanarDataSource::Default) {
+                target_definition = fullmag_ir::MonitorTargetIR::MagneticDomain;
+            }
+        }
+        fullmag_quantities::QuantityDomain::FullDomain => {
+            if query.scope_kind.as_deref() == Some("mechanical_domain") {
+                return Err(ApiError::unprocessable(format!(
+                    "unsupported_scope: planar field '{quantity_id}' does not belong to mechanical_domain"
+                )));
+            }
+        }
     }
     let n_comp = spec.n_comp as usize;
     let current_field_revision = field_quantity_revision(snapshot, quantity_id);
@@ -766,7 +810,7 @@ async fn build_planar_field_from_source(
         field_revision,
     )?;
     let scope = match query.scope_kind.as_deref().unwrap_or("monitor_target") {
-        "monitor_target" => ResolvedSpatialScope::MonitorTarget,
+        "monitor_target" | "mechanical_domain" => ResolvedSpatialScope::MonitorTarget,
         "object" => ResolvedSpatialScope::Object {
             object_id: query.scope_id.clone().expect("validated object scope"),
         },
@@ -1101,17 +1145,40 @@ async fn planar_scalar_response(
         return not_modified(&built.etag);
     }
     let values = finite_payload(&built.result.scalar_values);
-    let bytes = serialize_field_vector_binary_v2(
-        quantity_id,
+    let grid = [
+        built.result.meta.resolution[0],
+        built.result.meta.resolution[1],
         1,
-        [
-            built.result.meta.resolution[0],
-            built.result.meta.resolution[1],
-            1,
-        ],
-        &values,
-    )
-    .map_err(ApiError::internal)?;
+    ];
+    let is_mechanical_domain = fullmag_quantities::quantity_spec(quantity_id)
+        .is_some_and(|spec| spec.domain == fullmag_quantities::QuantityDomain::MechanicalDomain);
+    let bytes = if is_mechanical_domain {
+        let domain_gen = if built.generation_id.is_empty() {
+            "mechanical_planar"
+        } else {
+            built.generation_id.as_str()
+        };
+        let fmvp_scope_kind = match built.scope_kind.as_str() {
+            "monitor_target" | "full" | "mechanical_domain" => "mechanical_domain",
+            "mesh_part" => "part",
+            other => other,
+        };
+        let fmvp_scope_id = built.scope_id.as_deref().unwrap_or("");
+        let metadata = FieldVectorBinaryMetadata {
+            domain_generation_id: domain_gen,
+            mesh_topology_revision: 0,
+            mesh_topology_hash: [0; 32],
+            scope_kind: fmvp_scope_kind,
+            scope_id: fmvp_scope_id,
+            indexing: FieldVectorIndexing::LegacyCountOnly,
+            node_indices: &[],
+        };
+        serialize_field_vector_binary_v5(quantity_id, 1, grid, &values, &metadata, None)
+            .map_err(ApiError::internal)?
+    } else {
+        serialize_field_vector_binary_v2(quantity_id, 1, grid, &values)
+            .map_err(ApiError::internal)?
+    };
     binary_response(bytes, "application/vnd.fullmag.field-vector", &built.etag)
 }
 
@@ -1138,17 +1205,40 @@ async fn planar_vectors_response(
                 .map(|value| if value.is_finite() { *value } else { 0.0 })
         })
         .collect::<Vec<_>>();
-    let bytes = serialize_field_vector_binary_v2(
-        quantity_id,
-        3,
-        [
-            built.result.meta.resolution[0],
-            built.result.meta.resolution[1],
-            1,
-        ],
-        &values,
-    )
-    .map_err(ApiError::internal)?;
+    let grid = [
+        built.result.meta.resolution[0],
+        built.result.meta.resolution[1],
+        1,
+    ];
+    let is_mechanical_domain = fullmag_quantities::quantity_spec(quantity_id)
+        .is_some_and(|spec| spec.domain == fullmag_quantities::QuantityDomain::MechanicalDomain);
+    let bytes = if is_mechanical_domain {
+        let domain_gen = if built.generation_id.is_empty() {
+            "mechanical_planar"
+        } else {
+            built.generation_id.as_str()
+        };
+        let fmvp_scope_kind = match built.scope_kind.as_str() {
+            "monitor_target" | "full" | "mechanical_domain" => "mechanical_domain",
+            "mesh_part" => "part",
+            other => other,
+        };
+        let fmvp_scope_id = built.scope_id.as_deref().unwrap_or("");
+        let metadata = FieldVectorBinaryMetadata {
+            domain_generation_id: domain_gen,
+            mesh_topology_revision: 0,
+            mesh_topology_hash: [0; 32],
+            scope_kind: fmvp_scope_kind,
+            scope_id: fmvp_scope_id,
+            indexing: FieldVectorIndexing::LegacyCountOnly,
+            node_indices: &[],
+        };
+        serialize_field_vector_binary_v5(quantity_id, 3, grid, &values, &metadata, None)
+            .map_err(ApiError::internal)?
+    } else {
+        serialize_field_vector_binary_v2(quantity_id, 3, grid, &values)
+            .map_err(ApiError::internal)?
+    };
     binary_response(bytes, "application/vnd.fullmag.field-vector", &built.etag)
 }
 
@@ -1532,6 +1622,13 @@ fn validate_scope(
                 ));
             }
         }
+        "mechanical_domain" => {
+            if query.scope_id.is_some() {
+                return Err(ApiError::bad_request(
+                    "invalid_planar_scope: mechanical_domain does not accept scope_id",
+                ));
+            }
+        }
         "object" => {
             let scope_id = query.scope_id.as_deref().filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| ApiError::bad_request("invalid_planar_scope: object requires scope_id"))?;
@@ -1607,18 +1704,25 @@ fn resolve_component(
     n_comp: usize,
     tensor: Option<&fullmag_quantities::QuantityTensorDescriptor>,
 ) -> Result<PlanarComponent, ApiError> {
-    if tensor.is_some() {
+    if let Some(descriptor) = tensor {
         use crate::field_projection::ComponentSelection;
+        let default_proj = if descriptor.supports_symmetric_voigt_6_projections() {
+            "von_mises"
+        } else {
+            "frobenius"
+        };
         return match crate::field_projection::parse_quantity_component(
-            component.or(Some("frobenius")),
+            component.or(Some(default_proj)),
             n_comp,
             tensor,
         )? {
             ComponentSelection::Index(index) => Ok(PlanarComponent::Index(index)),
             ComponentSelection::Frobenius => Ok(PlanarComponent::Frobenius),
             ComponentSelection::SpinFlow(axis) => Ok(PlanarComponent::SpinFlow(axis)),
+            ComponentSelection::Trace => Ok(PlanarComponent::Trace),
+            ComponentSelection::VonMises => Ok(PlanarComponent::VonMises),
             _ => Err(ApiError::bad_request(
-                "invalid_planar_component: tensor requires cN, frobenius, or spin_flow_x/y/z",
+                "invalid_planar_component: tensor requires cN, frobenius, spin_flow_x/y/z, or SymmetricVoigt6 projection (xx..xy, trace, von_mises)",
             )),
         };
     }

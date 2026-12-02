@@ -36,3 +36,14 @@ export { Ifc2DCanvas } from "./components/Ifc2DCanvas";
 export { Dispersion1DCutCard } from "./components/Dispersion1DCutCard";
 export { DispersionLeftPanel } from "./components/DispersionLeftPanel";
 export { DISPERSION_RIGHT_TOOL_PANELS } from "./components/DispersionRightToolPanels";
+export {
+  HYBRIDIZATION_GRADIENT_CSS,
+  clampHybridizationIndex,
+  classifyHybridizationRegime,
+  formatHybridizationIndex,
+  interpolateHybridizationColor,
+  meanHybridizationIndex,
+  parseCssRgbTriplet,
+  type HybridizationColorStops,
+  type HybridizationRegime,
+} from "./hybridizationColorScale";

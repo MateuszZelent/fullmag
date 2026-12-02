@@ -87,7 +87,10 @@ pub(crate) fn start(problem: &ProblemIR, plan: &ExecutionPlanIR, output: &Path, 
         .or(crate::solver_runtime::selection::runtime_device(problem))
         .unwrap_or("unspecified");
     let backend = match &plan.backend_plan {
-        fullmag_ir::BackendPlanIR::Fdm(_) | fullmag_ir::BackendPlanIR::FdmMultilayer(_) => "fdm",
+        fullmag_ir::BackendPlanIR::Fdm(_)
+        | fullmag_ir::BackendPlanIR::FdmMultilayer(_)
+        | fullmag_ir::BackendPlanIR::FdmEigen(_)
+        | fullmag_ir::BackendPlanIR::FdmFrequencyResponse(_) => "fdm",
         fullmag_ir::BackendPlanIR::Fem(_) | fullmag_ir::BackendPlanIR::FemEigen(_)
             | fullmag_ir::BackendPlanIR::FemFrequencyResponse(_) => "fem",
         _ => "other",

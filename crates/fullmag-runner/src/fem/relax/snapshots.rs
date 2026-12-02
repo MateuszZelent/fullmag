@@ -25,6 +25,30 @@ pub(crate) fn is_antenna_field_snapshot(name: &str) -> bool {
     antenna_snapshot_component(name).is_some()
 }
 
+pub(crate) fn is_mechanics_field_snapshot(name: &str) -> bool {
+    matches!(
+        name,
+        "u" | "u_dot"
+            | "eps"
+            | "sigma"
+            | "eden_el"
+            | "eden_mel"
+            | "eden_kin_el"
+            | "omega_rot"
+            | "sigma_rot"
+    )
+}
+
+pub(crate) fn build_mechanics_field_snapshot(
+    backend: &NativeFemBackend,
+    name: &str,
+    step: u64,
+    time: f64,
+    solver_dt: f64,
+) -> Result<FieldSnapshot, RunError> {
+    backend.copy_mechanics_field_snapshot(name, step, time, solver_dt)
+}
+
 pub(crate) fn build_antenna_field_snapshot(
     plan: &FemPlanIR,
     name: &str,

@@ -481,6 +481,12 @@ pub(crate) fn execute_cuda_fdm_multilayer_with_live(
     live: Option<(&[u32; 3], crate::LiveFieldCadence, Option<&serde_json::Value>, &mut dyn FnMut(StepUpdate) -> StepAction)>,
     artifact_writer: Option<ArtifactPipelineSender>,
 ) -> Result<ExecutedRun, RunError> {
+    if live.is_some() {
+        crate::validate_fdm_multilayer_plan_mechanics_execution_support(plan)?;
+    }
+    crate::fdm::gpu::cuda::elastodynamics_binding::ensure_cuda_elastodynamics_supported(
+        plan.elastodynamics.as_ref(),
+    )?;
     if plan
         .relaxation
         .as_ref()
@@ -492,6 +498,15 @@ pub(crate) fn execute_cuda_fdm_multilayer_with_live(
             live,
             artifact_writer,
         );
+    }
+    if plan
+        .elastodynamics
+        .as_ref()
+        .is_some_and(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
+    {
+        return Err(RunError {
+            message: "UnsupportedCapability(\"fdm_gpu_multilayer_elastodynamics_lane_unsupported\"): native CUDA multilayer elastodynamics is supported only on the FP64 ProjectedGradientBb quasistatic relaxation lane; dynamic multilayer, native_stacked, and cuda_assisted_multilayer lanes are not yet wired for GPU elastodynamics".to_string(),
+        });
     }
     crate::fdm::reject_adaptive_multilayer_plan(plan)?;
     reject_cuda_multilayer_containment(plan.enable_demag, &plan.mode, &plan.layers)?;
@@ -2674,7 +2689,22 @@ fn snapshot_native_multilayer_observables(
         if let Some(ref mut oe_field) = h_oersted {
             zero_outside_active(oe_field, active_mask);
         }
-        let h_eff = if has_live_vcma {
+        let h_eff = if plan.elastodynamics.is_some() {
+            // Native GPU multilayer H_eff already includes H_mel pulled from the
+            // unified mechanical mesh via DeviceMultilayerPullMap.
+            if native_h_eff
+                .iter()
+                .any(|v| !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite())
+            {
+                return Err(RunError {
+                    message: format!(
+                        "native multilayer snapshot H_eff for '{}' contains non-finite values",
+                        layer.layer_id
+                    ),
+                });
+            }
+            native_h_eff
+        } else if has_live_vcma {
             // Live VCMA modulates interfacial anisotropy K_{s,eff} = K_s + xi * delta_phi / t_b
             // directly inside GPU H_eff while host mtj_accum evaluates K_s only.
             native_h_eff
@@ -2813,8 +2843,18 @@ fn snapshot_native_multilayer_observables(
         values.insert("max_h_demag".to_string(), max_h_demag);
     }
     let max_torque_apm = max_torque_residual_apm_from_field(&magnetization, &effective_field);
-    let total_energy =
-        exchange_energy + demag_energy + external_energy + anisotropy_energy + dmi_energy;
+    let mech_energy = if plan.elastodynamics.is_some() {
+        let (e_el, e_kin_el, e_mel, _, _, _) = backend.get_mech_scalars()?;
+        e_el + e_kin_el + e_mel
+    } else {
+        0.0
+    };
+    let total_energy = exchange_energy
+        + demag_energy
+        + external_energy
+        + anisotropy_energy
+        + dmi_energy
+        + mech_energy;
     let observables = StateObservables {
         magnetization,
         torque_field,
@@ -4598,6 +4638,7 @@ fn build_native_stacked_cuda_plan(
             oersted_time_dep_t_on: 0.0,
             oersted_time_dep_t_off: 0.0,
             oersted_realization: None,
+            elastodynamics: None,
         },
         layers,
         global_grid,
@@ -5263,6 +5304,7 @@ fn single_layer_cuda_plan(plan: &FdmMultilayerPlanIR, layer: &FdmLayerPlanIR) ->
         oersted_time_dep_t_on: 0.0,
         oersted_time_dep_t_off: 0.0,
         oersted_realization: None,
+        elastodynamics: None,
     }
 }
 
@@ -7323,6 +7365,7 @@ mod tests {
                     max_relaxation_time_s: None,
                 },
             }),
+            elastodynamics: None,
             interlayer_couplings: Vec::new(),
             exchange_bias_interfaces: Vec::new(),
             interfacial_anisotropies: Vec::new(),
@@ -7999,6 +8042,7 @@ mod tests {
             integrator: IntegratorChoice::Heun,
             fixed_timestep: Some(1e-13),
             relaxation: None,
+            elastodynamics: None,
             interlayer_couplings: Vec::new(),
             exchange_bias_interfaces: Vec::new(),
             interfacial_anisotropies: Vec::new(),

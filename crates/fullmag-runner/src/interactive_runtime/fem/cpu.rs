@@ -90,6 +90,7 @@ impl CpuInteractiveFemPreviewRuntime {
         interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
         on_step: &mut dyn FnMut(StepUpdate) -> StepAction,
     ) -> Result<RunResult, RunError> {
+        crate::validate_fem_plan_mechanics_execution_support(plan)?;
         if !self.plan_signature.eq(&normalize_fem_plan_signature(plan)) {
             return Err(RunError {
                 message:

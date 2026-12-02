@@ -1,3 +1,4 @@
+pub mod elastodynamics;
 pub(crate) mod fft;
 pub mod fft_backend;
 pub(crate) mod fields;

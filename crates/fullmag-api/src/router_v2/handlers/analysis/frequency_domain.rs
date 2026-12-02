@@ -306,6 +306,9 @@ pub struct FrequencyDomainSpectrumModePayload {
     pub frequency_hz: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency_real_hz: Option<f64>,
+    /// Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_hybridization_index: Option<f64>,
     #[serde(flatten)]
     pub extra: FrequencyDomainArtifactExtras,
 }
@@ -358,6 +361,9 @@ pub struct FrequencyDomainSpectrumV3ModePayload {
     /// Missing solver evidence remains unavailable, never an inferred zero.
     pub residual_relative_l2: Option<f64>,
     pub component_participation: FrequencyDomainModalParticipationPayload,
+    /// Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_hybridization_index: Option<f64>,
     #[serde(flatten)]
     pub extra: FrequencyDomainArtifactExtras,
 }
@@ -446,6 +452,9 @@ pub struct FrequencyDomainBranchPointPayload {
     pub raw_mode_index: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency_hz: Option<f64>,
+    /// Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_hybridization_index: Option<f64>,
     #[serde(flatten)]
     pub extra: FrequencyDomainArtifactExtras,
 }
@@ -682,6 +691,11 @@ pub struct FrequencyDomainModeArtifactPayload {
     pub raw_mode_index: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency_hz: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<u64>,
+    /// Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_hybridization_index: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -730,6 +744,9 @@ pub struct FrequencyDomainResponsePointPayload {
     pub frequency_index: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency_hz: Option<f64>,
+    /// Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_hybridization_index: Option<f64>,
     #[serde(flatten)]
     pub extra: FrequencyDomainArtifactExtras,
 }

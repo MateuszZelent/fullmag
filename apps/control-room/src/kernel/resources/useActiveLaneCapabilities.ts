@@ -41,6 +41,7 @@ export type ActiveLaneOperationId =
   | "interaction.cubic_anisotropy"
   | "interaction.oersted"
   | "interaction.oersted_field"
+  | "interaction.elasticity"
   | "interaction.magnetoelastic"
   | "interaction.thermal"
   | "interaction.frozen_spins"

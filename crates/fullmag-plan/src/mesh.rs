@@ -810,6 +810,14 @@ pub(crate) fn pack_mesh_by_analysis(
     mesh: &MeshIR,
     analysis: &SharedDomainAnalysis,
 ) -> Result<(MeshIR, Vec<FemObjectSegmentIR>, Vec<FemMeshPartIR>), String> {
+    pack_mesh_by_analysis_with_options(mesh, analysis, false)
+}
+
+pub(crate) fn pack_mesh_by_analysis_with_options(
+    mesh: &MeshIR,
+    analysis: &SharedDomainAnalysis,
+    keep_bonded_interfaces: bool,
+) -> Result<(MeshIR, Vec<FemObjectSegmentIR>, Vec<FemMeshPartIR>), String> {
     let ordered_regions = &analysis.ordered_regions;
     let shared_markers_by_node = analysis
         .shared_interface_nodes
@@ -822,6 +830,8 @@ pub(crate) fn pack_mesh_by_analysis(
     let mut node_count_by_marker = BTreeMap::new();
     let mut node_map_by_object = BTreeMap::<String, BTreeMap<usize, u32>>::new();
     let mut coordinate_map_by_object = BTreeMap::<String, BTreeMap<[u64; 3], u32>>::new();
+    let mut global_node_map = BTreeMap::<usize, u32>::new();
+    let mut global_coordinate_map = BTreeMap::<[u64; 3], u32>::new();
     for entry in ordered_regions {
         let marker = entry.marker;
         node_start_by_marker.insert(marker, reordered_nodes.len() as u32);
@@ -840,12 +850,26 @@ pub(crate) fn pack_mesh_by_analysis(
                 && !object_node_map.contains_key(&node_index)
             {
                 let key = coordinate_key(mesh.nodes[node_index]);
+                if keep_bonded_interfaces {
+                    if let Some(&existing_index) = global_node_map
+                        .get(&node_index)
+                        .or_else(|| global_coordinate_map.get(&key))
+                    {
+                        object_node_map.insert(node_index, existing_index);
+                        object_coordinate_map.insert(key, existing_index);
+                        continue;
+                    }
+                }
                 if let Some(existing_index) = object_coordinate_map.get(&key) {
                     object_node_map.insert(node_index, *existing_index);
                 } else {
                     let new_index = reordered_nodes.len() as u32;
                     object_node_map.insert(node_index, new_index);
                     object_coordinate_map.insert(key, new_index);
+                    if keep_bonded_interfaces {
+                        global_node_map.insert(node_index, new_index);
+                        global_coordinate_map.insert(key, new_index);
+                    }
                     reordered_nodes.push(mesh.nodes[node_index]);
                 }
             }
@@ -1467,6 +1491,13 @@ fn shared_domain_region_entries_for_problem(
                     .find(|magnet| magnet.region == region.name)
             })
             .map(&canonical_magnet_owner_id)
+            .or_else(|| {
+                problem
+                    .physics_objects
+                    .iter()
+                    .find(|obj| obj.geometry_id == geometry_name || obj.object_id == geometry_name)
+                    .map(|obj| obj.object_id.clone())
+            })
             .unwrap_or_else(|| geometry_name.to_string())
     };
     let canonical_owner_for_region = |owner_object: &str| {
@@ -1589,10 +1620,29 @@ fn validate_domain_object_region_identity(
 
 fn reject_distinct_magnetic_object_face_contacts(
     mesh: &MeshIR,
+    problem: &ProblemIR,
     analysis: &SharedDomainAnalysis,
 ) -> Result<(), String> {
+    let mut magnetic_ids = BTreeSet::<&str>::new();
+    for magnet in &problem.magnets {
+        magnetic_ids.insert(magnet.name.as_str());
+        if let Some(oid) = magnet.object_id.as_deref().filter(|id| !id.trim().is_empty()) {
+            magnetic_ids.insert(oid);
+        }
+        if let Some(reg) = problem.regions.iter().find(|r| r.name == magnet.region) {
+            magnetic_ids.insert(reg.geometry.as_str());
+        }
+    }
     let mut object_by_marker = BTreeMap::<u32, &str>::new();
     for region in &analysis.ordered_regions {
+        // Bonded FM/NM and NM/NM elastic interfaces share continuous displacement u in H1;
+        // only direct face contacts between two distinct ferromagnetic bodies require
+        // magnetization splitting and remain unsupported.
+        let is_magnetic_region = magnetic_ids.contains(region.object_id.as_str())
+            || magnetic_ids.contains(region.geometry_id.as_str());
+        if !is_magnetic_region {
+            continue;
+        }
         if let Some(previous) = object_by_marker.insert(region.marker, region.object_id.as_str()) {
             if previous != region.object_id.as_str() {
                 return Err(format!(
@@ -2360,6 +2410,15 @@ pub(crate) fn reject_unsupported_mixed_topology(
     let Some((cell_families, facet_families)) = mixed_topology_families(mesh) else {
         return Ok(());
     };
+    // Multi-domain magnetoelastic FEM plans explicitly support Prism6/Hex8 (MITC6/ANS + EAS-1)
+    // and mixed mechanical/air topologies governed by the mechanics planner contract.
+    if crate::mechanics::problem_has_v2_mechanics(problem)
+        && cell_families
+            .iter()
+            .all(|family| matches!(*family, "tet4" | "prism6" | "hex8" | "pyramid5"))
+    {
+        return Ok(());
+    }
     let topology = format!(
         "cells=[{}],facets=[{}]",
         cell_families.join(","),
@@ -2501,7 +2560,7 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
     reject_unsupported_mixed_topology(problem, &mesh, asset.build_report.as_ref())?;
     let region_entries = shared_domain_region_entries_for_problem(&mesh, problem, asset)?;
     let analysis = analyze_shared_domain_mesh_with_entries(&mesh, region_entries)?;
-    reject_distinct_magnetic_object_face_contacts(&mesh, &analysis)?;
+    reject_distinct_magnetic_object_face_contacts(&mesh, problem, &analysis)?;
     validate_packing_constraints(&analysis, &mesh.mesh_name, solver_supports_conformal)?;
     let source_certificate = asset
         .build_report
@@ -2529,7 +2588,9 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
         };
         return Err(message.to_string());
     }
-    let (mesh, object_segments, mesh_parts) = pack_mesh_by_analysis(&mesh, &analysis)?;
+    let keep_bonded_interfaces = crate::mechanics::problem_has_v2_mechanics(problem);
+    let (mesh, object_segments, mesh_parts) =
+        pack_mesh_by_analysis_with_options(&mesh, &analysis, keep_bonded_interfaces)?;
     let mut build_report = asset.build_report.clone();
     if source_certificate.is_some() {
         let report = build_report.as_mut().ok_or_else(|| {

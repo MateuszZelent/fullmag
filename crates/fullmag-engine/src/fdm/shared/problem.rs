@@ -616,6 +616,17 @@ impl ExchangeLlgProblem {
         }
     }
 
+    /// Observe all effective magnetic fields and energies for an arbitrary
+    /// magnetization slice at `time_seconds`, reusing a pre-allocated FFT workspace.
+    pub fn observe_vectors_with_workspace(
+        &self,
+        magnetization: &[Vector3],
+        ws: &mut FftWorkspace,
+        time_seconds: f64,
+    ) -> EffectiveFieldObservables {
+        self.observe_vectors_ws_at_time(magnetization, ws, time_seconds)
+    }
+
     /// Single step using a disposable FFT workspace.
     #[deprecated(
         since = "0.1.0",

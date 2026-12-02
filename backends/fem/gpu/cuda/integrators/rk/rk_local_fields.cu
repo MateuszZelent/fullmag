@@ -24,12 +24,13 @@ bool gpu_rk_compute_local_field_contributions(
     const FemGpuComponentField &m,
     cudaStream_t stream,
     int n,
+    double evaluation_time_s,
     std::string &reason)
 {
     if (!gpu_rk_compute_anisotropy_field_contributions(ctx, m, stream, n, reason)) {
         return false;
     }
-    if (!gpu_rk_compute_magnetoelastic_field_contribution(ctx, m, stream, n, reason)) {
+    if (!gpu_rk_compute_magnetoelastic_field_contribution(ctx, m, stream, n, evaluation_time_s, reason)) {
         return false;
     }
     if (!gpu_rk_compute_thermal_field_contribution(ctx, stream, n, reason)) {
