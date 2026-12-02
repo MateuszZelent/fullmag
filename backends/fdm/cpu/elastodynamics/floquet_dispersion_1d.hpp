@@ -14,6 +14,7 @@
 #include "fullmag_fdm.h"
 
 #include <complex>
+#include <functional>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -50,6 +51,8 @@ bool gpu_cusolver_zgeev_colmajor(
     std::vector<Complex> &out_vr_colmajor,
     std::string &err_out);
 
+using HarmonicSolutionConsumer = std::function<bool(size_t frequency, size_t column, const Complex *solution)>;
+
 bool gpu_cudss_harmonic_balance_sweep(
     int n,
     bool use_hermitian,
@@ -59,8 +62,8 @@ bool gpu_cudss_harmonic_balance_sweep(
     const std::vector<Complex> &b1_vals,
     const std::vector<Complex> &m2_vals,
     const std::vector<double> &w_scaled,
-    const std::vector<std::vector<Complex>> &rhs_per_freq,
-    std::vector<std::vector<Complex>> &out_sol_per_freq,
+    const std::vector<Complex> &rhs_columns, size_t column_count,
+    const HarmonicSolutionConsumer &consume,
     uint64_t &out_npivots_total,
     std::string &err_out);
 

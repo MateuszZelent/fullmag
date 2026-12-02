@@ -3754,6 +3754,7 @@ pub(crate) struct NativeCoupledMagnonPolaronRequest<'a> {
     pub use_gpu: bool,
     pub use_sylvester_inertia: bool,
     pub periodic_axis_mask: u32,
+    pub susceptibility: bool,
     pub h_rf_re_a_m: [f64; 3],
     pub h_rf_im_a_m: [f64; 3],
 }
@@ -3764,6 +3765,7 @@ pub(crate) struct NativeCoupledMagnonPolaronResponse {
     pub omega_im_rad_s: Vec<f64>,
     pub hybridization_chi_ph: Vec<f64>,
     pub max_block_residual: Vec<f64>,
+    pub susceptibility: Vec<[f64; 22]>,
     pub absorbed_power_w: Vec<f64>,
     pub disp_amplitude_m: Vec<f64>,
     pub mean_delta_u_re_im: Vec<f64>,
@@ -6064,9 +6066,12 @@ impl NativeFemBackend {
             requested_mode_count: req.requested_mode_count,
             waveguide_2p5d_axis_z: u32::from(req.waveguide_2p5d_axis_z),
         };
-        let mp_ext = ffi::fullmag_fem_magnon_polaron_ext_v1 {
+        let mut susceptibility = if req.susceptibility {
+            vec![[f64::NAN; 22]; req.frequencies_hz.len()]
+        } else { Vec::new() };
+        let mp_base = ffi::fullmag_fem_magnon_polaron_ext_v1 {
             abi_version: ffi::FULLMAG_FEM_MAGNON_POLARON_EXT_V1_ABI_VERSION,
-            struct_size: std::mem::size_of::<ffi::fullmag_fem_magnon_polaron_ext_v1>() as u32,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_magnon_polaron_ext_susceptibility_v1>() as u32,
             include_damping: u32::from(req.include_damping),
             use_gpu: u32::from(req.use_gpu),
             use_sylvester_inertia: u32::from(req.use_sylvester_inertia),
@@ -6080,6 +6085,11 @@ impl NativeFemBackend {
             out_disp_amplitude_m: out_disp_amp.as_mut_ptr(),
             out_mean_delta_u_re_im: out_mean_u.as_mut_ptr(),
             out_mode_count_found: &mut out_mode_count_found,
+        };
+        let mp_ext = ffi::fullmag_fem_magnon_polaron_ext_susceptibility_v1 {
+            base: mp_base,
+            out_susceptibility: if susceptibility.is_empty() { std::ptr::null_mut() } else { susceptibility.as_mut_ptr().cast() },
+            susceptibility_double_count: 22 * susceptibility.len() as u64,
         };
         let mut mp_out = ffi::fullmag_fem_magnon_polaron_result_v1 {
             out_omega_re_rad_s: out_omega_re.as_mut_ptr(),
@@ -6095,7 +6105,7 @@ impl NativeFemBackend {
         let rc = unsafe {
             ffi::fullmag_fem_solve_coupled_magnon_polaron_tracked_v1(
                 &mp_desc,
-                &mp_ext,
+                &mp_ext.base,
                 &mut mp_out,
                 &mut max_pivots,
                 if is_driven { std::ptr::null_mut() } else { branch_ids.as_mut_ptr() },
@@ -6111,6 +6121,7 @@ impl NativeFemBackend {
             omega_im_rad_s: out_omega_im,
             hybridization_chi_ph: out_chi_ph,
             max_block_residual: out_max_res,
+            susceptibility,
             absorbed_power_w: out_absorbed,
             disp_amplitude_m: out_disp_amp,
             mean_delta_u_re_im: out_mean_u,

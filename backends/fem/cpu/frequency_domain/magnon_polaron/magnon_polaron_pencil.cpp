@@ -1112,6 +1112,54 @@ UnscaledDrivenResponsePoint unscale_and_certify_driven_point(
     return pt;
 }
 
+std::vector<Complex> scaled_driven_rhs_columns(
+    const CoupledMagnonPolaronPencil &pencil, const std::vector<Complex> &f_q,
+    const std::vector<Complex> &f_u, bool susceptibility)
+{
+    const size_t n = static_cast<size_t>(pencil.n_aug());
+    const size_t offset_u = pencil.n_q + pencil.n_phi;
+    const double inv_e = 1.0 / pencil.scales.e_scale_j;
+    std::vector<Complex> rhs((susceptibility ? 4u : 1u) * n);
+    for (size_t i = 0; i < f_q.size(); ++i) rhs[i] = inv_e * f_q[i];
+    for (size_t i = 0; i < f_u.size(); ++i) rhs[offset_u + i] = inv_e * pencil.scales.u_ref_m * f_u[i];
+    if (susceptibility) {
+        for (size_t c = 0; c < 3; ++c) {
+            const auto &b = pencil.uniform_rf.loads[c];
+            for (size_t i = 0; i < b.size(); ++i) rhs[(c + 1) * n + i] = inv_e * b[i];
+        }
+    }
+    return rhs;
+}
+
+bool certify_driven_column(
+    const CoupledMagnonPolaronPencil &pencil, double omega, const Complex *solution,
+    size_t column, const std::vector<Complex> &f_q, const std::vector<Complex> &f_u,
+    double residual_tol, double *susceptibility_record, UnscaledDrivenResponsePoint &authored,
+    std::string &error)
+{
+    const Complex *phi = solution + pencil.n_q;
+    const Complex *u = phi + pencil.n_phi;
+    const std::vector<Complex> no_force;
+    auto point = unscale_and_certify_driven_point(
+        pencil, omega, {solution, phi}, {phi, u}, {u, u + pencil.n_u},
+        column == 0 ? f_q : pencil.uniform_rf.loads[column - 1], column == 0 ? f_u : no_force);
+    if (!std::isfinite(point.max_block_residual) ||
+        (residual_tol > 0.0 && point.max_block_residual > residual_tol)) {
+        error = "uncertified coupled driven RHS " + std::to_string(column) + " at " +
+            std::to_string(omega / kTwoPi) + " Hz, unscaled block residual " +
+            std::to_string(point.max_block_residual);
+        return false;
+    }
+    if (column == 0) {
+        authored = std::move(point);
+    } else if (!pencil.uniform_rf.record_column(column - 1, point.q.data(), point.max_block_residual,
+                                                kMu0, susceptibility_record)) {
+        error = "invalid magnetic volume or moment in coupled susceptibility";
+        return false;
+    }
+    return true;
+}
+
 BranchTrackingMetrics evaluate_m_track_overlap(
     const CoupledMagnonPolaronPencil &pencil,
     double omega_ref_rad_s,
@@ -1523,6 +1571,7 @@ bool assemble_coupled_magnon_polaron_3d(
     ComplexCsrBuilder b_Aphiq(n_phi_free, n_q);
 
     bool any_damping = false;
+    if (opts.assemble_uniform_rf) out_pencil.uniform_rf.resize(out_pencil.n_q);
     double fm_volume = 0.0;
 
     // 3. Assemble mechanical + magnetic + disjoint magnetoelastic + cross-coupling on Omega_mech
@@ -1635,6 +1684,22 @@ bool assemble_coupled_magnon_polaron_3d(
                     h_demag0_qp[0] += sa * opts.h_demag0_soa[pv];
                     h_demag0_qp[1] += sa * opts.h_demag0_soa[n_parent_nodes + pv];
                     h_demag0_qp[2] += sa * opts.h_demag0_soa[2u * n_parent_nodes + pv];
+                }
+            }
+            // The input and adjoint moment share the pencil quadrature, spatial Ms,
+            // nodal tangent frames and periodic reduction map.
+            if (opts.assemble_uniform_rf && mat.is_ferromagnet && ms_qp > 0.0) {
+                auto &probes = out_pencil.uniform_rf;
+                probes.magnetic_volume_m3 += w;
+                for (int a = 0; a < nd; ++a) {
+                    const int qred = q_red_nodes[a];
+                    if (qred < 0) continue;
+                    const auto &frame = out_pencil.tangent_frames[parent_verts[a]];
+                    const double weight = kMu0 * w * ms_qp * shape(a);
+                    for (int axis = 0; axis < 3; ++axis) {
+                        probes.loads[axis][2 * qred] += weight * frame.e1[axis];
+                        probes.loads[axis][2 * qred + 1] += weight * frame.e2[axis];
+                    }
                 }
             }
             m0_qp = normalize3(m0_qp);
@@ -2117,9 +2182,7 @@ bool assemble_coupled_magnon_polaron_3d(
 }
 
 bool assemble_coupled_driven_rhs_3d(
-    const FemMeshRuntimeState &parent_mesh_state,
     const MechanicalSubMeshSpace &mech_space,
-    const std::vector<ElasticRegionMaterial> &materials,
     const CoupledMagnonPolaronPencil &pencil,
     const std::array<Complex, 3> &h_rf_a_m,
     const std::vector<fullmag_fem_acoustic_drive_desc_v1> &acoustic_drives,
@@ -2128,7 +2191,6 @@ bool assemble_coupled_driven_rhs_3d(
     std::string &error)
 {
     error.clear();
-    (void)parent_mesh_state;
     out_f_q.assign(static_cast<size_t>(pencil.n_q), {0.0, 0.0});
     out_f_u.assign(static_cast<size_t>(pencil.n_u), {0.0, 0.0});
 
@@ -2137,54 +2199,18 @@ bool assemble_coupled_driven_rhs_3d(
         return false;
     }
     const mfem::Mesh &submesh = *mech_space.submesh;
-    std::unordered_map<uint32_t, const ElasticRegionMaterial *> mat_by_marker;
-    for (const auto &mat : materials) {
-        mat_by_marker[mat.element_marker] = &mat;
-    }
-
     mfem::H1_FECollection p1_fec(1, 3);
     mfem::FiniteElementSpace sub_scalar_fespace(const_cast<mfem::Mesh *>(&submesh), &p1_fec, 1);
 
     // 1. Magnetic RF drive: (f_q^drive)_{i,a} = int_{Omega_FM} mu0 * Ms * N_i * (e_{a,i} . h_rf) dV [J]
-    const bool has_h_rf =
-        (std::norm(h_rf_a_m[0]) + std::norm(h_rf_a_m[1]) + std::norm(h_rf_a_m[2])) > 0.0;
-    if (has_h_rf && pencil.n_q > 0) {
-        for (int e = 0; e < submesh.GetNE(); ++e) {
-            const uint32_t marker = static_cast<uint32_t>(submesh.GetAttribute(e));
-            auto it = mat_by_marker.find(marker);
-            if (it == mat_by_marker.end() || !it->second->is_ferromagnet || it->second->ms_a_m <= 0.0) {
-                continue;
-            }
-            const double mu0_ms = kMu0 * it->second->ms_a_m;
-            mfem::ElementTransformation *tr = sub_scalar_fespace.GetElementTransformation(e);
-            const mfem::FiniteElement *fe = sub_scalar_fespace.GetFE(e);
-            mfem::Array<int> edofs;
-            sub_scalar_fespace.GetElementDofs(e, edofs);
-            const int nd = edofs.Size();
-            const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder() + 1);
-            mfem::Vector shape(nd);
-
-            for (int q = 0; q < ir.GetNPoints(); ++q) {
-                const mfem::IntegrationPoint &ip = ir.IntPoint(q);
-                tr->SetIntPoint(&ip);
-                const double w = ip.weight * tr->Weight();
-                fe->CalcShape(ip, shape);
-                for (int i = 0; i < nd; ++i) {
-                    const uint32_t pv = mech_space.mech_vertex_to_parent[static_cast<size_t>(edofs[i])];
-                    const int q_red = pencil.full_fm_node_to_reduced[pv];
-                    if (q_red < 0) continue;
-                    const NodalTangentFrame &fr = pencil.tangent_frames[pv];
-                    const Vec3 ea[2] = {fr.e1, fr.e2};
-                    for (int a = 0; a < 2; ++a) {
-                        Complex dot{0.0, 0.0};
-                        for (int c = 0; c < 3; ++c) {
-                            dot += ea[a][c] * h_rf_a_m[static_cast<size_t>(c)];
-                        }
-                        out_f_q[static_cast<size_t>(2 * q_red + a)] += (w * mu0_ms * shape(i)) * dot;
-                    }
-                }
-            }
+    for (int c = 0; c < 3; ++c) {
+        if (h_rf_a_m[c] == Complex{} || pencil.n_q == 0) continue;
+        const auto &load = pencil.uniform_rf.loads[c];
+        if (load.size() != out_f_q.size()) {
+            error = "uniform magnetic RF functionals were not assembled";
+            return false;
         }
+        for (size_t i = 0; i < load.size(); ++i) out_f_q[i] += load[i] * h_rf_a_m[c];
     }
 
     // 2. Mechanical harmonic acoustic drives:

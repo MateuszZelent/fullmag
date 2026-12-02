@@ -356,10 +356,19 @@ For a driven scan the reported phase is $\arg z$ in radians of the same complex
 component whose modulus gives `response_amplitude`. The point records the component basis
 and its index. Elastic-only spectra use displacement in metres. Mixed spectra use the
 dimensionless magnetic response. A zero-amplitude phasor has undefined phase, represented
-by JSON null and `undefined_zero_amplitude`. A full susceptibility tensor requires
-independent magnetic drives. The modal $\chi_{\rm ph}$ defined above belongs to
-an eigenpair. The coupled driven solvers reject output requests until their physical
-operator and artifact are available.
+by JSON null and `undefined_zero_amplitude`. For a mixed system, the dimensionless SI
+`susceptibility_tensor` is the response of the mean magnetic moment density to three
+independent unit Cartesian field envelopes, in A/m. Each column solves the same
+linearized impedance with zero acoustic excitation. For the $e^{+i\omega t}$ convention,
+$\chi_{ij}=b_i^H q_j/(\mu_0 V_{\mathrm{FM}})$, where $q_j$ is the physical tangent
+response and $(b_i)_{na}=\mu_0\int_{\Omega_\mathrm{FM}} M_s N_n e_{a,n,i}\,dV$.
+FDM uses the active magnetic cells and their volumes. FEM integrates its nodal tangent
+basis and spatial $M_s$ over magnetic elements. This is the volume mean of
+$M_s\,\delta m_i$ per applied $H_j$. At finite Bloch wavevector it refers to the
+periodic envelope. Point artifacts store Cartesian response rows, drive columns, and
+real/imaginary pairs, together with the magnetic volume and each column's physical
+block residual. The authored fields and tractions still determine the reported
+displacement and absorbed power. The modal $\chi_{\rm ph}$ belongs to an eigenpair.
 
 In the 3D FDM harmonic balance, `strain_complex` reports the symmetric displacement
 gradient. Normal components use opposing staggered faces. Shear components use half

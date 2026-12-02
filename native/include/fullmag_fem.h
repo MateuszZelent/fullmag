@@ -5077,6 +5077,15 @@ typedef struct fullmag_fem_magnon_polaron_ext_v1 {
     uint32_t *out_mode_count_found;    /* optional scalar */
 } fullmag_fem_magnon_polaron_ext_v1;
 
+/* Optional, size-tagged extension. Each frequency writes 22 doubles:
+ * 3x3 Cartesian chi [response, drive, real/imag], 3 SI block residuals and magnetic volume [m^3].
+ * The base prefix keeps the original descriptor and all v1 entrypoints ABI compatible. */
+typedef struct fullmag_fem_magnon_polaron_ext_susceptibility_v1 {
+    fullmag_fem_magnon_polaron_ext_v1 base;
+    double *out_susceptibility;
+    uint64_t susceptibility_double_count;
+} fullmag_fem_magnon_polaron_ext_susceptibility_v1;
+
 FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_ext_v1(
     const fullmag_fem_magnon_polaron_desc_v1 *desc,
     const fullmag_fem_magnon_polaron_ext_v1 *ext,

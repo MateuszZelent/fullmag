@@ -8781,13 +8781,24 @@ int fullmag_fem_solve_coupled_magnon_polaron_tracked_v1(
         fullmag_fem_set_handle_error(desc->backend_handle, "invalid coupled magnon-polaron branch output buffer");
         return FULLMAG_FEM_ERR_INVALID;
     }
+    double *susceptibility = nullptr;
     if (ext != nullptr) {
         if (ext->abi_version != FULLMAG_FEM_MAGNON_POLARON_EXT_V1_ABI_VERSION ||
-            ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_v1)) {
+            (ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_v1) &&
+             ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_susceptibility_v1))) {
             fullmag_fem_set_handle_error(
                 desc->backend_handle,
                 "fullmag_fem_solve_coupled_magnon_polaron_ext_v1 received unsupported ext abi_version or struct_size");
             return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (ext->struct_size == sizeof(fullmag_fem_magnon_polaron_ext_susceptibility_v1)) {
+            const auto *fields = reinterpret_cast<const fullmag_fem_magnon_polaron_ext_susceptibility_v1 *>(ext);
+            susceptibility = fields->out_susceptibility;
+            if ((!susceptibility && fields->susceptibility_double_count != 0u) ||
+                (susceptibility && (!desc->freq_count || fields->susceptibility_double_count < 22ull * desc->freq_count))) {
+                fullmag_fem_set_handle_error(desc->backend_handle, "invalid coupled susceptibility output buffer");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
         }
     }
 #if FULLMAG_HAS_MFEM_STACK && defined(FULLMAG_FEM_WITH_SLEPC) && FULLMAG_FEM_WITH_SLEPC
@@ -8824,7 +8835,7 @@ int fullmag_fem_solve_coupled_magnon_polaron_tracked_v1(
             ext != nullptr ? ext->out_mean_delta_u_re_im : nullptr,
             ext != nullptr ? ext->out_disp_amplitude_m : nullptr,
             ext != nullptr ? ext->out_mode_count_found : nullptr,
-            error, out_max_cudss_pivots, out_branch_ids, out_tracking_omega_ref_rad_s)) {
+            error, out_max_cudss_pivots, out_branch_ids, out_tracking_omega_ref_rad_s, susceptibility)) {
         fullmag_fem_set_handle_error(desc->backend_handle, error);
         return FULLMAG_FEM_ERR_INVALID;
     }

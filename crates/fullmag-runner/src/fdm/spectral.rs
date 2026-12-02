@@ -1834,6 +1834,9 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         let mut out_mean_u = vec![0.0_f64; nf * 6];
         let mut out_disp_amp = vec![0.0_f64; nf];
         let mut out_p_abs = vec![0.0_f64; nf];
+        let mut susceptibility = if crate::frequency_response::requests_coupled_susceptibility(outputs) {
+            vec![[f64::NAN; 22]; nf]
+        } else { Vec::new() };
         let mut out_eq = vec![0.0_f64; nf];
         let mut out_eu = vec![0.0_f64; nf];
         let mut out_max_res = vec![0.0_f64; nf];
@@ -1846,7 +1849,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                     let hb_desc = ffi::fullmag_fdm_harmonic_balance_3d_desc_v1 {
                         abi_version: ffi::FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1,
                         struct_size:
-                            std::mem::size_of::<ffi::fullmag_fdm_harmonic_balance_3d_desc_v1>()
+                            std::mem::size_of::<ffi::fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1>()
                                 as u32,
                         mech_desc,
                         mech_ext,
@@ -1888,6 +1891,11 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                         frequencies_hz: freqs.as_ptr(),
                     };
 
+                    let extended_desc = ffi::fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1 {
+                        base: hb_desc,
+                        out_susceptibility: if susceptibility.is_empty() { std::ptr::null_mut() } else { susceptibility.as_mut_ptr().cast() },
+                        susceptibility_double_count: 22 * susceptibility.len() as u64,
+                    };
                     let mut hb_res = ffi::fullmag_fdm_harmonic_balance_3d_result_v1 {
                         abi_version: ffi::FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1,
                         struct_size:
@@ -1913,7 +1921,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                     let mut err_buf = vec![0u8; 4096];
                     let rc = unsafe {
                         ffi::fullmag_fdm_solve_harmonic_balance_3d_tensors_v1(
-                            &hb_desc,
+                            &extended_desc.base,
                             &mut hb_res,
                             out_u.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
                             out_u.as_ref().map_or(0, |v| v.len() as u64),
@@ -2076,6 +2084,9 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 "residual_l2_norm": out_max_res[fi],
                 "coupled_mechanics": true,
             });
+            if let Some(record) = susceptibility.get(fi) {
+                crate::frequency_response::publish_coupled_susceptibility(&mut pt_json, record)?;
+            }
             if let Some(fields) = out_u.as_ref().filter(|_| write_u) {
                 let values = &fields[fi * field_stride..(fi + 1) * field_stride];
                 if values.iter().any(|v| !v.is_finite()) {

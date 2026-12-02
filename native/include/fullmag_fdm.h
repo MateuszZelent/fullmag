@@ -3447,6 +3447,15 @@ typedef struct fullmag_fdm_harmonic_balance_3d_desc_v1 {
     const double *frequencies_hz;
 } fullmag_fdm_harmonic_balance_3d_desc_v1;
 
+/* Optional, size-tagged extension. Each frequency writes 22 doubles:
+ * 3x3 Cartesian chi [response, drive, real/imag], 3 SI block residuals and magnetic volume [m^3].
+ * The base prefix keeps the original descriptor and all v1 entrypoints ABI compatible. */
+typedef struct fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1 {
+    fullmag_fdm_harmonic_balance_3d_desc_v1 base;
+    double *out_susceptibility;
+    uint64_t susceptibility_double_count;
+} fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1;
+
 typedef struct fullmag_fdm_harmonic_balance_3d_result_v1 {
     uint32_t abi_version;
     uint32_t struct_size;

@@ -903,8 +903,9 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
             frequencies_hz=freqs,
             equilibrium_mechanics=certified_eq,
         )
+        ir_cpl["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": "susceptibility_tensor"})
         if device == "cpu":
-            for unavailable in ("strain_complex", "stress_complex", "susceptibility_tensor", "mode_hybridization_index"):
+            for unavailable in ("strain_complex", "stress_complex", "mode_hybridization_index"):
                 requested = json.loads(json.dumps(ir_cpl))
                 requested["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": unavailable})
                 rc, _, rejected_dir, log = run_problem_direct(requested, expect_ok=False)
@@ -937,6 +938,17 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
                 f"(rel_shift={rel_shift:.3e})"
             )
             pt = sweep_cpl["points"][fi]
+            values = np.asarray(pt["susceptibility_tensor"])
+            assert values.shape == (3, 3, 2)
+            chi = values[:, :, 0] + 1j * values[:, :, 1]
+            assert min(abs(chi[0, 0]), abs(chi[1, 1]), abs(chi[0, 1]), abs(chi[1, 0])) > 1e-3
+            # The authored shear traction drives m.  A longitudinal differential
+            # H_z is exactly torque-free even in its presence.
+            np.testing.assert_allclose(chi[:, 2], 0, atol=1e-12)
+            np.testing.assert_allclose(chi[2, :], 0, atol=1e-12)
+            meta = pt["susceptibility_tensor_provenance"]
+            assert max(meta["column_max_block_residual"]) <= 1e-8
+            np.testing.assert_allclose(meta["magnetic_volume_m3"], (20e-9)**3, rtol=2e-7, atol=0)
             components = np.asarray(pt["m_complex"])
             phasors = components[:, 0] + 1j * components[:, 1]
             peak = int(np.argmax(np.abs(phasors)))
@@ -1132,6 +1144,7 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     fr1 = run_magnon_polaron_probe("fix_round1_audit_checks", mpi_np=1)
     assert fr1["ok"] is True, fr1
     assert fr1["periodic_displacement_envelope_roundtrip"], fr1
+    assert 0.0 <= float(fr1["spatial_ms_magnetic_volume_moment_error"]) < 1e-12, fr1
     assert 0.0 <= float(fr1["cubic_magnetic_and_rotational_derivative_error"]) < 2e-6, fr1
     assert 0.0 <= float(fr1["assembled_nodal_anisotropy_curvature_error_j_m3"]) < 1e-8, fr1
     # C2: corrupting a weak mechanical block by 50% MUST report O(1) eps_u (> 0.1) and FAIL <= 1e-8!

@@ -4428,6 +4428,14 @@ pub struct fullmag_fem_magnon_polaron_ext_v1 {
     pub out_mode_count_found: *mut u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_magnon_polaron_ext_susceptibility_v1 {
+    pub base: fullmag_fem_magnon_polaron_ext_v1,
+    pub out_susceptibility: *mut f64,
+    pub susceptibility_double_count: u64,
+}
+
 extern "C" {
     pub fn fullmag_fem_solve_coupled_magnon_polaron_ext_v1(
         desc: *const fullmag_fem_magnon_polaron_desc_v1,

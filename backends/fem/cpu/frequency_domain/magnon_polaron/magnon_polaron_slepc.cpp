@@ -2445,7 +2445,7 @@ bool solve_magnon_polaron_driven_cpu(
     const std::vector<Complex> &f_u_drive,
     double residual_tol,
     MagnonPolaronDrivenResult &out_result,
-    std::string &error)
+    std::string &error, double *out_susceptibility)
 {
     error.clear();
     out_result = {};
@@ -2460,29 +2460,10 @@ bool solve_magnon_polaron_driven_cpu(
         return false;
     }
 
-    const int n_q = pencil.n_q;
-    const int n_phi = pencil.n_phi;
-    const int n_u = pencil.n_u;
     const int n_aug = pencil.n_aug();
-    const int off_phi = n_q;
-    const int off_u = n_q + n_phi;
-
-    // Congruently scaled RHS: b_tilde = E_scale^{-1} * [f_q, 0, u_ref * f_u]
-    const double inv_e = 1.0 / pencil.scales.e_scale_j;
-    const double u_ref = pencil.scales.u_ref_m;
-    std::vector<double> rhs_inter(static_cast<size_t>(2 * n_aug), 0.0);
-    for (int i = 0; i < n_q && i < static_cast<int>(f_q_drive.size()); ++i) {
-        rhs_inter[static_cast<size_t>(2 * i + 0)] = inv_e * f_q_drive[static_cast<size_t>(i)].real();
-        rhs_inter[static_cast<size_t>(2 * i + 1)] = inv_e * f_q_drive[static_cast<size_t>(i)].imag();
-    }
-    for (int i = 0; i < n_u && i < static_cast<int>(f_u_drive.size()); ++i) {
-        rhs_inter[static_cast<size_t>(2 * (off_u + i) + 0)] =
-            inv_e * u_ref * f_u_drive[static_cast<size_t>(i)].real();
-        rhs_inter[static_cast<size_t>(2 * (off_u + i) + 1)] =
-            inv_e * u_ref * f_u_drive[static_cast<size_t>(i)].imag();
-    }
-
-    std::vector<double> sol_inter(static_cast<size_t>(2 * n_aug), 0.0);
+    const int columns = out_susceptibility ? 4 : 1;
+    auto rhs = scaled_driven_rhs_columns(pencil, f_q_drive, f_u_drive, out_susceptibility != nullptr);
+    std::vector<Complex> solution(n_aug);
     std::vector<int64_t> prev_ia, prev_ja;
     CpuMklPardisoSolver solver;
 
@@ -2517,36 +2498,15 @@ bool solve_magnon_polaron_driven_cpu(
             prev_ja = std::move(ja);
         }
 
-        if (!solver.solve_csr(rhs_inter.data(), sol_inter.data(), error)) {
-            error = "solve_magnon_polaron_driven_cpu: PARDISO solve failed: " + error;
-            return false;
+        UnscaledDrivenResponsePoint pt_res;
+        for (int column = 0; column < columns; ++column) {
+            if (!solver.solve_csr(reinterpret_cast<const double *>(rhs.data() + size_t(column) * n_aug),
+                                  reinterpret_cast<double *>(solution.data()), error)) return false;
+            if (!certify_driven_column(pencil, omega, solution.data(), column, f_q_drive, f_u_drive,
+                                       residual_tol, out_susceptibility ? out_susceptibility + 22 * fi : nullptr,
+                                       pt_res, error)) return false;
         }
-
-        std::vector<Complex> qt(static_cast<size_t>(n_q));
-        std::vector<Complex> pt(static_cast<size_t>(n_phi));
-        std::vector<Complex> ut(static_cast<size_t>(n_u));
-        for (int i = 0; i < n_q; ++i) {
-            qt[static_cast<size_t>(i)] = Complex(sol_inter[static_cast<size_t>(2 * i + 0)],
-                                                 sol_inter[static_cast<size_t>(2 * i + 1)]);
-        }
-        for (int i = 0; i < n_phi; ++i) {
-            pt[static_cast<size_t>(i)] = Complex(sol_inter[static_cast<size_t>(2 * (off_phi + i) + 0)],
-                                                 sol_inter[static_cast<size_t>(2 * (off_phi + i) + 1)]);
-        }
-        for (int i = 0; i < n_u; ++i) {
-            ut[static_cast<size_t>(i)] = Complex(sol_inter[static_cast<size_t>(2 * (off_u + i) + 0)],
-                                                 sol_inter[static_cast<size_t>(2 * (off_u + i) + 1)]);
-        }
-
-        UnscaledDrivenResponsePoint pt_res =
-            unscale_and_certify_driven_point(pencil, omega, qt, pt, ut, f_q_drive, f_u_drive);
         out_result.max_block_residual = std::max(out_result.max_block_residual, pt_res.max_block_residual);
-        if (!std::isfinite(pt_res.max_block_residual) || (residual_tol > 0.0 && pt_res.max_block_residual > residual_tol)) {
-            error = "solve_magnon_polaron_driven_cpu: unscaled block residual " +
-                    std::to_string(pt_res.max_block_residual) + " exceeded tolerance " +
-                    std::to_string(residual_tol) + " at f=" + std::to_string(f_hz) + " Hz";
-            return false;
-        }
         out_result.points.push_back(std::move(pt_res));
     }
 
@@ -2660,7 +2620,7 @@ bool execute_coupled_magnon_polaron_api(
     double *out_disp_amplitude_m,
     uint32_t *out_mode_count_found,
     std::string &error, int32_t *out_max_cudss_pivots,
-    uint32_t *out_branch_ids, double *out_tracking_omega_ref_rad_s)
+    uint32_t *out_branch_ids, double *out_tracking_omega_ref_rad_s, double *out_susceptibility)
 {
     error.clear();
     if (out_max_cudss_pivots) *out_max_cudss_pivots = -2;
@@ -2944,6 +2904,8 @@ bool execute_coupled_magnon_polaron_api(
             ? desc.target_omega_rad_s
             : (kTwoPi * std::max(1.0e6, f_mid));
 
+        opts.assemble_uniform_rf = out_susceptibility || h_rf_a_m[0] != Complex{} ||
+                                   h_rf_a_m[1] != Complex{} || h_rf_a_m[2] != Complex{};
         CoupledMagnonPolaronPencil pencil;
         if (!assemble_coupled_magnon_polaron_3d(
                 ctx.mesh, mech_space, materials, constraints,
@@ -2959,16 +2921,20 @@ bool execute_coupled_magnon_polaron_api(
 
         std::vector<Complex> f_q_drive, f_u_drive;
         if (!assemble_coupled_driven_rhs_3d(
-                ctx.mesh, mech_space, materials, pencil, h_rf_a_m, drives_vec,
+                mech_space, pencil, h_rf_a_m, drives_vec,
                 f_q_drive, f_u_drive, error)) {
             return false;
         }
 
+        if (out_susceptibility && (pencil.n_q == 0 || !(pencil.uniform_rf.magnetic_volume_m3 > 0.0))) {
+            error = "coupled susceptibility requires a nonempty magnetic volume";
+            return false;
+        }
         MagnonPolaronDrivenResult dres{};
         if (use_gpu) {
 #if FULLMAG_HAS_CUDA_RUNTIME && defined(FULLMAG_FEM_CUDSS_ENABLED) && FULLMAG_FEM_CUDSS_ENABLED
             if (!gpu::solve_magnon_polaron_driven_gpu_cudss(
-                    pencil, freqs, f_q_drive, f_u_drive, resid_tol, dres, error)) {
+                    pencil, freqs, f_q_drive, f_u_drive, resid_tol, dres, error, out_susceptibility)) {
                 return false;
             }
 #else
@@ -2977,7 +2943,7 @@ bool execute_coupled_magnon_polaron_api(
 #endif
         } else {
             if (!solve_magnon_polaron_driven_cpu(
-                    pencil, freqs, f_q_drive, f_u_drive, resid_tol, dres, error)) {
+                    pencil, freqs, f_q_drive, f_u_drive, resid_tol, dres, error, out_susceptibility)) {
                 return false;
             }
         }
@@ -3240,6 +3206,55 @@ bool probe_fix_round1_audit_checks(std::string &out_json, std::string &error) {
     if (!assemble_coupled_magnon_polaron_3d(
             box, space, {yig}, bcs, m0_soa.data(), u0_zero.data(), opts, p, error)) {
         return false;
+    }
+
+    // On the left half of a Tet4 box let t=2x/L, Ms=Ms0(1+t) and
+    // delta_m=(2-3i)t*(0,0.8,-0.6). Its magnetic-volume mean uses
+    // integral_0^1 (1+t)t dt=5/6. The right half is a nonmagnetic substrate.
+    auto two_regions = build_probe_tet4_box(2, 2, 2, 0, 0, 0, L, L, L,
+        [&](double x, double, double) -> uint32_t { return x < 0.5 * L ? 1u : 2u; });
+    MechanicalSubMeshSpace two_spaces;
+    if (!two_spaces.build_from_parent(two_regions, {1u, 2u}, {1u}, 1, error)) return false;
+    auto rf_opts = opts;
+    rf_opts.assemble_uniform_rf = true;
+    const auto node_count = two_regions.n_nodes;
+    rf_opts.nodal_ms.resize(node_count);
+    std::vector<double> tilted(3u * node_count);
+    constexpr double ms0 = 8.0e4;
+    for (uint32_t v = 0; v < node_count; ++v) {
+        const double t = 2.0 * two_regions.nodes_xyz[3u * v] / L;
+        rf_opts.nodal_ms[v] = ms0 * (1.0 + t);
+        tilted[node_count + v] = 0.6;
+        tilted[2u * node_count + v] = 0.8;
+    }
+    std::vector<double> undeformed(3u * two_spaces.n_mech_vertices);
+    CoupledMagnonPolaronPencil rf_pencil;
+    if (!assemble_coupled_magnon_polaron_3d(two_regions, two_spaces, {yig, make_ggg_material(2u)},
+        {}, tilted.data(), undeformed.data(), rf_opts, rf_pencil, error)) return false;
+    const Vec3 direction{0.0, 0.8, -0.6};
+    const Complex amplitude(2.0, -3.0);
+    std::vector<Complex> trial(rf_pencil.n_q);
+    for (uint32_t v = 0; v < node_count; ++v) {
+        const int node = rf_pencil.full_fm_node_to_reduced[v];
+        if (node < 0) continue;
+        const double t = 2.0 * two_regions.nodes_xyz[3u * v] / L;
+        const auto &frame = rf_pencil.tangent_frames[v];
+        for (size_t c = 0; c < 3; ++c) {
+            trial[2 * node] += amplitude * t * direction[c] * frame.e1[c];
+            trial[2 * node + 1] += amplitude * t * direction[c] * frame.e2[c];
+        }
+    }
+    std::array<double, 22> record{};
+    if (!rf_pencil.uniform_rf.record_column(1, trial.data(), 0.0, kMu0, record.data())) {
+        error = "spatial Ms probe has invalid magnetic volume or moment";
+        return false;
+    }
+    double moment_error = std::abs(record[21] / (0.5 * L * L * L) - 1.0);
+    for (size_t c = 0; c < 3; ++c) {
+        const size_t j = 2 * (3 * c + 1);
+        const Complex observed(record[j], record[j + 1]);
+        const Complex expected = ms0 * (5.0 / 6.0) * amplitude * direction[c];
+        moment_error = std::max(moment_error, std::abs(observed - expected) / ms0);
     }
 
     MagnonPolaronEigenOptions eo{};
@@ -3630,6 +3645,7 @@ bool probe_fix_round1_audit_checks(std::string &out_json, std::string &error) {
         << "\"nb3_sphere_mode0_res\":" << seres.modes[0].max_block_residual << ","
         << "\"nb3_sphere_unmatched_rejected_fail_closed\":" << (sphere_nomatch_rejected ? "true" : "false") << ","
         << "\"assembled_nodal_anisotropy_curvature_error_j_m3\":" << assembled_error << ","
+        << "\"spatial_ms_magnetic_volume_moment_error\":" << moment_error << ","
         << "\"cubic_magnetic_and_rotational_derivative_error\":" << cubic_derivative_error << ","
         << "\"periodic_displacement_envelope_roundtrip\":" << (seam_roundtrip ? "true" : "false") << ","
         << "\"nb3_periodic3d_outer_facets\":" << p3_ok.assembled_airbox_outer_facets << ","

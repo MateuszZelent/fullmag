@@ -394,7 +394,7 @@ pub(crate) fn validate_coupled_driven_outputs(outputs: &[fullmag_ir::OutputIR], 
             MComplex if elastic_only => "m_complex requires magnetic degrees of freedom",
             StrainComplex if !tensor_fields => "strain_complex requires export of the assembled harmonic strain operator",
             StressComplex if !tensor_fields => "stress_complex requires the assembled harmonic elastic, viscous and magnetoelastic stress",
-            SusceptibilityTensor => "susceptibility_tensor requires independently solved magnetic right-hand sides for all tensor columns",
+            SusceptibilityTensor if elastic_only => "susceptibility_tensor requires magnetic degrees of freedom",
             ModeHybridizationIndex => "mode_hybridization_index is defined for eigenmodes; a forced response has no modal participation index",
             _ => continue,
         };
@@ -417,6 +417,35 @@ pub(crate) fn coupled_response_peak(components: impl IntoIterator<Item = [f64; 2
         }
     }
     Ok(result)
+}
+
+pub(crate) fn requests_coupled_susceptibility(outputs: &[fullmag_ir::OutputIR]) -> bool {
+    outputs.iter().any(|output| matches!(output, fullmag_ir::OutputIR::FrequencyResponseOutput {
+        observable: fullmag_ir::ResponseObservableIR::SusceptibilityTensor,
+    }))
+}
+
+// Native records contain [chi(response,drive,real/imag), 3 SI residuals, V_FM].
+pub(crate) fn publish_coupled_susceptibility(point: &mut serde_json::Value, record: &[f64; 22]) -> Result<(), RunError> {
+    if record.iter().any(|value| !value.is_finite()) || record[21] <= 0.0 {
+        return Err(RunError { message: "Invalid native coupled susceptibility or magnetic volume".into() });
+    }
+    let tensor: [[[f64; 2]; 3]; 3] = std::array::from_fn(|axis| std::array::from_fn(|drive| {
+        let i = 2 * (3 * axis + drive);
+        [record[i], record[i + 1]]
+    }));
+    point["susceptibility_tensor"] = serde_json::json!(tensor);
+    point["susceptibility_tensor_provenance"] = serde_json::json!({
+        "kind": "cartesian_si_susceptibility", "basis": "global_xyz", "full_tensor": true,
+        "response_units": "dimensionless", "response_quantity": "delta_M_over_h_drive",
+        "dimensionless_si_susceptibility": true, "ms_factor_applied": true,
+        "component_pair_count": 9, "unit": "1", "axes": ["response", "drive", "complex"],
+        "component_order": ["x", "y", "z"], "complex_order": ["real", "imag"],
+        "drive_amplitude_a_per_m": 1.0, "time_convention": "exp_plus_i_omega_t",
+        "normalization": "mean_magnetization_over_magnetic_volume",
+        "magnetic_volume_m3": record[21], "column_max_block_residual": &record[18..21],
+    });
+    Ok(())
 }
 
 pub(crate) fn requests_displacement_field(outputs: &[fullmag_ir::OutputIR], elastic_only: bool) -> bool {
@@ -445,6 +474,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
         return crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_frequency_response(
             plan,
             write_u_complex,
+            requests_coupled_susceptibility(outputs),
             output_dir,
         );
     }
@@ -5174,16 +5204,17 @@ mod tests {
     fn coupled_response_observables_and_dominant_phase() {
         use fullmag_ir::{OutputIR, ResponseObservableIR::*};
         let output = |observable| [OutputIR::FrequencyResponseOutput { observable }];
-        for observable in [MComplex, UComplex, ResponsePhase, ResponseAmplitude, AbsorbedPowerDensity] {
+        for observable in [MComplex, UComplex, ResponsePhase, ResponseAmplitude, AbsorbedPowerDensity, SusceptibilityTensor] {
             validate_coupled_driven_outputs(&output(observable), false, false).unwrap();
         }
         for (observable, name) in [(StrainComplex, "strain_complex"), (StressComplex, "stress_complex"),
-                                  (SusceptibilityTensor, "susceptibility_tensor"), (ModeHybridizationIndex, "mode_hybridization_index")] {
+                                  (ModeHybridizationIndex, "mode_hybridization_index")] {
             assert!(validate_coupled_driven_outputs(&output(observable), false, false).unwrap_err().message.contains(name));
         }
         for observable in [StrainComplex, StressComplex] {
             validate_coupled_driven_outputs(&output(observable), false, true).unwrap();
         }
+        assert!(validate_coupled_driven_outputs(&output(SusceptibilityTensor), true, false).is_err());
         let peak = coupled_response_peak([[0.0, -2.0], [-4.0, 3.0], [4.0, -3.0]]).unwrap();
         assert_eq!(peak.0, 5.0);
         assert_eq!(peak.1, Some(3.0_f64.atan2(-4.0)));

@@ -3603,6 +3603,14 @@ pub struct fullmag_fdm_harmonic_balance_3d_desc_v1 {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1 {
+    pub base: fullmag_fdm_harmonic_balance_3d_desc_v1,
+    pub out_susceptibility: *mut f64,
+    pub susceptibility_double_count: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct fullmag_fdm_harmonic_balance_3d_result_v1 {
     pub abi_version: u32,
     pub struct_size: u32,

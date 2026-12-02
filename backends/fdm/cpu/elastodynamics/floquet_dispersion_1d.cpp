@@ -15,6 +15,7 @@
  */
 
 #include "floquet_dispersion_1d.hpp"
+#include "fullmag_coupled_susceptibility.hpp"
 #include "harmonic_tensor_fields.hpp"
 #include "elastodynamics_cpu.hpp"
 
@@ -3215,7 +3216,8 @@ bool solve_harmonic_balance_3d(
 {
     err_out.clear();
     if (desc.abi_version != FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1 ||
-        desc.struct_size != sizeof(fullmag_fdm_harmonic_balance_3d_desc_v1) ||
+        (desc.struct_size != sizeof(fullmag_fdm_harmonic_balance_3d_desc_v1) &&
+         desc.struct_size != sizeof(fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1)) ||
         out.abi_version != FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1 ||
         out.struct_size != sizeof(fullmag_fdm_harmonic_balance_3d_result_v1)) {
         err_out = "solve_harmonic_balance_3d: ABI version or struct_size mismatch";
@@ -3226,6 +3228,16 @@ bool solve_harmonic_balance_3d(
         desc.alpha_cell == nullptr) {
         err_out = "solve_harmonic_balance_3d: null required input pointer";
         return false;
+    }
+    double *susceptibility = nullptr;
+    if (desc.struct_size == sizeof(fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1)) {
+        const auto *fields = reinterpret_cast<const fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1 *>(&desc);
+        susceptibility = fields->out_susceptibility;
+        if ((!susceptibility && fields->susceptibility_double_count != 0u) ||
+            (susceptibility && fields->susceptibility_double_count < 22ull * desc.freq_count)) {
+            err_out = "invalid coupled susceptibility output buffer";
+            return false;
+        }
     }
     if (out.out_m_complex_re_im == nullptr ||
         out.out_mean_delta_u_re_im == nullptr || out.out_disp_amplitude_m == nullptr ||
@@ -3321,6 +3333,16 @@ bool solve_harmonic_balance_3d(
     }
     const int n_fm = static_cast<int>(cell_of_qpair.size());
     const int n_q = 2 * n_fm;
+    fullmag::spectral::CartesianMagneticProbes probes;
+    if (susceptibility) {
+        if (n_fm == 0) {
+            err_out = "coupled susceptibility requires a nonempty magnetic volume";
+            return false;
+        }
+        probes.resize(n_q);
+        probes.magnetic_volume_m3 = n_fm * vc;
+    }
+
     const int n_u = include_mech ? static_cast<int>(ws.n_dof) : 0;
     const int n_g = include_mech ? static_cast<int>(ws.ghost_edges.size()) : 0;
     const int n_tot = n_q + n_u + n_g;
@@ -3476,6 +3498,12 @@ bool solve_harmonic_balance_3d(
             hrf[2] = Complex(desc.h_rf_re_a_m[2], desc.h_rf_im_a_m[2]);
         }
         const double pref_rf = kMu0 * ms_c * vc;
+        if (susceptibility) {
+            for (int axis = 0; axis < 3; ++axis) {
+                probes.loads[axis][r0] = pref_rf * e1_cell[c][axis];
+                probes.loads[axis][r0 + 1] = pref_rf * e2_cell[c][axis];
+            }
+        }
         f_si[static_cast<size_t>(r0 + 0)] += pref_rf * (e1_cell[c][0] * hrf[0] + e1_cell[c][1] * hrf[1] + e1_cell[c][2] * hrf[2]);
         f_si[static_cast<size_t>(r0 + 1)] += pref_rf * (e2_cell[c][0] * hrf[0] + e2_cell[c][1] * hrf[1] + e2_cell[c][2] * hrf[2]);
     }
@@ -3939,76 +3967,15 @@ bool solve_harmonic_balance_3d(
     const HarmonicCsrUnion csr_si = sb_si.finalize(false);
     const HarmonicCsrUnion csr_scaled = sb_scaled.finalize(false);
 
-    std::vector<Complex> f_scaled(static_cast<size_t>(n_tot));
-    for (int i = 0; i < n_tot; ++i) {
-        f_scaled[static_cast<size_t>(i)] = f_si[static_cast<size_t>(i)] * (dof_scale[static_cast<size_t>(i)] * inv_e);
-    }
-
-    std::vector<double> w_scaled(desc.freq_count);
-    std::vector<std::vector<Complex>> rhs_per_freq(desc.freq_count, f_scaled);
-    for (uint32_t fi = 0; fi < desc.freq_count; ++fi) {
-        w_scaled[fi] = (kTwoPi * desc.frequencies_hz[fi]) / w_ref;
-    }
-
-    /* 7. Solve Congruently-Scaled Complex Sparse Linear Systems on CPU (MKL PARDISO mtype=13) or GPU (cuDSS CUDSS_C_64F) */
-    std::vector<std::vector<Complex>> sol_scaled(desc.freq_count);
-    uint64_t cudss_npivots_total = 0u;
-    bool used_gpu = false;
-
-    if (desc.use_gpu != 0u) {
-        /* Always use CUDSS_MTYPE_GENERAL + FULL CSR so arbitrary damped/lossless complex systems
-         * match CPU MKL PARDISO mtype=13 identically with zero Hermitian assumptions! */
-        if (!gpu_cudss_harmonic_balance_sweep(
-                n_tot, false,
-                csr_scaled.row_offsets, csr_scaled.col_indices,
-                csr_scaled.L_val, csr_scaled.B1_val, csr_scaled.M2_val,
-                w_scaled, rhs_per_freq, sol_scaled, cudss_npivots_total, err_out)) {
-            return false; /* STRICT: NO silent CPU fallback! */
-        }
-        used_gpu = true;
-    } else {
-        const size_t nnz = csr_scaled.col_indices.size();
-        std::vector<int64_t> ia64(static_cast<size_t>(n_tot + 1));
-        std::vector<int64_t> ja64(nnz);
-        for (int i = 0; i <= n_tot; ++i) ia64[static_cast<size_t>(i)] = csr_scaled.row_offsets[static_cast<size_t>(i)];
-        for (size_t k = 0; k < nnz; ++k) ja64[k] = csr_scaled.col_indices[k];
-        std::vector<double> vals_interleaved(2u * nnz);
-        std::vector<double> rhs_interleaved(2u * static_cast<size_t>(n_tot));
-        std::vector<double> sol_interleaved(2u * static_cast<size_t>(n_tot));
-        for (int i = 0; i < n_tot; ++i) {
-            rhs_interleaved[2u * static_cast<size_t>(i) + 0u] = f_scaled[static_cast<size_t>(i)].real();
-            rhs_interleaved[2u * static_cast<size_t>(i) + 1u] = f_scaled[static_cast<size_t>(i)].imag();
-        }
-        /* Reuse PARDISO Phase 11 symbolic analysis ONCE for the fixed CSR sparsity pattern,
-         * running only Phase 22 (numeric refactorization) + Phase 33 (solve) per frequency point! */
-        MklPardisoElasticSolver pardiso;
-        for (uint32_t fi = 0; fi < desc.freq_count; ++fi) {
-            const double ws_f = w_scaled[fi];
-            const double ws2 = ws_f * ws_f;
-            for (size_t k = 0; k < nnz; ++k) {
-                const Complex z = csr_scaled.L_val[k] +
-                                  Complex(0.0, ws_f) * csr_scaled.B1_val[k] -
-                                  ws2 * csr_scaled.M2_val[k];
-                vals_interleaved[2u * k + 0u] = z.real();
-                vals_interleaved[2u * k + 1u] = z.imag();
-            }
-            if (fi == 0u) {
-                if (!pardiso.analyze_csr(n_tot, 13, 0, ia64, ja64, vals_interleaved, err_out)) {
-                    return false;
-                }
-            }
-            if (!pardiso.refactorize_values_csr(vals_interleaved, err_out) ||
-                !pardiso.solve_csr(rhs_interleaved.data(), sol_interleaved.data(), err_out)) {
-                return false;
-            }
-            sol_scaled[fi].resize(static_cast<size_t>(n_tot));
-            for (int i = 0; i < n_tot; ++i) {
-                sol_scaled[fi][static_cast<size_t>(i)] = Complex(
-                    sol_interleaved[2u * static_cast<size_t>(i) + 0u],
-                    sol_interleaved[2u * static_cast<size_t>(i) + 1u]);
-            }
-        }
-        used_gpu = false;
+    const size_t columns = susceptibility ? 4u : 1u;
+    auto physical_rhs = [&](size_t column) -> const std::vector<Complex> & {
+        return column == 0 ? f_si : probes.loads[column - 1];
+    };
+    std::vector<Complex> rhs_columns(columns * static_cast<size_t>(n_tot));
+    for (size_t column = 0; column < columns; ++column) {
+        const auto &rhs = physical_rhs(column);
+        for (size_t i = 0; i < rhs.size(); ++i)
+            rhs_columns[column * n_tot + i] = rhs[i] * (dof_scale[i] * inv_e);
     }
 
     /* 8. Unscale Solutions, Certify Exact 04 §3.4.5 Unscaled Per-Block Residuals (<= 1e-8), & Compute Observables */
@@ -4021,10 +3988,14 @@ bool solve_harmonic_balance_3d(
     double frob_L[3][3]{};
     double frob_B1[3][3]{};
     double frob_M2[3][3]{};
-    double f_blk_norm[3]{};
+    std::vector<std::array<double, 3>> load_norms(columns);
+    for (size_t column = 0; column < columns; ++column) {
+        const auto &rhs = physical_rhs(column);
+        for (size_t i = 0; i < rhs.size(); ++i) load_norms[column][dof_block(i)] += std::norm(rhs[i]);
+        for (auto &value : load_norms[column]) value = std::sqrt(value);
+    }
     for (int r = 0; r < n_tot; ++r) {
         const int a = dof_block(r);
-        f_blk_norm[a] += std::norm(f_si[static_cast<size_t>(r)]);
         for (int k = csr_si.row_offsets[static_cast<size_t>(r)];
              k < csr_si.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
             const int b = dof_block(csr_si.col_indices[static_cast<size_t>(k)]);
@@ -4034,7 +4005,6 @@ bool solve_harmonic_balance_3d(
         }
     }
     for (int a = 0; a < 3; ++a) {
-        f_blk_norm[a] = std::sqrt(f_blk_norm[a]);
         for (int b = 0; b < 3; ++b) {
             frob_L[a][b] = std::sqrt(frob_L[a][b]);
             frob_B1[a][b] = std::sqrt(frob_B1[a][b]);
@@ -4051,14 +4021,16 @@ bool solve_harmonic_balance_3d(
     };
     constexpr double kHbResidualTol = 1.0e-8;
 
-    for (uint32_t fi = 0; fi < desc.freq_count; ++fi) {
+    auto consume = [&](size_t fi, size_t column, const Complex *solution) -> bool {
+        const auto &rhs = physical_rhs(column);
+        const auto &f_blk_norm = load_norms[column];
         const double omega = kTwoPi * desc.frequencies_hz[fi];
         const double om2 = omega * omega;
 
         std::vector<Complex> x_si(static_cast<size_t>(n_tot));
         double x_blk_norm[3]{};
         for (int i = 0; i < n_tot; ++i) {
-            const Complex xi = sol_scaled[fi][static_cast<size_t>(i)] * dof_scale[static_cast<size_t>(i)];
+            const Complex xi = solution[i] * dof_scale[static_cast<size_t>(i)];
             if (!std::isfinite(xi.real()) || !std::isfinite(xi.imag())) {
                 err_out = "solve_harmonic_balance_3d: non-finite solution entry at freq_idx=" + std::to_string(fi);
                 return false;
@@ -4096,7 +4068,7 @@ bool solve_harmonic_balance_3d(
                 norm2_B1[a][b] += std::norm(row_B1[b]);
                 norm2_M2[a][b] += std::norm(row_M2[b]);
             }
-            res2[a] += std::norm(zx - f_si[static_cast<size_t>(r)]);
+            res2[a] += std::norm(zx - (static_cast<size_t>(r) < rhs.size() ? rhs[r] : Complex{}));
         }
 
         double eps_blk[3]{};
@@ -4120,9 +4092,17 @@ bool solve_harmonic_balance_3d(
                 << "solve_harmonic_balance_3d: unscaled per-block residual " << max_res
                 << " (eps_q=" << eps_q << ", eps_u=" << eps_u << ", eps_g=" << eps_g
                 << ") exceeded certification gate " << kHbResidualTol
-                << " at freq_idx=" << fi << " (f=" << desc.frequencies_hz[fi] << " Hz)";
+                << " for RHS " << column << " at freq_idx=" << fi << " (f=" << desc.frequencies_hz[fi] << " Hz)";
             err_out = ess.str();
             return false;
+        }
+
+        if (column != 0) {
+            if (!probes.record_column(column - 1, x_si.data(), max_res, kMu0, susceptibility + 22 * fi)) {
+                err_out = "nonfinite magnetic moment or volume in coupled susceptibility";
+                return false;
+            }
+            return true;
         }
 
         /* Time-averaged absorbed power P_abs = 0.5 * omega * Im(x^H * f) */
@@ -4214,6 +4194,63 @@ bool solve_harmonic_balance_3d(
         out.out_eps_q[fi] = eps_q;
         out.out_eps_u[fi] = eps_u;
         out.out_max_block_residual[fi] = max_res;
+        return true;
+    };
+
+    std::vector<double> w_scaled(desc.freq_count);
+    for (uint32_t fi = 0; fi < desc.freq_count; ++fi) {
+        w_scaled[fi] = (kTwoPi * desc.frequencies_hz[fi]) / w_ref;
+    }
+
+    /* 7. Solve Congruently-Scaled Complex Sparse Linear Systems on CPU (MKL PARDISO mtype=13) or GPU (cuDSS CUDSS_C_64F) */
+    uint64_t cudss_npivots_total = 0u;
+    bool used_gpu = false;
+
+    if (desc.use_gpu != 0u) {
+        /* Always use CUDSS_MTYPE_GENERAL + FULL CSR so arbitrary damped/lossless complex systems
+         * match CPU MKL PARDISO mtype=13 identically with zero Hermitian assumptions! */
+        if (!gpu_cudss_harmonic_balance_sweep(
+                n_tot, false,
+                csr_scaled.row_offsets, csr_scaled.col_indices,
+                csr_scaled.L_val, csr_scaled.B1_val, csr_scaled.M2_val,
+                w_scaled, rhs_columns, columns, consume, cudss_npivots_total, err_out)) {
+            return false; /* STRICT: NO silent CPU fallback! */
+        }
+        used_gpu = true;
+    } else {
+        const size_t nnz = csr_scaled.col_indices.size();
+        std::vector<int64_t> ia64(static_cast<size_t>(n_tot + 1));
+        std::vector<int64_t> ja64(nnz);
+        for (int i = 0; i <= n_tot; ++i) ia64[static_cast<size_t>(i)] = csr_scaled.row_offsets[static_cast<size_t>(i)];
+        for (size_t k = 0; k < nnz; ++k) ja64[k] = csr_scaled.col_indices[k];
+        std::vector<double> vals_interleaved(2u * nnz);
+        std::vector<Complex> solution(n_tot);
+        /* Reuse PARDISO Phase 11 symbolic analysis ONCE for the fixed CSR sparsity pattern,
+         * running only Phase 22 (numeric refactorization) + Phase 33 (solve) per frequency point! */
+        MklPardisoElasticSolver pardiso;
+        for (uint32_t fi = 0; fi < desc.freq_count; ++fi) {
+            const double ws_f = w_scaled[fi];
+            const double ws2 = ws_f * ws_f;
+            for (size_t k = 0; k < nnz; ++k) {
+                const Complex z = csr_scaled.L_val[k] +
+                                  Complex(0.0, ws_f) * csr_scaled.B1_val[k] -
+                                  ws2 * csr_scaled.M2_val[k];
+                vals_interleaved[2u * k + 0u] = z.real();
+                vals_interleaved[2u * k + 1u] = z.imag();
+            }
+            if (fi == 0u) {
+                if (!pardiso.analyze_csr(n_tot, 13, 0, ia64, ja64, vals_interleaved, err_out)) {
+                    return false;
+                }
+            }
+            if (!pardiso.refactorize_values_csr(vals_interleaved, err_out)) return false;
+            for (size_t column = 0; column < columns; ++column) {
+                const auto *rhs = reinterpret_cast<const double *>(rhs_columns.data() + column * n_tot);
+                if (!pardiso.solve_csr(rhs, reinterpret_cast<double *>(solution.data()), err_out) ||
+                    !consume(fi, column, solution.data())) return false;
+            }
+        }
+        used_gpu = false;
     }
 
     out.out_cudss_npivots_total = cudss_npivots_total;
@@ -4513,8 +4550,8 @@ bool gpu_cusolver_zgeev_colmajor(
 bool gpu_cudss_harmonic_balance_sweep(
     int, bool, const std::vector<int> &, const std::vector<int> &,
     const std::vector<Complex> &, const std::vector<Complex> &, const std::vector<Complex> &,
-    const std::vector<double> &, const std::vector<std::vector<Complex>> &,
-    std::vector<std::vector<Complex>> &, uint64_t &, std::string &err_out)
+    const std::vector<double> &, const std::vector<Complex> &, size_t,
+    const HarmonicSolutionConsumer &, uint64_t &, std::string &err_out)
 {
     err_out = "gpu_cudss_harmonic_balance_sweep: libfullmag_fdm built without CUDA";
     return false;

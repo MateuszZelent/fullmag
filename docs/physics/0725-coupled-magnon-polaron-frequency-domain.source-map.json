@@ -91,6 +91,12 @@
   ],
   "sources": [
     {
+      "id": "source-cartesian-susceptibility",
+      "path": "native/include/fullmag_coupled_susceptibility.hpp",
+      "symbol": "record_column",
+      "responsibility": "Applies the conjugate weak unit-field load to a certified physical tangent response and normalizes by magnetic volume and vacuum permeability."
+    },
+    {
       "id": "source-fem-lowest-positive",
       "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_lowest.cpp",
       "symbol": "solve_magnon_polaron_lowest",
@@ -118,7 +124,7 @@
       "id": "source-coupled-driven-output-contract",
       "path": "crates/fullmag-runner/src/frequency_response.rs",
       "symbol": "validate_coupled_driven_outputs",
-      "responsibility": "Checks requested observables on coupled FEM/FDM frequency scans before native solves and result publication."
+      "responsibility": "Checks requested observables and publishes dimensionless Cartesian susceptibility with the magnetic volume and residual of each unit-field solve."
     },
     {
       "id": "source-py-fd-stage",

@@ -34,6 +34,7 @@
 #include "core/fem_elastic_material_bond.hpp"
 #include "core/fem_mechanical_mesh.hpp"
 #include "fullmag_fem.h"
+#include "fullmag_coupled_susceptibility.hpp"
 
 #include <array>
 #include <complex>
@@ -174,6 +175,7 @@ struct CongruenceScales {
 ///   4-block state: z = [q (N_q), phi (N_phi), u (N_u), v (N_u)]
 ///   3-block Schur-reduced state: x = [q (N_q), phi (N_phi), u (N_u)], N_aug = N_q + N_phi + N_u.
 struct CoupledMagnonPolaronPencil {
+    fullmag::spectral::CartesianMagneticProbes uniform_rf;
     int n_q = 0;   // 2 * n_fm_reduced
     int n_phi = 0; // n_phi_reduced (0 when demag disabled)
     int n_u = 0;   // free mechanical DOFs (essential Dirichlet BCs eliminated)
@@ -314,6 +316,18 @@ UnscaledDrivenResponsePoint unscale_and_certify_driven_point(
     const std::vector<Complex> &f_q_drive,
     const std::vector<Complex> &f_u_drive);
 
+// Columns are contiguous in cuDSS column-major layout. Column zero carries
+// the authored magnetic/acoustic load; columns 1:3 carry unit magnetic fields.
+std::vector<Complex> scaled_driven_rhs_columns(
+    const CoupledMagnonPolaronPencil &pencil, const std::vector<Complex> &f_q,
+    const std::vector<Complex> &f_u, bool susceptibility);
+
+bool certify_driven_column(
+    const CoupledMagnonPolaronPencil &pencil, double omega, const Complex *solution,
+    size_t column, const std::vector<Complex> &f_q, const std::vector<Complex> &f_u,
+    double residual_tol, double *susceptibility_record, UnscaledDrivenResponsePoint &authored,
+    std::string &error);
+
 /// Dimensionally homogeneous branch-tracking inner product <Psi_a, Psi_b>_{M_track(omega_ref)} [J]
 /// (02 §6.3 L1400 & 04 §3.4.5 L728):
 ///   M_track(omega_ref) = diag(omega_ref * M_G_qq, 0, omega_ref^2 * M_uu).
@@ -360,6 +374,7 @@ std::vector<std::vector<int>> track_branches_m_track(
 
 /// 3D coupled FEM assembly descriptor.
 struct MagnonPolaron3DAssemblyOptions {
+    bool assemble_uniform_rf = false;
     std::array<double, 3> k_rad_per_m{{0.0, 0.0, 0.0}};
     double gamma0_m_a_s = 2.211e5;
     double alpha_uniform = 0.0;
@@ -412,9 +427,7 @@ bool assemble_coupled_magnon_polaron_3d(
 /// Assemble RF magnetic drive f_q^drive [J] and mechanical harmonic traction / body force drive
 /// f_u^drive [N] into reduced/free DOF ordering matching an assembled CoupledMagnonPolaronPencil.
 bool assemble_coupled_driven_rhs_3d(
-    const FemMeshRuntimeState &parent_mesh_state,
     const MechanicalSubMeshSpace &mech_space,
-    const std::vector<ElasticRegionMaterial> &materials,
     const CoupledMagnonPolaronPencil &pencil,
     const std::array<Complex, 3> &h_rf_a_m,
     const std::vector<fullmag_fem_acoustic_drive_desc_v1> &acoustic_drives,

@@ -684,7 +684,7 @@ bool solve_magnon_polaron_driven_gpu_cudss(
     const std::vector<Complex> &f_u_drive,
     double residual_tol,
     MagnonPolaronDrivenResult &out_result,
-    std::string &error)
+    std::string &error, double *out_susceptibility)
 {
     error.clear();
     out_result = MagnonPolaronDrivenResult{};
@@ -700,16 +700,8 @@ bool solve_magnon_polaron_driven_gpu_cudss(
     const UnionImpedanceCsr ucsr = build_union_impedance_csr(pencil, use_hermitian);
     const int nnz = static_cast<int>(ucsr.col_indices.size());
 
-    // Scale RHS once: r_tilde = E_scale^{-1} * S_{3,L}^T * [f_q; 0; f_u]
-    const double inv_e = 1.0 / pencil.scales.e_scale_j;
-    std::vector<Complex> h_rhs(static_cast<size_t>(n), {0.0, 0.0});
-    for (int i = 0; i < pencil.n_q && i < static_cast<int>(f_q_drive.size()); ++i) {
-        h_rhs[static_cast<size_t>(i)] = inv_e * f_q_drive[static_cast<size_t>(i)];
-    }
-    const int off_u = pencil.n_q + pencil.n_phi;
-    for (int i = 0; i < pencil.n_u && i < static_cast<int>(f_u_drive.size()); ++i) {
-        h_rhs[static_cast<size_t>(off_u + i)] = inv_e * pencil.scales.u_ref_m * f_u_drive[static_cast<size_t>(i)];
-    }
+    const int columns = out_susceptibility ? 4 : 1;
+    auto h_rhs = scaled_driven_rhs_columns(pencil, f_q_drive, f_u_drive, out_susceptibility != nullptr);
 
     cudaStream_t stream = nullptr;
     cudssHandle_t handle = nullptr;
@@ -758,8 +750,8 @@ bool solve_magnon_polaron_driven_gpu_cudss(
         !d_B1.upload(reinterpret_cast<const cuDoubleComplex *>(ucsr.B1_val.data()), static_cast<size_t>(nnz), stream) ||
         !d_M2.upload(reinterpret_cast<const cuDoubleComplex *>(ucsr.M2_val.data()), static_cast<size_t>(nnz), stream) ||
         !d_Z.alloc(static_cast<size_t>(nnz)) ||
-        !d_rhs.upload(reinterpret_cast<const cuDoubleComplex *>(h_rhs.data()), static_cast<size_t>(n), stream) ||
-        !d_sol.alloc(static_cast<size_t>(n))) {
+        !d_rhs.upload(reinterpret_cast<const cuDoubleComplex *>(h_rhs.data()), h_rhs.size(), stream) ||
+        !d_sol.alloc(h_rhs.size())) {
         cleanup();
         error = "solve_magnon_polaron_driven_gpu_cudss: GPU buffer upload failed";
         return false;
@@ -773,8 +765,8 @@ bool solve_magnon_polaron_driven_gpu_cudss(
             d_row.ptr, nullptr, d_col.ptr, d_Z.ptr,
             CUDSS_R_32I, CUDSS_R_32I, CUDSS_C_64F,
             mtype, mview, CUDSS_BASE_ZERO) != CUDSS_STATUS_SUCCESS ||
-        cudssMatrixCreateDn(&matX, n, 1, n, d_sol.ptr, CUDSS_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS ||
-        cudssMatrixCreateDn(&matB, n, 1, n, d_rhs.ptr, CUDSS_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS) {
+        cudssMatrixCreateDn(&matX, n, columns, n, d_sol.ptr, CUDSS_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS ||
+        cudssMatrixCreateDn(&matB, n, columns, n, d_rhs.ptr, CUDSS_C_64F, CUDSS_LAYOUT_COL_MAJOR) != CUDSS_STATUS_SUCCESS) {
         cleanup();
         error = "solve_magnon_polaron_driven_gpu_cudss: cuDSS matrix descriptor creation failed";
         return false;
@@ -802,7 +794,7 @@ bool solve_magnon_polaron_driven_gpu_cudss(
     }
 
     out_result.points.reserve(frequencies_hz.size());
-    std::vector<Complex> h_sol(static_cast<size_t>(n));
+    std::vector<Complex> h_sol(h_rhs.size());
     int max_npivots = 0;
 
     for (size_t fi = 0; fi < frequencies_hz.size(); ++fi) {
@@ -835,7 +827,7 @@ bool solve_magnon_polaron_driven_gpu_cudss(
             return false;
         }
 
-        if (!d_sol.download(reinterpret_cast<cuDoubleComplex *>(h_sol.data()), static_cast<size_t>(n), stream) ||
+        if (!d_sol.download(reinterpret_cast<cuDoubleComplex *>(h_sol.data()), h_sol.size(), stream) ||
             cudaStreamSynchronize(stream) != cudaSuccess) {
             cleanup();
             error = "solve_magnon_polaron_driven_gpu_cudss: stream sync / D2H download failed";
@@ -863,18 +855,14 @@ bool solve_magnon_polaron_driven_gpu_cudss(
         if (pivots < 0) max_npivots = -1;
         else if (max_npivots >= 0) max_npivots = std::max(max_npivots, static_cast<int>(pivots));
 
-        std::vector<Complex> q_t(h_sol.begin(), h_sol.begin() + pencil.n_q);
-        std::vector<Complex> phi_t(h_sol.begin() + pencil.n_q, h_sol.begin() + off_u);
-        std::vector<Complex> u_t(h_sol.begin() + off_u, h_sol.end());
-
-        UnscaledDrivenResponsePoint pt = unscale_and_certify_driven_point(
-            pencil, omega, q_t, phi_t, u_t, f_q_drive, f_u_drive);
-        if (!std::isfinite(pt.max_block_residual) || (residual_tol > 0.0 && pt.max_block_residual > residual_tol)) {
-            cleanup();
-            error = "solve_magnon_polaron_driven_gpu_cudss: unscaled block residual " +
-                    std::to_string(pt.max_block_residual) + " exceeded tolerance " +
-                    std::to_string(residual_tol);
-            return false;
+        UnscaledDrivenResponsePoint pt;
+        for (int column = 0; column < columns; ++column) {
+            if (!certify_driven_column(pencil, omega, h_sol.data() + size_t(column) * n, column,
+                                       f_q_drive, f_u_drive, residual_tol,
+                                       out_susceptibility ? out_susceptibility + 22 * fi : nullptr, pt, error)) {
+                cleanup();
+                return false;
+            }
         }
         out_result.max_block_residual = std::max(out_result.max_block_residual, pt.max_block_residual);
         out_result.points.push_back(std::move(pt));

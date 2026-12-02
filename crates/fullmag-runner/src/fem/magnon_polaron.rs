@@ -783,6 +783,7 @@ fn fem_active_physical_volume_m3(mesh: &MeshIR, mesh_parts: &[fullmag_ir::FemMes
 pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
     plan: &FemFrequencyResponsePlanIR,
     write_u_complex: bool,
+    susceptibility: bool,
     output_dir: &Path,
 ) -> Result<ExecutedRun, RunError> {
     if plan.precision != ExecutionPrecision::Double {
@@ -829,7 +830,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
 
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     {
-        let _ = (mech, u0_nodal, output_dir, periodic_axis_mask, write_u_complex);
+        let _ = (mech, u0_nodal, output_dir, periodic_axis_mask, write_u_complex, susceptibility);
         return Err(RunError {
             message: "Coupled FEM frequency_response requires native FEM build".to_string(),
         });
@@ -897,6 +898,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             use_gpu,
             use_sylvester_inertia: false,
             periodic_axis_mask,
+            susceptibility,
             h_rf_re_a_m: h_rf_re,
             h_rf_im_a_m: h_rf_im,
         };
@@ -1026,6 +1028,9 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                     "zarr_array_path": path, "shape": shape, "unit": "1", "component_basis": "global_xyz",
                     "representation": "periodic_bloch_envelope",
                 });
+            }
+            if let Some(record) = resp.susceptibility.get(fi) {
+                crate::frequency_response::publish_coupled_susceptibility(&mut pt_json, record)?;
             }
             if write_u_complex {
                 let group_path = format!("response/field_payloads.zarr/frequency_{fi:04}");
@@ -1306,6 +1311,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
             use_gpu,
             use_sylvester_inertia: use_sylvester,
             periodic_axis_mask,
+            susceptibility: false,
             h_rf_re_a_m: [0.0; 3],
             h_rf_im_a_m: [0.0; 3],
         };

@@ -1012,8 +1012,9 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
                 frequencies_hz=freqs,
                 equilibrium_mechanics=certified_eq,
             )
+            ir["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": "susceptibility_tensor"})
             if coupled and device == "cpu":
-                for unavailable in ("susceptibility_tensor", "mode_hybridization_index"):
+                for unavailable in ("mode_hybridization_index",):
                     requested = json.loads(json.dumps(ir))
                     requested["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": unavailable})
                     rc, _, rejected_dir, log = run_problem_direct(requested, expect_ok=False)
@@ -1042,6 +1043,20 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
                 assert pt["response_component_index"] == peak
                 assert np.isclose(pt["response_phase"], np.angle(phasors[peak]), atol=1e-12)
 
+                values = np.asarray(pt["susceptibility_tensor"])
+                assert values.shape == (3, 3, 2)
+                chi = values[:, :, 0] + 1j * values[:, :, 1]
+                meta = pt["susceptibility_tensor_provenance"]
+                assert max(meta["column_max_block_residual"]) <= 1e-8
+                np.testing.assert_allclose(meta["magnetic_volume_m3"], (20e-9)**3, rtol=2e-7, atol=0)
+                np.testing.assert_allclose(chi[2, :], 0, atol=1e-12)
+                np.testing.assert_allclose(chi[:, 2], 0, atol=1e-12)
+                if not coupled:
+                    # Exact macrospin susceptibility with exp(+i omega t), m0=+z.
+                    reduced_w = 2 * math.pi * pt["frequency_hz"] / 2.211e5
+                    a = 0.16 / (4e-7 * math.pi) + 1j * 0.01 * reduced_w
+                    exact = 140e3 * np.array([[a, 1j*reduced_w], [-1j*reduced_w, a]]) / (a*a - reduced_w**2)
+                    np.testing.assert_allclose(chi[:2, :2], exact, rtol=3e-7, atol=1e-9)
                 assert float(pt["absorbed_power_w"]) >= -1.0e-22, pt
                 if coupled:
                     assert float(pt["displacement_amplitude_m"]) > 0.0, pt
