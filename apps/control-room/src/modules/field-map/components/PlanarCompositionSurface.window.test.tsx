@@ -32,6 +32,7 @@ vi.mock("@/kernel/resources/planarFieldResources", async (importOriginal) => {
       return idle;
     },
     usePlanarMaskResource: () => idle,
+    usePlanarMeshOverlayResource: () => idle,
     usePlanarVectorResource: () => idle,
   };
 });

@@ -5,6 +5,7 @@ import { useCallback, useEffect } from "react";
 import type { LiveStatusResource, SessionListResource } from "../api/apiTypes";
 import { SESSIONS_PATH } from "../api/apiPaths";
 import { useKernel } from "../KernelContext";
+import { useWorkspaceSessionMode } from "../layout/WorkspaceContentScope";
 import { statusRefreshIntervalMs } from "../realtime/communicationPolicy";
 
 import { useResourceSelector } from "./useResource";
@@ -67,6 +68,7 @@ export function useSessionStatusSelector<TSelected>(
   } = {},
 ): TSelected {
   const { api } = useKernel();
+  const sessionMode = useWorkspaceSessionMode();
   const load = useCallback(
     ({ signal }: { signal: AbortSignal }) =>
       api.sessions.current.status({ signal }),
@@ -74,7 +76,7 @@ export function useSessionStatusSelector<TSelected>(
   );
 
   return useResourceSelector({
-    enabled: options.enabled,
+    enabled: options.enabled !== false && sessionMode === "live-session",
     isEqual: options.isEqual,
     load,
     minRefetchIntervalMs: statusRefreshIntervalMs(),

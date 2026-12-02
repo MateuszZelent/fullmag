@@ -7,6 +7,7 @@ import {
   buildObjectInteractionPatchFromDraft,
   buildStudyInteractionPatchFromDraft,
   defaultDraftForInteraction,
+  draftFromObjectInteractionResource,
   findInteractionSpec,
   interactionAvailabilityForDiscretization,
   interactionSpecsForDiscretization,
@@ -29,11 +30,14 @@ describe("physics interaction catalog", () => {
       "uniaxial_anisotropy",
       "cubic_anisotropy",
       "oersted_field",
+      "elasticity",
       "magnetoelastic",
     ]);
     expect(writableObjectInteractionIds()).toEqual([
       "interfacial_dmi",
       "uniaxial_anisotropy",
+      "elasticity",
+      "magnetoelastic",
     ]);
     expect(findInteractionSpec("bulk_dmi")?.availability).toBe("study");
     expect(findInteractionSpec("current_transport")?.availability).toBe("study");
@@ -115,10 +119,18 @@ describe("physics interaction catalog", () => {
       interactionSpecsForDiscretization("fdm").some(
         (spec) => spec.id === "magnetoelastic",
       ),
-    ).toBe(false);
+    ).toBe(true);
+    expect(
+      interactionSpecsForDiscretization("fdm").some(
+        (spec) => spec.id === "elasticity",
+      ),
+    ).toBe(true);
     expect(
       interactionAvailabilityForDiscretization("magnetoelastic", "fdm"),
-    ).toMatchObject({ status: "unsupported" });
+    ).toMatchObject({ status: "supported" });
+    expect(
+      interactionAvailabilityForDiscretization("elasticity", "fem"),
+    ).toMatchObject({ status: "supported" });
     expect(interactionSpecsForDiscretization("unknown")).toEqual([]);
   });
 
@@ -183,6 +195,65 @@ describe("physics interaction catalog", () => {
       patch: {
         enabled: true,
         params: { axis: [0, 0, 1], ku1: 4e4, ku2: 2e3 },
+        present: true,
+      },
+    });
+
+    expect(
+      buildObjectInteractionPatchFromDraft({
+        enabled: true,
+        id: "elasticity",
+        present: true,
+        values: {
+          symmetry: "cubic",
+          density_kg_m3: "5170",
+          c11_pa: "269e9",
+          c12_pa: "107.7e9",
+          c44_pa: "76.4e9",
+        },
+      }),
+    ).toEqual({
+      patch: {
+        enabled: true,
+        params: {
+          density_kg_m3: 5170,
+          stiffness: {
+            symmetry: "cubic",
+            c11_pa: 269e9,
+            c12_pa: 107.7e9,
+            c44_pa: 76.4e9,
+          },
+          damping: { kind: "none" },
+          thermal_bath_enabled: false,
+        },
+        present: true,
+      },
+    });
+
+    expect(
+      buildObjectInteractionPatchFromDraft({
+        enabled: true,
+        id: "magnetoelastic",
+        present: true,
+        values: {
+          law_kind: "cubic",
+          b1: "3.48e5",
+          b2: "6.96e5",
+        },
+      }),
+    ).toEqual({
+      patch: {
+        enabled: true,
+        params: {
+          law: {
+            kind: "cubic",
+            name: "magnetoelastic",
+            b1: 3.48e5,
+            b2: 6.96e5,
+          },
+          include_lattice_rotation: true,
+          anisotropy_reference: "stress_free",
+        },
         present: true,
       },
     });
@@ -519,6 +590,79 @@ describe("physics interaction catalog", () => {
         { label: "Drift diffusion", value: "drift_diffusion" },
         { label: "Spin-orbit torque", value: "spin_orbit_torque" },
       ],
+    });
+  });
+
+  it("round-trips isotropic, hexagonal, anisotropic elasticity, all damping models, and isotropic/hexagonal magnetoelasticity losslessly", () => {
+    const isoElParams = {
+      id: "ggg_el",
+      object_id: "ggg_sub",
+      density_kg_m3: 7080,
+      stiffness: { symmetry: "isotropic", lambda_pa: 115e9, mu_pa: 90e9 },
+      crystal_rotation_so3: [
+        [0, -1, 0],
+        [1, 0, 0],
+        [0, 0, 1],
+      ],
+      damping: { kind: "rayleigh", alpha_r_per_s: 1.5e6, beta_r_s: 2e-13 },
+      absorbing_boundary: { kind: "ade_cfs_pml", faces: ["z-"], width_m: 50e-9 },
+      thermal_bath_enabled: true,
+    };
+    const isoDraft = draftFromObjectInteractionResource("elasticity", isoElParams, true, true);
+    expect(isoDraft.values.lambda_pa).toBe("115000000000");
+    expect(isoDraft.values.mu_pa).toBe("90000000000");
+    expect(buildObjectInteractionPatchFromDraft(isoDraft)).toEqual({
+      patch: { enabled: true, present: true, params: isoElParams },
+    });
+
+    const hexElParams = {
+      density_kg_m3: 8900,
+      stiffness: {
+        symmetry: "hexagonal",
+        c11_pa: 307e9,
+        c12_pa: 165e9,
+        c13_pa: 103e9,
+        c33_pa: 358e9,
+        c44_pa: 75.5e9,
+      },
+      damping: { kind: "mass_proportional", eta_m_per_s: 5e6 },
+      thermal_bath_enabled: false,
+    };
+    const hexDraft = draftFromObjectInteractionResource("elasticity", hexElParams, true, true);
+    expect(buildObjectInteractionPatchFromDraft(hexDraft)).toEqual({
+      patch: { enabled: true, present: true, params: hexElParams },
+    });
+
+    const isoMelParams = {
+      id: "ni_mel",
+      object_id: "ni_film",
+      law: { kind: "isotropic", name: "ni_iso", lambda_s: -34e-6 },
+      include_lattice_rotation: false,
+      include_shape_rotation: true,
+      include_barnett_gyromagnetic: false,
+      anisotropy_reference: "clamped",
+    };
+    const isoMelDraft = draftFromObjectInteractionResource("magnetoelastic", isoMelParams, true, true);
+    expect(isoMelDraft.values.lambda_s).toBe("-0.000034");
+    expect(buildObjectInteractionPatchFromDraft(isoMelDraft)).toEqual({
+      patch: { enabled: true, present: true, params: isoMelParams },
+    });
+
+    const hexMelParams = {
+      law: {
+        kind: "hexagonal",
+        name: "co_hex",
+        b1_pa: -8.1e6,
+        b2_pa: -29e6,
+        b3_pa: 28.2e6,
+        b4_pa: 29.4e6,
+      },
+      include_lattice_rotation: true,
+      anisotropy_reference: "stress_free",
+    };
+    const hexMelDraft = draftFromObjectInteractionResource("magnetoelastic", hexMelParams, true, true);
+    expect(buildObjectInteractionPatchFromDraft(hexMelDraft)).toEqual({
+      patch: { enabled: true, present: true, params: hexMelParams },
     });
   });
 });

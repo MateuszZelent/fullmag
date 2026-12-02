@@ -487,6 +487,7 @@ fn validate_scene_document_with_mode(
     }
     validate_region_owned_scene_payloads(scene, &object_ids)?;
     validate_spin_authoring(scene, &object_ids)?;
+    validate_scene_mechanics(scene, &object_ids)?;
 
     if let Some(document) = &scene.study.study_pipeline {
         validate_study_pipeline_document(document)?;
@@ -496,6 +497,105 @@ fn validate_scene_document_with_mode(
     validate_scene_postprocessing_definitions(scene)?;
     validate_scene_magnetization_constraints(scene, &object_ids)?;
 
+    Ok(())
+}
+
+fn validate_scene_mechanics(
+    scene: &SceneDocument,
+    object_ids: &BTreeSet<String>,
+) -> Result<(), SceneDocumentValidationError> {
+    let known_object_ids: BTreeSet<&str> = object_ids.iter().map(String::as_str).collect();
+    let ferromagnet_object_ids: BTreeSet<&str> = scene
+        .objects
+        .iter()
+        .filter(|object| object.role == "magnet")
+        .map(|object| object.id.as_str())
+        .collect();
+    let object_region_ids: BTreeSet<(&str, &str)> = scene
+        .objects
+        .iter()
+        .flat_map(|object| {
+            object
+                .regions
+                .iter()
+                .map(move |region| (object.id.as_str(), region.region_id.as_str()))
+        })
+        .collect();
+    let mut errors = Vec::new();
+    fullmag_ir::validate_v2_mechanics_components(
+        &scene.elasticity_modules,
+        &scene.magnetoelastic_modules,
+        &scene.acoustic_drives,
+        &scene.mechanical_bcs,
+        None,
+        &known_object_ids,
+        &ferromagnet_object_ids,
+        &object_region_ids,
+        &mut errors,
+    );
+    if ferromagnet_object_ids.is_empty() && !scene.elasticity_modules.is_empty() {
+        // Pure-phonon (elastic_only) fail-closed checks: forbid magnetic state, interactions,
+        // antennas, transports, and non-solid elasticity targets.
+        if !scene.materials.is_empty() {
+            errors.push("elastic_only scene forbids magnetic materials".to_string());
+        }
+        if !scene.magnetization_assets.is_empty() {
+            errors.push("elastic_only scene forbids magnetization_assets".to_string());
+        }
+        if scene.study.exchange_enabled {
+            errors.push("elastic_only scene forbids exchange_enabled=true".to_string());
+        }
+        if scene.study.demag_enabled {
+            errors.push("elastic_only scene forbids demag_enabled=true".to_string());
+        }
+        if scene
+            .study
+            .external_field
+            .is_some_and(|h| h.iter().any(|&v| v != 0.0))
+        {
+            errors.push("elastic_only scene forbids nonzero external_field".to_string());
+        }
+        if scene
+            .study
+            .rotated_interfacial_dmi
+            .is_some_and(|d| d != 0.0)
+        {
+            errors.push("elastic_only scene forbids rotated_interfacial_dmi".to_string());
+        }
+        if !scene.field_drives.drives.is_empty() || !scene.field_drives.mask_drives.is_empty() {
+            errors.push("elastic_only scene forbids magnetic field_drives".to_string());
+        }
+        if !scene.spin_torques.is_empty() || !scene.oersted_fields.is_empty() {
+            errors.push("elastic_only scene forbids spin_torques and oersted_fields".to_string());
+        }
+        if !scene.antenna_port_modes.is_empty()
+            || !scene.antenna_field_solve_stages.is_empty()
+            || !scene.antenna_target_projections.is_empty()
+            || !scene.solved_antenna_drives.is_empty()
+            || !scene.antenna_spectrum_requests.is_empty()
+        {
+            errors.push("elastic_only scene forbids antenna definitions or stages".to_string());
+        }
+        if !scene.current_transports.is_empty() || !scene.spin_transports.is_empty() {
+            errors.push("elastic_only scene forbids current_transports and spin_transports".to_string());
+        }
+        for module in &scene.elasticity_modules {
+            let target_is_solid = scene
+                .objects
+                .iter()
+                .find(|object| object.id == module.object_id)
+                .is_some_and(|object| object.role == "solid");
+            if !target_is_solid {
+                errors.push(format!(
+                    "elastic_only scene requires elasticity module '{}' to target an object with role='solid' (object_id='{}')",
+                    module.id, module.object_id
+                ));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(SceneDocumentValidationError::new(errors.join("\n")));
+    }
     Ok(())
 }
 

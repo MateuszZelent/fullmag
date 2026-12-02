@@ -27,11 +27,16 @@ import { buildScalarChartSeries } from "./chartTableModel";
 import { buildSolverEnergyHistoryChartSeries } from "./energyHistoryAdapter";
 import { AnalysisPlotsView } from "./AnalysisPlotsModule";
 import { analysisPlotsManifest } from "./manifest";
+import {
+  CORE_ANALYZE_MODULE_MANIFESTS,
+  createAnalysisContextStore,
+  createAnalyzeModuleRegistry,
+  type AnalyzeModulePlugin,
+} from "@/kernel/analysis";
 import { EventBus } from "@/kernel/events/EventBus";
 import type { KernelEventMap } from "@/kernel/events/eventTypes";
 import { SelectionController } from "@/kernel/selection/SelectionController";
 import type { KernelApi } from "@/kernel/types";
-import type { ChartTableWindow } from "@/shared/domain/analysis/chartDataPlan";
 import { VisualizationDebugController } from "@/kernel/visualization/VisualizationDebugController";
 import {
   adjacentHysteresisPointIndex,
@@ -59,7 +64,6 @@ import {
   buildEigenDispersionChartModel,
   buildEigenSpectrumChartModel,
   buildFrequencyResponseChartModel,
-  frequencyDomainResultContextFromManifest,
 } from "@/shared/domain/analysis/frequencyDomainChartModels";
 import { classifyFrequencyDomainResult } from "@/shared/domain/analysis/frequencyDomainResultClassification";
 
@@ -88,28 +92,6 @@ const mockKernel = {
   resources: {},
   visualizationDebug: new VisualizationDebugController(),
 } as unknown as KernelApi;
-
-const qualifiedModalContext = frequencyDomainResultContextFromManifest({
-  equilibrium_identity: "eq-1",
-  geometry_identity: "geometry-1",
-  mesh_identity: "mesh-1",
-  observables: [{ identity: "rf-coupling", kind: "rf_coupling", unit: "1" }],
-  requested_execution: { boundary_context: "finite_open" },
-  run_id: "run-1",
-  stage_id: "stage-modal",
-  study_product: "modal_eigen",
-});
-const qualifiedDrivenContext = frequencyDomainResultContextFromManifest({
-  drive: { identity: "rf-1", kind: "magnetic_rf" },
-  equilibrium_identity: "eq-1",
-  geometry_identity: "geometry-1",
-  mesh_identity: "mesh-1",
-  observables: [{ identity: "chi", kind: "susceptibility", unit: "1" }],
-  requested_execution: { boundary_context: "finite_open" },
-  run_id: "run-1",
-  stage_id: "stage-response",
-  study_product: "driven_response",
-});
 
 const table = {
   columns: [
@@ -147,32 +129,6 @@ const table = {
   table_id: "default",
   total_rows: 2,
 };
-
-function chartWindow(value: {
-  columns: readonly unknown[];
-  cursor_end: number;
-  cursor_start: number;
-  resync_required: boolean;
-  revision: number;
-  rows: readonly (readonly number[])[];
-  schema_revision: number;
-  table_id: string;
-  total_rows: number;
-}): ChartTableWindow {
-  return {
-    columnCount: value.columns.length,
-    columns: value.columns as ChartTableWindow["columns"],
-    cursorEnd: value.cursor_end,
-    cursorStart: value.cursor_start,
-    resyncRequired: value.resync_required,
-    revision: value.revision,
-    rowCount: value.rows.length,
-    schemaRevision: value.schema_revision,
-    tableId: value.table_id,
-    totalRows: value.total_rows,
-    values: new Float64Array(value.rows.flat()),
-  };
-}
 
 describe("AnalysisPlotsView", () => {
   it("reports the actual hysteresis points revision or an honest unavailable state", () => {
@@ -1210,495 +1166,74 @@ describe("AnalysisPlotsView", () => {
     });
   });
 
-  it("renders chart and axis column controls in the analysis surface", () => {
+  it("delegates AnalysisPlotsView directly to the modular AnalyzeStudioHost shell", () => {
+    const store = createAnalysisContextStore({
+      activeModuleId: "analysis.dispersion",
+      splitMode: "solo",
+      viewSurface: "charts",
+    });
+    const base = CORE_ANALYZE_MODULE_MANIFESTS.find(
+      (m) => m.id === "analysis.dispersion",
+    )!;
+    const plugin: AnalyzeModulePlugin = {
+      id: base.id,
+      label: base.label,
+      icon: base.icon,
+      order: base.order,
+      acceptsSources: base.acceptsSources,
+      acceptsDatasetKinds: base.acceptsDatasetKinds,
+      supportsBatchFolder: base.supportsBatchFolder,
+      spatialCapabilities: base.spatialCapabilities,
+      CenterWorkspace: () => (
+        <div data-test-analyze-plugin="dispersion">Dispersion Studio</div>
+      ),
+      LeftPanel: () => <div />,
+      RightToolPanels: [],
+      commands: [],
+    };
+    const registry = createAnalyzeModuleRegistry([
+      { ...base, load: async () => ({ default: plugin }) },
+    ]);
+
     const html = renderToStaticMarkup(
       <AnalysisPlotsView
-        activeSurface="dynamics"
-        datasetRefs={["default"]}
         kernel={mockKernel}
-        onDatasetRefChange={() => undefined}
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={null}
-        selectedDatasetRef="default"
-        table={chartWindow(table)}
-        tableStatus="ready"
-        selectedSeriesIds={["data.table:default:step:mx"]}
+        registry={registry}
+        store={store}
       />,
     );
 
-    expect(html).toContain("Magnetization dynamics");
-    expect(html).toContain("2 rows");
-    expect(html).toContain('class="fm-analysis-plots__echarts"');
-    expect(html).toContain('class="fm-analysis-plots__echarts"');
-    expect(html).toContain("mx");
+    expect(html).toContain('data-analyze-module-id="analysis.dispersion"');
+    expect(html).toContain('data-workspace-surface="analyze"');
+    expect(html).toContain("Dispersion");
   });
 
-  it("prefers semantic table unsupported status over a ready raw refresh", () => {
+  it("surfaces a loading notice while an Analyze module plugin chunk is still loading", () => {
+    const store = createAnalysisContextStore({
+      activeModuleId: "analysis.resonance",
+      splitMode: "solo",
+      viewSurface: "charts",
+    });
+    const base = CORE_ANALYZE_MODULE_MANIFESTS.find(
+      (m) => m.id === "analysis.resonance",
+    )!;
+    const registry = createAnalyzeModuleRegistry([
+      {
+        ...base,
+        load: () => new Promise<{ readonly default: AnalyzeModulePlugin }>(() => undefined),
+      },
+    ]);
+
     const html = renderToStaticMarkup(
       <AnalysisPlotsView
-        activeSurface="dynamics"
-        datasetRefs={["default"]}
         kernel={mockKernel}
-        onDatasetRefChange={() => undefined}
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={null}
-        selectedDatasetRef="default"
-        table={chartWindow(table)}
-        tableStatus="unsupported"
-        tableUnsupportedReason="The selected dataset does not publish scalar table samples."
-        selectedSeriesIds={["data.table:default:step:mx"]}
+        registry={registry}
+        store={store}
       />,
     );
 
-    expect(html).toContain("The selected dataset does not publish scalar table samples.");
-  });
-
-  it("renders frequency-domain series as a dedicated analysis subchart", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="resonance-fmr"
-        kernel={mockKernel}
-        frequencyDomainSeries={[
-          {
-            id: "analysis.frequency-domain:response:amplitude",
-            label: "Amplitude",
-            points: [{ rowIndex: 0, x: 9.5, y: 2 }],
-            quantity: "amplitude",
-            source: {
-              kind: "analysis.frequency_domain",
-              resourceKey: ANALYSIS_FREQUENCY_DOMAIN_RESPONSE_MAGNETIC_SWEEP_PATH,
-              tableId: "frequency-domain:response-sweep",
-            },
-            status: "ready",
-            unit: "a.u.",
-            xUnit: "GHz",
-          },
-        ]}
-        frequencyDomainStatus="ready"
-        frequencyDomainTitle="Frequency-domain response sweep"
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={null}
-        sourceChartId="frequency-response:artifact://response-sweep"
-        tableStatus="idle"
-        table={null}
-        xAxisId="step"
-        selectedSeriesIds={["analysis.frequency-domain:response:amplitude"]}
-      />,
-    );
-
-    expect(html).toContain("Harmonic Response Spectrum");
-    expect(html).not.toContain("FMR response sweep");
-    expect(html).toContain("Frequency-domain series");
-    expect(html).toContain("Amplitude");
-    expect(html).toContain(ANALYSIS_FREQUENCY_DOMAIN_RESPONSE_MAGNETIC_SWEEP_PATH);
-    expect(html).toContain("frequency-response:artifact://response-sweep");
-  });
-
-  it("keeps an explicit empty artifact selection empty instead of falling back to table selection", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="resonance-fmr"
-        kernel={mockKernel}
-        frequencyDomainSeries={[{
-          id: "analysis.frequency-domain:response:amplitude",
-          label: "Amplitude",
-          points: [{ rowIndex: 0, x: 9.5, y: 2 }],
-          quantity: "amplitude",
-          source: { kind: "analysis.frequency_domain", resourceKey: "artifact://response-sweep", tableId: "frequency-domain:response-sweep" },
-          status: "ready",
-          unit: "a.u.",
-          xUnit: "GHz",
-        }]}
-        frequencyDomainStatus="ready"
-        frequencyDomainTitle="Frequency-domain response sweep"
-        selectedSeriesIds={[]}
-        sourceChartId="frequency-response:artifact://response-sweep"
-      />,
-    );
-
-    expect(html).toContain("Select at least one signal");
-    expect(html).not.toContain('data-chart-model-key="frequency-response:artifact://response-sweep"');
-  });
-
-  it("renders FMR workflow context for modal spectrum charts", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="resonance-fmr"
-        kernel={mockKernel}
-        frequencyDomainSeries={[
-          {
-            id: "analysis.frequency-domain:eigen:spectrum:frequency",
-            label: "Eigen frequency",
-            points: [{ rowIndex: 0, x: 1, y: 9.5 }],
-            quantity: "frequency",
-            source: {
-              kind: "analysis.frequency_domain",
-              resourceKey: ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V2_PATH,
-              tableId: "frequency-domain:eigen-spectrum",
-            },
-            status: "ready",
-            unit: "GHz",
-            xUnit: "mode index",
-          },
-        ]}
-        frequencyDomainCalculationMode="fmr_modal"
-        frequencyDomainPresentation={{ kind: "ready", physicalContext: qualifiedModalContext, revision: "1" }}
-        frequencyDomainStatus="ready"
-        frequencyDomainTitle="FMR modal spectrum"
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={null}
-        tableStatus="idle"
-        table={null}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    expect(html).toContain("Frequency-domain workflow");
-    expect(html).toContain("Workflow");
-    expect(html).toContain("FMR modal");
-    expect(html).toContain("Next");
-    expect(html).toContain("select mode to 3D overlay");
-    expect(html).toContain("Mode fields");
-    expect(html).toContain("mode inspector");
-    expect(html).toContain("Frequency-domain workbench");
-    expect(html).toContain("FMR modal spectrum");
-    expect(html).toContain("1 point");
-    expect(html).toContain("9.5 GHz");
-    expect(html).toContain("select mode -&gt; FMR 3D overlay");
-  });
-
-  it("renders FMR workflow context for driven response charts", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="resonance-fmr"
-        kernel={mockKernel}
-        frequencyDomainSeries={[
-          {
-            id: "analysis.frequency-domain:response:amplitude",
-            label: "Amplitude",
-            points: [{ rowIndex: 0, x: 9.5, y: 2 }],
-            quantity: "amplitude",
-            source: {
-              kind: "analysis.frequency_domain",
-              resourceKey: ANALYSIS_FREQUENCY_DOMAIN_RESPONSE_MAGNETIC_SWEEP_PATH,
-              tableId: "frequency-domain:response-sweep",
-            },
-            status: "ready",
-            unit: "a.u.",
-            xUnit: "GHz",
-          },
-        ]}
-        frequencyDomainCalculationMode="fmr_response"
-        frequencyDomainPresentation={{ kind: "ready", physicalContext: qualifiedDrivenContext, revision: "1" }}
-        frequencyDomainStatus="ready"
-        frequencyDomainTitle="FMR response sweep"
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={null}
-        tableStatus="idle"
-        table={null}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    expect(html).toContain("Frequency-domain workflow");
-    expect(html).toContain("FMR driven");
-    expect(html).toContain("select frequency to response overlay");
-    expect(html).toContain("Response fields");
-    expect(html).toContain("response point inspector");
-    expect(html).toContain("Frequency-domain workbench");
-    expect(html).toContain("FMR driven sweep");
-    expect(html).toContain("1 point");
-    expect(html).toContain("9.5 GHz");
-    expect(html).toContain("select frequency -&gt; FMR response overlay");
-  });
-
-  it("renders selected frequency-domain point context for inspector follow-up", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="resonance-fmr"
-        kernel={mockKernel}
-        frequencyDomainSeries={[
-          {
-            id: "analysis.frequency-domain:eigen:spectrum:frequency",
-            label: "Eigen frequency",
-            points: [{ rowIndex: 0, x: 1, y: 9.5 }],
-            quantity: "frequency",
-            source: {
-              kind: "analysis.frequency_domain",
-              resourceKey: ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V2_PATH,
-              tableId: "frequency-domain:eigen-spectrum",
-            },
-            status: "ready",
-            unit: "GHz",
-            xUnit: "mode index",
-          },
-        ]}
-        frequencyDomainStatus="ready"
-        frequencyDomainTitle="Frequency-domain modal spectrum"
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={{
-          label: "Eigen frequency",
-          point: { rowIndex: 0, x: 1, y: 9.5 },
-          quantity: "frequency",
-          seriesId: "analysis.frequency-domain:eigen:spectrum:frequency",
-          source: {
-            kind: "analysis.frequency_domain",
-            resourceKey: ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V2_PATH,
-            tableId: "frequency-domain:eigen-spectrum",
-          },
-          unit: "GHz",
-          xUnit: "mode index",
-        }}
-        tableStatus="idle"
-        table={null}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    expect(html).toContain("Selected frequency-domain point");
-    expect(html).toContain("Selected");
-    expect(html).toContain("eigen mode");
-    expect(html).toContain("mode");
-    expect(html).toContain("1 mode index");
-    expect(html).toContain("frequency");
-    expect(html).toContain("9.5 GHz");
-    expect(html).toContain("Mode inspector and 3D mode controls");
-  });
-
-  it("renders selected FMR modal point context as a 3D overlay workflow", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="resonance-fmr"
-        kernel={mockKernel}
-        frequencyDomainSeries={[
-          {
-            id: "analysis.frequency-domain:eigen:spectrum:frequency",
-            label: "Eigen frequency",
-            points: [{ rowIndex: 0, x: 1, y: 9.5 }],
-            quantity: "frequency",
-            source: {
-              kind: "analysis.frequency_domain",
-              resourceKey: ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V2_PATH,
-              tableId: "frequency-domain:eigen-spectrum",
-            },
-            status: "ready",
-            unit: "GHz",
-            xUnit: "mode index",
-          },
-        ]}
-        frequencyDomainCalculationMode="fmr_modal"
-        frequencyDomainPresentation={{ kind: "ready", physicalContext: qualifiedModalContext, revision: "1" }}
-        frequencyDomainStatus="ready"
-        frequencyDomainTitle="FMR modal spectrum"
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={{
-          label: "Eigen frequency",
-          point: { rowIndex: 0, x: 1, y: 9.5 },
-          quantity: "frequency",
-          seriesId: "analysis.frequency-domain:eigen:spectrum:frequency",
-          source: {
-            kind: "analysis.frequency_domain",
-            resourceKey: ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V2_PATH,
-            tableId: "frequency-domain:eigen-spectrum",
-          },
-          unit: "GHz",
-          xUnit: "mode index",
-        }}
-        tableStatus="idle"
-        table={null}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    expect(html).toContain("FMR mode");
-    expect(html).toContain("FMR mode inspector and 3D overlay controls");
-  });
-
-  it("renders modal", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="dispersion"
-        kernel={mockKernel}
-        frequencyDomainSeries={[]}
-        frequencyDomainStatus="ready"
-        frequencyDomainTitle="Frequency-domain dispersion"
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={{
-          label: "Branch acoustic",
-          point: {
-            label: "G",
-            linewidthHz: 2.8e6,
-            rowIndex: 0,
-            x: 0,
-            y: 9.5,
-          },
-          quantity: "frequency",
-          seriesId: "analysis.frequency-domain:eigen:dispersion:acoustic",
-          source: {
-            kind: "analysis.frequency_domain",
-            resourceKey: ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DISPERSION_PATH,
-            tableId: "frequency-domain:eigen-dispersion",
-          },
-          unit: "GHz",
-          xUnit: "rad/m",
-        }}
-        tableStatus="idle"
-        table={null}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    expect(html).toContain("Frequency-domain dispersion");
-    expect(html).toContain("No frequency-domain series available");
-  });
-
-  it("renders selected FMR response point context as a response-field overlay workflow", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="resonance-fmr"
-        kernel={mockKernel}
-        frequencyDomainSeries={[
-          {
-            id: "analysis.frequency-domain:response:amplitude",
-            label: "Amplitude",
-            points: [{ rowIndex: 0, x: 9.5, y: 2 }],
-            quantity: "amplitude",
-            source: {
-              kind: "analysis.frequency_domain",
-              resourceKey: ANALYSIS_FREQUENCY_DOMAIN_RESPONSE_MAGNETIC_SWEEP_PATH,
-              tableId: "frequency-domain:response-sweep",
-            },
-            status: "ready",
-            unit: "a.u.",
-            xUnit: "GHz",
-          },
-        ]}
-        frequencyDomainCalculationMode="fmr_response"
-        frequencyDomainPresentation={{ kind: "ready", physicalContext: qualifiedDrivenContext, revision: "1" }}
-        frequencyDomainStatus="ready"
-        frequencyDomainTitle="FMR response sweep"
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={{
-          label: "Amplitude",
-          point: { rowIndex: 0, x: 9.5, y: 2 },
-          quantity: "amplitude",
-          seriesId: "analysis.frequency-domain:response:amplitude",
-          source: {
-            kind: "analysis.frequency_domain",
-            resourceKey: ANALYSIS_FREQUENCY_DOMAIN_RESPONSE_MAGNETIC_SWEEP_PATH,
-            tableId: "frequency-domain:response-sweep",
-          },
-          unit: "a.u.",
-          xUnit: "GHz",
-        }}
-        tableStatus="idle"
-        table={null}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    expect(html).toContain("FMR response point");
-    expect(html).toContain(
-      "FMR response point inspector and 3D response overlay",
-    );
-  });
-
-  it("shows the explicit unavailable artifact state for an uncomputed frequency response", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="resonance-fmr"
-        kernel={mockKernel}
-        frequencyDomainSeries={[]}
-        frequencyDomainStatus="stale"
-        frequencyDomainTitle="Frequency-domain modal spectrum"
-        frequencyDomainUnavailableReason="spectrum artifact is missing"
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={null}
-        tableStatus="idle"
-        table={null}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    expect(html).toContain("Frequency-domain modal spectrum");
-    expect(html).toContain("spectrum artifact is missing");
-    expect(html).not.toContain("Frequency-domain series legend");
-  });
-
-  it("renders frequency-domain loading state while artifact resources resolve", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="resonance-fmr"
-        kernel={mockKernel}
-        frequencyDomainSeries={[]}
-        frequencyDomainStatus="loading"
-        frequencyDomainTitle="Frequency-domain dispersion"
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={null}
-        tableStatus="idle"
-        table={null}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    expect(html).toContain("Frequency-domain dispersion");
-    expect(html).toContain("Loading frequency-domain artifacts");
-  });
-
-  it("renders explicit response-map unavailable state when the mode is selected", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="dispersion"
-        frequencyDomainCalculationMode="response_map"
-        kernel={mockKernel}
-        frequencyDomainSeries={[]}
-        frequencyDomainStatus="error"
-        frequencyDomainTitle="Spectral Response Map · A(k,f)"
-        frequencyDomainUnavailableReason="Typed response-map resource is not available in the current Analysis contract."
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={null}
-        tableStatus="idle"
-        table={null}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    expect(html).toContain("Spectral Response Map · A(k,f)");
-    expect(html).toContain("Typed response-map resource is not available in the current Analysis contract.");
-    expect(html).not.toContain("Frequency-domain series legend");
+    expect(html).toContain('data-analyze-module-id="analysis.resonance"');
+    expect(html).toContain("Loading");
   });
 
   it("routes response-map explorer selections to the response-map chart surface", () => {
@@ -2022,201 +1557,34 @@ describe("AnalysisPlotsView", () => {
     );
   });
 
-  it("renders active zoom range with a clear action", () => {
+  it("applies custom className and split-mode data attributes via AnalyzeStudioHost", () => {
+    const store = createAnalysisContextStore({
+      activeModuleId: "analysis.postprocess",
+      splitMode: "split-2d",
+      viewSurface: "charts",
+    });
+    const base = CORE_ANALYZE_MODULE_MANIFESTS.find(
+      (m) => m.id === "analysis.postprocess",
+    )!;
+    const registry = createAnalyzeModuleRegistry([
+      {
+        ...base,
+        load: () => new Promise<{ readonly default: AnalyzeModulePlugin }>(() => undefined),
+      },
+    ]);
+
     const html = renderToStaticMarkup(
       <AnalysisPlotsView
-        activeSurface="dynamics"
-        datasetRefs={["default"]}
+        className="custom-analyze-host"
         kernel={mockKernel}
-        onDatasetRefChange={() => undefined}
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={{ fromValue: 10, toValue: 20 }}
-        selectedPoint={null}
-        selectedDatasetRef="default"
-        tableStatus="ready"
-        table={chartWindow(table)}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
+        registry={registry}
+        store={store}
       />,
     );
 
-    expect(html).toContain("zoom 10-20");
-    expect(html).not.toContain("Clear zoom");
-  });
-
-  it("renders compact chart status for axes, sample counts, and zoom state", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="dynamics"
-        datasetRefs={["default"]}
-        kernel={mockKernel}
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={null}
-        selectedDatasetRef="default"
-        tableStatus="ready"
-        table={chartWindow(table)}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    // ChartSection header now carries compact status via fm-chart-section__header-meta
-    expect(html).toContain('class="fm-chart-section__header"');
-    // ChartControlBar or ChartSection status shows live state
-    expect(html).toContain('class="fm-chart-section__body"');
-    // The chart data-attr encodes axis and sample counts
-    expect(html).toContain('data-chart-model-key=');
-  });
-
-  it("renders selected chart cursor point in compact status", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="dynamics"
-        datasetRefs={["default"]}
-        kernel={mockKernel}
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={{
-          label: "mx",
-          point: { rowIndex: 1, x: 2, y: 0.2 },
-          quantity: "mx",
-          seriesId: "data.table:default:step:mx",
-          source: {
-            kind: "data.table.rows",
-            resourceKey: tableRowsResourceKey("default"),
-            tableId: "default",
-          },
-          unit: "1",
-          xUnit: "1",
-        }}
-        selectedDatasetRef="default"
-        tableStatus="ready"
-        table={chartWindow(table)}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    // ChartSection footer row contains the cursor value
-    expect(html).toContain('class="fm-chart-section__footer"');
-    // The range-cursor span shows the selected point label and value
-    expect(html).toContain('class="fm-analysis-plots__range-cursor"');
-  });
-
-  it("renders table loading diagnostics in the chart frame before samples exist", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="dynamics"
-        datasetRefs={["default"]}
-        kernel={mockKernel}
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={null}
-        selectedDatasetRef="default"
-        table={null}
-        tableStatus="loading"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    expect(html).toContain("Loading table samples");
-    expect(html).not.toContain("No table samples");
-  });
-
-  it("renders a series legend with units and latest values from visible rows", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="dynamics"
-        datasetRefs={["default"]}
-        kernel={mockKernel}
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={null}
-        selectedDatasetRef="default"
-        tableStatus="ready"
-        table={chartWindow(table)}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    // New ChartLegend uses fm-chart-legend* classes (not fm-analysis-plots__legend*)
-    expect(html).toContain('class="fm-chart-legend__item"');
-    expect(html).toContain('<button');
-    expect(html).toContain('type="button"');
-    // ChartLegend aria-label format: "label, unit UNIT, latest VALUE. Visible/Hidden..."
-    expect(html).toContain('aria-label="mx, unit dimensionless, latest 0.2');
-    expect(html).toContain('class="fm-chart-legend__swatch');
-    expect(html).toContain('class="fm-chart-legend__latest"');
-  });
-
-  it("renders an empty selected-series state without restoring chart data", () => {
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="dynamics"
-        datasetRefs={["default"]}
-        kernel={mockKernel}
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={null}
-        selectedDatasetRef="default"
-        tableStatus="ready"
-        table={chartWindow(table)}
-        xAxisId="step"
-        selectedSeriesIds={[]}
-      />,
-    );
-
-    expect(html).toContain("Select at least one signal");
-    expect(html).not.toContain("Loading chart renderer");
-  });
-
-  it("keeps normalized legend readings dimensionless", () => {
-    const normalizedTable = {
-      ...table,
-      rows: [[1, 4.447e-6]],
-    };
-    const html = renderToStaticMarkup(
-      <AnalysisPlotsView
-        activeSurface="dynamics"
-        datasetRefs={["default"]}
-        kernel={mockKernel}
-        onPointSelect={() => undefined}
-        onRangeChange={() => undefined}
-        range={null}
-        selectedPoint={{
-          label: "mx",
-          point: { rowIndex: 0, x: 1, y: 4.447e-6 },
-          quantity: "mx",
-          seriesId: "data.table:default:step:mx",
-          source: {
-            kind: "data.table.rows",
-            resourceKey: tableRowsResourceKey("default"),
-            tableId: "default",
-          },
-          unit: "1",
-          xUnit: "1",
-        }}
-        selectedDatasetRef="default"
-        tableStatus="ready"
-        table={chartWindow(normalizedTable)}
-        xAxisId="step"
-        selectedSeriesIds={["data.table:default:step:mx"]}
-      />,
-    );
-
-    expect(html).toContain(
-      'aria-label="mx, unit dimensionless, latest 4.4470e-6',
-    );
-    expect(html).toContain("cursor mx: 4.4470e-6");
-    expect(html).not.toContain("m1");
+    expect(html).toContain("custom-analyze-host");
+    expect(html).toContain('data-analyze-module-id="analysis.postprocess"');
+    expect(html).toContain('data-analyze-split-mode="split-2d"');
   });
 
   it("keeps solver energy adaptation independent of the Analysis dataset view", () => {

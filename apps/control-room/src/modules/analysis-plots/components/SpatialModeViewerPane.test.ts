@@ -1,0 +1,445 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+
+import {
+  createAnalysisContextStore,
+  DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
+} from "@/kernel/analysis/analysisContextStore";
+import type { DecodedComplexFieldVector, DecodedTopology } from "@/kernel/api/codecs/types";
+import { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
+import { sliceComplexMode2D } from "@/shared/domain/analysis/modeDiagnostics";
+
+import {
+  buildSpatialSliceAndChord,
+  computeAspectFittedViewport,
+  computeModeSliceDifference,
+  DEFAULT_SPATIAL_3D_CAMERA,
+  extractSurfaceTrianglesFromTopology,
+  isCircularNanodiskGeometry,
+  mapCanvasDragToRoiBox,
+  renderModeChordCutToCanvas,
+  renderModeDifferenceToCanvas,
+  renderSpatialMode2DToCanvas,
+  renderSpatialMode3DToCanvas,
+  resolveSpatialFieldDataFromPayload,
+  sampleModeColorRgb,
+  spatialFieldFromDecodedComplex,
+  spatialRegularGridFromModeSlice2D,
+  toComplexMode3DSource,
+  type Canvas2DRenderSurfaceLike,
+  type SpatialFemSurfaceFieldData,
+  type SpatialRegularGridFieldData,
+} from "./spatialModeViewerModel";
+
+function createMockCanvas2D(): {
+  ctx: Canvas2DRenderSurfaceLike;
+  counts: { fillRect: number; fill: number; stroke: number; strokeRect: number };
+} {
+  const counts = { fillRect: 0, fill: 0, stroke: 0, strokeRect: 0 };
+  const ctx: Canvas2DRenderSurfaceLike = {
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    clearRect() {},
+    fillRect() {
+      counts.fillRect += 1;
+    },
+    strokeRect() {
+      counts.strokeRect += 1;
+    },
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    closePath() {},
+    fill() {
+      counts.fill += 1;
+    },
+    stroke() {
+      counts.stroke += 1;
+    },
+    setLineDash() {},
+    save() {},
+    restore() {},
+  };
+  return { ctx, counts };
+}
+
+function makeFdmDiskField(nx = 16, ny = 16, modeOrder = 1): SpatialRegularGridFieldData {
+  const total = nx * ny;
+  const reX = new Float64Array(total);
+  const imX = new Float64Array(total);
+  const reY = new Float64Array(total);
+  const imY = new Float64Array(total);
+  const reZ = new Float64Array(total);
+  const imZ = new Float64Array(total);
+
+  for (let iy = 0; iy < ny; iy++) {
+    const y = (iy / (ny - 1)) * 2 - 1;
+    for (let ix = 0; ix < nx; ix++) {
+      const x = (ix / (nx - 1)) * 2 - 1;
+      const r = Math.hypot(x, y);
+      const idx = iy * nx + ix;
+      if (r <= 1.0) {
+        const env = Math.cos(0.5 * Math.PI * r);
+        const angle = modeOrder * Math.atan2(y, x);
+        reX[idx] = env * Math.cos(angle);
+        imX[idx] = env * Math.sin(angle);
+        reY[idx] = -env * Math.sin(angle);
+        imY[idx] = env * Math.cos(angle);
+      }
+    }
+  }
+
+  return {
+    kind: "fdm-grid",
+    nx,
+    ny,
+    nz: 1,
+    bounds: [-50e-9, 50e-9, -50e-9, 50e-9, -5e-9, 5e-9],
+    vector: { reX, imX, reY, imY, reZ, imZ },
+    m0Dir: [0, 0, 1],
+    circularDisk: true,
+    label: "Permalloy nanodisk m=1",
+    frequencyHz: 11.4e9,
+  };
+}
+
+function makeFemCubeMesh(): { topology: DecodedTopology; complex: DecodedComplexFieldVector } {
+  const positions = new Float64Array([
+    -1, -1, -1,
+    1, -1, -1,
+    1, 1, -1,
+    -1, 1, -1,
+    -1, -1, 1,
+    1, -1, 1,
+    1, 1, 1,
+    -1, 1, 1,
+  ]);
+  // 6 quad4 exterior facets in FMMT v2 CSR format
+  const facetOffsets = new Uint32Array([0, 4, 8, 12, 16, 20, 24]);
+  const facetNodes = new Uint32Array([
+    0, 1, 2, 3,
+    4, 5, 6, 7,
+    0, 1, 5, 4,
+    2, 3, 7, 6,
+    1, 2, 6, 5,
+    0, 3, 7, 4,
+  ]);
+  const facetTypes = new Uint32Array([2, 2, 2, 2, 2, 2]);
+  const facetRoles = new Uint32Array([1, 1, 1, 1, 1, 1]);
+  const topology: DecodedTopology = {
+    formatVersion: 2,
+    nodeCount: 8,
+    positions,
+    facetCount: 6,
+    facetOffsets,
+    facetNodes,
+    facetTypes,
+    facetRoles,
+    boundaryFaceCount: 0,
+    boundaryFaces: new Uint32Array(0),
+    boundaryMarkers: new Uint32Array(0),
+    elementCount: 0,
+    elementMarkers: new Uint32Array(0),
+    indices: new Uint32Array(0),
+  };
+
+  // Interleaved FMVP v5 complex128: [reX, imX, reY, imY, reZ, imZ] per node
+  const values = new Float64Array(8 * 6);
+  for (let i = 0; i < 8; i++) {
+    const x = positions[3 * i]!;
+    const y = positions[3 * i + 1]!;
+    values[i * 6 + 0] = x;
+    values[i * 6 + 1] = y;
+    values[i * 6 + 2] = -y;
+    values[i * 6 + 3] = x;
+    values[i * 6 + 4] = 0.2 * (x + y);
+    values[i * 6 + 5] = 0;
+  }
+
+  const complex: DecodedComplexFieldVector = {
+    componentCount: 3,
+    dtype: "complex128",
+    formatVersion: 5,
+    grid: [0, 0, 0],
+    pointCount: 8,
+    quantityId: "eigenmode_0",
+    valueCount: 8 * 6,
+    values,
+  };
+
+  return { topology, complex };
+}
+
+describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4)", () => {
+  it("delegates Analyze 2D and Analyze 3D to the shared live field-map and viewport-3d engines cleanly", () => {
+    const modelSrc = readFileSync(
+      path.join(
+        process.cwd(),
+        "src/modules/analysis-plots/components/spatialModeViewerModel.ts",
+      ),
+      "utf8",
+    );
+    const paneSrc = readFileSync(
+      path.join(
+        process.cwd(),
+        "src/modules/analysis-plots/components/SpatialModeViewerPane.tsx",
+      ),
+      "utf8",
+    );
+    const combined = `${modelSrc}\n${paneSrc}`;
+
+    expect(combined).not.toMatch(/getContext\(\s*["']webgl/i);
+    expect(combined).not.toContain("shadowBlur");
+    expect(combined).not.toContain("shadowColor");
+    expect(combined).not.toContain('[data-state="active"]');
+    expect(combined).not.toMatch(/Math\.(?:min|max)\(\s*\.\.\./);
+    expect(paneSrc).toContain("DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE");
+    expect(paneSrc).toContain('from "@/modules/field-map/public"');
+    expect(paneSrc).toContain('from "@/modules/viewport-3d/public"');
+    expect(paneSrc).toContain("<StandalonePlanarFieldViewer");
+    expect(paneSrc).toContain("<StandaloneFieldViewport3D");
+  });
+
+  it("Review Focus #4: analyticOnlyNotice state clears activeResultFieldRef with exact non-blocking message", () => {
+    const store = createAnalysisContextStore();
+    store.setAnalyticOnlyNotice(true);
+    const snap = store.get();
+    expect(snap.activeResultFieldRef).toBeNull();
+    expect(snap.analyticOnlyNotice).toBe(true);
+    expect(snap.analyticOnlyNoticeMessage).toBe(
+      "No simulated spatial eigenmode for this point — showing analytic model",
+    );
+    expect(snap.analyticOnlyNoticeMessage).toBe(DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE);
+  });
+
+  it("renders regular FDM/Zarr 2D slice, Marching Squares nodal lines, 1D chord cut, and all 4 scalar representations", () => {
+    const fdm = spatialRegularGridFromModeSlice2D({
+      nx: 12,
+      ny: 12,
+      focus_frequency_hz: 9.8e9,
+      amplitude: Array.from({ length: 144 }, (_, i) => {
+        const x = (i % 12) / 11 - 0.5;
+        return Math.abs(Math.sin(Math.PI * 2 * x));
+      }),
+      phase: Array.from({ length: 144 }, (_, i) => ((i % 12) < 6 ? 0 : Math.PI)),
+    });
+
+    const { slice, chord } = buildSpatialSliceAndChord(fdm, "xy", 0.5, "u", 0.5, 0);
+    expect(slice.nu).toBe(12);
+    expect(slice.nv).toBe(12);
+    expect(chord.coords.length).toBe(12);
+    expect(chord.zeroCrossings).toBeGreaterThanOrEqual(1);
+
+    for (const repr of ["amplitude", "phase", "phasor", "chirality"] as const) {
+      const { ctx, counts } = createMockCanvas2D();
+      const summary = renderSpatialMode2DToCanvas(ctx, slice, {
+        width: 320,
+        height: 240,
+        representation: repr,
+        phaseRad: 0.4,
+        showNodes: true,
+        showArrows: true,
+        chordAxis: "u",
+        chordFraction: 0.5,
+        roiBox: [2, 8, 3, 9],
+      });
+      expect(summary.drawnCells).toBe(144);
+      expect(summary.nodalSegmentCount).toBeGreaterThan(0);
+      expect(counts.fillRect).toBeGreaterThan(144);
+      expect(counts.stroke).toBeGreaterThan(0);
+      expect(counts.strokeRect).toBe(1);
+    }
+
+    const chordMock = createMockCanvas2D();
+    renderModeChordCutToCanvas(chordMock.ctx, chord, 320, 76);
+    expect(chordMock.counts.stroke).toBeGreaterThanOrEqual(4);
+
+    // Amplitude-masked twilight fades zero-amplitude nodes cleanly to backdrop
+    const maskedZero = sampleModeColorRgb(0.5, "twilight", 0, [17, 17, 27]);
+    expect(maskedZero).toEqual([17, 17, 27]);
+  });
+
+  it("renders Z-sorted Canvas2D Analyze 3D for BOTH regular FDM grids and unstructured FEM FMMT v2 / FMVP v5 surface meshes", () => {
+    // 1. Regular FDM grid
+    const fdm = makeFdmDiskField(16, 16, 1);
+    const fdmMock = createMockCanvas2D();
+    const fdmSummary = renderSpatialMode3DToCanvas(fdmMock.ctx, fdm, {
+      width: 360,
+      height: 280,
+      representation: "phasor",
+      phaseRad: 0.5,
+      camera: DEFAULT_SPATIAL_3D_CAMERA,
+      clipAxis: "z",
+      clipFraction: 1.0,
+      showWireframe: true,
+    });
+    expect(fdmSummary.kind).toBe("fdm-grid");
+    expect(fdmSummary.drawnTriangles).toBe(15 * 15 * 2);
+    expect(fdmMock.counts.fill).toBe(fdmSummary.drawnTriangles);
+    expect(fdmMock.counts.stroke).toBe(fdmSummary.drawnTriangles);
+
+    // 2. Unstructured FEM FMMT v2 (quad4 exterior facets) + FMVP v5 complex128
+    const { topology, complex } = makeFemCubeMesh();
+    const extracted = extractSurfaceTrianglesFromTopology(topology);
+    // 6 quad4 faces -> 12 triangles -> 36 indices
+    expect(extracted.length).toBe(36);
+
+    const femField = spatialFieldFromDecodedComplex(complex, topology, {
+      label: "FEM cube mode",
+      frequencyHz: 14.2e9,
+    }) as SpatialFemSurfaceFieldData;
+    expect(femField.kind).toBe("fem-surface");
+    expect(femField.triangles.length).toBe(36);
+
+    const femMock = createMockCanvas2D();
+    const femSummary = renderSpatialMode3DToCanvas(femMock.ctx, femField, {
+      width: 360,
+      height: 280,
+      representation: "phase",
+      phaseRad: 0.25,
+      camera: DEFAULT_SPATIAL_3D_CAMERA,
+      clipAxis: "z",
+      clipFraction: 1.0,
+      showWireframe: false,
+    });
+    expect(femSummary.kind).toBe("fem-surface");
+    expect(femSummary.totalSourceTriangles).toBe(12);
+    expect(femSummary.drawnTriangles).toBe(12);
+    expect(femMock.counts.fill).toBe(12);
+  });
+
+  it("enforces strict 1:1 square viewport box (width === height) for circular nanodisks in Analyze 2D and Mode A vs B", () => {
+    const modeA = makeFdmDiskField(16, 16, 1);
+    const modeB = makeFdmDiskField(16, 16, 2);
+    const sliceA = sliceComplexMode2D(toComplexMode3DSource(modeA), "xy", 0.5);
+    const sliceB = sliceComplexMode2D(toComplexMode3DSource(modeB), "xy", 0.5);
+
+    expect(isCircularNanodiskGeometry(modeA, sliceA)).toBe(true);
+
+    // Non-square host canvas (420x220) MUST still produce strict width === height box!
+    const box = computeAspectFittedViewport(420, 220, 100e-9, 100e-9, true, 10);
+    expect(box.width).toBe(box.height);
+    expect(box.width).toBe(200);
+
+    const diff = computeModeSliceDifference(sliceA, sliceB, "phasor", 0);
+    expect(diff.maxAbsDiff).toBeGreaterThan(0);
+
+    const diffMock = createMockCanvas2D();
+    const diffViewport = renderModeDifferenceToCanvas(diffMock.ctx, diff, {
+      width: 300,
+      height: 180,
+      forceSquare: true,
+    });
+    expect(diffViewport.width).toBe(diffViewport.height);
+  });
+
+  it("maps Space -> Plot ROI drag to valid clamped [x0, x1, y0, y1] cell coordinates", () => {
+    const viewport = { x: 20, y: 10, width: 200, height: 200 };
+    // Drag across middle 50% of a 32x32 grid
+    const roi = mapCanvasDragToRoiBox([70, 60], [170, 160], viewport, 32, 32);
+    expect(roi).toEqual([8, 24, 8, 24]);
+
+    // Tiny accidental click (< 4px) returns null
+    expect(mapCanvasDragToRoiBox([70, 60], [72, 61], viewport, 32, 32)).toBeNull();
+
+    // Drag outside canvas clamps cleanly to [0, nx] and [0, ny]
+    const full = mapCanvasDragToRoiBox([-10, -10], [400, 400], viewport, 16, 16);
+    expect(full).toEqual([0, 16, 0, 16]);
+  });
+
+  it("drives harmonic phasor updates imperatively via AnalysisFieldOverlayPhaseClock without throwing", () => {
+    const clock = new AnalysisFieldOverlayPhaseClock();
+    const fdm = makeFdmDiskField(10, 10, 1);
+    const slice = sliceComplexMode2D(toComplexMode3DSource(fdm), "xy", 0.5);
+    let framesDrawn = 0;
+
+    const unsub = clock.subscribe(() => {
+      const { ctx } = createMockCanvas2D();
+      renderSpatialMode2DToCanvas(ctx, slice, {
+        width: 160,
+        height: 160,
+        representation: "phasor",
+        phaseRad: clock.uniform.value,
+        showNodes: true,
+        showArrows: false,
+        forceSquare: true,
+      });
+      framesDrawn += 1;
+    });
+
+    clock.setLivePhaseRad(0.5);
+    clock.setLivePhaseRad(1.0);
+    clock.setLivePhaseRad(1.5);
+    expect(framesDrawn).toBe(3);
+
+    unsub();
+    clock.clearLivePhase(0);
+    expect(framesDrawn).toBe(3);
+  });
+
+  it("resolves saved StudyStageResult FDM and FEM payloads with support masking for Analyze 3D", () => {
+    const fdmPayload = {
+      kind: "saved-study-stage-result" as const,
+      label: "relax-1 · case-0 · step 12",
+      topology: null,
+      support: { nodeCount: 2, bits: new Uint8Array([0b01]) },
+      magnetization: new Float64Array([0, 0, 1, 0, 1, 0]),
+      state: {
+        project_id: "p1",
+        artifact_id: "a1",
+        artifact_sha256: "a".repeat(64),
+        source: {
+          run_id: "r1",
+          task_id: "t1",
+          step_id: "relax-1",
+          case_id: "case-0",
+          attempt_id: "att-1",
+          ownership_epoch: 1,
+        },
+        domain_generation_id: "b".repeat(64),
+        topology_fingerprint: "c".repeat(64),
+        step: 12,
+        time_s: 1e-9,
+        sample_count: 2,
+        support_available: true,
+        geometry: {
+          kind: "fdm" as const,
+          grid_cells: [2, 1, 1] as [number, number, number],
+          cell_size_m: [5e-9, 5e-9, 5e-9] as [number, number, number],
+          origin_m: [0, 0, 0] as [number, number, number],
+        },
+      },
+    };
+    const fdmField = resolveSpatialFieldDataFromPayload(fdmPayload);
+    expect(fdmField?.kind).toBe("fdm-grid");
+    if (fdmField?.kind === "fdm-grid") {
+      expect(fdmField.bounds).toEqual([0, 10e-9, 0, 5e-9, 0, 5e-9]);
+      expect(fdmField.vector.reZ[0]).toBe(1);
+      // Inactive cell masked out by saved support bitmask
+      expect(fdmField.vector.reY[1]).toBe(0);
+    }
+
+    const { topology } = makeFemCubeMesh();
+    const femPayload = {
+      kind: "saved-study-stage-result" as const,
+      label: "relax-fem · case-0 · step 7",
+      topology,
+      support: { nodeCount: 8, bits: new Uint8Array([0xff]) },
+      magnetization: new Float64Array(8 * 3).fill(0.5),
+      state: {
+        ...fdmPayload.state,
+        step: 7,
+        sample_count: 8,
+        geometry: { kind: "fem" as const, node_count: 8, element_count: 1 },
+      },
+    };
+    const femField = resolveSpatialFieldDataFromPayload(femPayload);
+    expect(femField?.kind).toBe("fem-surface");
+    if (femField?.kind === "fem-surface") {
+      expect(femField.triangles.length).toBe(36);
+      expect(femField.vector.reX[0]).toBe(0.5);
+    }
+  });
+});

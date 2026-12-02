@@ -4,6 +4,7 @@ use fullmag_ir::{FdmMultilayerPlanIR, FdmPlanIR, OutputIR};
 
 use crate::artifact_pipeline::ArtifactPipelineSender;
 use crate::fdm::cpu::multilayer_reference;
+use crate::fdm::cpu::native_hpc as cpu_native_hpc;
 use crate::fdm::cpu::reference as cpu_reference;
 use crate::fdm::gpu::cuda::execute::execute_cuda_fdm;
 #[cfg(feature = "cuda")]
@@ -121,25 +122,53 @@ pub(crate) fn execute_fdm_in_mode_with_terminal_context<'a>(
             });
         }
     }
-    if matches!(engine, FdmEngine::CpuReference) {
+    if matches!(engine, FdmEngine::CpuReference | FdmEngine::CpuNativeHpc) {
         let unsupported = unsupported_cpu_fdm_terms(plan, outputs);
         if !unsupported.is_empty() {
+            let label = match engine {
+                FdmEngine::CpuReference => "CPU reference FDM",
+                FdmEngine::CpuNativeHpc => "CPU native HPC FDM",
+                FdmEngine::CudaFdm => "CUDA FDM",
+            };
             return Err(RunError {
                 message: format!(
-                    "CPU reference FDM engine cannot execute this plan faithfully; unsupported terms: [{}]",
+                    "{label} engine cannot execute this plan faithfully; unsupported terms: [{}]",
                     unsupported.join(", ")
                 ),
             });
         }
     }
     let mut executed = match engine {
+        FdmEngine::CpuReference if plan.is_elastic_only() => {
+            if live.is_some() || terminal.is_some() {
+                return Err(RunError {
+                    message: "elastic_only FDM CPU elastodynamics does not support live preview/callbacks or frozen-spins terminal replay yet".to_string(),
+                });
+            }
+            let prov = crate::types::ExecutionProvenance {
+                execution_engine: "fdm_cpu_reference".to_string(),
+                precision: "double".to_string(),
+                uses_cuda_kernels: Some(false),
+                ..crate::types::ExecutionProvenance::default()
+            };
+            let recorder = match artifact_writer {
+                Some(writer) => crate::artifact_pipeline::ArtifactRecorder::streaming(prov, writer),
+                None => crate::artifact_pipeline::ArtifactRecorder::in_memory(prov),
+            };
+            crate::fdm::cpu::elastodynamics_driver::execute_pure_elastic_fdm_cpu(
+                plan,
+                until_seconds,
+                outputs,
+                recorder,
+            )
+        }
+        FdmEngine::CpuNativeHpc if plan.is_elastic_only() => Err(RunError {
+            message: "UnsupportedCapability(\"fdm_cpu_native_hpc_elastic_only_unsupported\"): fdm_cpu_native_hpc does not yet support elastic_only (zero-magnet) execution; use fdm_cpu_reference or cuda_fdm".to_string(),
+        }),
         FdmEngine::CpuReference => cpu_reference::execute_reference_fdm_with_terminal_context(
             plan, until_seconds, outputs, live, artifact_writer, None, terminal,
         ),
-        FdmEngine::CudaFdm => execute_cuda_fdm(
-            requested_backend,
-            requested_device,
-            execution_mode,
+        FdmEngine::CpuNativeHpc => cpu_native_hpc::execute_native_hpc_fdm(
             plan,
             until_seconds,
             outputs,
@@ -147,6 +176,22 @@ pub(crate) fn execute_fdm_in_mode_with_terminal_context<'a>(
             artifact_writer,
             terminal,
         ),
+        FdmEngine::CudaFdm => {
+            if live.is_some() {
+                crate::validate_fdm_plan_mechanics_execution_support(plan)?;
+            }
+            execute_cuda_fdm(
+                requested_backend,
+                requested_device,
+                execution_mode,
+                plan,
+                until_seconds,
+                outputs,
+                live,
+                artifact_writer,
+                terminal,
+            )
+        }
     }?;
     if let Some(artifact) = crate::regional_field_drive_artifacts::regional_field_drive_artifact(
         &plan.field_drives,
@@ -177,7 +222,17 @@ pub(crate) fn execute_fdm_multilayer<'a>(
             live,
             artifact_writer,
         ),
+        FdmEngine::CpuNativeHpc => cpu_native_hpc::execute_native_hpc_fdm_multilayer(
+            plan,
+            until_seconds,
+            outputs,
+            live,
+            artifact_writer,
+        ),
         FdmEngine::CudaFdm => {
+            if live.is_some() {
+                crate::validate_fdm_multilayer_plan_mechanics_execution_support(plan)?;
+            }
             if plan.frozen_spins.is_some() {
                 return Err(RunError {
                     message: "frozen_spins_fdm_multilayer_cuda_unqualified: resolved Frozen Spins carriers are executable only by the CPU double-precision multilayer lane"

@@ -16,6 +16,8 @@ DEFAULT_SUMMARY_DIR = REPO_ROOT / "benchmarks" / "mumax3-fdm-fem"
 DEFAULT_SUMMARY = DEFAULT_SUMMARY_DIR / "benchmark_summary.json"
 DEFAULT_PLOT_DIR = REPO_ROOT / "docs" / "performance" / "mumax3-fdm-fem-benchmark-2026-11-30"
 
+_SUPERSCRIPTS = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
+
 
 def _load_cairo_stack() -> tuple[Any, Any, Any, Any]:
     import cairo
@@ -249,6 +251,49 @@ def load_mumax_parity_table(path: Path) -> tuple[list[str], list[dict[str, float
     return headers, rows
 
 
+def _format_cpu_limit_label(fullmag: dict[str, Any]) -> str:
+    cpu_lim = fullmag.get("cpu_container_limit")
+    if isinstance(cpu_lim, dict):
+        if cpu_lim.get("label"):
+            return str(cpu_lim["label"])
+        vcpu = cpu_lim.get("vcpu_quota")
+        ft = cpu_lim.get("fullmag_cpu_threads") or fullmag.get("cpu_threads")
+        ot = cpu_lim.get("omp_num_threads") or fullmag.get("omp_num_threads")
+        parts = []
+        if vcpu is not None:
+            parts.append(f"NanoCpus={vcpu:g}")
+        if ot or ft:
+            parts.append(f"OMP={ot or '?'}/FULLMAG_CPU_THREADS={ft or '?'}")
+        if parts:
+            return " ".join(parts)
+    ft = fullmag.get("cpu_threads")
+    ot = fullmag.get("omp_num_threads")
+    if ft or ot:
+        return f"OMP_NUM_THREADS={ot or '?'}, FULLMAG_CPU_THREADS={ft or '?'}"
+    return "unrecorded CPU limit"
+
+
+def _fmt_sci_unicode(val: float, digits: int = 1) -> str:
+    if val == 0.0:
+        return "0"
+    exp = int(math.floor(math.log10(abs(val))))
+    mant = val / (10.0 ** exp)
+    if round(mant, digits) >= 10.0:
+        mant /= 10.0
+        exp += 1
+    return f"{mant:.{digits}f}×10{str(exp).translate(_SUPERSCRIPTS)}"
+
+
+def _fmt_signed(val: float, fmt: str = ".3f") -> str:
+    formatted = format(abs(val), fmt)
+    return f"−{formatted}" if val < 0 else formatted
+
+
+def _fmt_rel_pct(val: float, fmt: str = "+.2f") -> str:
+    s = format(val, fmt) + "%"
+    return s.replace("-", "−")
+
+
 def build_summary(
     *,
     mumax_json: Path,
@@ -324,7 +369,9 @@ def build_summary(
             if status == "ok":
                 if "spread_pct" in r:
                     note_parts.append(f"spread={r['spread_pct']:.2f}%")
-                if "peak_vram_bytes" in r and r["peak_vram_bytes"]:
+                if "telemetry" in r and r["telemetry"].get("peak_vram_bytes"):
+                    note_parts.append(f"vram={r['telemetry']['peak_vram_bytes'] / (1024**2):.1f}MiB")
+                elif "peak_vram_bytes" in r and r["peak_vram_bytes"]:
                     note_parts.append(f"vram={r['peak_vram_bytes'] / (1024**2):.1f}MiB")
                 if r.get("evals_per_step") is not None:
                     note_parts.append(f"rhs_evals/step={r['evals_per_step']}")
@@ -344,7 +391,7 @@ def build_summary(
                 "n_dof_total": n_tot if n_tot is not None else "",
                 "ms_per_step": float(r["ms_per_step"]) if r.get("ms_per_step") is not None else "",
                 "throughput_m_evals_per_s": float(tp) if tp is not None else "",
-                "demag_solver": r.get("demag_backend") or demag_default,
+                "demag_solver": r.get("demag_backend") or r.get("demag_kernel_kind") or demag_default,
                 "status": status,
                 "notes": "; ".join(note_parts),
             })
@@ -373,26 +420,35 @@ def build_summary(
         writer.writeheader()
         writer.writerows(scaling_rows)
 
-    mx_times = [r["t"] for r in mx_rows]
     parity_data = fullmag["parity_128nm"]
 
     fm_aligned_series: dict[str, list[dict[str, float]]] = {}
-    fm_at_mx_times: dict[str, dict[str, list[float]]] = {}
+    fm_at_mx_times: dict[str, tuple[list[int], dict[str, list[float]]]] = {}
     for k, entry in parity_data.items():
         rows = entry["aligned_rows"]
         fm_aligned_series[k] = rows
         xs = [r["time"] for r in rows]
-        fm_at_mx_times[k] = {
-            "mx": natural_cubic_spline(xs, [r["mx"] for r in rows], mx_times),
-            "my": natural_cubic_spline(xs, [r["my"] for r in rows], mx_times),
-            "mz": natural_cubic_spline(xs, [r["mz"] for r in rows], mx_times),
-        }
+        valid_indices = [
+            idx for idx, mx_r in enumerate(mx_rows) if xs[0] - 5e-15 <= mx_r["t"] <= xs[-1] + 5e-15
+        ]
+        eval_t = [min(max(mx_rows[idx]["t"], xs[0]), xs[-1]) for idx in valid_indices]
+        fm_at_mx_times[k] = (
+            valid_indices,
+            {
+                "mx": natural_cubic_spline(xs, [r["mx"] for r in rows], eval_t),
+                "my": natural_cubic_spline(xs, [r["my"] for r in rows], eval_t),
+                "mz": natural_cubic_spline(xs, [r["mz"] for r in rows], eval_t),
+            },
+        )
 
     def max_vec_pair(a_rows: list[dict[str, float]], b_rows: list[dict[str, float]]) -> tuple[float, list[float]]:
-        vec = [
-            math.sqrt((a["mx"] - b["mx"]) ** 2 + (a["my"] - b["my"]) ** 2 + (a["mz"] - b["mz"]) ** 2)
-            for a, b in zip(a_rows, b_rows)
-        ]
+        b_by_ps = {int(round(r["time"] * 1e12)): r for r in b_rows}
+        vec = []
+        for a in a_rows:
+            b = b_by_ps.get(int(round(a["time"] * 1e12)))
+            if b is None:
+                continue
+            vec.append(math.sqrt((a["mx"] - b["mx"]) ** 2 + (a["my"] - b["my"]) ** 2 + (a["mz"] - b["mz"]) ** 2))
         return max(vec), vec
 
     fdm_fp64_rows = fm_aligned_series["parity_fdm_gpu_fp64"]
@@ -431,26 +487,42 @@ def build_summary(
     }
 
     for key, entry in parity_data.items():
-        s_mx = fm_at_mx_times[key]
-        dmx = [abs(s_mx["mx"][i] - mx_rows[i]["mx"]) for i in range(len(mx_rows))]
-        dmy = [abs(s_mx["my"][i] - mx_rows[i]["my"]) for i in range(len(mx_rows))]
-        dmz = [abs(s_mx["mz"][i] - mx_rows[i]["mz"]) for i in range(len(mx_rows))]
+        valid_indices, s_mx = fm_at_mx_times[key]
+        dmx = [abs(s_mx["mx"][i] - mx_rows[mx_idx]["mx"]) for i, mx_idx in enumerate(valid_indices)]
+        dmy = [abs(s_mx["my"][i] - mx_rows[mx_idx]["my"]) for i, mx_idx in enumerate(valid_indices)]
+        dmz = [abs(s_mx["mz"][i] - mx_rows[mx_idx]["mz"]) for i, mx_idx in enumerate(valid_indices)]
         dvec_mx = [
             math.sqrt(
-                (s_mx["mx"][i] - mx_rows[i]["mx"]) ** 2
-                + (s_mx["my"][i] - mx_rows[i]["my"]) ** 2
-                + (s_mx["mz"][i] - mx_rows[i]["mz"]) ** 2
+                (s_mx["mx"][i] - mx_rows[mx_idx]["mx"]) ** 2
+                + (s_mx["my"][i] - mx_rows[mx_idx]["my"]) ** 2
+                + (s_mx["mz"][i] - mx_rows[mx_idx]["mz"]) ** 2
             )
-            for i in range(len(mx_rows))
+            for i, mx_idx in enumerate(valid_indices)
         ]
         max_vs_fdm_fp64, vec_vs_fdm_fp64 = max_vec_pair(entry["aligned_rows"], fdm_fp64_rows)
         max_vs_fem_fp64, vec_vs_fem_fp64 = max_vec_pair(entry["aligned_rows"], fem_fp64_rows)
+
+        has_synth = any(bool(r.get("synthesized_t0")) for r in entry["aligned_rows"])
+        t0_flag = bool(entry.get("t0_available", False)) and not has_synth
+        if "t0_available" not in entry and entry["aligned_rows"]:
+            first_row = entry["aligned_rows"][0]
+            t0_flag = (abs(first_row["time"] - 0.0) <= 5e-15) and not bool(first_row.get("synthesized_t0"))
+
+        initial_e_demag_aJ = None
+        if t0_flag:
+            if entry.get("initial_E_demag_J") is not None:
+                initial_e_demag_aJ = float(entry["initial_E_demag_J"]) * 1e18
+            elif entry["aligned_rows"]:
+                initial_e_demag_aJ = float(entry["aligned_rows"][0]["E_demag"]) * 1e18
 
         fin = entry["final"]
         mx_fin = mx_rows[-1]
         e_tot_rel_pct = (fin["E_total"] - mx_fin["E_total"]) / mx_fin["E_total"] * 100.0
         parity_summary["solvers"][key] = {
             "label": solver_labels[key],
+            "table_source": entry.get("table_source"),
+            "t0_available": t0_flag,
+            "earliest_measured_sample": entry.get("earliest_measured_sample"),
             "fem_nodes": entry.get("fem_nodes"),
             "execution_engine": entry.get("execution_engine"),
             "precision": entry.get("precision"),
@@ -463,7 +535,7 @@ def build_summary(
             "vec_dm_vs_fdm_gpu_fp64_series": vec_vs_fdm_fp64,
             "max_vec_dm_vs_fem_gpu_fp64": max_vs_fem_fp64,
             "vec_dm_vs_fem_gpu_fp64_series": vec_vs_fem_fp64,
-            "initial_E_demag_aJ": entry["aligned_rows"][0]["E_demag"] * 1e18,
+            "initial_E_demag_aJ": initial_e_demag_aJ,
             "final": {
                 "t": fin["time"],
                 "mx": fin["mx"],
@@ -483,12 +555,16 @@ def build_summary(
         }
 
     summary = {
-        "schema": "fullmag.mumax3-benchmark-summary.v1",
+        "schema": "fullmag.mumax3-benchmark-summary.v2",
         "hardware": {
             "gpu0": mumax["gpu"],
+            "mumax3_version": mumax.get("mumax3_version") or mumax.get("version") or "MuMax3 3.10",
             "fullmag_commit": fullmag["commit"],
             "fullmag_profile": fullmag["cargo_profile"],
-            "cpu_container_limit": "NanoCpus=3 (OMP/FULLMAG_CPU_THREADS=4)",
+            "dt_bench_s": float(fullmag.get("dt_bench_s") or 3.4e-14),
+            "cpu_container_limit": _format_cpu_limit_label(fullmag),
+            "fdm_gpu_abi_provenance": fullmag.get("fdm_gpu_abi_provenance"),
+            "provenance": fullmag.get("provenance"),
         },
         "scaling": {
             "mumax3_fixdt_34fs": mumax["fixdt_34fs"],
@@ -681,9 +757,323 @@ def _render_svg_and_png(draw_fn: Any, out_stem: Path, w: int, h: int) -> None:
     img.write_to_png(str(png_path))
 
 
+def _by_key(rows: list[dict[str, Any]], key: str) -> dict[Any, dict[str, Any]]:
+    return {r[key]: r for r in rows if key in r and r.get("status", "ok") == "ok"}
+
+
+def _short_failure_reason(reason: str) -> tuple[str, str]:
+    if "cudaHostAlloc" in reason:
+        idx = reason.find("cudaHostAlloc")
+        tail = reason[idx:]
+        paren = tail.find(")")
+        target = tail[: paren + 1] if paren != -1 else "cudaHostAlloc(...)"
+        return "cudaHostAlloc OOM", f"{target} failed"
+    if "out of memory" in reason.lower():
+        return "OOM", reason[:64]
+    return "failed", reason[:64]
+
+
+def build_scaling_annotations(summary: dict[str, Any]) -> dict[str, Any]:
+    """Compute all dynamic text, labels, coordinates, and speedups for plot_scaling."""
+    hw = summary.get("hardware", {})
+    sc = summary.get("scaling", {})
+
+    dt_s = float(hw.get("dt_bench_s") or 3.4e-14)
+    dt_fs = dt_s * 1e15
+    gpu0 = str(hw.get("gpu0") or "GPU 0")
+    commit_short = str(hw.get("fullmag_commit") or "unknown")[:8]
+    profile = str(hw.get("fullmag_profile") or "backend-dev")
+    subtitle = (
+        f"4 nm Permalloy film (Ms = 800 kA/m, Aex = 13 pJ/m, α = 0.01, Bext = 10 mT y, "
+        f"fix_dt = {dt_fs:g} fs, Heun)  |  GPU 0: {gpu0}  |  Fullmag {commit_short} ({profile})"
+    )
+
+    mx_fix_ok = _by_key(sc.get("mumax3_fixdt_34fs", []), "n")
+    mx_adp_ok = _by_key(sc.get("mumax3_adaptive", []), "n")
+    fp32_ok = _by_key(sc.get("fdm_gpu_fp32", []), "n")
+    fp64_ok = _by_key(sc.get("fdm_gpu_fp64", []), "n")
+    cpu_ok = _by_key(sc.get("fdm_cpu_fp64", []), "n")
+    fem_gpu_ok = _by_key(sc.get("fem_gpu_fp64", []), "l_nm")
+    fem_cpu_ok = _by_key(sc.get("fem_cpu_fp64", []), "l_nm")
+
+    cpu_limit_str = str(hw.get("cpu_container_limit") or "unrecorded CPU limit")
+    fdm_cpu_threads = None
+    for row in cpu_ok.values():
+        fdm_cpu_threads = row.get("resolved_cpu_threads")
+        if fdm_cpu_threads:
+            break
+    fdm_cpu_tag = f"{fdm_cpu_threads}T" if fdm_cpu_threads else cpu_limit_str
+    fdm_cpu_label = f"Fullmag FDM CPU FP64 ({fdm_cpu_tag})"
+
+    fem_gpu_demag = "FEM Poisson"
+    for row in fem_gpu_ok.values():
+        if row.get("demag_backend"):
+            fem_gpu_demag = str(row["demag_backend"])
+            break
+    fem_gpu_label = f"Fullmag FEM GPU FP64 ({fem_gpu_demag})"
+
+    fem_cpu_demag = "CG+AMG"
+    fem_cpu_rhs = 3.0
+    fem_cpu_threads = fdm_cpu_threads
+    for row in fem_cpu_ok.values():
+        if row.get("demag_backend"):
+            fem_cpu_demag = str(row["demag_backend"])
+        if row.get("evals_per_step") is not None:
+            fem_cpu_rhs = float(row["evals_per_step"])
+        prov_thr = (row.get("provenance") or {}).get("runtime_threading") or {}
+        if prov_thr.get("omp_num_threads"):
+            fem_cpu_threads = prov_thr["omp_num_threads"]
+        break
+    fem_cpu_thr_txt = f", {fem_cpu_threads}T" if fem_cpu_threads else ""
+    fem_cpu_label = f"Fullmag FEM CPU FP64 ({fem_cpu_demag}{fem_cpu_thr_txt}, {fem_cpu_rhs:g} rhs/step)"
+
+    failed_fdm = [
+        r for r in (sc.get("fdm_gpu_fp32", []) + sc.get("fdm_gpu_fp64", [])) if r.get("status") == "failed"
+    ]
+    oom_info = None
+    if failed_fdm:
+        f_row = failed_fdm[0]
+        n_f = int(f_row["n"])
+        cells_f = int(f_row["n_cells"])
+        short_tag, detail_line = _short_failure_reason(str(f_row.get("reason") or ""))
+        mx_top = mx_fix_ok[n_f]["m_cells_evals_per_s"] if n_f in mx_fix_ok else None
+        oom_info = {
+            "n": n_f,
+            "n_cells": cells_f,
+            "legend_label": f"{n_f}² FDM GPU: {short_tag}",
+            "callout_line1": f"FDM GPU {n_f}² ({cells_f / 1e6:.2f}M cells): {short_tag} limit",
+            "callout_line2": detail_line,
+            "panel_b_label": f"{n_f}² FDM GPU {short_tag}",
+            "mx_top_tp": mx_top,
+        }
+
+    callouts: list[dict[str, Any]] = []
+    if fp32_ok:
+        p32 = max(fp32_ok.values(), key=lambda r: float(r["m_cells_evals_per_s"]))
+        n32 = int(p32["n"])
+        tp32 = float(p32["m_cells_evals_per_s"])
+        sub_parts: list[str] = []
+        if n32 in mx_fix_ok:
+            mx_v = float(mx_fix_ok[n32]["m_cells_evals_per_s"])
+            sub_parts.append(f"{(tp32 - mx_v) / mx_v * 100.0:+.1f}% vs MuMax3 fixdt ({mx_v:.1f} M)")
+        if n32 in mx_adp_ok:
+            ad_v = float(mx_adp_ok[n32]["m_cells_evals_per_s"])
+            sub_parts.append(f"{(tp32 - ad_v) / ad_v * 100.0:+.1f}% vs bench.mx3")
+        callouts.append({
+            "x_dof": float(p32["n_cells"]),
+            "y_tp": tp32,
+            "tx_dof": max(1.0e4, float(p32["n_cells"]) * 0.105),
+            "ty_tp": min(1700.0, max(tp32 * 2.0, 200.0)),
+            "line1": f"Fullmag FDM GPU FP32 peak: {tp32:.1f} M ({n32}²)",
+            "line2": " | ".join(sub_parts) if sub_parts else f"{p32['ms_per_step']:.3f} ms/step",
+            "accent": "#0284C7",
+        })
+
+    if fp64_ok:
+        p64 = max(fp64_ok.values(), key=lambda r: float(r["m_cells_evals_per_s"]))
+        n64 = int(p64["n"])
+        tp64 = float(p64["m_cells_evals_per_s"])
+        shared_largest = [n for n in fp64_ok if n in fp32_ok and n in mx_fix_ok and n != n64]
+        if shared_largest:
+            nl = max(shared_largest)
+            sub64 = (
+                f"{nl}²: {fp64_ok[nl]['m_cells_evals_per_s']:.1f} M "
+                f"(FP32 {fp32_ok[nl]['m_cells_evals_per_s']:.1f} M vs MuMax3 {mx_fix_ok[nl]['m_cells_evals_per_s']:.1f} M)"
+            )
+        else:
+            sub64 = f"{p64['ms_per_step']:.3f} ms/step"
+        callouts.append({
+            "x_dof": float(p64["n_cells"]),
+            "y_tp": tp64,
+            "tx_dof": float(p64["n_cells"]) * 1.25,
+            "ty_tp": max(0.3, tp64 * 0.24),
+            "line1": f"FDM GPU FP64 peak: {tp64:.1f} M ({n64}²)",
+            "line2": sub64,
+            "accent": "#7C3AED",
+        })
+
+    if fem_gpu_ok:
+        pfem = max(fem_gpu_ok.values(), key=lambda r: float(r["m_mag_nodes_evals_per_s"]))
+        tpfem = float(pfem["m_mag_nodes_evals_per_s"])
+        callouts.append({
+            "x_dof": float(pfem["n_mag_nodes"]),
+            "y_tp": tpfem,
+            "tx_dof": float(pfem["n_mag_nodes"]) * 32.0,
+            "ty_tp": max(0.25, tpfem * 0.35),
+            "line1": f"FEM GPU FP64 ({fem_gpu_demag}): {tpfem:.2f} M mag-nodes·evals/s",
+            "line2": f"L={pfem['l_nm']} nm: {pfem['n_mag_nodes']:,} mag nodes ({pfem['n_total_nodes']:,} total), {pfem['ms_per_step']:.2f} ms/step",
+            "accent": "#059669",
+        })
+
+    bullets: list[str] = []
+    shared_32_mx = sorted(n for n in fp32_ok if n in mx_fix_ok)
+    if shared_32_mx:
+        n_ref1 = int(max(fp32_ok.values(), key=lambda r: float(r["m_cells_evals_per_s"]))["n"])
+        if n_ref1 not in shared_32_mx:
+            n_ref1 = shared_32_mx[-1]
+        sp1 = float(mx_fix_ok[n_ref1]["ms_per_step"]) / float(fp32_ok[n_ref1]["ms_per_step"])
+        frag1 = f"{sp1:.2f}× ({n_ref1}²: {fp32_ok[n_ref1]['ms_per_step']:.2f} vs {mx_fix_ok[n_ref1]['ms_per_step']:.2f} ms)"
+        other = 256 if 256 in shared_32_mx and 256 != n_ref1 else next((n for n in shared_32_mx if n != n_ref1), None)
+        if other is not None:
+            sp2 = float(mx_fix_ok[other]["ms_per_step"]) / float(fp32_ok[other]["ms_per_step"])
+            frag1 += f", {sp2:.2f}× ({other}²)"
+        bullets.append(f"• FDM GPU32 vs MuMax3: {frag1}")
+
+    shared_32_64 = sorted(n for n in fp32_ok if n in fp64_ok)
+    if shared_32_64:
+        n_ref2 = int(max(fp32_ok.values(), key=lambda r: float(r["m_cells_evals_per_s"]))["n"])
+        if n_ref2 not in shared_32_64:
+            n_ref2 = shared_32_64[-1]
+        sp32_64 = float(fp64_ok[n_ref2]["ms_per_step"]) / float(fp32_ok[n_ref2]["ms_per_step"])
+        bullets.append(
+            f"• FDM GPU32 vs FP64: {sp32_64:.2f}× at {n_ref2}² ({fp32_ok[n_ref2]['ms_per_step']:.2f} vs {fp64_ok[n_ref2]['ms_per_step']:.2f} ms/step)"
+        )
+
+    shared_64_cpu = sorted(n for n in fp64_ok if n in cpu_ok)
+    if shared_64_cpu:
+        nc = shared_64_cpu[-1]
+        sp_gpu_cpu = float(cpu_ok[nc]["ms_per_step"]) / float(fp64_ok[nc]["ms_per_step"])
+        bullets.append(
+            f"• FDM GPU64 vs CPU64 ({fdm_cpu_tag}): {sp_gpu_cpu:.1f}× at {nc}² ({fp64_ok[nc]['ms_per_step']:.2f} vs {cpu_ok[nc]['ms_per_step']:.2f} ms/step)"
+        )
+
+    shared_fem = sorted(l for l in fem_gpu_ok if l in fem_cpu_ok)
+    if shared_fem:
+        fem_parts = [
+            f"{float(fem_cpu_ok[l]['ms_per_step']) / float(fem_gpu_ok[l]['ms_per_step']):.1f}× ({l} nm)"
+            for l in shared_fem[-2:]
+        ]
+        fem_thr_tag = f"{fem_cpu_threads}T" if fem_cpu_threads else "CPU"
+        bullets.append(f"• FEM GPU ({fem_gpu_demag}) vs CPU ({fem_cpu_demag}, {fem_thr_tag}): {', '.join(fem_parts)}")
+
+    cli_rows = [r for r in sc.get("fdm_gpu_fp32_cli_crosscheck", []) if r.get("wall_s") or r.get("cli_wall_s")]
+    if cli_rows:
+        cli_walls = [float(r.get("wall_s") or r.get("cli_wall_s")) for r in cli_rows]
+        cli_ns = [int(r["n"]) for r in cli_rows]
+        cli_note = f"; CLI fullmag-bin adds {min(cli_walls):.1f}–{max(cli_walls):.1f} s JSON/startup for n={min(cli_ns)}..{max(cli_ns)}"
+    else:
+        cli_note = "; CLI fullmag-bin runs separately add startup/JSON I/O overhead"
+
+    abi_note = "in-process libfullmag_fdm.so (3-repeat median + cudaDeviceSynchronize"
+    abi_prov = hw.get("fdm_gpu_abi_provenance")
+    if isinstance(abi_prov, dict) and abi_prov.get("demag_kernel_kind"):
+        abi_note += f", kernel={abi_prov['demag_kernel_kind']}"
+    abi_note += f"{cli_note})"
+
+    footer = (
+        f"Notes: MuMax3 ran /usr/bin/mumax3 (single-pass 100 steps on {gpu0}). "
+        f"Fullmag FDM GPU measured {abi_note}. "
+        f"CPU lanes ran inside Docker headless container ({cpu_limit_str}). "
+        f"FEM CPU {fem_cpu_demag} logs {fem_cpu_rhs:g} RHS/Poisson evals per Heun step vs 2 on GPU/FDM."
+    )
+
+    return {
+        "subtitle": subtitle,
+        "fdm_cpu_label": fdm_cpu_label,
+        "fem_gpu_label": fem_gpu_label,
+        "fem_cpu_label": fem_cpu_label,
+        "oom_info": oom_info,
+        "callouts": callouts,
+        "speedup_bullets": bullets,
+        "footer": footer,
+    }
+
+
+def build_parity_annotations(summary: dict[str, Any]) -> dict[str, Any]:
+    """Compute all dynamic text, pills, energy notes, and shifted-time notes for plot_parity."""
+    par = summary["parity_128nm"]
+    mx_rows = par["mumax3"]["rows"]
+    sols = par["solvers"]
+
+    fem_gpu = sols["parity_fem_gpu_fp64"]
+    fem_cpu = sols["parity_fem_cpu_fp64"]
+    fdm_gpu32 = sols["parity_fdm_gpu_fp32"]
+    fdm_gpu64 = sols["parity_fdm_gpu_fp64"]
+    fdm_cpu64 = sols["parity_fdm_cpu_fp64"]
+
+    fem_nodes = fem_gpu.get("fem_nodes") or {}
+    if fem_nodes.get("n_mag_nodes") and fem_nodes.get("n_total_nodes"):
+        fem_mesh_txt = f"h=4 nm swept_prism {fem_nodes['n_mag_nodes']:,} mag / {fem_nodes['n_total_nodes']:,} total nodes FEM"
+    else:
+        fem_mesh_txt = "h=4 nm swept_prism FEM"
+
+    subtitle = (
+        f"Benchmark film: 128 × 128 × 4 nm Permalloy (32×32×1 @ 4 nm FDM  |  {fem_mesh_txt}), "
+        "fix_dt = 0.1 ps, Bext = (0, 10 mT, 0), γLL = 1.7595×10¹¹ rad/(s·T)"
+    )
+
+    m0 = mx_rows[0]
+    fdm_fin = fdm_gpu64["final"]
+    fem_fin = fem_gpu["final"]
+    if abs(fdm_fin["my"] - fem_fin["my"]) >= 0.002:
+        my_pill = f"⟨my⟩: {_fmt_signed(m0['my'])} → {_fmt_signed(fdm_fin['my'])} (FDM) / {_fmt_signed(fem_fin['my'])} (FEM)"
+    else:
+        my_pill = f"⟨my⟩: {_fmt_signed(m0['my'])} → {_fmt_signed(fdm_fin['my'])}"
+
+    panel_a_pills = [
+        f"⟨mx⟩: {_fmt_signed(m0['mx'])} → {_fmt_signed(fdm_fin['mx'])} (FDM) / {_fmt_signed(fem_fin['mx'])} (FEM)",
+        my_pill,
+        f"⟨mz⟩: {_fmt_signed(m0['mz'])} → {_fmt_signed(fdm_fin['mz'])} (FDM) / {_fmt_signed(fem_fin['mz'])} (FEM)",
+    ]
+
+    fem_vs_mx = float(fem_gpu["max_vec_dm_vs_mumax3"])
+    fdm_vs_mx = float(fdm_gpu64["max_vec_dm_vs_mumax3"])
+    fp32_vs_64 = float(fdm_gpu32["max_vec_dm_vs_fdm_gpu_fp64"])
+    fem_cpu_vs_gpu = float(fem_cpu["max_vec_dm_vs_fem_gpu_fp64"])
+    fdm_cpu_vs_gpu = float(fdm_cpu64["max_vec_dm_vs_fdm_gpu_fp64"])
+
+    panel_b_pills = [
+        f"FEM GPU/CPU vs MuMax3: max {fem_vs_mx:.2e} (1-layer P1, 3×3×1 airbox/Robin; unconverged)",
+        f"FDM GPU/CPU vs MuMax3: max {fdm_vs_mx:.2e}",
+        f"FDM GPU FP32 vs FP64: max {fp32_vs_64:.2e}",
+        f"FEM CPU vs FEM GPU FP64: max {fem_cpu_vs_gpu:.2e}",
+        f"FDM CPU vs GPU FP64: max {fdm_cpu_vs_gpu:.2e}",
+    ]
+
+    mx_fin = par["mumax3"]["final"]
+    fem_ediff_rel = abs(fem_cpu["final"]["E_total_aJ"] - fem_fin["E_total_aJ"]) / max(abs(fem_fin["E_total_aJ"]), 1e-30)
+
+    e0_fdm = fdm_gpu64.get("initial_E_demag_aJ")
+    e0_fem = fem_gpu.get("initial_E_demag_aJ")
+    e0_mx = par["mumax3"].get("initial_E_demag_aJ")
+    if e0_fem is not None and e0_fdm is not None and e0_mx is not None:
+        e0_clause = f"E_demag(0) = {e0_fem:.3f} aJ (FEM) vs {e0_fdm:.3f} aJ (FDM) / {e0_mx:.3f} aJ (MuMax3)"
+    elif e0_fdm is not None and e0_mx is not None:
+        e0_clause = f"FEM t=0 unavailable; FDM E_demag(0) = {e0_fdm:.3f} aJ vs {e0_mx:.3f} aJ (MuMax3)"
+    else:
+        e0_clause = "initial t=0 demag energy unrecorded"
+
+    notes = [
+        f"• Fullmag FDM consistency: FP32 vs FP64 ≤ {_fmt_sci_unicode(fp32_vs_64)}; CPU vs GPU FP64 ≤ {_fmt_sci_unicode(fdm_cpu_vs_gpu)}.",
+        f"• Fullmag FDM vs MuMax3: ΔE_total = {_fmt_rel_pct(fdm_fin['E_total_rel_delta_vs_mumax3_pct'], '+.3f')} ({fdm_fin['E_total_aJ']:.3f} vs {mx_fin['E_total_aJ']:.3f} aJ), max ||Δm||₂ = {_fmt_sci_unicode(fdm_vs_mx)}.",
+        f"• Fullmag FEM GPU (cuDSS) vs CPU (CG+AMG): ≤ {_fmt_sci_unicode(fem_cpu_vs_gpu)} in m and {_fmt_sci_unicode(fem_ediff_rel, 0)} rel. in energy.",
+        f"• FEM {_fmt_rel_pct(fem_fin['E_total_rel_delta_vs_mumax3_pct'], '+.1f')} E_total at tested 1-layer P1, 3×3×1 airbox/Robin mesh (discretization/BC factors not separated): {e0_clause}.",
+    ]
+
+    shifted = [
+        f"{r['t'] * 1e12:.1f}"
+        for r in mx_rows
+        if abs(r["t"] * 1e12 - round(r["t"] * 1e12)) > 0.01
+    ]
+    shift_txt = f" (e.g. {', '.join(shifted[:2])} ps)" if shifted else ""
+    footer = (
+        f"Alignment note: MuMax3 TableAutoSave(1 ps) emits occasional +0.1 ps step crossings{shift_txt}. "
+        "Panel B interpolates Fullmag trajectories via natural cubic spline onto exact MuMax3 timestamps."
+    )
+
+    return {
+        "subtitle": subtitle,
+        "panel_a_pills": panel_a_pills,
+        "panel_b_pills": panel_b_pills,
+        "notes": notes,
+        "footer": footer,
+    }
+
+
 def plot_scaling(summary: dict[str, Any], out_plot_dir: Path) -> None:
     _, Pango, PangoCairo, _ = _load_cairo_stack()
     W, H = 2400, 1140
+    ann = build_scaling_annotations(summary)
 
     def draw(ctx: Any) -> None:
         set_color(ctx, "#FFFFFF")
@@ -704,7 +1094,7 @@ def plot_scaling(summary: dict[str, Any], out_plot_dir: Path) -> None:
             ctx,
             Pango,
             PangoCairo,
-            "4 nm Permalloy film (Ms = 800 kA/m, Aex = 13 pJ/m, α = 0.01, Bext = 10 mT y, fix_dt = 34 fs, Heun)  |  GPU 0: NVIDIA GeForce RTX 3080 10 GiB (cc=8.6)  |  Fullmag 5395c612 (-O3)",
+            ann["subtitle"],
             120,
             68,
             font="DejaVu Sans 16",
@@ -754,7 +1144,7 @@ def plot_scaling(summary: dict[str, Any], out_plot_dir: Path) -> None:
                 "pts": [(r["n_cells"], r["m_cells_evals_per_s"], r["ms_per_step"]) for r in sc["fdm_gpu_fp64"] if r.get("status") == "ok"],
             },
             {
-                "label": "Fullmag FDM CPU FP64 (3 vCPU / 4T)",
+                "label": ann["fdm_cpu_label"],
                 "color": "#D97706",
                 "dash": [],
                 "width": 2.9,
@@ -762,7 +1152,7 @@ def plot_scaling(summary: dict[str, Any], out_plot_dir: Path) -> None:
                 "pts": [(r["n_cells"], r["m_cells_evals_per_s"], r["ms_per_step"]) for r in sc["fdm_cpu_fp64"] if r.get("status") == "ok"],
             },
             {
-                "label": "Fullmag FEM GPU FP64 (cuDSS_direct)",
+                "label": ann["fem_gpu_label"],
                 "color": "#059669",
                 "dash": [],
                 "width": 3.0,
@@ -770,7 +1160,7 @@ def plot_scaling(summary: dict[str, Any], out_plot_dir: Path) -> None:
                 "pts": [(r["n_mag_nodes"], r["m_mag_nodes_evals_per_s"], r["ms_per_step"]) for r in sc["fem_gpu_fp64"] if r.get("status") == "ok"],
             },
             {
-                "label": "Fullmag FEM CPU FP64 (CG+AMG, 4T, 3 rhs/step)",
+                "label": ann["fem_cpu_label"],
                 "color": "#DC2626",
                 "dash": [],
                 "width": 2.9,
@@ -811,10 +1201,21 @@ def plot_scaling(summary: dict[str, Any], out_plot_dir: Path) -> None:
             draw_marker(ctx, lx + 20, ly, c["marker"], c["color"], size=6.0)
             draw_text(ctx, Pango, PangoCairo, c["label"], lx + 50, ly, font="DejaVu Sans 15", color="#1E293B", valign="center")
 
-        lx_oom = 1815
-        ly_oom = leg_y + 66
-        draw_marker(ctx, lx_oom + 14, ly_oom, "cross", "#E11D48", size=5.5)
-        draw_text(ctx, Pango, PangoCairo, "4096² FDM GPU: cudaHostAlloc OOM", lx_oom + 32, ly_oom, font="DejaVu Sans 14.5", color="#9F1239", valign="center")
+        if ann["oom_info"] is not None:
+            lx_oom = 1815
+            ly_oom = leg_y + 66
+            draw_marker(ctx, lx_oom + 14, ly_oom, "cross", "#E11D48", size=5.5)
+            draw_text(
+                ctx,
+                Pango,
+                PangoCairo,
+                ann["oom_info"]["legend_label"],
+                lx_oom + 32,
+                ly_oom,
+                font="DejaVu Sans 14.5",
+                color="#9F1239",
+                valign="center",
+            )
 
         map_xl, map_yl = draw_log_panel(
             ctx,
@@ -938,67 +1339,48 @@ def plot_scaling(summary: dict[str, Any], out_plot_dir: Path) -> None:
             if line2:
                 draw_text(ctx, Pango, PangoCairo, line2, bx + 10, by + 7 + h1 + 3, font="DejaVu Sans 13", color="#334155")
 
-        callout(
-            map_xl(1048576),
-            map_yl(667.906),
-            map_xl(110000),
-            map_yl(1350.0),
-            "Fullmag FDM GPU FP32 peak: 667.9 M (1024²)",
-            "+12.4% vs MuMax3 fixdt (594.0 M) | +14.6% vs bench.mx3",
-            "#0284C7",
-        )
-        callout(
-            map_xl(1048576),
-            map_yl(115.371),
-            map_xl(1350000),
-            map_yl(28.0),
-            "FDM GPU FP64 peak: 115.4 M (1024²)",
-            "2048²: 112.4 M (FP32 615.6 M vs MuMax3 599.9 M)",
-            "#7C3AED",
-        )
-        callout(
-            map_xl(38490),
-            map_yl(10.836),
-            map_xl(1250000),
-            map_yl(3.8),
-            "FEM GPU FP64 (cuDSS): 10.84 M mag-nodes·evals/s",
-            "L=512 nm: 38,490 mag nodes (48,496 total), 7.10 ms/step",
-            "#059669",
-        )
+        for co in ann["callouts"]:
+            callout(
+                map_xl(co["x_dof"]),
+                map_yl(co["y_tp"]),
+                map_xl(co["tx_dof"]),
+                map_yl(co["ty_tp"]),
+                co["line1"],
+                co["line2"],
+                co["accent"],
+            )
 
-        x_oom = map_xl(16777216)
-        ctx.save()
-        set_color(ctx, "#E11D48", 0.65)
-        ctx.set_line_width(1.5)
-        ctx.set_dash([5, 4])
-        ctx.move_to(x_oom, map_yl(544.69))
-        ctx.line_to(x_oom, map_yl(0.08))
-        ctx.stroke()
-        ctx.restore()
-        draw_marker(ctx, x_oom, map_yl(0.08), "cross", "#E11D48", size=6.5)
-        callout(
-            x_oom,
-            map_yl(0.08),
-            map_xl(1550000),
-            map_yl(0.11),
-            "FDM GPU 4096² (16.78M cells): OOM limit",
-            "cudaHostAlloc(async_preview_pool.host_xyz) failed",
-            "#E11D48",
-        )
+        oom = ann["oom_info"]
+        if oom is not None:
+            x_oom = map_xl(oom["n_cells"])
+            top_tp = float(oom["mx_top_tp"]) if oom.get("mx_top_tp") else 500.0
+            ctx.save()
+            set_color(ctx, "#E11D48", 0.65)
+            ctx.set_line_width(1.5)
+            ctx.set_dash([5, 4])
+            ctx.move_to(x_oom, map_yl(top_tp))
+            ctx.line_to(x_oom, map_yl(0.08))
+            ctx.stroke()
+            ctx.restore()
+            draw_marker(ctx, x_oom, map_yl(0.08), "cross", "#E11D48", size=6.5)
+            callout(
+                x_oom,
+                map_yl(0.08),
+                map_xl(1550000),
+                map_yl(0.11),
+                oom["callout_line1"],
+                oom["callout_line2"],
+                "#E11D48",
+            )
 
         card_title = "Observed Speedup Summary (fixed-dt Heun)"
-        bullets = [
-            "• FDM GPU32 vs MuMax3: 1.12× (1024²: 3.14 vs 3.53 ms), 2.03× (256²)",
-            "• FDM GPU32 vs FP64: 5.79× at 1024² (3.14 vs 18.18 ms/step)",
-            "• FDM GPU64 vs CPU64 (4T): 40.2× at 256² (1.37 vs 55.18 ms/step)",
-            "• FEM GPU (cuDSS) vs CPU (CG+AMG, 4T): 31.2× (128 nm), 28.3× (256 nm)",
-        ]
+        bullets = ann["speedup_bullets"]
         tw_title, _ = text_size(ctx, Pango, PangoCairo, card_title, "DejaVu Sans Bold 14.5")
         max_bw = max([tw_title] + [text_size(ctx, Pango, PangoCairo, b, "DejaVu Sans 12")[0] for b in bullets])
         card_w = max(540.0, max_bw + 32.0)
         card_x = 1310.0 + 980.0 - card_w - 16.0
         card_y = 258.0 + 16.0
-        card_h = 138.0
+        card_h = max(72.0, 44.0 + len(bullets) * 23.0 + 8.0)
         round_rect(ctx, card_x, card_y, card_w, card_h, 9)
         set_color(ctx, "#FFFFFF", 0.96)
         ctx.fill_preserve()
@@ -1010,26 +1392,27 @@ def plot_scaling(summary: dict[str, Any], out_plot_dir: Path) -> None:
         for bi, btxt in enumerate(bullets):
             draw_text(ctx, Pango, PangoCairo, btxt, card_x + 16, card_y + 39 + bi * 23, font="DejaVu Sans 12", color="#334155")
 
-        xr_oom = map_xr(16777216)
-        draw_marker(ctx, xr_oom, map_yr(0.16), "cross", "#E11D48", size=6.5)
-        draw_text(
-            ctx,
-            Pango,
-            PangoCairo,
-            "4096² FDM GPU OOM",
-            xr_oom - 12,
-            map_yr(0.16),
-            font="DejaVu Sans Bold 13.5",
-            color="#9F1239",
-            align="right",
-            valign="center",
-        )
+        if oom is not None:
+            xr_oom = map_xr(oom["n_cells"])
+            draw_marker(ctx, xr_oom, map_yr(0.16), "cross", "#E11D48", size=6.5)
+            draw_text(
+                ctx,
+                Pango,
+                PangoCairo,
+                oom["panel_b_label"],
+                xr_oom - 12,
+                map_yr(0.16),
+                font="DejaVu Sans Bold 13.5",
+                color="#9F1239",
+                align="right",
+                valign="center",
+            )
 
         draw_text(
             ctx,
             Pango,
             PangoCairo,
-            "Notes: MuMax3 3.10 ran native /usr/bin/mumax3 (CUDA 11.5 cc=75 PTX on RTX 3080 cc=8.6). Fullmag FDM GPU measured in-process via libfullmag_fdm.so + cudaDeviceSynchronize() (matching bench.mx3; CLI fullmag-bin adds 8.8–16.4 s JSON I/O for n=32..256). CPU lanes ran inside Docker headless container (NanoCpus=3, OMP/CPU=4T). FEM CPU CG+AMG logs 3 RHS/Poisson solves per Heun step vs 2 on GPU/FDM.",
+            ann["footer"],
             120,
             1068,
             font="DejaVu Sans 13.5",
@@ -1046,6 +1429,7 @@ def plot_parity(summary: dict[str, Any], out_plot_dir: Path) -> None:
     par = summary["parity_128nm"]
     mx_rows = par["mumax3"]["rows"]
     sols = par["solvers"]
+    ann = build_parity_annotations(summary)
 
     def draw(ctx: Any) -> None:
         set_color(ctx, "#FFFFFF")
@@ -1066,7 +1450,7 @@ def plot_parity(summary: dict[str, Any], out_plot_dir: Path) -> None:
             ctx,
             Pango,
             PangoCairo,
-            "Benchmark film: 128 × 128 × 4 nm Permalloy (32×32×1 @ 4 nm FDM  |  h=4 nm swept_prism 2,530 mag / 4,687 total nodes FEM), fix_dt = 0.1 ps, Bext = (0, 10 mT, 0), γLL = 1.7595×10¹¹ rad/(s·T)",
+            ann["subtitle"],
             120,
             68,
             font="DejaVu Sans 16",
@@ -1171,9 +1555,9 @@ def plot_parity(summary: dict[str, Any], out_plot_dir: Path) -> None:
             ctx.stroke()
             draw_text(ctx, Pango, PangoCairo, text, cx, cy, font="DejaVu Sans Bold 14", color="#0F172A", valign="center")
 
-        pill(mx_px(6), my_px(0.86), "⟨mx⟩: 1.000 → 0.397 (FDM) / 0.414 (FEM)", "#334155")
-        pill(mx_px(48), my_px(0.16), "⟨my⟩: 0.000 → 0.864", "#334155")
-        pill(mx_px(20), my_px(-0.17), "⟨mz⟩: 0.000 → −0.099 (FDM) / −0.111 (FEM)", "#334155")
+        pill(mx_px(6), my_px(0.86), ann["panel_a_pills"][0], "#334155")
+        pill(mx_px(48), my_px(0.16), ann["panel_a_pills"][1], "#334155")
+        pill(mx_px(20), my_px(-0.17), ann["panel_a_pills"][2], "#334155")
 
         bx, by, bw, bh = 1310, 224, 980, 480
         y_floor = 1e-12
@@ -1232,11 +1616,15 @@ def plot_parity(summary: dict[str, Any], out_plot_dir: Path) -> None:
         draw_text(ctx, Pango, PangoCairo, "||Δm(t)||₂", bx - 72, by + bh / 2.0, font="DejaVu Sans Bold 16", color="#1E293B", align="center", valign="center", angle=-math.pi / 2.0)
 
         t_vals = [r["t"] * 1e12 for r in mx_rows[1:]]
+
+        def _tail_1_100(series: list[float]) -> list[float]:
+            return series[1:] if len(series) == len(mx_rows) else series
+
         dev_curves = [
-            ("Fullmag FEM GPU/CPU vs MuMax3", "#059669", [], 3.0, sols["parity_fem_gpu_fp64"]["vec_dm_vs_mumax3_series"][1:]),
-            ("Fullmag FDM GPU/CPU vs MuMax3", "#0284C7", [], 3.0, sols["parity_fdm_gpu_fp64"]["vec_dm_vs_mumax3_series"][1:]),
-            ("Fullmag FDM GPU FP32 vs FDM GPU FP64", "#7C3AED", [8, 5], 2.7, sols["parity_fdm_gpu_fp32"]["vec_dm_vs_fdm_gpu_fp64_series"][1:]),
-            ("Fullmag FEM CPU (CG+AMG) vs FEM GPU (cuDSS)", "#DC2626", [5, 4], 2.7, [max(x, y_floor * 1.05) for x in sols["parity_fem_cpu_fp64"]["vec_dm_vs_fem_gpu_fp64_series"][1:]]),
+            ("Fullmag FEM GPU/CPU vs MuMax3", "#059669", [], 3.0, _tail_1_100(sols["parity_fem_gpu_fp64"]["vec_dm_vs_mumax3_series"])),
+            ("Fullmag FDM GPU/CPU vs MuMax3", "#0284C7", [], 3.0, _tail_1_100(sols["parity_fdm_gpu_fp64"]["vec_dm_vs_mumax3_series"])),
+            ("Fullmag FDM GPU FP32 vs FDM GPU FP64", "#7C3AED", [8, 5], 2.7, _tail_1_100(sols["parity_fdm_gpu_fp32"]["vec_dm_vs_fdm_gpu_fp64_series"])),
+            ("Fullmag FEM CPU (CG+AMG) vs FEM GPU (cuDSS)", "#DC2626", [5, 4], 2.7, [max(x, y_floor * 1.05) for x in _tail_1_100(sols["parity_fem_cpu_fp64"]["vec_dm_vs_fem_gpu_fp64_series"])]),
         ]
         for _, col, dash, lw, ys in dev_curves:
             ctx.save()
@@ -1253,11 +1641,11 @@ def plot_parity(summary: dict[str, Any], out_plot_dir: Path) -> None:
             ctx.stroke()
             ctx.restore()
 
-        pill(b_px(16), b_py(3.9e-2), f"FEM GPU/CPU vs MuMax3: max {sols['parity_fem_gpu_fp64']['max_vec_dm_vs_mumax3']:.2e} (1-layer P1 edge)", "#059669")
-        pill(b_px(38), b_py(2.4e-3), f"FDM GPU/CPU vs MuMax3: max {sols['parity_fdm_gpu_fp64']['max_vec_dm_vs_mumax3']:.2e}", "#0284C7")
-        pill(b_px(25), b_py(1.8e-7), f"FDM GPU FP32 vs FP64: max {sols['parity_fdm_gpu_fp32']['max_vec_dm_vs_fdm_gpu_fp64']:.2e}", "#7C3AED")
-        pill(b_px(32), b_py(4.2e-10), f"FEM CPU vs FEM GPU FP64: max {sols['parity_fem_cpu_fp64']['max_vec_dm_vs_fem_gpu_fp64']:.2e}", "#DC2626")
-        pill(b_px(38), b_py(3.0e-12), f"FDM CPU vs GPU FP64: max {sols['parity_fdm_cpu_fp64']['max_vec_dm_vs_fdm_gpu_fp64']:.2e} (<10⁻¹² floor)", "#D97706")
+        pill(b_px(10), b_py(3.9e-2), ann["panel_b_pills"][0], "#059669")
+        pill(b_px(38), b_py(2.4e-3), ann["panel_b_pills"][1], "#0284C7")
+        pill(b_px(25), b_py(1.8e-7), ann["panel_b_pills"][2], "#7C3AED")
+        pill(b_px(32), b_py(4.2e-10), ann["panel_b_pills"][3], "#DC2626")
+        pill(b_px(38), b_py(3.0e-12), ann["panel_b_pills"][4], "#D97706")
 
         cx, cy, cw, ch = 135, 815, 2155, 495
         emin, emax = -0.68, 1.55
@@ -1349,7 +1737,7 @@ def plot_parity(summary: dict[str, Any], out_plot_dir: Path) -> None:
         nx = cx + 2.03 * group_w
         ny = cy + 16
         nw = group_w * 0.94
-        nh = 292
+        nh = 315
         round_rect(ctx, nx, ny, nw, nh, 9)
         set_color(ctx, "#FFFFFF", 0.97)
         ctx.fill_preserve()
@@ -1357,14 +1745,8 @@ def plot_parity(summary: dict[str, Any], out_plot_dir: Path) -> None:
         ctx.set_line_width(1.6)
         ctx.stroke()
         draw_text(ctx, Pango, PangoCairo, "Physics & Discretization Summary", nx + 14, ny + 12, font="DejaVu Sans Bold 15", color="#0F172A", max_width=nw - 28)
-        notes = [
-            "• Fullmag FDM consistency: FP32 vs FP64 ≤ 5.7×10⁻⁸; CPU vs GPU FP64 ≤ 5.8×10⁻¹⁶.",
-            "• Fullmag FDM vs MuMax3: ΔE_total = +0.187% (1.035 vs 1.033 aJ), max ||Δm||₂ = 9.8×10⁻⁴.",
-            "• Fullmag FEM GPU (cuDSS) vs CPU (CG+AMG): ≤ 3.6×10⁻¹¹ in m and 10⁻¹⁰ in energy.",
-            "• FEM −21.8% E_total reflects 1-layer swept_prism P1 continuous-φ edge smoothing: E_demag(0) = 0.865 aJ (FEM) vs 1.102 aJ (FDM) / 1.099 aJ (MuMax3).",
-        ]
         cur_y = ny + 42
-        for ntxt in notes:
+        for ntxt in ann["notes"]:
             _, nh_txt = draw_text(ctx, Pango, PangoCairo, ntxt, nx + 14, cur_y, font="DejaVu Sans 13", color="#334155", max_width=nw - 28)
             cur_y += nh_txt + 8
 
@@ -1372,7 +1754,7 @@ def plot_parity(summary: dict[str, Any], out_plot_dir: Path) -> None:
             ctx,
             Pango,
             PangoCairo,
-            "Alignment note: MuMax3 TableAutoSave(1 ps) emits occasional +0.1 ps step crossings (e.g. 3.1, 44.1 ps). Panel B interpolates Fullmag trajectories via natural cubic spline (verified <1.3×10⁻⁷ accuracy against FEM 0.1 ps data) onto exact MuMax3 timestamps.",
+            ann["footer"],
             120,
             1382,
             font="DejaVu Sans 13.5",

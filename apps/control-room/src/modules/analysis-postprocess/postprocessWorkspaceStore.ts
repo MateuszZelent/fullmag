@@ -1,0 +1,1481 @@
+"use client";
+
+import { useCallback, useRef, useSyncExternalStore } from "react";
+
+import {
+  analysisContextStore,
+  createAnalysisPersistenceAdapter,
+  DEFAULT_FOLDER_BATCH_CONCURRENCY,
+  derivedDatasetRegistry,
+  generateFolderBatchPythonScript,
+  openAnalyzeForSource,
+  resolvePersistenceScopeForSource,
+  runFolderBatchRecipe,
+  type ActiveResultFieldPlane,
+  type ActiveResultFieldRef,
+  type AnalysisContextStore,
+  type AnalysisPersistenceAdapter,
+  type AnalysisPersistenceAdapterDeps,
+  type AnalysisSource,
+  type DerivedDataset,
+  type DerivedDatasetRegistry,
+  type FolderBatchAggregationMode,
+  type FolderBatchAnalysisSource,
+  type FolderBatchProgress,
+  type FolderBatchRecipeSpec,
+  type FolderBatchRunResult,
+  type OpenAnalyzeForSourceDeps,
+  type OpenAnalyzeForSourceInput,
+  type OpenAnalyzeForSourceOutcome,
+  type SavedAnalysisRecord,
+  type StandaloneFileAnalysisSource,
+} from "@/kernel/analysis";
+import type { ModeScalarRepresentation } from "@/shared/domain/analysis/modeDiagnostics";
+import {
+  createTrajectoryPostprocessingClient,
+  generateTrajectoryPythonScript,
+  inferTrajectoryFormat,
+  type TrajectoryFileSummary,
+  type TrajectoryFolderScanResponse,
+  type TrajectoryInspectResponse,
+  type TrajectoryModeSlice2D,
+  type TrajectoryPipelineSpec,
+  type TrajectoryPostprocessResult,
+  type TrajectoryPostprocessingClient,
+  type TrajectoryPostprocessingClientOptions,
+} from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+
+import {
+  compatibleModulesForTrajectoryOperation,
+  mapOperationToDatasetKind,
+  POSTPROCESS_MODULE_ID,
+} from "./postprocessMetadata";
+
+const UNICODE_MINUS = "\u2212";
+const THIN_SPACE = "\u2009";
+
+export function formatScientificNumber(
+  value: number,
+  fractionDigits = 2,
+): string {
+  if (!Number.isFinite(value)) return "—";
+  const rounded = Math.abs(value) < 1e-15 ? 0 : value;
+  const raw = rounded.toFixed(fractionDigits);
+  return raw.startsWith("-") ? `${UNICODE_MINUS}${raw.slice(1)}` : raw;
+}
+
+export function formatWithUnit(
+  value: number,
+  unit: string,
+  fractionDigits = 2,
+): string {
+  if (!Number.isFinite(value)) return "—";
+  return `${formatScientificNumber(value, fractionDigits)}${THIN_SPACE}${unit}`;
+}
+
+export function formatFrequencyGHz(hz: number | null | undefined): string {
+  if (hz == null || !Number.isFinite(hz)) return "—";
+  return formatWithUnit(hz * 1e-9, "GHz", 2);
+}
+
+export function formatTimeNs(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds)) return "—";
+  return formatWithUnit(seconds * 1e9, "ns", 3);
+}
+
+export function formatDtPs(dtS: number | null | undefined): string {
+  if (dtS == null || !Number.isFinite(dtS)) return "—";
+  return formatWithUnit(dtS * 1e12, "ps", 2);
+}
+
+export function formatKMaxRadPerUm(kMaxRadPerM: number | null | undefined): string {
+  if (kMaxRadPerM == null || !Number.isFinite(kMaxRadPerM)) return "—";
+  return formatWithUnit(kMaxRadPerM * 1e-6, "rad/µm", 1);
+}
+
+export function formatByteSize(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "—";
+  if (bytes < 1024) return `${Math.round(bytes)}${THIN_SPACE}B`;
+  if (bytes < 1024 * 1024) {
+    return formatWithUnit(bytes / 1024, "KiB", 1);
+  }
+  if (bytes < 1024 * 1024 * 1024) {
+    return formatWithUnit(bytes / (1024 * 1024), "MiB", 1);
+  }
+  return formatWithUnit(bytes / (1024 * 1024 * 1024), "GiB", 2);
+}
+
+export function formatShapeTuple(shape: readonly number[] | null | undefined): string {
+  if (!shape || shape.length === 0) return "—";
+  return shape.join(" × ");
+}
+
+export function formatRoiBoxSummary(
+  roiBox: readonly [number, number, number, number] | null | undefined,
+): string {
+  if (!roiBox) return "Full domain";
+  return `x: [${Math.floor(roiBox[0])}, ${Math.floor(roiBox[1])}) · y: [${Math.floor(roiBox[2])}, ${Math.floor(roiBox[3])})`;
+}
+
+export function basenameOfPath(filePath: string): string {
+  const trimmed = filePath.replace(/[\\/]+$/, "");
+  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+export function normalizeRoiBox(
+  roiBox: readonly [number, number, number, number] | null | undefined,
+): [number, number, number, number] | null {
+  if (!roiBox) return null;
+  const x0 = Math.max(0, Math.floor(roiBox[0]));
+  const x1 = Math.max(x0 + 1, Math.floor(roiBox[1]));
+  const y0 = Math.max(0, Math.floor(roiBox[2]));
+  const y1 = Math.max(y0 + 1, Math.floor(roiBox[3]));
+  return [x0, x1, y0, y1];
+}
+
+export function parseSweepValueInput(raw: string): number | string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return "";
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : trimmed;
+}
+
+export function isActiveSimulationPartialSource(
+  source: AnalysisSource | null,
+): boolean {
+  return (
+    source?.kind === "active-study" &&
+    (source.status === "running" || source.status === "partial")
+  );
+}
+
+export function buildTrajectoryModeSliceFieldRef(params: {
+  readonly sourceId: string;
+  readonly path: string;
+  readonly cacheKey: string;
+  readonly modeSlice2D: TrajectoryModeSlice2D;
+  readonly payloadLeaseId: string;
+  readonly label?: string;
+  readonly representation?: ModeScalarRepresentation;
+  readonly showNodes?: boolean;
+  readonly showArrows?: boolean;
+  readonly plane?: ActiveResultFieldPlane;
+  readonly sliceFraction?: number;
+  readonly modeIndex?: number;
+}): ActiveResultFieldRef {
+  const freqLabel = formatFrequencyGHz(params.modeSlice2D.focus_frequency_hz);
+  return {
+    id: `trajectory-mode-slice:${params.cacheKey}:${Math.round(params.modeSlice2D.focus_frequency_hz)}`,
+    sourceId: params.sourceId,
+    sourceKind: "trajectory-mode-slice",
+    discretization: "trajectory",
+    label: params.label ?? `${basenameOfPath(params.path)} · Mode @ ${freqLabel}`,
+    datasetId: `derived:${params.cacheKey}`,
+    frequencyHz: params.modeSlice2D.focus_frequency_hz,
+    modeIndex: params.modeIndex,
+    payloadLeaseId: params.payloadLeaseId,
+    modeSlice2D: params.modeSlice2D,
+    representation: params.representation ?? "amplitude",
+    showNodes: params.showNodes ?? true,
+    showArrows: params.showArrows ?? false,
+    plane: params.plane ?? "xy",
+    sliceFraction: params.sliceFraction ?? 0.5,
+  };
+}
+
+export function createDefaultTrajectorySpec(
+  path = "",
+  roiBox?: readonly [number, number, number, number] | null,
+): TrajectoryPipelineSpec {
+  return {
+    path,
+    array_name: null,
+    t_start_s: null,
+    t_end_s: null,
+    baseline: "initial",
+    roi_crop_absorber: true,
+    roi_box: normalizeRoiBox(roiBox),
+    window: "hann",
+    zero_pad_factor: 2,
+    component: "mz",
+    operation: "temporal_fft",
+    axis_angle_deg: 0,
+    focus_frequency_hz: null,
+    persist_to_results: true,
+    stft_window_samples: 64,
+    stft_hop_samples: 16,
+    absorber_margin_cells: 6,
+  };
+}
+
+export interface PostprocessWorkspaceState {
+  readonly availableTrajectories: readonly TrajectoryFileSummary[];
+  readonly listLoading: boolean;
+  readonly listError: string | null;
+  readonly selectedTrajectoryPath: string | null;
+  readonly inspectLoading: boolean;
+  readonly inspectError: string | null;
+  readonly inspectMeta: TrajectoryInspectResponse | null;
+  readonly inspectElapsedMs: number | null;
+  readonly spec: TrajectoryPipelineSpec;
+  readonly runningSingle: boolean;
+  readonly runSingleError: string | null;
+  readonly lastSingleResult: TrajectoryPostprocessResult | null;
+  readonly lastSingleDerivedDatasetId: string | null;
+  readonly selectedPeakIndex: number | null;
+  readonly folderScanPathInput: string;
+  readonly folderScanRecursive: boolean;
+  readonly folderScanning: boolean;
+  readonly folderScanError: string | null;
+  readonly folderScanResult: TrajectoryFolderScanResponse | null;
+  readonly batchAggregationMode: FolderBatchAggregationMode;
+  readonly batchConcurrency: number;
+  readonly batchSweepParamName: string;
+  readonly batchSweepParamUnit: string;
+  readonly batchMemberValues: readonly string[];
+  readonly batchRunning: boolean;
+  readonly batchProgress: FolderBatchProgress | null;
+  readonly batchError: string | null;
+  readonly lastBatchResult: FolderBatchRunResult | null;
+  readonly savedRecipes: readonly SavedAnalysisRecord[];
+  readonly savingRecipe: boolean;
+  readonly recipeStatusMessage: string | null;
+  readonly copyStatusMessage: string | null;
+}
+
+export const DEFAULT_POSTPROCESS_WORKSPACE_STATE: PostprocessWorkspaceState = {
+  availableTrajectories: [],
+  listLoading: false,
+  listError: null,
+  selectedTrajectoryPath: null,
+  inspectLoading: false,
+  inspectError: null,
+  inspectMeta: null,
+  inspectElapsedMs: null,
+  spec: createDefaultTrajectorySpec(),
+  runningSingle: false,
+  runSingleError: null,
+  lastSingleResult: null,
+  lastSingleDerivedDatasetId: null,
+  selectedPeakIndex: null,
+  folderScanPathInput: "",
+  folderScanRecursive: false,
+  folderScanning: false,
+  folderScanError: null,
+  folderScanResult: null,
+  batchAggregationMode: "sweep-map",
+  batchConcurrency: DEFAULT_FOLDER_BATCH_CONCURRENCY,
+  batchSweepParamName: "H",
+  batchSweepParamUnit: "mT",
+  batchMemberValues: [],
+  batchRunning: false,
+  batchProgress: null,
+  batchError: null,
+  lastBatchResult: null,
+  savedRecipes: [],
+  savingRecipe: false,
+  recipeStatusMessage: null,
+  copyStatusMessage: null,
+};
+
+export interface PostprocessWorkspaceDeps {
+  readonly analysisContext?: AnalysisContextStore;
+  readonly derivedRegistry?: DerivedDatasetRegistry;
+  readonly client?: TrajectoryPostprocessingClient;
+  readonly clientOptions?: TrajectoryPostprocessingClientOptions;
+  readonly persistenceFactory?: (
+    source: AnalysisSource | null,
+  ) => AnalysisPersistenceAdapter;
+  readonly persistenceDeps?: AnalysisPersistenceAdapterDeps;
+  readonly hasLiveSession?: () => boolean;
+  readonly openAnalyze?: (
+    input: OpenAnalyzeForSourceInput,
+  ) => Promise<OpenAnalyzeForSourceOutcome>;
+  readonly openAnalyzeDeps?: OpenAnalyzeForSourceDeps;
+  readonly nowMs?: () => number;
+}
+
+type WorkspaceListener = () => void;
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message;
+  }
+  return String(error);
+}
+
+function buildEffectiveSourceForSingle(
+  activeSource: AnalysisSource | null,
+  path: string,
+): AnalysisSource {
+  if (activeSource) return activeSource;
+  const format = inferTrajectoryFormat(path);
+  const standalone: StandaloneFileAnalysisSource = {
+    kind: "standalone-file",
+    id: `standalone-file:${path}`,
+    path,
+    format,
+    label: basenameOfPath(path) || "Trajectory",
+  };
+  return standalone;
+}
+
+export class PostprocessWorkspaceController {
+  private state: PostprocessWorkspaceState;
+  private readonly listeners = new Set<WorkspaceListener>();
+  private readonly deps: PostprocessWorkspaceDeps;
+  private activeBatchAbortController: AbortController | null = null;
+  private batchRevision = 0;
+
+  constructor(
+    deps: PostprocessWorkspaceDeps = {},
+    initialPatch?: Partial<PostprocessWorkspaceState>,
+  ) {
+    this.deps = deps;
+    this.state = {
+      ...DEFAULT_POSTPROCESS_WORKSPACE_STATE,
+      ...initialPatch,
+    };
+  }
+
+  get(): PostprocessWorkspaceState {
+    return this.state;
+  }
+
+  getSnapshot(): PostprocessWorkspaceState {
+    return this.state;
+  }
+
+  subscribe(listener: WorkspaceListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  reset(): void {
+    this.cancelBatchRecipe();
+    this.commit({
+      ...DEFAULT_POSTPROCESS_WORKSPACE_STATE,
+      spec: createDefaultTrajectorySpec(),
+    });
+  }
+
+  private getContextStore(): AnalysisContextStore {
+    return this.deps.analysisContext ?? analysisContextStore;
+  }
+
+  private getDerivedRegistry(): DerivedDatasetRegistry {
+    return this.deps.derivedRegistry ?? derivedDatasetRegistry;
+  }
+
+  private getClient(): TrajectoryPostprocessingClient {
+    if (this.deps.client) return this.deps.client;
+    return createTrajectoryPostprocessingClient({
+      sessionless: !this.isLiveSession(),
+      fallbackToLocal: true,
+      ...this.deps.clientOptions,
+    });
+  }
+
+  private isLiveSession(): boolean {
+    return this.deps.hasLiveSession ? this.deps.hasLiveSession() : false;
+  }
+
+  private getPersistenceAdapter(
+    source: AnalysisSource | null,
+  ): AnalysisPersistenceAdapter {
+    if (this.deps.persistenceFactory) {
+      return this.deps.persistenceFactory(source);
+    }
+    const scope = resolvePersistenceScopeForSource(source, this.isLiveSession());
+    return createAnalysisPersistenceAdapter(scope, {
+      client: this.getClient(),
+      ...this.deps.persistenceDeps,
+    });
+  }
+
+  private nowMs(): number {
+    if (this.deps.nowMs) return this.deps.nowMs();
+    if (typeof performance !== "undefined" && typeof performance.now === "function") {
+      return performance.now();
+    }
+    return Date.now();
+  }
+
+  private commit(next: PostprocessWorkspaceState): void {
+    this.state = next;
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  /**
+   * Synchronizes local workspace state when `analysisContextStore.activeSource`
+   * or `analysisContextStore.focus.roiBox` changes externally (e.g., Space → Plot brush).
+   */
+  syncFromAnalysisContext(): void {
+    const ctx = this.getContextStore().get();
+    const nextPatch: Partial<{ -readonly [K in keyof PostprocessWorkspaceState]: PostprocessWorkspaceState[K] }> = {};
+
+    const contextRoi = normalizeRoiBox(ctx.focus?.roiBox);
+    const currentRoi = this.state.spec.roi_box ?? null;
+    const roiChanged =
+      (contextRoi === null) !== (currentRoi === null) ||
+      (contextRoi !== null &&
+        currentRoi !== null &&
+        (contextRoi[0] !== currentRoi[0] ||
+          contextRoi[1] !== currentRoi[1] ||
+          contextRoi[2] !== currentRoi[2] ||
+          contextRoi[3] !== currentRoi[3]));
+    if (roiChanged) {
+      nextPatch.spec = {
+        ...this.state.spec,
+        roi_box: contextRoi,
+      };
+    }
+
+    const source = ctx.activeSource;
+    if (source?.kind === "standalone-file") {
+      if (this.state.selectedTrajectoryPath !== source.path) {
+        nextPatch.selectedTrajectoryPath = source.path;
+        nextPatch.spec = {
+          ...(nextPatch.spec ?? this.state.spec),
+          path: source.path,
+          array_name: source.arrayName ?? this.state.spec.array_name ?? null,
+        };
+      }
+    } else if (source?.kind === "folder-batch") {
+      if (this.state.folderScanPathInput !== source.rootPath) {
+        nextPatch.folderScanPathInput = source.rootPath;
+      }
+      const nextParamName = source.sweepParameter?.name ?? this.state.batchSweepParamName;
+      const nextParamUnit = source.sweepParameter?.unit ?? this.state.batchSweepParamUnit;
+      const nextMemberValues = source.memberPaths.map((_, idx) => {
+        const val = source.sweepParameter?.values[idx];
+        return val !== undefined ? String(val) : String(idx);
+      });
+      const memberValuesDiffer =
+        nextMemberValues.length !== this.state.batchMemberValues.length ||
+        nextMemberValues.some((v, idx) => v !== this.state.batchMemberValues[idx]);
+
+      if (
+        nextParamName !== this.state.batchSweepParamName ||
+        nextParamUnit !== this.state.batchSweepParamUnit ||
+        memberValuesDiffer
+      ) {
+        nextPatch.batchSweepParamName = nextParamName;
+        nextPatch.batchSweepParamUnit = nextParamUnit;
+        nextPatch.batchMemberValues = nextMemberValues;
+      }
+      const firstMember = source.memberPaths[0] ?? null;
+      if (
+        firstMember &&
+        (!this.state.selectedTrajectoryPath ||
+          !source.memberPaths.includes(this.state.selectedTrajectoryPath))
+      ) {
+        nextPatch.selectedTrajectoryPath = firstMember;
+        nextPatch.spec = {
+          ...(nextPatch.spec ?? this.state.spec),
+          path: firstMember,
+        };
+      }
+    }
+
+    if (Object.keys(nextPatch).length > 0) {
+      this.commit({ ...this.state, ...nextPatch });
+    }
+  }
+
+  async refreshTrajectoryList(signal?: AbortSignal): Promise<readonly TrajectoryFileSummary[]> {
+    this.commit({ ...this.state, listLoading: true, listError: null });
+    try {
+      const response = await this.getClient().listTrajectories({ signal });
+      const trajectories = response.trajectories ?? [];
+      const selected =
+        this.state.selectedTrajectoryPath ?? trajectories[0]?.path ?? null;
+      this.commit({
+        ...this.state,
+        availableTrajectories: trajectories,
+        listLoading: false,
+        listError: null,
+        selectedTrajectoryPath: selected,
+        spec:
+          selected && !this.state.spec.path
+            ? { ...this.state.spec, path: selected }
+            : this.state.spec,
+      });
+      return trajectories;
+    } catch (error) {
+      this.commit({
+        ...this.state,
+        listLoading: false,
+        listError: errorMessage(error),
+      });
+      return [];
+    }
+  }
+
+  async inspectTrajectoryPath(
+    path: string,
+    arrayName?: string | null,
+    signal?: AbortSignal,
+  ): Promise<TrajectoryInspectResponse | null> {
+    const trimmed = path.trim();
+    if (!trimmed) return null;
+    const t0 = this.nowMs();
+    this.commit({
+      ...this.state,
+      selectedTrajectoryPath: trimmed,
+      inspectLoading: true,
+      inspectError: null,
+      spec: {
+        ...this.state.spec,
+        path: trimmed,
+        ...(arrayName !== undefined ? { array_name: arrayName } : {}),
+      },
+    });
+    try {
+      const meta = await this.getClient().inspectTrajectory(
+        {
+          path: trimmed,
+          ...(arrayName ? { array_name: arrayName } : {}),
+        },
+        { signal },
+      );
+      const elapsedMs = Math.max(0.1, this.nowMs() - t0);
+      const times = meta.time_s_preview ?? [];
+      const firstT = times.length > 0 ? times[0]! : null;
+      const lastT = times.length > 1 ? times[times.length - 1]! : firstT;
+
+      const currentSpec = this.state.spec;
+      const nextTStart =
+        currentSpec.path === trimmed && currentSpec.t_start_s != null
+          ? currentSpec.t_start_s
+          : firstT;
+      const nextTEnd =
+        currentSpec.path === trimmed && currentSpec.t_end_s != null
+          ? currentSpec.t_end_s
+          : lastT;
+
+      const contextRoi = normalizeRoiBox(this.getContextStore().get().focus?.roiBox);
+      this.commit({
+        ...this.state,
+        selectedTrajectoryPath: trimmed,
+        inspectLoading: false,
+        inspectError: null,
+        inspectMeta: meta,
+        inspectElapsedMs: elapsedMs,
+        spec: {
+          ...currentSpec,
+          path: trimmed,
+          array_name: meta.selected_array,
+          t_start_s: nextTStart,
+          t_end_s: nextTEnd,
+          roi_box: currentSpec.roi_box ?? contextRoi,
+        },
+      });
+      return meta;
+    } catch (error) {
+      this.commit({
+        ...this.state,
+        inspectLoading: false,
+        inspectError: errorMessage(error),
+      });
+      return null;
+    }
+  }
+
+  updateSpec(patch: Partial<TrajectoryPipelineSpec>): void {
+    const nextSpec: TrajectoryPipelineSpec = {
+      ...this.state.spec,
+      ...patch,
+      ...(patch.roi_box !== undefined ? { roi_box: normalizeRoiBox(patch.roi_box) } : {}),
+    };
+    this.commit({
+      ...this.state,
+      spec: nextSpec,
+      ...(patch.path !== undefined ? { selectedTrajectoryPath: patch.path } : {}),
+    });
+
+    if (patch.roi_box !== undefined) {
+      this.getContextStore().patchFocus({ roiBox: nextSpec.roi_box ?? null });
+    }
+  }
+
+  setRoiBox(roiBox: readonly [number, number, number, number] | null): void {
+    this.updateSpec({ roi_box: normalizeRoiBox(roiBox) });
+  }
+
+  clearRoiBox(): void {
+    this.setRoiBox(null);
+  }
+
+  async runSinglePipeline(options?: {
+    readonly specOverride?: Partial<TrajectoryPipelineSpec>;
+    readonly signal?: AbortSignal;
+    readonly persistRecipe?: boolean;
+  }): Promise<{
+    readonly result: TrajectoryPostprocessResult;
+    readonly derivedDataset: DerivedDataset;
+  } | null> {
+    const mergedSpec: TrajectoryPipelineSpec = {
+      ...this.state.spec,
+      ...(options?.specOverride ?? {}),
+    };
+    const effectivePath =
+      mergedSpec.path.trim() ||
+      this.state.selectedTrajectoryPath ||
+      this.state.inspectMeta?.path ||
+      "";
+    if (!effectivePath) {
+      this.commit({
+        ...this.state,
+        runSingleError: "Select a .zarr or .h5 trajectory before running the pipeline.",
+      });
+      return null;
+    }
+
+    const finalSpec: TrajectoryPipelineSpec = {
+      ...mergedSpec,
+      path: effectivePath,
+      roi_box: normalizeRoiBox(mergedSpec.roi_box),
+    };
+
+    this.commit({
+      ...this.state,
+      spec: finalSpec,
+      runningSingle: true,
+      runSingleError: null,
+    });
+
+    try {
+      const result = await this.getClient().runTrajectoryPipeline(finalSpec, {
+        signal: options?.signal,
+      });
+
+      const store = this.getContextStore();
+      const source = buildEffectiveSourceForSingle(
+        store.get().activeSource,
+        effectivePath,
+      );
+      if (!store.get().activeSource) {
+        store.setActiveSource(source, { preserveFocus: true });
+      }
+
+      const datasetKind = mapOperationToDatasetKind(result.operation);
+      const compatibleModules = compatibleModulesForTrajectoryOperation(result.operation);
+      const baseName = basenameOfPath(effectivePath) || "trajectory";
+      const opTag =
+        result.operation === "temporal_fft"
+          ? "FFT"
+          : result.operation === "dispersion_1d"
+            ? "S(k, f)"
+            : result.operation === "dispersion_3d"
+              ? "3D S(k_z, k_y, f)"
+              : result.operation === "stft"
+                ? "STFT"
+                : "Core Q(t)";
+
+      const derivedDataset = this.getDerivedRegistry().register({
+        cacheKey: result.cache_key,
+        label: `${baseName} · ${opTag}`,
+        parentSourceId: source.id,
+        parentSourceKind: source.kind,
+        datasetKind,
+        compatibleModules,
+        recipe: {
+          kind: "single-trajectory",
+          spec: finalSpec,
+        },
+        hasSpatialModeSlice: Boolean(result.mode_slice_2d),
+        ...(result.persisted_artifact_path
+          ? { persistedArtifactPath: result.persisted_artifact_path }
+          : {}),
+        payload: result,
+      });
+
+      store.setActiveDerivedDatasetId(derivedDataset.id);
+
+      const initialPeakIndex = result.peaks.length > 0 ? 0 : null;
+      if (result.operation === "temporal_fft" && result.mode_slice_2d) {
+        const modeFieldRef = buildTrajectoryModeSliceFieldRef({
+          sourceId: source.id,
+          path: effectivePath,
+          cacheKey: result.cache_key,
+          modeSlice2D: result.mode_slice_2d,
+          payloadLeaseId: derivedDataset.payloadLeaseId,
+          modeIndex: initialPeakIndex ?? 0,
+        });
+        store.setActiveResultFieldRef(modeFieldRef);
+        store.patchFocus({
+          datasetId: derivedDataset.id,
+          frequencyHz: result.mode_slice_2d.focus_frequency_hz,
+          roiBox: finalSpec.roi_box ?? null,
+        });
+      } else {
+        store.patchFocus({
+          datasetId: derivedDataset.id,
+          roiBox: finalSpec.roi_box ?? null,
+        });
+      }
+
+      if (options?.persistRecipe ?? finalSpec.persist_to_results) {
+        await this.saveRecipeInternal(source, {
+          recordId: `recipe:single:${result.cache_key}`,
+          label: derivedDataset.label,
+          schemaVersion: "analysis.postprocess.single.v1",
+          payload: {
+            kind: "single-trajectory",
+            spec: finalSpec,
+            derivedDatasetId: derivedDataset.id,
+            datasetKind,
+          },
+        });
+      }
+
+      this.commit({
+        ...this.state,
+        runningSingle: false,
+        runSingleError: null,
+        lastSingleResult: result,
+        lastSingleDerivedDatasetId: derivedDataset.id,
+        selectedPeakIndex: initialPeakIndex,
+      });
+
+      return { result, derivedDataset };
+    } catch (error) {
+      this.commit({
+        ...this.state,
+        runningSingle: false,
+        runSingleError: errorMessage(error),
+      });
+      return null;
+    }
+  }
+
+  /**
+   * Clicking a `temporal_fft` spectral peak loads its `TrajectoryModeSlice2D`
+   * into `analysisContextStore.setActiveResultFieldRef(...)` and ensures the
+   * 2D/3D spatial mode pane is visible.
+   */
+  async selectTemporalFftPeak(
+    peakIndex: number,
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly ensureSpatialPane?: boolean;
+    },
+  ): Promise<ActiveResultFieldRef | null> {
+    const last = this.state.lastSingleResult;
+    if (!last || peakIndex < 0 || peakIndex >= last.peaks.length) {
+      return null;
+    }
+    const peak = last.peaks[peakIndex]!;
+    const effectivePath = this.state.spec.path || this.state.selectedTrajectoryPath || "";
+    const store = this.getContextStore();
+    const source = buildEffectiveSourceForSingle(store.get().activeSource, effectivePath);
+
+    let modeSlice = last.mode_slice_2d;
+    let activeCacheKey = last.cache_key;
+    let leaseId =
+      (this.state.lastSingleDerivedDatasetId
+        ? this.getDerivedRegistry().get(this.state.lastSingleDerivedDatasetId)?.payloadLeaseId
+        : undefined) ?? `lease:${last.cache_key}`;
+
+    const freqMatchesExisting =
+      modeSlice != null &&
+      Math.abs(modeSlice.focus_frequency_hz - peak.frequency_hz) <=
+        Math.max(1e6, 1e-4 * peak.frequency_hz);
+
+    if (!freqMatchesExisting && effectivePath) {
+      const peakSpec: TrajectoryPipelineSpec = {
+        ...this.state.spec,
+        path: effectivePath,
+        operation: "temporal_fft",
+        focus_frequency_hz: peak.frequency_hz,
+      };
+      try {
+        const peakResult = await this.getClient().runTrajectoryPipeline(peakSpec, {
+          signal: options?.signal,
+        });
+        if (peakResult.mode_slice_2d) {
+          modeSlice = peakResult.mode_slice_2d;
+          activeCacheKey = peakResult.cache_key;
+          leaseId = `lease:${peakResult.cache_key}:mode`;
+          this.getDerivedRegistry().putPayload(leaseId, modeSlice);
+        }
+      } catch (error) {
+        this.commit({
+          ...this.state,
+          runSingleError: errorMessage(error),
+        });
+      }
+    }
+
+    if (!modeSlice) {
+      return null;
+    }
+
+    const existingRef = store.get().activeResultFieldRef;
+    const fieldRef = buildTrajectoryModeSliceFieldRef({
+      sourceId: source.id,
+      path: effectivePath,
+      cacheKey: activeCacheKey,
+      modeSlice2D: modeSlice,
+      payloadLeaseId: leaseId,
+      modeIndex: peakIndex,
+      representation: existingRef?.representation ?? "amplitude",
+      showNodes: existingRef?.showNodes ?? true,
+      showArrows: existingRef?.showArrows ?? false,
+      plane: existingRef?.plane ?? "xy",
+      sliceFraction: existingRef?.sliceFraction ?? 0.5,
+    });
+
+    store.setActiveResultFieldRef(fieldRef);
+    store.patchFocus({
+      frequencyHz: peak.frequency_hz,
+      pointIndex: peakIndex,
+    });
+    if (options?.ensureSpatialPane !== false && store.get().splitMode === "solo") {
+      store.setSplitMode("split-2d");
+    }
+
+    this.commit({
+      ...this.state,
+      selectedPeakIndex: peakIndex,
+      spec: {
+        ...this.state.spec,
+        focus_frequency_hz: peak.frequency_hz,
+      },
+    });
+
+    return fieldRef;
+  }
+
+  getSinglePythonScript(): string {
+    return generateTrajectoryPythonScript(
+      this.state.spec,
+      this.state.inspectMeta ?? undefined,
+    );
+  }
+
+  setFolderScanPathInput(path: string): void {
+    this.commit({ ...this.state, folderScanPathInput: path });
+  }
+
+  setFolderScanRecursive(recursive: boolean): void {
+    this.commit({ ...this.state, folderScanRecursive: recursive });
+  }
+
+  async scanFolder(
+    folderPath?: string,
+    options?: { readonly recursive?: boolean; readonly glob?: string | null; readonly signal?: AbortSignal },
+  ): Promise<FolderBatchAnalysisSource | null> {
+    const targetPath = (folderPath ?? this.state.folderScanPathInput).trim();
+    if (!targetPath) {
+      this.commit({
+        ...this.state,
+        folderScanError: "Enter a canonical folder path to scan trajectories.",
+      });
+      return null;
+    }
+    const recursive = options?.recursive ?? this.state.folderScanRecursive;
+    this.commit({
+      ...this.state,
+      folderScanPathInput: targetPath,
+      folderScanRecursive: recursive,
+      folderScanning: true,
+      folderScanError: null,
+    });
+
+    try {
+      const scan = await this.getClient().scanTrajectoryFolder(
+        {
+          folder_path: targetPath,
+          recursive,
+          ...(options?.glob ? { glob: options.glob } : {}),
+        },
+        { signal: options?.signal },
+      );
+
+      const memberPaths = scan.members.map((m) => m.path);
+      const paramName = scan.detected_sweep?.name ?? "index";
+      const paramUnit = scan.detected_sweep?.unit ?? "";
+      const paramValues: Array<number | string> = scan.members.map((m, idx) => {
+        if (m.sweep_value != null && Number.isFinite(m.sweep_value)) {
+          return m.sweep_value;
+        }
+        if (scan.detected_sweep?.values[idx] != null) {
+          return scan.detected_sweep.values[idx]!;
+        }
+        return idx;
+      });
+
+      const batchSource: FolderBatchAnalysisSource = {
+        kind: "folder-batch",
+        id: `folder-batch:${scan.root_path}`,
+        rootPath: scan.root_path,
+        label: basenameOfPath(scan.root_path) || scan.root_path,
+        memberPaths,
+        sweepParameter: {
+          name: paramName,
+          unit: paramUnit,
+          values: paramValues,
+        },
+        discoveryRevision: Date.now(),
+      };
+
+      const store = this.getContextStore();
+      store.setActiveSource(batchSource, { preserveFocus: true });
+
+      const firstPath = memberPaths[0] ?? this.state.selectedTrajectoryPath;
+      this.commit({
+        ...this.state,
+        folderScanning: false,
+        folderScanError: null,
+        folderScanResult: scan,
+        folderScanPathInput: scan.root_path,
+        batchSweepParamName: paramName,
+        batchSweepParamUnit: paramUnit,
+        batchMemberValues: paramValues.map((v) => String(v)),
+        selectedTrajectoryPath: firstPath,
+        spec: firstPath ? { ...this.state.spec, path: firstPath } : this.state.spec,
+      });
+
+      if (firstPath) {
+        await this.inspectTrajectoryPath(firstPath, undefined, options?.signal);
+      }
+      void this.loadSavedRecipes(batchSource, options?.signal);
+      return batchSource;
+    } catch (error) {
+      this.commit({
+        ...this.state,
+        folderScanning: false,
+        folderScanError: errorMessage(error),
+      });
+      return null;
+    }
+  }
+
+  setBatchAggregationMode(mode: FolderBatchAggregationMode): void {
+    if (this.state.batchAggregationMode === mode) return;
+    this.commit({ ...this.state, batchAggregationMode: mode });
+  }
+
+  setBatchConcurrency(concurrency: number): void {
+    const clamped = Math.max(1, Math.min(8, Math.floor(concurrency)));
+    this.commit({ ...this.state, batchConcurrency: clamped });
+  }
+
+  updateBatchSweepParameter(patch: {
+    readonly name?: string;
+    readonly unit?: string;
+  }): void {
+    const nextName = patch.name ?? this.state.batchSweepParamName;
+    const nextUnit = patch.unit ?? this.state.batchSweepParamUnit;
+    this.commit({
+      ...this.state,
+      batchSweepParamName: nextName,
+      batchSweepParamUnit: nextUnit,
+    });
+    this.syncEditedSweepBackToSource(nextName, nextUnit, this.state.batchMemberValues);
+  }
+
+  updateBatchMemberValue(index: number, rawValue: string): void {
+    const next = [...this.state.batchMemberValues];
+    while (next.length <= index) next.push("");
+    next[index] = rawValue;
+    this.commit({
+      ...this.state,
+      batchMemberValues: next,
+    });
+    this.syncEditedSweepBackToSource(
+      this.state.batchSweepParamName,
+      this.state.batchSweepParamUnit,
+      next,
+    );
+  }
+
+  private syncEditedSweepBackToSource(
+    name: string,
+    unit: string,
+    rawValues: readonly string[],
+  ): void {
+    const store = this.getContextStore();
+    const active = store.get().activeSource;
+    if (active?.kind !== "folder-batch") return;
+    const parsedValues = active.memberPaths.map((_, idx) =>
+      parseSweepValueInput(rawValues[idx] ?? String(idx)),
+    );
+    store.setActiveSource(
+      {
+        ...active,
+        sweepParameter: {
+          name: name.trim() || "index",
+          unit: unit.trim(),
+          values: parsedValues,
+        },
+      },
+      { preserveDerived: true, preserveField: true, preserveFocus: true },
+    );
+  }
+
+  private resolveEffectiveFolderBatchSource(
+    explicitSource?: FolderBatchAnalysisSource | null,
+  ): FolderBatchAnalysisSource | null {
+    const storeSource = this.getContextStore().get().activeSource;
+    const base =
+      explicitSource ??
+      (storeSource?.kind === "folder-batch" ? storeSource : null);
+    if (!base) return null;
+    const values = base.memberPaths.map((_, idx) => {
+      const raw = this.state.batchMemberValues[idx];
+      if (raw !== undefined && raw.trim().length > 0) {
+        return parseSweepValueInput(raw);
+      }
+      return base.sweepParameter?.values[idx] ?? idx;
+    });
+    return {
+      ...base,
+      sweepParameter: {
+        name: this.state.batchSweepParamName.trim() || base.sweepParameter?.name || "index",
+        unit: this.state.batchSweepParamUnit.trim(),
+        values,
+      },
+    };
+  }
+
+  getFolderBatchPythonScript(
+    explicitSource?: FolderBatchAnalysisSource | null,
+  ): string {
+    const source = this.resolveEffectiveFolderBatchSource(explicitSource);
+    const fallbackSource: FolderBatchAnalysisSource = source ?? {
+      kind: "folder-batch",
+      id: "folder-batch:preview",
+      rootPath: this.state.folderScanPathInput || "/path/to/sweep",
+      label: "Folder Batch",
+      memberPaths: this.state.selectedTrajectoryPath ? [this.state.selectedTrajectoryPath] : [],
+      sweepParameter: {
+        name: this.state.batchSweepParamName,
+        unit: this.state.batchSweepParamUnit,
+        values: this.state.batchMemberValues.map(parseSweepValueInput),
+      },
+      discoveryRevision: 1,
+    };
+    const recipeSpec: FolderBatchRecipeSpec = {
+      ...this.state.spec,
+      roi_box: normalizeRoiBox(this.state.spec.roi_box),
+    };
+    return generateFolderBatchPythonScript(
+      fallbackSource,
+      recipeSpec,
+      this.state.batchAggregationMode,
+    );
+  }
+
+  async runBatchRecipe(options?: {
+    readonly source?: FolderBatchAnalysisSource;
+    readonly aggregationMode?: FolderBatchAggregationMode;
+    readonly concurrency?: number;
+    readonly specOverride?: Partial<FolderBatchRecipeSpec>;
+    readonly signal?: AbortSignal;
+  }): Promise<FolderBatchRunResult | null> {
+    const effectiveSource = this.resolveEffectiveFolderBatchSource(options?.source);
+    if (!effectiveSource || effectiveSource.memberPaths.length === 0) {
+      this.commit({
+        ...this.state,
+        batchError: "Open or scan a folder with at least one trajectory before running batch.",
+      });
+      return null;
+    }
+
+    this.cancelBatchRecipe();
+    const revision = ++this.batchRevision;
+    const abortController = new AbortController();
+    this.activeBatchAbortController = abortController;
+
+    const externalSignal = options?.signal;
+    const onExternalAbort = () => abortController.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        abortController.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    const aggregationMode = options?.aggregationMode ?? this.state.batchAggregationMode;
+    const concurrency = options?.concurrency ?? this.state.batchConcurrency;
+    const batchSpec: FolderBatchRecipeSpec = {
+      ...this.state.spec,
+      ...(options?.specOverride ?? {}),
+      roi_box: normalizeRoiBox(
+        options?.specOverride?.roi_box !== undefined
+          ? options.specOverride.roi_box
+          : this.state.spec.roi_box,
+      ),
+    };
+
+    this.commit({
+      ...this.state,
+      batchAggregationMode: aggregationMode,
+      batchRunning: true,
+      batchError: null,
+      batchProgress: {
+        total: effectiveSource.memberPaths.length,
+        completed: 0,
+        failed: 0,
+        cachedHits: 0,
+        activePaths: [],
+        cancelled: false,
+      },
+    });
+
+    try {
+      const persistence = this.getPersistenceAdapter(effectiveSource);
+      const outcome = await runFolderBatchRecipe(effectiveSource, batchSpec, {
+        aggregationMode,
+        concurrency,
+        signal: abortController.signal,
+        client: this.getClient(),
+        registry: this.getDerivedRegistry(),
+        persistence,
+        sweepParamName: effectiveSource.sweepParameter?.name,
+        sweepParamUnit: effectiveSource.sweepParameter?.unit,
+        onProgress: (progress) => {
+          if (this.batchRevision !== revision) return;
+          this.commit({
+            ...this.state,
+            batchProgress: progress,
+          });
+        },
+      });
+
+      if (this.batchRevision !== revision) {
+        return outcome;
+      }
+
+      const store = this.getContextStore();
+      store.setActiveDerivedDatasetId(outcome.derivedDataset.id);
+      store.patchFocus({
+        datasetId: outcome.derivedDataset.id,
+        roiBox: batchSpec.roi_box ?? null,
+      });
+
+      this.commit({
+        ...this.state,
+        batchRunning: false,
+        batchError: null,
+        lastBatchResult: outcome,
+        batchProgress: {
+          total: outcome.total,
+          completed: outcome.completedRows.length,
+          failed: outcome.failures.length,
+          cachedHits: outcome.cachedHits,
+          activePaths: [],
+          cancelled: outcome.cancelled,
+        },
+      });
+
+      if (batchSpec.persist_to_results) {
+        void this.loadSavedRecipes(effectiveSource);
+      }
+
+      return outcome;
+    } catch (error) {
+      if (this.batchRevision === revision) {
+        this.commit({
+          ...this.state,
+          batchRunning: false,
+          batchError: errorMessage(error),
+        });
+      }
+      return null;
+    } finally {
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+      if (this.activeBatchAbortController === abortController) {
+        this.activeBatchAbortController = null;
+      }
+    }
+  }
+
+  cancelBatchRecipe(): void {
+    if (this.activeBatchAbortController) {
+      this.activeBatchAbortController.abort("Cancelled by user");
+      this.activeBatchAbortController = null;
+      if (this.state.batchRunning) {
+        this.commit({
+          ...this.state,
+          batchRunning: false,
+          batchProgress: this.state.batchProgress
+            ? { ...this.state.batchProgress, cancelled: true, activePaths: [] }
+            : null,
+        });
+      }
+    }
+  }
+
+  async openInTargetModule(
+    moduleId: "analysis.dispersion" | "analysis.resonance" | "analysis.eigensolve",
+    options?: {
+      readonly derivedDatasetId?: string | null;
+      readonly useBatchResult?: boolean;
+      readonly openAnalyzeDeps?: OpenAnalyzeForSourceDeps;
+    },
+  ): Promise<OpenAnalyzeForSourceOutcome | null> {
+    const store = this.getContextStore();
+    const activeSource = store.get().activeSource;
+    const effectivePath =
+      this.state.spec.path || this.state.selectedTrajectoryPath || "";
+    const source =
+      activeSource ?? (effectivePath ? buildEffectiveSourceForSingle(null, effectivePath) : null);
+    if (!source) return null;
+
+    const derivedDatasetId =
+      options?.derivedDatasetId ??
+      (options?.useBatchResult
+        ? this.state.lastBatchResult?.derivedDataset.id
+        : this.state.lastSingleDerivedDatasetId ??
+          this.state.lastBatchResult?.derivedDataset.id) ??
+      undefined;
+
+    const input: OpenAnalyzeForSourceInput = {
+      source,
+      moduleId,
+      ...(derivedDatasetId ? { derivedDatasetId } : {}),
+      focus: {
+        ...(derivedDatasetId ? { datasetId: derivedDatasetId } : {}),
+        ...(this.state.spec.focus_frequency_hz != null
+          ? { frequencyHz: this.state.spec.focus_frequency_hz }
+          : {}),
+        roiBox: normalizeRoiBox(this.state.spec.roi_box),
+      },
+    };
+
+    if (this.deps.openAnalyze) {
+      return this.deps.openAnalyze(input);
+    }
+    return openAnalyzeForSource(input, {
+      analysisContext: store,
+      ...this.deps.openAnalyzeDeps,
+      ...options?.openAnalyzeDeps,
+    });
+  }
+
+  private async saveRecipeInternal(
+    source: AnalysisSource,
+    input: {
+      readonly recordId: string;
+      readonly label: string;
+      readonly schemaVersion: string;
+      readonly payload: Readonly<Record<string, unknown>>;
+    },
+  ): Promise<SavedAnalysisRecord | null> {
+    try {
+      const adapter = this.getPersistenceAdapter(source);
+      const saved = await adapter.saveRecord(source, {
+        recordId: input.recordId,
+        kind: "postprocess-recipe",
+        sourceId: source.id,
+        moduleId: POSTPROCESS_MODULE_ID,
+        label: input.label,
+        schemaVersion: input.schemaVersion,
+        payload: input.payload,
+        updatedAtIso: new Date().toISOString(),
+      });
+      const existing = this.state.savedRecipes.filter(
+        (r) => r.recordId !== saved.recordId,
+      );
+      this.commit({
+        ...this.state,
+        savedRecipes: [saved, ...existing],
+      });
+      return saved;
+    } catch {
+      return null;
+    }
+  }
+
+  async saveCurrentRecipe(options?: {
+    readonly label?: string;
+    readonly mode?: "single-trajectory" | "folder-batch";
+  }): Promise<SavedAnalysisRecord | null> {
+    const store = this.getContextStore();
+    const activeSource = store.get().activeSource;
+    const effectivePath = this.state.spec.path || this.state.selectedTrajectoryPath || "";
+    const source =
+      activeSource ?? (effectivePath ? buildEffectiveSourceForSingle(null, effectivePath) : null);
+    if (!source) {
+      this.commit({
+        ...this.state,
+        recipeStatusMessage: "Open a trajectory or folder before saving a recipe.",
+      });
+      return null;
+    }
+
+    const mode =
+      options?.mode ??
+      (source.kind === "folder-batch" ? "folder-batch" : "single-trajectory");
+    const label =
+      options?.label?.trim() ||
+      (mode === "folder-batch"
+        ? `${source.label} · ${this.state.batchAggregationMode} (${this.state.spec.operation})`
+        : `${basenameOfPath(effectivePath || source.label)} · ${this.state.spec.operation}`);
+
+    this.commit({ ...this.state, savingRecipe: true, recipeStatusMessage: null });
+
+    try {
+      const adapter = this.getPersistenceAdapter(source);
+      const record: SavedAnalysisRecord = {
+        recordId: `recipe:${mode}:${Date.now()}`,
+        kind: "postprocess-recipe",
+        sourceId: source.id,
+        moduleId: POSTPROCESS_MODULE_ID,
+        label,
+        schemaVersion:
+          mode === "folder-batch"
+            ? "analysis.postprocess.folder_batch.v1"
+            : "analysis.postprocess.single.v1",
+        payload: {
+          kind: mode,
+          spec: { ...this.state.spec, roi_box: normalizeRoiBox(this.state.spec.roi_box) },
+          ...(mode === "folder-batch"
+            ? {
+                aggregationMode: this.state.batchAggregationMode,
+                sweepParamName: this.state.batchSweepParamName,
+                sweepParamUnit: this.state.batchSweepParamUnit,
+              }
+            : {}),
+        },
+        updatedAtIso: new Date().toISOString(),
+      };
+      const saved = await adapter.saveRecord(source, record);
+      const nextList = [
+        saved,
+        ...this.state.savedRecipes.filter((item) => item.recordId !== saved.recordId),
+      ];
+      this.commit({
+        ...this.state,
+        savingRecipe: false,
+        savedRecipes: nextList,
+        recipeStatusMessage: `Saved recipe "${saved.label}" (${adapter.scope}).`,
+      });
+      return saved;
+    } catch (error) {
+      this.commit({
+        ...this.state,
+        savingRecipe: false,
+        recipeStatusMessage: `Failed to save recipe: ${errorMessage(error)}`,
+      });
+      return null;
+    }
+  }
+
+  async loadSavedRecipes(
+    explicitSource?: AnalysisSource | null,
+    signal?: AbortSignal,
+  ): Promise<readonly SavedAnalysisRecord[]> {
+    const source = explicitSource ?? this.getContextStore().get().activeSource;
+    if (!source) {
+      this.commit({ ...this.state, savedRecipes: [] });
+      return [];
+    }
+    try {
+      const adapter = this.getPersistenceAdapter(source);
+      const all = await adapter.listRecords(source, signal);
+      const recipes = all.filter((r) => r.kind === "postprocess-recipe");
+      this.commit({ ...this.state, savedRecipes: recipes });
+      return recipes;
+    } catch {
+      return this.state.savedRecipes;
+    }
+  }
+
+  async deleteSavedRecipe(recordId: string): Promise<void> {
+    const source = this.getContextStore().get().activeSource;
+    if (!source) return;
+    try {
+      const adapter = this.getPersistenceAdapter(source);
+      await adapter.deleteRecord(source, recordId);
+      this.commit({
+        ...this.state,
+        savedRecipes: this.state.savedRecipes.filter((r) => r.recordId !== recordId),
+        recipeStatusMessage: "Removed saved recipe.",
+      });
+    } catch (error) {
+      this.commit({
+        ...this.state,
+        recipeStatusMessage: `Delete failed: ${errorMessage(error)}`,
+      });
+    }
+  }
+
+  applySavedRecipe(record: SavedAnalysisRecord): void {
+    const payload = record.payload as {
+      readonly spec?: Partial<TrajectoryPipelineSpec>;
+      readonly aggregationMode?: FolderBatchAggregationMode;
+      readonly sweepParamName?: string;
+      readonly sweepParamUnit?: string;
+    };
+    if (payload.spec) {
+      this.updateSpec(payload.spec);
+    }
+    if (payload.aggregationMode) {
+      this.setBatchAggregationMode(payload.aggregationMode);
+    }
+    if (payload.sweepParamName !== undefined || payload.sweepParamUnit !== undefined) {
+      this.updateBatchSweepParameter({
+        ...(payload.sweepParamName !== undefined ? { name: payload.sweepParamName } : {}),
+        ...(payload.sweepParamUnit !== undefined ? { unit: payload.sweepParamUnit } : {}),
+      });
+    }
+    this.commit({
+      ...this.state,
+      recipeStatusMessage: `Applied recipe "${record.label}".`,
+    });
+  }
+
+  setCopyStatusMessage(message: string | null): void {
+    this.commit({ ...this.state, copyStatusMessage: message });
+  }
+}
+
+export function createPostprocessWorkspaceController(
+  deps?: PostprocessWorkspaceDeps,
+  initialPatch?: Partial<PostprocessWorkspaceState>,
+): PostprocessWorkspaceController {
+  return new PostprocessWorkspaceController(deps, initialPatch);
+}
+
+export const postprocessWorkspaceController = new PostprocessWorkspaceController();
+
+export function usePostprocessWorkspaceSelector<T>(
+  selector: (state: PostprocessWorkspaceState) => T,
+  controller: PostprocessWorkspaceController = postprocessWorkspaceController,
+): T {
+  const selectedRef = useRef<{ selected: T } | null>(null);
+
+  const subscribe = useCallback(
+    (listener: () => void) => controller.subscribe(listener),
+    [controller],
+  );
+
+  const getSelectedSnapshot = useCallback(() => {
+    const selected = selector(controller.get());
+    const previous = selectedRef.current;
+    if (previous && Object.is(previous.selected, selected)) {
+      return previous.selected;
+    }
+    selectedRef.current = { selected };
+    return selected;
+  }, [controller, selector]);
+
+  return useSyncExternalStore(
+    subscribe,
+    getSelectedSnapshot,
+    getSelectedSnapshot,
+  );
+}

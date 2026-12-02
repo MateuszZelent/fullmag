@@ -3,7 +3,20 @@
 import { useState } from "react";
 
 import { useKernel } from "@/kernel/KernelContext";
+import {
+  buildSavedStudyStageResultFieldRef,
+  derivedDatasetRegistry,
+  hasStudyResultProjectsApi,
+  loadSavedStudyStageResultIntoCache,
+  OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+  openAnalyzeForSource,
+  SAVED_STUDY_MAGNETIZATION_QUANTITY,
+  savedStudyStageResultIdentityKey,
+  type ActiveResultFieldRef,
+  type OpenAnalyzeForSourceInput,
+} from "@/kernel/analysis";
 import type { StudyStageResult } from "@/kernel/api/apiTypes";
+import { createCommandContext } from "@/kernel/commands/commandContext";
 import {
   studyResultCacheKey, studyResultCompletionLabel, studyResultDomainLabel, studyResultPredecessorLabel,
 } from "@/kernel/api/studyResultPlayback";
@@ -14,7 +27,7 @@ import { useSavedResultsPlaybackSelection } from "@/kernel/saved-results/useSave
 import { Button } from "@/shared/ui/Button";
 
 export function StudyResultHistory({ runId, onPreviewRun }: { runId?: string; onPreviewRun: (runId: string) => void }) {
-  const { savedResultsPlayback } = useKernel();
+  const kernel = useKernel();
   const selection = useSavedResultsPlaybackSelection();
   const selected = selection?.studyResult;
   const sceneRevision = useSessionStatusSelector(({ data }) => data?.resources.scene_revision ?? null);
@@ -25,6 +38,55 @@ export function StudyResultHistory({ runId, onPreviewRun }: { runId?: string; on
   const results = useStudyStageResultsResource({ runId, cursor: cursors.at(-1), limit: 10, sceneRevision, enabled: true });
   const catalog = results.data?.scene_revision === sceneRevision ? results.data : null;
   const next = catalog?.next_cursor;
+
+  async function openResultInAnalyze(result: StudyStageResult): Promise<void> {
+    const stageLabel = result.authored_stage_id ?? result.source.step_id;
+    const stageResultKey = savedStudyStageResultIdentityKey(result);
+    let activeResultFieldRef: ActiveResultFieldRef =
+      buildSavedStudyStageResultFieldRef(result);
+    if (hasStudyResultProjectsApi(kernel.api)) {
+      try {
+        const loaded = await loadSavedStudyStageResultIntoCache(
+          kernel.api,
+          result,
+          { datasetRegistry: derivedDatasetRegistry },
+        );
+        activeResultFieldRef = loaded.fieldRef;
+      } catch {
+        // Fall through with studyStageResult fieldRef so Analyze 3D surfaces the load error.
+      }
+    }
+    const input: OpenAnalyzeForSourceInput = {
+      source: {
+        kind: "saved-run",
+        id: `saved-run:${result.source.run_id}:${stageResultKey}`,
+        runId: result.source.run_id,
+        projectId: result.project_id,
+        stageResultId: stageResultKey,
+        studyStageResult: structuredClone(result),
+        discretization: activeResultFieldRef.discretization === "fem" ? "fem" : "fdm",
+        label: `${stageLabel} · ${result.source.case_id} · ${result.source.run_id}`,
+      },
+      moduleId: "analysis.postprocess",
+      focus: { stageId: stageLabel },
+      viewSurface: "analyze-3d",
+      activeResultFieldRef,
+      availableSpatialQuantities: [SAVED_STUDY_MAGNETIZATION_QUANTITY],
+    };
+    if (kernel.commands?.get?.(OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID)) {
+      await kernel.commands.execute(
+        OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+        createCommandContext("explorer", kernel, { input }),
+      );
+    } else {
+      await openAnalyzeForSource(input, {
+        analysisContext: kernel.analysisContext,
+        layout: kernel.layout,
+      });
+    }
+    onPreviewRun(result.source.run_id);
+  }
+
   return (
     <details className="max-h-64 overflow-auto border-b border-fm-border px-2 py-1" open={selected ? true : undefined}>
       <summary className="cursor-pointer">Saved Study results</summary>
@@ -44,11 +106,8 @@ export function StudyResultHistory({ runId, onPreviewRun }: { runId?: string; on
               return (
                 <li key={key}>
                   <Button size="sm" variant={active ? "secondary" : "ghost"} aria-pressed={active}
-                    disabled={!savedResultsPlayback || !result.supports_magnetization_input}
-                    onClick={() => {
-                      savedResultsPlayback?.openStudyResult(result);
-                      onPreviewRun(result.source.run_id);
-                    }}>
+                    disabled={!result.supports_magnetization_input}
+                    onClick={() => void openResultInAnalyze(result)}>
                     {result.authored_stage_id ?? result.source.step_id} · {result.source.case_id} · {result.source.run_id}
                   </Button>
                   <span className="block px-2 text-xs">{studyResultCompletionLabel(result.completion)}</span>

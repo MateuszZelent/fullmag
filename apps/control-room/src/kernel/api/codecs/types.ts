@@ -14,6 +14,7 @@ export type DecodedFieldVectorScopeKind =
   | "full"
   | "layer"
   | "magnetic_only"
+  | "mechanical_domain"
   | "object"
   | "part"
   | "region"

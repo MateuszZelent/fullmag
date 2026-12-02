@@ -34,7 +34,11 @@ export function latestCompletedLiveChartStageId(
   if (!execution || execution.runtime_state !== "completed" || execution.completed_stage_indexes.length === 0) {
     return null;
   }
-  const latestIndex = Math.max(...execution.completed_stage_indexes);
+  let latestIndex = execution.completed_stage_indexes[0]!;
+  for (let i = 1; i < execution.completed_stage_indexes.length; i += 1) {
+    const candidate = execution.completed_stage_indexes[i]!;
+    if (candidate > latestIndex) latestIndex = candidate;
+  }
   const stage = execution.stages.find((candidate) => candidate.index === latestIndex);
   return stage?.status === "completed" && execution.stage_statuses[latestIndex] === "completed"
     ? stage.stage_id
@@ -103,7 +107,9 @@ export function mergeArchivedScalarPages({
           row.some((value) => !Number.isFinite(value)))) {
       return null;
     }
-    rows.push(...window.rows);
+    for (const row of window.rows) {
+      rows.push(row);
+    }
   }
   if (rows.length !== Math.min(totalRows, LIVE_CHART_ARCHIVE_WINDOW_SIZE)) return null;
   return {

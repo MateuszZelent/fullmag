@@ -1,33 +1,49 @@
 #!/usr/bin/env python3
 """Phase-2 Fullmag benchmark runner (FDM CPU, FEM GPU, FEM CPU, and 100 ps Parity).
 
-Runs inside the Docker DEV backend container, preserving prior CLI cross-check
-records and merging in-process FDM GPU ABI benchmark results from
-fdm_gpu_abi_results.json.
+Runs inside the Docker DEV backend container using isolated per-trial
+directories, strict provenance validation, genuine StageAutosave t=0 parsing
+(failing closed when absent), and validated in-process FDM GPU ABI merging.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
+import math
 import os
 import re
+import secrets
 import shutil
 import statistics
+import struct
 import subprocess
+import tempfile
 import time
+import zlib
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 
 SCRIPT_ROOT = Path(__file__).resolve().parent
+SCRIPT_PATH = Path(__file__).resolve()
 DEFAULT_BASE_DIR = Path(os.environ.get("FULLMAG_BENCH_BASE_DIR", "/state/runs/docker-all/mumax3-bench"))
-DEFAULT_TMP_ROOT = Path(os.environ.get("FULLMAG_BENCH_TMP_ROOT", "/build/mumax3-bench-tmp"))
 DEFAULT_FULLMAG_BIN = os.environ.get("FULLMAG_BIN", "/opt/fullmag/package/bin/fullmag-bin")
 
 DT_BENCH = 3.4e-14
+ABI_EXPECTED_SCHEMA = "fullmag.fdm_gpu_abi_benchmark.v2"
+ABI_EXPECTED_KERNEL_KIND = "newell_2d_exact_plus_asymptotic"
+
+FORBIDDEN_DIR_ROOTS = (
+    Path("/"),
+    Path("/build"),
+    Path("/state"),
+    Path("/opt/fullmag"),
+)
 
 BASE_ENV = {
     "FULLMAG_API_PORT": "0",
@@ -37,10 +53,20 @@ BASE_ENV = {
     "FULLMAG_ARTIFACT_FIELD_STORAGE": "zarr",
 }
 
+PARITY_CASES = [
+    ("parity_fdm_gpu_fp32", "fdm", True, 180.0),
+    ("parity_fdm_gpu_fp64", "fdm", True, 180.0),
+    ("parity_fdm_cpu_fp64", "fdm", False, 180.0),
+    ("parity_fem_gpu_fp64", "fem", True, 180.0),
+    ("parity_fem_cpu_fp64", "fem", False, 360.0),
+]
+
 
 @dataclass(frozen=True)
 class RunnerConfig:
     base_dir: Path
+    trial_id: str
+    trial_dir: Path
     scripts_dir: Path
     parity_scripts_dir: Path
     parity_out_dir: Path
@@ -50,6 +76,36 @@ class RunnerConfig:
     out_json: Path
     fullmag_bin: str
     commit: str
+    allow_resume: bool = False
+    reuse_parity: bool = False
+    merge_existing: bool = False
+
+
+def validate_managed_dir(path: Path, *, label: str) -> Path:
+    resolved = path.expanduser().resolve()
+    script_resolved = SCRIPT_ROOT.resolve()
+    for root in FORBIDDEN_DIR_ROOTS:
+        if resolved == root:
+            raise ValueError(f"{label} points to forbidden system root {resolved}")
+        if label == "tmp_root" and str(resolved).startswith("/build/"):
+            raise ValueError(f"{label} must not live under /build: {resolved}")
+    if resolved == script_resolved or resolved in script_resolved.parents:
+        raise ValueError(f"{label} points to source tree or ancestor: {resolved}")
+    return path
+
+
+def _sha256_file(path: Path | str) -> str:
+    p = Path(path)
+    if not p.is_file():
+        return "missing"
+    h = hashlib.sha256()
+    with p.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _detect_git_commit() -> str:
@@ -64,7 +120,98 @@ def _detect_git_commit() -> str:
         )
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip()
+    for env_key in ("FULLMAG_GIT_COMMIT", "FULLMAG_COMMIT"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
     return "unknown"
+
+
+def _detect_git_dirty() -> bool | None:
+    for probe in (SCRIPT_ROOT, Path("/opt/fullmag/source")):
+        if not probe.exists():
+            continue
+        res = subprocess.run(
+            ["git", "-C", str(probe), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            return bool(res.stdout.strip())
+    return None
+
+
+def _detect_shared_libs(fullmag_bin: str) -> dict[str, str]:
+    libs: dict[str, str] = {}
+    candidates = [
+        Path("/opt/fullmag/package/lib/libfullmag_fdm.so"),
+        Path("/opt/fullmag/package/lib/libfullmag_fem.so"),
+    ]
+    bin_path = Path(fullmag_bin)
+    if bin_path.is_file():
+        res = subprocess.run(["ldd", str(bin_path)], capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                if "libfullmag_" in line and "=>" in line:
+                    rhs = line.split("=>", 1)[1].strip().split()[0]
+                    if rhs.startswith("/"):
+                        candidates.append(Path(rhs))
+    seen: set[Path] = set()
+    for p in candidates:
+        rp = p.resolve() if p.exists() else p
+        if rp in seen:
+            continue
+        seen.add(rp)
+        if p.is_file():
+            libs[str(p)] = _sha256_file(p)
+    return libs
+
+
+def read_cpu_container_limit() -> dict[str, Any]:
+    cgroup_raw = None
+    vcpu_quota: float | None = None
+    cgroup_path = Path("/sys/fs/cgroup/cpu.max")
+    if cgroup_path.is_file():
+        cgroup_raw = cgroup_path.read_text(encoding="utf-8").strip()
+        parts = cgroup_raw.split()
+        if len(parts) == 2 and parts[0] != "max":
+            try:
+                quota = int(parts[0])
+                period = int(parts[1])
+                if period > 0:
+                    vcpu_quota = quota / period
+            except ValueError:
+                pass
+    fullmag_threads = os.environ.get("FULLMAG_CPU_THREADS")
+    omp_threads = os.environ.get("OMP_NUM_THREADS")
+    host_cpus = os.cpu_count()
+    parts_lbl: list[str] = []
+    if vcpu_quota is not None:
+        v_str = f"{vcpu_quota:.0f}" if abs(vcpu_quota - round(vcpu_quota)) < 1e-6 else f"{vcpu_quota:.2f}"
+        parts_lbl.append(f"{v_str} vCPU (cgroup)")
+    if fullmag_threads or omp_threads:
+        parts_lbl.append(f"FULLMAG_CPU_THREADS={fullmag_threads or '?'}, OMP_NUM_THREADS={omp_threads or '?'}")
+    return {
+        "cgroup_cpu_max": cgroup_raw,
+        "vcpu_quota": vcpu_quota,
+        "host_cpu_count": host_cpus,
+        "fullmag_cpu_threads": int(fullmag_threads) if fullmag_threads and fullmag_threads.isdigit() else fullmag_threads,
+        "omp_num_threads": int(omp_threads) if omp_threads and omp_threads.isdigit() else omp_threads,
+        "label": "; ".join(parts_lbl) if parts_lbl else f"host={host_cpus} CPUs",
+    }
+
+
+def _collect_script_hashes(scripts_dir: Path, parity_scripts_dir: Path) -> dict[str, str]:
+    out: dict[str, str] = {"run_fullmag_suite.py": _sha256_file(SCRIPT_PATH)}
+    for p in (scripts_dir / "bench_fdm_case.py", scripts_dir / "bench_fem_case.py"):
+        if p.is_file():
+            out[p.name] = _sha256_file(p)
+    for name, _, _, _ in PARITY_CASES:
+        p = parity_scripts_dir / f"{name}.py"
+        if p.is_file():
+            out[f"parity/{p.name}"] = _sha256_file(p)
+    return out
 
 
 def check_gpu0_idle() -> dict[str, Any]:
@@ -183,13 +330,24 @@ def run_one(
     script_path: Path,
     backend: str,
     env_overrides: dict[str, str],
-    out_dir: Path,
+    out_dir: Path | None,
     keep_out: bool,
     timeout_s: float = 180.0,
 ) -> dict[str, Any]:
-    if out_dir.exists():
-        shutil.rmtree(out_dir, ignore_errors=True)
-    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    validate_managed_dir(cfg.tmp_root, label="tmp_root")
+    cfg.tmp_root.mkdir(parents=True, exist_ok=True)
+    if keep_out:
+        if out_dir is None:
+            raise ValueError("out_dir must be provided when keep_out=True")
+        validate_managed_dir(out_dir, label="out_dir")
+        if out_dir.exists():
+            raise FileExistsError(f"Refusing to overwrite or remove pre-existing output directory: {out_dir}")
+        out_dir.parent.mkdir(parents=True, exist_ok=True)
+        run_context_cm = None
+        actual_out_dir = out_dir
+    else:
+        run_context_cm = tempfile.TemporaryDirectory(prefix=f"{case_id}_", dir=cfg.tmp_root)
+        actual_out_dir = Path(run_context_cm.name) / "run_out"
 
     env = dict(os.environ)
     env.update(BASE_ENV)
@@ -203,72 +361,73 @@ def run_one(
         "--headless",
         "--json",
         "--output-dir",
-        str(out_dir),
+        str(actual_out_dir),
     ]
-    t0 = time.perf_counter()
-    timed_out = False
     try:
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s)
-        rc = proc.returncode
-        stdout = proc.stdout
-        stderr = proc.stderr
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        rc = -9
-        stdout = (
-            exc.stdout.decode("utf-8", errors="replace")
-            if isinstance(exc.stdout, bytes)
-            else (exc.stdout or "")
-        )
-        stderr = (
-            exc.stderr.decode("utf-8", errors="replace")
-            if isinstance(exc.stderr, bytes)
-            else (exc.stderr or "")
-        )
-    wall_s = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        timed_out = False
+        try:
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s)
+            rc = proc.returncode
+            stdout = proc.stdout
+            stderr = proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            rc = -9
+            stdout = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes)
+                else (exc.stdout or "")
+            )
+            stderr = (
+                exc.stderr.decode("utf-8", errors="replace")
+                if isinstance(exc.stderr, bytes)
+                else (exc.stderr or "")
+            )
+        wall_s = time.perf_counter() - t0
 
-    telemetry_case_dir = cfg.telemetry_dir / case_id
-    telemetry_case_dir.mkdir(parents=True, exist_ok=True)
-    artifacts = out_dir / "artifacts"
-    meta_path = artifacts / "metadata.json"
-    steps_path = artifacts / "solver_steps.csv"
+        telemetry_case_dir = cfg.telemetry_dir / case_id
+        telemetry_case_dir.mkdir(parents=True, exist_ok=True)
+        artifacts = actual_out_dir / "artifacts"
+        meta_path = artifacts / "metadata.json"
+        steps_path = artifacts / "solver_steps.csv"
 
-    metadata: dict[str, Any] = {}
-    if meta_path.is_file():
-        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
-        slim_meta = {
-            "execution_provenance": metadata.get("execution_provenance"),
-            "runtime_threading": metadata.get("runtime_threading"),
-            "mesh": (
-                {
-                    k: v
-                    for k, v in (metadata.get("mesh") or {}).items()
-                    if k in ("node_count", "element_count", "boundary_face_count", "mesh_build_report")
-                }
-                if metadata.get("mesh")
-                else None
-            ),
-            "status": metadata.get("status"),
-        }
-        (telemetry_case_dir / "metadata_summary.json").write_text(
-            json.dumps(slim_meta, indent=2), encoding="utf-8"
+        metadata: dict[str, Any] = {}
+        if meta_path.is_file():
+            metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+            slim_meta = {
+                "execution_provenance": metadata.get("execution_provenance"),
+                "runtime_threading": metadata.get("runtime_threading"),
+                "mesh": (
+                    {
+                        k: v
+                        for k, v in (metadata.get("mesh") or {}).items()
+                        if k in ("node_count", "element_count", "boundary_face_count", "mesh_build_report")
+                    }
+                    if metadata.get("mesh")
+                    else None
+                ),
+                "status": metadata.get("status"),
+            }
+            (telemetry_case_dir / "metadata_summary.json").write_text(
+                json.dumps(slim_meta, indent=2), encoding="utf-8"
+            )
+        if steps_path.is_file():
+            shutil.copy2(steps_path, telemetry_case_dir / "solver_steps.csv")
+        (telemetry_case_dir / "stdout_tail.txt").write_text(
+            "\n".join(stdout.splitlines()[-80:]), encoding="utf-8"
         )
-    if steps_path.is_file():
-        shutil.copy2(steps_path, telemetry_case_dir / "solver_steps.csv")
-    (telemetry_case_dir / "stdout_tail.txt").write_text(
-        "\n".join(stdout.splitlines()[-80:]), encoding="utf-8"
-    )
-    if stderr:
-        (telemetry_case_dir / "stderr_tail.txt").write_text(
-            "\n".join(stderr.splitlines()[-40:]), encoding="utf-8"
-        )
+        if stderr:
+            (telemetry_case_dir / "stderr_tail.txt").write_text(
+                "\n".join(stderr.splitlines()[-40:]), encoding="utf-8"
+            )
 
-    dt_expected = float(env_overrides.get("BENCH_DT", DT_BENCH))
-    steps_summary = parse_solver_steps(steps_path, dt_expected) if steps_path.is_file() else {}
-    json_tail = parse_json_tail(stdout)
-
-    if not keep_out and out_dir.exists():
-        shutil.rmtree(out_dir, ignore_errors=True)
+        dt_expected = float(env_overrides.get("BENCH_DT", DT_BENCH))
+        steps_summary = parse_solver_steps(steps_path, dt_expected) if steps_path.is_file() else {}
+        json_tail = parse_json_tail(stdout)
+    finally:
+        if run_context_cm is not None:
+            run_context_cm.cleanup()
 
     return {
         "case_id": case_id,
@@ -316,7 +475,7 @@ def run_fdm_cpu_sweep(cfg: RunnerConfig, payload: dict[str, Any]) -> list[dict[s
                 "BENCH_STEPS": str(steps),
                 "BENCH_DT": str(DT_BENCH),
             },
-            out_dir=cfg.tmp_root / f"fdm_cpu_fp64_n{n}",
+            out_dir=None,
             keep_out=False,
             timeout_s=180.0,
         )
@@ -529,7 +688,7 @@ def run_fem_sweep(cfg: RunnerConfig, device: str, payload: dict[str, Any]) -> li
             script_path=script,
             backend="fem",
             env_overrides=env,
-            out_dir=cfg.tmp_root / f"{lane_key}_L{l_nm}",
+            out_dir=None,
             keep_out=False,
             timeout_s=180.0,
         )
@@ -549,6 +708,10 @@ def run_fem_sweep(cfg: RunnerConfig, device: str, payload: dict[str, Any]) -> li
 
         ss = rec["steps_summary"]
         info = extract_fem_info(rec)
+        if device == "gpu" and (info["fallback_occurred"] or (info["fallback_count"] or 0) > 0):
+            raise RuntimeError(
+                f"GPU lane {lane_key} L={l_nm}nm reported CPU fallback: {info}"
+            )
         med_ns = ss.get("median_wall_ns")
         if not med_ns or not info["n_mag_nodes"] or not info["n_total_nodes"]:
             reason = (
@@ -602,25 +765,223 @@ def run_fem_sweep(cfg: RunnerConfig, device: str, payload: dict[str, Any]) -> li
     return records
 
 
-def run_parity_suite(cfg: RunnerConfig, payload: dict[str, Any]) -> dict[str, Any]:
-    cases = [
-        ("parity_fdm_gpu_fp32", "fdm", True, 180.0),
-        ("parity_fdm_gpu_fp64", "fdm", True, 180.0),
-        ("parity_fdm_cpu_fp64", "fdm", False, 180.0),
-        ("parity_fem_gpu_fp64", "fem", True, 180.0),
-        ("parity_fem_cpu_fp64", "fem", False, 360.0),
+_PARITY_COL_ALIASES: dict[str, str] = {
+    "step": "step",
+    "t": "time",
+    "time": "time",
+    "mx": "mx",
+    "my": "my",
+    "mz": "mz",
+    "e_ex": "E_ex",
+    "e_demag": "E_demag",
+    "e_ext": "E_ext",
+    "e_drive": "E_drive",
+    "e_ani": "E_ani",
+    "e_dmi": "E_dmi",
+    "e_total": "E_total",
+}
+
+
+def parse_parity_table_txt(path: Path) -> list[dict[str, float]]:
+    """Parse StageAutosave TXT output into standardized parity row dicts."""
+    rows: list[dict[str, float]] = []
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        if not reader.fieldnames:
+            return rows
+        for raw in reader:
+            item: dict[str, float] = {}
+            for col, val in raw.items():
+                if col is None or val is None or val == "":
+                    continue
+                norm = col.split("[")[0].split(" (")[0].lstrip("# ").strip()
+                mapped = _PARITY_COL_ALIASES.get(norm) or _PARITY_COL_ALIASES.get(norm.lower())
+                if mapped is None:
+                    continue
+                item[mapped] = float(val)
+            if "coordinate" in raw and "time" not in item and raw.get("clock_kind") == "physical_time":
+                item["time"] = float(raw["coordinate"])
+            if "time" in item:
+                rows.append(item)
+    return rows
+
+
+def parse_parity_table_zarr(table_dir: Path) -> list[dict[str, float]]:
+    """Parse uncompressed or zlib StageAutosave Zarr v2 float64 table into parity row dicts."""
+    zarray = json.loads((table_dir / ".zarray").read_text(encoding="utf-8"))
+    zattrs = json.loads((table_dir / ".zattrs").read_text(encoding="utf-8"))
+    shape = list(zarray.get("shape") or [])
+    chunks = list(zarray.get("chunks") or [])
+    dtype = str(zarray.get("dtype", "<f8"))
+    if len(shape) != 2 or len(chunks) != 2:
+        raise ValueError(f"Unsupported Zarr table shape/chunks in {table_dir}: {shape!r} / {chunks!r}")
+    n_rows, n_cols = int(shape[0]), int(shape[1])
+    chunk_rows, chunk_cols = int(chunks[0]), int(chunks[1])
+    if chunk_cols < n_cols:
+        raise ValueError(f"Unsupported split-column Zarr table chunks {chunks!r} for shape {shape!r}")
+    if dtype not in {"<f8", ">f8"}:
+        raise ValueError(f"Unsupported Zarr table dtype {dtype!r} in {table_dir}")
+    endian = "<" if dtype.startswith("<") else ">"
+    sep = str(zarray.get("dimension_separator", "."))
+    compressor = zarray.get("compressor")
+    quantities = [str(q) for q in (zattrs.get("quantities") or [])]
+    if len(quantities) != n_cols:
+        raise ValueError(f"Zarr quantities length {len(quantities)} != {n_cols} in {table_dir}")
+
+    mapped_cols = [
+        _PARITY_COL_ALIASES.get(q) or _PARITY_COL_ALIASES.get(q.lower())
+        for q in quantities
     ]
+    rows: list[dict[str, float]] = []
+    n_row_chunks = math.ceil(n_rows / chunk_rows) if n_rows > 0 and chunk_rows > 0 else 0
+    for c_idx in range(n_row_chunks):
+        cpath = table_dir / f"{c_idx}{sep}0"
+        if not cpath.is_file():
+            continue
+        raw = cpath.read_bytes()
+        if compressor is not None:
+            comp_id = compressor.get("id") if isinstance(compressor, dict) else None
+            if comp_id != "zlib":
+                raise ValueError(f"Unsupported Zarr table compressor {compressor!r} in {table_dir}")
+            raw = zlib.decompress(raw)
+        if len(raw) % (8 * chunk_cols) != 0:
+            raise ValueError(f"Corrupt Zarr table chunk byte size {len(raw)} in {cpath}")
+        avail_rows = len(raw) // (8 * chunk_cols)
+        take_rows = min(avail_rows, n_rows - len(rows))
+        unpack_fmt = f"{endian}{n_cols}d"
+        row_stride = chunk_cols * 8
+        row_bytes = n_cols * 8
+        for r_idx in range(take_rows):
+            base = r_idx * row_stride
+            vals = struct.unpack(unpack_fmt, raw[base : base + row_bytes])
+            item = {col: float(val) for col, val in zip(mapped_cols, vals) if col is not None}
+            if "time" in item:
+                rows.append(item)
+    return rows
+
+
+def load_aligned_parity_series(
+    *,
+    name: str,
+    zarr_dir: Path,
+) -> dict[str, Any]:
+    """Load parity rows with genuine measured t=0 when present, or fail-closed t0_available=False."""
+    parity_zarr_stages = zarr_dir / "artifacts" / "parity_table.zarr" / "stages"
+    parity_txt = zarr_dir / "artifacts" / "parity_table.txt"
+    scalars_csv = zarr_dir / "artifacts" / "scalars.csv"
+
+    rows: list[dict[str, float]] = []
+    source = "scalars.csv"
+    if parity_zarr_stages.is_dir():
+        for stage_dir in sorted(p for p in parity_zarr_stages.iterdir() if p.is_dir()):
+            table_dir = stage_dir / "table"
+            if (table_dir / ".zarray").is_file() and (table_dir / ".zattrs").is_file():
+                z_rows = parse_parity_table_zarr(table_dir)
+                if z_rows:
+                    rows = z_rows
+                    source = "parity_table.zarr"
+                    break
+
+    if not rows and parity_txt.is_file():
+        txt_rows = parse_parity_table_txt(parity_txt)
+        if txt_rows:
+            rows = txt_rows
+            source = "parity_table.txt"
+
+    if not rows and scalars_csv.is_file():
+        with scalars_csv.open(newline="", encoding="utf-8") as handle:
+            for r in csv.DictReader(handle):
+                rows.append({k: float(v) for k, v in r.items()})
+
+    if not rows:
+        raise RuntimeError(f"{name}: neither parity_table.zarr, parity_table.txt, nor scalars.csv produced rows in {zarr_dir}")
+
+    t0_candidate = min(rows, key=lambda r: abs(r["time"] - 0.0))
+    t0_available = abs(t0_candidate["time"] - 0.0) <= 5e-15
+
+    aligned: list[dict[str, float]] = []
+    start_ps = 0 if t0_available else 1
+    for t_ps in range(start_ps, 101):
+        t_target = t_ps * 1e-12
+        best = min(rows, key=lambda r: abs(r["time"] - t_target))
+        if abs(best["time"] - t_target) > 5e-15:
+            raise RuntimeError(f"{name}: missing measured timestamp near {t_ps} ps (closest {best['time']})")
+        aligned.append(best)
+
+    earliest = min(rows, key=lambda r: r["time"])
+    return {
+        "source": source,
+        "raw_rows": rows,
+        "aligned_rows": aligned,
+        "t0_available": t0_available,
+        "initial_E_demag_J": float(t0_candidate["E_demag"]) if t0_available else None,
+        "earliest_measured_sample": {
+            "step": earliest.get("step"),
+            "time_s": float(earliest["time"]),
+            "E_demag_J": float(earliest["E_demag"]),
+            "E_total_J": float(earliest["E_total"]),
+        },
+    }
+
+
+def _check_parity_reuse(
+    *,
+    zarr_dir: Path,
+    script: Path,
+    fullmag_bin: str,
+    shared_libs: dict[str, str],
+    commit: str,
+) -> bool:
+    prov_path = zarr_dir / "parity_provenance.json"
+    meta_json = zarr_dir / "artifacts" / "metadata.json"
+    steps_csv = zarr_dir / "artifacts" / "solver_steps.csv"
+    if not (prov_path.is_file() and meta_json.is_file() and steps_csv.is_file()):
+        return False
+    saved = json.loads(prov_path.read_text(encoding="utf-8"))
+    if saved.get("script_sha256") != _sha256_file(script):
+        return False
+    if saved.get("fullmag_bin_sha256") != _sha256_file(fullmag_bin):
+        return False
+    if saved.get("shared_libs_sha256") != shared_libs:
+        return False
+    if saved.get("git_commit") != commit:
+        return False
+    if saved.get("status") != "ok" or saved.get("fallback_occurred") is not False:
+        return False
+    if int(saved.get("solver_step_rows") or 0) < 1000:
+        return False
+    if abs(float(saved.get("endpoint_time_s") or 0.0) - 100e-12) > 5e-15:
+        return False
+    return True
+
+
+def run_parity_suite(
+    cfg: RunnerConfig,
+    payload: dict[str, Any],
+    *,
+    shared_libs: dict[str, str],
+) -> dict[str, Any]:
     parity_res: dict[str, Any] = {}
-    for name, backend, is_gpu, timeout_s in cases:
+    fullmag_bin_sha = _sha256_file(cfg.fullmag_bin)
+
+    for name, backend, is_gpu, timeout_s in PARITY_CASES:
         script = cfg.parity_scripts_dir / f"{name}.py"
         zarr_dir = cfg.parity_out_dir / f"{name}.zarr"
-        scalars_csv = zarr_dir / "artifacts" / "scalars.csv"
         meta_json = zarr_dir / "artifacts" / "metadata.json"
-        if scalars_csv.is_file() and meta_json.is_file():
-            print(f"\n>>> [parity] {name}: already completed at {zarr_dir}, reusing", flush=True)
+
+        reused = False
+        if cfg.reuse_parity and _check_parity_reuse(
+            zarr_dir=zarr_dir,
+            script=script,
+            fullmag_bin=cfg.fullmag_bin,
+            shared_libs=shared_libs,
+            commit=cfg.commit,
+        ):
+            print(f"\n>>> [parity] {name}: verified provenance match at {zarr_dir}, reusing", flush=True)
             wall_s = None
             rc = 0
             err = ""
+            reused = True
         else:
             print(f"\n>>> [parity] Running {name} (100 ps, fix_dt=1e-13s, timeout={timeout_s}s)...", flush=True)
             env = {"CUDA_VISIBLE_DEVICES": "0"} if is_gpu else {}
@@ -638,49 +999,46 @@ def run_parity_suite(cfg: RunnerConfig, payload: dict[str, Any]) -> dict[str, An
             rc = rec["returncode"]
             err = (rec["stderr_excerpt"] or rec["stdout_excerpt"])[-400:] if rc != 0 else ""
 
-        if rc != 0 or not scalars_csv.is_file():
+        if rc != 0 or not meta_json.is_file():
             parity_res[name] = {"status": "failed", "returncode": rc, "wall_s": wall_s, "reason": err}
             payload["parity_128nm"] = parity_res
             save_results(cfg, payload)
             print(f"  FAILED [parity] {name}: rc={rc} {err}", flush=True)
             continue
 
-        rows = []
-        with scalars_csv.open(newline="", encoding="utf-8") as handle:
-            for r in csv.DictReader(handle):
-                rows.append({k: float(v) for k, v in r.items()})
-        aligned = []
-        for t_ps in range(101):
-            t_target = t_ps * 1e-12
-            best = min(rows, key=lambda r: abs(r["time"] - t_target))
-            if abs(best["time"] - t_target) > 5e-15:
-                if (
-                    t_ps == 0
-                    and backend == "fem"
-                    and rows
-                    and int(round(rows[0]["step"])) == 1
-                    and abs(rows[0]["time"] - 1e-13) < 1e-15
-                ):
-                    aligned.append({
-                        "step": 0.0,
-                        "time": 0.0,
-                        "solver_dt": rows[0].get("solver_dt", 1e-13),
-                        "mx": 1.0,
-                        "my": 0.0,
-                        "mz": 0.0,
-                        "E_ex": 0.0,
-                        "E_demag": rows[0]["E_demag"],
-                        "E_ext": 0.0,
-                        "E_total": rows[0]["E_total"],
-                        "synthesized_t0": True,
-                    })
-                    continue
-                raise RuntimeError(f"{name}: missing timestamp near {t_ps} ps (closest {best['time']})")
-            aligned.append(best)
-
+        loaded = load_aligned_parity_series(name=name, zarr_dir=zarr_dir)
+        aligned = loaded["aligned_rows"]
+        raw_rows = loaded["raw_rows"]
         steps_summary = parse_solver_steps(zarr_dir / "artifacts" / "solver_steps.csv", 1e-13)
         meta = json.loads(meta_json.read_text(encoding="utf-8"))
         prov = meta.get("execution_provenance", {})
+
+        fallback_occurred = bool((prov.get("execution_resolution") or {}).get("fallback_occurred", False))
+        if is_gpu and fallback_occurred:
+            raise RuntimeError(f"Parity GPU run {name} unexpectedly fell back to CPU")
+
+        if not reused:
+            (zarr_dir / "parity_provenance.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "fullmag.parity_run_provenance.v1",
+                        "case": name,
+                        "status": "ok",
+                        "script_sha256": _sha256_file(script),
+                        "fullmag_bin_sha256": fullmag_bin_sha,
+                        "shared_libs_sha256": shared_libs,
+                        "git_commit": cfg.commit,
+                        "fallback_occurred": fallback_occurred,
+                        "solver_step_rows": int(steps_summary.get("rows") or 0),
+                        "endpoint_time_s": float(aligned[-1]["time"]),
+                        "t0_available": loaded["t0_available"],
+                        "table_source": loaded["source"],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
         fem_nodes = None
         if backend == "fem":
             fem_demag_backend, _ = _resolve_fem_demag_backend(prov)
@@ -694,8 +1052,13 @@ def run_parity_suite(cfg: RunnerConfig, payload: dict[str, Any]) -> dict[str, An
         parity_res[name] = {
             "status": "ok",
             "wall_s": wall_s,
-            "raw_row_count": len(rows),
+            "reused": reused,
+            "table_source": loaded["source"],
+            "raw_row_count": len(raw_rows),
             "aligned_row_count": len(aligned),
+            "t0_available": loaded["t0_available"],
+            "initial_E_demag_J": loaded["initial_E_demag_J"],
+            "earliest_measured_sample": loaded["earliest_measured_sample"],
             "zarr_dir": str(zarr_dir),
             "execution_engine": prov.get("execution_engine"),
             "device_name": prov.get("device_name"),
@@ -709,15 +1072,74 @@ def run_parity_suite(cfg: RunnerConfig, payload: dict[str, Any]) -> dict[str, An
         save_results(cfg, payload)
         f = aligned[-1]
         print(
-            f"  => [parity] {name}: m(100ps)=({f['mx']:.6f}, {f['my']:.6f}, {f['mz']:.6f}) "
-            f"E_tot={f['E_total']:.6e} J (rows={len(rows)}, wall={wall_s})",
+            f"  => [parity] {name} ({loaded['source']}, t0={loaded['t0_available']}): "
+            f"m(100ps)=({f['mx']:.6f}, {f['my']:.6f}, {f['mz']:.6f}) "
+            f"E_tot={f['E_total']:.6e} J (rows={len(raw_rows)}, wall={wall_s})",
             flush=True,
         )
     return parity_res
 
 
+def validate_abi_results(
+    abi_data: dict[str, Any],
+    *,
+    expected_commit: str | None = None,
+    expected_lib_sha256: str | None = None,
+) -> None:
+    if abi_data.get("schema") != ABI_EXPECTED_SCHEMA:
+        raise ValueError(
+            f"ABI JSON schema {abi_data.get('schema')!r} != expected {ABI_EXPECTED_SCHEMA!r}"
+        )
+    if abi_data.get("demag_kernel_kind") != ABI_EXPECTED_KERNEL_KIND:
+        raise ValueError(
+            f"ABI demag_kernel_kind {abi_data.get('demag_kernel_kind')!r} != expected {ABI_EXPECTED_KERNEL_KIND!r}"
+        )
+    self_check = abi_data.get("self_check") or {}
+    if self_check.get("passed") is not True:
+        raise ValueError("ABI JSON self_check.passed must be True")
+
+    prov = abi_data.get("provenance") or {}
+    if expected_commit and expected_commit != "unknown" and prov.get("git_commit") not in (None, expected_commit):
+        raise ValueError(f"ABI provenance commit mismatch: {prov.get('git_commit')!r} != {expected_commit!r}")
+    if expected_lib_sha256 and expected_lib_sha256 != "missing" and prov.get("lib_sha256") != expected_lib_sha256:
+        raise ValueError("ABI provenance lib_sha256 mismatch")
+
+    for lane in ("fdm_gpu_fp32", "fdm_gpu_fp64"):
+        rows = abi_data.get(lane) or []
+        for r in rows:
+            if r.get("status") != "ok":
+                continue
+            n = int(r["n"])
+            expected_warmup = 20 if n <= 512 else 4
+            if r.get("warmup_steps") != expected_warmup:
+                raise ValueError(f"{lane} n={n} warmup_steps={r.get('warmup_steps')} != {expected_warmup}")
+            if r.get("demag_kernel_kind") != ABI_EXPECTED_KERNEL_KIND:
+                raise ValueError(f"{lane} n={n} missing Newell demag_kernel_kind")
+            tel = r.get("telemetry") or {}
+            exp_steps = int(tel.get("expected_step_count") or 0)
+            if exp_steps <= 0 or tel.get("observed_step_count") != exp_steps:
+                raise ValueError(f"{lane} n={n} invalid observed_step_count telemetry")
+            if tel.get("direct_fused_field_rhs_launch_count") != 2 * exp_steps:
+                raise ValueError(f"{lane} n={n} direct_fused_field_rhs_launch_count mismatch")
+            if tel.get("step_fft_plan_creation_count") != 0 or tel.get("step_device_allocation_count") != 0:
+                raise ValueError(f"{lane} n={n} unexpected FFT plan or allocation during steps")
+            if tel.get("last_hot_loop_d2h_bytes") != 0 or tel.get("last_hot_loop_host_sync_count") != 0:
+                raise ValueError(f"{lane} n={n} unexpected hot-loop D2H or host sync")
+
+
+def _default_trial_id() -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{stamp}-p{os.getpid()}-{secrets.token_hex(3)}"
+
+
 def build_config(args: argparse.Namespace) -> RunnerConfig:
-    base_dir = Path(args.base_dir)
+    base_dir = validate_managed_dir(Path(args.base_dir), label="base_dir")
+    trial_id = args.trial_id or _default_trial_id()
+    trial_dir = validate_managed_dir(
+        Path(args.trial_dir) if args.trial_dir is not None else (base_dir / "trials" / trial_id),
+        label="trial_dir",
+    )
+
     if args.scripts_dir is not None:
         scripts_dir = Path(args.scripts_dir)
     elif (SCRIPT_ROOT / "bench_fdm_case.py").is_file():
@@ -732,88 +1154,183 @@ def build_config(args: argparse.Namespace) -> RunnerConfig:
     else:
         parity_scripts_dir = base_dir / "parity"
 
-    if args.parity_out_dir is not None:
-        parity_out_dir = Path(args.parity_out_dir)
-    else:
-        parity_out_dir = base_dir / "parity"
-
-    telemetry_dir = Path(args.telemetry_dir) if args.telemetry_dir is not None else base_dir / "telemetry"
-    abi_json = Path(args.abi_json) if args.abi_json is not None else base_dir / "fdm_gpu_abi_results.json"
-    out_json = Path(args.out_json) if args.out_json is not None else base_dir / "fullmag_results.json"
+    parity_out_dir = validate_managed_dir(
+        Path(args.parity_out_dir) if args.parity_out_dir is not None else (trial_dir / "parity"),
+        label="parity_out_dir",
+    )
+    telemetry_dir = validate_managed_dir(
+        Path(args.telemetry_dir) if args.telemetry_dir is not None else (trial_dir / "telemetry"),
+        label="telemetry_dir",
+    )
+    tmp_root = validate_managed_dir(
+        Path(args.tmp_root) if args.tmp_root is not None else (trial_dir / "tmp"),
+        label="tmp_root",
+    )
+    abi_json = Path(args.abi_json) if args.abi_json is not None else (base_dir / "fdm_gpu_abi_results.json")
+    out_json = Path(args.out_json) if args.out_json is not None else (trial_dir / "fullmag_results.json")
     commit = args.commit if args.commit else _detect_git_commit()
 
     return RunnerConfig(
         base_dir=base_dir,
+        trial_id=trial_id,
+        trial_dir=trial_dir,
         scripts_dir=scripts_dir,
         parity_scripts_dir=parity_scripts_dir,
         parity_out_dir=parity_out_dir,
         telemetry_dir=telemetry_dir,
-        tmp_root=Path(args.tmp_root),
+        tmp_root=tmp_root,
         abi_json=abi_json,
         out_json=out_json,
         fullmag_bin=args.fullmag_bin,
         commit=commit,
+        allow_resume=bool(args.allow_resume),
+        reuse_parity=bool(args.reuse_parity),
+        merge_existing=bool(args.merge_existing),
     )
+
+
+def build_initial_payload(
+    cfg: RunnerConfig,
+    *,
+    phases: set[str],
+    gpu0: dict[str, Any],
+    existing: dict[str, Any],
+    shared_libs: dict[str, str],
+    fullmag_bin_sha: str,
+    cpu_limit: dict[str, Any],
+    abi_data: dict[str, Any] | None,
+) -> dict[str, Any]:
+    provenance = {
+        "trial_id": cfg.trial_id,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "git_commit": cfg.commit,
+        "git_dirty": _detect_git_dirty(),
+        "fullmag_bin": cfg.fullmag_bin,
+        "fullmag_bin_sha256": fullmag_bin_sha,
+        "shared_libs_sha256": shared_libs,
+        "script_sha256": _collect_script_hashes(cfg.scripts_dir, cfg.parity_scripts_dir),
+        "cpu_container_limit": cpu_limit,
+        "parameters": {
+            "ms_a_per_m": 800_000.0,
+            "aex_j_per_m": 13.0e-12,
+            "alpha": 0.01,
+            "cell_m": [4.0e-9, 4.0e-9, 4.0e-9],
+            "dt_bench_s": DT_BENCH,
+            "dt_parity_s": 1.0e-13,
+        },
+    }
+
+    payload: dict[str, Any] = {
+        "schema": "fullmag.mumax3-benchmark-suite.v3",
+        "trial_id": cfg.trial_id,
+        "commit": cfg.commit,
+        "cargo_profile": "backend-dev",
+        "container": os.environ.get("HOSTNAME"),
+        "cpu_threads": os.environ.get("FULLMAG_CPU_THREADS"),
+        "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
+        "cpu_container_limit": cpu_limit,
+        "dt_bench_s": DT_BENCH,
+        "gpu0_initial": gpu0,
+        "provenance": provenance,
+    }
+
+    if existing and cfg.merge_existing:
+        ex_prov = existing.get("provenance") or {}
+        if existing.get("commit") != cfg.commit:
+            raise ValueError(f"--merge-existing commit mismatch: {existing.get('commit')!r} != {cfg.commit!r}")
+        if ex_prov.get("fullmag_bin_sha256") != fullmag_bin_sha:
+            raise ValueError("--merge-existing fullmag_bin_sha256 mismatch")
+
+        if "fdm_gpu_fp32_cli_crosscheck" in existing:
+            cli_rows = existing["fdm_gpu_fp32_cli_crosscheck"]
+            for r in cli_rows:
+                if r.get("method") != "step_count_differencing":
+                    raise ValueError(
+                        f"Refusing to preserve non-CLI row in fdm_gpu_fp32_cli_crosscheck: {r.get('method')!r}"
+                    )
+            payload["fdm_gpu_fp32_cli_crosscheck"] = cli_rows
+
+        for key, phase_name in [
+            ("fdm_cpu_fp64", "cpu"),
+            ("fem_gpu_fp64", "fem"),
+            ("fem_cpu_fp64", "fem"),
+            ("parity_128nm", "parity"),
+        ]:
+            if phase_name not in phases and key in existing:
+                payload[key] = existing[key]
+
+    if abi_data is not None:
+        fdm_lib_sha = next(
+            (sha for p, sha in shared_libs.items() if Path(p).name == "libfullmag_fdm.so"),
+            None,
+        )
+        validate_abi_results(
+            abi_data,
+            expected_commit=cfg.commit,
+            expected_lib_sha256=fdm_lib_sha,
+        )
+        payload["fdm_gpu_fp32"] = abi_data.get("fdm_gpu_fp32", [])
+        payload["fdm_gpu_fp64"] = abi_data.get("fdm_gpu_fp64", [])
+        payload["fdm_gpu_abi_provenance"] = abi_data.get("provenance")
+        payload["fdm_gpu_abi_self_check"] = abi_data.get("self_check")
+
+    return payload
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--only", default="cpu,fem,parity", help="Comma-separated phases: cpu,fem,parity")
     parser.add_argument("--base-dir", default=str(DEFAULT_BASE_DIR))
+    parser.add_argument("--trial-id", default=None)
+    parser.add_argument("--trial-dir", default=None)
     parser.add_argument("--scripts-dir", default=None)
     parser.add_argument("--parity-dir", default=None)
     parser.add_argument("--parity-out-dir", default=None)
     parser.add_argument("--telemetry-dir", default=None)
-    parser.add_argument("--tmp-root", default=str(DEFAULT_TMP_ROOT))
+    parser.add_argument("--tmp-root", default=None)
     parser.add_argument("--fullmag-bin", default=DEFAULT_FULLMAG_BIN)
     parser.add_argument("--abi-json", default=None)
     parser.add_argument("--out-json", default=None)
     parser.add_argument("--commit", default=None)
+    parser.add_argument("--allow-resume", action="store_true")
+    parser.add_argument("--reuse-parity", action="store_true")
+    parser.add_argument("--merge-existing", action="store_true")
     args = parser.parse_args(argv)
 
     cfg = build_config(args)
-    phases = {p.strip().lower() for p in args.only.split(",") if p.strip()}
+    if cfg.out_json.exists() and not (cfg.allow_resume or cfg.merge_existing):
+        raise FileExistsError(
+            f"Refusing to overwrite existing {cfg.out_json}; use a fresh trial or pass --allow-resume/--merge-existing"
+        )
 
+    phases = {p.strip().lower() for p in args.only.split(",") if p.strip()}
     cfg.telemetry_dir.mkdir(parents=True, exist_ok=True)
     cfg.tmp_root.mkdir(parents=True, exist_ok=True)
+
     gpu_info = check_gpu0_idle()
     print(f"GPU check: {gpu_info['gpu0']}", flush=True)
     if gpu_info["gpu0"]["util_pct"] > 5.0:
         raise RuntimeError(f"GPU 0 is busy: util={gpu_info['gpu0']['util_pct']}%")
 
     existing: dict[str, Any] = {}
-    if cfg.out_json.is_file():
+    if cfg.merge_existing and cfg.out_json.is_file():
         existing = json.loads(cfg.out_json.read_text(encoding="utf-8"))
 
-    payload: dict[str, Any] = {
-        "schema": "fullmag.mumax3-benchmark-suite.v2",
-        "commit": cfg.commit,
-        "cargo_profile": "backend-dev",
-        "container": os.environ.get("HOSTNAME"),
-        "cpu_threads": os.environ.get("FULLMAG_CPU_THREADS"),
-        "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
-        "dt_bench_s": DT_BENCH,
-        "gpu0_initial": gpu_info["gpu0"],
-    }
-    if "fdm_gpu_fp32_cli_crosscheck" in existing:
-        payload["fdm_gpu_fp32_cli_crosscheck"] = existing["fdm_gpu_fp32_cli_crosscheck"]
-    elif "fdm_gpu_fp32" in existing:
-        payload["fdm_gpu_fp32_cli_crosscheck"] = existing["fdm_gpu_fp32"]
+    abi_data = json.loads(cfg.abi_json.read_text(encoding="utf-8")) if cfg.abi_json.is_file() else None
+    shared_libs = _detect_shared_libs(cfg.fullmag_bin)
+    fullmag_bin_sha = _sha256_file(cfg.fullmag_bin)
+    cpu_limit = read_cpu_container_limit()
 
-    for key, phase_name in [
-        ("fdm_cpu_fp64", "cpu"),
-        ("fem_gpu_fp64", "fem"),
-        ("fem_cpu_fp64", "fem"),
-        ("parity_128nm", "parity"),
-    ]:
-        if phase_name not in phases and key in existing:
-            payload[key] = existing[key]
-
-    if cfg.abi_json.is_file():
-        abi_data = json.loads(cfg.abi_json.read_text(encoding="utf-8"))
-        payload["fdm_gpu_fp32"] = abi_data.get("fdm_gpu_fp32", [])
-        payload["fdm_gpu_fp64"] = abi_data.get("fdm_gpu_fp64", [])
-
+    payload = build_initial_payload(
+        cfg,
+        phases=phases,
+        gpu0=gpu_info["gpu0"],
+        existing=existing,
+        shared_libs=shared_libs,
+        fullmag_bin_sha=fullmag_bin_sha,
+        cpu_limit=cpu_limit,
+        abi_data=abi_data,
+    )
     save_results(cfg, payload)
 
     if "cpu" in phases:
@@ -822,7 +1339,16 @@ def main(argv: list[str] | None = None) -> int:
         run_fem_sweep(cfg, "gpu", payload)
         run_fem_sweep(cfg, "cpu", payload)
     if "parity" in phases:
-        run_parity_suite(cfg, payload)
+        parity_res = run_parity_suite(cfg, payload, shared_libs=shared_libs)
+        bad_parity = [
+            f"{name}(status={(parity_res.get(name) or {}).get('status')!r}, t0={(parity_res.get(name) or {}).get('t0_available')!r})"
+            for name, _, _, _ in PARITY_CASES
+            if (parity_res.get(name) or {}).get("status") != "ok"
+            or not (parity_res.get(name) or {}).get("t0_available")
+        ]
+        if bad_parity:
+            print(f"ERROR: parity verification failed: {', '.join(bad_parity)}", file=sys.stderr, flush=True)
+            return 1
 
     print("\nPHASE 2 SUITE COMPLETED CLEANLY.", flush=True)
     return 0

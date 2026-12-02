@@ -622,9 +622,18 @@ fn is_missing_stage_artifact(error: &ApiError, filename: &str) -> bool {
 }
 
 fn annotate_hysteresis_points(
+    points: Vec<HysteresisPointSchema>,
+    artifact_base_dir: &FsPath,
+    stage_id: Option<&str>,
+) -> Vec<HysteresisPointSchema> {
+    annotate_hysteresis_points_with_scope(points, artifact_base_dir, stage_id, None)
+}
+
+fn annotate_hysteresis_points_with_scope(
     mut points: Vec<HysteresisPointSchema>,
     artifact_base_dir: &FsPath,
     stage_id: Option<&str>,
+    run_scope: Option<(&str, Option<&str>)>,
 ) -> Vec<HysteresisPointSchema> {
     let branch_segments = infer_hysteresis_branch_segments(&points);
     let mut branch_ids_by_point: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
@@ -669,7 +678,13 @@ fn annotate_hysteresis_points(
             }
         }
         if let Some(snapshot_id) = point.snapshot_id.clone() {
-            annotate_hysteresis_snapshot_refs(point, &snapshot_id, artifact_base_dir, stage_id);
+            annotate_hysteresis_snapshot_refs_with_scope(
+                point,
+                &snapshot_id,
+                artifact_base_dir,
+                stage_id,
+                run_scope,
+            );
         }
     }
     points
@@ -681,13 +696,38 @@ fn annotate_hysteresis_snapshot_refs(
     artifact_base_dir: &FsPath,
     stage_id: Option<&str>,
 ) {
+    annotate_hysteresis_snapshot_refs_with_scope(point, snapshot_id, artifact_base_dir, stage_id, None);
+}
+
+fn annotate_hysteresis_snapshot_refs_with_scope(
+    point: &mut HysteresisPointSchema,
+    snapshot_id: &str,
+    artifact_base_dir: &FsPath,
+    stage_id: Option<&str>,
+    run_scope: Option<(&str, Option<&str>)>,
+) {
     let stage_param = stage_id
         .filter(|stage_id| !stage_id.trim().is_empty())
         .map(|stage_id| format!("&stage_id={stage_id}"))
         .unwrap_or_default();
-    let vector_resource_ref = format!(
-        "/v2/sessions/current/data/fields/m/samples/vector?component=full&scope_kind=full&snapshot_id={snapshot_id}{stage_param}"
-    );
+    let vector_resource_ref = if let Some((run_id, folder_path)) = run_scope {
+        let folder_param = folder_path
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| {
+                format!(
+                    "&folder_path={}",
+                    crate::router_v2::middleware::session_scope::encode_uri_component(p)
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "/v2/analysis/runs/{run_id}/fields/m/samples/vector?component=full&scope_kind=full&snapshot_id={snapshot_id}{stage_param}{folder_param}"
+        )
+    } else {
+        format!(
+            "/v2/sessions/current/data/fields/m/samples/vector?component=full&scope_kind=full&snapshot_id={snapshot_id}{stage_param}"
+        )
+    };
     point.snapshot_resource_ref = Some(vector_resource_ref.clone());
     point.snapshot_vector_resource_ref = Some(vector_resource_ref);
     if point.snapshot_json_artifact_ref.is_none() {
@@ -1599,6 +1639,310 @@ fn minor_loop_area_m_parallel(points: &[HysteresisPointSchema]) -> Option<f64> {
 
 fn same_m_t(left: f64, right: f64) -> bool {
     (left - right).abs() <= 1e-9
+}
+
+// ============================================================================
+// Sessionless / Run-Scoped Hysteresis Readers (No Active Live Session Required)
+// ============================================================================
+
+pub(crate) fn stage_index_from_id(stage_id: &str) -> u32 {
+    if let Ok(idx) = stage_id.parse::<u32>() {
+        return idx;
+    }
+    if let Some(rest) = stage_id
+        .strip_prefix("stage_")
+        .or_else(|| stage_id.strip_prefix("stage-"))
+    {
+        if let Ok(idx) = rest.parse::<u32>() {
+            return idx;
+        }
+    }
+    0
+}
+
+fn validate_stage_id_segment(stage_id: &str) -> Result<(), ApiError> {
+    let trimmed = stage_id.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(ApiError::bad_request(format!(
+            "invalid hysteresis stage_id '{stage_id}'"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_stage_artifact_path_in_dir(
+    artifact_dir: &FsPath,
+    stage_id: &str,
+    filename: &str,
+) -> Result<Option<PathBuf>, ApiError> {
+    validate_stage_id_segment(stage_id)?;
+    let mut candidates = vec![
+        artifact_dir.join("stages").join(stage_id).join(filename),
+        artifact_dir.join("hysteresis").join(stage_id).join(filename),
+        artifact_dir.join(stage_id).join(filename),
+        artifact_dir.join(filename),
+    ];
+
+    // Support sole nested stage directory fallback for generic default stage ids.
+    if matches!(
+        stage_id,
+        "0" | "stage_0" | "stage-000" | "stage:hysteresis" | "default" | "hysteresis"
+    ) {
+        for container in ["stages", "hysteresis"] {
+            let parent = artifact_dir.join(container);
+            if let Ok(entries) = std::fs::read_dir(&parent) {
+                let mut matches = Vec::new();
+                for entry in entries.flatten() {
+                    let candidate = entry.path().join(filename);
+                    if candidate.is_file() {
+                        matches.push(candidate);
+                    }
+                }
+                if matches.len() == 1 {
+                    candidates.push(matches.remove(0));
+                }
+            }
+        }
+    }
+
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+fn read_json_artifact_in_dir<T: serde::de::DeserializeOwned>(
+    artifact_dir: &FsPath,
+    stage_id: &str,
+    filename: &str,
+) -> Result<Option<(PathBuf, T)>, ApiError> {
+    let Some(path) = resolve_stage_artifact_path_in_dir(artifact_dir, stage_id, filename)? else {
+        return Ok(None);
+    };
+    let content = std::fs::read_to_string(&path).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to read hysteresis artifact '{}': {error}",
+            path.display()
+        ))
+    })?;
+    let parsed = serde_json::from_str::<T>(&content).map_err(|error| {
+        ApiError::unprocessable(format!(
+            "failed to parse hysteresis artifact '{}': {error}",
+            filename
+        ))
+    })?;
+    Ok(Some((path, parsed)))
+}
+
+pub(crate) fn read_hysteresis_points_in_dir(
+    artifact_dir: &FsPath,
+    run_id: &str,
+    stage_id: &str,
+    folder_path: Option<&str>,
+) -> Result<Vec<HysteresisPointSchema>, ApiError> {
+    let Some((path, points)) = read_json_artifact_in_dir::<Vec<HysteresisPointSchema>>(
+        artifact_dir,
+        stage_id,
+        "hysteresis_points.json",
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    let base_dir = path.parent().unwrap_or(artifact_dir);
+    Ok(annotate_hysteresis_points_with_scope(
+        points,
+        base_dir,
+        Some(stage_id),
+        Some((run_id, folder_path)),
+    ))
+}
+
+fn synthesize_partial_hysteresis_metrics(
+    points: &[HysteresisPointSchema],
+) -> HysteresisMetricsSchema {
+    let mut h_c_plus: Option<f64> = None;
+    let mut h_c_minus: Option<f64> = None;
+    let mut m_r_plus: Option<f64> = None;
+    let mut m_r_minus: Option<f64> = None;
+
+    for pair in points.windows(2) {
+        let a = &pair[0];
+        let b = &pair[1];
+        if (a.m_parallel <= 0.0 && b.m_parallel >= 0.0)
+            || (a.m_parallel >= 0.0 && b.m_parallel <= 0.0)
+        {
+            let dm = b.m_parallel - a.m_parallel;
+            let h_cross = if dm.abs() > 1e-12 {
+                a.field_value_m_t - a.m_parallel * (b.field_value_m_t - a.field_value_m_t) / dm
+            } else {
+                0.5 * (a.field_value_m_t + b.field_value_m_t)
+            };
+            if h_cross >= 0.0 {
+                h_c_plus.get_or_insert(h_cross);
+            } else {
+                h_c_minus.get_or_insert(h_cross);
+            }
+        }
+        if (a.field_value_m_t <= 0.0 && b.field_value_m_t >= 0.0)
+            || (a.field_value_m_t >= 0.0 && b.field_value_m_t <= 0.0)
+        {
+            let dh = b.field_value_m_t - a.field_value_m_t;
+            let m_zero = if dh.abs() > 1e-12 {
+                a.m_parallel - a.field_value_m_t * (b.m_parallel - a.m_parallel) / dh
+            } else {
+                0.5 * (a.m_parallel + b.m_parallel)
+            };
+            if m_zero >= 0.0 {
+                m_r_plus.get_or_insert(m_zero);
+            } else {
+                m_r_minus.get_or_insert(m_zero);
+            }
+        }
+    }
+
+    let h_c = match (h_c_plus, h_c_minus) {
+        (Some(p), Some(m)) => Some(0.5 * (p - m)),
+        (Some(p), None) => Some(p.abs()),
+        (None, Some(m)) => Some(m.abs()),
+        (None, None) => None,
+    };
+    let h_eb = match (h_c_plus, h_c_minus) {
+        (Some(p), Some(m)) => Some(0.5 * (p + m)),
+        _ => None,
+    };
+    let loop_area = minor_loop_area_m_parallel(points).unwrap_or(0.0);
+
+    HysteresisMetricsSchema {
+        h_c_plus,
+        h_c_minus,
+        h_c,
+        h_eb,
+        m_r_plus,
+        m_r_minus,
+        loop_area,
+        magnetization_average_weighting: "uniform_sample_average".to_string(),
+        saturation_status: "partial".to_string(),
+        saturation_preparation_field_m_t: None,
+        metric_statuses: BTreeMap::new(),
+        loop_closure_summary: None,
+        max_differential_susceptibility: None,
+        switching_field_candidates: Vec::new(),
+        warnings: vec![
+            "hysteresis_metrics.json missing; metrics derived from partial hysteresis_points.json"
+                .to_string(),
+        ],
+        convergence_quality_summary: None,
+    }
+}
+
+pub(crate) fn read_hysteresis_metrics_in_dir(
+    artifact_dir: &FsPath,
+    run_id: &str,
+    stage_id: &str,
+    folder_path: Option<&str>,
+) -> Result<HysteresisMetricsSchema, ApiError> {
+    if let Some((_path, metrics)) = read_json_artifact_in_dir::<HysteresisMetricsSchema>(
+        artifact_dir,
+        stage_id,
+        "hysteresis_metrics.json",
+    )? {
+        return Ok(metrics);
+    }
+    let points = read_hysteresis_points_in_dir(artifact_dir, run_id, stage_id, folder_path)?;
+    if !points.is_empty() {
+        return Ok(synthesize_partial_hysteresis_metrics(&points));
+    }
+    Err(ApiError::not_found(format!(
+        "hysteresis metrics not found for stage '{stage_id}' in run '{run_id}'"
+    )))
+}
+
+pub(crate) fn read_hysteresis_branches_in_dir(
+    artifact_dir: &FsPath,
+    run_id: &str,
+    stage_id: &str,
+    folder_path: Option<&str>,
+) -> Result<Vec<HysteresisBranchSchema>, ApiError> {
+    let points = read_hysteresis_points_in_dir(artifact_dir, run_id, stage_id, folder_path)?;
+    let mut branches = Vec::new();
+    if !points.is_empty() {
+        for (branch_index, direction, branch_points) in infer_hysteresis_branch_segments(&points) {
+            let mut branch = build_branch_schema(branch_index, direction, branch_points, Some(stage_id));
+            for point in &mut branch.points {
+                if let Some(snapshot_id) = point.snapshot_id.clone() {
+                    annotate_hysteresis_snapshot_refs_with_scope(
+                        point,
+                        &snapshot_id,
+                        artifact_dir,
+                        Some(stage_id),
+                        Some((run_id, folder_path)),
+                    );
+                }
+            }
+            branches.push(branch);
+        }
+    }
+    Ok(branches)
+}
+
+pub(crate) fn read_hysteresis_minor_loops_in_dir(
+    artifact_dir: &FsPath,
+    run_id: &str,
+    stage_id: &str,
+    folder_path: Option<&str>,
+) -> Result<Vec<HysteresisMinorLoopSchema>, ApiError> {
+    let Some((path, minor_loops)) = read_json_artifact_in_dir::<Vec<HysteresisMinorLoopSchema>>(
+        artifact_dir,
+        stage_id,
+        "hysteresis_minor_loops.json",
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    let stage_points = read_hysteresis_points_in_dir(artifact_dir, run_id, stage_id, folder_path)?;
+    let base_dir = path.parent().unwrap_or(artifact_dir);
+    let mut annotated = annotate_minor_loops(minor_loops, &stage_points, base_dir, Some(stage_id));
+    for minor_loop in &mut annotated {
+        for point in &mut minor_loop.points {
+            if let Some(snapshot_id) = point.snapshot_id.clone() {
+                annotate_hysteresis_snapshot_refs_with_scope(
+                    point,
+                    &snapshot_id,
+                    base_dir,
+                    Some(stage_id),
+                    Some((run_id, folder_path)),
+                );
+            }
+        }
+    }
+    Ok(annotated)
+}
+
+pub(crate) fn read_hysteresis_point_by_id_in_dir(
+    artifact_dir: &FsPath,
+    run_id: &str,
+    stage_id: &str,
+    point_id: usize,
+    folder_path: Option<&str>,
+) -> Result<HysteresisPointSchema, ApiError> {
+    let points = read_hysteresis_points_in_dir(artifact_dir, run_id, stage_id, folder_path)?;
+    points
+        .into_iter()
+        .find(|point| point.point_id == point_id)
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "point {point_id} not found in stage '{stage_id}' of run '{run_id}'"
+            ))
+        })
 }
 
 #[utoipa::path(

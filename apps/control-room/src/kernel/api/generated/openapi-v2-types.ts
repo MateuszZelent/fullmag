@@ -13418,6 +13418,11 @@ export interface components {
         FrequencyDomainBranchPointPayload: components["schemas"]["FrequencyDomainArtifactExtras"] & {
             /** Format: double */
             frequency_hz?: number | null;
+            /**
+             * Format: double
+             * @description Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+             */
+            mode_hybridization_index?: number | null;
             /** Format: int64 */
             raw_mode_index?: number | null;
             /** Format: int64 */
@@ -13796,12 +13801,19 @@ export interface components {
             reason_code: string;
         };
         FrequencyDomainModeArtifactPayload: components["schemas"]["FrequencyDomainArtifactExtras"] & {
+            /** Format: int64 */
+            branch_id?: number | null;
             candidate_identity?: null | components["schemas"]["FrequencyDomainCandidateIdentityPayload"];
             component_basis?: string | null;
             engine_id?: string | null;
             fields_available?: boolean | null;
             /** Format: double */
             frequency_hz?: number | null;
+            /**
+             * Format: double
+             * @description Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+             */
+            mode_hybridization_index?: number | null;
             /** Format: int64 */
             raw_mode_index?: number | null;
             /** Format: int64 */
@@ -13849,6 +13861,11 @@ export interface components {
             frequency_hz?: number | null;
             /** Format: int64 */
             frequency_index?: number | null;
+            /**
+             * Format: double
+             * @description Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+             */
+            mode_hybridization_index?: number | null;
             /** @description Stable response-point identity; `frequency_index` is presentation order only. */
             point_id?: string | null;
         };
@@ -13876,6 +13893,11 @@ export interface components {
             frequency_hz?: number | null;
             /** Format: double */
             frequency_real_hz?: number | null;
+            /**
+             * Format: double
+             * @description Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+             */
+            mode_hybridization_index?: number | null;
             /** @description Stable mode identity within a spectrum sample. */
             mode_id?: string | null;
             /** Format: int64 */
@@ -13912,6 +13934,11 @@ export interface components {
             mode_field_available?: boolean | null;
             mode_field_id?: string | null;
             mode_field_resource_key?: string | null;
+            /**
+             * Format: double
+             * @description Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+             */
+            mode_hybridization_index?: number | null;
             mode_id: string;
             /** Format: int64 */
             raw_mode_index: number;
@@ -15687,7 +15714,7 @@ export interface components {
         /** @enum {string} */
         MaterializedDatasetProjectionMethodResource: "nearest" | "linear" | "conservative" | "l2";
         /** @enum {string} */
-        MaterializedDatasetQuantityResource: "m" | "frozen_spins" | "H_ex" | "H_demag" | "H_ext" | "H_ant" | "H_drive" | "H_eff" | "torque" | "H_ani" | "H_dmi" | "H_rotated_dmi" | "H_mel" | "u" | "eps" | "sigma" | "H_ani_cubic" | "H_dmi_bulk" | "H_oe" | "H_therm" | "E_ex" | "E_demag" | "E_ext" | "E_drive" | "E_ani" | "E_dmi" | "E_rotated_dmi" | "E_el" | "E_kin_el" | "elastic_residual_norm" | "E_total" | "mode_amplitude" | "mode_real" | "mode_imag" | "mode_phase" | "eden_ex" | "eden_demag" | "demag_phi" | "eden_ext" | "eden_drive" | "eden_ani" | "eden_dmi" | "eden_rotated_dmi" | "eden_total" | "mat_ms" | "mat_aex" | "mat_alpha" | "mat_dind" | "mat_dbulk" | "dm_dt" | "V_electric" | "J_charge" | "spin_potential" | "spin_current_tensor" | "torque_stt" | "torque_sot" | "mtj_resistance" | "mtj_conductance" | "mtj_voltage" | "mtj_current" | "mtj_tmr" | "mtj_joule_power" | "mtj_breakdown_ratio" | "spin_diode_rectified_voltage" | "spin_diode_in_phase" | "spin_diode_quadrature" | "spin_diode_sensitivity" | "vortex_core_state" | "vortex_core_local_energy";
+        MaterializedDatasetQuantityResource: "m" | "frozen_spins" | "H_ex" | "H_demag" | "H_ext" | "H_ant" | "H_drive" | "H_eff" | "torque" | "H_ani" | "H_dmi" | "H_rotated_dmi" | "H_mel" | "u" | "eps" | "sigma" | "H_ani_cubic" | "H_dmi_bulk" | "H_oe" | "H_therm" | "E_ex" | "E_demag" | "E_ext" | "E_drive" | "E_ani" | "E_dmi" | "E_rotated_dmi" | "E_el" | "E_kin_el" | "elastic_residual_norm" | "E_total" | "mode_amplitude" | "mode_real" | "mode_imag" | "mode_phase" | "eden_ex" | "eden_demag" | "demag_phi" | "eden_ext" | "eden_drive" | "eden_ani" | "eden_dmi" | "eden_rotated_dmi" | "eden_total" | "mat_ms" | "mat_aex" | "mat_alpha" | "mat_dind" | "mat_dbulk" | "dm_dt" | "V_electric" | "J_charge" | "spin_potential" | "spin_current_tensor" | "torque_stt" | "torque_sot" | "u_dot" | "E_mel" | "eden_el" | "eden_mel" | "eden_kin_el" | "omega_rot" | "sigma_rot" | "mode_hybridization_index" | "mtj_resistance" | "mtj_conductance" | "mtj_voltage" | "mtj_current" | "mtj_tmr" | "mtj_joule_power" | "mtj_breakdown_ratio" | "spin_diode_rectified_voltage" | "spin_diode_in_phase" | "spin_diode_quadrature" | "spin_diode_sensitivity" | "vortex_core_state" | "vortex_core_local_energy";
         /** @enum {string} */
         MaterializedDatasetResolutionResource: "quantitative" | "preview_only";
         MaterializedDatasetResource: {
@@ -17170,7 +17197,7 @@ export interface components {
             padding_m: number;
         };
         /** @enum {string} */
-        PlanarFieldComponent: "c0" | "c1" | "c2" | "c3" | "c4" | "c5" | "c6" | "c7" | "c8" | "frobenius" | "spin_flow_x" | "spin_flow_y" | "spin_flow_z" | "x" | "y" | "z" | "u" | "v" | "normal" | "magnitude" | "in_plane_magnitude" | "orientation";
+        PlanarFieldComponent: "c0" | "c1" | "c2" | "c3" | "c4" | "c5" | "c6" | "c7" | "c8" | "frobenius" | "spin_flow_x" | "spin_flow_y" | "spin_flow_z" | "xx" | "yy" | "zz" | "yz" | "xz" | "xy" | "trace" | "von_mises" | "x" | "y" | "z" | "u" | "v" | "normal" | "magnitude" | "in_plane_magnitude" | "orientation";
         PlanarFieldFrameResource: {
             /** @description Sampled u/v window; equals `full_bounds_uv_m` without a window. */
             bounds_uv_m: number[];
@@ -20026,6 +20053,9 @@ export interface components {
             precision: components["schemas"]["SceneTransportPrecision"];
         };
         SceneResource: {
+            acoustic_drives?: {
+                [key: string]: unknown;
+            }[];
             antenna_field_solve_stages?: components["schemas"]["AntennaFieldSolveStageResource"][];
             antenna_port_modes?: components["schemas"]["AntennaPortModeResource"][];
             antenna_spectrum_requests?: components["schemas"]["AntennaSpectrumRequestResource"][];
@@ -20038,12 +20068,21 @@ export interface components {
             editor?: {
                 [key: string]: unknown;
             } | null;
+            elasticity_modules?: {
+                [key: string]: unknown;
+            }[];
             field_drives?: components["schemas"]["FieldDriveListStateResource"];
             magnetization_assets?: {
                 [key: string]: unknown;
             }[];
             magnetization_constraints?: components["schemas"]["MagnetizationConstraintSchema"][];
+            magnetoelastic_modules?: {
+                [key: string]: unknown;
+            }[];
             materials?: components["schemas"]["SceneMaterialResource"][];
+            mechanical_bcs?: {
+                [key: string]: unknown;
+            }[];
             monitors?: {
                 [key: string]: unknown;
             } | null;
@@ -21715,6 +21754,8 @@ export interface components {
             /** Format: double */
             ramp_width_m: number;
             region_id?: string | null;
+            /** Format: double */
+            target_reflection?: number | null;
             /** Format: double */
             total_width_m: number;
         };
@@ -27677,6 +27718,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -27746,6 +27789,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -27791,6 +27836,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -27862,6 +27909,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -27907,6 +27956,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -28005,6 +28056,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -28076,6 +28129,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -36489,7 +36544,7 @@ export interface operations {
             path: {
                 /** @description Canonical scene object id */
                 object_id: string;
-                /** @description Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy */
+                /** @description Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy | elasticity | magnetoelastic */
                 interaction_kind: string;
             };
             cookie?: never;
@@ -36524,7 +36579,7 @@ export interface operations {
             path: {
                 /** @description Canonical scene object id */
                 object_id: string;
-                /** @description Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy */
+                /** @description Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy | elasticity | magnetoelastic */
                 interaction_kind: string;
             };
             cookie?: never;
@@ -36553,6 +36608,13 @@ export interface operations {
             };
             /** @description No active workspace or object not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Physical mechanics validation failed */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -41912,6 +41974,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -41985,6 +42049,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -42032,6 +42098,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -42107,6 +42175,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -42154,6 +42224,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -42258,6 +42330,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -42333,6 +42407,8 @@ export interface operations {
                 frequency_max_hz?: number;
                 residual_max?: number;
                 sort?: string;
+                folder_path?: string;
+                project_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -51138,7 +51214,7 @@ export interface operations {
                 session_id: string;
                 /** @description Canonical scene object id */
                 object_id: string;
-                /** @description Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy */
+                /** @description Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy | elasticity | magnetoelastic */
                 interaction_kind: string;
             };
             cookie?: never;
@@ -51175,7 +51251,7 @@ export interface operations {
                 session_id: string;
                 /** @description Canonical scene object id */
                 object_id: string;
-                /** @description Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy */
+                /** @description Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy | elasticity | magnetoelastic */
                 interaction_kind: string;
             };
             cookie?: never;
@@ -51204,6 +51280,13 @@ export interface operations {
             };
             /** @description No active workspace or object not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Physical mechanics validation failed */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

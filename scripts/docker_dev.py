@@ -2571,6 +2571,16 @@ def _parser() -> argparse.ArgumentParser:
     cold_quarantine.add_argument("--recovery-id", required=True)
     cold_quarantine.add_argument("--apply", action="store_true")
     cold_quarantine.add_argument("--expected-plan-sha256")
+    failed_diag_quarantine = subparsers.add_parser(
+        "quarantine-failed-diagnostic",
+        help="cold quarantine a stopped failed-diagnostic empty-store namespace; preserve old records and user data",
+    )
+    failed_diag_quarantine.add_argument("--source-root", type=Path, required=True)
+    failed_diag_quarantine.add_argument("--attempt", required=True)
+    failed_diag_quarantine.add_argument("--config-sha256", required=True)
+    failed_diag_quarantine.add_argument("--recovery-id", required=True)
+    failed_diag_quarantine.add_argument("--apply", action="store_true")
+    failed_diag_quarantine.add_argument("--expected-plan-sha256")
     completed_cache = subparsers.add_parser(
         "reconcile-completed-cache",
         help="reconcile one omitted private package volume after completed worktree retirement",
@@ -3280,6 +3290,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         elif args.action == "quarantine-failed-bootstrap":
             from docker_volume_failed_bootstrap_quarantine import run
+            print(json.dumps(run(args), ensure_ascii=False, sort_keys=True))
+        elif args.action == "quarantine-failed-diagnostic":
+            from docker_volume_failed_diagnostic_quarantine import run
             print(json.dumps(run(args), ensure_ascii=False, sort_keys=True))
         elif args.action == "reconcile-completed-cache":
             from docker_completed_cache_reconcile import run, CompletedCacheReconcileError

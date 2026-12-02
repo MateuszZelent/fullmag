@@ -6,6 +6,7 @@
  */
 
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "fullmag_time_expression.h"
 
 #include <cuda_runtime.h>
@@ -3626,12 +3627,15 @@ static bool copy_field_d2d_async(
     size_t bytes,
     cudaStream_t stream)
 {
-    return cudaMemcpyAsync(destination.x, source.x, bytes,
-                           cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
-        cudaMemcpyAsync(destination.y, source.y, bytes,
-                        cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
-        cudaMemcpyAsync(destination.z, source.z, bytes,
-                        cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+    return fullmag_fdm_receipt_cuda_memcpy_async(
+               ctx, destination.x, source.x, bytes,
+               cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+        fullmag_fdm_receipt_cuda_memcpy_async(
+            ctx, destination.y, source.y, bytes,
+            cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+        fullmag_fdm_receipt_cuda_memcpy_async(
+            ctx, destination.z, source.z, bytes,
+            cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
 }
 
 static void capture_pre_step_metadata(Context &ctx) {
@@ -3937,6 +3941,7 @@ void context_commit_checkpoint_import_staging(
 }
 
 void context_free_device(Context &ctx) {
+    elastodynamics::elasto_free_workspace(ctx);
     destroy_async_preview_snapshot_pool(ctx);
     destroy_async_field_snapshot_pool(ctx);
     context_destroy_compute_stream(ctx);

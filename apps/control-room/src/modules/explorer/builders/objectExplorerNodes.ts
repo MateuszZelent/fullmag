@@ -287,7 +287,6 @@ export function buildObjectExplorerNode(
         status: "ready",
         contextCommands: ["workspace.focus-selection"],
         children: compactExplorerNodes([
-          magnetic ? modeVisualizationNode(`${parentId}:visualization`, object, resources) : null,
           visualizationDebugNode({
             kind: "object.visualization.debug",
             objectId,
@@ -471,60 +470,6 @@ function physicsGraphObjectChildren(
     label: object.label,
   }, currentTransports);
   return node ? [node] : [];
-}
-
-function modeVisualizationNode(
-  parentId: string,
-  object: ModelTreeObjectSnapshot,
-  resources: ModelTreeResources,
-): ExplorerNode | null {
-  const activeOverlay = resources.activeAnalysisFieldOverlay ?? null;
-  if (!activeOverlay) return null;
-  const nodeId = `${parentId}:mode-visualization`;
-  const provenance = activeOverlay.provenance;
-  return {
-    id: nodeId,
-    kind: "object.mode_visualization",
-    label: "Active Analysis Overlay",
-    parentId,
-    badge: activeOverlay.source === "eigen-mode" ? "Modal" : "Driven",
-    analysisFieldSource: activeOverlay.source,
-    ...(provenance?.representation
-      ? { analysisFieldRepresentation: provenance.representation }
-      : {}),
-    ...(activeOverlay.query.view ? { analysisFieldView: activeOverlay.query.view } : {}),
-    ...(provenance?.runId ? { analysisRunId: provenance.runId } : {}),
-    ...(provenance?.stageId ? { analysisStageId: provenance.stageId } : {}),
-    ...(provenance?.artifactRevision !== undefined
-      ? { artifactRevision: provenance.artifactRevision }
-      : {}),
-    ...(provenance?.equilibriumId ? { equilibriumId: provenance.equilibriumId } : {}),
-    fieldId: activeOverlay.fieldId,
-    ...(activeOverlay.frequencyIndex !== undefined
-      ? { frequencyIndex: activeOverlay.frequencyIndex }
-      : {}),
-    ...(activeOverlay.frequencyHz !== undefined
-      ? { frequencyHz: activeOverlay.frequencyHz }
-      : {}),
-    ...(provenance?.kContextKind
-      ? { kContextKind: provenance.kContextKind }
-      : {}),
-    ...(activeOverlay.kPathCoordinateRadPerM !== undefined
-      ? { kPathCoordinateRadPerM: activeOverlay.kPathCoordinateRadPerM }
-      : {}),
-    icon: "wave",
-    ...(activeOverlay.modeIndex !== undefined
-      ? { modeIndex: activeOverlay.modeIndex }
-      : {}),
-    objectId: object.id,
-    ...(provenance?.resourceRef ? { resourceRef: provenance.resourceRef } : {}),
-    ...(activeOverlay.sampleIndex !== undefined
-      ? { sampleIndex: activeOverlay.sampleIndex }
-      : {}),
-    status: "ready",
-    ...(provenance?.studyProduct ? { studyProduct: provenance.studyProduct } : {}),
-    ...(activeOverlay.wavevectorKf ? { wavevectorKf: activeOverlay.wavevectorKf } : {}),
-  };
 }
 
 function objectExtensionNodes(

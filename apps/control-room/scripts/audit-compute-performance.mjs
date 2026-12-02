@@ -1800,10 +1800,8 @@ function checkAnalysisPlotsStableResourceInputs() {
   const adapterSource = readFileSync(analysisTableRowsAdapterPath, "utf8");
   const chartTableSource = readFileSync(chartTableModelPath, "utf8");
   requireTokens(moduleSource, "analysis plots stable resource inputs", [
-    "useAnalysisPlotsController(kernel)",
     "AnalysisPlotsView",
-    "{...controller}",
-    "onDatasetRefChange={controller.setSelectedDatasetRef}",
+    "<AnalysisPlotsView kernel={kernel} />",
   ]);
   requireTokens(controllerSource, "analysis plots stable resource inputs", [
     "useAnalysisDatasetData",
@@ -1843,11 +1841,8 @@ function checkAnalysisPlotsStableResourceInputs() {
     'frequencyDomainRoute.primaryChart === "response-sweep" ||',
   ]);
   requireTokens(viewSource, "analysis plots stable resource inputs", [
-    "const chartSeries = useMemo(() => {",
-    "buildScalarChartSeries(rows,",
-    "Comparison unavailable",
-    "ANALYSIS_COMPARISON_UNAVAILABLE_REASON",
-    "subviews={subviews}",
+    "AnalyzeStudioHost",
+    "export const AnalysisPlotsView = memo(",
   ]);
   forbidTokens(viewSource, "analysis plots unavailable Comparison contract", [
     "const comparisonSeries = useMemo(() => {",

@@ -27,6 +27,7 @@
 #if FULLMAG_HAS_CUDA_RUNTIME
 #include "gpu/cuda/integrators/rk/rk_step_preflight.hpp"
 #endif
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
 #include "gpu/cuda/runtime/execution_receipt.hpp"
 #include "gpu/cuda/runtime/performance_counters.hpp"
 #include "gpu/cuda/relaxation/nonlinear_cg.hpp"
@@ -142,6 +143,16 @@ int run_backend_step_attempt(
             }
         }
         std::string rollback_error;
+        if (gpu_mechanics_is_active(ctx)) {
+            std::string mech_rb_err;
+            if (!restore_gpu_mechanics_snapshot(ctx, mech_rb_err)) {
+                if (error.empty() || error == original_error) {
+                    error = original_error + "; GPU mechanics rollback failed: " + mech_rb_err;
+                } else {
+                    error += "; GPU mechanics rollback failed: " + mech_rb_err;
+                }
+            }
+        }
         if (!transaction.rollback(rollback_error)) {
             if (error.empty() || error == original_error) {
                 error = original_error + "; RK transaction rollback failed: " + rollback_error;

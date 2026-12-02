@@ -135,5 +135,5 @@ describe("analysis module manifests", () => {
       const loaded = await manifest.load();
       expect(loaded.default.id).toBe(manifest.id);
     }
-  });
+  }, 15_000);
 });

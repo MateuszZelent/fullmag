@@ -64,6 +64,133 @@ export function resolveMeshPartVectorLayerInput({
   return resolveViewport3DTargetVectorLayerInput({ fieldModel, partId });
 }
 
+export interface MechanicalDisplacementCarrier {
+  quantityId: string;
+  nComp: number;
+  pointCount: number;
+  values: ArrayLike<number>;
+  indexing?: string;
+  nodeIndices?: readonly number[] | Uint32Array | null;
+  revision?: string | number | null;
+}
+
+const displacementBufferIdentityIds = new WeakMap<object, number>();
+let nextDisplacementBufferIdentityId = 1;
+
+function objectIdentityToken(value: object | null | undefined): number {
+  if (!value) return 0;
+  let id = displacementBufferIdentityIds.get(value);
+  if (id === undefined) {
+    id = nextDisplacementBufferIdentityId;
+    nextDisplacementBufferIdentityId += 1;
+    displacementBufferIdentityIds.set(value, id);
+  }
+  return id;
+}
+
+/**
+ * Stable, value-sensitive revision token for a mechanical displacement field.
+ * Advances whenever a new typed array is received from live time evolution or
+ * when sampled values mutate in place, even when `pointCount` and `warpScale`
+ * remain unchanged.
+ */
+export function resolveMechanicalDisplacementRevisionToken(
+  displacementField: MechanicalDisplacementCarrier | null | undefined,
+): string {
+  if (!displacementField) return "none";
+  const values = displacementField.values;
+  const bufId = objectIdentityToken(
+    typeof values === "object" && values !== null ? (values as object) : null,
+  );
+  const idxId = objectIdentityToken(
+    displacementField.nodeIndices && typeof displacementField.nodeIndices === "object"
+      ? (displacementField.nodeIndices as object)
+      : null,
+  );
+  const len = values.length;
+  let sig = `${len}`;
+  if (len > 0) {
+    const probes = Math.min(8, len);
+    const parts: string[] = [];
+    for (let i = 0; i < probes; i += 1) {
+      const sampleIndex =
+        probes === 1 ? 0 : Math.floor((i * (len - 1)) / (probes - 1));
+      const v = values[sampleIndex] ?? 0;
+      parts.push(Number.isFinite(v) ? v.toExponential(4) : "nan");
+    }
+    sig = `${len}:${parts.join(",")}`;
+  }
+  const rev = displacementField.revision != null ? `:r=${displacementField.revision}` : "";
+  return `b${bufId}:i${idxId}:n${displacementField.pointCount}${rev}:s=${sig}`;
+}
+
+/**
+ * Apply scaled vertex displacement warp `x' = x + warpScale * u` strictly on
+ * mechanical vertices (`Omega_mech`). Airbox parts are returned unmodified so
+ * air vertices are never distorted.
+ */
+export function applyMechanicalDisplacementWarp({
+  basePositions,
+  displacementField,
+  warpScale,
+  isAirboxPart = false,
+}: {
+  basePositions: Float32Array;
+  displacementField: MechanicalDisplacementCarrier | null | undefined;
+  warpScale: number;
+  isAirboxPart?: boolean;
+}): Float32Array {
+  if (
+    isAirboxPart ||
+    !Number.isFinite(warpScale) ||
+    warpScale <= 0 ||
+    !displacementField ||
+    displacementField.nComp !== 3 ||
+    displacementField.pointCount <= 0 ||
+    displacementField.values.length < displacementField.pointCount * 3
+  ) {
+    return basePositions;
+  }
+  const nodeCount = Math.floor(basePositions.length / 3);
+  if (nodeCount <= 0) return basePositions;
+
+  const warped = new Float32Array(basePositions);
+  const { nodeIndices, pointCount, values } = displacementField;
+  if (nodeIndices && nodeIndices.length === pointCount) {
+    for (let local = 0; local < pointCount; local += 1) {
+      const globalIdx = nodeIndices[local];
+      if (globalIdx === undefined || globalIdx < 0 || globalIdx >= nodeCount) {
+        continue;
+      }
+      const uOff = local * 3;
+      const pOff = globalIdx * 3;
+      const ux = values[uOff] ?? 0;
+      const uy = values[uOff + 1] ?? 0;
+      const uz = values[uOff + 2] ?? 0;
+      if (Number.isFinite(ux) && Number.isFinite(uy) && Number.isFinite(uz)) {
+        warped[pOff] = (warped[pOff] ?? 0) + warpScale * ux;
+        warped[pOff + 1] = (warped[pOff + 1] ?? 0) + warpScale * uy;
+        warped[pOff + 2] = (warped[pOff + 2] ?? 0) + warpScale * uz;
+      }
+    }
+    return warped;
+  }
+
+  const limit = Math.min(pointCount, nodeCount);
+  for (let idx = 0; idx < limit; idx += 1) {
+    const off = idx * 3;
+    const ux = values[off] ?? 0;
+    const uy = values[off + 1] ?? 0;
+    const uz = values[off + 2] ?? 0;
+    if (Number.isFinite(ux) && Number.isFinite(uy) && Number.isFinite(uz)) {
+      warped[off] = (warped[off] ?? 0) + warpScale * ux;
+      warped[off + 1] = (warped[off + 1] ?? 0) + warpScale * uy;
+      warped[off + 2] = (warped[off + 2] ?? 0) + warpScale * uz;
+    }
+  }
+  return warped;
+}
+
 export function createMeshPartSurfaceGeometry({
   expandSurfaceFaces,
   positions,

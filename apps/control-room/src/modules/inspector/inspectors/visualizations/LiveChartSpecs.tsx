@@ -17,7 +17,9 @@ import {
 import { KernelContext } from "@/kernel/KernelContext";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import type { ChartRangePreference } from "@/kernel/workspace/liveChartPreferences";
+import { liveChartsWorkspaceStore } from "@/kernel/workspace/liveChartsWorkspace";
 import { useLiveChartPreferencesHydration } from "@/kernel/workspace/useLiveChartPreferencesHydration";
+import { useLiveChartsWorkspaceSelector } from "@/kernel/workspace/useLiveChartsWorkspace";
 import {
   LIVE_CHART_PRESETS,
   isLiveChartPresetId,
@@ -50,6 +52,8 @@ import {
   inferSeriesUnit,
   formatPhysicalTimeValue,
   formatPhysicalScalar,
+  formatScaledPhysicalY,
+  InspectorPhysicsSymbol,
   PointPhysicalReadoutCard,
 } from "./chartInspectorShared";
 
@@ -243,7 +247,7 @@ export function LiveChartTemplatePanel({ selection }: InspectorPanelProps) {
       sections: [
         {
           id: "live-display",
-          title: "Display",
+          title: "Streaming & Range",
           icon: Activity,
           defaultOpen: true,
           rows: [
@@ -386,14 +390,14 @@ export function LiveChartTemplatePanel({ selection }: InspectorPanelProps) {
                               );
                             }}
                           />
-                          <span>{series.quantity}</span>
+                          <InspectorPhysicsSymbol quantity={series.quantity} />
                         </label>
                       );
                     })}
                   </div>
                 ) : (
                   <p className="text-xs text-fm-muted">
-                    Select signals from the chart legend.
+                    Select signals from the Signal Browser or chart header.
                   </p>
                 ),
             },
@@ -467,6 +471,7 @@ export function LiveChartPointTemplatePanel({
   const kernel = useContext(KernelContext);
   const pointRef =
     selection.ref?.type === "live-chart-point" ? selection.ref : null;
+  const rawRef = (selection.ref ?? {}) as Record<string, unknown>;
   const descriptorId = pointRef?.descriptorId ?? "magnetization";
   const presetId: LiveChartPresetId = isLiveChartPresetId(descriptorId)
     ? descriptorId
@@ -474,6 +479,9 @@ export function LiveChartPointTemplatePanel({
   const preset = liveChartPreset(presetId);
   const preferences = useLiveChartPreferencesHydration(presetId);
   const descriptor = preferences.descriptor;
+  const workspacePoint = useLiveChartsWorkspaceSelector(
+    (state) => state.selectedPoint,
+  );
 
   const seriesOptions = useMemo(
     () => buildLiveChartSeriesOptions(presetId, descriptor?.selectedSeriesIds),
@@ -489,7 +497,15 @@ export function LiveChartPointTemplatePanel({
     [selectedSeriesIds],
   );
 
-  const seriesLabel = pointRef?.seriesId ?? "m_y";
+  const seriesId = pointRef?.seriesId ?? "m_y";
+  const seriesDisplayLabel =
+    typeof rawRef.seriesLabel === "string" && rawRef.seriesLabel.trim().length > 0
+      ? rawRef.seriesLabel.trim()
+      : seriesId;
+  const stageLabel =
+    typeof rawRef.stageLabel === "string" && rawRef.stageLabel.trim().length > 0
+      ? rawRef.stageLabel.trim()
+      : null;
   const axisId = descriptor?.xAxisId ?? preset.xAxisId;
 
   const executeLiveChartCommand = useCallback(
@@ -506,7 +522,8 @@ export function LiveChartPointTemplatePanel({
     [kernel],
   );
 
-  // Never fabricate physical X/Y when the selection ref only carries pointIndex/revision.
+  // LC-10: Read ONLY real physical coordinates from testPointValues, selection.ref
+  // (xSI/ySI or x/y), or matching workspace selectedPoint. NEVER parse pointIndex via regex!
   const resolvedReadout = useMemo<ResolvedPointReadout>(() => {
     if (testPointValues) {
       return {
@@ -518,37 +535,78 @@ export function LiveChartPointTemplatePanel({
         yUnit: testPointValues.yUnit === "1" ? "" : testPointValues.yUnit,
       };
     }
-    const rawRef = (selection.ref ?? {}) as Record<string, unknown>;
-    const hasRefX =
-      typeof rawRef.x === "number" && Number.isFinite(rawRef.x);
-    const hasRefY =
-      typeof rawRef.y === "number" && Number.isFinite(rawRef.y);
-    const labelNumberMatch = selection.label?.match(
-      /([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*$/i,
-    );
-    const parsedLabelY = labelNumberMatch
-      ? Number(labelNumberMatch[1])
-      : Number.NaN;
-    const hasParsedY = Number.isFinite(parsedLabelY);
+
+    const refX =
+      typeof rawRef.xSI === "number" && Number.isFinite(rawRef.xSI)
+        ? rawRef.xSI
+        : typeof rawRef.x === "number" && Number.isFinite(rawRef.x)
+          ? rawRef.x
+          : null;
+    const refY =
+      typeof rawRef.ySI === "number" && Number.isFinite(rawRef.ySI)
+        ? rawRef.ySI
+        : typeof rawRef.y === "number" && Number.isFinite(rawRef.y)
+          ? rawRef.y
+          : null;
+
+    const matchesWorkspacePoint =
+      pointRef !== null &&
+      workspacePoint !== null &&
+      workspacePoint.seriesId === pointRef.seriesId &&
+      workspacePoint.pointIndex === pointRef.pointIndex &&
+      workspacePoint.revision === pointRef.revision;
+
+    const xSI =
+      refX !== null
+        ? refX
+        : matchesWorkspacePoint && Number.isFinite(workspacePoint.x)
+          ? workspacePoint.x
+          : null;
+    const ySI =
+      refY !== null
+        ? refY
+        : matchesWorkspacePoint && Number.isFinite(workspacePoint.y)
+          ? workspacePoint.y
+          : null;
+
+    const explicitXUnit =
+      typeof rawRef.xUnit === "string"
+        ? rawRef.xUnit === "1"
+          ? ""
+          : rawRef.xUnit
+        : inferAxisUnit(axisId);
+    const explicitYUnit =
+      typeof rawRef.unit === "string"
+        ? rawRef.unit === "1"
+          ? ""
+          : rawRef.unit
+        : inferSeriesUnit(seriesId, descriptor?.displayUnits);
 
     return {
-      hasPhysicalX: hasRefX,
-      xSI: hasRefX ? (rawRef.x as number) : null,
-      xUnit: inferAxisUnit(axisId),
-      hasPhysicalY: hasRefY || hasParsedY,
-      ySI: hasRefY ? (rawRef.y as number) : hasParsedY ? parsedLabelY : null,
-      yUnit: inferSeriesUnit(seriesLabel, descriptor?.displayUnits),
+      hasPhysicalX: xSI !== null,
+      xSI,
+      xUnit: explicitXUnit,
+      hasPhysicalY: ySI !== null,
+      ySI,
+      yUnit: explicitYUnit,
     };
   }, [
     axisId,
     descriptor?.displayUnits,
-    selection.label,
-    selection.ref,
-    seriesLabel,
+    pointRef,
+    rawRef.unit,
+    rawRef.x,
+    rawRef.xSI,
+    rawRef.xUnit,
+    rawRef.y,
+    rawRef.ySI,
+    seriesId,
     testPointValues,
+    workspacePoint,
   ]);
 
   const handleClearPointSelection = useCallback(() => {
+    liveChartsWorkspaceStore.setSelectedPoint(null);
     if (!kernel) return;
     const parentNodeId = `live:chart:${descriptorId}`;
     kernel.selection.set(
@@ -607,27 +665,13 @@ export function LiveChartPointTemplatePanel({
       identity: {
         domain: "study",
         icon: Activity,
-        title: () => `${seriesLabel} · Point #${pointRef?.pointIndex ?? 0}`,
+        title: () => `${seriesDisplayLabel} · Point #${pointRef?.pointIndex ?? 0}`,
         kindLabel: "Selected live-chart sample",
         entityId: descriptorId,
         statePill: () => ({ tone: "ok", label: "Selected point" }),
       },
       facts: () => [
-        { id: "series", label: "Series", value: seriesLabel },
-        {
-          id: "idx",
-          label: "Point",
-          value: String(pointRef?.pointIndex ?? 0),
-        },
-        ...(pointRef?.revision !== undefined
-          ? [
-              {
-                id: "rev",
-                label: "Revision",
-                value: String(pointRef.revision),
-              },
-            ]
-          : []),
+        { id: "series", label: "Series", value: seriesDisplayLabel },
         ...(resolvedReadout.hasPhysicalX && resolvedReadout.xSI !== null
           ? [
               {
@@ -639,7 +683,30 @@ export function LiveChartPointTemplatePanel({
                     : `${formatPhysicalScalar(resolvedReadout.xSI)}${resolvedReadout.xUnit ? ` ${resolvedReadout.xUnit}` : ""}`,
               },
             ]
+          : [
+              {
+                id: "idx",
+                label: "Point",
+                value: `#${pointRef?.pointIndex ?? 0}`,
+              },
+            ]),
+        ...(resolvedReadout.hasPhysicalY && resolvedReadout.ySI !== null
+          ? [
+              {
+                id: "y",
+                label: "Value",
+                value: formatScaledPhysicalY(
+                  resolvedReadout.ySI,
+                  resolvedReadout.yUnit || "1",
+                ),
+              },
+            ]
           : []),
+        ...(stageLabel
+          ? [{ id: "stage", label: "Stage", value: stageLabel }]
+          : pointRef?.revision !== undefined
+            ? [{ id: "rev", label: "Revision", value: String(pointRef.revision) }]
+            : []),
       ],
       sections: [
         {
@@ -653,18 +720,35 @@ export function LiveChartPointTemplatePanel({
               label: "Coordinate readout",
               wide: true,
               render: ({ notify }) => (
-                <PointPhysicalReadoutCard
-                  pointIndexLabel={`#${pointRef?.pointIndex ?? 0}`}
-                  readout={resolvedReadout}
-                  seriesLabel={seriesLabel}
-                  onClearPoint={handleClearPointSelection}
-                  onCopyPoint={(text) => {
-                    void navigator?.clipboard?.writeText?.(text);
-                    notify("Copied point coordinates", text);
-                  }}
-                />
+                <div className="grid gap-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-fm-muted">Quantity</span>
+                    <span className="font-semibold">
+                      <InspectorPhysicsSymbol quantity={seriesId} />
+                    </span>
+                  </div>
+                  <PointPhysicalReadoutCard
+                    pointIndexLabel={`#${pointRef?.pointIndex ?? 0}`}
+                    readout={resolvedReadout}
+                    seriesLabel={seriesDisplayLabel}
+                    onClearPoint={handleClearPointSelection}
+                    onCopyPoint={(text) => {
+                      void navigator?.clipboard?.writeText?.(text);
+                      notify("Copied point coordinates", text);
+                    }}
+                  />
+                </div>
               ),
             },
+            ...(stageLabel
+              ? [
+                  {
+                    type: "readonly" as const,
+                    label: "Study stage",
+                    format: () => stageLabel,
+                  },
+                ]
+              : []),
             {
               type: "readonly",
               label: "Descriptor",
@@ -815,7 +899,7 @@ export function LiveChartPointTemplatePanel({
                                   );
                                 }}
                               />
-                              <span>{series.quantity}</span>
+                              <InspectorPhysicsSymbol quantity={series.quantity} />
                             </label>
                           );
                         })}
@@ -841,8 +925,10 @@ export function LiveChartPointTemplatePanel({
       resolvedReadout,
       selectedSeriesIdSet,
       selectedSeriesIds,
-      seriesLabel,
+      seriesDisplayLabel,
+      seriesId,
       seriesOptions,
+      stageLabel,
       windowMode,
     ],
   );

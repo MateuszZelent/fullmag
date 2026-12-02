@@ -1,55 +1,120 @@
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 
+import {
+  CORE_ANALYZE_MODULE_MANIFESTS,
+  createAnalysisContextStore,
+  createAnalyzeModuleRegistry,
+  type AnalyzeModulePlugin,
+} from "@/kernel/analysis";
 import {
   findElements,
   installSimulationPreparationTestDom,
 } from "@/kernel/layout/simulationPreparationTestDom.test-support";
 import type { KernelApi } from "@/kernel/types";
 
-vi.mock("./components/EChartsSurface", () => ({ EChartsSurface: () => <div data-testid="chart" /> }));
-vi.mock("@/shared/ui/Select", () => ({
-  Select: ({ children, onValueChange }: { children: React.ReactNode; onValueChange: (value: string) => void }) => <div onClick={() => onValueChange("table-c")}>{children}</div>,
-  SelectContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-  SelectItem: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-  SelectTrigger: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props} type="button">{children}</button>,
-  SelectValue: () => null,
-}));
 import { AnalysisPlotsView } from "./AnalysisPlotsView";
 
-function table(tableId: string, revision: number, quantityId = "m") {
+vi.mock("@/shared/ui/Resizable", () => {
+  const Container = ({
+    children,
+    className,
+    id,
+  }: {
+    children?: ReactNode;
+    className?: string;
+    id?: string;
+  }) => (
+    <div className={className} id={id}>
+      {children}
+    </div>
+  );
   return {
-    columnCount: 3,
-    columns: [
-      { column_id: "step", component: null, dimension: "count", label: "step", quantity_id: "step", reduction: null, scope: "global", unit: "1" },
-      { column_id: "mx", component: "x", dimension: "magnetization", label: "mx", quantity_id: quantityId, reduction: "mean", scope: "magnetic_domain", unit: "1" },
-      { column_id: "energy", component: null, dimension: "energy", label: "energy", quantity_id: "e_total", reduction: "sum", scope: "magnetic_domain", unit: "J" },
-    ],
-    cursorEnd: 1,
-    cursorStart: 0,
-    resyncRequired: false,
-    revision,
-    rowCount: 2,
-    schemaRevision: 1,
-    tableId,
-    totalRows: 2,
-    values: new Float64Array([0, 1, 2, 1, 3, 4]),
+    ResizablePanelGroup: Container,
+    ResizablePanel: Container,
+    ResizableHandle: () => <div data-testid="resize-handle" />,
   };
-}
+});
 
-const kernel = { bus: { emit: vi.fn(), on: () => () => {} } } as unknown as KernelApi;
+const kernel = {
+  bus: { emit: vi.fn(), on: () => () => {} },
+} as unknown as KernelApi;
 
-describe("Analysis comparison selection", () => {
-  it("keeps Comparison explicitly unavailable in the production view", async () => {
+describe("AnalysisPlotsView comparison layout delegation", () => {
+  it("delegates Run A vs Run B comparison layout to AnalyzeStudioHost", async () => {
+    const store = createAnalysisContextStore({
+      activeModuleId: "analysis.runs",
+      activeSource: {
+        kind: "saved-run",
+        id: "saved-run:run-a",
+        runId: "run-a",
+        label: "Run A",
+      },
+      compareSource: {
+        kind: "saved-run",
+        id: "saved-run:run-b",
+        runId: "run-b",
+        label: "Run B",
+      },
+      splitMode: "compare",
+    });
+    const baseManifest = CORE_ANALYZE_MODULE_MANIFESTS.find(
+      (m) => m.id === "analysis.runs",
+    )!;
+    const plugin: AnalyzeModulePlugin = {
+      id: baseManifest.id,
+      label: baseManifest.label,
+      icon: baseManifest.icon,
+      order: baseManifest.order,
+      acceptsSources: baseManifest.acceptsSources,
+      acceptsDatasetKinds: baseManifest.acceptsDatasetKinds,
+      supportsBatchFolder: baseManifest.supportsBatchFolder,
+      spatialCapabilities: baseManifest.spatialCapabilities,
+      CenterWorkspace: ({ moduleId, splitMode, viewSurface }) => (
+        <div
+          data-module-id={moduleId}
+          data-split-mode={splitMode}
+          data-testid="analyze-compare-view"
+          data-view-surface={viewSurface}
+        >
+          Compare {store.get().activeSource?.label} vs{" "}
+          {store.get().compareSource?.label}
+        </div>
+      ),
+      LeftPanel: () => <div />,
+      RightToolPanels: [],
+      commands: [],
+    };
+    const registry = createAnalyzeModuleRegistry([
+      {
+        ...baseManifest,
+        load: async () => ({ default: plugin }),
+      },
+    ]);
+    await registry.loadPlugin("analysis.runs");
+
     const dom = installSimulationPreparationTestDom();
     const container = dom.document.createElement("div");
     const root = createRoot(container as unknown as Element);
     try {
-      await act(async () => root.render(<AnalysisPlotsView activeSurface="comparison" datasetRefs={["table-a", "table-b"]} kernel={kernel} selectedDatasetRef="table-a" table={table("table-a", 1)} tableStatus="ready" />));
-      expect(container.textContent).toContain("Comparison unavailable");
-      expect(container.textContent).toContain("typed owner identities");
-      expect(findElements(container, (element) => element.getAttribute("data-testid") === "chart")).toHaveLength(0);
+      await act(async () => {
+        root.render(
+          <AnalysisPlotsView
+            kernel={kernel}
+            registry={registry}
+            store={store}
+          />,
+        );
+      });
+      const compareViews = findElements(
+        container,
+        (el) => el.getAttribute("data-testid") === "analyze-compare-view",
+      );
+      expect(compareViews).toHaveLength(1);
+      expect(compareViews[0]?.getAttribute("data-split-mode")).toBe("compare");
+      expect(compareViews[0]?.getAttribute("data-module-id")).toBe("analysis.runs");
+      expect(container.textContent).toContain("Compare Run A vs Run B");
     } finally {
       await act(async () => root.unmount());
       dom.restore();

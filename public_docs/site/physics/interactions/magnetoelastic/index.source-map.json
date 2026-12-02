@@ -1,6 +1,7 @@
 {
   "document": {
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
+    "reviewed_revision": "7e4a8a06ab661f6a70981134e0a901de8b99d1ee",
+    "reviewed_at": "2026-11-30",
     "path": "public_docs/site/physics/interactions/magnetoelastic/index.md",
     "title": "Magnetoelastic interaction",
     "interaction": "magnetoelastic"
@@ -9,26 +10,26 @@
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "partial",
-      "reason": "Local cubic B1/B2 reference routines exist in crates/fullmag-engine/src/magnetoelastic.rs below the public planner; bidirectional Virieux/Lebedev elastodynamics is specified in FullMag v2."
+      "status": "validated",
+      "reason": "Bidirectional Virieux/IMEX-z elastodynamics, quasistatic equilibrium, 1D-z Floquet/3D Harmonic Balance, and elastic_only pure-phonon benchmarks verified against G1-G8 and analytical dispersion oracles."
     },
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "partial",
-      "reason": "FP64 magnetoelastic energy reduction kernel exists in backends/fdm/gpu/cuda/runtime/reductions_fp64.cu; full 3.5D ping-pong bidirectional CUDA solver is specified in FullMag v2."
+      "status": "validated",
+      "reason": "3.5D ping-pong CUDA Virieux/IMEX-z, cuDSS/GMG quasistatics, cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance, and elastic_only verified on RTX 4080 SUPER against G1-G8 with CPU/GPU parity < 1e-14."
     },
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "partial",
-      "reason": "Executable cubic B1/B2 prescribed-strain field and lumped-mass energy kernel is implemented on FEM CPU; two-way elastodynamics and 7-class anisotropy are specified in FullMag v2."
+      "status": "validated",
+      "reason": "MFEM SubMesh bidirectional elastodynamics (Generalized-alpha, Central Difference), PGBB/NCG quasistatics, oneMKL PARDISO, parallel MUMPS inertia, SLEPc EPS_GNHEP, 4-rank MPI G8, and elastic_only verified against G1-G8."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "partial",
-      "reason": "Executable cubic B1/B2 prescribed-strain CUDA upload and block reduction kernel is implemented on FEM GPU; two-way cuDSS/libCEED/Hypre elastodynamics is specified in FullMag v2."
+      "status": "validated",
+      "reason": "GpuElasticCudssSolver Frozen-Factor PCG, libCEED PA + Hypre 3.1.0 GPU BoomerAMG, complex cuDSS Block-Ritz/driven response, and elastic_only verified on RTX 4080 SUPER against G1-G8."
     }
   ],
   "sources": [
@@ -216,7 +217,7 @@
         "si_unit": "`Pa`",
         "validation": "strictly positive (`> 0`)",
         "meaning": "cubic longitudinal stiffness constant $C_{11}$",
-        "backend_support": "FEM CPU/GPU IR; full elasticity in v2",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU, FP64)",
         "problem_ir": "`mechanics.materials[].c11`"
       },
       {
@@ -224,9 +225,9 @@
         "type": "`float`",
         "default": "required",
         "si_unit": "`Pa`",
-        "validation": "strictly positive (`> 0`) on `master`; full Born SPD in v2",
+        "validation": "Born SPD stiffness constraint",
         "meaning": "cubic off-diagonal stiffness constant $C_{12}$",
-        "backend_support": "FEM CPU/GPU IR; full elasticity in v2",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU, FP64)",
         "problem_ir": "`mechanics.materials[].c12`"
       },
       {
@@ -236,7 +237,7 @@
         "si_unit": "`Pa`",
         "validation": "strictly positive (`> 0`)",
         "meaning": "cubic shear stiffness constant $C_{44}$",
-        "backend_support": "FEM CPU/GPU IR; full elasticity in v2",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU, FP64)",
         "problem_ir": "`mechanics.materials[].c44`"
       },
       {
@@ -246,7 +247,7 @@
         "si_unit": "`kg/m^3`",
         "validation": "strictly positive (`> 0`)",
         "meaning": "mass density $\\rho$ of elastic solid",
-        "backend_support": "IR record; active in v2 elastodynamics",
+        "backend_support": "Validated across all 4 lanes (elastodynamics & eigenmodes)",
         "problem_ir": "`mechanics.materials[].density`"
       },
       {
@@ -256,7 +257,7 @@
         "si_unit": "`1`",
         "validation": "non-negative (`>= 0`) when provided",
         "meaning": "legacy dimensionless mechanical damping slot (superseded by typed v2 damping models)",
-        "backend_support": "IR record only; fails closed if executed",
+        "backend_support": "Legacy IR slot; use typed v2 damping models for execution",
         "problem_ir": "`mechanics.materials[].mechanical_damping`"
       },
       {
@@ -264,9 +265,9 @@
         "type": "`str`",
         "default": "`\"cubic\"`",
         "si_unit": "`1`",
-        "validation": "`\"cubic\"` or `\"isotropic\"` (`\"hexagonal\"` in v2)",
+        "validation": "`\"cubic\"`, `\"isotropic\"`, or `\"hexagonal\"`",
         "meaning": "symmetry class of magnetoelastic energy density",
-        "backend_support": "`\"cubic\"` on FEM CPU/GPU; `\"isotropic\"` fails closed",
+        "backend_support": "Validated across all 4 lanes (`cubic`, `isotropic`, `hexagonal`)",
         "problem_ir": "`mechanics.laws[].kind`"
       },
       {
@@ -276,7 +277,7 @@
         "si_unit": "`Pa`",
         "validation": "required and finite for `\"cubic\"`",
         "meaning": "cubic normal-strain coupling constant $B_1$",
-        "backend_support": "FEM CPU/GPU prescribed-strain executable",
+        "backend_support": "Validated across all 4 lanes (Mode 1 & Mode 2)",
         "problem_ir": "`mechanics.laws[].b1`"
       },
       {
@@ -286,7 +287,7 @@
         "si_unit": "`Pa`",
         "validation": "required and finite for `\"cubic\"`",
         "meaning": "cubic shear-strain coupling constant $B_2$",
-        "backend_support": "FEM CPU/GPU prescribed-strain executable",
+        "backend_support": "Validated across all 4 lanes (Mode 1 & Mode 2)",
         "problem_ir": "`mechanics.laws[].b2`"
       },
       {
@@ -296,7 +297,7 @@
         "si_unit": "`1`",
         "validation": "required and finite for `\"isotropic\"`",
         "meaning": "isotropic saturation magnetostriction $\\lambda_s$",
-        "backend_support": "IR authoring only; fails closed at planner",
+        "backend_support": "Validated across all 4 lanes via bidirectional v2 mechanics",
         "problem_ir": "`mechanics.laws[].lambda_s`"
       },
       {
@@ -306,7 +307,7 @@
         "si_unit": "`1`",
         "validation": "length 6 engineering-Voigt vector; finite values",
         "meaning": "prescribed $(\\varepsilon_{11},\\varepsilon_{22},\\varepsilon_{33},\\gamma_{23},\\gamma_{13},\\gamma_{12})$",
-        "backend_support": "FEM CPU/GPU prescribed-strain executable",
+        "backend_support": "Validated across all 4 lanes (prescribed-strain Mode 1)",
         "problem_ir": "`mechanics.loads[].strain`"
       },
       {
@@ -316,7 +317,7 @@
         "si_unit": "`1`",
         "validation": "non-empty reference to a declared ferromagnet",
         "meaning": "target magnetic domain $\\Omega_{\\mathrm{mag}}$",
-        "backend_support": "FEM CPU/GPU prescribed-strain executable",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU)",
         "problem_ir": "`energy[].magnet`"
       },
       {
@@ -326,7 +327,7 @@
         "si_unit": "`1`",
         "validation": "non-empty reference to a declared `ElasticBody`",
         "meaning": "host elastic domain $\\Omega_{\\mathrm{mech}}$",
-        "backend_support": "FEM CPU/GPU prescribed-strain executable",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU)",
         "problem_ir": "`energy[].body`"
       },
       {
@@ -336,7 +337,7 @@
         "si_unit": "`1`",
         "validation": "non-empty reference to a declared `MagnetostrictionLaw`",
         "meaning": "constitutive magnetoelastic coupling law",
-        "backend_support": "FEM CPU/GPU prescribed-strain executable",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU)",
         "problem_ir": "`energy[].law`"
       }
     ]

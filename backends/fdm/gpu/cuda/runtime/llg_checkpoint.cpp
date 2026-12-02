@@ -1,4 +1,5 @@
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "../integrators/fsal_policy.hpp"
 #include "llg_checkpoint_policy.hpp"
 
@@ -20,6 +21,7 @@ constexpr uint32_t kArrayFsal = UINT32_C(1) << 1;
 constexpr uint32_t kArrayAbmFn = UINT32_C(1) << 2;
 constexpr uint32_t kArrayAbmFn1 = UINT32_C(1) << 3;
 constexpr uint32_t kArrayAbmFn2 = UINT32_C(1) << 4;
+constexpr uint32_t kArrayMechState = UINT32_C(1) << 5;
 
 struct HeaderV1 {
     uint64_t magic0;
@@ -125,6 +127,14 @@ bool required_bytes_v4(
     }
     required = sizeof(HeaderV4) +
         arrays * components * ctx.cell_count * sizeof(double);
+    if (ctx.elasto_ws != nullptr) {
+        const uint64_t mech_bytes = elastodynamics::elasto_checkpoint_payload_bytes(ctx);
+        if (mech_bytes > std::numeric_limits<uint64_t>::max() - required) {
+            return false;
+        }
+        mask |= kArrayMechState;
+        required += mech_bytes;
+    }
     return true;
 }
 
@@ -458,6 +468,13 @@ int context_llg_checkpoint_export_v1(
           !copy_device_to_host(ctx, ctx.abm_f_n2, payload.data(), offset)))) {
         return FULLMAG_FDM_ERR_CUDA;
     }
+    if ((mask & kArrayMechState) != 0) {
+        const uint64_t mech_bytes = elastodynamics::elasto_checkpoint_payload_bytes(ctx);
+        if (!elastodynamics::elasto_checkpoint_export_raw(ctx, payload.data() + offset, mech_bytes)) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+        offset += mech_bytes;
+    }
     if (offset != required) {
         ctx.last_error = "LLG checkpoint export internal size mismatch";
         return FULLMAG_FDM_ERR_INTERNAL;
@@ -528,6 +545,13 @@ int context_llg_checkpoint_export_v2(
           !copy_device_to_host(ctx, ctx.abm_f_n1, payload.data(), offset) ||
           !copy_device_to_host(ctx, ctx.abm_f_n2, payload.data(), offset)))) {
         return FULLMAG_FDM_ERR_CUDA;
+    }
+    if ((mask & kArrayMechState) != 0) {
+        const uint64_t mech_bytes = elastodynamics::elasto_checkpoint_payload_bytes(ctx);
+        if (!elastodynamics::elasto_checkpoint_export_raw(ctx, payload.data() + offset, mech_bytes)) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+        offset += mech_bytes;
     }
     if (offset != required) {
         ctx.last_error = "LLG checkpoint v2 export internal size mismatch";
@@ -655,6 +679,13 @@ int context_llg_checkpoint_export_v4(
           !copy_device_to_host(ctx, ctx.abm_f_n2, payload.data(), offset)))) {
         return FULLMAG_FDM_ERR_CUDA;
     }
+    if ((mask & kArrayMechState) != 0) {
+        const uint64_t mech_bytes = elastodynamics::elasto_checkpoint_payload_bytes(ctx);
+        if (!elastodynamics::elasto_checkpoint_export_raw(ctx, payload.data() + offset, mech_bytes)) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+        offset += mech_bytes;
+    }
     if (offset != required) {
         ctx.last_error = "LLG checkpoint v4 export internal size mismatch";
         return FULLMAG_FDM_ERR_INTERNAL;
@@ -759,6 +790,25 @@ int context_llg_checkpoint_import_v4(
 
     const bool include_fsal = (expected_mask & kArrayFsal) != 0;
     const bool include_abm_history = (expected_mask & kArrayAbmFn) != 0;
+    const bool include_mech = (expected_mask & kArrayMechState) != 0;
+    const uint64_t vec_bytes =
+        static_cast<uint64_t>(ctx.cell_count) * 3u *
+        (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE ? sizeof(double) : sizeof(float));
+    const uint64_t mag_vec_count =
+        1u + (include_fsal ? 1u : 0u) + (include_abm_history ? 3u : 0u);
+    const uint64_t expected_mech_offset = sizeof(header) + mag_vec_count * vec_bytes;
+    const uint64_t mech_bytes =
+        include_mech ? elastodynamics::elasto_checkpoint_payload_bytes(ctx) : 0u;
+    if (expected_mech_offset + mech_bytes != exact_bytes) {
+        ctx.last_error = "LLG checkpoint v4 import internal size mismatch";
+        return FULLMAG_FDM_ERR_INTERNAL;
+    }
+    if (include_mech &&
+        !elastodynamics::elasto_checkpoint_validate_raw(
+            ctx, payload.data() + expected_mech_offset, mech_bytes)) {
+        ctx.last_error = "LLG checkpoint v4 mechanical state block header mismatch";
+        return FULLMAG_FDM_ERR_ABI;
+    }
     if (!context_prepare_checkpoint_import_staging(
             ctx, include_fsal, include_abm_history)) {
         if (ctx.last_error.empty()) {
@@ -781,7 +831,20 @@ int context_llg_checkpoint_import_v4(
               ctx, ctx.gpu_transport_pre_step_abm_f_n2, payload.data(), offset)))) {
         return FULLMAG_FDM_ERR_CUDA;
     }
+    if (offset != expected_mech_offset) {
+        ctx.last_error = "LLG checkpoint v4 import internal size mismatch";
+        return FULLMAG_FDM_ERR_INTERNAL;
+    }
+    if (include_mech) {
+        if (!elastodynamics::elasto_checkpoint_import_raw(ctx, payload.data() + offset, mech_bytes)) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+        offset += mech_bytes;
+    }
     if (offset != exact_bytes) {
+        if (include_mech) {
+            (void)elastodynamics::elasto_restore_state_from_pre_step(ctx, nullptr);
+        }
         ctx.last_error = "LLG checkpoint v4 import internal size mismatch";
         return FULLMAG_FDM_ERR_INTERNAL;
     }
@@ -822,6 +885,58 @@ int context_llg_checkpoint_import_v4(
     context_discard_pre_step_state(ctx);
     context_invalidate_observables(ctx);
     ctx.last_error.clear();
+    return FULLMAG_FDM_OK;
+}
+
+int context_get_mech_checkpoint_v1(
+    Context &ctx,
+    void *out_buffer,
+    uint64_t buffer_capacity,
+    uint64_t *out_written_bytes)
+{
+    if (out_written_bytes == nullptr) {
+        ctx.last_error = "mech checkpoint query requires non-null out_written_bytes";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx.elasto_ws == nullptr) {
+        *out_written_bytes = 0;
+        ctx.last_error = "elastodynamics workspace is not bound on this context";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const uint64_t req = elastodynamics::elasto_checkpoint_payload_bytes(ctx);
+    *out_written_bytes = req;
+    if (out_buffer == nullptr) {
+        return FULLMAG_FDM_OK;
+    }
+    if (buffer_capacity < req) {
+        ctx.last_error = "mech checkpoint buffer capacity too small";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (!elastodynamics::elasto_checkpoint_export_raw(
+            ctx, reinterpret_cast<std::byte *>(out_buffer), buffer_capacity)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    return FULLMAG_FDM_OK;
+}
+
+int context_set_mech_checkpoint_v1(
+    Context &ctx,
+    const void *in_buffer,
+    uint64_t buffer_size)
+{
+    if (ctx.elasto_ws == nullptr) {
+        ctx.last_error = "elastodynamics workspace is not bound on this context";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (in_buffer == nullptr || buffer_size == 0) {
+        ctx.last_error = "mech checkpoint restore requires non-null payload";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (!elastodynamics::elasto_checkpoint_import_raw(
+            ctx, reinterpret_cast<const std::byte *>(in_buffer), buffer_size)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    context_invalidate_observables(ctx);
     return FULLMAG_FDM_OK;
 }
 

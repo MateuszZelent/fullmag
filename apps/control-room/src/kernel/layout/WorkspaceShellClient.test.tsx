@@ -92,12 +92,14 @@ afterEach(() => {
 });
 
 describe("WorkspaceShellClient Home entry surface", () => {
-  it("opens a read-only saved playback shell without a session and returns to Home on close", async () => {
+  it("opens the unified Analyze workspace for standalone saved results without a session and returns to Home on close", async () => {
     const playback = new SavedResultsPlaybackController();
     playback.open({ itemId: "result-source-less", name: "orphaned-run" });
     const kernel = makeKernel(
       vi.fn(async () => ({ schema_version: "2.0.0", sessions: [] })),
-      vi.fn(),
+      vi.fn(async () => {
+        throw new Error("no active session in standalone playback test");
+      }),
       undefined,
       { savedResultsPlayback: playback },
     );
@@ -105,14 +107,11 @@ describe("WorkspaceShellClient Home entry surface", () => {
 
     try {
       await settle();
-      expect(findByAttribute(container, "data-saved-results-playback", "read-only")).toBeTruthy();
-      expect(container.textContent).toContain("Saved results · read only");
-      expect(container.textContent).toContain("orphaned-run");
-      expect(findByAttribute(container, "data-slot-id", "viewport-aux")).toBeNull();
-      expect(findByAttribute(container, "data-slot-id", "panel-bottom")).toBeNull();
+      expect(findByAttribute(container, "data-workspace-session-mode", "standalone-folder")).toBeTruthy();
+      expect(findByAttribute(container, "data-workspace-surface", "analyze")).toBeTruthy();
+      expect(kernel.layout.get().activeViewportMainModuleId).toBe("analysis-plots");
       expect(findByAttribute(container, "data-slot-id", "start-screen")).toBeNull();
-      expect(findByAttribute(container, "data-saved-playback-viewport", "mounted")).toBeTruthy();
-      expect(findByAttribute(container, "data-saved-results-folder-summary", "read-only")).toBeTruthy();
+      expect(findByAttribute(container, "data-analyze-playback-viewport", "mounted")).toBeTruthy();
 
       await act(async () => playback.close());
       await settle();
@@ -196,7 +195,7 @@ describe("WorkspaceShellClient Home entry surface", () => {
 
     try {
       expect(findByAttribute(container, "data-state", "home-session-reconnecting")).toBeTruthy();
-      expect(container.textContent).toContain("Home remains available");
+      expect(container.textContent).toContain("Home and Analyze Studio remain available");
       expect(container.textContent).not.toContain("Checking for sessions");
       expect(findByAttribute(container, "data-slot-id", "start-screen")).toBeTruthy();
       expect(currentStatus).not.toHaveBeenCalled();
@@ -252,7 +251,7 @@ describe("WorkspaceShellClient Home entry surface", () => {
       await settle();
       const homeShell = findByAttribute(container, "data-state", "home-session-reconnecting");
       expect(homeShell).toBeTruthy();
-      expect(container.textContent).toContain("Home remains available");
+      expect(container.textContent).toContain("Home and Analyze Studio remain available");
       expect(container.textContent).not.toContain("Session list unavailable");
       const home = findByAttribute(container, "data-slot-id", "start-screen");
       expect(home).toBeTruthy();
@@ -560,7 +559,7 @@ describe("WorkspaceShellClient Home entry surface", () => {
     try {
       await settle();
       expect(findByAttribute(container, "data-state", "home-session-reconnecting")).toBeTruthy();
-      expect(container.textContent).toContain("Home remains available");
+      expect(container.textContent).toContain("Home and Analyze Studio remain available");
       expect(container.textContent).not.toContain("Session list unavailable");
       expect(findByAttribute(container, "data-slot-id", "start-screen")).toBeTruthy();
       for (const name of LAUNCH_TILE_NAMES) expect(container.textContent).toContain(name);
@@ -618,7 +617,7 @@ describe("WorkspaceShellClient Home entry surface", () => {
       await settle();
       const homeShell = findByAttribute(container, "data-state", "home-session-reconnecting");
       expect(homeShell).toBeTruthy();
-      expect(container.textContent).toContain("Home remains available");
+      expect(container.textContent).toContain("Home and Analyze Studio remain available");
       expect(container.textContent).not.toContain("Checking for sessions");
       expect(findByAttribute(container, "data-slot-id", "start-screen")).toBeTruthy();
       expect(launchTile(container, "start.new-fdm")?.getAttribute("disabled")).not.toBeNull();
@@ -689,7 +688,7 @@ describe("WorkspaceShellClient Home entry surface", () => {
       await settle();
       const homeShell = findByAttribute(container, "data-state", "home-session-reconnecting");
       expect(homeShell).toBeTruthy();
-      expect(container.textContent).toContain("Home remains available");
+      expect(container.textContent).toContain("Home and Analyze Studio remain available");
       expect(container.textContent).not.toContain("Checking for sessions");
       expect(findByAttribute(container, "data-slot-id", "start-screen")).toBeTruthy();
       expect(launchTile(container, "start.new-fdm")?.getAttribute("disabled")).not.toBeNull();
@@ -794,11 +793,11 @@ function makeKernel(
   });
   if (options.savedResultsPlayback) {
     modules.register({
-      id: "viewport-3d",
-      title: "Saved playback viewport",
+      id: "analysis-plots",
+      title: "Analyze Studio",
       version: "0.1.0",
       slots: ["viewport-main"],
-      component: async () => ({ default: () => <div data-saved-playback-viewport="mounted" /> }),
+      component: async () => ({ default: () => <div data-analyze-playback-viewport="mounted" /> }),
     });
   }
   for (const command of SHELL_COMMANDS) commands.register(command);

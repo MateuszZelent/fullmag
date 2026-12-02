@@ -742,6 +742,24 @@ fn build_fem_target(
     };
     let mut selected = select_fem_monitor_target(mesh, &elements, target);
     intersect_masks(&mut selected, &runtime_scope);
+    if let EntityMapping::ExplicitLocalToGlobal(local_to_global) = mapping {
+        let mut mapped_node = vec![false; mesh.nodes.len()];
+        for &global in local_to_global {
+            if let Some(slot) = mapped_node.get_mut(global as usize) {
+                *slot = true;
+            }
+        }
+        for (element, flag) in elements.iter().zip(selected.iter_mut()) {
+            if *flag
+                && !element
+                    .nodes()
+                    .iter()
+                    .all(|&node| mapped_node.get(node as usize).copied().unwrap_or(false))
+            {
+                *flag = false;
+            }
+        }
+    }
     let selected_entity_ids = selected
         .iter()
         .enumerate()

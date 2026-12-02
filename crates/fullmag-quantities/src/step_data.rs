@@ -283,6 +283,8 @@ pub struct GlobalQuantityRow {
     pub e_dmi: f64,
     #[serde(default, alias = "E_rotated_dmi")]
     pub e_rotated_dmi: f64,
+    #[serde(default, alias = "E_mel")]
+    pub e_mel: f64,
     pub e_el: f64,
     pub e_kin_el: f64,
     pub e_total: f64,
@@ -316,8 +318,9 @@ impl GlobalQuantityRow {
             "e_ani" => Some(self.e_ani),
             "e_dmi" => Some(self.e_dmi),
             "e_rotated_dmi" => Some(self.e_rotated_dmi),
-            "e_el" => Some(self.e_el),
-            "e_kin_el" => Some(self.e_kin_el),
+            "e_mel" | "E_mel" => Some(self.e_mel),
+            "e_el" | "E_el" => Some(self.e_el),
+            "e_kin_el" | "E_kin_el" => Some(self.e_kin_el),
             "e_total" => Some(self.e_total),
             "elastic_residual_norm" => Some(self.elastic_residual_norm),
             "mx" => Some(self.mx),

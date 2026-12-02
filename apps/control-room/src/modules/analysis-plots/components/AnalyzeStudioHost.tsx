@@ -1,0 +1,346 @@
+"use client";
+
+import {
+  Component,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+  type ErrorInfo,
+  type ReactNode,
+} from "react";
+
+import {
+  ANALYZE_MODULE_REGISTRY,
+  analysisContextStore,
+  derivedDatasetRegistry,
+  useAnalysisContextSelector,
+  type AnalysisContextStore,
+  type AnalyzeModuleId,
+  type AnalyzeModuleRegistry,
+  type DerivedDatasetRegistry,
+} from "@/kernel/analysis";
+import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
+import type { KernelApi } from "@/kernel/types";
+import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/shared/ui/Resizable";
+import { cn } from "@/shared/utils/className";
+
+import { AnalyzeStateNotice } from "./AnalyzeStateNotice";
+import {
+  extractErrorMessage,
+  loadAnalyzePluginState,
+  resolveAnalyzeStudioLayout,
+  type AnalyzePluginLoadState,
+} from "./analyzeStudioHostModel";
+import { formatAnalyzeModuleFallbackLabel } from "./analyzeTopBarModel";
+import { LiveSessionAnalysisWorkbench } from "./LiveSessionAnalysisWorkbench";
+import { SpatialModeViewerPane } from "./SpatialModeViewerPane";
+
+export {
+  extractErrorMessage,
+  loadAnalyzePluginState,
+  resolveAnalyzeStudioLayout,
+  type AnalyzePluginLoadState,
+  type AnalyzeStudioLayoutPlan,
+} from "./analyzeStudioHostModel";
+
+export interface PluginErrorBoundaryProps {
+  readonly moduleId: AnalyzeModuleId;
+  readonly moduleLabel: string;
+  readonly children: ReactNode;
+  readonly onError?: (error: Error, moduleId: AnalyzeModuleId) => void;
+}
+
+interface PluginErrorBoundaryState {
+  readonly caughtError: Error | null;
+}
+
+/**
+ * Isolated per-plugin React ErrorBoundary so a runtime crash inside one
+ * Analyze module never crashes the Control Room shell or blocks other modules.
+ */
+export class PluginErrorBoundary extends Component<
+  PluginErrorBoundaryProps,
+  PluginErrorBoundaryState
+> {
+  override state: PluginErrorBoundaryState = { caughtError: null };
+
+  static getDerivedStateFromError(error: Error): PluginErrorBoundaryState {
+    return { caughtError: error };
+  }
+
+  override componentDidCatch(error: Error, _info: ErrorInfo): void {
+    this.props.onError?.(error, this.props.moduleId);
+  }
+
+  override componentDidUpdate(prevProps: PluginErrorBoundaryProps): void {
+    if (prevProps.moduleId !== this.props.moduleId && this.state.caughtError !== null) {
+      this.setState({ caughtError: null });
+    }
+  }
+
+  private readonly handleReset = (): void => {
+    this.setState({ caughtError: null });
+  };
+
+  override render(): ReactNode {
+    if (this.state.caughtError) {
+      return (
+        <div className="fm-analyze-studio__scroll">
+          <AnalyzeStateNotice
+            actionLabel="Retry module"
+            detail={this.props.moduleId}
+            message={extractErrorMessage(this.state.caughtError)}
+            onAction={this.handleReset}
+            state="error"
+            title={`${this.props.moduleLabel} failed to render`}
+          />
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export interface AnalyzeStudioHostProps {
+  readonly kernel?: KernelApi | null;
+  readonly store?: AnalysisContextStore;
+  readonly registry?: AnalyzeModuleRegistry;
+  readonly datasetRegistry?: DerivedDatasetRegistry;
+  readonly phaseClock?: AnalysisFieldOverlayPhaseClock | null;
+  readonly className?: string;
+  readonly onPluginError?: (error: Error, moduleId: AnalyzeModuleId) => void;
+  readonly onRoiBoxSelect?: (roiBox: [number, number, number, number] | null) => void;
+}
+
+const ANALYZE_SURFACE_STYLE: CSSProperties = {
+  ["--fm-workspace-surface" as string]: "analyze",
+};
+
+/**
+ * Thin, 100% physics-free host for the Mauve Analyze Studio.
+ *
+ * Responsibilities:
+ *   1. Lazily loads the active `AnalyzeModulePlugin` solely via `ANALYZE_MODULE_REGISTRY.loadPlugin(activeModuleId)`.
+ *   2. Wraps every plugin workspace in an isolated `PluginErrorBoundary` + `loading` state.
+ *   3. Exclusively owns the Master–Detail `ResizablePanelGroup` between `plugin.CenterWorkspace`
+ *      and the pure-Canvas2D `SpatialModeViewerPane` (`[Charts | Analyze 2D | Analyze 3D]` ×
+ *      `[Solo | + 2D | + 3D | A vs B]`), keeping `ViewportTabHost` strictly Live-only.
+ */
+export function AnalyzeStudioHost({
+  kernel = null,
+  store,
+  registry = ANALYZE_MODULE_REGISTRY,
+  datasetRegistry = derivedDatasetRegistry,
+  phaseClock,
+  className,
+  onPluginError,
+  onRoiBoxSelect,
+}: AnalyzeStudioHostProps = {}) {
+  const activeStore = store ?? kernel?.analysisContext ?? analysisContextStore;
+  const resolvedPhaseClock = phaseClock ?? kernel?.analysisFieldOverlay?.phaseClock ?? null;
+  const sessionMode = useWorkspaceSessionMode();
+
+  const activeModuleId = useAnalysisContextSelector((s) => s.activeModuleId, {
+    store: activeStore,
+  });
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource, {
+    store: activeStore,
+  });
+  const viewSurface = useAnalysisContextSelector((s) => s.viewSurface, {
+    store: activeStore,
+  });
+  const splitMode = useAnalysisContextSelector((s) => s.splitMode, {
+    store: activeStore,
+  });
+
+  const hasLiveKernel = Boolean(
+    kernel &&
+      typeof kernel === "object" &&
+      "selection" in kernel &&
+      kernel.selection &&
+      "resources" in kernel &&
+      kernel.resources &&
+      "api" in kernel &&
+      kernel.api,
+  );
+  const showLiveSessionWorkbench =
+    hasLiveKernel &&
+    sessionMode === "live-session" &&
+    activeSource === null &&
+    activeModuleId === "analysis.runs";
+
+  const manifest = useSyncExternalStore(
+    useCallback((listener) => registry.subscribe(listener), [registry]),
+    useCallback(() => registry.getManifest(activeModuleId) ?? null, [registry, activeModuleId]),
+    useCallback(() => registry.getManifest(activeModuleId) ?? null, [registry, activeModuleId]),
+  );
+
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const cachedPlugin = registry.getLoadedPlugin(activeModuleId) ?? null;
+  const [asyncLoadState, setAsyncLoadState] = useState<AnalyzePluginLoadState | null>(null);
+
+  useEffect(() => {
+    if (cachedPlugin) return;
+    let cancelled = false;
+    void loadAnalyzePluginState(registry, activeModuleId).then((result) => {
+      if (cancelled) return;
+      setAsyncLoadState(result);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeModuleId, cachedPlugin, registry, reloadNonce]);
+
+  const loadState: AnalyzePluginLoadState = cachedPlugin
+    ? { status: "ready", moduleId: activeModuleId, plugin: cachedPlugin, error: null }
+    : asyncLoadState && asyncLoadState.moduleId === activeModuleId
+      ? asyncLoadState
+      : { status: "loading", moduleId: activeModuleId, plugin: null, error: null };
+
+  const moduleLabel =
+    manifest?.label ??
+    (loadState.status === "ready" ? loadState.plugin.label : null) ??
+    formatAnalyzeModuleFallbackLabel(activeModuleId);
+
+  const spatialCapabilities =
+    (loadState.status === "ready" ? loadState.plugin.spatialCapabilities : null) ??
+    manifest?.spatialCapabilities ??
+    null;
+
+  const layoutPlan = useMemo(
+    () => resolveAnalyzeStudioLayout(viewSurface, splitMode, spatialCapabilities),
+    [viewSurface, splitMode, spatialCapabilities],
+  );
+
+  const handleRetryLoad = useCallback(() => {
+    setReloadNonce((n) => n + 1);
+  }, []);
+
+  const renderMasterWorkspace = () => {
+    if (showLiveSessionWorkbench && kernel) {
+      return (
+        <PluginErrorBoundary
+          key="live-session-workbench"
+          moduleId={activeModuleId}
+          moduleLabel={moduleLabel}
+          onError={onPluginError}
+        >
+          <div className="fm-analyze-studio__master" data-analyze-plugin-master={activeModuleId}>
+            <LiveSessionAnalysisWorkbench kernel={kernel} />
+          </div>
+        </PluginErrorBoundary>
+      );
+    }
+
+    if (loadState.status === "loading" || loadState.moduleId !== activeModuleId) {
+      return (
+        <div className="fm-analyze-studio__scroll">
+          <AnalyzeStateNotice
+            detail={activeModuleId}
+            message={`Loading ${moduleLabel} workspace...`}
+            state="loading"
+            title={`Loading ${moduleLabel}`}
+          />
+        </div>
+      );
+    }
+
+    if (loadState.status === "error") {
+      return (
+        <div className="fm-analyze-studio__scroll">
+          <AnalyzeStateNotice
+            actionLabel="Retry load"
+            detail={activeModuleId}
+            message={loadState.error}
+            onAction={handleRetryLoad}
+            state="error"
+            title={`Unable to load ${moduleLabel}`}
+          />
+        </div>
+      );
+    }
+
+    const CenterWorkspace = loadState.plugin.CenterWorkspace;
+    return (
+      <PluginErrorBoundary
+        key={activeModuleId}
+        moduleId={activeModuleId}
+        moduleLabel={moduleLabel}
+        onError={onPluginError}
+      >
+        <div className="fm-analyze-studio__master" data-analyze-plugin-master={activeModuleId}>
+          <CenterWorkspace
+            moduleId={activeModuleId}
+            splitMode={splitMode}
+            viewSurface={viewSurface}
+          />
+        </div>
+      </PluginErrorBoundary>
+    );
+  };
+
+  const renderSpatialDetail = (spatialMode: "2d" | "3d" | "compare-ab") => (
+    <div className="fm-analyze-studio__detail" data-analyze-spatial-detail={spatialMode}>
+      <SpatialModeViewerPane
+        datasetRegistry={datasetRegistry}
+        mode={spatialMode}
+        onRoiBoxSelect={onRoiBoxSelect}
+        phaseClock={resolvedPhaseClock}
+        roiBrushingEnabled={spatialCapabilities?.supportsRoiBrushing !== false}
+        store={activeStore}
+      />
+    </div>
+  );
+
+  return (
+    <div
+      className={cn("fm-analyze-studio", className)}
+      data-analyze-layout={layoutPlan.kind}
+      data-analyze-module-id={activeModuleId}
+      data-analyze-split-mode={splitMode}
+      data-analyze-view-surface={viewSurface}
+      data-webgl-contexts="0"
+      data-workspace-surface="analyze"
+      style={ANALYZE_SURFACE_STYLE}
+    >
+      <div className="fm-analyze-studio__stage">
+        {layoutPlan.kind === "charts-solo" ? (
+          renderMasterWorkspace()
+        ) : layoutPlan.kind === "spatial-solo" ? (
+          renderSpatialDetail(layoutPlan.spatialMode)
+        ) : (
+          <ResizablePanelGroup
+            autoSaveId={`fullmag-analyze-studio:master-detail:v1:${layoutPlan.spatialMode}`}
+            className="fm-analyze-studio__split-group"
+            direction="horizontal"
+            panelCount={2}
+          >
+            <ResizablePanel
+              defaultSize={`${layoutPlan.masterDefaultSize}%`}
+              id="analyze-master"
+              minSize="28%"
+            >
+              {renderMasterWorkspace()}
+            </ResizablePanel>
+            <ResizableHandle
+              aria-label="Resize charts and spatial viewer"
+              className="fm-resize-handle--vertical fm-analyze-studio__resize-handle"
+            />
+            <ResizablePanel
+              defaultSize={`${layoutPlan.detailDefaultSize}%`}
+              id="analyze-spatial-detail"
+              minSize="24%"
+            >
+              {renderSpatialDetail(layoutPlan.spatialMode)}
+            </ResizablePanel>
+          </ResizablePanelGroup>
+        )}
+      </div>
+    </div>
+  );
+}

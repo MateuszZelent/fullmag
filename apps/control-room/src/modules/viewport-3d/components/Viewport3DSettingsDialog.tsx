@@ -21,8 +21,9 @@ import {
   type Viewport3DQualityProfileId,
 } from "@/shared/viewport3dQualityLabels";
 
-import { Viewport3DVisualizationModeControl } from "./Viewport3DVisualizationModeControl";
+import { Viewport3DPngToggles } from "../export/Viewport3DPngToggles";
 import { viewport3dStore, useViewport3DCommandState } from "../viewport3dStore";
+import { Viewport3DVisualizationModeControl } from "./Viewport3DVisualizationModeControl";
 
 function EffectToggle({
   id,
@@ -164,7 +165,7 @@ export function Viewport3DSettingsDialog({ onCommand }: { onCommand: (id: string
             <Choice id="fm-view-export-background" label="PNG background" value={a.exportBackground} options={[["view", "Match viewport"], ["transparent", "Transparent"]]} onChange={(v) => viewport3dStore.setAppearance({ exportBackground: v as typeof a.exportBackground })} />
             <Choice id="fm-view-export-scale" label="PNG resolution" value={String(a.exportScale)} options={[["1", "1× viewport"], ["2", "2× viewport"], ["4", "4× viewport"]]} onChange={(v) => viewport3dStore.setAppearance({ exportScale: Number(v) as typeof a.exportScale })} />
             <p>PNG is rendered at the selected resolution with the current geometry effects. Large exports may require a lower scale on this device.</p>
-            <EffectToggle id="fm-view-export-annotations" label="Include annotations" description="Include the reference scale, legend and orientation in the captured image." enabled={a.exportAnnotations} onToggle={(exportAnnotations) => viewport3dStore.setAppearance({ exportAnnotations })} />
+            <Viewport3DPngToggles appearance={a} idPrefix="fm-view-export-dialog" />
             <Button variant="secondary" onClick={() => { viewport3dStore.setSettingsDialogOpen(false); onCommand("viewport-3d.capture-frame"); }}>Export PNG</Button>
           </SettingsSection>
         </div>

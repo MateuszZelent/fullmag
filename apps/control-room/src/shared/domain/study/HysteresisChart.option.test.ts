@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildHysteresisChartOption,
+  formatHysteresisChartTooltip,
   HYSTERESIS_CHART_SET_OPTION_OPTS,
   type HysteresisChartColors,
   type HysteresisChartOptionInput,
@@ -101,9 +102,32 @@ describe("buildHysteresisChartOption", () => {
     expect(line.markLine).toEqual({ data: [] });
   });
 
-  it("applies live updates without update tweening", () => {
-    expect(buildHysteresisChartOption(input({ liveSweep: true })).animationDurationUpdate).toBe(0);
-    expect(buildHysteresisChartOption(input({ liveSweep: false })).animationDurationUpdate).toBeGreaterThan(0);
+  it("disables animated jitter on both live and settled updates", () => {
+    const liveOption = buildHysteresisChartOption(input({ liveSweep: true }));
+    const settledOption = buildHysteresisChartOption(input({ liveSweep: false }));
+    expect(liveOption.animation).toBe(false);
+    expect(liveOption.animationDurationUpdate).toBe(0);
+    expect(settledOption.animation).toBe(false);
+    expect(settledOption.animationDurationUpdate).toBe(0);
+  });
+
+  it("escapes untrusted HTML inside hysteresis tooltip strings", () => {
+    const html = formatHysteresisChartTooltip(
+      {
+        data: [25, 0.5, 1],
+        seriesId: "branch:<img src=x onerror=alert(1)>",
+        seriesName: "<script>alert(1)</script>",
+      },
+      {
+        branchMode: "<b>major_loop</b>",
+        points: [],
+        xAxisUnit: "mT",
+      },
+    );
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("<img");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("&lt;b&gt;major_loop&lt;/b&gt;");
   });
 
   it("keeps the user's zoom window on updates of an existing instance", () => {

@@ -1165,7 +1165,9 @@ enum DirectPreviewValues {
 }
 
 pub(crate) fn can_materialize_preview_quantity(id: QuantityId) -> bool {
-    direct_field_values_available(id.as_str()) || direct_scalar_values_available(id.as_str())
+    direct_field_values_available(id.as_str())
+        || direct_scalar_values_available(id.as_str())
+        || super::elastodynamics_driver::is_mechanical_field_name(id.as_str())
 }
 
 fn select_direct_preview_values(
@@ -1753,6 +1755,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
     } else {
         build_snapshot_problem_and_state(plan)?
     };
+    let has_coupled_checkpoint = coupled_checkpoint.is_some();
     let mut restored_frozen_checkpoint = None;
     let mut restored_abm3_checkpoint = None;
     let mut restored_checkpoint =
@@ -2036,14 +2039,18 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
     let mut artifacts = if let Some(writer) = artifact_writer {
         ArtifactRecorder::streaming(provenance.clone(), writer)
     } else {
-        ArtifactRecorder::in_memory(provenance)
+        ArtifactRecorder::in_memory(provenance.clone())
     };
 
     let mut scalar_schedules = collect_scalar_schedules(outputs)?;
     let mut field_schedules = collect_field_schedules(outputs)?;
     if spin_transport.is_some() {
+        let origin = plan.time_stage.start_time_s;
         for schedule in scalar_schedules.iter_mut().chain(field_schedules.iter_mut()) {
-            schedule.next_time = plan.time_stage.start_time_s;
+            schedule.next_time = origin;
+        }
+        if origin != 0.0 && !field_schedules.is_empty() {
+            artifacts.start_field_schedule(origin, crate::schedules::FieldScheduleClock::Solver)?;
         }
     }
     let mut time_events = crate::time_events::build_resolved_stage_event_schedule_with_origin(
@@ -2099,6 +2106,32 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
     let autosave_initial_field_names: Vec<String> = Vec::new();
     if terminal.is_some() { artifacts.begin_terminal_history(outputs)?; }
 
+
+    if let Some(elasto_plan) = plan
+        .elastodynamics
+        .as_ref()
+        .filter(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
+    {
+        if live.is_some()
+            || has_coupled_checkpoint
+            || terminal.is_some()
+            || spin_transport.is_some()
+        {
+            return Err(RunError {
+                message: "bidirectional FDM CPU elastodynamics does not support live preview/callbacks, checkpoints, terminal replay, or spin-transport coupling yet".to_string(),
+            });
+        }
+        return super::elastodynamics_driver::execute_coupled_single_grid_fdm_cpu(
+            plan,
+            elasto_plan,
+            problem,
+            state,
+            until_seconds,
+            outputs,
+            artifacts,
+            provenance,
+        );
+    }
 
     if default_scalar_trace {
         record_scalar_snapshot(
@@ -5411,6 +5444,183 @@ impl<'a> DirectFieldSnapshotCache<'a> {
         }
         Ok(self.torque_field.as_deref().expect("cached torque field"))
     }
+}
+
+/// Materialize ANY magnetic / energy-density field snapshot advertised on `fdm_cpu_reference`
+/// for bidirectional single-grid elastodynamics (reusing `DirectFieldSnapshotCache` with exact
+/// coupled `H_mel` and coupled `eden_mel`, and failing closed on unknown observables!).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn materialize_coupled_magnetic_field_snapshot(
+    problem: &ExchangeLlgProblem,
+    state: &ExchangeLlgState,
+    h_mel_mag: &[Vector3],
+    eden_mel_mag: &[f64],
+    name: &str,
+    step: u64,
+    time: f64,
+    solver_dt: f64,
+    revision: u64,
+) -> Result<FieldSnapshot, RunError> {
+    let mut cache =
+        DirectFieldSnapshotCache::new_with_source_fields(problem, state, None, None, Some(h_mel_mag));
+
+    // Exact H_mel (or component projection H_mel.x/.y/.z)
+    if name == "H_mel" || name.starts_with("H_mel.") {
+        let comp = name.split_once('.').map(|(_, c)| c);
+        let projected = project_component(h_mel_mag, comp, name)?;
+        return Ok(FieldSnapshot {
+            name: name.to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 3,
+            component_order: "xyz".to_string(),
+            location: "sample".to_string(),
+            scope: "full".to_string(),
+            revision,
+            values: FieldSnapshot::flatten_vec3(projected),
+        });
+    }
+
+    // Alias H_dmi_rotated -> H_rotated_dmi (advertised in capabilities.rs as QuantityId::HDmiRotated)
+    let canonical_name = if name == "H_dmi_rotated" {
+        "H_rotated_dmi"
+    } else if let Some(suffix) = name.strip_prefix("H_dmi_rotated.") {
+        // Handle component projections H_dmi_rotated.x/.y/.z
+        let mapped = format!("H_rotated_dmi.{suffix}");
+        let values = cache.select(&mapped)?;
+        return Ok(FieldSnapshot {
+            name: name.to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 3,
+            component_order: "xyz".to_string(),
+            location: "sample".to_string(),
+            scope: "full".to_string(),
+            revision,
+            values: FieldSnapshot::flatten_vec3(values),
+        });
+    } else if name == "FrozenSpins" {
+        "frozen_spins"
+    } else {
+        name
+    };
+
+    // Scalar energy-density & material/mask observables (1 component per magnetic cell)
+    if canonical_name == "eden_drive" {
+        let m_vec = cache.base_values("m", name)?.to_vec();
+        let h_drv = cache.base_values("H_drive", name)?.to_vec();
+        let values: Vec<f64> = (0..m_vec.len())
+            .map(|i| {
+                let ms = problem.ms_at(i);
+                -fullmag_engine::MU0
+                    * ms
+                    * (m_vec[i][0] * h_drv[i][0]
+                        + m_vec[i][1] * h_drv[i][1]
+                        + m_vec[i][2] * h_drv[i][2])
+            })
+            .collect();
+        return Ok(FieldSnapshot {
+            name: name.to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 1,
+            component_order: "scalar".to_string(),
+            location: "sample".to_string(),
+            scope: "full".to_string(),
+            revision,
+            values,
+        });
+    }
+    if canonical_name == "eden_total" {
+        let mut total = cache.select_scalar("eden_total")?;
+        // Include rotated DMI, regional drive, and coupled bidirectional magnetoelastic density!
+        let rot_dmi = cache.select_scalar("eden_rotated_dmi")?;
+        let m_vec = cache.base_values("m", name)?.to_vec();
+        let h_drv = cache.base_values("H_drive", name)?.to_vec();
+        for i in 0..total.len() {
+            let ms = problem.ms_at(i);
+            let e_drv = -fullmag_engine::MU0
+                * ms
+                * (m_vec[i][0] * h_drv[i][0]
+                    + m_vec[i][1] * h_drv[i][1]
+                    + m_vec[i][2] * h_drv[i][2]);
+            total[i] += rot_dmi[i] + e_drv + eden_mel_mag.get(i).copied().unwrap_or(0.0);
+        }
+        return Ok(FieldSnapshot {
+            name: name.to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 1,
+            component_order: "scalar".to_string(),
+            location: "sample".to_string(),
+            scope: "full".to_string(),
+            revision,
+            values: total,
+        });
+    }
+    if canonical_name == "frozen_spins" {
+        let values = match problem.frozen_spins() {
+            Some(fs) => fs.mask().iter().map(|frozen| f64::from(*frozen)).collect(),
+            None => vec![0.0_f64; state.magnetization().len()],
+        };
+        return Ok(FieldSnapshot {
+            name: name.to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 1,
+            component_order: "scalar".to_string(),
+            location: "sample".to_string(),
+            scope: "full".to_string(),
+            revision,
+            values,
+        });
+    }
+    if matches!(
+        canonical_name,
+        "eden_ex"
+            | "eden_demag"
+            | "eden_ext"
+            | "eden_ani"
+            | "eden_dmi"
+            | "eden_rotated_dmi"
+            | "mat_ms"
+            | "mat_aex"
+            | "mat_alpha"
+    ) {
+        let values = cache.select_scalar(canonical_name)?;
+        return Ok(FieldSnapshot {
+            name: name.to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: 1,
+            component_order: "scalar".to_string(),
+            location: "sample".to_string(),
+            scope: "full".to_string(),
+            revision,
+            values,
+        });
+    }
+
+    // Vector field observables (strictly fail-closed on unknown names via DirectFieldSnapshotCache::select!)
+    let values = cache.select(canonical_name)?;
+    Ok(FieldSnapshot {
+        name: name.to_string(),
+        step,
+        time,
+        solver_dt,
+        component_count: 3,
+        component_order: "xyz".to_string(),
+        location: "sample".to_string(),
+        scope: "full".to_string(),
+        revision,
+        values: FieldSnapshot::flatten_vec3(values),
+    })
 }
 
 fn project_component(

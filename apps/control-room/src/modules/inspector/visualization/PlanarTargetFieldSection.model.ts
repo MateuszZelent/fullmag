@@ -1,4 +1,4 @@
-import { layerVisible, type PlanarFieldLayer, type PlanarFieldQuantityOption } from "./planarFieldLayers";
+import { isScalarQuantityOption, layerVisible, type PlanarFieldLayer, type PlanarFieldQuantityOption } from "./planarFieldLayers";
 import { planarLayerComponentLabel } from "./PlanarFieldLayerList.model";
 
 export function quantityName(quantities: readonly PlanarFieldQuantityOption[], quantityId: string): string {
@@ -13,10 +13,12 @@ export function planarFieldShownText(
 ): string {
   if (layer) {
     const state = layerVisible(layer) ? "Own setting" : "Own setting, hidden";
-    return `${state} · ${quantityName(quantities, layer.quantity_id)} · ${planarLayerComponentLabel(layer)}`;
+    const isScalar = isScalarQuantityOption(quantities.find((q) => q.id === layer.quantity_id));
+    return `${state} · ${quantityName(quantities, layer.quantity_id)} · ${planarLayerComponentLabel(layer, isScalar)}`;
   }
   if (inherited) {
-    return `Inherited from All objects · ${quantityName(quantities, inherited.quantity_id)} · ${planarLayerComponentLabel(inherited)}`;
+    const isScalar = isScalarQuantityOption(quantities.find((q) => q.id === inherited.quantity_id));
+    return `Inherited from All objects · ${quantityName(quantities, inherited.quantity_id)} · ${planarLayerComponentLabel(inherited, isScalar)}`;
   }
   return "Not drawn in the 2D view";
 }

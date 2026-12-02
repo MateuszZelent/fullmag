@@ -65,6 +65,24 @@ describe("tab addresses", () => {
     expect(activeTabRoute({ ...context, activePort: null, homeOpen: true, previewId: id })).toEqual(route);
   });
 
+  it("addresses independent Analyze Studio tabs by ID and falls back after close", () => {
+    const id = "analyze-2";
+    const route = { kind: "analyze", id } as const;
+    expect(tabRouteHref(route, "")).toBe("/analyze/analyze-2");
+    const context = { currentSessionName: null, instances: null };
+    expect(parseTabRoute(formatTabRoute(route), "")).toEqual(route);
+    expect(resolveTabRoute(route, { ...context, analyzeTabIds: new Set([id]) })).toEqual(route);
+    expect(resolveTabRoute(route, context)).toEqual({ kind: "home" });
+    expect(tabRouteChangePushes(route, { kind: "home" }, [])).toBe(true);
+    expect(tabRouteChangePushes(route, { kind: "home" }, [], null, id)).toBe(false);
+    expect(
+      activeTabRoute({ ...context, activePort: null, homeOpen: false, activeAnalyzeTabId: id }),
+    ).toEqual(route);
+    expect(
+      activeTabRoute({ ...context, activePort: null, homeOpen: true, activeAnalyzeTabId: id }),
+    ).toEqual({ kind: "home" });
+  });
+
   it("keeps query parameters the tab address does not own", () => {
     const session = { kind: "session", slug: "rings", port: null } as const;
     expect(tabRouteHref(session, "")).toBe("/session/rings");

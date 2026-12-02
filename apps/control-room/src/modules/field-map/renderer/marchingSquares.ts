@@ -1,3 +1,5 @@
+import { isRenderablePlanarOccupancy } from "../model/planarOccupancy";
+
 export type ContourSegment = readonly [number, number, number, number];
 
 const CASE_EDGES: Readonly<Record<number, readonly [number, number][]>> = {
@@ -16,6 +18,44 @@ const CASE_EDGES: Readonly<Record<number, readonly [number, number][]>> = {
   13: [[0, 1]],
   14: [[3, 0]],
 };
+
+/**
+ * Evenly spaced interior iso-contour thresholds between `min` and `max`.
+ * Defaults to 7 levels (clamped to 1..15) so contours trace smooth topography
+ * rather than a single midpoint line (2D-09).
+ */
+export function computeContourLevels(
+  min: number,
+  max: number,
+  count = 7,
+): number[] {
+  if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return [];
+  const clamped = Math.min(15, Math.max(1, Math.round(count)));
+  const span = max - min;
+  const levels: number[] = [];
+  for (let index = 1; index <= clamped; index += 1) {
+    levels.push(min + (span * index) / (clamped + 1));
+  }
+  return levels;
+}
+
+/** Extracts iso-contour segments across multiple thresholds in one pass. */
+export function marchingSquaresMultiLevel(
+  values: ArrayLike<number>,
+  width: number,
+  height: number,
+  levels: readonly number[],
+  mask?: ArrayLike<number>,
+): ContourSegment[] {
+  if (levels.length === 0) return [];
+  const all: ContourSegment[] = [];
+  for (const level of levels) {
+    if (!Number.isFinite(level)) continue;
+    const segments = marchingSquares(values, width, height, level, mask);
+    for (const segment of segments) all.push(segment);
+  }
+  return all;
+}
 
 export function marchingSquares(
   values: ArrayLike<number>,
@@ -73,4 +113,3 @@ function edgePoint(
     corners[a]![1]! + t * (corners[b]![1]! - corners[a]![1]!),
   ];
 }
-import { isRenderablePlanarOccupancy } from "../model/planarOccupancy";

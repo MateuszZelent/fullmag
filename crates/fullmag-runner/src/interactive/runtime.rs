@@ -421,6 +421,7 @@ impl InteractiveRuntime {
         mut on_step: impl FnMut(StepUpdate) -> StepAction + Send,
     ) -> Result<RunResult, RunError> {
         let plan = fullmag_plan::plan(problem)?;
+        crate::validate_execution_plan_mechanics_support(&plan)?;
         self.execute_planned_streaming(
             problem,
             &plan,
@@ -445,6 +446,7 @@ impl InteractiveRuntime {
         interrupt_requested: Option<&AtomicBool>,
         on_step: impl FnMut(StepUpdate) -> StepAction + Send,
     ) -> Result<RunResult, RunError> {
+        crate::validate_execution_plan_mechanics_support(plan)?;
         let mut performance = crate::run_performance_integration::start(problem, plan, output_dir, "live_callback");
         let result = (|| {
         let mut consumer = on_step;

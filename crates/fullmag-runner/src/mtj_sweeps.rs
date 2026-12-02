@@ -235,7 +235,7 @@ impl MtjSweepSession {
         let resolution = dispatch::resolve_fdm_engine_with_trail(problem)?;
         let integrator = session_plan.integrator;
         let backend = match resolution.engine {
-            dispatch::FdmEngine::CpuReference => {
+            dispatch::FdmEngine::CpuReference | dispatch::FdmEngine::CpuNativeHpc => {
                 let cpu = PersistentCpuMultilayerMtjSession::create(
                     &session_plan,
                     pure_damping_relax,

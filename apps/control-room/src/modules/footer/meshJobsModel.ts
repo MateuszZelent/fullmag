@@ -272,3 +272,64 @@ export function buildMeshJobsModel(input: MeshJobsModelInput): MeshJobsModel {
     ),
   };
 }
+
+export type MeshJobsSummaryTone = "accent" | "danger" | "neutral" | "success" | "warning";
+
+export function meshBuildHasActivePhase(model: MeshJobsModel): boolean {
+  return model.phaseRows.some((phase) => {
+    const token = phase.status.trim().toLowerCase();
+    return token === "running" || token === "active" || token === "in_progress";
+  });
+}
+
+export function meshBuildSummaryTone(
+  model: MeshJobsModel,
+  activeStatus: string,
+): MeshJobsSummaryTone {
+  if (model.lastBuildError) return "danger";
+  const normalized = activeStatus.trim().toLowerCase();
+  if (normalized === "error" || normalized === "failed") return "danger";
+  if (meshBuildHasActivePhase(model) || normalized === "loading" || normalized === "running") {
+    return "accent";
+  }
+  if (normalized === "stale" || normalized === "degraded") return "warning";
+  if (normalized === "ready" && model.historyRows.length > 0) return "success";
+  return "neutral";
+}
+
+export function serializeMeshJobsSummary(
+  model: MeshJobsModel,
+  activeStatus: string,
+): string {
+  const lines: string[] = [
+    `Mesh Build: ${model.activeTitle} (${activeStatus})`,
+  ];
+  if (model.lastBuildError) {
+    lines.push(`Last build error: ${model.lastBuildError}`);
+  }
+  if (model.phaseRows.length > 0) {
+    lines.push("");
+    lines.push("Pipeline:");
+    for (const phase of model.phaseRows) {
+      const progress = phase.progressPercent === null ? "-" : `${phase.progressPercent}%`;
+      lines.push(`- ${phase.label}: ${phase.status} (${progress})${phase.detail ? ` — ${phase.detail}` : ""}`);
+    }
+  }
+  lines.push("");
+  lines.push("Published Output:");
+  for (const row of model.publishedRows) lines.push(`- ${row.label}: ${row.value}`);
+  lines.push("");
+  lines.push("Latest Success:");
+  for (const row of model.latestRows) lines.push(`- ${row.label}: ${row.value}`);
+  lines.push("");
+  lines.push("Viewport Delivery:");
+  for (const row of model.viewportRows) lines.push(`- ${row.label}: ${row.value}`);
+  if (model.historyRows.length > 0) {
+    lines.push("");
+    lines.push(`Build History (${model.historyRows.length}):`);
+    for (const row of model.historyRows) {
+      lines.push(`- ${row.mesh} (${row.target}) · ${row.reason} · ${row.nodes} nodes · ${row.elements} elements`);
+    }
+  }
+  return lines.join("\n");
+}

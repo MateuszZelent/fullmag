@@ -424,6 +424,24 @@ export const STUDY_RESULTS_START_ROUTES: readonly InspectorRoute[] = [
     title: "Mode Visualization Overview",
   }),
   defineInspectorRoute({
+    component: ModeVisualizationTemplatePanel,
+    id: "object-mode-visualization-group",
+    selectionKinds: ["object.mode_visualization.group"],
+    title: "Mode Visualization Group",
+  }),
+  defineInspectorRoute({
+    component: ModeVisualizationTemplatePanel,
+    id: "object-mode-visualization-field",
+    selectionKinds: ["object.mode_visualization.field"],
+    title: "Mode Visualization Field",
+  }),
+  defineInspectorRoute({
+    component: ModeVisualizationTemplatePanel,
+    id: "object-mode-visualization-view",
+    selectionKinds: ["object.mode_visualization.view"],
+    title: "Mode Visualization View",
+  }),
+  defineInspectorRoute({
     component: ObjectRegionVisualizationTemplatePanel,
     id: "object-region-visualization",
     selectionKinds: ["object.region.visualization"],

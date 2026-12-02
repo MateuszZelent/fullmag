@@ -2,9 +2,18 @@ import type { CommandContext, CommandContribution, CommandResult } from "@/kerne
 import { obsoleteSessionResult } from "@/kernel/commands/commandSessionScope";
 import { tensorProjectionOutputKind } from "@/kernel/api/tensorFieldProjection";
 import type { VisualizationStateResource } from "@/kernel/api/apiTypes";
+import { fieldMapSurfaceStore } from "@/kernel/visualization/fieldMapSurfaceStore";
+import {
+  PLANAR_ASPECT_MODES,
+  clampContourLevels,
+  type PlanarAspectMode,
+  type PlanarRasterSmoothingMode,
+} from "@/kernel/visualization/planarSectionModel";
 import { planarToolStore, type PlanarToolId } from "@/kernel/visualization/planarToolStore";
 
 import { fieldMapActive, planarFromContext } from "./fieldMapViewCommands";
+import { resolveActivePlanarFieldSpec } from "./model/activePlanarLayer";
+import { fieldMapDisplayStore } from "./model/fieldMapDisplayStore";
 import {
   MULTISLICE_MAX_PANELS,
   MULTISLICE_MIN_PANELS,
@@ -57,8 +66,55 @@ function layerOn(planar: PlanarState, layer: PlanarMaskLayer): boolean {
 /** A scalar tensor projection has no vectors; turning a stale layer off stays allowed. */
 function maskDisabledReason(planar: PlanarState | null, layer: PlanarMaskLayer): string | null {
   if (!planar || layer !== "streamlines" || layerOn(planar, layer)) return null;
-  return tensorProjectionOutputKind(planar.component) === "scalar"
+  const activeField = resolveActivePlanarFieldSpec(
+    planar,
+    fieldMapDisplayStore.getSnapshot().activeLayerId,
+  );
+  return tensorProjectionOutputKind(activeField.component) === "scalar"
     ? "The selected tensor projection is scalar and has no vector field."
+    : null;
+}
+
+function boundariesDisabledReason(planar: PlanarState | null): string | null {
+  if (!planar || planar.layers.boundaries) return null;
+  const geometry = fieldMapSurfaceStore.get().sectionGeometry;
+  if (geometry && geometry.layerCount !== null) {
+    return "Exact target boundaries (FMCS v4) are unavailable on structured FDM grids.";
+  }
+  return null;
+}
+
+function parseAspectMode(input: unknown): PlanarAspectMode | null {
+  const candidate = typeof input === "string"
+    ? input
+    : input && typeof input === "object"
+      ? (input as { mode?: unknown }).mode
+      : null;
+  return typeof candidate === "string" &&
+    (PLANAR_ASPECT_MODES as readonly string[]).includes(candidate)
+    ? (candidate as PlanarAspectMode)
+    : null;
+}
+
+function parseRasterSmoothing(input: unknown): PlanarRasterSmoothingMode | null {
+  const candidate = typeof input === "string"
+    ? input
+    : input && typeof input === "object"
+      ? (input as { mode?: unknown }).mode
+      : null;
+  return candidate === "auto" || candidate === "nearest" || candidate === "smooth"
+    ? candidate
+    : null;
+}
+
+function parseContourLevels(input: unknown): number | null {
+  const candidate = typeof input === "number"
+    ? input
+    : input && typeof input === "object"
+      ? (input as { levels?: unknown }).levels
+      : null;
+  return typeof candidate === "number" && Number.isFinite(candidate)
+    ? clampContourLevels(candidate)
     : null;
 }
 
@@ -263,6 +319,18 @@ const maskSpecs: ToolCommandSpec[] = [
     title: "Set 2D Slice Panel Count",
   },
   {
+    id: "field-map.toggle-boundaries",
+    isActive: (context) => planarFromContext(context)?.layers.boundaries ?? false,
+    reason: boundariesDisabledReason,
+    run: (context, planar) => {
+      context.visualizationSync!.queuePatch({
+        planar: { layers: { ...planar.layers, boundaries: !planar.layers.boundaries } },
+      });
+      return { status: "completed" };
+    },
+    title: "Toggle 2D Target Boundaries",
+  },
+  {
     id: "field-map.toggle-legend",
     isActive: (context) => planarFromContext(context)?.viewport_colorbar_visible ?? false,
     run: (context, planar) => {
@@ -272,6 +340,49 @@ const maskSpecs: ToolCommandSpec[] = [
       return { status: "completed" };
     },
     title: "Toggle 2D Legend",
+  },
+  {
+    id: "field-map.set-aspect-mode",
+    isActive: () => fieldMapDisplayStore.getSnapshot().aspectMode !== "1:1",
+    runClient: (context) => {
+      const explicit = parseAspectMode(context.input);
+      if (explicit) {
+        fieldMapDisplayStore.setAspectMode(explicit);
+        return { status: "completed" };
+      }
+      const current = fieldMapDisplayStore.getSnapshot().aspectMode;
+      const index = PLANAR_ASPECT_MODES.indexOf(current);
+      const next = PLANAR_ASPECT_MODES[(index + 1) % PLANAR_ASPECT_MODES.length] ?? "1:1";
+      fieldMapDisplayStore.setAspectMode(next);
+      return { status: "completed" };
+    },
+    title: "Set 2D Aspect Mode",
+  },
+  {
+    id: "field-map.set-raster-smoothing",
+    requiresInput: true,
+    runClient: (context) => {
+      const mode = parseRasterSmoothing(context.input);
+      if (!mode) {
+        return unavailable("Raster smoothing must be 'auto', 'nearest', or 'smooth'.");
+      }
+      fieldMapDisplayStore.setRasterSmoothing(mode);
+      return { status: "completed" };
+    },
+    title: "Set 2D Raster Smoothing",
+  },
+  {
+    id: "field-map.set-contour-levels",
+    requiresInput: true,
+    runClient: (context) => {
+      const levels = parseContourLevels(context.input);
+      if (levels === null) {
+        return unavailable("Contour levels must be a finite number between 3 and 15.");
+      }
+      fieldMapDisplayStore.setContourLevels(levels);
+      return { status: "completed" };
+    },
+    title: "Set 2D Iso-Contour Levels",
   },
 ];
 

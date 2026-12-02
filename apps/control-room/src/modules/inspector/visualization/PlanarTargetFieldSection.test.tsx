@@ -14,6 +14,41 @@ import {
 import { PlanarTargetFieldSection } from "./PlanarTargetFieldSection";
 import { createFieldLayer, type PlanarFieldLayer, type PlanarFieldQuantityOption, type PlanarLayerState } from "./planarFieldLayers";
 
+vi.mock("@/shared/ui/Slider", () => ({
+  Slider: ({
+    "aria-label": ariaLabel,
+    disabled,
+    max = 100,
+    min = 0,
+    step = 1,
+    value,
+    onValueChange,
+  }: {
+    "aria-label"?: string;
+    disabled?: boolean;
+    max?: number;
+    min?: number;
+    step?: number;
+    value?: number[];
+    onValueChange?: (next: number[]) => void;
+  }) => (
+    <input
+      aria-label={ariaLabel}
+      disabled={disabled}
+      max={max}
+      min={min}
+      role="slider"
+      step={step}
+      type="range"
+      value={String(value?.[0] ?? min)}
+      onChange={(event) => {
+        const next = Number(event.currentTarget.value);
+        if (Number.isFinite(next)) onValueChange?.([next]);
+      }}
+    />
+  ),
+}));
+
 const masks: PlanarLayerState = {
   boundaries: false, bounds: false, contours: false, mesh: true, points: false,
   probes: true, raster: true, streamlines: false, vectors: false,

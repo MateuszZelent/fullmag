@@ -685,6 +685,24 @@ case "${recipe}" in
     fi
     exec "${python_cmd}" -B "${script_dir}/docker_dev_browser_qa.py" "${browser_qa_args[@]}"
     ;;
+  *"scripts/docker_dev_mpi.py"*)
+    # MPI batch runner owns its resolver, Compose project discovery, and
+    # read-only control-volume verification; do not create host compatibility
+    # links or enter the generic linux-host storage wrapper.
+    mpi_script_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev_mpi.py\" --repo-root \"[^\"]+\"[[:space:]]+--np '([0-9]{1,4})'[[:space:]]+--script '([^']+)'([[:space:]]+--source-root '([^']+)')?([[:space:]]+--port '([0-9]{1,5})')?[[:space:]]*$"
+    if [[ ! "${recipe}" =~ ${mpi_script_pattern} ]]; then
+      echo "[fullmag just] invalid managed Docker DEV MPI script recipe" >&2
+      exit 2
+    fi
+    mpi_script_args=(--repo-root "${repo_root}" --np "${BASH_REMATCH[1]}" --script "${BASH_REMATCH[2]}")
+    if [[ -n "${BASH_REMATCH[4]:-}" ]]; then
+      mpi_script_args+=(--source-root "${BASH_REMATCH[4]}")
+    fi
+    if [[ -n "${BASH_REMATCH[6]:-}" ]]; then
+      mpi_script_args+=(--port "${BASH_REMATCH[6]}")
+    fi
+    exec "${python_cmd}" -B "${script_dir}/docker_dev_mpi.py" "${mpi_script_args[@]}"
+    ;;
   *"scripts/docker_dev.py"*" stop-diagnostic-volume "*)
     diagnostic_stop_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" stop-diagnostic-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})'( --resume-attempt '([0-9a-f]{32})')?( --preview)?[[:space:]]*$"
     if [[ ! "${recipe}" =~ ${diagnostic_stop_pattern} ]]; then
@@ -755,6 +773,7 @@ case "${recipe}" in
     docker_dev_cache_maintenance_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" maintain-cache --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)'[[:space:]]*$"
     docker_dev_interrupted_fresh_archive_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" resume-interrupted-fresh-archive --prior-attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '(/[^']+)' --recreation-attempt '([0-9a-f]{32})' --unknown-receipt-sha256 '([0-9a-f]{64})' --helper-container-id '([0-9a-f]{64})' --helper-image '([^[:space:]']+@sha256:[0-9a-f]{64}|sha256:[0-9a-f]{64})' --engine-id '([^']+)'( --prepared-quarantine-sha256 '([0-9a-f]{64})' --prepared-archive-terminal-sha256 '([0-9a-f]{64})')?( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     docker_dev_cold_quarantine_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" quarantine-failed-bootstrap --source-root '([^']+)' --operation-attempt '([0-9a-f]{32})' --recovery-id '([0-9a-f]{32})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
+    docker_dev_failed_diag_quarantine_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" quarantine-failed-diagnostic --source-root '([^']+)' --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --recovery-id '([0-9a-f]{32})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     docker_dev_retire_stopped_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" recreate-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})' --fresh-state --retire-only[[:space:]]*$"
     docker_dev_completed_cache_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" reconcile-completed-cache --registry '([^']+)' --volume '(fullmag-backend-v2-[0-9a-f]{24}-package)' --recovery-id '([0-9a-f]{32})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     docker_dev_readonly_archive_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" recreate-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})' --readonly-result-archive-request '(readonly-results/[0-9a-f]{64}/request[.]json)' --readonly-result-archive-request-sha256 '([0-9a-f]{64})'[[:space:]]*$"
@@ -792,6 +811,13 @@ case "${recipe}" in
         --operation-attempt "${BASH_REMATCH[2]}" --recovery-id "${BASH_REMATCH[3]}")
       if [[ -n "${BASH_REMATCH[4]:-}" ]]; then
         docker_dev_args+=(--apply --expected-plan-sha256 "${BASH_REMATCH[5]}")
+      fi
+    elif [[ "${recipe}" =~ ${docker_dev_failed_diag_quarantine_pattern} ]]; then
+      docker_dev_args+=(quarantine-failed-diagnostic --source-root "${BASH_REMATCH[1]}"
+        --attempt "${BASH_REMATCH[2]}" --config-sha256 "${BASH_REMATCH[3]}"
+        --recovery-id "${BASH_REMATCH[4]}")
+      if [[ -n "${BASH_REMATCH[5]:-}" ]]; then
+        docker_dev_args+=(--apply --expected-plan-sha256 "${BASH_REMATCH[6]}")
       fi
     elif [[ "${recipe}" =~ ${docker_dev_retire_stopped_pattern} ]]; then
       docker_dev_args+=(recreate-volume --attempt "${BASH_REMATCH[1]}" --config-sha256 "${BASH_REMATCH[2]}"

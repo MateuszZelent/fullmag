@@ -1,6 +1,6 @@
 //! Session table resources for live scalar charting.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -24,6 +24,27 @@ const MAX_TABLE_LIMIT: u64 = 50_000;
 const MAX_TARGET_POINTS: u64 = 10_000;
 const TABLE_ROWS_BINARY_MAGIC: &[u8; 4] = b"FMTB";
 const TABLE_ROWS_BINARY_VERSION: u16 = 1;
+// Preserve indices 0..=6 ("step", "t", "mx", "my", "mz", "e_total",
+// "max_torque_Apm") for backward compatibility with existing callers/tests,
+// and append energy breakdown + convergence/step columns for unified live charts.
+const DEFAULT_TABLE_COLUMNS: &[&str] = &[
+    "step",
+    "t",
+    "mx",
+    "my",
+    "mz",
+    "e_total",
+    "max_torque_Apm",
+    "e_ex",
+    "e_demag",
+    "e_ext",
+    "e_ani",
+    "e_dmi",
+    "e_rotated_dmi",
+    "max_torque_T",
+    "max_dm_dt",
+    "dt",
+];
 
 #[derive(Debug, Deserialize, Default)]
 pub struct TableRowsQuery {
@@ -353,12 +374,14 @@ fn build_table_rows_resource(
     query: &TableRowsQuery,
     available_columns: Vec<String>,
 ) -> Result<TableRowsResource, ApiError> {
+    let column_ids = resolve_table_columns(query.columns.as_deref(), &available_columns)?;
     let total_rows = all_rows.len() as u64;
     let selection = select_table_rows(all_rows, query);
     let decimation_mode = query.decimation.as_deref().unwrap_or("none");
     let decimated_indices = decimated_row_indices(
         &selection.indices,
         all_rows,
+        &column_ids,
         query.target_points,
         decimation_mode,
         query.include_tail.unwrap_or(true),
@@ -371,7 +394,6 @@ fn build_table_rows_resource(
         decimation_mode,
     );
 
-    let column_ids = resolve_table_columns(query.columns.as_deref(), &available_columns)?;
     let columns: Vec<TableColumnMeta> = column_ids
         .iter()
         .filter_map(|column| table_column_meta(column))
@@ -549,9 +571,168 @@ fn select_table_rows(all_rows: &[ScalarRow], query: &TableRowsQuery) -> TableRow
     }
 }
 
+fn is_decimation_coordinate_column(column: &str) -> bool {
+    matches!(
+        column,
+        "step" | "t" | "time" | "pseudo_time_s" | "active_runtime_s"
+    )
+}
+
+struct ActiveDecimationColumn<'a> {
+    name: &'a str,
+    scale: f64,
+    scaled_half: bool,
+}
+
+fn decimation_candidate_columns(column_ids: &[String]) -> Vec<&str> {
+    let y_columns: Vec<&str> = column_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|column| !is_decimation_coordinate_column(column))
+        .collect();
+    if !y_columns.is_empty() {
+        return y_columns;
+    }
+    let non_step: Vec<&str> = column_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|column| *column != "step")
+        .collect();
+    if !non_step.is_empty() {
+        return non_step;
+    }
+    if !column_ids.is_empty() {
+        return column_ids.iter().map(String::as_str).collect();
+    }
+    vec!["e_total"]
+}
+
+fn active_decimation_columns<'a>(
+    indices: &[usize],
+    all_rows: &[ScalarRow],
+    candidate_columns: &[&'a str],
+) -> Vec<ActiveDecimationColumn<'a>> {
+    let mut active = Vec::new();
+    for &name in candidate_columns {
+        let mut min_val = f64::INFINITY;
+        let mut max_val = f64::NEG_INFINITY;
+        for &row_idx in indices {
+            if let Some(value) = table_column_value(&all_rows[row_idx], name) {
+                if value.is_finite() {
+                    if value < min_val {
+                        min_val = value;
+                    }
+                    if value > max_val {
+                        max_val = value;
+                    }
+                }
+            }
+        }
+        if min_val < max_val {
+            let span = max_val - min_val;
+            let (scale, scaled_half) = if span.is_finite() && span > 0.0 {
+                (span, false)
+            } else {
+                (max_val * 0.5 - min_val * 0.5, true)
+            };
+            active.push(ActiveDecimationColumn {
+                name,
+                scale,
+                scaled_half,
+            });
+        }
+    }
+    active
+}
+
+fn normalized_bucket_span(
+    bucket_min: f64,
+    bucket_max: f64,
+    col: &ActiveDecimationColumn<'_>,
+) -> f64 {
+    let local = if col.scaled_half {
+        bucket_max * 0.5 - bucket_min * 0.5
+    } else {
+        bucket_max - bucket_min
+    };
+    if col.scale > 0.0 && local.is_finite() {
+        (local / col.scale).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn bucket_bounds(bucket_idx: usize, bucket_count: usize, len: usize) -> (usize, usize) {
+    let start = ((bucket_idx as u128) * (len as u128) / (bucket_count as u128)) as usize;
+    let end = (((bucket_idx + 1) as u128) * (len as u128) / (bucket_count as u128)) as usize;
+    (start, end)
+}
+
+fn bucket_column_extrema(
+    bucket: &[usize],
+    all_rows: &[ScalarRow],
+    column: &str,
+) -> Option<(usize, f64, usize, f64)> {
+    let mut min_entry: Option<(usize, f64)> = None;
+    let mut max_entry: Option<(usize, f64)> = None;
+    for &row_idx in bucket {
+        let Some(value) = table_column_value(&all_rows[row_idx], column) else {
+            continue;
+        };
+        if !value.is_finite() {
+            continue;
+        }
+        if min_entry.is_none_or(|(_, current)| value < current) {
+            min_entry = Some((row_idx, value));
+        }
+        if max_entry.is_none_or(|(_, current)| value > current) {
+            max_entry = Some((row_idx, value));
+        }
+    }
+    match (min_entry, max_entry) {
+        (Some((min_idx, min_val)), Some((max_idx, max_val))) => {
+            Some((min_idx, min_val, max_idx, max_val))
+        }
+        _ => None,
+    }
+}
+
+fn collect_union_bucket_extrema(
+    interior: &[usize],
+    all_rows: &[ScalarRow],
+    active_columns: &[ActiveDecimationColumn<'_>],
+    bucket_count: usize,
+) -> BTreeSet<usize> {
+    let mut selected = BTreeSet::new();
+    for bucket_idx in 0..bucket_count {
+        let (start, end) = bucket_bounds(bucket_idx, bucket_count, interior.len());
+        let bucket = &interior[start..end];
+        if bucket.is_empty() {
+            continue;
+        }
+        let mut added_any = false;
+        for col in active_columns {
+            if let Some((min_idx, min_val, max_idx, max_val)) =
+                bucket_column_extrema(bucket, all_rows, col.name)
+            {
+                if min_val < max_val {
+                    selected.insert(min_idx);
+                    selected.insert(max_idx);
+                    added_any = true;
+                }
+            }
+        }
+        if !added_any {
+            selected.insert(bucket[0]);
+        }
+    }
+    selected
+}
+
 fn decimated_row_indices(
     indices: &[usize],
     all_rows: &[ScalarRow],
+    column_ids: &[String],
     target_points: Option<u64>,
     mode: &str,
     include_tail: bool,
@@ -577,32 +758,118 @@ fn decimated_row_indices(
         }
     }
 
-    let bucket_count = ((target_points.saturating_sub(2)) / 2).max(1);
-    let bucket_width = (indices.len() as f64 / bucket_count as f64).ceil() as usize;
-    for bucket in indices.chunks(bucket_width.max(1)) {
-        if keep.len() >= target_points {
-            break;
+    let interior_budget = target_points.saturating_sub(keep.len());
+    let interior = if indices.len() > 2 {
+        &indices[1..indices.len() - 1]
+    } else {
+        &[]
+    };
+    if interior_budget == 0 || interior.is_empty() {
+        return keep.into_iter().take(target_points).collect();
+    }
+
+    let candidate_columns = decimation_candidate_columns(column_ids);
+    let active_columns = active_decimation_columns(indices, all_rows, &candidate_columns);
+    if active_columns.is_empty() {
+        // Every requested column is constant or non-finite in this window;
+        // sample uniformly across the interior to preserve timeline coverage.
+        let sample_count = interior_budget.min(interior.len());
+        for slot in 0..sample_count {
+            let pos = (((slot as u128) * (interior.len() as u128)
+                + (interior.len() as u128) / 2)
+                / (sample_count as u128)) as usize;
+            keep.insert(interior[pos.min(interior.len() - 1)]);
         }
-        let min_index = bucket.iter().copied().min_by(|left, right| {
-            all_rows[*left]
-                .e_total
-                .partial_cmp(&all_rows[*right].e_total)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let max_index = bucket.iter().copied().max_by(|left, right| {
-            all_rows[*left]
-                .e_total
-                .partial_cmp(&all_rows[*right].e_total)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        if let Some(index) = min_index {
-            keep.insert(index);
+        return keep.into_iter().take(target_points).collect();
+    }
+
+    let active_count = active_columns.len();
+    let max_extrema_per_bucket = active_count.saturating_mul(2);
+    if interior_budget >= max_extrema_per_bucket {
+        let b_min = (interior_budget / max_extrema_per_bucket)
+            .max(1)
+            .min(interior.len());
+        let b_max = (interior_budget / 2).max(1).min(interior.len());
+        let mut best =
+            collect_union_bucket_extrema(interior, all_rows, &active_columns, b_min);
+        // When columns share extrema (e.g. max_torque_Apm/max_torque_T or
+        // locally flat energy terms), refine bucket count to use the budget
+        // without starving later buckets.
+        if active_count > 1 && b_min < b_max && best.len() < (interior_budget * 3) / 4 {
+            let density = (best.len() as f64 / b_min as f64).max(1.0);
+            let b_est = ((interior_budget as f64 / density).floor() as usize)
+                .clamp(b_min + 1, b_max);
+            let candidate =
+                collect_union_bucket_extrema(interior, all_rows, &active_columns, b_est);
+            if candidate.len() <= interior_budget {
+                best = candidate;
+            } else if b_est > b_min + 1 {
+                let b_retry = ((b_est * interior_budget) / candidate.len())
+                    .clamp(b_min + 1, b_est - 1);
+                let retry =
+                    collect_union_bucket_extrema(interior, all_rows, &active_columns, b_retry);
+                if retry.len() <= interior_budget && retry.len() > best.len() {
+                    best = retry;
+                }
+            }
         }
-        if keep.len() >= target_points {
-            break;
-        }
-        if let Some(index) = max_index {
-            keep.insert(index);
+        keep.extend(best);
+    } else {
+        // Tight budget (interior_budget < 2 * active_columns): allocate slots
+        // evenly across buckets and prioritize extrema with the strongest
+        // normalized excursion across requested Y columns.
+        let bucket_count = (interior_budget / 2).max(1).min(interior.len());
+        let base_slots = interior_budget / bucket_count;
+        let extra_slots = interior_budget % bucket_count;
+        for bucket_idx in 0..bucket_count {
+            let (start, end) = bucket_bounds(bucket_idx, bucket_count, interior.len());
+            let bucket = &interior[start..end];
+            if bucket.is_empty() {
+                continue;
+            }
+            let slot_budget = base_slots + usize::from(bucket_idx < extra_slots);
+            if slot_budget == 0 {
+                continue;
+            }
+            let mut candidates: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
+            for (col_order, col) in active_columns.iter().enumerate() {
+                if let Some((min_idx, min_val, max_idx, max_val)) =
+                    bucket_column_extrema(bucket, all_rows, col.name)
+                {
+                    if min_val < max_val {
+                        let weight = normalized_bucket_span(min_val, max_val, col);
+                        for idx in [min_idx, max_idx] {
+                            candidates
+                                .entry(idx)
+                                .and_modify(|(score, order)| {
+                                    *score += weight;
+                                    if col_order < *order {
+                                        *order = col_order;
+                                    }
+                                })
+                                .or_insert((weight, col_order));
+                        }
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                keep.insert(bucket[0]);
+                continue;
+            }
+            let mut ranked: Vec<(usize, f64, usize)> = candidates
+                .into_iter()
+                .map(|(idx, (score, order))| (idx, score, order))
+                .collect();
+            ranked.sort_by(|left, right| {
+                right
+                    .1
+                    .total_cmp(&left.1)
+                    .then_with(|| left.2.cmp(&right.2))
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            for (idx, _, _) in ranked.into_iter().take(slot_budget) {
+                keep.insert(idx);
+            }
         }
     }
 
@@ -667,9 +934,10 @@ fn resolve_table_columns(
         Ok(resolved)
     } else {
         let defaults = if available_columns.is_empty() {
-            ["step", "t", "mx", "my", "mz", "e_total", "max_torque_Apm"]
-                .map(str::to_string)
-                .to_vec()
+            DEFAULT_TABLE_COLUMNS
+                .iter()
+                .map(|column| (*column).to_string())
+                .collect()
         } else {
             available_columns.to_vec()
         };
@@ -677,7 +945,7 @@ fn resolve_table_columns(
     }
 }
 
-fn table_column_meta(column: &str) -> Option<TableColumnMeta> {
+pub(crate) fn table_column_meta(column: &str) -> Option<TableColumnMeta> {
     if let Some((object_id, component, expression_id)) = parse_table_expression_column(column) {
         return Some(TableColumnMeta {
             column_id: column.to_string(),
@@ -1206,5 +1474,295 @@ mod modal_history_tests {
         assert_eq!(decimation.source_rows, 3);
         assert_eq!(decimation.returned_points, 2);
         assert_eq!(binary_cursor_end(&decimated), decimated.cursor_end);
+    }
+
+    #[test]
+    fn default_table_columns_expose_energies_and_convergence_with_stable_prefix_and_fmtb_framing() {
+        let meta = default_table_columns(None);
+        let ids: Vec<&str> = meta.iter().map(|col| col.column_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "step",
+                "t",
+                "mx",
+                "my",
+                "mz",
+                "e_total",
+                "max_torque_Apm",
+                "e_ex",
+                "e_demag",
+                "e_ext",
+                "e_ani",
+                "e_dmi",
+                "e_rotated_dmi",
+                "max_torque_T",
+                "max_dm_dt",
+                "dt",
+            ]
+        );
+        for energy_col in [
+            "e_ex",
+            "e_demag",
+            "e_ext",
+            "e_ani",
+            "e_dmi",
+            "e_rotated_dmi",
+            "e_total",
+        ] {
+            let col = meta
+                .iter()
+                .find(|entry| entry.column_id == energy_col)
+                .expect("energy column should exist in default table metadata");
+            assert_eq!(col.unit, "J");
+            assert_eq!(col.dimension, "energy");
+        }
+        assert_eq!(
+            meta.iter()
+                .find(|entry| entry.column_id == "max_torque_T")
+                .unwrap()
+                .unit,
+            "T"
+        );
+        assert_eq!(
+            meta.iter()
+                .find(|entry| entry.column_id == "max_dm_dt")
+                .unwrap()
+                .unit,
+            "1/s"
+        );
+        assert_eq!(
+            meta.iter()
+                .find(|entry| entry.column_id == "dt")
+                .unwrap()
+                .unit,
+            "s"
+        );
+
+        let mut row = table_row(7, 2.5e-9, -1.2e-18);
+        row.solver_dt = 5.0e-14;
+        row.mx = 0.25;
+        row.my = -0.5;
+        row.mz = 0.75;
+        row.e_ex = 1.1e-18;
+        row.e_demag = 2.2e-18;
+        row.e_ext = -3.3e-18;
+        row.e_ani = -0.4e-18;
+        row.e_dmi = -0.5e-18;
+        row.e_rotated_dmi = Some(-0.3e-18);
+        row.max_torque_Apm = 4.2e3;
+        row.max_torque_T = 5.2e-3;
+        row.max_dm_dt = 9.5e8;
+
+        let window = build_table_rows_resource(
+            "default".into(),
+            &[row],
+            &TableRowsQuery::default(),
+            table_columns(None),
+        )
+        .unwrap();
+        assert_eq!(window.columns.len(), DEFAULT_TABLE_COLUMNS.len());
+        assert_eq!(window.returned_rows, 1);
+        assert_eq!(
+            window.rows[0],
+            vec![
+                7.0,
+                2.5e-9,
+                0.25,
+                -0.5,
+                0.75,
+                -1.2e-18,
+                4.2e3,
+                1.1e-18,
+                2.2e-18,
+                -3.3e-18,
+                -0.4e-18,
+                -0.5e-18,
+                -0.3e-18,
+                5.2e-3,
+                9.5e8,
+                5.0e-14,
+            ]
+        );
+
+        let payload = encode_table_rows_binary(&window);
+        assert_eq!(&payload[0..4], b"FMTB");
+        assert_eq!(u16::from_le_bytes(payload[4..6].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(payload[48..56].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(payload[56..60].try_into().unwrap()),
+            DEFAULT_TABLE_COLUMNS.len() as u32
+        );
+        let decoded: Vec<f64> = payload[60..]
+            .chunks_exact(8)
+            .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
+        assert_eq!(decoded, window.rows[0]);
+    }
+
+    #[test]
+    fn minmax_lttb_preserves_oscillating_magnetization_extrema_when_energy_is_flat() {
+        let mut rows: Vec<ScalarRow> = (1..=80)
+            .map(|step| {
+                let mut row = table_row(step, step as f64 * 1e-12, 1.0);
+                row.mx = 0.0;
+                row.my = 0.0;
+                row.mz = 1.0;
+                row
+            })
+            .collect();
+        rows[14].mx = 1.0;
+        rows[29].mx = -1.0;
+        rows[49].mx = 0.95;
+        rows[64].mx = -0.95;
+        rows[21].my = 0.9;
+        rows[41].my = -0.9;
+        rows[57].my = 0.85;
+        rows[71].my = -0.85;
+
+        let query = TableRowsQuery {
+            columns: Some("t,mx,my,e_total".into()),
+            target_points: Some(18),
+            decimation: Some("minmax_lttb".into()),
+            include_tail: Some(true),
+            ..Default::default()
+        };
+        let window = build_table_rows_resource(
+            "default".into(),
+            &rows,
+            &query,
+            table_columns(None),
+        )
+        .unwrap();
+
+        assert!(window.returned_rows <= 18);
+        assert!(window.returned_rows >= 10);
+        let steps: Vec<u64> = window.rows.iter().map(|row| row[0] as u64).collect();
+        assert_eq!(steps.first().copied(), Some(1));
+        assert_eq!(steps.last().copied(), Some(80));
+        assert!(steps.windows(2).all(|pair| pair[0] < pair[1]));
+        for expected_step in [15, 22, 30, 42, 50, 58, 65, 72] {
+            assert!(
+                steps.contains(&expected_step),
+                "expected oscillating extremum at step {expected_step} to be preserved, got {steps:?}"
+            );
+        }
+        let decimation = window.decimation.as_ref().expect("window was decimated");
+        assert!(decimation.endpoints_preserved);
+        assert!(decimation.extrema_preserved);
+    }
+
+    #[test]
+    fn minmax_lttb_respects_budget_and_coverage_across_many_columns_and_edge_cases() {
+        let rows: Vec<ScalarRow> = (1..=180)
+            .map(|step| {
+                let phase = step as f64 * 0.25;
+                let mut row = table_row(step, step as f64 * 1e-12, -1e-18 + 1e-20 * phase.cos());
+                row.mx = phase.sin();
+                row.my = (phase * 1.3).cos();
+                row.mz = (phase * 0.7).sin();
+                row.e_ex = 2e-18 * (phase * 0.5).sin();
+                row.e_demag = 3e-18 * (phase * 0.9).cos();
+                row.e_ext = -1e-18 * (phase * 0.3).sin();
+                row.e_ani = 5e-19 * (phase * 0.6).cos();
+                row.e_dmi = -2e-19 * (phase * 0.8).sin();
+                row.e_rotated_dmi = Some(-1e-19 * (phase * 0.4).cos());
+                row.max_torque_Apm = 1e4 / (step as f64);
+                row.max_torque_T = row.max_torque_Apm * 1.256_637e-6;
+                row.max_dm_dt = 1e9 / (step as f64);
+                row.solver_dt = 1e-13 * (1.0 + 0.5 * (phase * 0.2).sin());
+                row
+            })
+            .collect();
+
+        // Standard multi-column budget with all 16 default columns (14 active Y columns,
+        // interior_budget = 84 >= 3 * 28 so every third of the timeline gets full extrema).
+        let wide_query = TableRowsQuery {
+            target_points: Some(86),
+            decimation: Some("minmax_lttb".into()),
+            include_tail: Some(true),
+            ..Default::default()
+        };
+        let wide = build_table_rows_resource(
+            "default".into(),
+            &rows,
+            &wide_query,
+            table_columns(None),
+        )
+        .unwrap();
+        let wide_steps: Vec<u64> = wide.rows.iter().map(|row| row[0] as u64).collect();
+        assert!(wide_steps.len() <= 86);
+        assert_eq!(wide_steps.first().copied(), Some(1));
+        assert_eq!(wide_steps.last().copied(), Some(180));
+        assert!(wide_steps.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(wide_steps.iter().any(|&step| (2..=60).contains(&step)));
+        assert!(wide_steps.iter().any(|&step| (61..=120).contains(&step)));
+        assert!(wide_steps.iter().any(|&step| (121..=179).contains(&step)));
+
+        // Tight budget where interior_budget < 2 * active_columns.
+        let tight_query = TableRowsQuery {
+            target_points: Some(6),
+            decimation: Some("minmax_lttb".into()),
+            include_tail: Some(true),
+            ..Default::default()
+        };
+        let tight = build_table_rows_resource(
+            "default".into(),
+            &rows,
+            &tight_query,
+            table_columns(None),
+        )
+        .unwrap();
+        let tight_steps: Vec<u64> = tight.rows.iter().map(|row| row[0] as u64).collect();
+        assert!(tight_steps.len() <= 6);
+        assert!(tight_steps.len() >= 2);
+        assert_eq!(tight_steps.first().copied(), Some(1));
+        assert_eq!(tight_steps.last().copied(), Some(180));
+        assert!(tight_steps.windows(2).all(|pair| pair[0] < pair[1]));
+
+        // All-flat requested columns still preserve endpoints and budget uniformly.
+        let flat_rows: Vec<ScalarRow> = (1..=40)
+            .map(|step| table_row(step, step as f64 * 1e-12, 1.0))
+            .collect();
+        let flat_query = TableRowsQuery {
+            columns: Some("t,e_total".into()),
+            target_points: Some(8),
+            decimation: Some("minmax_lttb".into()),
+            include_tail: Some(true),
+            ..Default::default()
+        };
+        let flat = build_table_rows_resource(
+            "default".into(),
+            &flat_rows,
+            &flat_query,
+            table_columns(None),
+        )
+        .unwrap();
+        let flat_steps: Vec<u64> = flat.rows.iter().map(|row| row[0] as u64).collect();
+        assert_eq!(flat_steps.len(), 8);
+        assert_eq!(flat_steps.first().copied(), Some(1));
+        assert_eq!(flat_steps.last().copied(), Some(40));
+        assert!(flat_steps.windows(2).all(|pair| pair[0] < pair[1]));
+
+        // Coordinate-only query falls back safely without panicking.
+        let coord_only_query = TableRowsQuery {
+            columns: Some("t".into()),
+            target_points: Some(8),
+            decimation: Some("minmax_lttb".into()),
+            include_tail: Some(true),
+            ..Default::default()
+        };
+        let coord_only = build_table_rows_resource(
+            "default".into(),
+            &rows,
+            &coord_only_query,
+            table_columns(None),
+        )
+        .unwrap();
+        let coord_steps: Vec<u64> = coord_only.rows.iter().map(|row| row[0] as u64).collect();
+        assert!(coord_steps.len() <= 8);
+        assert_eq!(coord_steps.first().copied(), Some(1));
+        assert_eq!(coord_steps.last().copied(), Some(180));
+        assert!(coord_steps.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

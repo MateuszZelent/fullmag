@@ -180,7 +180,7 @@ bool gpu_rk_accumulate_effective_field_for_magnetization(
     if (!demag_ok) {
         return false;
     }
-    if (!gpu_rk_compute_local_field_contributions(ctx, m, stream, n, reason)) {
+    if (!gpu_rk_compute_local_field_contributions(ctx, m, stream, n, evaluation_time_s, reason)) {
         return false;
     }
     if (gpu_execution_receipt_attempt_active(ctx.gpu_state.execution_receipt) &&

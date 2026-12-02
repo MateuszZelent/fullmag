@@ -8,6 +8,7 @@ import { resolveViewport3DPresentationQuality, resolveViewport3DShadowBounds } f
 import type { Viewport3DBounds } from "../viewport3dRenderModel";
 import type { Viewport3DResourceTracker } from "../viewport3dDiagnostics";
 import { useBatchedInvalidate } from "../viewport3dBatchedInvalidate";
+import { useViewport3DCaptureLayout } from "./useViewport3DCaptureLayout";
 import { Viewport3DStudioEnvironment } from "./Viewport3DStudioEnvironment";
 import { Viewport3DFieldPresentationMaterial } from "../viewport3dFieldPresentationMaterial";
 
@@ -140,7 +141,7 @@ export function Viewport3DLightingRig({
     }
   }, 2.5);
 
-  useFrame(({ camera }) => {
+  useViewport3DCaptureLayout(({ camera }) => {
     camera.getWorldQuaternion(cameraQuaternion);
     if (keyLightRef.current) {
       worldPosition

@@ -39,6 +39,9 @@ set(FEM_SOURCES
     core/demag_linear_solve_validation.cpp
     core/demag_solver_policy.cpp
     core/fem_element_quadrature_material.cpp
+    core/fem_elastic_material_bond.cpp
+    core/fem_mechanical_mesh.cpp
+    core/fem_mechanical_solver_policy.cpp
     core/fem_material_fields.cpp
     core/fem_material_runtime.cpp
     core/fem_mesh.cpp
@@ -129,6 +132,14 @@ set(FEM_SOURCES
     cpu/mfem/interactions/magnetoelastic.cpp
     cpu/mfem/interactions/magnetoelastic_field.cpp
     cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp
+    cpu/mfem/mechanics/absorbers_drives_fdt.cpp
+    cpu/mfem/mechanics/elastic_operators.cpp
+    cpu/mfem/mechanics/generalized_alpha_stepper.cpp
+    cpu/mfem/mechanics/hypre_elastic_amg_solver.cpp
+    cpu/mfem/mechanics/mechanics_runtime.cpp
+    cpu/mfem/mechanics/mkl_pardiso_solver.cpp
+    cpu/mfem/mechanics/mumps_elastic_solver.cpp
+    cpu/mfem/mechanics/quasistatic_mechanics.cpp
     cpu/mfem/interactions/oersted.cpp
     cpu/mfem/interactions/transport_stage.cpp
     cpu/mfem/interactions/oersted_cylinder.cpp
@@ -281,6 +292,7 @@ if(FULLMAG_USE_MFEM_STACK)
 
     list(APPEND FEM_SOURCES
         src/mfem_bridge.cpp
+        cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp
         cpu/mfem/common/sparse_linear_solver.cpp
         cpu/mfem/transport/steady_transport.cpp
         cpu/mfem/transport/affine_rt0_element.cpp
@@ -296,6 +308,11 @@ if(FULLMAG_USE_MFEM_STACK)
         cpu/mfem/interactions/oersted/surface_rt0.cpp
         cpu/mfem/interactions/oersted/vector_potential.cpp
     )
+    if(FULLMAG_FEM_WITH_SLEPC)
+        list(APPEND FEM_SOURCES
+            cpu/frequency_domain/magnon_polaron/magnon_polaron_slepc.cpp
+        )
+    endif()
 
     # S11: CUDA fused kernels (LLG RHS, normalize, accumulate)
     if(FULLMAG_ENABLE_CUDA)
@@ -380,6 +397,11 @@ if(FULLMAG_USE_MFEM_STACK)
             gpu/cuda/reductions/reduction_kernels.cu
             gpu/cuda/transfer/transfer_kernels.cu
             gpu/cuda/integrators/rk/rk_step.cu
+            gpu/cuda/mechanics/mechanical_state.cpp
+            gpu/cuda/mechanics/cudss_elastic_solver.cpp
+            gpu/cuda/mechanics/ceed_elastic_operator.cu
+            gpu/cuda/mechanics/hypre_elastic_device_solver.cpp
+            gpu/cuda/mechanics/mechanics_kernels.cu
         )
         if(FULLMAG_FEM_WITH_SLEPC)
             # The GPU modal lane calls PETSc/SLEPc directly.  Keep it out of
@@ -474,11 +496,15 @@ add_library(fullmag_fem SHARED ${FEM_SOURCES})
 fullmag_configure_runtime_source_snapshot(fullmag_fem)
 target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_BUILD_SHARED=1)
 
+option(FULLMAG_FEM_WITH_MKL
+    "Enable Intel oneMKL PARDISO and Sparse BLAS (GNU OpenMP threading) in FEM" ON)
+
 set(FULLMAG_CUDSS_ROOT "$ENV{FULLMAG_CUDSS_ROOT}" CACHE PATH
-    "Private CUDA 12 cuDSS SDK for the native open-airbox modal factor")
+    "Private CUDA 12 cuDSS SDK for native FEM sparse direct solvers")
+set(FULLMAG_FEM_CUDSS_SUPPORTED FALSE)
 set(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED FALSE)
 if(UNIX AND NOT APPLE AND FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND
-   FULLMAG_ENABLE_FEM_GPU AND FULLMAG_FEM_WITH_SLEPC AND FULLMAG_CUDSS_ROOT)
+   FULLMAG_ENABLE_FEM_GPU AND FULLMAG_CUDSS_ROOT)
     unset(FULLMAG_CUDSS_INCLUDE_DIR)
     unset(FULLMAG_CUDSS_INCLUDE_DIR CACHE)
     unset(FULLMAG_CUDSS_LIBRARY)
@@ -494,15 +520,22 @@ if(UNIX AND NOT APPLE AND FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND
         gpu/frequency_domain/modal_augmented_window.cpp
         gpu/frequency_domain/modal_augmented_window_count.cpp
         gpu/frequency_domain/driven_response_cudss_kernels.cu
+        gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu
     )
     target_include_directories(fullmag_fem PRIVATE "${FULLMAG_CUDSS_INCLUDE_DIR}")
     target_link_libraries(fullmag_fem PRIVATE
         "${FULLMAG_CUDSS_LIBRARY}" CUDA::cublas CUDA::cusparse CUDA::cusolver
     )
-    target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUDSS_SHIFT_ENABLED=1
+    target_compile_definitions(fullmag_fem PRIVATE
+        FULLMAG_FEM_CUDSS_ENABLED=1
+        FULLMAG_FEM_CUDSS_SHIFT_ENABLED=1
         FULLMAG_FEM_CUDSS_POISSON_ENABLED=1
-        FULLMAG_FEM_CUDSS_DRIVEN_ENABLED=1)
+        FULLMAG_FEM_CUDSS_DRIVEN_ENABLED=1
+    )
+    set(FULLMAG_FEM_CUDSS_SUPPORTED TRUE)
     set(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED TRUE)
+else()
+    target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUDSS_ENABLED=0)
 endif()
 if(FULLMAG_FEM_CUPTI_TRACE_SUPPORTED)
     target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUPTI_TRACE_ENABLED=1
@@ -543,10 +576,24 @@ if(FULLMAG_USE_MFEM_STACK)
     if(FULLMAG_ENABLE_CUDA)
         target_compile_definitions(fullmag_fem PUBLIC FULLMAG_HAS_CUDA_RUNTIME=1)
         target_compile_definitions(fullmag_fem PUBLIC FULLMAG_HAS_CUSOLVER=1)
-        target_link_libraries(fullmag_fem PRIVATE CUDA::cudart CUDA::cusolver)
+        target_link_libraries(fullmag_fem PRIVATE CUDA::cudart CUDA::cusolver CUDA::cublas CUDA::cusparse CUDA::curand)
+        find_path(FULLMAG_CEED_INCLUDE_DIR ceed.h
+            HINTS "${CMAKE_PREFIX_PATH}" "/opt/fullmag-deps"
+            PATH_SUFFIXES include)
+        find_library(FULLMAG_CEED_LIBRARY ceed
+            HINTS "${CMAKE_PREFIX_PATH}" "/opt/fullmag-deps"
+            PATH_SUFFIXES lib lib64)
+        if(FULLMAG_CEED_INCLUDE_DIR AND FULLMAG_CEED_LIBRARY)
+            target_include_directories(fullmag_fem PRIVATE "${FULLMAG_CEED_INCLUDE_DIR}")
+            target_link_libraries(fullmag_fem PRIVATE "${FULLMAG_CEED_LIBRARY}")
+            target_compile_definitions(fullmag_fem PRIVATE FULLMAG_HAS_LIBCEED=1)
+        else()
+            target_compile_definitions(fullmag_fem PRIVATE FULLMAG_HAS_LIBCEED=0)
+        endif()
     else()
         target_compile_definitions(fullmag_fem PUBLIC FULLMAG_HAS_CUDA_RUNTIME=0)
         target_compile_definitions(fullmag_fem PUBLIC FULLMAG_HAS_CUSOLVER=0)
+        target_compile_definitions(fullmag_fem PRIVATE FULLMAG_HAS_LIBCEED=0)
     endif()
     if(TARGET MFEM::mfem)
         target_link_libraries(fullmag_fem PRIVATE MFEM::mfem)
@@ -556,6 +603,92 @@ if(FULLMAG_USE_MFEM_STACK)
     target_link_libraries(fullmag_fem PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     if(MFEM_USE_OPENMP)
         target_link_libraries(fullmag_fem PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    if(MFEM_USE_MPI)
+        if(NOT TARGET MPI::MPI_CXX)
+            find_package(MPI REQUIRED COMPONENTS CXX)
+        endif()
+        target_link_libraries(fullmag_fem PRIVATE MPI::MPI_CXX)
+        target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_MPI=1)
+
+        # Task 12: ParMETIS (ncon = 3) + METIS 5 for multi-domain partitioning
+        find_path(FULLMAG_PARMETIS_INCLUDE_DIR parmetis.h
+            HINTS "/opt/fullmag-metis" "${CMAKE_PREFIX_PATH}" "/opt/fullmag-deps"
+            PATH_SUFFIXES include)
+        find_library(FULLMAG_PARMETIS_LIBRARY parmetis
+            HINTS "/opt/fullmag-metis" "${CMAKE_PREFIX_PATH}" "/opt/fullmag-deps"
+            PATH_SUFFIXES lib lib64)
+        find_library(FULLMAG_METIS_LIBRARY metis
+            HINTS "/opt/fullmag-metis" "${CMAKE_PREFIX_PATH}" "/opt/fullmag-deps"
+            PATH_SUFFIXES lib lib64)
+        if(FULLMAG_PARMETIS_INCLUDE_DIR AND FULLMAG_PARMETIS_LIBRARY AND FULLMAG_METIS_LIBRARY)
+            target_include_directories(fullmag_fem PRIVATE "${FULLMAG_PARMETIS_INCLUDE_DIR}")
+            target_link_libraries(fullmag_fem PRIVATE "${FULLMAG_PARMETIS_LIBRARY}" "${FULLMAG_METIS_LIBRARY}")
+            target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_PARMETIS=1)
+            message(STATUS "FEM ParMETIS (ncon=3) enabled: ${FULLMAG_PARMETIS_LIBRARY}")
+        else()
+            target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_PARMETIS=0)
+            message(STATUS "FEM ParMETIS not found; distributed ncon=3 partitioning disabled")
+        endif()
+
+        # Task 12: Distributed MUMPS (dmumps_c) BLR & Exact Sylvester Inertia solver
+        find_path(FULLMAG_MUMPS_INCLUDE_DIR dmumps_c.h
+            HINTS "/opt/fullmag-deps" "${CMAKE_PREFIX_PATH}"
+            PATH_SUFFIXES include)
+        if(FULLMAG_MUMPS_INCLUDE_DIR AND FULLMAG_FEM_WITH_SLEPC)
+            target_include_directories(fullmag_fem PRIVATE "${FULLMAG_MUMPS_INCLUDE_DIR}")
+            target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_MUMPS=1)
+            message(STATUS "FEM MUMPS (via PETSc/dmumps_c) enabled: ${FULLMAG_MUMPS_INCLUDE_DIR}")
+        elseif(FULLMAG_MUMPS_INCLUDE_DIR)
+            find_library(FULLMAG_DMUMPS_LIBRARY dmumps
+                HINTS "/opt/fullmag-deps" "${CMAKE_PREFIX_PATH}"
+                PATH_SUFFIXES lib lib64)
+            find_library(FULLMAG_MUMPS_COMMON_LIBRARY mumps_common
+                HINTS "/opt/fullmag-deps" "${CMAKE_PREFIX_PATH}"
+                PATH_SUFFIXES lib lib64)
+            find_library(FULLMAG_PORD_LIBRARY pord
+                HINTS "/opt/fullmag-deps" "${CMAKE_PREFIX_PATH}"
+                PATH_SUFFIXES lib lib64)
+            if(FULLMAG_DMUMPS_LIBRARY AND FULLMAG_MUMPS_COMMON_LIBRARY)
+                target_include_directories(fullmag_fem PRIVATE "${FULLMAG_MUMPS_INCLUDE_DIR}")
+                target_link_libraries(fullmag_fem PRIVATE "${FULLMAG_DMUMPS_LIBRARY}" "${FULLMAG_MUMPS_COMMON_LIBRARY}")
+                if(FULLMAG_PORD_LIBRARY)
+                    target_link_libraries(fullmag_fem PRIVATE "${FULLMAG_PORD_LIBRARY}")
+                endif()
+                target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_MUMPS=1)
+            else()
+                target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_MUMPS=0)
+            endif()
+        else()
+            target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_MUMPS=0)
+        endif()
+    else()
+        target_compile_definitions(fullmag_fem PRIVATE
+            FULLMAG_FEM_HAS_MPI=0
+            FULLMAG_FEM_HAS_PARMETIS=0
+            FULLMAG_FEM_HAS_MUMPS=0
+        )
+    endif()
+    if(FULLMAG_FEM_WITH_MKL)
+        include("${CMAKE_SOURCE_DIR}/cmake/FindFullmagMkl.cmake")
+        fullmag_find_mkl()
+        if(TARGET Fullmag::MklGnuThread)
+            target_link_libraries(fullmag_fem PRIVATE Fullmag::MklGnuThread)
+            target_compile_definitions(fullmag_fem PRIVATE
+                FULLMAG_WITH_MKL=1
+                FULLMAG_FEM_WITH_MKL=1
+            )
+        else()
+            target_compile_definitions(fullmag_fem PRIVATE
+                FULLMAG_WITH_MKL=0
+                FULLMAG_FEM_WITH_MKL=0
+            )
+        endif()
+    else()
+        target_compile_definitions(fullmag_fem PRIVATE
+            FULLMAG_WITH_MKL=0
+            FULLMAG_FEM_WITH_MKL=0
+        )
     endif()
     if(FULLMAG_FEM_WITH_SLEPC)
         target_compile_definitions(fullmag_fem PUBLIC FULLMAG_FEM_WITH_SLEPC=1)
@@ -2043,7 +2176,7 @@ target_include_directories(fem_cudss_poisson_budget_contract PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
-if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+if(FULLMAG_FEM_CUDSS_SUPPORTED)
     target_compile_definitions(fem_cudss_poisson_budget_contract
         PRIVATE FULLMAG_FEM_CUDSS_POISSON_ENABLED=1)
     target_link_libraries(fem_cudss_poisson_budget_contract PRIVATE CUDA::cudart)

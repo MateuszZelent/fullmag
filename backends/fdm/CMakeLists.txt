@@ -13,6 +13,12 @@ set(FDM_SOURCES
     api/c_api.cpp
     api/error.cpp
     api/plan_ingestion_v2.cpp
+    cpu/elastodynamics/staggered_operators_avx512.cpp
+    cpu/elastodynamics/imex_z_thomas_avx512.cpp
+    cpu/elastodynamics/cpu_hpc_workspace.cpp
+    cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp
+    cpu/elastodynamics/mpi_halo_exchange.cpp
+    cpu/elastodynamics/floquet_dispersion_1d.cpp
     core/circuit_network.cpp
     gpu/cuda/transport/layout_abi_v1.cpp
     gpu/cuda/transport/checkpoint_abi_v1.cpp
@@ -73,6 +79,15 @@ if(FULLMAG_ENABLE_CUDA)
         gpu/cuda/demag/multilayer_convolution.cu
         gpu/cuda/demag/newell_gpu_fp64.cu
         gpu/cuda/demag/newell_gpu_fp32.cu
+        gpu/cuda/elastodynamics/workspace.cu
+        gpu/cuda/elastodynamics/verlet_3p5d_fp64.cu
+        gpu/cuda/elastodynamics/verlet_3p5d_fp32.cu
+        gpu/cuda/elastodynamics/imex_z_thomas.cu
+        gpu/cuda/elastodynamics/implicit_hht_gpu.cu
+        gpu/cuda/elastodynamics/absorbers_drives_fdt.cu
+        gpu/cuda/elastodynamics/elastic_cudss_solver.cu
+        gpu/cuda/elastodynamics/geometric_mg_and_spectral_pcg.cu
+        gpu/cuda/elastodynamics/floquet_dispersion_1d.cu
     )
 else()
     list(APPEND FDM_SOURCES
@@ -95,6 +110,10 @@ set(FULLMAG_CUDSS_ROOT "$ENV{FULLMAG_CUDSS_ROOT}" CACHE PATH
     "Optional private CUDA 12 cuDSS SDK root")
 set(FULLMAG_FDM_CUDSS_SUPPORTED FALSE)
 if(UNIX AND NOT APPLE AND FULLMAG_ENABLE_CUDA AND FULLMAG_CUDSS_ROOT)
+    unset(FULLMAG_FDM_CUDSS_INCLUDE_DIR)
+    unset(FULLMAG_FDM_CUDSS_INCLUDE_DIR CACHE)
+    unset(FULLMAG_FDM_CUDSS_LIBRARY)
+    unset(FULLMAG_FDM_CUDSS_LIBRARY CACHE)
     find_path(FULLMAG_FDM_CUDSS_INCLUDE_DIR cudss.h
         PATHS "${FULLMAG_CUDSS_ROOT}/include" NO_DEFAULT_PATH)
     find_library(FULLMAG_FDM_CUDSS_LIBRARY cudss
@@ -209,6 +228,58 @@ target_include_directories(fullmag_fdm
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/cuda/observables
 )
 
+option(FULLMAG_FDM_ENABLE_MKL
+    "Enable Intel oneMKL PARDISO, Sparse BLAS and DFTI (GNU OpenMP threading) in FDM" ON)
+option(FULLMAG_FDM_ENABLE_MPI
+    "Enable OpenMPI distributed halo exchange in FDM" ON)
+
+# Per-TU SIMD dispatch flags: *_avx512.cpp units compile with AVX-512F/VL/BW + FMA
+# while runtime CPUID dispatch falls back cleanly to AVX2 (*_avx2.cpp) or scalar.
+function(fullmag_fdm_configure_simd_sources)
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        return()
+    endif()
+    foreach(_src IN LISTS ARGN)
+        if(_src MATCHES "_avx512\\.cpp$")
+            if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+                set_source_files_properties("${_src}" PROPERTIES
+                    COMPILE_OPTIONS "-mavx512f;-mavx512dq;-mavx512vl;-mavx512bw;-mfma"
+                    COMPILE_DEFINITIONS "FULLMAG_FDM_SIMD_AVX512=1;FULLMAG_FDM_SIMD_CPUID_AVX2_FALLBACK=1"
+                )
+            elseif(MSVC)
+                set_source_files_properties("${_src}" PROPERTIES
+                    COMPILE_OPTIONS "/arch:AVX512"
+                    COMPILE_DEFINITIONS "FULLMAG_FDM_SIMD_AVX512=1;FULLMAG_FDM_SIMD_CPUID_AVX2_FALLBACK=1"
+                )
+            endif()
+        elseif(_src MATCHES "_avx2\\.cpp$")
+            if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+                set_source_files_properties("${_src}" PROPERTIES
+                    COMPILE_OPTIONS "-mavx2;-mfma"
+                    COMPILE_DEFINITIONS "FULLMAG_FDM_SIMD_AVX2=1"
+                )
+            elseif(MSVC)
+                set_source_files_properties("${_src}" PROPERTIES
+                    COMPILE_OPTIONS "/arch:AVX2"
+                    COMPILE_DEFINITIONS "FULLMAG_FDM_SIMD_AVX2=1"
+                )
+            endif()
+        endif()
+    endforeach()
+endfunction()
+fullmag_fdm_configure_simd_sources(${FDM_SOURCES})
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(SOURCE
+        cpu/elastodynamics/staggered_operators_avx512.cpp
+        cpu/elastodynamics/imex_z_thomas_avx512.cpp
+        cpu/elastodynamics/cpu_hpc_workspace.cpp
+        cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp
+        cpu/elastodynamics/mpi_halo_exchange.cpp
+        cpu/elastodynamics/floquet_dispersion_1d.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -Wall -Wextra -Wpedantic -Werror
+    )
+endif()
+
 if(FULLMAG_ENABLE_CUDA)
     target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_HAS_CUDA=1)
 
@@ -229,6 +300,9 @@ if(FULLMAG_ENABLE_CUDA)
     target_link_libraries(fullmag_fdm PRIVATE
         CUDA::cudart
         CUDA::cufft
+        CUDA::cublas
+        CUDA::cusparse
+        CUDA::cusolver
     )
     if(FULLMAG_FDM_CUDSS_SUPPORTED)
         target_include_directories(fullmag_fdm PRIVATE "${FULLMAG_FDM_CUDSS_INCLUDE_DIR}")
@@ -239,6 +313,52 @@ if(FULLMAG_ENABLE_CUDA)
     endif()
 else()
     target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_HAS_CUDA=0)
+endif()
+
+if(UNIX AND NOT APPLE)
+    find_package(OpenMP REQUIRED COMPONENTS CXX)
+else()
+    find_package(OpenMP COMPONENTS CXX QUIET)
+endif()
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(fullmag_fdm PRIVATE OpenMP::OpenMP_CXX)
+    target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_FDM_HAS_OPENMP=1)
+else()
+    target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_FDM_HAS_OPENMP=0)
+endif()
+
+if(FULLMAG_FDM_ENABLE_MKL)
+    include("${CMAKE_SOURCE_DIR}/cmake/FindFullmagMkl.cmake")
+    fullmag_find_mkl()
+    if(TARGET Fullmag::MklGnuThread)
+        target_link_libraries(fullmag_fdm PRIVATE Fullmag::MklGnuThread)
+        target_compile_definitions(fullmag_fdm PRIVATE
+            FULLMAG_WITH_MKL=1
+            FULLMAG_FDM_ENABLE_MKL=1
+        )
+    else()
+        target_compile_definitions(fullmag_fdm PRIVATE
+            FULLMAG_WITH_MKL=0
+            FULLMAG_FDM_ENABLE_MKL=0
+        )
+    endif()
+else()
+    target_compile_definitions(fullmag_fdm PRIVATE
+        FULLMAG_WITH_MKL=0
+        FULLMAG_FDM_ENABLE_MKL=0
+    )
+endif()
+
+if(FULLMAG_FDM_ENABLE_MPI)
+    find_package(MPI COMPONENTS CXX QUIET)
+    if(MPI_CXX_FOUND)
+        target_link_libraries(fullmag_fdm PRIVATE MPI::MPI_CXX)
+        target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_FDM_HAS_MPI=1)
+    else()
+        target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_FDM_HAS_MPI=0)
+    endif()
+else()
+    target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_FDM_HAS_MPI=0)
 endif()
 
 target_link_libraries(fullmag_fdm PRIVATE
@@ -279,6 +399,19 @@ target_include_directories(multilayer_abi_v2_contract PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 add_test(NAME fdm_multilayer_abi_v2_contract COMMAND multilayer_abi_v2_contract)
+
+find_package(Threads REQUIRED)
+add_executable(cuda_wait_mode_policy_contract tests/cuda_wait_mode_policy_contract.cpp)
+target_include_directories(cuda_wait_mode_policy_contract PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_features(cuda_wait_mode_policy_contract PRIVATE cxx_std_17)
+target_link_libraries(cuda_wait_mode_policy_contract PRIVATE Threads::Threads)
+target_compile_options(cuda_wait_mode_policy_contract PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>
+)
+add_test(NAME fdm_cuda_wait_mode_policy_contract COMMAND cuda_wait_mode_policy_contract)
 
 add_executable(mtj_multilayer_abi_v1_contract tests/mtj_multilayer_abi_v1_contract.cpp)
 target_include_directories(mtj_multilayer_abi_v1_contract PRIVATE

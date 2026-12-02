@@ -1,7 +1,7 @@
 import { type PlanarFieldOverlay } from "../model/planarFieldComposition";
 import { effectivePass, layerVisible, type PlanarLayerPass, type PlanarLayerState } from "@/modules/inspector/public";
 
-const DRAWN_PASSES: readonly PlanarLayerPass[] = ["raster", "vectors", "points", "contours", "streamlines"];
+const DRAWN_PASSES: readonly PlanarLayerPass[] = ["raster", "vectors", "points", "mesh", "contours", "streamlines"];
 
 export type LayerPasses = Readonly<Record<PlanarLayerPass, boolean>>;
 

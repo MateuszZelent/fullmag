@@ -2071,6 +2071,7 @@ mod tests {
             algorithm: RelaxationAlgorithmIR::ProjectedGradientBb, dynamics: None,
             stop: RelaxStopIR { torque_tolerance_apm: Some(1e-6), energy_tolerance_j: None, max_steps: Some(2), max_relaxation_time_s: None },
             sampling: base.study.sampling().clone(),
+            mechanics: None,
         };
         // Model changes on an execution stage cannot leak into preparation.
         stage.materials[0].saturation_magnetisation *= 2.0;

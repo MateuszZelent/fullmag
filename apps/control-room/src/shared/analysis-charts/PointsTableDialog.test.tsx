@@ -85,7 +85,7 @@ describe("PointsTableDialog", () => {
       <PointsTableDialog model={model} onClose={() => undefined} open />,
     );
     expect(html).toContain("time [ns]");
-    expect(html).toContain("energy [pJ]");
+    expect(html).toContain("energy [aJ]");
     expect(html).toContain("Row");
   });
 

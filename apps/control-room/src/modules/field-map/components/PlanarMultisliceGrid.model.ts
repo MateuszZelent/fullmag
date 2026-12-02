@@ -30,6 +30,12 @@ export interface PlanarMultisliceGridProps {
    * Omitted in the legacy model.
    */
   fieldLayer?: PlanarFieldLayer | null;
+  /** Currently focused slice fraction in the single view (highlighted on grid). */
+  activeFraction?: number | null;
+  /** Optional discretization (`"fdm"` | `"fem"`) for adaptive raster smoothing. */
+  discretization?: string | null;
+  /** Clicking a multislice tile focuses that exact slice in single view (2D-11). */
+  onSelectSlice?: (fraction: number) => void;
 }
 
 /** Panel inputs of one field layer: its quantity, component, scope and colouring. */

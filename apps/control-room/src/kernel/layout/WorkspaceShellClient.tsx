@@ -3,43 +3,87 @@
 import { useCallback, useEffect, useRef } from "react";
 
 import {
-  SimulationStartupOverlayView,
-  useSimulationStartupOverlayState,
-} from "./SimulationStartupOverlay";
+  ANALYZE_VIEWPORT_MODULE_ID,
+  useAnalysisContextSelector,
+} from "@/kernel/analysis";
+import { DeleteObjectImpactDialogHost } from "@/modules/inspector/public";
+import { Button } from "@/shared/ui/Button";
+
+import { createCommandContext } from "../commands/commandContext";
+import { useKernel } from "../KernelContext";
+import { WorkspaceRenderProfiler } from "../performance/reactRenderProfiler";
+import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
+import { useRealtimeConnection } from "../realtime/useRealtimeConnection";
+import {
+  usePlatformHealthResource,
+  usePlatformRuntimeServiceResource,
+} from "../resources/runtimeExplorerResources";
+import { sessionRequestScopeKey } from "../resources/sessionResourceIdentity";
+import { useStageExecutionResource } from "../resources/studyRuntimeResources";
 import { useSessionCollection } from "../resources/useSessionCollection";
 import {
   useSessionBootstrapStatus,
   useSessionStatusSelector,
 } from "../resources/useSessionStatus";
-import { useStageExecutionResource } from "../resources/studyRuntimeResources";
-import {
-  usePlatformHealthResource,
-  usePlatformRuntimeServiceResource,
-} from "../resources/runtimeExplorerResources";
-import { Button } from "@/shared/ui/Button";
-import { CommandFeedbackPresenter } from "./CommandFeedbackPresenter";
-import { WorkspaceRenderProfiler } from "../performance/reactRenderProfiler";
-import { SlotHost } from "./SlotHost";
-import { WorkspaceDockLayout } from "./WorkspaceDockLayout";
-import { WorkspaceContentScopeProvider } from "./WorkspaceContentScope";
-import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
-import { useKernel } from "../KernelContext";
-import { useSavedRunSelection } from "../saved-results/useSavedRun";
 import { useSavedResultsPlaybackSelection } from "../saved-results/useSavedResultsPlayback";
-import { sessionRequestScopeKey } from "../resources/sessionResourceIdentity";
+import { useSavedRunSelection } from "../saved-results/useSavedRun";
+import { analyzeShellState, useAnalyzeShellState } from "./analyzeShellState";
+import {
+  analyzeSessionTabs,
+  useActiveAnalyzeSessionTab,
+} from "./analyzeSessionTabs";
+import { setBottomDockExpanded } from "./bottomDockPreference";
+import { CommandFeedbackPresenter } from "./CommandFeedbackPresenter";
 import { homeView, useHomeViewOpen } from "./homeView";
-import { useLayoutSelector } from "./useLayout";
-import { useRealtimeConnection } from "../realtime/useRealtimeConnection";
+import {
+  SimulationStartupOverlayView,
+  useSimulationStartupOverlayState,
+} from "./SimulationStartupOverlay";
+import { SlotHost } from "./SlotHost";
 import { useSessionTabAddress } from "./useSessionTabAddress";
-import { DeleteObjectImpactDialogHost } from "@/modules/inspector/public";
+import { WorkspaceContentScopeProvider } from "./WorkspaceContentScope";
+import { WorkspaceDockLayout } from "./WorkspaceDockLayout";
+import {
+  resolveWorkspaceSessionMode,
+  type WorkspaceSessionMode,
+} from "./workspaceSessionMode";
 
 export function WorkspaceShellClient() {
+  const kernel = useKernel();
   const savedPlayback = useSavedResultsPlaybackSelection();
   const savedRun = useSavedRunSelection();
   const sessions = useSessionCollection();
   const project = useProjectDocumentSnapshot();
   const sessionTabAddress = useSessionTabAddress();
   const homeOpen = useHomeViewOpen();
+  const activeAnalysisSource = useAnalysisContextSelector(
+    (state) => state.activeSource,
+    { store: kernel.analysisContext },
+  );
+  const emptySessionAnalyzeActive = useAnalyzeShellState(
+    (state) => state.emptySessionAnalyzeActive,
+  );
+  const activeAnalyzeTab = useActiveAnalyzeSessionTab();
+
+  // Wire layout.openSavedResults() to dispatch analyze.openForSource cleanly
+  // and let analyzeSessionTabs restore the live viewport tab when returning.
+  useEffect(() => {
+    kernel.layout.setCommandExecutor((commandId, input) =>
+      kernel.commands.execute(
+        commandId,
+        createCommandContext("workspace", kernel, { input }),
+      ),
+    );
+    const unbindViewport = analyzeSessionTabs.bindViewportRestore(
+      () => kernel.layout.get().activeViewportMainModuleId,
+      (moduleId) => kernel.layout.setActiveViewportMainModule(moduleId),
+    );
+    return () => {
+      unbindViewport();
+      kernel.layout.setCommandExecutor(null);
+    };
+  }, [kernel]);
+
   const sessionStatus = useSessionBootstrapStatus({
     collection: sessions.resource.data,
     enabled: sessions.state === "ready",
@@ -62,10 +106,25 @@ export function WorkspaceShellClient() {
         ? "loading"
         : sessions.state;
   const sessionScopeKey = sessionRequestScopeKey(identity);
-  const startOwnsPage = sessionState !== "ready" && project.state !== "ready";
+
+  const workspaceSessionMode = activeAnalyzeTab
+    ? activeAnalyzeTab.mode
+    : resolveWorkspaceSessionMode({
+        sessionReady: sessionState === "ready",
+        projectReady: project.state === "ready",
+        hasSavedRun: Boolean(savedRun),
+        hasStandaloneSavedPlayback: Boolean(
+          savedPlayback && !savedPlayback.studyResult,
+        ),
+        activeAnalysisSource,
+        emptySessionAnalyzeActive,
+      });
+
+  const startOwnsPage = workspaceSessionMode === null;
   const refetchSessions = sessions.resource.refetch;
   const refetchStatus = sessionStatus.refetch;
   const collectionStatus = sessions.resource.status;
+
   // Realtime starts only after a session identity is confirmed. While no
   // session is confirmed, discover launcher sessions and recover transient
   // collection failures without relaxing the no-session creation guard.
@@ -88,9 +147,13 @@ export function WorkspaceShellClient() {
     document.addEventListener("visibilitychange", refreshVisibleCollection);
     return () => {
       if (timer !== null) window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", refreshVisibleCollection);
+      document.removeEventListener(
+        "visibilitychange",
+        refreshVisibleCollection,
+      );
     };
   }, [collectionStatus, refetchSessions, sessions.state]);
+
   const retryStatusAndCollection = useCallback(() => {
     refetchSessions();
     refetchStatus();
@@ -116,122 +179,146 @@ export function WorkspaceShellClient() {
     homeView.close();
   }, [sessionScopeKey, startOwnsPage]);
 
-  if (savedRun) return <ProjectWorkspaceShell sessionState="no-session" onRetry={onRetry} />;
+  // If a live session connects while the user was in empty-session Analyze, clear the empty flag.
+  useEffect(() => {
+    if (sessionState === "ready" && emptySessionAnalyzeActive) {
+      analyzeShellState.closeEmptySessionAnalyze();
+    }
+  }, [emptySessionAnalyzeActive, sessionState]);
 
-  if (savedPlayback && !savedPlayback.studyResult) return <SavedResultsWorkspaceShell />;
-
-  if (sessionState !== "ready" && project.state === "ready") {
-    return <ProjectWorkspaceShell sessionState={sessionState} onRetry={onRetry} />;
-  }
-
-  if (sessionState !== "ready") {
-    // The static shell has no address until hydration. Keep it neutral until
-    // the address is known, or a requested session is confirmed or ruled out.
-    const awaitingSession = !homeOpen && sessionTabAddress !== false && sessionState !== "no-session";
+  if (workspaceSessionMode !== null) {
     return (
-      <>
-        <SlotHost slotId="app-menu" />
-        {awaitingSession ? (
-          <SessionReconnectShell canRetry={sessionState !== "loading"} onRetry={onRetry} />
-        ) : (
-          <HomeShell state={sessionState} onRetry={onRetry} />
-        )}
-      </>
+      <UnifiedWorkspaceShell
+        key={
+          activeAnalyzeTab
+            ? `analyze-tab:${activeAnalyzeTab.id}`
+            : `workspace-live:${identity?.sessionId ?? "current"}`
+        }
+        mode={workspaceSessionMode}
+      />
     );
   }
 
-  return <ActiveWorkspaceShell key={identity?.sessionId ?? "current"} />;
-}
-
-function SavedResultsWorkspaceShell() {
-  const kernel = useKernel();
-  const selection = useSavedResultsPlaybackSelection();
-  if (!selection) return null;
-
+  // The static shell has no address until hydration. Keep it neutral until
+  // the address is known, or a requested session is confirmed or ruled out.
+  const awaitingSession =
+    !homeOpen && sessionTabAddress !== false && sessionState !== "no-session";
+  const homeState = sessionState === "ready" ? "loading" : sessionState;
   return (
-    <WorkspaceContentScopeProvider scope="session">
+    <>
       <SlotHost slotId="app-menu" />
-      <section
-        aria-label="Saved results playback"
-        className="fm-saved-results-playback-shell__header"
-        data-saved-results-playback="read-only"
-      >
-        <div className="fm-saved-results-playback-shell__identity">
-          <h1 className="fm-saved-results-playback-shell__title">Saved results · read only</h1>
-          <p className="fm-saved-results-playback-shell__name" title={selection.name}>{selection.name}</p>
-        </div>
-        <Button
-          className="fm-saved-results-playback-shell__close"
-          onClick={() => kernel.savedResultsPlayback?.close()}
-          type="button"
-          variant="secondary"
-        >
-          Close playback
-        </Button>
-      </section>
-      <WorkspaceRenderProfiler id="WorkspaceDockLayout">
-        <WorkspaceDockLayout />
-      </WorkspaceRenderProfiler>
-      <CommandFeedbackPresenter />
-    </WorkspaceContentScopeProvider>
+      {awaitingSession ? (
+        <SessionReconnectShell
+          canRetry={sessionState !== "loading"}
+          onRetry={onRetry}
+        />
+      ) : (
+        <HomeShell state={homeState} onRetry={onRetry} />
+      )}
+    </>
   );
 }
 
-function ProjectWorkspaceShell({
-  sessionState,
-  onRetry,
+function LiveSimulationStartupOverlayHost() {
+  const startupState = useSimulationStartupOverlayState();
+  return <SimulationStartupOverlayView state={startupState} />;
+}
+
+/**
+ * Single unified WorkspaceShell parameterized by `workspaceSessionMode`
+ * (`live-session | empty-session | project-readonly | standalone-folder`).
+ *
+ * Retires the crippled `SavedResultsWorkspaceShell` and dead `ProjectWorkspaceShell`
+ * ("Field preview is not available yet") so all 4 modes render full `AnalyzeStudioHost`,
+ * contextual Mauve rails, `Inspector`, bottom dock, and `StatusBarModule`.
+ */
+function UnifiedWorkspaceShell({
+  mode,
 }: {
-  sessionState: "loading" | "error" | "status-error" | "status-inconsistent" | "no-session";
-  onRetry: () => void;
+  readonly mode: WorkspaceSessionMode;
 }) {
   const kernel = useKernel();
-  const panels = useLayoutSelector((layout) => layout.panelVisible);
   const homeOpen = useHomeViewOpen();
+  const savedPlayback = useSavedResultsPlaybackSelection();
   const savedRun = useSavedRunSelection();
-  const detail = savedRun ? `Read only · ${savedRun.runId}. No simulation is started by this view.` : sessionState === "no-session"
-    ? "No active session. Saved project results are available independently."
-    : sessionState === "error"
-      ? "Session list unavailable. Saved project results remain available."
-      : sessionState === "status-error"
-        ? "Current session status unavailable. Saved project results remain available."
-        : sessionState === "status-inconsistent"
-          ? "Current session does not match the session list. Saved project results remain available."
-          : "Checking for sessions. Saved project results remain available.";
-  const isError = sessionState === "error" || sessionState === "status-error" || sessionState === "status-inconsistent";
+
+  // In non-live modes, activate Analyze Studio immediately, keep Live tabs disabled,
+  // and fold the empty live telemetry bottom dock so Analyze charts get full height.
+  useEffect(() => {
+    if (mode === "live-session") return;
+    if (kernel.layout.get().activeViewportMainModuleId !== ANALYZE_VIEWPORT_MODULE_ID) {
+      kernel.layout.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
+    }
+    analyzeShellState.setLeftDrawerView("analyze-module");
+    setBottomDockExpanded(false, { persist: false });
+  }, [kernel.layout, mode]);
+
+  // Bridge legacy workspace.open-results-folder / savedPlayback into AnalysisContextStore.
+  useEffect(() => {
+    if (!savedPlayback || savedPlayback.studyResult || !kernel.analysisContext) {
+      return;
+    }
+    const sourceId = `saved-run:workspace-item:${savedPlayback.itemId}`;
+    if (kernel.analysisContext.get().activeSource?.id === sourceId) return;
+    kernel.analysisContext.applyOpenTarget({
+      source: {
+        kind: "saved-run",
+        id: sourceId,
+        runId: savedPlayback.itemId,
+        workspaceItemId: savedPlayback.itemId,
+        label: savedPlayback.name,
+      },
+      moduleId: "analysis.runs",
+    });
+  }, [kernel.analysisContext, savedPlayback]);
+
+  // Bridge legacy workspace.open-saved-run into AnalysisContextStore.
+  useEffect(() => {
+    if (!savedRun || !kernel.analysisContext) return;
+    const sourceId = `saved-run:${savedRun.projectId}:${savedRun.runId}`;
+    if (kernel.analysisContext.get().activeSource?.id === sourceId) return;
+    kernel.analysisContext.applyOpenTarget({
+      source: {
+        kind: "saved-run",
+        id: sourceId,
+        runId: savedRun.runId,
+        projectId: savedRun.projectId,
+        label: savedRun.runId,
+      },
+      moduleId: "analysis.runs",
+    });
+  }, [kernel.analysisContext, savedRun]);
+
+  const contentScope = mode === "project-readonly" ? "project" : "session";
+
   return (
-    <WorkspaceContentScopeProvider scope="project">
+    <WorkspaceContentScopeProvider scope={contentScope} sessionMode={mode}>
       <SlotHost slotId="app-menu" />
-      <RuntimeDegradedBanner hasWorkspaceDiagnostics />
-      <section
-        className="flex flex-wrap items-center justify-between gap-2 border-b border-fm-border bg-fm-surface px-4 py-2"
-        data-project-workspace-session-state={sessionState}
-        aria-label="Project workspace"
-      >
-        <div>
-          <h1 className="m-0 text-fm-sm font-semibold text-fm-primary">Saved project results</h1>
-          <p className="m-0 text-fm-xs text-fm-muted" role={isError ? "alert" : "status"}>{detail}</p>
-        </div>
-        <div className="flex gap-2">
-          {savedRun ? <Button size="sm" variant="secondary" onClick={() => {
-            kernel.savedRun?.close();
-            kernel.visualization.clearSavedFieldPresentation();
-            kernel.selection.clear("saved-run");
-          }}>Close saved run</Button> : null}
-          {isError ? <Button size="sm" variant="secondary" onClick={onRetry}>Retry</Button> : null}
-          {!panels.left ? <Button size="sm" variant="secondary" onClick={() => kernel.layout.togglePanel("left")}>Show saved results</Button> : null}
-          {!panels.right ? <Button size="sm" variant="secondary" onClick={() => kernel.layout.togglePanel("right")}>Show Inspector</Button> : null}
-        </div>
-      </section>
+      <SlotHost slotId="ribbon" />
+      <RuntimeDegradedBanner hasWorkspaceDiagnostics={mode === "live-session"} />
       <WorkspaceRenderProfiler id="WorkspaceDockLayout">
         <WorkspaceDockLayout />
       </WorkspaceRenderProfiler>
+      <SlotHost slotId="status-bar" />
       {homeOpen ? <HomeOverlay /> : null}
+      <div className="fm-workspace-overlay-host">
+        <SlotHost slotId="overlay" />
+        {mode === "live-session" ? (
+          <>
+            <LiveSimulationStartupOverlayHost />
+            <DeleteObjectImpactDialogHost />
+          </>
+        ) : null}
+      </div>
       <CommandFeedbackPresenter />
     </WorkspaceContentScopeProvider>
   );
 }
 
-function SessionReconnectShell({ canRetry, onRetry }: {
+function SessionReconnectShell({
+  canRetry,
+  onRetry,
+}: {
   readonly canRetry: boolean;
   readonly onRetry: () => void;
 }) {
@@ -244,12 +331,23 @@ function SessionReconnectShell({ canRetry, onRetry }: {
         id="fm-main-content"
       >
         <div role="status">
-          <h1 className="m-0 font-fm-ui text-fm-lg font-semibold">Connecting to session</h1>
-          <p className="m-0 text-fm-secondary">Waiting for Fullmag to confirm the active session.</p>
+          <h1 className="m-0 font-fm-ui text-fm-lg font-semibold">
+            Connecting to session
+          </h1>
+          <p className="m-0 text-fm-secondary">
+            Waiting for Fullmag to confirm the active session.
+          </p>
         </div>
         {canRetry ? (
           <div>
-            <Button size="sm" type="button" variant="secondary" onClick={onRetry}>Retry</Button>
+            <Button
+              size="sm"
+              type="button"
+              variant="secondary"
+              onClick={onRetry}
+            >
+              Retry
+            </Button>
           </div>
         ) : null}
       </section>
@@ -274,27 +372,48 @@ function HomeShell({
   const platformHealth = usePlatformHealthResource();
   const runtimeUnavailable = platformHealth.data?.status === "degraded";
   const startScreenFallback = (
-    <StartScreenLoadingFallback mode={runtimeUnavailable ? "runtime-unavailable" : sessionUnavailable ? "reconnecting" : "empty"} />
+    <StartScreenLoadingFallback
+      mode={
+        runtimeUnavailable
+          ? "runtime-unavailable"
+          : sessionUnavailable
+            ? "reconnecting"
+            : "empty"
+      }
+    />
   );
 
   return (
     <div
       className="fm-start-host"
-      data-state={state === "no-session" ? "no-session" : "home-session-reconnecting"}
+      data-state={
+        state === "no-session" ? "no-session" : "home-session-reconnecting"
+      }
     >
       {sessionUnavailable ? (
         <div
           className="fm-start-session-status"
-          data-session-connection={runtimeUnavailable ? "runtime-unavailable" : "reconnecting"}
+          data-session-connection={
+            runtimeUnavailable ? "runtime-unavailable" : "reconnecting"
+          }
           role="status"
         >
-          <span>{runtimeUnavailable
-            ? "Runtime execution is unavailable. Home and diagnostics remain available."
-            : "Session services are reconnecting. Home remains available."}</span>
-          <Button size="sm" type="button" variant="ghost" onClick={() => {
-            platformHealth.refetch();
-            onRetry();
-          }}>{runtimeUnavailable ? "Refresh status" : "Retry"}</Button>
+          <span>
+            {runtimeUnavailable
+              ? "Runtime execution is unavailable. Home, Analyze Studio, and diagnostics remain available."
+              : "Session services are reconnecting. Home and Analyze Studio remain available."}
+          </span>
+          <Button
+            size="sm"
+            type="button"
+            variant="ghost"
+            onClick={() => {
+              platformHealth.refetch();
+              onRetry();
+            }}
+          >
+            {runtimeUnavailable ? "Refresh status" : "Retry"}
+          </Button>
         </div>
       ) : null}
       <RuntimeDegradedBanner />
@@ -312,49 +431,31 @@ function StartScreenLoadingFallback({
 }: {
   readonly mode: "reconnecting" | "runtime-unavailable" | "empty" | "overlay";
 }) {
-  const detail = mode === "runtime-unavailable"
-    ? "Runtime execution is unavailable. Home and diagnostics remain available."
-    : mode === "reconnecting"
-    ? "Session services are reconnecting. Home remains available."
-    : mode === "empty"
-      ? "Start from an empty FDM or FEM problem, or open a project archive."
-      : "Home remains available while its module finishes loading.";
+  const detail =
+    mode === "runtime-unavailable"
+      ? "Runtime execution is unavailable. Home and diagnostics remain available."
+      : mode === "reconnecting"
+        ? "Session services are reconnecting. Home remains available."
+        : mode === "empty"
+          ? "Start from an empty FDM or FEM problem, open Analyze Studio, or open a project archive."
+          : "Home remains available while its module finishes loading.";
   return (
     <main
       className="grid h-full min-h-0 place-content-center gap-2 bg-fm-app p-8 text-center text-fm-primary"
       data-start-screen-fallback={mode}
       id="fm-main-content"
     >
-      <h1 className="m-0 font-fm-ui text-fm-lg font-semibold">Welcome to Fullmag</h1>
+      <h1 className="m-0 font-fm-ui text-fm-lg font-semibold">
+        Welcome to Fullmag
+      </h1>
       <p className="m-0 text-fm-secondary">{detail}</p>
     </main>
   );
 }
 
 export function ActiveWorkspaceShell() {
-  const startupState = useSimulationStartupOverlayState();
-  const homeOpen = useHomeViewOpen();
-
-  return (
-    <>
-      <SlotHost slotId="app-menu" />
-      <SlotHost slotId="ribbon" />
-      <RuntimeDegradedBanner hasWorkspaceDiagnostics />
-      <WorkspaceRenderProfiler id="WorkspaceDockLayout">
-        <WorkspaceDockLayout />
-      </WorkspaceRenderProfiler>
-      <SlotHost slotId="status-bar" />
-      {homeOpen ? <HomeOverlay /> : null}
-      <div className="fm-workspace-overlay-host">
-        <SlotHost slotId="overlay" />
-        <SimulationStartupOverlayView state={startupState} />
-        <DeleteObjectImpactDialogHost />
-      </div>
-      <CommandFeedbackPresenter />
-    </>
-  );
+  return <UnifiedWorkspaceShell mode="live-session" />;
 }
-
 function RuntimeDegradedBanner({
   hasWorkspaceDiagnostics = false,
 }: {
@@ -394,14 +495,18 @@ function RuntimeDegradedBanner({
     (status) => status.data?.run?.run_id ?? null,
     { enabled: hasWorkspaceDiagnostics },
   );
-  const taskFailed = hasWorkspaceDiagnostics && (taskState === "error" || taskState === "failed");
+  const taskFailed =
+    hasWorkspaceDiagnostics &&
+    (taskState === "error" || taskState === "failed");
   const stageExecution = useStageExecutionResource({ enabled: taskFailed });
   // The hook fences session/request identity. Also require the current run;
   // a cached stage from another run must never explain this task's failure.
-  const failedStage = stageExecution.status === "ready" && runId !== null &&
-      stageExecution.data?.run_id === runId
-    ? stageExecution.data.stages.find((stage) => stage.status === "failed")
-    : undefined;
+  const failedStage =
+    stageExecution.status === "ready" &&
+    runId !== null &&
+    stageExecution.data?.run_id === runId
+      ? stageExecution.data.stages.find((stage) => stage.status === "failed")
+      : undefined;
 
   if (!degraded && !taskFailed) return null;
 
@@ -410,21 +515,28 @@ function RuntimeDegradedBanner({
   const reasonMessage = service?.reason.message.trim();
   return (
     <div
-      aria-label={degraded ? "Native runtime degraded" : "Simulation task failed"}
+      aria-label={
+        degraded ? "Native runtime degraded" : "Simulation task failed"
+      }
       className="fm-runtime-degraded-banner"
-      data-runtime-state={health.data?.status ?? "unknown"}
+      data-runtime-state={health.data?.status ?? "unavailable"}
       data-task-state={taskFailed ? taskState : undefined}
       role="alert"
     >
       <div className="fm-runtime-degraded-banner__copy">
-        <strong>{degraded
-          ? "Native runtime is degraded. New computation requests are blocked."
-          : "Simulation task failed. Inspect its diagnostics before starting another run."}</strong>
-        {degraded ? <span>
-          {reasonMessage || (runtimeService.status === "error"
-            ? "Runtime diagnostics are temporarily unavailable."
-            : "Loading the runtime failure reason.")}
-        </span> : null}
+        <strong>
+          {degraded
+            ? "Native runtime is degraded. New computation requests are blocked."
+            : "Simulation task failed. Inspect its diagnostics before starting another run."}
+        </strong>
+        {degraded ? (
+          <span>
+            {reasonMessage ||
+              (runtimeService.status === "error"
+                ? "Runtime diagnostics are temporarily unavailable."
+                : "Loading the runtime failure reason.")}
+          </span>
+        ) : null}
         {degraded && service ? (
           <span className="fm-runtime-degraded-banner__reason">
             Runtime service: {service.state}
@@ -433,20 +545,39 @@ function RuntimeDegradedBanner({
         ) : null}
         {taskFailed ? (
           <>
-            <span className="break-words">Task status: {taskState}{runId ? ` · Run: ${runId}` : ""}</span>
-            <span>Stage: {failedStage?.label || failedStage?.stage_id ||
-              (stageExecution.status === "loading" ? "Loading failure stage…" : "Not published for this run")}</span>
-            <span className="break-words">Cause: {failedStage?.state_transition_reason?.trim() ||
-              (stageExecution.status === "loading" ? "Loading failure details…" : "No detailed cause is available; inspect the engine log and command history.")}</span>
+            <span className="break-words">
+              Task status: {taskState}
+              {runId ? ` · Run: ${runId}` : ""}
+            </span>
+            <span>
+              Stage:{" "}
+              {failedStage?.label ||
+                failedStage?.stage_id ||
+                (stageExecution.status === "loading"
+                  ? "Loading failure stage…"
+                  : "Not published for this run")}
+            </span>
+            <span className="break-words">
+              Cause:{" "}
+              {failedStage?.state_transition_reason?.trim() ||
+                (stageExecution.status === "loading"
+                  ? "Loading failure details…"
+                  : "No detailed cause is available; inspect the engine log and command history.")}
+            </span>
           </>
         ) : null}
         <span>
-          No computation will be rerun automatically. API diagnostics remain available;
-          previously loaded results are retained. Inspect the runtime logs for the failed
-          stage and cause. A task&apos;s completion status is shown separately from API availability.
+          No computation will be rerun automatically. API diagnostics remain
+          available; previously loaded results are retained. Inspect the runtime
+          logs for the failed stage and cause. A task&apos;s completion status
+          is shown separately from API availability.
         </span>
         {hasWorkspaceDiagnostics ? (
-          <div role="group" className="flex flex-wrap gap-2" aria-label="Runtime failure diagnostics">
+          <div
+            role="group"
+            className="flex flex-wrap gap-2"
+            aria-label="Runtime failure diagnostics"
+          >
             <Button
               size="sm"
               type="button"
@@ -471,7 +602,10 @@ function RuntimeDegradedBanner({
             </Button>
           </div>
         ) : (
-          <span>No workspace is loaded. Inspect the backend container log for startup details.</span>
+          <span>
+            No workspace is loaded. Inspect the backend container log for
+            startup details.
+          </span>
         )}
       </div>
     </div>
