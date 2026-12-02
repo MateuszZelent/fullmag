@@ -377,6 +377,138 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing completed native run"):
                 g7._matrix_element_case(work, metrics, {})
 
+    def test_g7_compares_independent_files_and_actual_realizations(self) -> None:
+        import hashlib
+        import shutil
+        from unittest.mock import patch
+        from subprocess import CompletedProcess
+        from examples.validation import magnetoelastic_g7_melcher_rotational_birefringence as g7
+
+        with TemporaryDirectory() as directory:
+            work = Path(directory) / "container" / "user-data" / "g7"
+            work.mkdir(parents=True)
+            index, cases = {}, []
+
+            def publish(case_id, alias, runs, primary):
+                evidence = g7._comparison_evidence(runs, primary, index)
+                index[alias] = evidence["zarr_archive_sha256"]
+                cases.append({"case_id": case_id, **evidence})
+
+            def direct(key, role, engine, device, mode, spectrum=False):
+                out = work / key
+                state = out / "state.zarr"
+                state.mkdir(parents=True)
+                (state / ".zgroup").write_text('{"zarr_format":2}')
+                (state / "sample").write_text(key)
+                (work / f"{out.stem}.problem.json").write_text(json.dumps({"validation_profile": {"execution_mode": mode}}))
+                resolved = dict(backend="fdm", device=device, precision="double", mode=mode)
+                model = "fdm_virieux_floquet_1d_" + ("gpu_cusolver_xgeev" if device == "gpu" else "cpu_mkl_zgeev")
+                provenance = dict(execution_engine=engine, precision="double", resolved_linear_solver=model if spectrum else None,
+                                  execution_resolution=dict(resolved_execution=resolved, fallback_occurred=False))
+                (out / "metadata.json").write_text(json.dumps({"execution_provenance": provenance}))
+                summary = dict(status="completed", final_step=1, output_dir=str(out))
+                run = g7._direct_evidence(out, summary, device, role, spectral=spectrum)
+                if spectrum:
+                    path = out / "eigen" / "spectrum.json"
+                    path.parent.mkdir()
+                    path.write_text(json.dumps(dict(backend_engine_id=engine, solver_model=model, used_gpu=device == "gpu",
+                                                    coupled_mechanics=True, mode_count=1, modes=[{"frequency_hz": 15e9}])))
+                    self.assertEqual(g7._read_spectrum_modes(out, run), [{"frequency_hz": 15e9}])
+                return run
+
+            for device, engine, mode in (("cpu", "fdm_cpu_native_hpc", "strict"), ("gpu", "fdm_cuda", "extended")):
+                runs = {axis: direct(f"g7_spec_{axis}_{device}", axis, engine, device, mode, True) for axis in ("k_z", "k_x")}
+                archives = {}
+                comparison = g7._comparison_evidence(runs, "k_z", archives)
+                self.assertEqual(set(archives), {r["archive_key"] for r in runs.values()})
+                self.assertEqual(comparison["zarr_archive_sha256"], runs["k_z"]["zarr_archive_sha256"])
+                self.assertEqual(comparison["execution_receipt"]["runs"]["k_x"]["used_gpu"], device == "gpu")
+                for bad in ({"k_z": runs["k_z"]}, {"k_z": runs["k_z"], "k_x": runs["k_z"]},
+                            {"k_z": runs["k_x"], "k_x": runs["k_z"]}):
+                    with self.assertRaises(ValueError):
+                        g7._comparison_evidence(bad, "k_z", {})
+                x = Path(runs["k_x"]["output_dir"]) / "eigen" / "spectrum.json"
+                self.assertEqual(runs["k_x"]["files_sha256"]["eigen/spectrum.json"], hashlib.sha256(x.read_bytes()).hexdigest())
+                original = x.read_bytes()
+                x.write_bytes(original + b" ")
+                self.assertEqual(g7.zarr_tree_sha256(x.parents[1]), runs["k_x"]["zarr_archive_sha256"])
+                with self.assertRaisesRegex(ValueError, "spectrum.json"):
+                    g7._comparison_evidence(runs, "k_z", {})
+                x.unlink()
+                with self.assertRaisesRegex(ValueError, "spectrum.json"):
+                    g7._comparison_evidence(runs, "k_z", {})
+                x.write_bytes(original.replace(b'"used_gpu": true', b'"used_gpu": false') if device == "gpu"
+                              else original.replace(b'"used_gpu": false', b'"used_gpu": true'))
+                with self.assertRaisesRegex(ValueError, "spectral realization"):
+                    g7._read_spectrum_modes(x.parents[1], runs["k_x"])
+                x.write_bytes(original)
+                publish(f"g7_melcher_3d_spectral_gap_ratio_fdm_{device}", f"g7_melcher_3d_{device}", runs, "k_z")
+
+            times = {f"dt_{fs}fs": direct(f"g7_pow_{fs}.zarr", f"dt_{fs}fs", "cpu_reference", "cpu", "strict") for fs in (200, 100, 50)}
+            rotations = {role: direct(f"g7_am_{role}.zarr", role, "fdm_cpu_native_hpc", "cpu", "strict") for role in ("rot_on", "rot_off")}
+            for role, cmd, case, payload in (
+                ("fdm_adjoint", "fdm-cpu-mechanics-probe", "melcher_theorem11_adjoint",
+                 {"power_identity_rel_err": 1e-14, "fd_h_mel_rel_err": 1e-12}),
+                ("fem_newmark", "fem-cpu-mechanics-probe", "elastodynamics_fdt_pml_drives",
+                 {"ok": True, "coupled_rk4_newmark_energy_order_ratio": 4.1}),
+            ):
+                argv = [g7.CLI_BIN, cmd, "--case", case]
+                stdout = "native probe output\n" + json.dumps(payload) + "\n"
+                with patch.object(g7.subprocess, "run", return_value=CompletedProcess(argv, 0, stdout.encode(), b"")) as native:
+                    measured, record = g7.run_probe(work, cmd, case)
+                self.assertEqual(native.call_args.args[0], argv)
+                self.assertEqual(measured, payload)
+                self.assertEqual(record["command"], argv)
+                artifact = Path(record["output_dir"]) / "probe.stdout"
+                self.assertEqual(artifact.read_text(), stdout)
+                self.assertEqual(record["files_sha256"]["probe.stdout"], hashlib.sha256(artifact.read_bytes()).hexdigest())
+                times[role] = record
+            power = g7._comparison_evidence(times, "dt_50fs", {})
+            self.assertEqual(set(power["execution_receipt"]["runs"]), {"dt_200fs", "dt_100fs", "dt_50fs", "fdm_adjoint", "fem_newmark"})
+            self.assertEqual(g7._comparison_evidence(rotations, "rot_on", {})["resolved_execution_lane"], "fdm_cpu_native_hpc")
+            with self.assertRaisesRegex(ValueError, "incompatible observed realization"):
+                direct("g7_bad_td.zarr", "rot_off", "fdm_cpu_native_hpc", "cpu", "extended")
+            cancel = {r: direct(f"g7_cancel_{r}", r, "fdm_cpu_native_hpc", "cpu", "strict", True) for r in ("k_z", "k_x")}
+            publish("g7_melcher_exact_cancellation_b2_eq_ku1", "g7_melcher_cancel", cancel, "k_z")
+            publish("g7_thm51_semi_discrete_power_identity_o_dt2", "g7_power_o_dt2", times, "dt_50fs")
+            publish("g7_linearized_total_angular_momentum_conservation", "g7_angmom_rot_on", rotations, "rot_on")
+            shear = {axis: direct(f"g7_matel_{axis}.zarr", axis, "cpu_reference", "cpu", "strict") for axis in ("z", "x")}
+            cases.append(g7._matrix_element_case(work, {
+                "shear_summaries": shear, "ratio_mat_exact": 0.5, "ratio_mat_meas": 0.5, "err_mat": 0,
+            }, index))
+            record = {"gate_id": "G7", "cases": cases, "archives_sha256": index}
+            manifest = Path(directory) / "g7_record.json"
+            original_record = json.dumps(record).encode()
+            manifest.write_bytes(original_record)
+            copied = Path(directory) / "wsl" / "archived-results"
+            shutil.copytree(work, copied)
+
+            (Path(rotations["rot_off"]["output_dir"]) / "state.zarr/sample").unlink()
+            with self.assertRaisesRegex(ValueError, "archive"):
+                g7._comparison_evidence(rotations, "rot_on", {})
+            (Path(times["fem_newmark"]["output_dir"]) / "probe.stdout").unlink()
+            with self.assertRaisesRegex(ValueError, "probe.stdout"):
+                g7._comparison_evidence(times, "dt_50fs", {})
+
+            shutil.rmtree(work)
+            self.assertFalse(work.exists())
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                g7.verify_g7_evidence(record)
+            self.assertEqual(g7.main(["--verify-record", str(manifest), "--evidence-dir", str(copied)]), 0)
+            g7.verify_g7_evidence(record, evidence_dir=copied)
+            self.assertEqual(manifest.read_bytes(), original_record)
+            self.assertEqual(json.dumps(record).encode(), original_record)
+            forged = json.loads(original_record)
+            entry = forged["cases"][0]["execution_receipt"]["runs"]["k_x"]
+            entry["output_dir"] = str(work.parent / "other-run" / Path(entry["output_dir"]).name)
+            with self.assertRaisesRegex(ValueError, "run layout"):
+                g7.verify_g7_evidence(forged, evidence_dir=copied)
+            secondary = copied / Path(cancel["k_x"]["output_dir"]).name / "eigen" / "spectrum.json"
+            other_spectrum = copied / "g7_spec_k_x_gpu" / "eigen" / "spectrum.json"
+            shutil.copyfile(other_spectrum, secondary)
+            with self.assertRaisesRegex(ValueError, "spectrum.json"):
+                g7.verify_g7_evidence(record, evidence_dir=copied)
+
     def test_g8_requires_each_rank_count_and_finite_measurement(self) -> None:
         from examples.validation.magnetoelastic_g8_four_lane_parity import _fdm_mpi_error
 

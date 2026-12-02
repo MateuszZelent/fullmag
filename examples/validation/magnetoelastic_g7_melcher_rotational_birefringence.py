@@ -41,6 +41,7 @@ import fullmag as fm  # noqa: E402
 
 CLI_BIN = os.environ.get("FULLMAG_CLI_BIN", "/opt/fullmag/package/bin/fullmag-bin")
 GATE_ID = "G7"
+ENGINE_ALIASES = {"cpu_reference": "fdm_cpu_reference", "cuda_fdm": "fdm_cuda"}
 MU0 = 4.0 * math.pi * 1.0e-7
 
 # Isotropic elastic crystal with uniaxial anisotropy Ku1 != 0 (common c_T along x and z!)
@@ -86,6 +87,10 @@ def extract_lane_and_receipt(out_dir: Path, summary: dict[str, Any]) -> tuple[st
     meta_path = out_dir / "metadata.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
     prov = meta.get("execution_provenance") or summary.get("execution_provenance") or {}
+    return _provenance_receipt(prov)
+
+
+def _provenance_receipt(prov: dict) -> tuple[str, dict[str, Any]]:
     lane = str(prov.get("execution_engine") or prov.get("resolved_execution_lane") or "unknown")
     receipt = {
         "execution_engine": prov.get("execution_engine"),
@@ -152,30 +157,131 @@ def run_problem_direct(ir: dict[str, Any], *, until_s: float | None, out_dir: Pa
     return _extract_json(proc.stdout), out_dir
 
 
-def run_probe(cmd_name: str, case: str) -> dict[str, Any]:
+def _direct_evidence(out: Path, summary: dict, device: str, role: str, *, spectral: bool = False) -> dict:
+    if (summary.get("status") != "completed" or type(summary.get("final_step")) is not int
+            or summary["final_step"] <= 0 or not summary.get("output_dir")
+            or Path(summary["output_dir"]).resolve() != out.resolve()):
+        raise ValueError(f"G7 {role}: missing completed native run for {out}")
+    problem_file = f"../{out.stem}.problem.json"
+    files = {name: (out / name).read_bytes() for name in (problem_file, "metadata.json")}
+    mode = json.loads(files[problem_file])["validation_profile"]["execution_mode"]
+    engine, receipt = _provenance_receipt(json.loads(files["metadata.json"]).get("execution_provenance") or {})
+    lane = ENGINE_ALIASES.get(engine, engine)
+    resolved = receipt.get("resolved_execution") or {}
+    expected = {"backend": "fdm", "device": device, "precision": "double", "mode": mode}
+    if spectral:
+        lanes = {"fdm_cuda"} if device == "gpu" else {"fdm_cpu_native_hpc"}
+    else:
+        lanes = {"fdm_cpu_reference", "fdm_cpu_native_hpc"}
+    if (lane not in lanes or receipt.get("fallback_occurred") is not False
+            or mode not in (("strict", "extended") if spectral else ("strict",))
+            or any(resolved.get(k) != v for k, v in expected.items())):
+        raise ValueError(f"G7 {role}: incompatible observed realization for {out}: {receipt}")
+    state = (out / "state.zarr").is_dir()
+    if not spectral and not state:
+        raise ValueError(f"G7 {role}: missing time-domain state archive in {out}")
+    return {**receipt, "role": role, "archive_key": out.stem, "output_dir": str(out), "status": summary["status"],
+            "final_step": summary["final_step"], "evidence_kind": "native_spectrum" if spectral else "time_domain_fields",
+            "resolved_execution_lane": lane, "archive_root": "state.zarr" if state else ".",
+            "files_sha256": {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()},
+            "zarr_archive_sha256": zarr_tree_sha256(out)}
+
+
+def run_probe(work_dir: Path, cmd_name: str, case: str) -> tuple[dict, dict]:
+    # These CLI subcommands dispatch directly to a CPU probe and do not emit planner provenance.
+    probes = {
+        ("fdm-cpu-mechanics-probe", "melcher_theorem11_adjoint"):
+            ("fdm_adjoint", "fdm_cpu_reference", ("power_identity_rel_err", "fd_h_mel_rel_err")),
+        ("fem-cpu-mechanics-probe", "elastodynamics_fdt_pml_drives"):
+            ("fem_newmark", "fem_cpu_native", ("coupled_rk4_newmark_energy_order_ratio",)),
+    }
+    role, lane, quantities = probes[cmd_name, case]
     env = os.environ.copy()
     env.pop("CUDA_LAUNCH_BLOCKING", None)
-    proc = subprocess.run([CLI_BIN, cmd_name, "--case", case], capture_output=True, text=True, env=env, check=False)
+    proc = subprocess.run([CLI_BIN, cmd_name, "--case", case], capture_output=True, env=env, check=False)
     if proc.returncode != 0:
-        raise AssertionError(
-            f"{cmd_name} --case {case} failed (rc={proc.returncode}):\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    return _extract_json(proc.stdout)
+        raise AssertionError(f"{cmd_name} --case {case} failed (rc={proc.returncode}): {proc.stderr!r}")
+    payload = _extract_json(proc.stdout.decode("utf-8"))
+    if role == "fem_newmark" and payload.get("ok") is not True:
+        raise ValueError(f"G7 {case}: FEM probe did not report success")
+    measured = {name: payload[name] for name in quantities}
+    if not all(type(v) in (int, float) and math.isfinite(v) and v >= 0.0 for v in measured.values()):
+        raise ValueError(f"G7 {case}: invalid probe measurements")
+    if __package__:
+        from .magnetoelastic_g5_yig_magnon_polaron_anticrossing import write_measurement_archive
+    else:
+        from magnetoelastic_g5_yig_magnon_polaron_anticrossing import write_measurement_archive
+    out = work_dir / f"g7_probe_{case}"
+    digest = hashlib.sha256(proc.stdout).hexdigest()
+    receipt = {"role": role, "command": proc.args, "returncode": proc.returncode, "evidence_kind": "native_probe_telemetry",
+               "resolved_execution_lane": lane, "lane_source": "executed_cpu_probe_command", "files_sha256": {"probe.stdout": digest}}
+    sha = write_measurement_archive(out, receipt, measured)
+    (out / "probe.stdout").write_bytes(proc.stdout)
+    return payload, {**receipt, "archive_key": out.name, "output_dir": str(out), "archive_root": "state.zarr",
+                     "zarr_archive_sha256": sha}
 
 
-def _read_spectrum_modes(out_dir: Path) -> list[dict[str, Any]]:
-    for path in (
-        out_dir / "eigen" / "spectrum.json",
-        out_dir / "eigen" / "spectrum.v2.json",
-        out_dir / "spectrum" / "modes.json",
-        out_dir / "modes.json",
-        out_dir / "eigenmodes.json",
-    ):
-        if path.is_file():
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            return list(payload["modes"]) if isinstance(payload, dict) and "modes" in payload else list(payload)
-    raise AssertionError(f"Missing spectrum modes JSON in {out_dir}")
+def _read_spectrum_modes(out: Path, run: dict) -> list[dict[str, Any]]:
+    for name in ("eigen/spectrum.json", "eigen/spectrum.v2.json", "spectrum/modes.json", "modes.json", "eigenmodes.json"):
+        if (out / name).is_file():
+            raw = (out / name).read_bytes()
+            payload = json.loads(raw)
+            gpu = run["resolved_execution"]["device"] == "gpu"
+            solver = "fdm_virieux_floquet_1d_" + ("gpu_cusolver_xgeev" if gpu else "cpu_mkl_zgeev")
+            # G7 submits one KPoint. The CLI step counts all samples; top-level modes describe sample zero.
+            if (not isinstance(payload, dict) or payload.get("backend_engine_id") != run["resolved_execution_lane"]
+                    or payload.get("solver_model") != solver or run["resolved_linear_solver"] != solver
+                    or payload.get("used_gpu") is not gpu or payload.get("coupled_mechanics") is not True
+                    or not isinstance(payload.get("modes"), list) or not payload["modes"]
+                    or payload.get("mode_count") != len(payload["modes"]) or run["final_step"] != len(payload["modes"])):
+                raise ValueError(f"G7 {name}: inconsistent spectral realization for {out}")
+            run["files_sha256"][name] = hashlib.sha256(raw).hexdigest()
+            run["spectrum_path"] = name
+            run["used_gpu"] = payload["used_gpu"]
+            return payload["modes"]
+    raise ValueError(f"G7 missing spectral measurements in {out}")
+
+
+def _comparison_evidence(runs: dict, primary: str, archives: dict) -> dict:
+    roles = {"k_z": ("k_z", "k_x"), "rot_on": ("rot_on", "rot_off"),
+             "dt_50fs": ("dt_200fs", "dt_100fs", "dt_50fs", "fdm_adjoint", "fem_newmark")}[primary]
+    if set(runs) != set(roles) or len({Path(r["output_dir"]).resolve() for r in runs.values()}) != len(roles):
+        raise ValueError(f"G7 comparison requires distinct inputs for {roles}")
+    direct = runs[primary]
+    digests = {}
+    for role in roles:
+        run = runs[role]
+        out = Path(run["output_dir"])
+        if run["role"] != role or run["archive_key"] != out.stem:
+            raise ValueError(f"G7 {role}: substituted measurement {out}")
+        probe = role in ("fdm_adjoint", "fem_newmark")
+        kind = "native_probe_telemetry" if probe else ("native_spectrum" if primary == "k_z" else "time_domain_fields")
+        if run["evidence_kind"] != kind:
+            raise ValueError(f"G7 {role}: expected {kind} evidence")
+        if (not probe
+                and (run["resolved_execution_lane"], run["resolved_execution"]) !=
+                    (direct["resolved_execution_lane"], direct["resolved_execution"])):
+            raise ValueError(f"G7 {role}: comparison used different direct solver realizations")
+        names = {"probe.stdout"} if probe else {"metadata.json", f"../{out.stem}.problem.json"}
+        if kind == "native_spectrum":
+            names.add(run["spectrum_path"])
+        if set(run["files_sha256"]) != names:
+            raise ValueError(f"G7 {role}: missing source file digest for {out}")
+        for name, digest in run["files_sha256"].items():
+            path = out / name
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise ValueError(f"G7 {role}: changed or missing measurement file {path}")
+        expected_root = "state.zarr" if (out / "state.zarr").is_dir() else "."
+        if (not out.is_dir() or run["archive_root"] != expected_root
+                or (expected_root == "." and kind != "native_spectrum") or zarr_tree_sha256(out) != run["zarr_archive_sha256"]):
+            raise ValueError(f"G7 {role}: changed or missing archive in {out}")
+        digests[run["archive_key"]] = run["zarr_archive_sha256"]
+    if any(key in archives and archives[key] != sha for key, sha in digests.items()):
+        raise ValueError("G7 archive index contains a conflicting hash")
+    archives.update(digests)
+    lanes = dict.fromkeys(runs[role]["resolved_execution_lane"] for role in roles)
+    return {"resolved_execution_lane": " + ".join(lanes), "zarr_archive_sha256": direct["zarr_archive_sha256"],
+            "execution_receipt": {**direct, "runs": runs}}
 
 
 def _load_zarr_frames(out_dir: Path, name: str) -> list[np.ndarray]:
@@ -293,7 +399,7 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
 
     def run_spectral_gap(
         k_axis: str, ku_val: float, b2_val: float, dev: str
-    ) -> tuple[float, float, str, dict[str, Any], str]:
+    ) -> tuple[float, float, dict]:
         h_ani_v = 2.0 * ku_val / (MU0 * ms_sp)
         h_ext_v = (2.0 * math.pi * f_disc) / GAMMA0 - h_ani_v - h_ex
         assert h_ext_v > 0.0, f"Positive bias H_ext required for Melcher spectral check, got {h_ext_v}"
@@ -343,20 +449,20 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
         }
         out = work_dir / f"g7_spec_k{k_axis}_ku{int(ku_val)}_b2{int(b2_val)}_{dev}"
         summary, out = run_problem_direct(ir, until_s=None, out_dir=out)
-        lane, receipt = extract_lane_and_receipt(out, summary)
-        sha = zarr_tree_sha256(out)
-        modes = _read_spectrum_modes(out)
+        run = _direct_evidence(out, summary, dev, f"k_{k_axis}", spectral=True)
+        modes = _read_spectrum_modes(out, run)
         # Filter modes near f_disc (within +/- 1.5 GHz): 3 modes (2 TA + 1 magnon)
         near = sorted([m for m in modes if abs(float(m["frequency_hz"]) - f_disc) < 1.5e9], key=lambda m: float(m["frequency_hz"]))
         assert len(near) == 3, f"Expected 3 modes near f_disc={f_disc/1e9:.3f} GHz, got {near}"
         # Outer two modes are the hybridized split pair (middle mode is uncoupled dark TA_-)!
         gap_mhz = (float(near[2]["frequency_hz"]) - float(near[0]["frequency_hz"])) / 1.0e6
-        return gap_mhz, h_ext_v, lane, receipt, sha
+        run["gap_MHz"] = gap_mhz
+        return gap_mhz, h_ext_v, run
 
     spec_results: dict[str, Any] = {}
     for dev in ("cpu", "gpu"):
-        gap_kz, _, lane_sp, rec_sp, sha_kz = run_spectral_gap("z", ku1_sp, b2_sp, dev)
-        gap_kx, _, _, _, sha_kx = run_spectral_gap("x", ku1_sp, b2_sp, dev)
+        gap_kz, _, run_z = run_spectral_gap("z", ku1_sp, b2_sp, dev)
+        gap_kx, _, run_x = run_spectral_gap("x", ku1_sp, b2_sp, dev)
         ratio_3d = gap_kz / gap_kx
         err_3d = abs(ratio_3d - ratio_3d_exact) / ratio_3d_exact
         assert err_3d < 0.005, (
@@ -367,18 +473,15 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
             "gap_kx_mhz": gap_kx,
             "ratio_3d": ratio_3d,
             "rel_err_3d": err_3d,
-            "lane": lane_sp,
-            "receipt": rec_sp,
-            "sha_kz": sha_kz,
-            "sha_kx": sha_kx,
+            "runs": {"k_z": run_z, "k_x": run_x},
         }
 
     # Exact Melcher cancellation check (I1): Ku1 = B2 = 2.0e5 J/m^3 at f* = 15 GHz -> H_ext = +107.9 kA/m > 0!
     # Along k || z, |B2 - Ku1| = 0 -> gap vanishes (< 0.01 MHz), while along k || x, |B2 + Ku1| = 4e5 -> gap > 10 MHz!
     ku_cancel = 2.0e5
     b2_cancel = 2.0e5
-    gap_cancel_kz, h_ext_cancel, lane_cancel, rec_cancel, sha_cancel = run_spectral_gap("z", ku_cancel, b2_cancel, "cpu")
-    gap_cancel_kx, _, _, _, _ = run_spectral_gap("x", ku_cancel, b2_cancel, "cpu")
+    gap_cancel_kz, h_ext_cancel, cancel_z = run_spectral_gap("z", ku_cancel, b2_cancel, "cpu")
+    gap_cancel_kx, _, cancel_x = run_spectral_gap("x", ku_cancel, b2_cancel, "cpu")
     assert gap_cancel_kz < 0.01, f"[G7:Melcher_cancel] Expected gap(k||z) < 0.01 MHz for B2==Ku1, got {gap_cancel_kz:.6f} MHz"
     assert gap_cancel_kx > 10.0, f"[G7:Melcher_cancel] Expected gap(k||x) > 10 MHz for B2==Ku1, got {gap_cancel_kx:.6f} MHz"
     return {
@@ -393,9 +496,7 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
         "cancel_h_ext_a_m": h_ext_cancel,
         "cancel_kz_mhz": gap_cancel_kz,
         "cancel_kx_mhz": gap_cancel_kx,
-        "cancel_lane": lane_cancel,
-        "cancel_receipt": rec_cancel,
-        "sha_cancel": sha_cancel,
+        "cancel_runs": {"k_z": cancel_z, "k_x": cancel_x},
     }
 
 
@@ -404,8 +505,8 @@ def _run_power_identity_and_angular_momentum(work_dir: Path) -> dict[str, Any]:
     - Semi-discrete power identity (Thm 5.1) with single -int sigma^drive : grad(v) dV + Gilbert rotational dissipation O(dt^2);
     - Linearized total angular momentum conservation L_lat(t) + S_spin(t) (demag=False, B1=B2=0, Ku1!=0, include_rotation=True)!"""
     # Part 2: Run coupled FDM Theorem 11 adjoint + FEM RK4+Newmark O(dt^2) power balance probes
-    fdm_adj = run_probe("fdm-cpu-mechanics-probe", "melcher_theorem11_adjoint")
-    fem_dyn = run_probe("fem-cpu-mechanics-probe", "elastodynamics_fdt_pml_drives")
+    fdm_adj, fdm_probe = run_probe(work_dir, "fdm-cpu-mechanics-probe", "melcher_theorem11_adjoint")
+    fem_dyn, fem_probe = run_probe(work_dir, "fem-cpu-mechanics-probe", "elastodynamics_fdt_pml_drives")
     assert float(fdm_adj["power_identity_rel_err"]) < 1.0e-12, fdm_adj
     assert float(fdm_adj["fd_h_mel_rel_err"]) < 1.0e-9, fdm_adj
     assert float(fem_dyn["coupled_rk4_newmark_energy_order_ratio"]) > 3.5, fem_dyn
@@ -425,7 +526,7 @@ def _run_power_identity_and_angular_momentum(work_dir: Path) -> dict[str, Any]:
     t_end = 4.0e-12
     dt_drifts: list[float] = []
     dt_vals = [2.0e-13, 1.0e-13, 5.0e-14]
-    last_lane, last_rec, last_sha = "", {}, ""
+    power_runs = {"fdm_adjoint": fdm_probe, "fem_newmark": fem_probe}
     last_w_drive, last_w_gilbert, last_de_tot = 0.0, 0.0, 0.0
 
     # Precompute spatial thermoelastic drive weight per cell (z+ surface -> distance d = lz_p - z_c)
@@ -484,13 +585,16 @@ def _run_power_identity_and_angular_momentum(work_dir: Path) -> dict[str, Any]:
         )
         out = work_dir / f"g7_pow_{int(round(dt_v*1e15))}.zarr"
         summary, out = run_problem_direct(ir, until_s=t_end, out_dir=out)
-        last_lane, last_rec = extract_lane_and_receipt(out, summary)
-        last_sha = zarr_tree_sha256(out)
+        role = f"dt_{int(round(dt_v * 1e15))}fs"
+        run = _direct_evidence(out, summary, "cpu", role)
         rows = _load_table_rows(out)
         m_fr = _load_zarr_frames(out, "m")
         h_fr = _load_zarr_frames(out, "H_eff")
         eps_fr = _load_zarr_frames(out, "eps")
         assert len(rows) == len(m_fr) == len(h_fr) == len(eps_fr) >= 3
+        intervals = np.diff([row["t"] for row in rows])
+        if not np.allclose(intervals, dt_v, rtol=1e-8, atol=0.0):
+            raise ValueError(f"G7 {role}: measured sample intervals disagree with {dt_v} s")
 
         # Compute Theorem 5.1 exact work/dissipation integrals on [0, T]:
         #   W_drive = int_0^T (-int sigma^drive : grad(v) dV) dt
@@ -519,6 +623,8 @@ def _run_power_identity_and_angular_momentum(work_dir: Path) -> dict[str, Any]:
         scale_w = max(abs(w_drive), abs(w_gilb), abs(de_tot), 1.0e-30)
         balance_err = abs(de_tot - (w_drive - w_gilb)) / scale_w
         dt_drifts.append(balance_err)
+        power_runs[role] = {**run, "measured_dt_s": float(np.median(intervals)), "balance_error": balance_err,
+                            "W_drive_J": w_drive, "W_Gilbert_J": w_gilb, "delta_E_tot_J": de_tot}
         last_w_drive, last_w_gilbert, last_de_tot = w_drive, w_gilb, de_tot
     # Verify O(dt^2) convergence: halving dt reduces Theorem 5.1 balance error by ~4x (ratio > 3.0)
     conv_ratio_1 = dt_drifts[0] / max(dt_drifts[1], 1.0e-30)
@@ -574,11 +680,11 @@ def _run_power_identity_and_angular_momentum(work_dir: Path) -> dict[str, Any]:
         )
         out = work_dir / f"g7_am_{tag}.zarr"
         summary, out = run_problem_direct(ir, until_s=t_end_am, out_dir=out)
-        lane, rec = extract_lane_and_receipt(out, summary)
-        sha = zarr_tree_sha256(out)
-
+        run = _direct_evidence(out, summary, "cpu", tag)
         m_fr = _load_zarr_frames(out, "m")
         v_fr = _load_zarr_frames(out, "u_dot")
+        if len(m_fr) != len(v_fr) or len(m_fr) < 2:
+            raise ValueError(f"G7 {tag}: spin and velocity frames do not cover the same samples")
         # Cell center coordinates relative to cube center (0.5*L, 0.5*L, 0.5*L)
         coords = np.zeros((nx_am, nx_am, nx_am, 3), dtype=np.float64)
         for iz in range(nx_am):
@@ -617,9 +723,7 @@ def _run_power_identity_and_angular_momentum(work_dir: Path) -> dict[str, Any]:
             "delta_J_J_s": delta_j,
             "delta_J_wrong_sign_J_s": delta_j_opp,
             "rel_conservation_err": rel_cons,
-            "lane": lane,
-            "receipt": rec,
-            "sha": sha,
+            "run": {**run, "include_rotation": include_rot},
         }
 
     am_on = run_ang_mom(True, "rot_on")
@@ -636,9 +740,7 @@ def _run_power_identity_and_angular_momentum(work_dir: Path) -> dict[str, Any]:
         "fem_o_dt2_ratio": float(fem_dyn["coupled_rk4_newmark_energy_order_ratio"]),
         "e2e_dt_drifts": dt_drifts,
         "e2e_conv_ratios": [conv_ratio_1, conv_ratio_2],
-        "pow_lane": last_lane,
-        "pow_receipt": last_rec,
-        "pow_sha": last_sha,
+        "power_runs": power_runs,
         "pow_w_drive_j": last_w_drive,
         "pow_w_gilbert_j": last_w_gilbert,
         "pow_de_tot_j": last_de_tot,
@@ -693,7 +795,78 @@ def _matrix_element_case(work_dir: Path, mel: dict[str, Any], archives: dict[str
     }
 
 
+def verify_g7_evidence(record: dict, *, evidence_dir: Path | None = None) -> None:
+    """Reopen the measured files and compare their hashes and lanes with a saved G7 index."""
+    comparisons = {
+        "g7_melcher_3d_spectral_gap_ratio_fdm_cpu": ("k_z", "g7_melcher_3d_cpu", "cpu"),
+        "g7_melcher_3d_spectral_gap_ratio_fdm_gpu": ("k_z", "g7_melcher_3d_gpu", "gpu"),
+        "g7_melcher_exact_cancellation_b2_eq_ku1": ("k_z", "g7_melcher_cancel", "cpu"),
+        "g7_thm51_semi_discrete_power_identity_o_dt2": ("dt_50fs", "g7_power_o_dt2", "cpu"),
+        "g7_linearized_total_angular_momentum_conservation": ("rot_on", "g7_angmom_rot_on", "cpu"),
+    }
+    matrix_id = "g7_melcher_matrix_element_ratio"
+    cases = {case["case_id"]: case for case in record["cases"]}
+    if (record.get("gate_id") != GATE_ID or len(record["cases"]) != len(cases)
+            or set(cases) != set(comparisons) | {matrix_id}):
+        raise ValueError("G7 evidence requires the matrix, both spectral lanes, cancellation, power and angular momentum")
+    if evidence_dir is not None:
+        destination = evidence_dir.resolve()
+        if not destination.is_dir():
+            raise ValueError(f"G7 evidence directory does not exist: {destination}")
+        # A G7 run writes all independently named outputs and their sibling ProblemIRs in one directory.
+        # Route verification reads into the copy while preserving the original manifest and embedded provenance.
+        cases = copy.deepcopy(cases)
+        matrix_run = cases[matrix_id]["execution_receipt"]["runs"]["numerator"]
+        original_parent = Path(matrix_run["output_dir"]).parent
+        for case in cases.values():
+            receipt = case["execution_receipt"]
+            for entry in (receipt, *receipt["runs"].values()):
+                if "output_dir" not in entry:
+                    continue
+                original = Path(entry["output_dir"])
+                if original.parent != original_parent or original.name in ("", ".", "..") or original.stem != entry["archive_key"]:
+                    raise ValueError(f"G7 recorded output outside the expected run layout: {original}")
+                entry["output_dir"] = str(destination / original.name)
+    archives = {}
+    matrix = cases[matrix_id]
+    shear = matrix["execution_receipt"]["runs"]
+    measured = _matrix_element_case(Path(shear["numerator"]["output_dir"]).parent, {
+        "shear_summaries": {"z": shear["numerator"], "x": shear["denominator"]},
+        "ratio_mat_exact": matrix["reference_oracle"]["ratio_mat_elem"],
+        "ratio_mat_meas": matrix["measured_value"]["ratio_mat_elem"], "err_mat": matrix["error_norm"]["rel_err"],
+    }, archives)
+    for case_id, case in cases.items():
+        if case_id == matrix_id:
+            evidence = measured
+        else:
+            primary, alias, device = comparisons[case_id]
+            runs = case["execution_receipt"].get("runs", {})
+            evidence = _comparison_evidence(runs, primary, archives)
+            for role, run in runs.items():
+                out = Path(run["output_dir"])
+                if run["evidence_kind"] == "native_probe_telemetry":
+                    stored = json.loads((out / "state.zarr" / ".zattrs").read_bytes())
+                    if any(run.get(key) != value for key, value in stored.items()):
+                        raise ValueError(f"G7 {role}: saved probe realization disagrees with {out}")
+                else:
+                    engine, observed = extract_lane_and_receipt(out, {})
+                    if (run["resolved_execution_lane"] != ENGINE_ALIASES.get(engine, engine)
+                            or observed["resolved_execution"]["device"] != device or any(run.get(k) != v for k, v in observed.items())):
+                        raise ValueError(f"G7 {role}: saved direct realization disagrees with {out}")
+                    if primary == "k_z":
+                        checked = copy.deepcopy(run)
+                        _read_spectrum_modes(out, checked)
+                        if run != checked:
+                            raise ValueError(f"G7 {role}: saved spectral realization disagrees with {out}")
+            archives[alias] = evidence["zarr_archive_sha256"]
+        if any(case.get(key) != evidence[key] for key in ("resolved_execution_lane", "zarr_archive_sha256", "execution_receipt")):
+            raise ValueError(f"G7 case receipt disagrees with its measured sources: {case_id}")
+    if record.get("archives_sha256") != archives:
+        raise ValueError("G7 archive index disagrees with its measured sources")
+
+
 def run_g7(work_dir: Path) -> dict[str, Any]:
+    work_dir = work_dir.resolve()
     cases: list[dict[str, Any]] = []
     archives: dict[str, str] = {}
 
@@ -702,8 +875,10 @@ def run_g7(work_dir: Path) -> dict[str, Any]:
     cases.append(_matrix_element_case(work_dir, mel, archives))
     print(f"  PASS Matrix-element ratio: {mel['ratio_mat_meas']:.12f} vs {mel['ratio_mat_exact']:.12f} (err={mel['err_mat']:.2e})")
 
-    for dev, sp in mel["spec_by_dev"].items():
-        archives[f"g7_melcher_3d_{dev}"] = sp["sha_kz"]
+    for dev in ("cpu", "gpu"):
+        sp = mel["spec_by_dev"][dev]
+        spectral = _comparison_evidence(sp["runs"], "k_z", archives)
+        archives[f"g7_melcher_3d_{dev}"] = spectral["zarr_archive_sha256"]
         cases.append(
             {
                 "case_id": f"g7_melcher_3d_spectral_gap_ratio_fdm_{dev}",
@@ -720,17 +895,16 @@ def run_g7(work_dir: Path) -> dict[str, Any]:
                 "error_norm": {"rel_err": sp["rel_err_3d"]},
                 "tolerance": 0.005,
                 "passed": True,
-                "resolved_execution_lane": sp["lane"],
-                "execution_receipt": sp["receipt"],
-                "zarr_archive_sha256": sp["sha_kz"],
+                **spectral,
             }
         )
         print(
-            f"  PASS 3D Spectral ratio ({sp['lane']}): gap_kz={sp['gap_kz_mhz']:.4f}, gap_kx={sp['gap_kx_mhz']:.4f} MHz, "
+            f"  PASS 3D Spectral ratio ({spectral['resolved_execution_lane']}): gap_kz={sp['gap_kz_mhz']:.4f}, gap_kx={sp['gap_kx_mhz']:.4f} MHz, "
             f"ratio={sp['ratio_3d']:.6f} vs {mel['ratio_3d_exact']:.6f} (err={sp['rel_err_3d']*100:.3f}%)"
         )
 
-    archives["g7_melcher_cancel"] = mel["sha_cancel"]
+    cancellation = _comparison_evidence(mel["cancel_runs"], "k_z", archives)
+    archives["g7_melcher_cancel"] = cancellation["zarr_archive_sha256"]
     cases.append(
         {
             "case_id": "g7_melcher_exact_cancellation_b2_eq_ku1",
@@ -748,20 +922,18 @@ def run_g7(work_dir: Path) -> dict[str, Any]:
             "error_norm": {"gap_kz_MHz": mel["cancel_kz_mhz"]},
             "tolerance": {"gap_kz_max_MHz": 0.01, "gap_kx_min_MHz": 10.0},
             "passed": True,
-            "resolved_execution_lane": mel["cancel_lane"],
-            "execution_receipt": mel["cancel_receipt"],
-            "zarr_archive_sha256": mel["sha_cancel"],
+            **cancellation,
         }
     )
     print(
-        f"  PASS Melcher cancellation B2==Ku1 ({mel['cancel_lane']}, H_ext={mel['cancel_h_ext_a_m']/1e3:.1f} kA/m > 0): "
+        f"  PASS Melcher cancellation B2==Ku1 ({cancellation['resolved_execution_lane']}, H_ext={mel['cancel_h_ext_a_m']/1e3:.1f} kA/m > 0): "
         f"gap_kz={mel['cancel_kz_mhz']:.6f} MHz (<0.01), gap_kx={mel['cancel_kx_mhz']:.4f} MHz (>10)"
     )
 
     print("[G7] Part 2 & 3: Thm 5.1 semi-discrete power identity O(dt^2) & linearized total angular momentum L_lat + S_spin...")
     pa = _run_power_identity_and_angular_momentum(work_dir)
-    archives["g7_power_o_dt2"] = pa["pow_sha"]
-    archives["g7_angmom_rot_on"] = pa["am_on"]["sha"]
+    power = _comparison_evidence(pa["power_runs"], "dt_50fs", archives)
+    archives["g7_power_o_dt2"] = power["zarr_archive_sha256"]
     cases.append(
         {
             "case_id": "g7_thm51_semi_discrete_power_identity_o_dt2",
@@ -782,9 +954,7 @@ def run_g7(work_dir: Path) -> dict[str, Any]:
             "error_norm": {"fdm_adjoint_err": pa["fdm_adjoint_err"], "min_conv_ratio": min(pa["e2e_conv_ratios"])},
             "tolerance": {"adjoint": 1.0e-9, "o_dt2_ratio_min": 3.0},
             "passed": True,
-            "resolved_execution_lane": f"{pa['pow_lane']} + fem_cpu_native",
-            "execution_receipt": pa["pow_receipt"],
-            "zarr_archive_sha256": pa["pow_sha"],
+            **power,
         }
     )
     print(
@@ -794,6 +964,8 @@ def run_g7(work_dir: Path) -> dict[str, Any]:
     )
 
     am_on, am_off = pa["am_on"], pa["am_off"]
+    angular = _comparison_evidence({"rot_on": am_on["run"], "rot_off": am_off["run"]}, "rot_on", archives)
+    archives["g7_angmom_rot_on"] = angular["zarr_archive_sha256"]
     cases.append(
         {
             "case_id": "g7_linearized_total_angular_momentum_conservation",
@@ -813,13 +985,11 @@ def run_g7(work_dir: Path) -> dict[str, Any]:
             "error_norm": {"rot_on_rel_err": am_on["rel_conservation_err"]},
             "tolerance": 0.05,
             "passed": True,
-            "resolved_execution_lane": am_on["lane"],
-            "execution_receipt": am_on["receipt"],
-            "zarr_archive_sha256": am_on["sha"],
+            **angular,
         }
     )
     print(
-        f"  PASS Angular momentum L+S ({am_on['lane']}): rot_on |dJ|/|dS|={am_on['rel_conservation_err']:.3e} "
+        f"  PASS Angular momentum L+S ({angular['resolved_execution_lane']}): rot_on |dJ|/|dS|={am_on['rel_conservation_err']:.3e} "
         f"(dL/dS={am_on['delta_L_J_s']/am_on['delta_S_J_s']:.4f}), rot_off violation={am_off['rel_conservation_err']:.4f}"
     )
 
@@ -838,7 +1008,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Gate G7: Melcher Rotational Birefringence & Conservation Qualification")
     parser.add_argument("--out-dir", type=Path, default=Path("/tmp/fullmag_qualification_g1_g8/g7"))
     parser.add_argument("--json-out", type=Path, default=Path("/tmp/fullmag_qualification_g1_g8/g7_record.json"))
+    parser.add_argument("--verify-record", type=Path, help="Re-read sources of a saved G7 JSON record and check their hashes")
+    parser.add_argument("--evidence-dir", type=Path, help="Verify a copy of the complete G7 run directory with its original filenames")
     args = parser.parse_args(argv)
+    if args.evidence_dir is not None and args.verify_record is None:
+        parser.error("--evidence-dir requires --verify-record")
+    if args.verify_record:
+        verify_g7_evidence(json.loads(args.verify_record.read_bytes()), evidence_dir=args.evidence_dir)
+        print(f"[G7] Verified measured source hashes and realizations in {args.verify_record}")
+        return 0
     record = run_g7(args.out_dir)
     args.json_out.parent.mkdir(parents=True, exist_ok=True)
     args.json_out.write_text(json.dumps(record, indent=2), encoding="utf-8")
