@@ -78,7 +78,13 @@ export interface KernelEventMap {
   };
   "explorer:tab-requested": {
     source: ModuleId;
-    tab: "diagnostics" | "jobs" | "model" | "resources" | "results";
+    tab:
+      | "diagnostics"
+      | "jobs"
+      | "model"
+      | "resources"
+      | "results"
+      | "script-outline";
   };
   "footer:tab-requested": {
     reason?: string;

@@ -2,7 +2,6 @@ import {
   ArrowLeftRight,
   BookOpen,
   Box,
-  Braces,
   Check,
   Columns2,
   Command,
@@ -62,7 +61,6 @@ const HIDDEN_PLACEHOLDER_COMMAND_IDS = new Set([
   "execution.fem-cpu",
   "workspace.diagnostics",
   "workspace.api-console",
-  "workspace.script-view",
 ]);
 
 function hidePlaceholderMenuNodes(nodes: AppMenuNode[]): AppMenuNode[] {
@@ -180,7 +178,7 @@ const MAIN_MENU_DEFINITIONS: AppMenuNode[] = [
       { id: "diagnostics.toggle-solver-profiler", label: "Solver Profiler", icon: <Timer size={14} />, checkable: true },
       { id: "workspace.diagnostics", label: "Diagnostics", icon: <Gauge size={14} /> },
       { id: "workspace.api-console", label: "API Console", icon: <TerminalSquare size={14} /> },
-      { id: "workspace.script-view", label: "Script View", icon: <Braces size={14} /> },
+      { id: "workspace.script-view", label: "Script View", icon: <FileCode2 size={14} /> },
       { id: "tools.registry-inspector", label: "Visualization Registry", icon: <ListChecks size={14} /> },
     ],
   },

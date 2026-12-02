@@ -203,6 +203,20 @@ export const SHELL_COMMANDS: CommandContribution[] = [
     },
   },
   {
+    id: "workspace.script-view",
+    title: "Script View",
+    group: "workspace",
+    category: "View",
+    scope: "global",
+    isActive: (ctx) =>
+      ctx.layout?.get().activeViewportMainModuleId === "script-editor",
+    run: (ctx) => {
+      ctx.layout?.setActiveViewportMainModule("script-editor");
+      ctx.layout?.setFocusedSlot("viewport-main");
+      return { status: "completed" };
+    },
+  },
+  {
     id: "workspace.focus-selection",
     title: "Focus Selection",
     group: "workspace",
@@ -795,5 +809,4 @@ export const SHELL_COMMANDS: CommandContribution[] = [
   disabledPlaceholder("execution.fem-cpu", "FEM CPU", "Simulation"),
   disabledPlaceholder("workspace.diagnostics", "Diagnostics", "Tools"),
   disabledPlaceholder("workspace.api-console", "API Console", "Tools"),
-  disabledPlaceholder("workspace.script-view", "Script View", "Tools"),
 ];

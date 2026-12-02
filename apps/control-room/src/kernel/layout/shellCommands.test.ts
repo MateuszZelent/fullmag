@@ -457,4 +457,22 @@ describe("SHELL_COMMANDS", () => {
       status: "failed",
     });
   });
+
+  it("promotes workspace.script-view out of disabled placeholders and activates script-editor", () => {
+    const scriptView = SHELL_COMMANDS.find(
+      (cmd) => cmd.id === "workspace.script-view",
+    );
+    expect(scriptView).toBeDefined();
+    expect(scriptView?.group).not.toBe("workspace-placeholder");
+
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const ctx: CommandContext = { layout, source: "menu" };
+
+    expect(scriptView?.isActive?.(ctx)).toBe(false);
+    expect(scriptView?.run(ctx)).toEqual({ status: "completed" });
+    expect(layout.get().activeViewportMainModuleId).toBe("script-editor");
+    expect(layout.get().focusedSlot).toBe("viewport-main");
+    expect(scriptView?.isActive?.(ctx)).toBe(true);
+  });
 });

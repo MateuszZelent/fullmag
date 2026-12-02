@@ -81,6 +81,7 @@ import {
   orderedSelectedObjectIds,
   selectionRoleBadgeForObject,
 } from "@/kernel/selection/selectionTypes";
+import { useScriptEditorState } from "@/modules/script-editor/public";
 import { selectExplorerNode, selectionFromExplorerNode } from "./explorerSelection";
 import { explorerStatusClassName, explorerStatusLabel } from "./explorerStatusClass";
 import { cn } from "@/shared/utils/className";
@@ -88,6 +89,10 @@ import {
   setExplorerKeyboardRow,
   toggleExplorerNode,
 } from "./explorerStore";
+import {
+  activateAndJumpToScript,
+  resolveModelNodeScriptTarget,
+} from "./ScriptOutlinePanel";
 import type {
   ExplorerIconToken,
   ExplorerNode,
@@ -351,12 +356,14 @@ function ExplorerContextCommands({
   kernel,
   node,
   resourceData,
+  tabId,
   onInspectCommand,
   onSelectNode,
 }: {
   kernel: KernelApi;
   node: ExplorerNode;
   resourceData: Readonly<Record<string, unknown>>;
+  tabId: ExplorerTabId;
   onInspectCommand: (commandId: string) => void;
   onSelectNode?: () => void;
 }) {
@@ -370,6 +377,17 @@ function ExplorerContextCommands({
   const currentScopeKey = useSyncExternalStore(subscribeScope, getScope, getScope);
   const scopeChanged = currentScopeKey !== menuScopeKey;
   const menuScopeIsCurrent = () => getScope() === menuScopeKey;
+  const selectScriptTarget = useCallback(
+    (state: Parameters<typeof resolveModelNodeScriptTarget>[1]) =>
+      tabId === "model" ? resolveModelNodeScriptTarget(node, state) : null,
+    [node, tabId],
+  );
+  const scriptTarget = useScriptEditorState(selectScriptTarget, {
+    isEqual: (prev, next) =>
+      prev?.byteStart === next?.byteStart &&
+      prev?.byteEnd === next?.byteEnd &&
+      prev?.line === next?.line,
+  });
 
   const commandItems = contextCommandItemsForNode({
     kernel,
@@ -392,6 +410,33 @@ function ExplorerContextCommands({
           }}
         >
           Select
+        </ContextMenuItem>
+      ) : null}
+      {tabId === "model" ? (
+        <ContextMenuItem
+          disabled={scopeChanged || !scriptTarget}
+          title={
+            scopeChanged
+              ? MENU_SCOPE_CHANGED_REASON
+              : scriptTarget
+                ? `Jump to line ${scriptTarget.line ?? 1} in Python script`
+                : "No bound statement for this item in the active Python script"
+          }
+          onSelect={() => {
+            if (scriptTarget && menuScopeIsCurrent()) {
+              activateAndJumpToScript(kernel, {
+                byteStart: scriptTarget.byteStart,
+                byteEnd: scriptTarget.byteEnd,
+                line: scriptTarget.line,
+                source: "explorer",
+              });
+            }
+          }}
+        >
+          <span>Go to Script</span>
+          {scriptTarget?.line !== undefined ? (
+            <span className="fm-context-menu-item__meta">L{scriptTarget.line}</span>
+          ) : null}
         </ContextMenuItem>
       ) : null}
       {commandItems.map(({ active, command, context, disabled, disabledReason }) => (
@@ -707,6 +752,7 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
           kernel={kernel}
           node={node}
           resourceData={resourceData}
+          tabId={tabId}
           onInspectCommand={setSelectedCommandId}
           onSelectNode={selectable ? handleSelect : undefined}
         />

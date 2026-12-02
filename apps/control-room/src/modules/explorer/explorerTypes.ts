@@ -33,7 +33,8 @@ export type ExplorerTabId =
   | "jobs"
   | "diagnostics"
   | "helper"
-  | "errors";
+  | "errors"
+  | "script-outline";
 
 export type ExplorerNodeKind =
   | "session.root"

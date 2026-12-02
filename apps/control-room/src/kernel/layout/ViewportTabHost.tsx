@@ -7,6 +7,7 @@ import {
   ChartSpline,
   ChevronDown,
   Columns2,
+  FileCode2,
   Grid3x3,
   LayoutGrid,
   Rows2,
@@ -67,6 +68,7 @@ const VIEWPORT_SURFACE_ICONS: Record<string, LucideIcon> = {
   "analysis-plots": ChartSpline,
   "field-map": Grid3x3,
   "live-charts": Activity,
+  "script-editor": FileCode2,
   "viewport-3d": Box,
 };
 

@@ -20,6 +20,7 @@ const VALID_EXPLORER_TABS = new Set<ExplorerTabId>([
   "diagnostics",
   "helper",
   "errors",
+  "script-outline",
 ]);
 
 function currentTabNodeIds(): string[] {

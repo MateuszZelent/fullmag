@@ -132,6 +132,7 @@ import {
 import { ExplorerTabBar } from "./ExplorerTabBar";
 import { ExplorerErrorsPanel } from "./ExplorerErrorsPanel";
 import { ExplorerHelperPanel } from "./ExplorerHelperPanel";
+import { ScriptOutlinePanel } from "./ScriptOutlinePanel";
 import { publishExplorerNodePath } from "./explorerNodePath";
 import { resolveCurrentFemAirboxEvidence } from "./femAirboxEvidence";
 import {
@@ -1057,6 +1058,8 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
           <ExplorerHelperPanel kernel={kernel} />
         ) : activeTab === "errors" ? (
           <ExplorerErrorsPanel />
+        ) : activeTab === "script-outline" ? (
+          <ScriptOutlinePanel kernel={kernel} />
         ) : (
           <>
             {activeTab === "results" ? (

@@ -1,0 +1,234 @@
+/* CodeMirror 6 Script Editor center surface — tokens only, zero raw hex,
+   zero blur filters on scrolling code layers. */
+
+.fm-script-editor {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--fm-editor-bg);
+  color: var(--fm-text-primary);
+  overflow: hidden;
+}
+
+.fm-script-editor__toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fm-space-2);
+  min-height: var(--fm-panel-header-height);
+  padding: var(--fm-space-1) var(--fm-space-3);
+  background: var(--fm-editor-gutter);
+  border-bottom: 1px solid var(--fm-border-subtle);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+
+.fm-script-editor__identity {
+  display: flex;
+  align-items: center;
+  gap: var(--fm-space-2);
+  min-width: 0;
+}
+
+.fm-script-editor__icon {
+  color: var(--fm-explorer-icon-code);
+  flex-shrink: 0;
+}
+
+.fm-script-editor__filename {
+  font-family: var(--fm-font-mono);
+  font-size: var(--fm-font-size-sm);
+  font-weight: var(--fm-font-weight-semibold);
+  color: var(--fm-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fm-script-editor__badge {
+  display: inline-flex;
+  align-items: center;
+  height: var(--fm-chip-height);
+  padding: 0 var(--fm-space-1-5);
+  border-radius: var(--fm-radius-sm);
+  border: 1px solid var(--fm-border-subtle);
+  background: var(--fm-bg-panel);
+  color: var(--fm-text-secondary);
+  font-family: var(--fm-font-ui);
+  font-size: var(--fm-font-size-2xs);
+  font-weight: var(--fm-font-weight-medium);
+  white-space: nowrap;
+}
+
+.fm-script-editor__sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fm-space-1);
+  height: var(--fm-chip-height);
+  padding: 0 var(--fm-space-2);
+  border-radius: var(--fm-radius-sm);
+  border: 1px solid var(--fm-border-subtle);
+  background: var(--fm-bg-panel);
+  color: var(--fm-text-secondary);
+  font-family: var(--fm-font-ui);
+  font-size: var(--fm-font-size-2xs);
+  font-weight: var(--fm-font-weight-semibold);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.fm-script-editor__sync-pill[data-sync-state="IN_SYNC"] {
+  color: var(--fm-success-text);
+  border-color: var(--fm-success);
+}
+
+.fm-script-editor__sync-pill[data-sync-state="BUFFER_AHEAD"] {
+  color: var(--fm-accent-text);
+  border-color: var(--fm-accent);
+}
+
+.fm-script-editor__sync-pill[data-sync-state="SCENE_AHEAD"] {
+  color: var(--fm-info-text);
+  border-color: var(--fm-info);
+}
+
+.fm-script-editor__sync-pill[data-sync-state="SCENE_AHEAD_UNPATCHED"] {
+  color: var(--fm-warning-text);
+  border-color: var(--fm-warning);
+}
+
+.fm-script-editor__sync-pill[data-sync-state="DIVERGED"] {
+  color: var(--fm-danger-text);
+  border-color: var(--fm-danger);
+}
+
+.fm-script-editor__flag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fm-space-1);
+  height: var(--fm-chip-height);
+  padding: 0 var(--fm-space-1-5);
+  border-radius: var(--fm-radius-sm);
+  border: 1px solid var(--fm-warning);
+  background: var(--fm-bg-panel);
+  color: var(--fm-warning-text);
+  font-family: var(--fm-font-ui);
+  font-size: var(--fm-font-size-2xs);
+  font-weight: var(--fm-font-weight-semibold);
+  white-space: nowrap;
+}
+
+.fm-script-editor__flag[data-flag="disk-conflict"] {
+  border-color: var(--fm-danger);
+  color: var(--fm-danger-text);
+}
+
+.fm-script-editor__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--fm-space-1-5);
+  flex-shrink: 0;
+}
+
+.fm-script-editor__tool-btn[data-active="true"] {
+  background: var(--fm-bg-selected);
+  color: var(--fm-text-primary);
+  border-color: var(--fm-accent);
+}
+
+.fm-script-editor__surface {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.fm-script-editor__surface > .cm-editor {
+  width: 100%;
+  height: 100%;
+}
+
+.cm-fm-passive-highlight {
+  background: var(--fm-editor-active-line);
+  border-left: 2px solid var(--fm-accent);
+}
+
+/* Script Outline explorer panel (8th left-rail tab) */
+.fm-script-outline {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--fm-space-2);
+  gap: var(--fm-space-3);
+}
+
+.fm-script-outline__section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fm-space-1);
+}
+
+.fm-script-outline__heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--fm-font-ui);
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-semibold);
+  color: var(--fm-text-secondary);
+  padding: 0 var(--fm-space-1);
+}
+
+.fm-script-outline__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.fm-script-outline__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fm-space-2);
+  width: 100%;
+  text-align: left;
+  font-family: var(--fm-font-mono);
+  font-size: var(--fm-font-size-xs);
+}
+
+.fm-script-outline__meta {
+  font-variant-numeric: tabular-nums;
+  color: var(--fm-text-muted);
+  flex-shrink: 0;
+}
+
+.fm-script-outline__empty {
+  margin: 0;
+  padding: var(--fm-space-2);
+  color: var(--fm-text-muted);
+  font-size: var(--fm-font-size-xs);
+}
+
+/* Script Command Inspector action rows inside InspectorTemplate */
+.fm-script-inspector__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--fm-space-1-5);
+}
+
+@media (forced-colors: active) {
+  .fm-script-editor__toolbar,
+  .fm-script-editor__badge,
+  .fm-script-editor__sync-pill,
+  .fm-script-editor__flag {
+    border-color: CanvasText;
+  }
+}

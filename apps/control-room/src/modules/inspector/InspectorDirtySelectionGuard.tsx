@@ -17,7 +17,11 @@ import { registerMeshBuildDraftGuard } from "@/kernel/authoring/meshBuildConfirm
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
 import type { SelectionController } from "@/kernel/selection/SelectionController";
-import { selectionRefEquals, type Selection } from "@/kernel/selection/selectionTypes";
+import {
+  isScriptCursorSelectionKind,
+  selectionRefEquals,
+  type Selection,
+} from "@/kernel/selection/selectionTypes";
 import { antennaNavigationLinks } from "@/modules/explorer/public";
 import {
   AlertDialog,
@@ -54,6 +58,18 @@ export function shouldGuardInspectorSelection(
   session: InspectorEditSession | InspectorEditSessionV2 | null,
 ): boolean {
   return session?.mode === "staged" && session.dirty;
+}
+
+/**
+ * Dynamic Command Inspector edits write directly to the CodeMirror buffer
+ * (`scriptBuffer` immediate mode), so moving the cursor between `script.*`
+ * contexts never prompts a staged dirty-selection modal (ADR 0090).
+ */
+export function shouldBypassDirtyGuardForScriptCursorTransition(
+  previous: Selection,
+  _next: Selection,
+): boolean {
+  return isScriptCursorSelectionKind(previous.kind);
 }
 
 export async function applyInspectorSessionAndShouldContinue(
@@ -332,8 +348,11 @@ export function InspectorDirtySelectionGuard({
 
   useEffect(
     () =>
-      controller.addChangeGuard((next, _previous, source) => {
+      controller.addChangeGuard((next, previous, source) => {
         if (bypass.current && sameSelectionTarget(bypass.current, next)) {
+          return true;
+        }
+        if (shouldBypassDirtyGuardForScriptCursorTransition(previous, next)) {
           return true;
         }
         const activeV2 = v2SessionRef.current;

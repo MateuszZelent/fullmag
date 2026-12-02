@@ -235,7 +235,9 @@ export function buildExplorerTree(
     );
   }
   if (tabId === "jobs") return buildRuntimeJobTree(runtime?.jobs);
-  if (tabId === "helper" || tabId === "errors") return [];
+  if (tabId === "helper" || tabId === "errors" || tabId === "script-outline") {
+    return [];
+  }
 
   return buildRuntimeDiagnosticTree(runtime?.diagnostics);
 }
