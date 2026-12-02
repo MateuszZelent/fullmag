@@ -10,6 +10,7 @@
 #include "cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,8 @@ struct SylvesterInertiaResult {
 struct MagnonPolaronEigenOptions {
     int requested_mode_count = 6;
     double target_omega_rad_s = kTwoPi * 5.0e9;
+    bool lowest_positive = false;
+    int certified_static_null_dim = -1; // supplied by the Lowest static-energy certificate
     bool use_frequency_window = false;
     double omega_min_rad_s = 0.0;
     double omega_max_rad_s = 0.0;
@@ -57,6 +60,7 @@ struct MagnonPolaronEigenResult {
     bool ok = false;
     std::string solver_family; // "slepc_eps_gnhep" or "cudss_complex_block_ritz"
     std::vector<UnscaledModeCertification> modes;
+    int complete_finite_dimension = -1;
     int sylvester_total_modes = -1;
     int window_count = 1;
     SylvesterInertiaResult min_inertia{};
@@ -78,6 +82,24 @@ struct MagnonPolaronDrivenResult {
 
 #if FULLMAG_HAS_MFEM_STACK
 
+struct LowestDenseOps {
+    using Matrix = std::vector<Complex>;
+    const char *family;
+    std::function<bool(int, int, const Matrix &, Matrix &, std::string &)> solve;
+    std::function<bool(int, const Matrix &, Matrix &, Matrix &, std::string &)> eig;
+    std::function<bool(int, const Matrix &, const Matrix &, Matrix &, std::string &)> gemm;
+};
+bool solve_complete_lowest(const CoupledMagnonPolaronPencil &, const MagnonPolaronEigenOptions &,
+                           const LowestDenseOps &, MagnonPolaronEigenResult &, std::string &);
+
+using LowestInertiaQuery = std::function<bool(double, const ComplexCsrMatrix *, int &, double &, std::string &)>;
+using LowestWindowSolve = std::function<bool(const MagnonPolaronEigenOptions &, MagnonPolaronEigenResult &, std::string &)>;
+using LowestFullSolve = std::function<bool(const CoupledMagnonPolaronPencil &, const MagnonPolaronEigenOptions &,
+                                           MagnonPolaronEigenResult &, std::string &)>;
+bool solve_magnon_polaron_lowest(const CoupledMagnonPolaronPencil &, const MagnonPolaronEigenOptions &,
+                                 const LowestInertiaQuery &, const LowestWindowSolve &, const LowestFullSolve &,
+                                 MagnonPolaronEigenResult &, std::string &);
+
 /// Query exact lossless Hermitian Sylvester inertia nu_-(Z_tilde(omega)) using
 /// parallel MpiMumpsElasticSolver with ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0.
 /// STRICTLY FAIL-CLOSED for damped pencils (!pencil.lossless) or omega <= 0!
@@ -88,7 +110,7 @@ bool compute_lossless_sylvester_inertia_mumps(
     MPI_Comm comm,
 #endif
     SylvesterInertiaResult &out_result,
-    std::string &error);
+    std::string &error, const ComplexCsrMatrix *static_test = nullptr);
 
 /// Verify exact kernel dimension d_null of the full static Hessian H_stat
 /// (including K_uu^rot) using parallel MUMPS null-pivot detection (ICNTL(24)=1)

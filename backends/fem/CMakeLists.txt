@@ -293,6 +293,7 @@ if(FULLMAG_USE_MFEM_STACK)
     list(APPEND FEM_SOURCES
         src/mfem_bridge.cpp
         cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp
+        cpu/frequency_domain/magnon_polaron/magnon_polaron_lowest.cpp
         cpu/mfem/common/sparse_linear_solver.cpp
         cpu/mfem/transport/steady_transport.cpp
         cpu/mfem/transport/affine_rt0_element.cpp

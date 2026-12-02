@@ -34,7 +34,7 @@ bool compute_lossless_sylvester_inertia_cudss(
     int &out_nu_neg_herm,
     int &out_npivots,
     std::string &error,
-    double *out_eval_omega_rad_s = nullptr);
+    double *out_eval_omega_rad_s = nullptr, const ComplexCsrMatrix *static_test = nullptr);
 
 /// Solve coupled magnon-polaron eigenproblem on GPU via complex cuDSS Shift-and-Invert
 /// Block-Ritz subspace iteration with exact device-resident Schur elimination of delta_v.

@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <cudss.h>
 #include <cusparse.h>
+#include <cusolverDn.h>
 
 #include <algorithm>
 #include <array>
@@ -515,7 +516,7 @@ bool compute_lossless_sylvester_inertia_cudss(
     int &out_nu_neg_herm,
     int &out_npivots,
     std::string &error,
-    double *out_eval_omega_rad_s)
+    double *out_eval_omega_rad_s, const ComplexCsrMatrix *static_test)
 {
     error.clear();
     out_nu_neg_herm = 0;
@@ -529,7 +530,7 @@ bool compute_lossless_sylvester_inertia_cudss(
                 "lossless Hermitian pencil (alpha == 0 and D_uu == 0)";
         return false;
     }
-    if (!std::isfinite(omega_rad_s) || omega_rad_s <= 0.0) {
+    if (!std::isfinite(omega_rad_s) || (!static_test && omega_rad_s <= 0.0)) {
         error = "compute_lossless_sylvester_inertia_cudss: requires finite omega_rad_s > 0";
         return false;
     }
@@ -542,9 +543,11 @@ bool compute_lossless_sylvester_inertia_cudss(
 
     const double jitters[4] = {0.0, 1.0e-7, -1.3e-7, 3.7e-7};
     for (double jit : jitters) {
+        if (static_test && jit != 0.0) break;
         const double w_eval = omega_rad_s * (1.0 + jit);
         const Complex sigma_tilde{0.0, w_eval / pencil.scales.omega_ref_rad_s};
-        const ComplexCsrMatrix z_full = pencil.build_scaled_impedance_3block(sigma_tilde);
+        const auto shifted = static_test ? ComplexCsrMatrix{} : pencil.build_scaled_impedance_3block(sigma_tilde);
+        const auto &z_full = static_test ? *static_test : shifted;
         if (z_full.hermitian_rel_error() > 1.0e-9) {
             error = "compute_lossless_sylvester_inertia_cudss: shifted impedance is not Hermitian";
             return false;
@@ -1412,6 +1415,97 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
 
 } // namespace
 
+namespace {
+
+struct LowestCudaHandles {
+    cusolverDnHandle_t solver = nullptr;
+    cusolverDnParams_t params = nullptr;
+    cublasHandle_t blas = nullptr;
+    ~LowestCudaHandles() {
+        if (blas) cublasDestroy(blas);
+        if (params) cusolverDnDestroyParams(params);
+        if (solver) cusolverDnDestroy(solver);
+    }
+};
+
+bool solve_complete_lowest_gpu(const CoupledMagnonPolaronPencil &p, const MagnonPolaronEigenOptions &opts,
+                               MagnonPolaronEigenResult &out, std::string &error) {
+    LowestCudaHandles h;
+    if (cusolverDnCreate(&h.solver) != CUSOLVER_STATUS_SUCCESS ||
+        cusolverDnCreateParams(&h.params) != CUSOLVER_STATUS_SUCCESS ||
+        cublasCreate(&h.blas) != CUBLAS_STATUS_SUCCESS) {
+        error = "Lowest GPU could not initialize cuSOLVER/cuBLAS";
+        return false;
+    }
+    using Matrix = std::vector<Complex>;
+    using DeviceMatrix = DevBuf<cuDoubleComplex>;
+    auto upload = [](const Matrix &v, DeviceMatrix &device) {
+        return device.upload(reinterpret_cast<const cuDoubleComplex *>(v.data()), v.size(), nullptr);
+    };
+    auto download = [](Matrix &v, const DeviceMatrix &device) {
+        return device.download(reinterpret_cast<cuDoubleComplex *>(v.data()), v.size(), nullptr) &&
+               cudaStreamSynchronize(nullptr) == cudaSuccess;
+    };
+    auto info_ok = [](const DevBuf<int> &info) {
+        int value = -1;
+        return info.download(&value, 1, nullptr) && cudaStreamSynchronize(nullptr) == cudaSuccess && value == 0;
+    };
+    LowestDenseOps ops;
+    ops.family = "cusolver_complete_finite_spectrum";
+    ops.solve = [&](int n, int cols, const Matrix &a, Matrix &rhs, std::string &err) {
+        DeviceMatrix lu, b, work;
+        DevBuf<int> piv, info;
+        int lwork = 0;
+        if (!upload(a, lu) || !upload(rhs, b) || !piv.alloc(n) || !info.alloc(1) ||
+            cusolverDnZgetrf_bufferSize(h.solver, n, n, lu.ptr, n, &lwork) != CUSOLVER_STATUS_SUCCESS ||
+            lwork < 0 || !work.alloc(static_cast<size_t>(lwork)) ||
+            cusolverDnZgetrf(h.solver, n, n, lu.ptr, n, work.ptr, piv.ptr, info.ptr) != CUSOLVER_STATUS_SUCCESS ||
+            !info_ok(info) ||
+            cusolverDnZgetrs(h.solver, CUBLAS_OP_N, n, cols, lu.ptr, n, piv.ptr, b.ptr, n, info.ptr) != CUSOLVER_STATUS_SUCCESS ||
+            !info_ok(info) || !download(rhs, b)) {
+            err = "Lowest GPU cuSOLVER LU or multiple-right-hand-side solve failed"; return false;
+        }
+        return true;
+    };
+    ops.gemm = [&](int n, const Matrix &a, const Matrix &b, Matrix &ab, std::string &err) {
+        DeviceMatrix left, right, product;
+        const auto one = make_cuDoubleComplex(1.0, 0.0), zero = make_cuDoubleComplex(0.0, 0.0);
+        if (!upload(a, left) || !upload(b, right) || !product.alloc(ab.size()) ||
+            cublasZgemm(h.blas, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &one,
+                        left.ptr, n, right.ptr, n, &zero, product.ptr, n) != CUBLAS_STATUS_SUCCESS ||
+            !download(ab, product)) { err = "Lowest GPU cuBLAS eigenbasis certification failed"; return false; }
+        return true;
+    };
+    ops.eig = [&](int n, const Matrix &a, Matrix &lambda, Matrix &vectors, std::string &err) {
+        DeviceMatrix mat, values, vr;
+        DevBuf<int> info;
+        DevBuf<unsigned char> work;
+        size_t dev_bytes = 0, host_bytes = 0;
+        if (!upload(a, mat) || !values.alloc(n) || !vr.alloc(vectors.size()) || !info.alloc(1) ||
+            cusolverDnXgeev_bufferSize(h.solver, h.params, CUSOLVER_EIG_MODE_NOVECTOR, CUSOLVER_EIG_MODE_VECTOR,
+                n, CUDA_C_64F, mat.ptr, n, CUDA_C_64F, values.ptr, CUDA_C_64F, nullptr, 1,
+                CUDA_C_64F, vr.ptr, n, CUDA_C_64F, &dev_bytes, &host_bytes) != CUSOLVER_STATUS_SUCCESS) {
+            err = "Lowest GPU cuSOLVER Xgeev workspace query failed"; return false;
+        }
+        constexpr size_t workspace_limit = size_t{256} << 20;
+        if (dev_bytes > workspace_limit || host_bytes > workspace_limit || !work.alloc(dev_bytes)) {
+            err = "Lowest GPU Xgeev exceeds the 256 MiB workspace budget on host or device"; return false;
+        }
+        std::vector<unsigned char> host_work(host_bytes);
+        if (cusolverDnXgeev(h.solver, h.params, CUSOLVER_EIG_MODE_NOVECTOR, CUSOLVER_EIG_MODE_VECTOR,
+                n, CUDA_C_64F, mat.ptr, n, CUDA_C_64F, values.ptr, CUDA_C_64F, nullptr, 1,
+                CUDA_C_64F, vr.ptr, n, CUDA_C_64F, work.ptr, dev_bytes,
+                host_work.empty() ? nullptr : host_work.data(), host_bytes, info.ptr) != CUSOLVER_STATUS_SUCCESS ||
+            !info_ok(info) || !download(lambda, values) || !download(vectors, vr)) {
+            err = "Lowest GPU complete cuSOLVER Xgeev diagonalization failed"; return false;
+        }
+        return true;
+    };
+    return solve_complete_lowest(p, opts, ops, out, error);
+}
+
+} // namespace
+
 bool solve_magnon_polaron_gpu_block_ritz(
     const CoupledMagnonPolaronPencil &pencil,
     const MagnonPolaronEigenOptions &opts,
@@ -1431,6 +1525,17 @@ bool solve_magnon_polaron_gpu_block_ritz(
 
     const double resid_tol = (opts.modal_residual_tol > 0.0) ? opts.modal_residual_tol : 1.0e-8;
     const int req_modes = std::max(1, opts.requested_mode_count);
+
+    if (opts.lowest_positive) {
+        auto inertia = [&](double w, const ComplexCsrMatrix *h, int &n, double &eval, std::string &err) {
+            int pivots;
+            return compute_lossless_sylvester_inertia_cudss(pencil, w, n, pivots, err, &eval, h);
+        };
+        auto window = [&](const auto &o, auto &result, auto &err) {
+            return solve_magnon_polaron_gpu_block_ritz(pencil, o, result, err);
+        };
+        return solve_magnon_polaron_lowest(pencil, opts, inertia, window, solve_complete_lowest_gpu, out_result, error);
+    }
 
     // Multi-window GPU lossless Sylvester inertia slicing (04 §5.2.3 + cuDSS CUDSS_DATA_INERTIA)
     if (opts.use_frequency_window && opts.use_sylvester_inertia) {

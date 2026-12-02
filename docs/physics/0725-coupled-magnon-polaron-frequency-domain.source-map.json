@@ -34,6 +34,8 @@
       "symbols": ["L_B_mp", "omega_lambda", "K_qu_uq", "nu_herm"],
       "sources": [
         "source-fem-cubic-crystal-derivatives",
+        "source-fem-lowest-positive",
+        "source-fem-lowest-full",
         "source-native-pencil-base",
         "source-fem-mp-pencil-3d",
         "source-fem-mp-waveguide-2p5d",
@@ -84,6 +86,18 @@
     {"id": "nu_herm", "latex": "$\\nu_-^{\\text{Herm}}$", "meaning": "lossless Hermitian Sylvester negative eigenvalue count", "si_unit": "$1$"}
   ],
   "sources": [
+    {
+      "id": "source-fem-lowest-positive",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_lowest.cpp",
+      "symbol": "solve_magnon_polaron_lowest",
+      "responsibility": "Counts positive modes of a coercive lossless energy using complete sparse inertia on the requested CPU or GPU lane."
+    },
+    {
+      "id": "source-fem-lowest-full",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_lowest.cpp",
+      "symbol": "solve_complete_lowest",
+      "responsibility": "Eliminates algebraic potentials, deflates certified rigid modes and bounds the complete finite spectrum for bounded CPU LAPACK or GPU cuSOLVER solves."
+    },
     {
       "id": "source-fem-cubic-crystal-derivatives",
       "path": "backends/fem/core/cubic_anisotropy_derivatives.hpp",

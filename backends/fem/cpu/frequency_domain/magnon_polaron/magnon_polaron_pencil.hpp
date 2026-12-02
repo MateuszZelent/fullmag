@@ -219,6 +219,7 @@ struct CoupledMagnonPolaronPencil {
     // Mapping between reduced/free DOFs and full nodal DOFs for mode export & drive assembly.
     std::vector<int> full_fm_node_to_reduced;  // [n_parent_nodes] -> reduced FM node or -1
     std::vector<int> full_u_dof_to_free;       // [n_mech_vdofs] -> free u index or -1
+    std::vector<std::vector<double>> free_rigid_rotations; // analytic Gamma rotations of an unconstrained elastic body
     Complex displacement_envelope_at(const std::vector<Complex> &reduced, size_t full_dof) const {
         const int index = full_u_dof_to_free[full_dof];
         return index >= 0 ? reduced[static_cast<size_t>(index)] : Complex{};

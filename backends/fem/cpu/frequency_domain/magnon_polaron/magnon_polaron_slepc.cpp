@@ -42,6 +42,12 @@
 #include <vector>
 
 extern "C" {
+void zgesv_(const int *, const int *, std::complex<double> *, const int *, int *, std::complex<double> *, const int *, int *);
+void zgeev_(const char *, const char *, const int *, std::complex<double> *, const int *, std::complex<double> *,
+            std::complex<double> *, const int *, std::complex<double> *, const int *, std::complex<double> *, const int *, double *, int *);
+void zgemm_(const char *, const char *, const int *, const int *, const int *, const std::complex<double> *,
+            const std::complex<double> *, const int *, const std::complex<double> *, const int *,
+            const std::complex<double> *, std::complex<double> *, const int *);
 void zggev_(
     const char *jobvl,
     const char *jobvr,
@@ -866,6 +872,70 @@ bool probe_yig_anticrossing(bool use_gpu, std::string &out_json, std::string &er
 // Probe 2: Lossless YIG/GGG HBAR Sylvester Inertia (MPI np=1, np=4 & GPU cuDSS)
 // ----------------------------------------------------------------------------
 
+// A diagonal three-oscillator model has an analytic root for each displacement.
+// Its 0.2 MHz mode lies below the former 1 MHz target. An optional rigid
+// displacement supplies a Jordan chain of length two at zero frequency.
+bool probe_lowest_selection(bool gpu_lane, double &max_error, std::string &error) {
+    max_error = 0.0;
+    for (bool damped : {false, true}) {
+        for (bool rigid : {false, true}) {
+            CoupledMagnonPolaronPencil p;
+            p.n_u = 3 + static_cast<int>(damped) + static_cast<int>(rigid);
+            p.lossless = !damped;
+            ComplexCsrBuilder mass(p.n_u, p.n_u), stiffness(p.n_u, p.n_u), damping(p.n_u, p.n_u);
+            const std::array<double, 5> hz{{0.2e6, 0.9e6, 4.0e6, damped ? 0.05e6 : 0.0, 0.0}};
+            for (int j = 0; j < p.n_u; ++j) {
+                const double w = kTwoPi * hz[j];
+                mass.add(j, j, 1.0);
+                stiffness.add(j, j, w * w);
+                if (damped) damping.add(j, j, (j == 3 ? 4.0 : 0.4) * w);
+            }
+            p.K_uu = stiffness.finalize(true);
+            p.M_uu = mass.finalize(true);
+            p.D_uu = damping.finalize(true);
+            p.build_congruent_scaling(kTwoPi * 100.0e6);
+
+            MagnonPolaronEigenOptions opts;
+            opts.lowest_positive = true;
+            opts.requested_mode_count = 1;
+            MagnonPolaronEigenResult result;
+            if (gpu_lane) {
+#if FULLMAG_HAS_CUDA_RUNTIME && defined(FULLMAG_FEM_CUDSS_ENABLED) && FULLMAG_FEM_CUDSS_ENABLED
+                if (!gpu::solve_magnon_polaron_gpu_block_ritz(p, opts, result, error)) return false;
+#else
+                error = "Lowest GPU probe requires cuDSS and CUDA";
+                return false;
+#endif
+            } else if (!solve_magnon_polaron_slepc(p, opts,
+#if defined(MFEM_USE_MPI)
+                                                   MPI_COMM_WORLD,
+#endif
+                                                   result, error)) {
+                return false;
+            }
+            const double expected = hz[0] * (damped ? std::sqrt(1.0 - 0.2 * 0.2) : 1.0);
+            std::vector<UnscaledModeCertification> qz;
+            if (!solve_magnon_polaron_dense_reference(p, kTwoPi * 1.0, kTwoPi * 8.0e6, qz, error)) return false;
+            if (!result.ok || result.modes.size() != 1 || qz.size() != 3 ||
+                (damped && (result.complete_finite_dimension != 2 * p.n_u ||
+                 result.solver_family != (gpu_lane ? "cusolver_complete_finite_spectrum" : "lapack_complete_finite_spectrum"))) ||
+                (!damped && result.sylvester_total_modes < 1)) {
+                error = "Lowest probe failed the positive-mode count or complete-spectrum certificate";
+                return false;
+            }
+            const auto &m = result.modes.front();
+            max_error = std::max({max_error, std::abs(m.frequency_hz / expected - 1.0),
+                std::abs(m.frequency_hz / qz.front().frequency_hz - 1.0),
+                std::abs(m.gamma_rad_s / (kTwoPi * hz[0]) - (damped ? 0.2 : 0.0))});
+            if (!(max_error < 1.e-7) || !(m.max_block_residual <= opts.modal_residual_tol)) {
+                error = "Lowest disagreed with the analytic roots or full generalized LAPACK spectrum";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool probe_hbar_sylvester_inertia(bool use_gpu, std::string &out_json, std::string &error) {
     ensure_mpi_initialized();
     int mpi_rank = 0;
@@ -936,6 +1006,9 @@ bool probe_hbar_sylvester_inertia(bool use_gpu, std::string &out_json, std::stri
         return false;
     }
 
+    double lowest_max_error = 0.0;
+    if (!probe_lowest_selection(use_gpu, lowest_max_error, error)) return false;
+
     // 2a. Dense LAPACK reference count & frequencies in [omega_min, omega_max]
     std::vector<UnscaledModeCertification> dense_modes;
     if (!solve_magnon_polaron_dense_reference(pencil, omega_min, omega_max, dense_modes, error)) {
@@ -976,6 +1049,7 @@ bool probe_hbar_sylvester_inertia(bool use_gpu, std::string &out_json, std::stri
             oss << std::setprecision(15)
                 << "{"
                 << "\"ok\":true,"
+                << "\"lowest_max_relative_error\":" << lowest_max_error << ","
                 << "\"dense_reference_mode_count\":" << dense_modes.size() << ","
                 << "\"cudss_inertia_min\":" << nu_lo << ","
                 << "\"cudss_inertia_max\":" << nu_hi << ","
@@ -1152,7 +1226,8 @@ bool probe_hbar_sylvester_inertia(bool use_gpu, std::string &out_json, std::stri
             << "\"mumps_free_body_null_dim_with_krot_easy_axis\":" << null_with_krot_mumps << ","
             << "\"mumps_hbar_static_null_dim\":" << hbar_null_mumps << ","
             << "\"base_inertia_matches_static_hessian_kernel\":" << (slepc_res.base_inertia_matches_kernel ? "true" : "false") << ","
-            << "\"dense_reference_mode_count\":" << dense_modes.size() << ","
+            << "\"lowest_max_relative_error\":" << lowest_max_error << ","
+                << "\"dense_reference_mode_count\":" << dense_modes.size() << ","
             << "\"sylvester_inertia_mode_count\":" << slepc_res.sylvester_total_modes << ","
             << "\"slepc_windowed_mode_count\":" << slepc_res.modes.size() << ","
             << "\"window_count\":" << slepc_res.window_count << ","
@@ -1561,7 +1636,7 @@ bool compute_lossless_sylvester_inertia_mumps(
     MPI_Comm comm,
 #endif
     SylvesterInertiaResult &out_result,
-    std::string &error)
+    std::string &error, const ComplexCsrMatrix *static_test)
 {
     error.clear();
     out_result = {};
@@ -1571,7 +1646,7 @@ bool compute_lossless_sylvester_inertia_mumps(
                 "forbidden on damped / non-Hermitian magnon-polaron pencils (alpha > 0 or D_uu > 0)";
         return false;
     }
-    if (!std::isfinite(omega_rad_s) || !(omega_rad_s > 0.0)) {
+    if (!std::isfinite(omega_rad_s) || (!static_test && !(omega_rad_s > 0.0))) {
         error = "compute_lossless_sylvester_inertia_mumps: omega_rad_s must be finite and strictly positive";
         return false;
     }
@@ -1601,12 +1676,13 @@ bool compute_lossless_sylvester_inertia_mumps(
     cfg.use_blr = false;
     cfg.exact_sylvester_inertia = true; // SYM=2, ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0!
 
-    for (int attempt = 0; attempt < 5; ++attempt) {
+    for (int attempt = 0; attempt < (static_test ? 1 : 5); ++attempt) {
         const double omega_eval = (attempt == 0)
             ? omega_rad_s
             : omega_rad_s * (1.0 + 1.37e-6 * static_cast<double>(attempt));
         const Complex sigma_tilde(0.0, omega_eval / pencil.scales.omega_ref_rad_s);
-        const ComplexCsrMatrix z_tilde = pencil.build_scaled_impedance_3block(sigma_tilde);
+        const auto shifted = static_test ? ComplexCsrMatrix{} : pencil.build_scaled_impedance_3block(sigma_tilde);
+        const auto &z_tilde = static_test ? *static_test : shifted;
 
         const double herm_err = z_tilde.hermitian_rel_error();
         if (!(herm_err < 1.0e-9)) {
@@ -2018,6 +2094,44 @@ bool solve_magnon_polaron_slepc_single_window(
 #endif
 }
 
+static bool solve_complete_lowest_cpu(const CoupledMagnonPolaronPencil &p, const MagnonPolaronEigenOptions &o,
+                               MagnonPolaronEigenResult &out, std::string &err) {
+    LowestDenseOps ops;
+    ops.family = "lapack_complete_finite_spectrum";
+    ops.solve = [](int n, int cols, std::vector<Complex> a, auto &rhs, auto &error) {
+        std::vector<int> pivots(n);
+        int info;
+        zgesv_(&n, &cols, a.data(), &n, pivots.data(), rhs.data(), &n, &info);
+        if (info) error = "Lowest LAPACK zgesv failed with INFO=" + std::to_string(info);
+        return info == 0;
+    };
+    ops.gemm = [](int n, const auto &a, const auto &b, auto &ab, auto &) {
+        const Complex one{1.0}, zero{};
+        const char no = 'N';
+        zgemm_(&no, &no, &n, &n, &n, &one, a.data(), &n, b.data(), &n, &zero, ab.data(), &n);
+        return true;
+    };
+    ops.eig = [](int n, std::vector<Complex> a, auto &lambda, auto &vectors, auto &error) {
+        const char no = 'N', yes = 'V';
+        const int one = 1;
+        int info, lwork = -1;
+        Complex dummy{}, size{};
+        std::vector<double> rwork(2 * n);
+        zgeev_(&no, &yes, &n, a.data(), &n, lambda.data(), &dummy, &one, vectors.data(), &n,
+               &size, &lwork, rwork.data(), &info);
+        if (info != 0 || !(size.real() >= 2 * n) || size.real() > std::numeric_limits<int>::max()) {
+            error = "Lowest LAPACK zgeev workspace query failed"; return false;
+        }
+        lwork = static_cast<int>(size.real());
+        std::vector<Complex> work(lwork);
+        zgeev_(&no, &yes, &n, a.data(), &n, lambda.data(), &dummy, &one, vectors.data(), &n,
+               work.data(), &lwork, rwork.data(), &info);
+        if (info) error = "Lowest LAPACK zgeev failed with INFO=" + std::to_string(info);
+        return info == 0;
+    };
+    return solve_complete_lowest(p, o, ops, out, err);
+}
+
 bool solve_magnon_polaron_slepc(
     const CoupledMagnonPolaronPencil &pencil,
     const MagnonPolaronEigenOptions &opts,
@@ -2039,6 +2153,28 @@ bool solve_magnon_polaron_slepc(
     MPI_Comm_size(comm, &mpi_size);
 #endif
     out_result.mpi_size = mpi_size;
+
+    if (opts.lowest_positive) {
+        auto inertia = [&](double w, const ComplexCsrMatrix *h, int &n, double &eval, std::string &err) {
+            SylvesterInertiaResult in;
+            if (!compute_lossless_sylvester_inertia_mumps(pencil, w,
+#if defined(MFEM_USE_MPI)
+                    comm,
+#endif
+                    in, err, h)) return false;
+            n = static_cast<int>(in.nu_neg_herm);
+            eval = in.evaluated_omega_rad_s;
+            return true;
+        };
+        auto window = [&](const auto &o, auto &result, auto &err) {
+            return solve_magnon_polaron_slepc(pencil, o,
+#if defined(MFEM_USE_MPI)
+                    comm,
+#endif
+                    result, err);
+        };
+        return solve_magnon_polaron_lowest(pencil, opts, inertia, window, solve_complete_lowest_cpu, out_result, error);
+    }
 
     // Single-target non-windowed solve
     if (!opts.use_frequency_window) {
@@ -2095,8 +2231,8 @@ bool solve_magnon_polaron_slepc(
             return false;
         }
 
-        int null_dim = 0;
-        if (!compute_static_hessian_kernel_dim(
+        int null_dim = opts.certified_static_null_dim;
+        if (null_dim < 0 && !compute_static_hessian_kernel_dim(
                 pencil,
 #if defined(MFEM_USE_MPI)
                 comm,
@@ -2892,9 +3028,7 @@ bool execute_coupled_magnon_polaron_api(
                 desc.k_vectors_rad_per_m[3u * ki + 2u],
             };
         }
-        // For EigenTargetIR::Lowest, pass target_omega_rad_s = 0.0 to assembly so
-        // build_congruent_scaling(0.0) selects an O(1) characteristic omega_ref from operator norms,
-        // and shift-invert at a small positive lower-edge shift well below the lowest positive mode!
+        // A zero target leaves the characteristic scale to the assembled pencil.
         opts.target_omega_rad_s = use_window
             ? (0.5 * (omega_min_rad_s + omega_max_rad_s))
             : (target_lowest ? 0.0 : desc.target_omega_rad_s);
@@ -2906,13 +3040,10 @@ bool execute_coupled_magnon_polaron_api(
             return false;
         }
 
-        const double solve_target = target_lowest
-            ? std::min(0.01 * pencil.scales.omega_ref_rad_s, kTwoPi * 1.0e6)
-            : (use_window ? (0.5 * (omega_min_rad_s + omega_max_rad_s)) : desc.target_omega_rad_s);
-
         MagnonPolaronEigenOptions eopts{};
         eopts.requested_mode_count = static_cast<int>(n_req);
-        eopts.target_omega_rad_s = solve_target;
+        eopts.lowest_positive = target_lowest && !use_window;
+        eopts.target_omega_rad_s = opts.target_omega_rad_s;
         eopts.use_frequency_window = use_window;
         eopts.omega_min_rad_s = omega_min_rad_s;
         eopts.omega_max_rad_s = omega_max_rad_s;

@@ -1502,6 +1502,29 @@ bool assemble_coupled_magnon_polaron_3d(
     out_pencil.n_q = n_q;
     out_pencil.n_phi = n_phi_free;
     out_pencil.n_u = n_u_free;
+    // Infinitesimal rotations of a free, nonperiodic body have zero symmetric
+    // strain. Lattice rotation can lift these modes and must be excluded here.
+    if (n_mech_nodes > 0 && n_u_free == n_mech_vdofs && opts.periodic_axis_mask == 0u &&
+        opts.k_rad_per_m == std::array<double, 3>{} &&
+        std::none_of(materials.begin(), materials.end(), [&](const auto &m) {
+            return m.is_ferromagnet && m.include_lattice_rotation &&
+                (m.ku1_j_m3 != 0.0 || m.ku2_j_m3 != 0.0 || m.has_cubic_anisotropy() ||
+                 std::any_of(opts.nodal_ku.begin(), opts.nodal_ku.end(), [](const auto &v) { return !v.empty(); }) ||
+                 std::any_of(opts.nodal_kc.begin(), opts.nodal_kc.end(), [](const auto &v) { return !v.empty(); }));
+        })) {
+        const double *origin = submesh.GetVertex(0);
+        out_pencil.free_rigid_rotations.assign(3, std::vector<double>(n_u_free));
+        for (uint32_t i = 0; i < n_mech_nodes; ++i) {
+            const double *pos = submesh.GetVertex(static_cast<int>(i));
+            for (int axis = 0; axis < 3; ++axis) {
+                const int a = (axis + 1) % 3, b = (axis + 2) % 3;
+                auto &rotation = out_pencil.free_rigid_rotations[axis];
+                rotation[out_pencil.full_u_dof_to_free[3 * i + a]] = origin[b] - pos[b];
+                rotation[out_pencil.full_u_dof_to_free[3 * i + b]] = pos[a] - origin[a];
+            }
+        }
+    }
+
     out_pencil.k_rad_per_m = opts.k_rad_per_m;
     out_pencil.gamma0_m_a_s = opts.gamma0_m_a_s;
     out_pencil.magnetic_a_qq_included_h_mel0 = opts.magnetic_a_qq_includes_h_mel0;

@@ -498,6 +498,9 @@ def test_2_hbar_sylvester_inertia_mpi_1_and_4_vs_dense() -> None:
     res_np4 = run_magnon_polaron_probe("hbar_sylvester_inertia_mpi", mpi_np=4)
     res_gpu = run_magnon_polaron_probe("hbar_sylvester_inertia_gpu", mpi_np=1)
 
+    for lane in (res_np1, res_np4, res_gpu):
+        assert lane["lowest_max_relative_error"] < 1.0e-7, lane
+
     for np_val, res in ((1, res_np1), (4, res_np4)):
         assert res["ok"] is True, f"np={np_val} failed: {res}"
         assert int(res["mpi_size"]) == np_val, res

@@ -361,6 +361,26 @@ acoustic directional power ratios $b_{\text{ac},2}/a_{\text{ac},1}$ ($Z_{\text{a
 ---
 
 (mp-fd-discrete-realization)=
+### Lowest positive frequency
+
+`Lowest` selects eigenvalues in ascending order of $\operatorname{Re}\omega>0$, with multiplicity.
+For a stable conservative pencil, eliminating the negative definite potential block gives a
+positive physical energy on the complement of the rigid kernel. A pure displacement null
+vector contributes one negative direction to $Z(0^+)$ through $-\omega^2 M_{uu}$.
+If $r$ such directions span the kernel, the number of positive modes below a regular
+endpoint $b$ equals $n_-(Z(b))-n_\phi-r$. The lower slice endpoint must have zero
+positive count. An inertia count at an arbitrary small positive frequency alone cannot
+establish that property. Every regular slice is verified against the number of independent
+eigenvectors and the original SI block residuals before returning the requested prefix.
+
+With damping or an unresolved conservative kernel, a bounded complete finite spectrum
+eliminates the algebraic potential. In descriptor order $(D,\phi)$ with $D=(q,u,v)$,
+solving $[iB_{:D},-L_{:\phi}]X=L_{:D}$ yields $T=X_D$ and $\phi=X_\phi z_D$.
+The eigenvalues of $T$ are the dimensionless finite roots. The reference angular frequency
+rescales these roots and sets no physical frequency cutoff. Roots at zero and purely
+relaxational roots do not count as positive oscillations. Size, separation and residual
+checks can report an unresolved `Lowest` request before publishing a mode.
+
 ## 8. Discrete realization (`SLEPc`, parallel `MUMPS` HBAR inertia, complex `cuDSS`, 2.5D waveguide, 1D-in-$z$ FDM)
 
 1. **Real-split `SLEPc` (`EPS_GNHEP` default / `EPS_GHIEP` fallback):**
