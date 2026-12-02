@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <numeric>
+#include <utility>
 
 namespace fullmag::fem {
 // At most six rigid coordinates per disconnected component. The bases on the GPU
@@ -321,29 +324,71 @@ bool HostRigidBodyBasis::coarse_columns(int nc, const std::vector<int> &fine_to_
     std::vector<double> &packed, std::string &error) const {
     int slots = 0;
     for (const auto &b : blocks) slots = std::max(slots, b.mode_count);
-    packed.resize(size_t(nc) * slots);
-    // Complete GM-2's local interpolation system on fixed or partially constrained components.
-    for (int k = 0; k < slots; ++k) for (int i = 0; i < nc; ++i) {
-        const double ramp = double(i / 3 + 1) / double(nc / 3 + 1);
-        packed[size_t(k)*nc+i] = i%3 == k%3 ? (k < 3 ? 1.0 : ramp) : 0.0;
-    }
+    packed.resize(size_t(nc)*slots);
+    if (!slots) return true;
+    auto prototype = [nc](int k, int row) {
+        if (row%3 != k%3) return 0.0;
+        return k<3 ? 1.0 : double(row/3+1)/double(nc/3+1);
+    };
+    // Fully fixed components have no rigid block. These six columns are independent
+    // on their vertex rows (three axes, with constant and spatially varying values).
+    for (int k=0; k<slots; ++k) for (int i=0; i<nc; ++i) packed[size_t(k)*nc+i] = prototype(k,i);
     for (const auto &b : blocks) {
-        for (int k = 0; k < b.mode_count; ++k) {
-            const double *col = r.data() + b.basis_offset + size_t(k)*b.dof_count;
-            double largest = 0.0;
-            for (int i = 0; i < b.dof_count; ++i) {
-                const int fine = dofs[b.first_dof+i];
-                if (fine_to_coarse.empty() || fine_to_coarse[fine] >= 0) largest = std::max(largest, std::abs(col[i]));
-            }
-            if (!(largest > 0.0) || !std::isfinite(largest)) {
+        std::vector<std::pair<int,int>> restriction;
+        for (int i=0; i<b.dof_count; ++i) {
+            const int fine = dofs[b.first_dof+i];
+            const int coarse = fine_to_coarse.empty() ? fine : fine_to_coarse[fine];
+            if (coarse >= 0) restriction.emplace_back(i,coarse);
+        }
+        // Physical columns retain their signs and the existing peak normalization.
+        for (int k=0; k<b.mode_count; ++k) {
+            const double *col = r.data()+b.basis_offset+size_t(k)*b.dof_count;
+            double peak = 0.0;
+            for (const auto &p : restriction) peak = std::max(peak,std::abs(col[p.first]));
+            if (!(peak>0.0) || !std::isfinite(peak)) {
                 error = "Rigid motion vanished on restriction to the mechanical coarse space";
                 return false;
             }
-            for (int i = 0; i < b.dof_count; ++i) {
-                const int fine = dofs[b.first_dof+i];
-                const int coarse = fine_to_coarse.empty() ? fine : fine_to_coarse[fine];
-                if (coarse >= 0) packed[size_t(k)*nc+coarse] = col[i]/largest;
+            for (const auto &p : restriction) packed[size_t(k)*nc+p.second] = col[p.first]/peak;
+        }
+        if (b.mode_count == slots) continue;
+
+        // A prototype can coincide with a surviving motion, e.g. Tz on a roller-supported body.
+        // Pivot on the residual after projection onto physical and previously chosen columns.
+        std::vector<std::vector<double>> orthogonal;
+        auto remove_span = [&](std::vector<double> &v) {
+            for (int pass=0; pass<2; ++pass) for (const auto &q : orthogonal) {
+                const double dot = std::inner_product(v.begin(),v.end(),q.begin(),0.0);
+                for (size_t j=0; j<v.size(); ++j) v[j] -= dot*q[j];
             }
+            return std::sqrt(std::inner_product(v.begin(),v.end(),v.begin(),0.0));
+        };
+        const double tol = 128.0*std::numeric_limits<double>::epsilon()*std::sqrt(double(restriction.size()));
+        for (int k=0; k<slots; ++k) {
+            std::vector<double> pivot(restriction.size());
+            double norm = 0.0;
+            if (k < b.mode_count) {
+                for (size_t j=0; j<restriction.size(); ++j) pivot[j]=packed[size_t(k)*nc+restriction[j].second];
+                norm = remove_span(pivot);
+            } else {
+                for (int candidate=0; candidate<6; ++candidate) {
+                    std::vector<double> v(restriction.size());
+                    for (size_t j=0; j<v.size(); ++j) v[j]=prototype(candidate,restriction[j].second);
+                    const double length = remove_span(v);
+                    if (length>norm) { norm=length; pivot.swap(v); }
+                }
+            }
+            if (!(norm>tol) || !std::isfinite(norm)) {
+                error = "Cannot complete independent mechanical interpolation columns on a coarse component";
+                return false;
+            }
+            if (k >= b.mode_count) {
+                double peak=0.0;
+                for (double v : pivot) peak=std::max(peak,std::abs(v));
+                for (size_t j=0; j<pivot.size(); ++j) packed[size_t(k)*nc+restriction[j].second]=pivot[j]/peak;
+            }
+            for (double &v : pivot) v/=norm;
+            orthogonal.push_back(std::move(pivot));
         }
     }
     return true;

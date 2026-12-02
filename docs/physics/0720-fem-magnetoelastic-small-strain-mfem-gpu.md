@@ -52,6 +52,12 @@ For two parallel roller planes the kernel contains two tangent translations and 
 the common normal. Tilting one plane by $10^{-7}$ rad leaves translation along their intersection.
 The CPU and GPU basis builders are tested on both physical Hex8 geometries.
 
+Components with fewer rigid motions share the same GM-2 column count as a free component.
+Their restricted physical columns keep their signs and relative nodal values. Additional
+columns are selected for independence on the local coarse rows. A fully fixed model supplies
+zero rigid interpolation columns. The packing test includes a component with only axial
+translation between cardinal roller faces and a fully fixed component in the same mesh.
+
 ## 2. Governing weak form and discrete operators
 
 ### 2.1 `SubMesh` / `ParSubMesh` extraction, `FaceKey` reconstruction, and Galerkin weak form

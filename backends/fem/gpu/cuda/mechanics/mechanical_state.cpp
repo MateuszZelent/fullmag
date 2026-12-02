@@ -4180,13 +4180,21 @@ bool probe_component_basis_storage(std::string &json, std::string &error)
             const int node = sdofs[i], c = int(std::floor(point[0]/(3*side)+0.25));
             if (c<0 || c>=body_count) { error="Invalid disconnected test geometry"; return false; }
             expected[c] = c%3==0 ? 6 : (c%3==1 ? 0 : 3);
+            const bool z_translation_only = c == body_count-1;
+            if (z_translation_only) expected[c] = 1;
             for (int axis = 0; axis < 3; ++axis) {
                 const int v = fes.DofToVDof(node, axis);
                 body[v] = c;
                 const bool on_face = std::abs(point[2]) < side*1.e-10;
                 essential[v] = on_face && (c%3==1 || (c%3==2 && axis==0));
+                if (z_translation_only) {
+                    const double x = point[0]-3*c*side, y = point[1];
+                    const bool x_face = std::min(std::abs(x), std::abs(x-side)) < side*1.e-10;
+                    const bool y_face = std::min(std::abs(y), std::abs(y-side)) < side*1.e-10;
+                    essential[v] = (axis==0 && x_face) || (axis==1 && y_face);
+                }
                 double *Q = q9.data()+size_t(node)*9;
-                if (on_face && c%3==2) std::copy(oblique, oblique+9, Q);
+                if (on_face && c%3==2 && !z_translation_only) std::copy(oblique, oblique+9, Q);
                 else Q[3*axis+axis]=1;
             }
         }
@@ -4208,6 +4216,23 @@ bool probe_component_basis_storage(std::string &json, std::string &error)
             const int fine = fes.DofToVDof(sdofs[0],a);
             fine_at_vertex[3*v+a]=fine; coarse_at_fine[fine]=3*v+a;
         }
+    }
+    // Exercise the local interpolation rank on free, fixed and Tz-only coarse components.
+    std::vector<int> interpolation_ranks;
+    for (int owner : {0, 1, body_count-1}) {
+        std::vector<RigidModeCoefficients> local_rows;
+        for (int i=0; i<nc; ++i) if (body[fine_at_vertex[i]] == owner) {
+            RigidModeCoefficients row{};
+            for (int k=0; k<6; ++k) row[k] = packed[size_t(k)*nc+i];
+            local_rows.push_back(row);
+        }
+        interpolation_ranks.push_back(6-static_cast<int>(rigid_constraint_kernel(6,local_rows).size()));
+    }
+    std::vector<double> all_fixed(1,1.0);
+    if (!HostRigidBodyBasis{}.coarse_columns(nc, {}, all_fixed, error)) return false;
+    if (interpolation_ranks != std::vector<int>{6,6,6} || !all_fixed.empty()) {
+        error = "Rank-deficient interpolation on free, fixed or single-translation mechanical components";
+        return false;
     }
     std::vector<int> last_pin_count(body_count);
     for (int pin : pins) {
@@ -4259,6 +4284,8 @@ bool probe_component_basis_storage(std::string &json, std::string &error)
            << ",\"anchors\":" << pins.size() << ",\"ndofs\":" << n << ",\"p1_ndofs\":" << nc
            << ",\"roller_plane_cpu_modes\":[" << cpu[0] << ',' << cpu[1] << ']'
            << ",\"roller_plane_gpu_modes\":[" << gpu[0] << ',' << gpu[1] << ']'
+           << ",\"coarse_ranks_free_fixed_z\":[" << interpolation_ranks[0] << ',' << interpolation_ranks[1]
+           << ',' << interpolation_ranks[2] << "],\"physical_modes_z_roller\":" << found.back()
            << ",\"basis_entries\":" << basis.r.size()+basis.mr.size() << ",\"coarse_entries\":" << packed.size()
            << ",\"max_mass_gram_error\":" << gram_error << ",\"max_mass_action_error\":" << action_error
            << ",\"max_essential_leak\":" << leak << ",\"coarse_error\":" << coarse_error << '}';
