@@ -276,7 +276,7 @@ static HostSymMatrix assemble_host_stiffness_matrix(const ElastodynamicsDeviceWo
 }
 
 /* Exact Jacobi eigensolver for small n x n (n <= 6) symmetric Rayleigh matrix */
-static void symmetric_eigen_6x6(double a[6][6], int n, double eigs[6], double vecs[6][6]) {
+__host__ __device__ static void symmetric_eigen_6x6(double a[6][6], int n, double eigs[6], double vecs[6][6]) {
     for (int i = 0; i < 6; ++i) {
         eigs[i] = 0.0;
         for (int j = 0; j < 6; ++j) vecs[i][j] = (i == j) ? 1.0 : 0.0;
@@ -286,13 +286,13 @@ static void symmetric_eigen_6x6(double a[6][6], int n, double eigs[6], double ve
         for (int p = 0; p < n; ++p) {
             for (int q = p + 1; q < n; ++q) {
                 const double apq = a[p][q];
-                max_off = std::max(max_off, std::fabs(apq));
-                if (std::fabs(apq) <= 1.0e-18) continue;
+                max_off = fmax(max_off, fabs(apq));
+                if (fabs(apq) <= 1.0e-18) continue;
                 const double tau = (a[q][q] - a[p][p]) / (2.0 * apq);
                 const double t = (tau >= 0.0)
-                                 ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
-                                 : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
-                const double c = 1.0 / std::sqrt(1.0 + t * t);
+                                 ? (1.0 / (tau + sqrt(1.0 + tau * tau)))
+                                 : (-1.0 / (-tau + sqrt(1.0 + tau * tau)));
+                const double c = 1.0 / sqrt(1.0 + t * t);
                 const double s = t * c;
                 a[p][p] -= t * apq;
                 a[q][q] += t * apq;
@@ -319,41 +319,126 @@ static void symmetric_eigen_6x6(double a[6][6], int n, double eigs[6], double ve
     for (int i = 0; i < n; ++i) eigs[i] = a[i][i];
 }
 
-__global__ void rbm_dots_kernel(
-    const double *__restrict__ basis,
-    const double *__restrict__ vec,
-    uint32_t n_dof,
-    uint32_t total_modes,
-    double *__restrict__ out_dots)
+constexpr uint32_t kRbmThreads = 256;
+
+// Independent tiles keep a large single body parallel and confine each reduction to its component.
+__global__ void rbm_dots_kernel(const RbmComponentBasis *components, const RbmTile *tiles,
+    const uint32_t *dofs, const double *basis, const double *vec,
+    uint32_t total_modes, bool include_norm, double *out)
 {
-    __shared__ double sdata[256];
-    const uint32_t mode = blockIdx.y;
-    if (mode >= total_modes) return;
-    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
-    const double v = (d < n_dof) ? (basis[static_cast<uint64_t>(mode) * n_dof + d] * vec[d]) : 0.0;
-    sdata[threadIdx.x] = v;
-    __syncthreads();
-    for (uint32_t s = 128u; s > 0u; s >>= 1u) {
-        if (threadIdx.x < s) sdata[threadIdx.x] += sdata[threadIdx.x + s];
+    __shared__ double sums[kRbmThreads];
+    const RbmTile tile = tiles[blockIdx.x];
+    const RbmComponentBasis comp = components[tile.component];
+    const uint32_t i = tile.first_local_dof + threadIdx.x;
+    const double v = i < comp.n_dofs ? vec[dofs[comp.first_dof + i]] : 0.0;
+    for (uint32_t m = 0; m < comp.n_modes + uint32_t(include_norm); ++m) {
+        const bool norm = m == comp.n_modes;
+        double term = 0.0;
+        if (i < comp.n_dofs) {
+            term = norm ? v * v : v * basis[comp.basis_offset + uint64_t(m) * comp.n_dofs + i];
+        }
+        sums[threadIdx.x] = term;
+        __syncthreads();
+        for (uint32_t stride = kRbmThreads / 2; stride; stride /= 2) {
+            if (threadIdx.x < stride) sums[threadIdx.x] += sums[threadIdx.x + stride];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) atomicAdd(out + (norm ? total_modes + tile.component : comp.first_mode + m), sums[0]);
         __syncthreads();
     }
-    if (threadIdx.x == 0u) atomicAdd(&out_dots[mode], sdata[0]);
 }
 
-__global__ void rbm_subtract_kernel(
-    const double *__restrict__ basis,
-    const double *__restrict__ dots,
-    uint32_t n_dof,
-    uint32_t total_modes,
-    double *__restrict__ vec)
+__global__ void rbm_subtract_kernel(const RbmComponentBasis *components, const RbmTile *tiles,
+    const uint32_t *dofs, const double *basis, const double *dots, double sign, double *vec)
 {
-    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= n_dof) return;
-    double corr = 0.0;
-    for (uint32_t m = 0; m < total_modes; ++m) {
-        corr += dots[m] * basis[static_cast<uint64_t>(m) * n_dof + d];
+    const RbmTile tile = tiles[blockIdx.x];
+    const RbmComponentBasis comp = components[tile.component];
+    const uint32_t i = tile.first_local_dof + threadIdx.x;
+    if (i >= comp.n_dofs) return;
+    double correction = 0.0;
+    for (uint32_t m = 0; m < comp.n_modes; ++m) {
+        correction += dots[comp.first_mode + m] * basis[comp.basis_offset + uint64_t(m) * comp.n_dofs + i];
     }
-    vec[d] -= corr;
+    vec[dofs[comp.first_dof + i]] += sign * correction;
+}
+
+// A single stiffness action evaluates the same local column on every disconnected component.
+__global__ void rbm_column_kernel(const RbmComponentBasis *components, const RbmTile *tiles,
+    const uint32_t *dofs, const double *basis, uint32_t k, double *out)
+{
+    const RbmTile tile = tiles[blockIdx.x];
+    const auto c = components[tile.component];
+    const uint32_t i = tile.first_local_dof + threadIdx.x;
+    if (i < c.n_dofs) out[dofs[c.first_dof+i]] = k < c.n_modes
+        ? basis[c.basis_offset + uint64_t(k) * c.n_dofs + i] : 0.0;
+}
+
+__global__ void rbm_gram_column_kernel(const RbmComponentBasis *components, uint32_t count,
+    const double *dots, uint32_t k, double *gram)
+{
+    const uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= count) return;
+    const auto c = components[s];
+    if (k >= c.n_modes) return;
+    for (uint32_t j = 0; j < c.n_modes; ++j)
+        gram[size_t(s)*36 + 6*j+k] = dots[c.first_mode+j] / c.stiffness_scale;
+}
+
+__global__ void rbm_classify_curvature_kernel(const RbmComponentBasis *components, uint32_t count,
+    const double *gram, double *null_projector, double *stiff_inverse, int *negative)
+{
+    const uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= count) return;
+    const auto c = components[s];
+    const int n = int(c.n_modes);
+    double g[6][6]{}, values[6]{}, axes[6][6]{};
+    const size_t start = size_t(s) * 36;
+    for (int j = 0; j < n; ++j) for (int k = 0; k < n; ++k)
+        g[j][k] = 0.5 * (gram[start+6*j+k] + gram[start+6*k+j]);
+    symmetric_eigen_6x6(g, n, values, axes);
+    for (int k = 0; k < n; ++k)
+        if (!isfinite(values[k]) || values[k] < -1e-9) atomicMax(negative, c.comp_id);
+    for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) {
+        double p = 0.0, inv = 0.0;
+        for (int k = 0; k < n; ++k) {
+            const double ij = axes[i][k] * axes[j][k];
+            if (fabs(values[k]) <= 1e-9) p += ij;
+            if (values[k] > 1e-9) inv += ij / (values[k] * c.stiffness_scale);
+        }
+        null_projector[start + 6*i + j] = p;
+        stiff_inverse[start + 6*i + j] = inv;
+    }
+}
+
+__global__ void rbm_transform_coefficients(const RbmComponentBasis *components, uint32_t count,
+    const double *transform, double *dots)
+{
+    const uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= count) return;
+    const auto c = components[s];
+    double original[6];
+    for (uint32_t i = 0; i < c.n_modes; ++i) original[i] = dots[c.first_mode+i];
+    for (uint32_t i = 0; i < c.n_modes; ++i) {
+        double sum = 0.0;
+        for (uint32_t j = 0; j < c.n_modes; ++j) sum += transform[size_t(s)*36 + 6*i+j] * original[j];
+        dots[c.first_mode+i] = sum;
+    }
+}
+
+__global__ void rbm_check_load_kernel(const RbmComponentBasis *components, uint32_t count,
+    uint32_t total_modes, const double *dots, int *bad_component)
+{
+    const uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= count) return;
+    const auto comp = components[s];
+    const double load_norm = sqrt(dots[total_modes + s]);
+    double defect = 0.0;
+    for (uint32_t m = 0; m < comp.n_modes; ++m) {
+        defect = hypot(defect, dots[comp.first_mode + m]);
+    }
+    if (!isfinite(load_norm) || !isfinite(defect) || defect > 1e-6 * load_norm + 1e-22) {
+        atomicMax(bad_component, comp.comp_id);
+    }
 }
 
 __global__ void permute_vec_and_zero_pins_kernel(
@@ -583,7 +668,15 @@ bool elasto_rbm_build(Context &ctx) {
         return s;
     };
 
-    std::vector<std::vector<double>> all_modes;
+    std::vector<std::vector<uint32_t>> component_dofs(n_comp);
+    for (uint32_t d = 0; d < ws->n_dof; ++d) {
+        if (dof_comp[d] >= 0) component_dofs[dof_comp[d]].push_back(d);
+    }
+    auto &rbm = ws->rbm;
+    std::vector<double> packed;
+    std::vector<uint32_t> indices;
+    std::vector<RbmTile> tiles;
+    std::vector<RbmComponentBasis> components;
     const int cand_3d[6] = {0, 1, 2, 3, 4, 5};
     const int cand_2d[3] = {0, 1, 5};
     const int *cands = ws->plane_stress_2d ? cand_2d : cand_3d;
@@ -593,14 +686,13 @@ bool elasto_rbm_build(Context &ctx) {
         double center[3] = {0.0, 0.0, 0.0};
         double bmin[3] = {1e300, 1e300, 1e300};
         double bmax[3] = {-1e300, -1e300, -1e300};
-        uint64_t cnt = 0;
-        for (uint32_t d = 0; d < ws->n_dof; ++d) {
-            if (dof_comp[d] != comp) continue;
+        const auto &indices_s = component_dofs[comp];
+        const size_t cnt = indices_s.size();
+        for (const uint32_t d : indices_s) {
             center[0] += dof_px[d]; center[1] += dof_py[d]; center[2] += dof_pz[d];
             bmin[0] = std::min(bmin[0], dof_px[d]); bmax[0] = std::max(bmax[0], dof_px[d]);
             bmin[1] = std::min(bmin[1], dof_py[d]); bmax[1] = std::max(bmax[1], dof_py[d]);
             bmin[2] = std::min(bmin[2], dof_pz[d]); bmax[2] = std::max(bmax[2], dof_pz[d]);
-            cnt++;
         }
         if (cnt == 0) continue;
         center[0] /= static_cast<double>(cnt);
@@ -641,11 +733,12 @@ bool elasto_rbm_build(Context &ctx) {
         double eigs[6]{}, evecs[6][6]{};
         symmetric_eigen_6x6(g_mat, n_cands, eigs, evecs);
 
+        std::vector<std::vector<double>> modes;
         for (int k = 0; k < n_cands; ++k) {
             if (std::fabs(eigs[k]) <= zero_eig_tol) {
-                std::vector<double> mode(ws->n_dof, 0.0);
-                for (uint32_t d = 0; d < ws->n_dof; ++d) {
-                    if (dof_comp[d] != comp) continue;
+                std::vector<double> mode(cnt);
+                for (size_t j = 0; j < cnt; ++j) {
+                    const uint32_t d = indices_s[j];
                     const double pos[3] = {dof_px[d], dof_py[d], dof_pz[d]};
                     double val = 0.0;
                     for (int a = 0; a < n_cands; ++a) {
@@ -654,94 +747,199 @@ bool elasto_rbm_build(Context &ctx) {
                             val += w * eval_rbm_candidate(cands[a], ws->h_dof_axis[d], pos, center, span);
                         }
                     }
-                    mode[d] = val;
+                    mode[j] = val;
                 }
                 /* Orthonormalize against already discovered modes */
-                for (const auto &prev : all_modes) {
+                for (const auto &prev : modes) {
                     const double dp = dot_vec(mode, prev);
-                    for (uint32_t d = 0; d < ws->n_dof; ++d) mode[d] -= dp * prev[d];
+                    for (size_t j = 0; j < cnt; ++j) mode[j] -= dp * prev[j];
                 }
                 const double nrm = std::sqrt(dot_vec(mode, mode));
                 if (nrm > 1.0e-12) {
                     const double inv = 1.0 / nrm;
                     for (double &x : mode) x *= inv;
-                    all_modes.push_back(std::move(mode));
+                    modes.push_back(std::move(mode));
                 }
+            }
+        }
+        if (modes.empty()) continue;
+        const uint32_t nc = static_cast<uint32_t>(cnt);
+        const uint32_t nm = static_cast<uint32_t>(modes.size());
+        const uint32_t c = static_cast<uint32_t>(components.size());
+        double modulus = 0.0;
+        for (uint32_t d : indices_s) {
+            const uint8_t axis = ws->h_dof_axis[d];
+            const auto &faces = axis == 0 ? ws->h_faces_x : (axis == 1 ? ws->h_faces_y : ws->h_faces_z);
+            const auto &face = faces[ws->h_dof_face_idx[d]];
+            for (int cell : {face.c_minus, face.c_plus}) if (cell >= 0) {
+                const auto &mat = ws->h_materials[ws->h_material_id_mask[cell]];
+                for (int j = 0; j < 6; ++j) modulus = std::max(modulus, mat.c_voigt[j][j]);
+            }
+        }
+        const double stiffness_scale = std::max(modulus * ws->vc / (h_min*h_min), 1e-300);
+        components.push_back({comp, static_cast<uint32_t>(indices.size()), nc,
+                              rbm.total_modes, nm, static_cast<uint64_t>(packed.size()), stiffness_scale});
+        rbm.total_modes += nm;
+        indices.insert(indices.end(), indices_s.begin(), indices_s.end());
+        for (size_t j = 0; j < cnt; j += kRbmThreads) {
+            tiles.push_back({c, static_cast<uint32_t>(j)});
+        }
+        for (const auto &mode : modes) packed.insert(packed.end(), mode.begin(), mode.end());
+
+        // Pivot each local basis in place after saving its orthonormal columns.
+        for (size_t k = 0; k < modes.size(); ++k) {
+            const auto &q = modes[k];
+            const size_t pivot = std::max_element(q.begin(), q.end(), [](double x, double y) {
+                return std::abs(x) < std::abs(y);
+            }) - q.begin();
+            rbm.pinned_dofs.push_back(static_cast<int32_t>(indices_s[pivot]));
+            for (size_t m = k + 1; m < modes.size(); ++m) {
+                const double factor = modes[m][pivot] / q[pivot];
+                for (size_t j = 0; j < cnt; ++j) modes[m][j] -= factor * q[j];
             }
         }
     }
 
-    auto &rbm = ws->rbm;
-    rbm.total_modes = static_cast<uint32_t>(all_modes.size());
-    rbm.pinned_dofs.clear();
-    rbm.has_any = (rbm.total_modes > 0u);
+    rbm.has_any = !components.empty();
     if (!rbm.has_any) return true;
-
-    /* Greedy max-pivot 3-2-1 isostatic pin discovery */
-    std::vector<std::vector<double>> rem = all_modes;
-    for (size_t k = 0; k < rem.size(); ++k) {
-        int32_t best_d = -1;
-        double best_abs = 0.0;
-        for (uint32_t d = 0; d < ws->n_dof; ++d) {
-            const double av = std::fabs(rem[k][d]);
-            if (av > best_abs) { best_abs = av; best_d = static_cast<int32_t>(d); }
-        }
-        if (best_d >= 0 && best_abs > 1.0e-14) {
-            rbm.pinned_dofs.push_back(best_d);
-            const double piv = rem[k][best_d];
-            for (size_t j = k + 1; j < rem.size(); ++j) {
-                const double fac = rem[j][best_d] / piv;
-                if (fac != 0.0) {
-                    for (uint32_t d = 0; d < ws->n_dof; ++d) rem[j][d] -= fac * rem[k][d];
-                }
-            }
-        }
+    rbm.n_tiles = static_cast<uint32_t>(tiles.size());
+    rbm.n_components = static_cast<uint32_t>(components.size());
+    auto alloc = [&](auto **ptr, size_t bytes) {
+        const auto err = context_gpu_workspace_cuda_malloc(ctx, reinterpret_cast<void **>(ptr), bytes);
+        if (err != cudaSuccess) set_cudss_cuda_error(ctx, "rbm.allocate", err);
+        return err == cudaSuccess;
+    };
+    auto upload = [&](auto **ptr, const auto &host) {
+        const size_t bytes = host.size() * sizeof(host[0]);
+        if (!alloc(ptr, bytes)) return false;
+        const auto err = fullmag_fdm_receipt_cuda_memcpy(ctx, *ptr, host.data(), bytes, cudaMemcpyHostToDevice);
+        if (err != cudaSuccess) set_cudss_cuda_error(ctx, "rbm.upload", err);
+        return err == cudaSuccess;
+    };
+    if (ws->include_rotation) {
+        const size_t small_bytes = components.size() * 36 * sizeof(double);
+        if (!alloc(&rbm.d_mode, size_t(ws->n_dof) * sizeof(double)) ||
+            !alloc(&rbm.d_action, size_t(ws->n_dof) * sizeof(double)) ||
+            !alloc(&rbm.d_gram, small_bytes) || !alloc(&rbm.d_null_projector, small_bytes) ||
+            !alloc(&rbm.d_stiff_inverse, small_bytes) || !alloc(&rbm.d_negative_curvature, sizeof(int))) return false;
+        const auto err = cudaMemset(rbm.d_mode, 0, size_t(ws->n_dof) * sizeof(double));
+        if (err != cudaSuccess) { set_cudss_cuda_error(ctx, "rbm.mode", err); return false; }
     }
-
-    /* Pack orthonormal basis on device: [mode * n_dof + d] */
-    std::vector<double> packed(static_cast<size_t>(rbm.total_modes) * ws->n_dof);
-    for (uint32_t m = 0; m < rbm.total_modes; ++m) {
-        std::memcpy(packed.data() + static_cast<size_t>(m) * ws->n_dof,
-                    all_modes[m].data(), ws->n_dof * sizeof(double));
-    }
-    cudaError_t err = context_gpu_workspace_cuda_malloc(
-        ctx, reinterpret_cast<void **>(&rbm.d_basis), packed.size() * sizeof(double));
-    if (err != cudaSuccess) { set_cudss_cuda_error(ctx, "rbm.basis", err); return false; }
-    err = fullmag_fdm_receipt_cuda_memcpy(
-        ctx, rbm.d_basis, packed.data(), packed.size() * sizeof(double), cudaMemcpyHostToDevice);
-    if (err != cudaSuccess) { set_cudss_cuda_error(ctx, "rbm.basis.h2d", err); return false; }
-
-    err = context_gpu_workspace_cuda_malloc(
-        ctx, reinterpret_cast<void **>(&rbm.d_dots), rbm.total_modes * sizeof(double));
-    if (err != cudaSuccess) { set_cudss_cuda_error(ctx, "rbm.dots", err); return false; }
-    cudaMemset(rbm.d_dots, 0, rbm.total_modes * sizeof(double));
-    return true;
+    return upload(&rbm.d_components, components) && upload(&rbm.d_tiles, tiles) &&
+           upload(&rbm.d_dofs, indices) && upload(&rbm.d_basis, packed) &&
+           alloc(&rbm.d_dots, (size_t(rbm.total_modes) + components.size()) * sizeof(double)) &&
+           alloc(&rbm.d_bad_component, sizeof(int));
 }
 
 void elasto_rbm_free(Context &ctx) {
-    auto *ws = ctx.elasto_ws;
-    if (ws == nullptr) return;
-    if (ws->rbm.d_basis != nullptr) { (void)context_gpu_workspace_cuda_free(ctx, ws->rbm.d_basis); ws->rbm.d_basis = nullptr; }
-    if (ws->rbm.d_dots != nullptr) { (void)context_gpu_workspace_cuda_free(ctx, ws->rbm.d_dots); ws->rbm.d_dots = nullptr; }
-    ws->rbm.pinned_dofs.clear();
-    ws->rbm.total_modes = 0u;
-    ws->rbm.has_any = false;
+    if (!ctx.elasto_ws) return;
+    auto &r = ctx.elasto_ws->rbm;
+    auto release = [&](auto *ptr) {
+        if (ptr) (void)context_gpu_workspace_cuda_free(ctx, ptr);
+    };
+    release(r.d_components);
+    release(r.d_tiles);
+    release(r.d_dofs);
+    release(r.d_basis);
+    release(r.d_dots);
+    release(r.d_bad_component);
+    release(r.d_mode); release(r.d_action); release(r.d_gram); release(r.d_null_projector);
+    release(r.d_stiff_inverse); release(r.d_negative_curvature);
+    r = DeviceRbmNullspace{};
+}
+
+static bool rbm_dots(Context &ctx, const double *vec, bool include_norm, cudaStream_t stream) {
+    auto &r = ctx.elasto_ws->rbm;
+    const size_t count = size_t(r.total_modes) + (include_norm ? r.n_components : 0u);
+    auto err = cudaMemsetAsync(r.d_dots, 0, count * sizeof(double), stream);
+    if (err == cudaSuccess) {
+        rbm_dots_kernel<<<r.n_tiles, kRbmThreads, 0, stream>>>(r.d_components, r.d_tiles,
+            r.d_dofs, r.d_basis, vec, r.total_modes, include_norm, r.d_dots);
+        err = cudaGetLastError();
+    }
+    if (err != cudaSuccess) set_cudss_cuda_error(ctx, "rbm.dots", err);
+    return err == cudaSuccess;
+}
+
+bool elasto_rbm_update_curvature(Context &ctx, cudaStream_t stream) {
+    auto &r = ctx.elasto_ws->rbm;
+    if (!r.d_gram) return true;
+    const auto blocks = (r.n_components + 127) / 128;
+    auto err = cudaMemsetAsync(r.d_negative_curvature, 0xff, sizeof(int), stream);
+    if (err != cudaSuccess) { set_cudss_cuda_error(ctx, "rbm.curvature", err); return false; }
+    for (uint32_t k = 0; k < 6; ++k) {
+        rbm_column_kernel<<<r.n_tiles,kRbmThreads,0,stream>>>(r.d_components, r.d_tiles,
+            r.d_dofs, r.d_basis, k, r.d_mode);
+        if (!elasto_apply_stiffness_matvec(ctx, r.d_mode, r.d_action, stream) ||
+            !rbm_dots(ctx, r.d_action, false, stream)) return false;
+        rbm_gram_column_kernel<<<blocks,128,0,stream>>>(r.d_components, r.n_components, r.d_dots, k, r.d_gram);
+    }
+    rbm_classify_curvature_kernel<<<blocks,128,0,stream>>>(r.d_components, r.n_components, r.d_gram,
+        r.d_null_projector, r.d_stiff_inverse, r.d_negative_curvature);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) set_cudss_cuda_error(ctx, "rbm.classify", err);
+    return err == cudaSuccess;
+}
+
+static void rbm_transform(const DeviceRbmNullspace &r, const double *matrix, cudaStream_t stream) {
+    if (matrix) rbm_transform_coefficients<<<(r.n_components+127)/128,128,0,stream>>>(
+        r.d_components, r.n_components, matrix, r.d_dots);
 }
 
 bool elasto_rbm_project_dof_vector(Context &ctx, double *d_vec, cudaStream_t stream) {
-    auto *ws = ctx.elasto_ws;
-    if (ws == nullptr || !ws->rbm.has_any || ws->rbm.total_modes == 0u || ws->n_dof == 0u) return true;
-    const uint32_t threads = 256u;
-    const uint32_t blocks_x = (ws->n_dof + threads - 1u) / threads;
-    cudaMemsetAsync(ws->rbm.d_dots, 0, ws->rbm.total_modes * sizeof(double), stream);
-    const dim3 grd(blocks_x, ws->rbm.total_modes, 1u);
-    rbm_dots_kernel<<<grd, threads, 0, stream>>>(
-        ws->rbm.d_basis, d_vec, ws->n_dof, ws->rbm.total_modes, ws->rbm.d_dots);
-    rbm_subtract_kernel<<<blocks_x, threads, 0, stream>>>(
-        ws->rbm.d_basis, ws->rbm.d_dots, ws->n_dof, ws->rbm.total_modes, d_vec);
-    const cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) { set_cudss_cuda_error(ctx, "rbm_project", err); return false; }
-    return true;
+    if (!ctx.elasto_ws || !ctx.elasto_ws->rbm.has_any) return true;
+    auto &r = ctx.elasto_ws->rbm;
+    if (!rbm_dots(ctx, d_vec, false, stream)) return false;
+    rbm_transform(r, r.d_null_projector, stream);
+    rbm_subtract_kernel<<<r.n_tiles, kRbmThreads, 0, stream>>>(r.d_components, r.d_tiles,
+        r.d_dofs, r.d_basis, r.d_dots, -1.0, d_vec);
+    const auto err = cudaGetLastError();
+    if (err != cudaSuccess) set_cudss_cuda_error(ctx, "rbm.project", err);
+    return err == cudaSuccess;
+}
+
+bool elasto_rbm_finish_preconditioner(Context &ctx, const double *rhs, double *x, cudaStream_t stream) {
+    if (!elasto_rbm_project_dof_vector(ctx, x, stream)) return false;
+    auto &r = ctx.elasto_ws->rbm;
+    if (!r.d_stiff_inverse) return true;
+    if (!rbm_dots(ctx, rhs, false, stream)) return false;
+    rbm_transform(r, r.d_stiff_inverse, stream);
+    rbm_subtract_kernel<<<r.n_tiles,kRbmThreads,0,stream>>>(r.d_components, r.d_tiles,
+        r.d_dofs, r.d_basis, r.d_dots, 1.0, x);
+    const auto err = cudaGetLastError();
+    if (err != cudaSuccess) set_cudss_cuda_error(ctx, "rbm.coarse_inverse", err);
+    return err == cudaSuccess;
+}
+
+bool elasto_rbm_check_load(Context &ctx, const double *rhs, cudaStream_t stream) {
+    if (!ctx.elasto_ws || !ctx.elasto_ws->rbm.has_any) return true;
+    auto &r = ctx.elasto_ws->rbm;
+    if (!rbm_dots(ctx, rhs, true, stream)) return false;
+    rbm_transform(r, r.d_null_projector, stream);
+    constexpr int sentinel = -1;
+    auto err = cudaMemsetAsync(r.d_bad_component, 0xff, sizeof(int), stream);
+    if (err == cudaSuccess) {
+        rbm_check_load_kernel<<<(r.n_components + 255) / 256, 256, 0, stream>>>(
+            r.d_components, r.n_components, r.total_modes, r.d_dots, r.d_bad_component);
+        err = cudaGetLastError();
+    }
+    int bad = sentinel, negative = sentinel;
+    if (err == cudaSuccess && r.d_negative_curvature) err = fullmag_fdm_receipt_cuda_memcpy_async(
+        ctx, &negative, r.d_negative_curvature, sizeof(int), cudaMemcpyDeviceToHost, stream);
+    if (err == cudaSuccess) err = fullmag_fdm_receipt_cuda_memcpy_async(
+        ctx, &bad, r.d_bad_component, sizeof(int), cudaMemcpyDeviceToHost, stream);
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) { set_cudss_cuda_error(ctx, "rbm.check_load", err); return false; }
+    fullmag_fdm_record_control_scalar_d2h(ctx, (r.d_negative_curvature ? 2 : 1) * sizeof(int));
+    fullmag_fdm_record_control_scalar_host_sync(ctx);
+    if (negative != sentinel) {
+        ctx.last_error = "quasistatic rotational instability on component " + std::to_string(negative);
+        return false;
+    }
+    if (bad == sentinel) return true;
+    ctx.last_error = "quasistatic_fredholm_compatibility_failed: unbalanced force/torque on component " +
+                     std::to_string(bad);
+    return false;
 }
 
 /* Device helper buffer for pinned flags (stored alongside d_res_scratch or small alloc) */
@@ -1063,9 +1261,6 @@ bool elasto_cudss_solve(
     /* 1. Assemble exact quasistatic RHS b(m, t) */
     if (!elasto_assemble_quasistatic_rhs(ctx, d_m_mech, time_s, cs.d_rhs, stream)) return false;
 
-    /* 2. Project RHS orthogonal to multi-component RBM nullspace */
-    if (!elasto_rbm_project_dof_vector(ctx, cs.d_rhs, stream)) return false;
-
     const uint32_t threads = 256u;
     const uint32_t blocks = (cs.n_dof + threads - 1u) / threads;
     const int32_t *d_pinned_flags = cs.d_inv_perm + cs.n_dof;
@@ -1083,7 +1278,7 @@ bool elasto_cudss_solve(
         if (!run_cudss_phase_solve_ordered(lbl)) return false;
         unpermute_vec_kernel<<<blocks, threads, 0, stream>>>(
             cs.d_x_perm, cs.d_inv_perm, cs.n_dof, out_vec);
-        return elasto_rbm_project_dof_vector(ctx, out_vec, stream);
+        return elasto_rbm_finish_preconditioner(ctx, in_vec, out_vec, stream);
     };
 
     /* Direct cached cuDSS solve for initial solution x0 */
@@ -1092,7 +1287,7 @@ bool elasto_cudss_solve(
     /* 4. Check exact relative residual ||K_h x0 - b|| / ||b|| (using exact full K_h incl. delta_c_anis & K_rot(m)!) */
     if (!elasto_apply_stiffness_matvec(ctx, cs.d_sol, d_ap, stream)) return false;
     cudss_residual_vec_kernel<<<blocks, threads, 0, stream>>>(cs.d_rhs, d_ap, cs.n_dof, d_r);
-    if (!elasto_rbm_project_dof_vector(ctx, d_r, stream)) return false;
+
     cudaMemsetAsync(d_red, 0, 4u * sizeof(double), stream);
     cudss_dot_kernel<<<blocks, threads, 0, stream>>>(d_r, d_r, cs.n_dof, &d_red[0]);
     cudss_dot_kernel<<<blocks, threads, 0, stream>>>(cs.d_rhs, cs.d_rhs, cs.n_dof, &d_red[1]);
@@ -1105,14 +1300,18 @@ bool elasto_cudss_solve(
     fullmag_fdm_record_control_scalar_d2h(ctx, 2u * sizeof(double));
     fullmag_fdm_record_control_scalar_host_sync(ctx);
 
-    const double rhs_norm = std::sqrt(std::max(init_norms[1], 0.0));
-    double res_norm = std::sqrt(std::max(init_norms[0], 0.0));
-    double rel_res = (rhs_norm > 1.0e-300) ? (res_norm / rhs_norm) : 0.0;
-    const double rtol = std::max(ws->elastic_rtol, 1.0e-12);
+    const double rhs_norm = std::sqrt(init_norms[1]);
+    const double res_norm = std::sqrt(init_norms[0]);
+    double rel_res = rhs_norm > 0.0 ? res_norm / rhs_norm : res_norm;
+    if (!std::isfinite(rhs_norm) || !std::isfinite(rel_res)) {
+        ctx.last_error = "fdm_gpu_cuda.elastic_cudss: non-finite equilibrium residual";
+        return false;
+    }
+    const double rtol = ws->elastic_rtol;
 
     /* 5. If exact K_h differs from SPD Cholesky factor (e.g. off-block delta_c_anis or Melcher K_rot(m)),
      *    converge strictly via Preconditioned Conjugate Gradient (PCG) using cuDSS as M^-1! */
-    if (rhs_norm > 1.0e-300 && rel_res > rtol) {
+    if (rhs_norm > 0.0 && rel_res > rtol) {
         if (!apply_cudss_precond(d_r, d_z, "pcg_z0")) return false;
         fullmag_fdm_receipt_cuda_memcpy_async(
             ctx, d_p, d_z, cs.n_dof * sizeof(double), cudaMemcpyDeviceToDevice, stream);
@@ -1179,7 +1378,7 @@ bool elasto_cudss_solve(
         /* Final true residual check against exact K_h (fail closed if unconverged!) */
         if (!elasto_apply_stiffness_matvec(ctx, cs.d_sol, d_ap, stream)) return false;
         cudss_residual_vec_kernel<<<blocks, threads, 0, stream>>>(cs.d_rhs, d_ap, cs.n_dof, d_r);
-        if (!elasto_rbm_project_dof_vector(ctx, d_r, stream)) return false;
+
         cudaMemsetAsync(&d_red[0], 0, sizeof(double), stream);
         cudss_dot_kernel<<<blocks, threads, 0, stream>>>(d_r, d_r, cs.n_dof, &d_red[0]);
         double r2_fin = 0.0;
@@ -1189,8 +1388,8 @@ bool elasto_cudss_solve(
         if (stream != nullptr) cudaStreamSynchronize(stream); else cudaDeviceSynchronize();
         fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(double));
         fullmag_fdm_record_control_scalar_host_sync(ctx);
-        rel_res = std::sqrt(std::max(r2_fin, 0.0)) / rhs_norm;
-        if (rel_res > std::max(rtol * 100.0, 1.0e-7)) {
+        rel_res = std::sqrt(r2_fin) / rhs_norm;
+        if (!std::isfinite(rel_res) || rel_res > rtol) {
             ctx.last_error = "fdm_gpu_cuda.elastic_cudss: PCG refinement failed to converge (rel_res=" +
                              std::to_string(rel_res) + ", rtol=" + std::to_string(rtol) + ")";
             return false;

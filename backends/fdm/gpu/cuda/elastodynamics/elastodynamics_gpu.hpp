@@ -372,16 +372,27 @@ struct DeviceAcousticDrives {
 
 /* ── Multi-component RBM nullspace metadata (up to 6 basis modes per free component) ── */
 struct RbmComponentBasis {
-    int32_t comp_id = 0;
-    uint32_t n_modes = 0; /* 0..6 orthonormal basis vectors */
-    /* Orthonormal basis vectors stored on device as [mode * n_dof + dof] */
+    int32_t comp_id;
+    uint32_t first_dof, n_dofs, first_mode, n_modes;
+    uint64_t basis_offset;
+    double stiffness_scale;
+};
+
+struct RbmTile {
+    uint32_t component, first_local_dof;
 };
 
 struct DeviceRbmNullspace {
-    uint32_t total_modes = 0;
-    double *d_basis = nullptr;      /* total_modes * n_dof (orthonormalized on active free DOFs) */
-    double *d_dots = nullptr;       /* total_modes scratch */
-    std::vector<int32_t> pinned_dofs; /* 3-2-1 pinned DOFs for direct SPD factorization */
+    uint32_t total_modes = 0, n_tiles = 0, n_components = 0;
+    RbmComponentBasis *d_components = nullptr;
+    RbmTile *d_tiles = nullptr;
+    uint32_t *d_dofs = nullptr;
+    double *d_basis = nullptr;  /* packed component-local columns */
+    double *d_dots = nullptr;   /* mode dot products followed by component load norms */
+    int *d_bad_component = nullptr, *d_negative_curvature = nullptr;
+    double *d_mode = nullptr, *d_action = nullptr;
+    double *d_gram = nullptr, *d_null_projector = nullptr, *d_stiff_inverse = nullptr;
+    std::vector<int32_t> pinned_dofs;
     bool has_any = false;
 };
 
@@ -1091,6 +1102,9 @@ bool elasto_add_fdt_langevin_half_kick(
 
 /* 7. elastic_cudss_solver.cu */
 bool elasto_rbm_build(Context &ctx);
+bool elasto_rbm_update_curvature(Context &ctx, cudaStream_t stream);
+bool elasto_rbm_check_load(Context &ctx, const double *d_rhs, cudaStream_t stream);
+bool elasto_rbm_finish_preconditioner(Context &ctx, const double *d_rhs, double *d_x, cudaStream_t stream);
 void elasto_rbm_free(Context &ctx);
 bool elasto_rbm_project_dof_vector(
     Context &ctx,

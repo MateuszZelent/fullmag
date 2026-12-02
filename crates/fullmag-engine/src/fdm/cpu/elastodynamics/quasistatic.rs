@@ -51,6 +51,20 @@ fn norm3(ax: &[f64], ay: &[f64], az: &[f64]) -> f64 {
     dot3(ax, ay, az, ax, ay, az).sqrt()
 }
 
+fn free_face_component(grid: &StaggeredVirieuxGrid, info: &super::staggered_grid::FaceDofInfo) -> usize {
+    if !info.active || info.is_dirichlet {
+        return usize::MAX;
+    }
+    if info.c_minus != usize::MAX && grid.cell_component[info.c_minus] != usize::MAX {
+        grid.cell_component[info.c_minus]
+    } else if info.c_plus != usize::MAX {
+        grid.cell_component[info.c_plus]
+    } else {
+        usize::MAX
+    }
+
+}
+
 /// Exact Jacobi eigensolver for a small `n x n` (`n <= 6`) symmetric matrix.
 /// Returns `(eigenvalues, eigenvectors_as_columns)` where `vecs[row][col]`.
 fn symmetric_eigen_small(mut a: [[f64; 6]; 6], n: usize) -> ([f64; 6], [[f64; 6]; 6]) {
@@ -146,22 +160,10 @@ pub fn build_rbm_nullspace_src(
     let h_min = grid.cell_m[0].min(grid.cell_m[1]).min(grid.cell_m[2]).max(1.0e-30);
     let k_scale = c_max * grid.vc / (h_min * h_min);
     let zero_eig_tol = 1.0e-9 * k_scale;
-    let neg_eig_tol = -1.0e-7 * k_scale;
+    let neg_eig_tol = -zero_eig_tol;
 
     // Map each face to its connected component (usize::MAX if air or Dirichlet).
-    let face_comp = |info: &super::staggered_grid::FaceDofInfo| -> usize {
-        if !info.active || info.is_dirichlet {
-            return usize::MAX;
-        }
-        if info.c_minus != usize::MAX && grid.cell_component[info.c_minus] != usize::MAX {
-            grid.cell_component[info.c_minus]
-        } else if info.c_plus != usize::MAX {
-            grid.cell_component[info.c_plus]
-        } else {
-            usize::MAX
-        }
-    };
-
+    let face_comp = |info: &super::staggered_grid::FaceDofInfo| free_face_component(grid, info);
     let fx_comp: Vec<usize> = grid.faces_x.iter().map(face_comp).collect();
     let fy_comp: Vec<usize> = grid.faces_y.iter().map(face_comp).collect();
     let fz_comp: Vec<usize> = grid.faces_z.iter().map(face_comp).collect();
@@ -607,8 +609,11 @@ pub fn solve_quasistatic_equilibrium_src(
         &mut bz,
     )?;
 
-    let rhs_norm = norm3(&bx, &by, &bz);
-    if rhs_norm <= 1.0e-300 {
+    let rhs_norm = bx.iter().chain(&by).chain(&bz).fold(0.0_f64, |norm, &value| norm.hypot(value));
+    if !rhs_norm.is_finite() {
+        return Err(EngineError::new("non-finite quasistatic equilibrium load"));
+    }
+    if rhs_norm == 0.0 {
         ux.copy_from_slice(&u_lift_x);
         uy.copy_from_slice(&u_lift_y);
         uz.copy_from_slice(&u_lift_z);
@@ -623,14 +628,24 @@ pub fn solve_quasistatic_equilibrium_src(
     }
 
     // 4. Fredholm compatibility check: `|q_k^T b| <= tol * ||b||` for every RBM mode on every free component!
-    let fredholm_tol = 1.0e-6 * rhs_norm + 1.0e-22;
+    let mut component_norms = vec![0.0_f64; grid.n_components];
+    for (faces, load) in [(&grid.faces_x, &bx), (&grid.faces_y, &by), (&grid.faces_z, &bz)] {
+        for (face, &force) in faces.iter().zip(load) {
+            let component = free_face_component(grid, face);
+            if component != usize::MAX {
+                component_norms[component] = component_norms[component].hypot(force);
+            }
+        }
+    }
     for (idx, mode) in rbm_modes.iter().enumerate() {
+        let local_norm = component_norms[mode.component_id];
+        let fredholm_tol = 1.0e-6 * local_norm + 1.0e-22;
         let proj = dot3(&mode.ux, &mode.uy, &mode.uz, &bx, &by, &bz);
-        if proj.abs() > fredholm_tol {
+        if !local_norm.is_finite() || !proj.is_finite() || proj.abs() > fredholm_tol {
             return Err(EngineError::new(format!(
                 "quasistatic Fredholm compatibility violation on component {} (RBM mode {}): \
                  |q^T f| = {:.3e} > {:.3e} (||f|| = {:.3e}); add mechanical constraints or switch to elastodynamics",
-                mode.component_id, idx, proj.abs(), fredholm_tol, rhs_norm
+                mode.component_id, idx, proj.abs(), fredholm_tol, local_norm
             )));
         }
     }
@@ -882,7 +897,7 @@ pub fn solve_quasistatic_equilibrium_src(
     let true_abs = norm3(&true_rx, &true_ry, &true_rz);
     let true_rel = true_abs / rhs_norm;
 
-    if !true_rel.is_finite() || true_rel > (target_rtol * 1.0e3).max(1.0e-7) {
+    if !true_rel.is_finite() || true_rel > target_rtol {
         return Err(EngineError::new(format!(
             "quasistatic PCG failed to converge: true_rel_res={true_rel:.3e} > target {target_rtol:.3e} \
              after {iters} iterations (rbm_dim={})",

@@ -237,6 +237,13 @@ Each unconstrained connected component $s$ contributes up to $6$ rigid-body mode
 ($d_{\text{null}} = \sum_s d_{\text{null}}^{(s)} \le 6 N_{\text{free\_comp}}$, reduced from $6$ to $4$
 when $\mathbf{K}_{\text{rot,2}}(\mathbf{m}_0) \succ 0$ stiffens transverse rotations on an easy axis).
 Symmetric $\boldsymbol{\sigma}^{\text{mel}}$ is automatically self-equilibrated on every component $s$.
+For a prescribed displacement $u_D$, test the assembled load $b=f-K_{\rm stat}u_D$
+on the free degrees of freedom of each component before choosing its rigid-body gauge.
+Equal and opposite forces on two disconnected bodies still violate static equilibrium.
+After restoring the gauge, certify $r=b-K_{\rm stat}u_{\rm free}$ on every physically
+free degree of freedom, including degrees pinned solely for factorization.
+For a zero right-hand side report the absolute residual. For nonzero load report
+$\|r\|_2/\|b\|_2$, including solves that reuse an unchanged factorization.
 When `include_lattice_rotation = true`, admissibility of unconstrained rotations on component $s$
 requires **both** zero net magnetic torque
 $\boldsymbol{\tau}_{\text{mag}}^{(s)} := \int_{\Omega_{\text{FM}}\cap\Omega_{\text{mech}}^{(s)}} \mu_0 M_s (\mathbf{H}_{\text{ani}} \times \mathbf{m})\,dV = \mathbf{0}$
