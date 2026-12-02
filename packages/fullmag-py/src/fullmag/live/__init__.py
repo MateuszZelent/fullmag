@@ -127,7 +127,7 @@ def connect(
     )
     state._live_session = session
     resolved_backend = backend or (state._backend if state._backend in {"fdm", "fem"} else "fdm")
-    resolved_device = device or (state._device if state._device in {"auto", "cpu", "gpu"} else None)
+    resolved_device = device or (state._device if state._device in {"cpu", "gpu"} else None)
     if resolved_device is None and (gpu is not None or gpu_allocation == "session_reserved"):
         resolved_device = "gpu"
     resolved_precision = precision or (

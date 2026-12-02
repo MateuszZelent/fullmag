@@ -50287,6 +50287,7 @@ fn openapi_status_schema_remains_thin_and_owned() {
         "energies".to_string(),
         "metrics".to_string(),
         "solver_energy_current_available".to_string(),
+        "gpu_reservation".to_string(),
     ]);
     assert_eq!(
         status_props, expected,

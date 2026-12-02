@@ -128,6 +128,7 @@ export function usePlatformGpuInventoryResource({
   pollIntervalMs = 0,
 }: PlatformHealthResourceOptions = {}) {
   const { api, resources } = useKernel();
+  const hasEndpoint = typeof api?.platform?.gpus === "function";
   const load = useCallback(
     ({ signal }: { signal: AbortSignal }) => api.platform.gpus({ signal }),
     [api],
@@ -136,15 +137,16 @@ export function usePlatformGpuInventoryResource({
     () => resources.invalidate(PLATFORM_GPUS_PATH, Date.now()),
     [resources],
   );
+  const effectiveEnabled = enabled && hasEndpoint;
   const resource = useResource<PlatformGpuInventoryResource>({
-    enabled,
+    enabled: effectiveEnabled,
     load,
     minRefetchIntervalMs: 2_000,
     notifyOnError: false,
     resolveRevision: platformGpuInventoryRevision,
     resourceKey: PLATFORM_GPUS_PATH,
   });
-  useBoundedResourcePolling(resource.status, refresh, enabled, pollIntervalMs);
+  useBoundedResourcePolling(resource.status, refresh, effectiveEnabled, pollIntervalMs);
   return resource;
 }
 
@@ -152,6 +154,7 @@ export function useSessionGpuReservationResource({
   enabled = true,
 }: RuntimeExplorerResourceOptions = {}) {
   const { api } = useKernel();
+  const hasEndpoint = typeof api?.sessions?.current?.gpuReservation === "function";
   const { resourceKey, sessionIdentity } = useSessionScopedResourceKey(
     SESSION_GPU_RESERVATION_PATH,
   );
@@ -161,7 +164,7 @@ export function useSessionGpuReservationResource({
     [api],
   );
   return useResource<SessionGpuReservationResource>({
-    enabled: enabled && sessionIdentity !== null,
+    enabled: enabled && sessionIdentity !== null && hasEndpoint,
     load,
     notifyOnError: false,
     resolveRevision: (data) =>

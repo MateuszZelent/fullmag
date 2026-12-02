@@ -168,3 +168,30 @@ def test_normalize_gpu_uuid_validation():
     assert normalize_gpu_uuid(GPU0.upper()) == GPU0
     with pytest.raises(ValueError, match="invalid physical GPU UUID"):
         normalize_gpu_uuid("not-a-uuid")
+
+
+def test_connect_preserves_default_cpu_and_promotes_gpu_when_requested():
+    from live_session_fake import FakeLiveSession
+
+    with fm.ExecutionContext():
+        with FakeLiveSession(session_exists=False) as fake:
+            fm.connect(fake.url, backend="fem", events=False)
+            created = fake.api.find("POST", "/v2/sessions")[0].json()
+            assert created["backend"] == "fem"
+            assert created["device"] == "cpu"
+            assert "gpu_selection" not in created
+            fm.disconnect()
+
+        with FakeLiveSession(session_exists=False) as fake:
+            fm.connect(
+                fake.url,
+                backend="fdm",
+                gpu="auto",
+                gpu_allocation="session_reserved",
+                events=False,
+            )
+            created = fake.api.find("POST", "/v2/sessions")[0].json()
+            assert created["backend"] == "fdm"
+            assert created["device"] == "gpu"
+            assert created["gpu_selection"]["allocation_mode"] == "session_reserved"
+            fm.disconnect()
