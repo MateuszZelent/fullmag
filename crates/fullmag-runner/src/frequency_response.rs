@@ -374,6 +374,15 @@ pub(crate) fn validate_frequency_response_artifact_identity(
     Ok(())
 }
 
+pub(crate) fn requests_displacement_field(outputs: &[fullmag_ir::OutputIR], elastic_only: bool) -> bool {
+    outputs.iter().any(|output| matches!(
+        output,
+        fullmag_ir::OutputIR::FrequencyResponseOutput {
+            observable: fullmag_ir::ResponseObservableIR::UComplex,
+        }
+    )) || (outputs.is_empty() && elastic_only)
+}
+
 pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     outputs: &[fullmag_ir::OutputIR],
@@ -385,12 +394,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
 ) -> Result<ExecutedRun, RunError> {
     crate::validate_fem_frequency_response_mechanics_execution_support(plan)?;
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
-        let write_u_complex = outputs.iter().any(|output| matches!(
-            output,
-            fullmag_ir::OutputIR::FrequencyResponseOutput {
-                observable: fullmag_ir::ResponseObservableIR::UComplex,
-            }
-        )) || (outputs.is_empty() && plan.is_elastic_only());
+        let write_u_complex = requests_displacement_field(outputs, plan.is_elastic_only());
         return crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_frequency_response(
             plan,
             write_u_complex,

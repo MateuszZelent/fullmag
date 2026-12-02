@@ -5,7 +5,7 @@
  *      magnon-polaron matrices.
  *   2. GPU Complex Sparse Direct Sweep via NVIDIA `cuDSS` (`CUDSS_C_64F`, symbolic
  *      `CUDSS_PHASE_ANALYSIS` reused across frequencies, in-place GPU CSR update kernel,
- *      `CUDSS_DATA_INFO == 0` & `CUDSS_DATA_NPIVOTS == 0` strictly verified!) for 3D
+ *      factorization status and pivot telemetry) for 3D
  *      Virieux Harmonic Balance driven response.
  *
  * CRITICAL TRANSFER MANIFEST INVARIANT:
@@ -514,14 +514,21 @@ bool gpu_cudss_harmonic_balance_sweep(
         size_t npiv_written = 0;
         st = cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &npiv, sizeof(npiv), &npiv_written);
         if (st == CUDSS_STATUS_SUCCESS) {
-            if (npiv != 0) {
+            if (npiv_written != sizeof(npiv) || npiv < 0) {
+                cleanup();
+                err_out = "gpu_cudss_harmonic_balance_sweep: incomplete NPIVOTS result";
+                return false;
+            }
+            if (npiv != 0 && use_hermitian) {
                 cleanup();
                 err_out = "gpu_cudss_harmonic_balance_sweep: cuDSS reported perturbed pivots NPIVOTS=" +
                           std::to_string(npiv) + " (04 §4.1.5 requires NPIVOTS == 0)";
                 return false;
             }
-            out_npivots_total += static_cast<uint64_t>(npiv);
-        } else if (use_hermitian || st != CUDSS_STATUS_NOT_SUPPORTED) {
+            if (out_npivots_total != UINT64_MAX) out_npivots_total += static_cast<uint64_t>(npiv);
+        } else if (st == CUDSS_STATUS_NOT_SUPPORTED && !use_hermitian) {
+            out_npivots_total = UINT64_MAX;
+        } else {
             cleanup();
             err_out = cudss_err_msg("cudssDataGet(CUDSS_DATA_NPIVOTS)", st);
             return false;

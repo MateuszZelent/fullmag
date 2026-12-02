@@ -25,7 +25,7 @@
       "solver": "FDM",
       "device": "GPU",
       "status": "implemented",
-      "reason": "Executable congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch eigensolver via CUDA 12.6 cusolverDnXgeev (CUDA_C_64F, ZERO silent CPU fallback) AND 3D Virieux Harmonic Balance driven response via NVIDIA cuDSS (CUDSS_C_64F, CUDSS_DATA_INFO==0, CUDSS_DATA_NPIVOTS==0) with receipt-accounted CUDA transfers (floquet_dispersion_1d.cu & crates/fullmag-runner/src/fdm/spectral.rs); identical fail-closed scope as FDM CPU."
+      "reason": "Executable congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch eigensolver via CUDA 12.6 cusolverDnXgeev (CUDA_C_64F, ZERO silent CPU fallback) AND 3D Virieux Harmonic Balance driven response via NVIDIA cuDSS (CUDSS_C_64F, CUDSS_DATA_INFO==0, explicit pivot measurement status and certified SI residuals) with receipt-accounted CUDA transfers (floquet_dispersion_1d.cu & crates/fullmag-runner/src/fdm/spectral.rs); identical fail-closed scope as FDM CPU."
     }
   ],
   "equations": [

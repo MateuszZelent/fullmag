@@ -4424,7 +4424,9 @@ fn run_planned_problem_with_artifact_context(
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, response.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_frequency_response(response, use_gpu, output_dir)
+            fdm::spectral::execute_fdm_coupled_frequency_response(
+                response, use_gpu, &plan.output_plan.outputs, output_dir,
+            )
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
             let stage_context =
@@ -5119,7 +5121,9 @@ fn run_planned_problem_with_callback_artifact_context(
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, response.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_frequency_response(response, use_gpu, output_dir)
+            fdm::spectral::execute_fdm_coupled_frequency_response(
+                response, use_gpu, &plan.output_plan.outputs, output_dir,
+            )
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
@@ -5950,7 +5954,9 @@ fn run_planned_problem_with_live_preview_artifact_context(
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, response.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_frequency_response(response, use_gpu, output_dir)
+            fdm::spectral::execute_fdm_coupled_frequency_response(
+                response, use_gpu, &plan.output_plan.outputs, output_dir,
+            )
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(

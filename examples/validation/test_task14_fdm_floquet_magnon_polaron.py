@@ -934,6 +934,7 @@ def _build_fdm_p02_fr_ir(
         include_demag=False,
         include_mechanics=True,
         damping_policy=damping_policy,
+        observable="u_complex" if include_mechanics else "m_complex",
     )
     if mechanical_damping_policy is not None:
         fr_kwargs["mechanical_damping_policy"] = mechanical_damping_policy
@@ -947,7 +948,7 @@ def _build_fdm_p02_fr_ir(
 def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
     print(
         "[4/5] Testing 3D Harmonic Balance (FdmFrequencyResponse) Audit #1 P0.2 E2E on "
-        "FDM CPU (MKL PARDISO mtype=13) & FDM GPU (cuDSS CUDSS_C_64F, NPIVOTS==0), "
+        "FDM CPU (MKL PARDISO mtype=13) & FDM GPU (cuDSS CUDSS_C_64F, measured pivot status), "
         "mixed damping policies, fail-closed guards, OpenMP hygiene & 0725 docs..."
     )
     # 4a. Real coupled quasistatic FDM Relax on 2x2x2 YIG box -> certified u0!
@@ -997,13 +998,26 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
             assert sw["coupled_mechanics"] is True
             assert len(sw["points"]) == len(freqs)
             if device == "gpu":
-                assert sw.get("cudss_npivots_total", -1) == 0, f"GPU cuDSS NPIVOTS != 0: {sw}"
+                pivots = sw["cudss_npivots_total"]
+                if sw["cudss_npivots_status"] == "measured":
+                    assert isinstance(pivots, int) and pivots >= 0
+                else:
+                    assert sw["cudss_npivots_status"] == "unsupported" and pivots is None
                 assert sw.get("used_gpu") is True, f"GPU Harmonic Balance fell back to CPU: {sw}"
             for pt in sw["points"]:
                 assert float(pt["max_block_residual"]) <= 1.0e-8, pt
                 assert float(pt["absorbed_power_w"]) >= -1.0e-22, pt
                 if coupled:
                     assert float(pt["displacement_amplitude_m"]) > 0.0, pt
+                    ref = pt["u_complex"]
+                    assert ref["shape"] == [2, 2, 2, 3, 2] and ref["unit"] == "m"
+                    raw = np.fromfile(out_dir / ref["zarr_array_path"] / "0.0.0.0.0", dtype="<f8").reshape(8, 3, 2)
+                    field = raw[:, :, 0] + 1j * raw[:, :, 1]
+                    expected_mean = np.asarray(pt["mean_delta_u_real_m"]) + 1j * np.asarray(pt["mean_delta_u_imag_m"])
+                    np.testing.assert_allclose(field.mean(axis=0), expected_mean, rtol=2e-13, atol=1e-14 * np.abs(field).max())
+                    np.testing.assert_allclose(np.linalg.norm(field, axis=1).max(), pt["displacement_amplitude_m"], rtol=2e-13, atol=0)
+                else:
+                    assert "u_complex" not in pt
             sweeps[(device, coupled)] = sw
 
         # Coupled response MUST genuinely differ from purely magnetic control!

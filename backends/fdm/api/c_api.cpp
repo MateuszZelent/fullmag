@@ -6247,11 +6247,22 @@ int fullmag_fdm_solve_harmonic_balance_3d_v1(
     char *err_buf,
     uint64_t err_cap)
 {
+    return fullmag_fdm_solve_harmonic_balance_3d_fields_v1(desc, out, nullptr, 0, err_buf, err_cap);
+}
+
+int fullmag_fdm_solve_harmonic_balance_3d_fields_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    double *out_u_cell_re_im,
+    uint64_t u_double_count,
+    char *err_buf,
+    uint64_t err_cap)
+{
     if (desc == nullptr || out == nullptr) {
         return FULLMAG_FDM_ERR_INVALID;
     }
     std::string err_str;
-    if (!fullmag::fdm::spectral::solve_harmonic_balance_3d(*desc, *out, err_str)) {
+    if (!fullmag::fdm::spectral::solve_harmonic_balance_3d(*desc, *out, err_str, out_u_cell_re_im, u_double_count)) {
         if (err_buf != nullptr && err_cap > 0u) {
             const size_t n = std::min<size_t>(err_str.size(), static_cast<size_t>(err_cap - 1u));
             std::memcpy(err_buf, err_str.data(), n);

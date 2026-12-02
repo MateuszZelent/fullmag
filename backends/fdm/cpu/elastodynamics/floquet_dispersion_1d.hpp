@@ -8,7 +8,7 @@
  *      - GPU: NVIDIA cuSOLVER cusolverDnXgeev (CUDA_C_64F, NO silent CPU fallback)
  *   2. 3D Virieux Harmonic Balance Driven Frequency-Response Solver
  *      - CPU: oneMKL PARDISO mtype=13 (Fullmag::MklGnuThread)
- *      - GPU: NVIDIA cuDSS CUDSS_C_64F (CUDSS_DATA_NPIVOTS == 0 enforced)
+ *      - GPU: NVIDIA cuDSS CUDSS_C_64F (measured pivots and certified SI residuals)
  */
 
 #include "fullmag_fdm.h"
@@ -33,7 +33,7 @@ bool solve_floquet_1d_ext(
 bool solve_harmonic_balance_3d(
     const fullmag_fdm_harmonic_balance_3d_desc_v1 &desc,
     fullmag_fdm_harmonic_balance_3d_result_v1 &out,
-    std::string &err_out);
+    std::string &err_out, double *out_u_cell_re_im = nullptr, uint64_t u_double_count = 0);
 
 bool run_fdm_spectral_probe(
     const char *case_name,

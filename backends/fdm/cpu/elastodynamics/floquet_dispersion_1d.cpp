@@ -3209,7 +3209,7 @@ bool solve_floquet_1d_ext(
 bool solve_harmonic_balance_3d(
     const fullmag_fdm_harmonic_balance_3d_desc_v1 &desc,
     fullmag_fdm_harmonic_balance_3d_result_v1 &out,
-    std::string &err_out)
+    std::string &err_out, double *out_u_cell_re_im, uint64_t u_double_count)
 {
     err_out.clear();
     if (desc.abi_version != FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1 ||
@@ -3225,7 +3225,7 @@ bool solve_harmonic_balance_3d(
         err_out = "solve_harmonic_balance_3d: null required input pointer";
         return false;
     }
-    if (out.out_m_complex_re_im == nullptr || out.out_q_complex_re_im == nullptr ||
+    if (out.out_m_complex_re_im == nullptr ||
         out.out_mean_delta_u_re_im == nullptr || out.out_disp_amplitude_m == nullptr ||
         out.out_absorbed_power_w == nullptr || out.out_eps_q == nullptr ||
         out.out_eps_u == nullptr || out.out_max_block_residual == nullptr) {
@@ -3240,7 +3240,12 @@ bool solve_harmonic_balance_3d(
     }
     const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
     const uint64_t n_cells = ws.n_cells;
-    if (out.n_cells != static_cast<uint32_t>(n_cells) || out.freq_count != desc.freq_count) {
+    if ((out_u_cell_re_im == nullptr && u_double_count != 0u) ||
+        (out_u_cell_re_im != nullptr && n_cells > u_double_count / (6ull * desc.freq_count))) {
+        err_out = "solve_harmonic_balance_3d: displacement phasor buffer too short";
+        return false;
+    }
+    if (n_cells > UINT32_MAX || out.n_cells != static_cast<uint32_t>(n_cells) || out.freq_count != desc.freq_count) {
         err_out = "solve_harmonic_balance_3d: output dimension mismatch";
         return false;
     }
@@ -4108,17 +4113,19 @@ bool solve_harmonic_balance_3d(
 
         /* Pack full 3D magnetization phasor delta_m = q1*e1 + q2*e2 and q1, q2 */
         double *m_dst = out.out_m_complex_re_im + static_cast<size_t>(fi) * 6u * static_cast<size_t>(n_cells);
-        double *q_dst = out.out_q_complex_re_im + static_cast<size_t>(fi) * 4u * static_cast<size_t>(n_cells);
+        double *q_dst = out.out_q_complex_re_im ? out.out_q_complex_re_im + static_cast<size_t>(fi) * 4u * n_cells : nullptr;
         std::memset(m_dst, 0, 6u * static_cast<size_t>(n_cells) * sizeof(double));
-        std::memset(q_dst, 0, 4u * static_cast<size_t>(n_cells) * sizeof(double));
+        if (q_dst) std::fill_n(q_dst, 4u * n_cells, 0.0);
         for (int f = 0; f < n_fm; ++f) {
             const uint64_t c = cell_of_qpair[static_cast<size_t>(f)];
             const Complex q1 = x_si[static_cast<size_t>(2 * f + 0)];
             const Complex q2 = x_si[static_cast<size_t>(2 * f + 1)];
-            q_dst[4u * c + 0u] = q1.real();
-            q_dst[4u * c + 1u] = q1.imag();
-            q_dst[4u * c + 2u] = q2.real();
-            q_dst[4u * c + 3u] = q2.imag();
+            if (q_dst) {
+                q_dst[4u * c + 0u] = q1.real();
+                q_dst[4u * c + 1u] = q1.imag();
+                q_dst[4u * c + 2u] = q2.real();
+                q_dst[4u * c + 3u] = q2.imag();
+            }
             for (int comp = 0; comp < 3; ++comp) {
                 const Complex dm = q1 * e1_cell[c][comp] + q2 * e2_cell[c][comp];
                 m_dst[6u * c + 2u * static_cast<size_t>(comp) + 0u] = dm.real();
@@ -4126,6 +4133,11 @@ bool solve_harmonic_balance_3d(
             }
         }
 
+        double *u_dst = nullptr;
+        if (out_u_cell_re_im != nullptr) {
+            u_dst = out_u_cell_re_im + 6u * static_cast<size_t>(fi) * n_cells;
+            std::fill_n(u_dst, 6u * n_cells, 0.0);
+        }
         /* Mean & max mechanical displacement amplitude across active mechanical cells */
         Complex mean_u[3]{};
         double max_disp = 0.0;
@@ -4143,7 +4155,15 @@ bool solve_harmonic_balance_3d(
                         const Complex ux = 0.5 * (rd(fx_dof(ix, iy, iz)) + rd(fx_dof(ixp, iy, iz)));
                         const Complex uy = 0.5 * (rd(fy_dof(ix, iy, iz)) + rd(fy_dof(ix, iyp, iz)));
                         const Complex uz = 0.5 * (rd(fz_dof(ix, iy, iz)) + rd(fz_dof(ix, iy, izp)));
-                        mean_u[0] += ux; mean_u[1] += uy; mean_u[2] += uz;
+                        const Complex displacement[3] = {ux, uy, uz};
+                        for (int component = 0; component < 3; ++component) {
+                            mean_u[component] += displacement[component];
+                            if (u_dst != nullptr) {
+                                const size_t j = 6u * c + 2u * component;
+                                u_dst[j] = displacement[component].real();
+                                u_dst[j + 1] = displacement[component].imag();
+                            }
+                        }
                         max_disp = std::max(max_disp, std::sqrt(std::norm(ux) + std::norm(uy) + std::norm(uz)));
                         ++mech_cells;
                     }

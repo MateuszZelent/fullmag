@@ -3449,14 +3449,14 @@ typedef struct fullmag_fdm_harmonic_balance_3d_result_v1 {
     uint32_t freq_count;
     uint32_t n_cells;
     double *out_m_complex_re_im;
-    double *out_q_complex_re_im;
+    double *out_q_complex_re_im; /* optional tangent components */
     double *out_mean_delta_u_re_im;
     double *out_disp_amplitude_m;
     double *out_absorbed_power_w;
     double *out_eps_q;
     double *out_eps_u;
     double *out_max_block_residual;
-    uint64_t out_cudss_npivots_total;
+    uint64_t out_cudss_npivots_total; /* UINT64_MAX when cuDSS cannot report a count, GPU only. */
     uint32_t out_used_gpu;
     uint32_t out_n_q_dof;
     uint32_t out_n_u_dof;
@@ -3472,6 +3472,16 @@ int fullmag_fdm_solve_floquet_1d_ext_v1(
 int fullmag_fdm_solve_harmonic_balance_3d_v1(
     const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
     fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    char *err_buf,
+    uint64_t err_cap);
+
+/* Optional Gamma-point cell-center displacement, [frequency,z,y,x,xyz,re/im] in m.
+ * A null output with zero capacity skips the spatial field. */
+int fullmag_fdm_solve_harmonic_balance_3d_fields_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    double *out_u_cell_re_im,
+    uint64_t u_double_count,
     char *err_buf,
     uint64_t err_cap);
 

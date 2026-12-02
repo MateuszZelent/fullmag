@@ -1500,10 +1500,11 @@ pub(crate) fn execute_fdm_coupled_eigen(
 }
 
 /// Execute coupled FDM 3D Virieux Harmonic Balance `FrequencyResponse` on FDM CPU
-/// (`oneMKL PARDISO mtype=13`) or FDM GPU (complex `cuDSS` `CUDSS_C_64F`, `NPIVOTS == 0`).
+/// (`oneMKL PARDISO mtype=13`) or FDM GPU (complex `cuDSS` `CUDSS_C_64F`) with SI residual certification.
 pub(crate) fn execute_fdm_coupled_frequency_response(
     plan: &FdmFrequencyResponsePlanIR,
     use_gpu: bool,
+    outputs: &[fullmag_ir::OutputIR],
     output_dir: &Path,
 ) -> Result<ExecutedRun, RunError> {
     validate_fdm_frequency_response_execution_support(plan)?;
@@ -1595,6 +1596,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             mag_damp_include,
             mech_damp_include,
             use_gpu,
+            outputs,
             output_dir,
         );
         return Err(RunError {
@@ -1760,8 +1762,15 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         let freqs = &plan.frequencies_hz.values_hz;
         let nf = freqs.len();
 
-        let mut out_m_re_im = vec![0.0_f64; nf * 6 * mech_cells];
-        let mut out_q_re_im = vec![0.0_f64; nf * 4 * mech_cells];
+        let field_stride = mech_cells.checked_mul(6).ok_or_else(|| RunError {
+            message: "FDM complex field size exceeds the address space".into(),
+        })?;
+        let field_len = nf.checked_mul(field_stride).ok_or_else(|| RunError {
+            message: "FDM frequency sweep field size exceeds the address space".into(),
+        })?;
+        let write_u = crate::frequency_response::requests_displacement_field(outputs, plan.is_elastic_only());
+        let mut out_u = write_u.then(|| vec![0.0_f64; field_len]);
+        let mut out_m_re_im = vec![0.0_f64; field_len];
         let mut out_mean_u = vec![0.0_f64; nf * 6];
         let mut out_disp_amp = vec![0.0_f64; nf];
         let mut out_p_abs = vec![0.0_f64; nf];
@@ -1827,7 +1836,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                         freq_count: nf as u32,
                         n_cells: mech_cells as u32,
                         out_m_complex_re_im: out_m_re_im.as_mut_ptr(),
-                        out_q_complex_re_im: out_q_re_im.as_mut_ptr(),
+                        out_q_complex_re_im: std::ptr::null_mut(),
                         out_mean_delta_u_re_im: out_mean_u.as_mut_ptr(),
                         out_disp_amplitude_m: out_disp_amp.as_mut_ptr(),
                         out_absorbed_power_w: out_p_abs.as_mut_ptr(),
@@ -1843,9 +1852,11 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
 
                     let mut err_buf = vec![0u8; 4096];
                     let rc = unsafe {
-                        ffi::fullmag_fdm_solve_harmonic_balance_3d_v1(
+                        ffi::fullmag_fdm_solve_harmonic_balance_3d_fields_v1(
                             &hb_desc,
                             &mut hb_res,
+                            out_u.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                            out_u.as_ref().map_or(0, |v| v.len() as u64),
                             err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
                             err_buf.len() as u64,
                         )
@@ -1895,6 +1906,12 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         let rank0_write = !crate::artifacts::is_non_zero_mpi_rank();
         let response_dir = output_dir.join("response");
         let points_dir = response_dir.join("frequency_points");
+        if write_u && rank0_write {
+            crate::mtj_sweeps::write_zarr_group(&response_dir.join("field_payloads.zarr"), None)?;
+        }
+        let pivot_count = (used_gpu_flag && cudss_npivots_total != u64::MAX).then_some(cudss_npivots_total);
+        let pivot_status = if !used_gpu_flag { "not_applicable" }
+            else if pivot_count.is_some() { "measured" } else { "unsupported" };
         let fd_dir = output_dir.join("frequency_domain");
         if rank0_write {
             std::fs::create_dir_all(&points_dir).map_err(|err| RunError {
@@ -1964,7 +1981,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             let rel_point_path = format!("response/frequency_points/frequency_{fi:04}.json");
             point_paths.push(rel_point_path.clone());
 
-            let pt_json = serde_json::json!({
+            let mut pt_json = serde_json::json!({
                 "schema_version": "frequency_response_point.v1",
                 "frequency_index": fi,
                 "frequency_hz": freq_hz,
@@ -1985,6 +2002,30 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 "residual_l2_norm": out_max_res[fi],
                 "coupled_mechanics": true,
             });
+            if let Some(fields) = &out_u {
+                let values = &fields[fi * field_stride..(fi + 1) * field_stride];
+                if values.iter().any(|v| !v.is_finite()) {
+                    return Err(RunError { message: format!("Non-finite FDM displacement at frequency index {fi}") });
+                }
+                let shape = [nz_m as usize, ny_m as usize, nx_m as usize, 3, 2];
+                let group = format!("response/field_payloads.zarr/frequency_{fi:04}");
+                let path = format!("{group}/u_complex");
+                if rank0_write {
+                    let attrs = serde_json::json!({
+                        "quantity_id": "u", "unit": "m", "location": "mechanical_cell_center",
+                        "axes": ["z", "y", "x", "component", "complex"],
+                        "component_order": ["x", "y", "z"], "complex_order": ["real", "imag"],
+                        "origin_m": elasto_orig.mech_origin_m, "cell_size_m": elasto_orig.mech_cell_m,
+                        "frequency_hz": freq_hz, "time_convention": "exp_plus_i_omega_t",
+                        "backend_engine_id": engine_id, "solver_model": solver_model,
+                    });
+                    crate::mtj_sweeps::write_zarr_group(&output_dir.join(&group), None)?;
+                    crate::mtj_sweeps::write_zarr_f64_nd(&output_dir.join(&path), &shape, values, Some(&attrs))?;
+                }
+                pt_json["u_complex"] = serde_json::json!({
+                    "zarr_array_path": path, "shape": shape, "unit": "m", "location": "mechanical_cell_center",
+                });
+            }
             if rank0_write {
                 std::fs::write(
                     output_dir.join(&rel_point_path),
@@ -2004,7 +2045,8 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             "backend_engine_id": engine_id,
             "solver_model": solver_model,
             "used_gpu": used_gpu_flag,
-            "cudss_npivots_total": cudss_npivots_total,
+            "cudss_npivots_total": pivot_count,
+            "cudss_npivots_status": pivot_status,
             "damping_policy": if mag_damp_include { "include" } else { "ignore" },
             "mechanical_damping_policy": if mech_damp_include { "include" } else { "ignore" },
             "lane_classification": if use_gpu { "fdm_gpu_cudss_harmonic_balance_3d" } else { "fdm_cpu_pardiso_harmonic_balance_3d" },
@@ -2032,7 +2074,8 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             "backend_engine_id": engine_id,
             "solver_model": solver_model,
             "used_gpu": used_gpu_flag,
-            "cudss_npivots_total": cudss_npivots_total,
+            "cudss_npivots_total": pivot_count,
+            "cudss_npivots_status": pivot_status,
             "coupled_mechanics": true,
             "frequency_point_artifact_paths": point_paths,
             "points": sweep_points,

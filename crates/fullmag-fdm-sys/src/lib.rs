@@ -3436,6 +3436,14 @@ extern "C" {
         err_buf: *mut c_char,
         err_cap: u64,
     ) -> i32;
+    pub fn fullmag_fdm_solve_harmonic_balance_3d_fields_v1(
+        desc: *const fullmag_fdm_harmonic_balance_3d_desc_v1,
+        out: *mut fullmag_fdm_harmonic_balance_3d_result_v1,
+        out_u_cell_re_im: *mut f64,
+        u_double_count: u64,
+        err_buf: *mut c_char,
+        err_cap: u64,
+    ) -> i32;
     pub fn fullmag_fdm_spectral_probe_v1(
         case_name: *const c_char,
         out_json: *mut c_char,
