@@ -75,18 +75,24 @@ pub(crate) fn runtime_requests_cuda(problem: &ProblemIR) -> bool {
 }
 
 pub(crate) fn runtime_device_request(problem: &ProblemIR) -> Option<&str> {
+    let authored = problem
+        .problem_meta
+        .runtime_metadata
+        .get("runtime_selection")
+        .and_then(|v| v.get("device"))
+        .and_then(|v| v.as_str());
+    // Explicit authored GPU/CUDA intent must not be silently downgraded by a
+    // launcher CPU override, whereas 'auto' / omitted / 'cpu' follows it.
+    if matches!(authored, Some("gpu" | "cuda")) {
+        return authored;
+    }
     problem
         .problem_meta
         .runtime_metadata
         .get("runtime_device_override")
-        .or_else(|| {
-            problem
-                .problem_meta
-                .runtime_metadata
-                .get("runtime_selection")
-        })
         .and_then(|v| v.get("device"))
         .and_then(|v| v.as_str())
+        .or(authored)
 }
 
 #[cfg(test)]
