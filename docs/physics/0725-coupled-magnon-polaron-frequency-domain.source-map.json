@@ -141,7 +141,7 @@
       "id": "source-fem-mp-runner-runtime",
       "path": "crates/fullmag-runner/src/fem/magnon_polaron.rs",
       "symbol": "execute_fem_coupled_magnon_polaron_frequency_response",
-      "responsibility": "Strict EquilibriumMechanicalStateIR validation, coupled FEM CPU/GPU FrequencyResponse and Eigenmodes runtime wiring, and canonical spectral artifact emission."
+      "responsibility": "Strict EquilibriumMechanicalStateIR validation, coupled FEM CPU/GPU FrequencyResponse and Eigenmodes runtime wiring, and requested parent-nodal u_complex Zarr displacement envelopes in SI units."
     },
     {
       "id": "source-fdm-floquet-1d-cpu",

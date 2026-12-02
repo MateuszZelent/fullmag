@@ -1085,6 +1085,17 @@ def test_group_1_bulk_la_ta_all_4_lanes(results: dict[str, Any]) -> None:
         assert all(a > 0.0 and math.isfinite(a) for a in amps)
         assert all(p >= 0.0 and math.isfinite(p) for p in p_abs)
         assert amps[1] > amps[0] and amps[1] > amps[2]
+        # Pure elasticity requests u_complex by default. This slab is periodic in x and y:
+        # all four nodes in each z-plane must carry the same complex Bloch envelope at Gamma.
+        z = np.asarray(fem_mesh_slab["nodes"])[:, 2]
+        for point in pts:
+            array = out_dir / point["u_complex"]["zarr_array_path"]
+            pairs = np.fromfile(array / "0.0.0", dtype="<f8").reshape(len(z), 3, 2)
+            envelope = pairs[:, :, 0] + 1j * pairs[:, :, 1]
+            for height in np.unique(z):
+                plane = envelope[z == height]
+                np.testing.assert_array_equal(plane, np.broadcast_to(plane[0], plane.shape))
+            np.testing.assert_allclose(np.linalg.norm(envelope, axis=1).max(), point["displacement_amplitude_m"], rtol=1e-12, atol=0.)
         fr_amps[f"fem_{device}"] = amps
         bulk_summary["frequency_response_lanes"][f"fem_{device}"] = {"amps_m": amps, "absorbed_power_w": p_abs}
     assert np.allclose(fr_amps["fem_cpu"], fr_amps["fem_gpu"], rtol=1e-9, atol=0.0)

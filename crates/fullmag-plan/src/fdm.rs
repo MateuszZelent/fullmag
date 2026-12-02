@@ -6464,6 +6464,16 @@ pub(crate) fn plan_fdm_eigen(
 
     let mut errors = Vec::new();
     validate_eigen_outputs(&sampling.outputs, k_sampling.as_ref(), false, &mut errors);
+    let nonzero_kz = match k_sampling {
+        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => k_vector[2] != 0.0,
+        Some(fullmag_ir::KSamplingIR::Path { points, .. }) => {
+            points.iter().any(|point| point.k_vector[2] != 0.0)
+        }
+        None => false,
+    };
+    if nonzero_kz && !problem.pbc.as_ref().is_some_and(|pbc| pbc.is_periodic(2)) {
+        errors.push("fdm_eigen_kz_requires_periodic_z: nonzero kz requires a periodic z stack".to_string());
+    }
     if !errors.is_empty() {
         return Err(PlanError { reasons: errors });
     }

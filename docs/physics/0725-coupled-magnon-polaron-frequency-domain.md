@@ -118,9 +118,17 @@ A_{\phi q} & 0 & P
 The FEM nodal field stored by the native ABI is the periodic complex displacement envelope.
 Every member of a periodic equivalence class receives the same reduced amplitude. The physical
 Bloch phasor at node $x$ is the envelope multiplied by $\exp(-i k\cdot x)$.
+For FEM driven response, `SaveResponse("u_complex")` publishes these values in meters
+at `response/field_payloads.zarr/frequency_NNNN/u_complex`. Each frequency point and
+both sweep manifests link to its array. Its shape is `[parent mesh nodes, 3, 2]`, with
+Cartesian `x,y,z` and real/imaginary parts in that order. Constrained components and
+nodes outside the mechanical domain have zero amplitude. The field uses the time
+convention $\exp(+i\omega t)$.
 For the periodic FDM demagnetizing image sum, combine the numerator decay across the stack
 with the layer-separation exponent before exponentiation. The nearest image on the opposite
-side of a thick periodic stack has a finite contribution even when $\exp(-qL_z)$ underflows.
+side of a thick periodic stack has a finite contribution even when $\exp(-qL_z)$ underflows. A finite
+stack with two physical end faces admits standing modes through its thickness and a lateral
+Bloch vector $(k_x,k_y,0)$. A nonzero $k_z$ requires identification of the two ends.
 
 ### 2.3 Mandatory diagonal congruence scaling ($S_L^{\mathsf{T}}, S$)
 

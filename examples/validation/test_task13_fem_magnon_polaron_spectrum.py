@@ -702,6 +702,7 @@ def _build_audit_p02_fr_ir(
         damping_policy="include",
         include_demag=False,
         include_mechanics=include_mechanics,
+        observable="u_complex" if include_mechanics else "m_complex",
     )
     ir = s.to_ir(stage_index=0, include_geometry_assets=False)
     ir["geometry_assets"] = _make_tet4_box_asset(
@@ -849,6 +850,7 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     # 5b. Audit #1 P0.2 E2E on BOTH FEM CPU and FEM GPU:
     #     Purely magnetic control vs coupled magnetoelastic with 0.1 MPa harmonic traction at 4 & 5 GHz
     freqs = [4.0e9, 5.0e9]
+    coupled_u: dict[str, list[np.ndarray]] = {}
     coupled_responses: dict[str, list[np.ndarray]] = {}
     for device in ("cpu", "gpu"):
         ir_mag = _build_audit_p02_fr_ir(
@@ -894,10 +896,28 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
                 f"FEM {device.upper()} zero mechanical displacement under 0.1 MPa traction!"
             )
 
+            array = out_cpl / pt["u_complex"]["zarr_array_path"]
+            attrs = json.loads((array / ".zattrs").read_text())
+            meta = json.loads((array / ".zarray").read_text())
+            assert attrs["unit"] == "m" and attrs["component_basis"] == "global_xyz", attrs
+            assert attrs["representation"] == "periodic_bloch_envelope", attrs
+            assert attrs["complex_order"] == ["real", "imag"], attrs
+            assert meta["shape"] == [n_nodes, 3, 2] and meta["dtype"] == "<f8", meta
+            pairs = np.fromfile(array / "0.0.0", dtype="<f8").reshape(n_nodes, 3, 2)
+            displacement = pairs[:, :, 0] + 1j * pairs[:, :, 1]
+            nodes = np.asarray(ir_cpl["geometry_assets"]["fem_mesh_assets"][0]["mesh"]["nodes"])
+            np.testing.assert_array_equal(displacement[nodes[:, 2] == nodes[:, 2].min()], 0.0)
+            expected_mean = np.asarray(pt["mean_delta_u_real_m"]) + 1j * np.asarray(pt["mean_delta_u_imag_m"])
+            np.testing.assert_allclose(displacement.mean(axis=0), expected_mean, rtol=2e-12, atol=1e-27)
+            np.testing.assert_allclose(np.linalg.norm(displacement, axis=1).max(), pt["displacement_amplitude_m"], rtol=2e-12, atol=0.)
+            coupled_u.setdefault(device, []).append(displacement)
+
         coupled_responses[device] = m_cpl
 
     # Tight CPU <-> GPU parity on coupled driven response!
     for fi, f_hz in enumerate(freqs):
+        u_cpu, u_gpu = coupled_u["cpu"][fi], coupled_u["gpu"][fi]
+        assert np.linalg.norm(u_cpu - u_gpu) / np.linalg.norm(u_cpu) < 1e-7
         cpu_gpu_diff = float(
             np.linalg.norm(coupled_responses["gpu"][fi] - coupled_responses["cpu"][fi])
         ) / max(float(np.linalg.norm(coupled_responses["cpu"][fi])), 1.0e-30)

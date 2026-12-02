@@ -4432,6 +4432,7 @@ fn run_planned_problem_with_artifact_context(
                     .expect("FEM stage context");
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
                 response,
+                &plan.output_plan.outputs,
                 &stage_context,
                 artifact_identity,
                 output_dir,
@@ -5123,6 +5124,7 @@ fn run_planned_problem_with_callback_artifact_context(
         BackendPlanIR::FemFrequencyResponse(response) => {
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
                 response,
+                &plan.output_plan.outputs,
                 fem_stage_context.as_ref().expect("FEM stage context"),
                 artifact_identity,
                 output_dir,
@@ -5953,6 +5955,7 @@ fn run_planned_problem_with_live_preview_artifact_context(
         BackendPlanIR::FemFrequencyResponse(response) => {
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
                 response,
+                &plan.output_plan.outputs,
                 fem_stage_context.as_ref().expect("FEM stage context"),
                 artifact_identity,
                 output_dir,

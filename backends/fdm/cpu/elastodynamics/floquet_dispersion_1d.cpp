@@ -856,6 +856,14 @@ bool assemble_floquet_1d_pencil(
     const bool periodic_z = (desc.periodic_z != 0u);
     const bool include_mech = (desc.include_mechanics != 0u);
     const bool include_krot = (desc.include_k_rot_uu != 0u);
+    if (!std::isfinite(kx) || !std::isfinite(ky) || !std::isfinite(kz)) {
+        err_out = "assemble_floquet_1d_pencil: wavevector must be finite";
+        return false;
+    }
+    if (!periodic_z && kz != 0.0) {
+        err_out = "fdm_eigen_kz_requires_periodic_z: nonzero kz requires a periodic z stack";
+        return false;
+    }
 
     p = Floquet1DPencil{};
     p.vc = vc;

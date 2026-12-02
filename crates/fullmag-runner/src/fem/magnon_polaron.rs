@@ -923,6 +923,7 @@ fn fem_active_physical_volume_m3(mesh: &MeshIR, mesh_parts: &[fullmag_ir::FemMes
 /// or FEM GPU (complex `cuDSS` `CUDSS_C_64F`).
 pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
     plan: &FemFrequencyResponsePlanIR,
+    write_u_complex: bool,
     output_dir: &Path,
 ) -> Result<ExecutedRun, RunError> {
     if plan.precision != ExecutionPrecision::Double {
@@ -969,7 +970,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
 
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     {
-        let _ = (mech, u0_nodal, output_dir, periodic_axis_mask);
+        let _ = (mech, u0_nodal, output_dir, periodic_axis_mask, write_u_complex);
         return Err(RunError {
             message: "Coupled FEM frequency_response requires native FEM build".to_string(),
         });
@@ -1058,6 +1059,9 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         let points_dir = response_dir.join("frequency_points");
         let fd_dir = output_dir.join("frequency_domain");
         if rank0_write {
+            if write_u_complex {
+                crate::mtj_sweeps::write_zarr_group(&response_dir.join("field_payloads.zarr"), None)?;
+            }
             std::fs::create_dir_all(&points_dir).map_err(|err| RunError {
                 message: format!("Failed to create response directory: {err}"),
             })?;
@@ -1107,7 +1111,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             let rel_point_path = format!("response/frequency_points/frequency_{fi:04}.json");
             point_paths.push(rel_point_path.clone());
 
-            let pt_json = serde_json::json!({
+            let mut pt_json = serde_json::json!({
                 "schema_version": "frequency_response_point.v1",
                 "frequency_index": fi,
                 "frequency_hz": freq_hz,
@@ -1126,6 +1130,44 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                 "residual_l2_norm": max_res,
                 "coupled_mechanics": true,
             });
+            if write_u_complex {
+                let group_path = format!("response/field_payloads.zarr/frequency_{fi:04}");
+                let array_path = format!("{group_path}/u_complex");
+                let shape = [n_parent, 3, 2];
+                let attrs = serde_json::json!({
+                    "schema_version": 1,
+                    "quantity_id": "u",
+                    "unit": "m",
+                    "axes": ["parent_mesh_node", "component", "complex"],
+                    "component_basis": "global_xyz",
+                    "component_order": ["x", "y", "z"],
+                    "complex_order": ["real", "imag"],
+                    "representation": "periodic_bloch_envelope",
+                    "bloch_phase_convention": "exp_minus_i_k_dot_r",
+                    "time_convention": "exp_plus_i_omega_t",
+                    "mesh_name": plan.mesh_name,
+                    "frequency_hz": freq_hz,
+                    "k_rad_per_m": k_vecs[0],
+                    "backend_engine_id": engine_id,
+                    "solver_model": solver_model,
+                });
+                if rank0_write {
+                    let start = base + 4 * n_parent;
+                    let values = resp.modes_q_u_re_im.get(start..start + 6 * n_parent)
+                        .ok_or_else(|| RunError { message: format!("Missing native FEM displacement at frequency index {fi}") })?;
+                    if values.iter().any(|value| !value.is_finite()) {
+                        return Err(RunError { message: format!("Non-finite FEM displacement at frequency index {fi}") });
+                    }
+                    crate::mtj_sweeps::write_zarr_group(&output_dir.join(&group_path), None)?;
+                    crate::mtj_sweeps::write_zarr_f64_nd(&output_dir.join(&array_path), &shape, values, Some(&attrs))?;
+                }
+                pt_json["u_complex"] = serde_json::json!({
+                    "zarr_array_path": array_path,
+                    "shape": shape,
+                    "unit": "m",
+                    "representation": "periodic_bloch_envelope",
+                });
+            }
             if rank0_write {
                 std::fs::write(
                     output_dir.join(&rel_point_path),

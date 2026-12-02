@@ -342,6 +342,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_context(
 ) -> Result<ExecutedRun, RunError> {
     execute_fem_frequency_response_validation_with_artifact_context(
         plan,
+        &[],
         stage_context,
         None,
         output_dir,
@@ -375,6 +376,7 @@ pub(crate) fn validate_frequency_response_artifact_identity(
 
 pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    outputs: &[fullmag_ir::OutputIR],
     stage_context: &crate::types::FemStageExecutionContext,
     artifact_identity: Option<&FrequencyDomainArtifactIdentity>,
     output_dir: &Path,
@@ -383,8 +385,15 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
 ) -> Result<ExecutedRun, RunError> {
     crate::validate_fem_frequency_response_mechanics_execution_support(plan)?;
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        let write_u_complex = outputs.iter().any(|output| matches!(
+            output,
+            fullmag_ir::OutputIR::FrequencyResponseOutput {
+                observable: fullmag_ir::ResponseObservableIR::UComplex,
+            }
+        )) || (outputs.is_empty() && plan.is_elastic_only());
         return crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_frequency_response(
             plan,
+            write_u_complex,
             output_dir,
         );
     }
@@ -6514,6 +6523,7 @@ mod tests {
             };
             let executed = execute_fem_frequency_response_validation_with_artifact_context(
                 &plan,
+                &[],
                 &crate::types::FemStageExecutionContext::from_mesh_identity(stage_asset.identity),
                 Some(&identity),
                 &output_dir,
@@ -6575,6 +6585,7 @@ mod tests {
             crate::types::FemStageExecutionContext::from_mesh_identity(stage_asset.identity);
         let error = execute_fem_frequency_response_validation_with_artifact_context(
             &plan,
+            &[],
             &context,
             Some(&identity),
             &output_dir,
@@ -6599,6 +6610,7 @@ mod tests {
         identity.run_id = "current".into();
         let error = execute_fem_frequency_response_validation_with_artifact_context(
             &plan,
+            &[],
             &context,
             Some(&identity),
             &output_dir,

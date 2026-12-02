@@ -1387,6 +1387,18 @@ def test_5_review_fix_round_contracts() -> None:
     )
     ir_pat = s_pat.to_ir(stage_index=0, include_geometry_assets=False)
     ir_pat["study"]["equilibrium_mechanics"] = u0_zero4_pat
+    # Open film surfaces in z admit standing modes along z, with a Bloch vector confined to xy.
+    for sampling in (
+        {"kind": "single", "k_vector": [1.0e6, 0.0, -1.0e5]},
+        {"kind": "path", "points": [{"label": "G", "k_vector": [0., 0., 0.]},
+                                    {"label": "Z", "k_vector": [0., 0., 1.0e5]}],
+         "samples_per_segment": [3], "closed": False},
+    ):
+        ir_open = copy.deepcopy(ir_pat)
+        ir_open["study"]["k_sampling"] = sampling
+        rc, _, _, diagnostic = run_problem_direct(ir_open, expect_ok=False)
+        assert rc != 0 and "fdm_eigen_kz_requires_periodic_z" in diagnostic, diagnostic
+
     # Inject laterally varying m0 across ix=0 vs ix=1 in ProblemIR
     ir_pat["magnets"][0]["initial_magnetization"] = {
         "kind": "field",
