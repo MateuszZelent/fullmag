@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import keyword
 import math
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .ast_nodes import Mx3InterpretError
 
@@ -122,13 +123,21 @@ class TimeExpr:
         *,
         for_mask_transpiler: bool = False,
         allowed_vars: frozenset[str] = frozenset(),
+        var_map: Mapping[str, str] | None = None,
     ) -> str:
         raise NotImplementedError
 
-    def mask_compatibility_error(self, allowed_vars: frozenset[str] = frozenset()) -> str | None:
+    def mask_compatibility_error(
+        self,
+        allowed_vars: frozenset[str] = frozenset(),
+        *,
+        var_map: Mapping[str, str] | None = None,
+    ) -> str | None:
         """Return None if valid inside fm.mask / fm.time, else an explanation."""
         try:
-            self.to_python_expr(for_mask_transpiler=True, allowed_vars=allowed_vars)
+            self.to_python_expr(
+                for_mask_transpiler=True, allowed_vars=allowed_vars, var_map=var_map
+            )
         except ValueError as exc:
             return str(exc)
         return None
@@ -158,6 +167,7 @@ class ConstExpr(TimeExpr):
         *,
         for_mask_transpiler: bool = False,
         allowed_vars: frozenset[str] = frozenset(),
+        var_map: Mapping[str, str] | None = None,
     ) -> str:
         if for_mask_transpiler and not math.isfinite(self.value):
             raise ValueError("non-finite constant is not allowed in fm.time / fm.mask")
@@ -186,6 +196,7 @@ class TimeVarExpr(TimeExpr):
         *,
         for_mask_transpiler: bool = False,
         allowed_vars: frozenset[str] = frozenset(),
+        var_map: Mapping[str, str] | None = None,
     ) -> str:
         return t_name
 
@@ -227,10 +238,14 @@ class VarRefExpr(TimeExpr):
         *,
         for_mask_transpiler: bool = False,
         allowed_vars: frozenset[str] = frozenset(),
+        var_map: Mapping[str, str] | None = None,
     ) -> str:
         if for_mask_transpiler and self.name not in allowed_vars:
             raise ValueError(f"unresolved variable '{self.name}' in mask/time expression")
-        return self.name
+        mapped = var_map.get(self.name, self.name) if var_map else self.name
+        if not mapped.isidentifier() or keyword.iskeyword(mapped):
+            raise ValueError(f"invalid Python identifier {mapped!r} in time expression")
+        return mapped
 
 
 @dataclass(frozen=True)
@@ -273,9 +288,13 @@ class UnaryTimeExpr(TimeExpr):
         *,
         for_mask_transpiler: bool = False,
         allowed_vars: frozenset[str] = frozenset(),
+        var_map: Mapping[str, str] | None = None,
     ) -> str:
         inner = self.operand.to_python_expr(
-            t_name, for_mask_transpiler=for_mask_transpiler, allowed_vars=allowed_vars
+            t_name,
+            for_mask_transpiler=for_mask_transpiler,
+            allowed_vars=allowed_vars,
+            var_map=var_map,
         )
         if self.op == "!":
             if for_mask_transpiler:
@@ -365,12 +384,19 @@ class BinaryTimeExpr(TimeExpr):
         *,
         for_mask_transpiler: bool = False,
         allowed_vars: frozenset[str] = frozenset(),
+        var_map: Mapping[str, str] | None = None,
     ) -> str:
         l_src = self.left.to_python_expr(
-            t_name, for_mask_transpiler=for_mask_transpiler, allowed_vars=allowed_vars
+            t_name,
+            for_mask_transpiler=for_mask_transpiler,
+            allowed_vars=allowed_vars,
+            var_map=var_map,
         )
         r_src = self.right.to_python_expr(
-            t_name, for_mask_transpiler=for_mask_transpiler, allowed_vars=allowed_vars
+            t_name,
+            for_mask_transpiler=for_mask_transpiler,
+            allowed_vars=allowed_vars,
+            var_map=var_map,
         )
         if self.op in {"<", "<=", ">", ">=", "==", "!=", "&&", "||"}:
             if for_mask_transpiler:
@@ -429,11 +455,15 @@ class CallTimeExpr(TimeExpr):
         *,
         for_mask_transpiler: bool = False,
         allowed_vars: frozenset[str] = frozenset(),
+        var_map: Mapping[str, str] | None = None,
     ) -> str:
         key = self.func.lower()
         rendered_args = [
             arg.to_python_expr(
-                t_name, for_mask_transpiler=for_mask_transpiler, allowed_vars=allowed_vars
+                t_name,
+                for_mask_transpiler=for_mask_transpiler,
+                allowed_vars=allowed_vars,
+                var_map=var_map,
             )
             for arg in self.args
         ]
@@ -470,7 +500,9 @@ class CallTimeExpr(TimeExpr):
             return f"{key}({', '.join(rendered_args)})"
         if key in _MATH_PREFIX_FUNCS:
             return f"math.{key}({', '.join(rendered_args)})"
-        return f"{self.func}({', '.join(rendered_args)})"
+        if key.startswith("__datafile_") and key[11:].isdigit():
+            return f"{self.func}({', '.join(rendered_args)})"
+        raise ValueError(f"function {self.func!r} is not allowed in emitted Python time expression")
 
 
 def as_time_expr(value: Any) -> TimeExpr:
