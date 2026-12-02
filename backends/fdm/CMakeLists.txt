@@ -400,6 +400,19 @@ target_include_directories(multilayer_abi_v2_contract PRIVATE
 )
 add_test(NAME fdm_multilayer_abi_v2_contract COMMAND multilayer_abi_v2_contract)
 
+find_package(Threads REQUIRED)
+add_executable(cuda_wait_mode_policy_contract tests/cuda_wait_mode_policy_contract.cpp)
+target_include_directories(cuda_wait_mode_policy_contract PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_features(cuda_wait_mode_policy_contract PRIVATE cxx_std_17)
+target_link_libraries(cuda_wait_mode_policy_contract PRIVATE Threads::Threads)
+target_compile_options(cuda_wait_mode_policy_contract PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>
+)
+add_test(NAME fdm_cuda_wait_mode_policy_contract COMMAND cuda_wait_mode_policy_contract)
+
 add_executable(mtj_multilayer_abi_v1_contract tests/mtj_multilayer_abi_v1_contract.cpp)
 target_include_directories(mtj_multilayer_abi_v1_contract PRIVATE
     ${CMAKE_SOURCE_DIR}/include
