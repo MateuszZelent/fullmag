@@ -1893,6 +1893,7 @@ impl FdmCpuElastodynamicsEngine {
             state,
             MechanicalMagneticSource::from_option(m_mech, ani_mech),
             t_s,
+            None,
         )
     }
 
@@ -1904,14 +1905,29 @@ impl FdmCpuElastodynamicsEngine {
         layer_ms: &[&[[f64; 3]]],
         t_s: f64,
     ) -> Result<ReconstructedCellMechanics, EngineError> {
-        self.reconstruct_cell_observables_src(
-            state,
-            MechanicalMagneticSource::Multilayer {
-                table: &mapping.table,
-                layer_ms,
-            },
-            t_s,
-        )
+        self.reconstruct_multilayer_observables_with_densities(state, mapping, layer_ms, t_s, None)
+    }
+
+    /// Optionally resolve the MEL density of each native magnetic sample in the
+    /// same overlap quadrature as the mechanical-grid density and total energy.
+    pub fn reconstruct_multilayer_observables_with_densities(
+        &mut self,
+        state: &mut StaggeredMechanicalState,
+        mapping: &MultilayerMagneticMapping,
+        layer_ms: &[&[[f64; 3]]],
+        t_s: f64,
+        mut native_density: Option<&mut [Vec<f64>]>,
+    ) -> Result<ReconstructedCellMechanics, EngineError> {
+        if let Some(densities) = native_density.as_deref_mut() {
+            if densities.len() != layer_ms.len() || densities.iter().zip(layer_ms)
+                .any(|(density, m)| density.len() != m.len()) {
+                return Err(EngineError::new("MEL sample density must match each native magnetic layer"));
+            }
+            for density in densities { density.fill(0.0); }
+        }
+        self.reconstruct_cell_observables_src(state,
+            MechanicalMagneticSource::Multilayer { table: &mapping.table, layer_ms },
+            t_s, native_density)
     }
 
     fn reconstruct_cell_observables_src(
@@ -1919,6 +1935,7 @@ impl FdmCpuElastodynamicsEngine {
         state: &mut StaggeredMechanicalState,
         mag_src: MechanicalMagneticSource<'_>,
         t_s: f64,
+        native_density: Option<&mut [Vec<f64>]>,
     ) -> Result<ReconstructedCellMechanics, EngineError> {
         self.scratch.ensure_sizes(&self.grid);
         let nc = self.grid.cell_count();
@@ -2041,7 +2058,7 @@ impl FdmCpuElastodynamicsEngine {
                     );
                     self.scratch.cell_mel_rot[c] = sr;
                 }
-                e_mel_total = self.grid.accumulate_h_mel_multilayer(
+                e_mel_total = self.grid.accumulate_multilayer_mel_outputs(
                     table,
                     layer_ms,
                     &self.scratch.cell_e_voigt,
@@ -2050,6 +2067,7 @@ impl FdmCpuElastodynamicsEngine {
                     true,
                     None,
                     Some(&mut eden_mel),
+                    native_density,
                 );
             }
         }

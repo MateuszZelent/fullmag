@@ -433,6 +433,8 @@ jobs:
 
       - name: Check magnetoelastic equilibrium handoff and plane stress
         run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib multilayer_mtj::tests::mtj_multilayer_energy_gradient -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib multilayer_mtj::tests::mtj_multilayer_vcma_energy_gradient_and_zero_ks_modulation -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib fdm::cpu::elastodynamics::probes::rigid_curvature_tests::weak_physical_rotation_and_true_nullspace_are_distinct -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib fdm::cpu::elastodynamics::probes::plane_stress_relaxation_tests::exact_dynamic_schur_detects_a_missing_plane_stress_state -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib fdm::cpu::elastodynamics::probes::plane_stress_relaxation_tests::memoryless_sources_are_tested_on_their_traction_directions -- --exact

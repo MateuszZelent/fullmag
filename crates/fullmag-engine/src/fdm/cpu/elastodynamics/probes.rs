@@ -2850,6 +2850,33 @@ fn probe_multilayer_partial_fill_adjoint() -> Result<String, EngineError> {
                 * (hl[i][0] * dml[i][0] + hl[i][1] * dml[i][1] + hl[i][2] * dml[i][2]);
         }
     }
+    // Linear strain in the mechanical cell index, with m parallel to x or y in
+    // the two layers. Part of native cell (layer 0, index 0) extends into cell 6.
+    let mut density_table = mapping.table.clone();
+    density_table.cell_overlaps[0][0].overlap_vol = 0.25 * vc;
+    density_table.cell_overlaps[6].push(MultilayerCellOverlap {
+        layer: 0, native_idx: 0, overlap_vol: 0.25 * vc,
+    });
+    let mx = [[1.0, 0.0, 0.0]; 4];
+    let my = [[0.0, 1.0, 0.0]; 4];
+    let density_strain: Vec<_> = (0..nc).map(|c| [1e-4 * (c+1) as f64, 0., 0., 0., 0., 0.]).collect();
+    let density_rotation = vec![[0.0; 3]; nc];
+    let mut native = [vec![0.0; 4], vec![0.0; 4]];
+    let mut mechanical = vec![0.0; nc];
+    let integrated = grid.accumulate_multilayer_mel_outputs(&density_table, &[&mx, &my],
+        &density_strain, &density_rotation, None, false, None, Some(&mut mechanical), Some(&mut native));
+    let unit = 3.48e5 * 1e-4 / 3.0;
+    let expected = [
+        [8.0*unit, 4.0*unit, 6.0*unit, 8.0*unit],
+        [-3.0*0.35/0.6*unit, -4.0*0.35/0.6*unit, -5.0*0.75/0.6*unit, -6.0*0.75/0.6*unit],
+    ];
+    let native_density_relative_error = native.iter().flatten().zip(expected.iter().flatten())
+        .map(|(value, target)| (value-target).abs() / target.abs()).fold(0.0_f64, f64::max);
+    let native_joules: f64 = native.iter().zip(&density_table.layer_native_volumes)
+        .map(|(row, volume)| row.iter().sum::<f64>() * volume).sum();
+    let partition_relative_error = (integrated - native_joules).abs()
+        .max((integrated - vc * mechanical.iter().sum::<f64>()).abs()) / integrated.abs();
+
     let eps_m = 1.0e-4_f64;
     let shift = |base: &[[f64; 3]], d: &[[f64; 3]], h: f64| -> Vec<[f64; 3]> {
         base.iter()
@@ -2865,8 +2892,7 @@ fn probe_multilayer_partial_fill_adjoint() -> Result<String, EngineError> {
     let fd_h_mel_rel_err = (fd_dm - ana_dm).abs() / fd_dm.abs().max(1.0e-30);
 
     Ok(format!(
-        "{{\"fd_force_rel_err\":{:.16e},\"fd_h_mel_rel_err\":{:.16e}}}",
-        fd_force_rel_err, fd_h_mel_rel_err
+        "{{\"fd_force_rel_err\":{fd_force_rel_err:.16e},\"fd_h_mel_rel_err\":{fd_h_mel_rel_err:.16e},\"native_density_relative_error\":{native_density_relative_error:.16e},\"energy_partition_relative_error\":{partition_relative_error:.16e}}}"
     ))
 }
 

@@ -3308,8 +3308,25 @@ impl StaggeredVirieuxGrid {
         cell_omega: &[[f64; 3]],
         cell_drive_stress: Option<&[[f64; 6]]>,
         include_static_loads: bool,
+        layer_h_out: Option<&mut [&mut [[f64; 3]]]>,
+        cell_eden_mel_out: Option<&mut [f64]>,
+    ) -> f64 {
+        self.accumulate_multilayer_mel_outputs(table, layer_ms, cell_e_voigt, cell_omega,
+            cell_drive_stress, include_static_loads, layer_h_out, cell_eden_mel_out, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accumulate_multilayer_mel_outputs(
+        &self,
+        table: &MultilayerOverlapTable,
+        layer_ms: &[&[[f64; 3]]],
+        cell_e_voigt: &[[f64; 6]],
+        cell_omega: &[[f64; 3]],
+        cell_drive_stress: Option<&[[f64; 6]]>,
+        include_static_loads: bool,
         mut layer_h_out: Option<&mut [&mut [[f64; 3]]]>,
         mut cell_eden_mel_out: Option<&mut [f64]>,
+        mut layer_eden_mel: Option<&mut [Vec<f64>]>,
     ) -> f64 {
         let mut total_e_mel = 0.0_f64;
         let is_ps2d = self.layout == FdmMechanicalLayoutIR::PlaneStress2D;
@@ -3362,7 +3379,11 @@ impl StaggeredVirieuxGrid {
                     } else {
                         (0.0, [0.0; 3], [0.0; 3])
                     };
-                cell_e += ov.overlap_vol * (e_sym + e_rot);
+                let overlap_energy = ov.overlap_vol * (e_sym + e_rot);
+                cell_e += overlap_energy;
+                if let Some(densities) = layer_eden_mel.as_deref_mut() {
+                    densities[ov.layer][ov.native_idx] += overlap_energy / table.layer_native_volumes[ov.layer];
+                }
                 if let Some(ref mut h_layers) = layer_h_out {
                     let v_nat = table.layer_native_volumes[ov.layer];
                     let factor = -ov.overlap_vol / (MU0 * ani.ms * v_nat);

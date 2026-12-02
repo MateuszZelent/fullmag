@@ -270,6 +270,18 @@
       "responsibility": "Intersection-weighted symmetric and rotational energy and stress, and the per-sample magnetic derivative used by the native CPU and CUDA lanes."
     },
     {
+      "id": "source-fdm-reference-native-mel-density",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs",
+      "symbol": "accumulate_multilayer_mel_outputs",
+      "responsibility": "Partition each signed magnetoelastic overlap energy between the mechanical volume and the native magnetic sample volume."
+    },
+    {
+      "id": "source-fdm-reference-coupled-layer-density",
+      "path": "crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs",
+      "symbol": "coupled_multilayer_total_density",
+      "responsibility": "Add native magnetic and interface energies to the magnetoelastic density on each layer, using accepted exchange and cross-layer demagnetizing fields."
+    },
+    {
       "id": "source-fdm-magnetic-overlap-contract",
       "path": "backends/fdm/tests/magnetic_overlap_quadrature.cpp",
       "symbol": "main",

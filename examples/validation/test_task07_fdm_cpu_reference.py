@@ -417,6 +417,8 @@ def test_group_1_free_cube_rbm_hydrostatic_impulse_multilayer() -> None:
     # 1(f). Multilayer FDM (FdmMultilayerPlanIR) with VolumeWeightedTransfer,
     #       exact partial-fill/overlapping adjointness probe, & fail-closed checks
     ml_adj = run_mechanics_probe("multilayer_partial_fill_adjoint")
+    assert ml_adj["native_density_relative_error"] < 2e-14
+    assert ml_adj["energy_partition_relative_error"] < 2e-14
     assert ml_adj["fd_force_rel_err"] < 1.0e-10, (
         f"multilayer partial-fill force FD error too large: {ml_adj['fd_force_rel_err']:.3e}"
     )
@@ -1108,6 +1110,26 @@ def check_v2_prescribed_field_and_energy(device: str, precision: str) -> None:
     np.testing.assert_allclose(summary["final_total_energy"], density.sum()*a**3, rtol=tol)
 
 
+def load_native_layer_field(out: Path, name: str, step: int) -> np.ndarray:
+    directory = out / "fields" / name
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert manifest["schema_version"] == "fdm_multilayer_field_manifest.v1"
+    assert manifest["observable"] == name and manifest["layer_count"] == len(manifest["layers"]) > 0
+    components = int(manifest["component_count"])
+    frames, offset, time = [], 0, None
+    for layer in manifest["layers"]:
+        frame = json.loads((directory / layer["directory"] / f"step_{step:06}.json").read_text())
+        assert frame["observable"] == name and frame["step"] == step and frame["scope"] == "layer"
+        assert frame["layer"]["id"] == layer["id"] and frame["component_count"] == components
+        assert layer["value_offset"] == offset and (time is None or frame["time"] == time)
+        values = field_array(frame)
+        count = int(layer["value_count"])
+        assert values.shape == ((count,) if components == 1 else (count, components))
+        time, offset = frame["time"], offset + count
+        frames.append(values)
+    return np.concatenate(frames)
+
+
 def check_v2_prescribed_bilayer(device: str, precision: str, *, compare_scalar_only: bool = False) -> None:
     fm.reset()
     study = fm.study(f"v2_bilayer_{device}_{precision}")
@@ -1139,12 +1161,12 @@ def check_v2_prescribed_bilayer(device: str, precision: str, *, compare_scalar_o
     expected_e = np.repeat(np.array([-3e6, 1.5e6])*eps*(2.0/3),8)
     expected_h = np.repeat(np.array([3e6, 1.5e6])*2*eps/(4e-7*math.pi*ms),8)
     for n in ("H_mel", "H_eff"):
-        h = field_array(load_latest_field(out,n))
+        h = load_native_layer_field(out, n, int(summary["final_step"]))
         assert h.shape == (16,3)
         np.testing.assert_allclose(h[:,0], expected_h, rtol=tol)
         np.testing.assert_allclose(h[:,1:], 0, atol=tol*max(expected_h))
     for n in ("eden_mel", "eden_total"):
-        e = field_array(load_latest_field(out,n))
+        e = load_native_layer_field(out, n, int(summary["final_step"]))
         assert e.shape == (16,)
         np.testing.assert_allclose(e,expected_e,rtol=tol)
     for name in ("final_e_mel", "final_total_energy"):
@@ -1185,6 +1207,77 @@ def test_reference_thermal_stress_covariance() -> None:
 def test_v2_prescribed_field_and_energy() -> None:
     check_v2_prescribed_field_and_energy("cpu", "double")
     check_v2_prescribed_bilayer("cpu", "double")
+
+
+def test_bidirectional_multilayer_total_density():
+    fm.reset()
+    study = fm.study("bidirectional_multilayer_total_density")
+    study.engine("fdm")
+    study.device("cpu", precision="double")
+    study.mode("strict")
+    h, dt, ms, bias = 1e-8, 1e-13, 1.4e5, 0.02
+    study.cell(h, h, h)
+    elastic = dict(symmetry="cubic", C11=200e9, C12=100e9, C44=50e9, rho=7000.)
+    b1 = {"one": -3e6, "two": 1.5e6}
+    for layer, z, direction in [("one", -h, (1., 0., 0.)), ("two", h, (0., 1., 0.))]:
+        film = study.geometry(fm.Box(2*h, 2*h, 2*h).translate((0., 0., z)), name=layer, object_id=layer)
+        film.Ms, film.Aex, film.alpha = ms, 3.7e-12, 0.05
+        film.m = fm.texture.uniform(*direction)
+        film.elasticity = fm.Elasticity(**elastic)
+        film.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=b1[layer], B2=0.,
+            include_rotation=False, anisotropy_reference="clamped")
+    substrate = study.solid(fm.Box(2*h, 2*h, 2*h).translate((0., 0., -3*h)), name="sub", object_id="sub")
+    substrate.elasticity = fm.Elasticity(**elastic)
+    study.disable_exchange()
+    study.disable_demag()
+    study.b_ext(0., 0., bias)
+    study.solver(integrator="rk4", fix_dt=dt)
+    end = dt + 0.5e-18
+    study.stages.add_run(end, mechanics="elastodynamics", mechanical_scheme="verlet", mechanical_dt=dt)
+    ir = study.to_ir(stage_index=0, include_geometry_assets=False)
+    ir["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": name, "every_seconds": dt}
+        for name in ("m", "eps", "eden_mel", "eden_total")
+    ]
+    summary, out = expect_run_ok("bidirectional two-layer magnetic density", ir, until=end)
+    assert summary["final_step"] == 2
+    fields = out / "fields"
+    manifest = json.loads((fields / "eden_total/manifest.json").read_text())
+    assert manifest["component_count"] == 1 and len(manifest["layers"]) == 2
+    assert {layer["magnet_name"] for layer in manifest["layers"]} == set(b1)
+    for step, time, solver_dt in [(0, 0., 0.), (1, dt, dt), (2, end, end - dt)]:
+        stamp = f"step_{step:06}.json"
+        strain = json.loads((fields / "eps" / stamp).read_text())
+        mel = json.loads((fields / "eden_mel" / stamp).read_text())
+        assert mel["scope"] == "mech_grid" and mel["component_count"] == 1
+        mech_density, eps = field_array(mel), field_array(strain)
+        assert mech_density.shape == (24,) and eps.shape == (24, 6)
+        # The substrate occupies the first two mechanical planes, eight cells.
+        np.testing.assert_array_equal(mech_density[:8], np.zeros(8))
+        reconstructed = 0.
+        for layer in manifest["layers"]:
+            folder, name = layer["directory"], layer["magnet_name"]
+            assert layer["value_shape"] == [8] and "vector_shape" not in layer
+            total = json.loads((fields / "eden_total" / folder / stamp).read_text())
+            magnetic = json.loads((fields / "m" / folder / stamp).read_text())
+            m = field_array(magnetic)
+            for record in (total, magnetic, strain, mel):
+                assert record["step"] == step and record["time"] == time
+                assert math.isclose(record["solver_dt"], solver_dt, rel_tol=1e-12)
+            assert total["scope"] == "layer" and total["component_count"] == 1
+            assert field_array(total).shape == (8,) and m.shape == (8, 3)
+            sel = slice(8, 16) if name == "one" else slice(16, 24)
+            expected_mel = b1[name] * np.sum((m*m - 1./3.) * eps[sel, :3], axis=1)
+            np.testing.assert_allclose(mech_density[sel], expected_mel, rtol=2e-8, atol=1e-9)
+            np.testing.assert_allclose(field_array(total), expected_mel - ms*bias*m[:, 2],
+                                       rtol=2e-8, atol=1e-9)
+            reconstructed += float(field_array(total).sum()) * h**3
+        if step == summary["final_step"]:
+            assert np.max(np.abs(mech_density)) > 1e-4
+            np.testing.assert_allclose(summary["final_e_mel"], mech_density.sum()*h**3,
+                                       rtol=2e-8, atol=1e-31)
+            np.testing.assert_allclose(summary["final_total_energy"], reconstructed
+                + summary["final_e_el"] + summary["final_e_kin_el"], rtol=2e-8, atol=1e-31)
 
 
 def test_free_bilayer_rejects_net_quasistatic_traction() -> None:
@@ -1307,6 +1400,7 @@ def main() -> int:
     test_reference_thermal_stress_covariance()
     test_v2_prescribed_field_and_energy()
     test_free_bilayer_rejects_net_quasistatic_traction()
+    test_bidirectional_multilayer_total_density()
     test_group_1_free_cube_rbm_hydrostatic_impulse_multilayer()
     test_group_2_theta_c_imex_z_bdf2_plane_stress_hht()
     test_group_3_melcher_verlet_dp45_pml_drives_fdt()

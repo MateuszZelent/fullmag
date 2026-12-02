@@ -408,6 +408,16 @@ with per-cell stabilizer $\theta_c$, Kelvin–Mandel CFL bounds (`cfl_safety`, `
   global `E_total` in joules. With rotated interfacial DMI alone, the signed
   `E_rotated_dmi` equals the aggregate `E_dmi`. Coupled CPU and CUDA scalar
   outputs add `E_dmi` once to the other magnetic and mechanical terms.
+- For a bidirectional multilayer CPU reference solve, `eden_total` on each native
+  magnetic cell uses its layer's magnetization and anisotropy in every intersecting
+  mechanical cell. It sums the magnetoelastic energy densities weighted by the
+  intersection volume divided by the native cell volume. The standalone saved
+  `eden_mel` uses the mechanical cell volume and `scope=mech_grid`. Integrating the
+  magnetoelastic contribution over either grid gives `E_mel`. The native-cell
+  `eden_total` also includes the magnetic energy terms. A magnetic-only restart or idle snapshot
+  needs the accepted mechanical state to recover the coupled energy. The terminal
+  magnetic field and both energy partitions refer to the same accepted time and
+  carry the actual length of the last magnetic step, including a shortened step.
 - **Requested intent and resolved execution:** Requested `mechanical_scheme` (`auto`, `verlet`,
   `imex_z`, `implicit_hht`) and `mechanical_solver` (`auto`, `direct`, `iterative`) are preserved
   as requested intent while `FdmPlanIR.elastodynamics` and the execution receipt record the
