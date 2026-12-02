@@ -2144,50 +2144,22 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
         );
     }
 
-    if default_scalar_trace {
-        record_scalar_snapshot(
-            &problem,
-            &state,
-            step_count,
-            state.time_seconds,
-            0,
-            &mut steps,
-            &mut artifacts,
-        )?;
-    } else {
-        scheduled_field_snapshot_metrics.add(record_due_outputs(
-            &problem,
-            &state,
-            Some(resolved_antenna_zeeman_field(plan, state.time_seconds)),
-            step_count,
-            0.0,
-            0,
-            None,
-            &mut scalar_schedules,
-            &mut field_schedules,
-            &mut steps,
-            &mut artifacts,
-        )?);
-    }
-    // Stage autosave fields are captured from the real activation state before
-    // the solver advances or a minimizer mutates it. Merge these names with the
-    // initial OutputIR fields so a duplicate request is written only once.
-    if !autosave_initial_field_names.is_empty() {
-        scheduled_field_snapshot_metrics.add(record_due_outputs_with_extra_fields(
-            &problem,
-            &state,
-            Some(resolved_antenna_zeeman_field(plan, state.time_seconds)),
-            step_count,
-            0.0,
-            0,
-            None,
-            &mut scalar_schedules,
-            &mut field_schedules,
-            &mut steps,
-            &mut artifacts,
-            &autosave_initial_field_names,
-        )?);
-    }
+    // The activation state owns both the implicit scalar row and the first requested fields.
+    scheduled_field_snapshot_metrics.add(record_due_outputs_with_extra_fields(
+        &problem,
+        &state,
+        Some(resolved_antenna_zeeman_field(plan, state.time_seconds)),
+        step_count,
+        0.0,
+        0,
+        None,
+        &mut scalar_schedules,
+        &mut field_schedules,
+        &mut steps,
+        &mut artifacts,
+        &autosave_initial_field_names,
+        default_scalar_trace,
+    )?);
 
     // --- Create FFT workspace once for the entire simulation ---
     let mut fft_workspace = problem.try_create_workspace().map_err(|error| RunError {
@@ -2952,7 +2924,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
                     step_count,
                     report.dt_used,
                     wall_elapsed,
-                    Some(&report),
+                    last_step_report.as_ref(),
                     &mut scalar_schedules,
                     &mut field_schedules,
                     &mut steps,
@@ -3279,7 +3251,6 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
         Some(resolved_antenna_zeeman_field(plan, state.time_seconds)),
         step_count,
         last_solver_dt,
-        default_scalar_trace,
         last_step_report.as_ref(),
         &autosave_final_field_names,
         &field_schedules,
@@ -4327,6 +4298,7 @@ fn record_due_outputs(
         steps,
         artifacts,
         &[],
+        false,
     )
 }
 
@@ -4343,9 +4315,10 @@ fn record_due_outputs_with_extra_fields(
     steps: &mut Vec<StepStats>,
     artifacts: &mut ArtifactRecorder,
     extra_field_names: &[String],
+    force_initial_scalar: bool,
 ) -> Result<FieldCopyMetrics, RunError> {
     let mut copy_metrics = FieldCopyMetrics::default();
-    let scalar_due = scalar_schedules
+    let scalar_due = force_initial_scalar || scalar_schedules
         .iter()
         .any(|schedule| is_due(state.time_seconds, schedule.next_time));
     let mut due_field_names = field_schedules
@@ -4468,29 +4441,6 @@ fn record_due_outputs_with_extra_fields(
     Ok(copy_metrics)
 }
 
-fn record_scalar_snapshot(
-    problem: &ExchangeLlgProblem,
-    state: &ExchangeLlgState,
-    step: u64,
-    solver_dt: f64,
-    wall_time_ns: u64,
-    steps: &mut Vec<StepStats>,
-    artifacts: &mut ArtifactRecorder,
-) -> Result<(), RunError> {
-    let observables = observe_state(problem, state)?;
-    let stats = make_step_stats(
-        step,
-        state.time_seconds,
-        solver_dt,
-        wall_time_ns,
-        &observables,
-        problem,
-    );
-    artifacts.record_scalar(&stats)?;
-    steps.push(stats);
-    Ok(())
-}
-
 /// Publish the direct minimizer's terminal accepted state to the scalar
 /// artifact stream. When an accepted-step cadence already emitted this exact
 /// step, replace its in-memory summary instead of adding a duplicate terminal
@@ -4554,7 +4504,6 @@ fn record_final_outputs(
     antenna_field: Option<Vec<Vector3>>,
     step: u64,
     solver_dt: f64,
-    default_scalar_trace: bool,
     final_step_report: Option<&StepReport>,
     autosave_final_field_names: &[String],
     field_schedules: &[OutputSchedule],
@@ -4563,25 +4512,12 @@ fn record_final_outputs(
 ) -> Result<FieldCopyMetrics, RunError> {
     artifacts.record_history_final_cause(step, state.time_seconds)?;
     let mut copy_metrics = FieldCopyMetrics::default();
-    let has_current_scalar = steps
-        .last()
-        .map(|stats| same_time(stats.time, state.time_seconds))
-        .unwrap_or(false);
-    let need_scalar = !has_current_scalar
-        && (default_scalar_trace
-            || steps
-                .last()
-                .map(|stats| !same_time(stats.time, state.time_seconds))
-                .unwrap_or(true));
+    // The schedule tolerance admits a deadline; it cannot identify two accepted states.
+    let need_scalar = steps.last().is_none_or(|stats| stats.step != step || stats.time != state.time_seconds);
 
     let mut requested_field_names = field_schedules
         .iter()
-        .filter(|schedule| {
-            schedule
-                .last_sampled_time
-                .map(|time| !same_time(time, state.time_seconds))
-                .unwrap_or(true)
-        })
+        .filter(|schedule| schedule.last_sampled_time != Some(state.time_seconds))
         .map(|schedule| schedule.name.clone())
         .collect::<Vec<_>>();
     for name in autosave_final_field_names {
@@ -4593,11 +4529,7 @@ fn record_final_outputs(
         .into_iter()
         .filter(|name| {
             !field_schedules.iter().any(|schedule| {
-                schedule.name == *name
-                    && schedule
-                        .last_sampled_time
-                        .map(|time| same_time(time, state.time_seconds))
-                        .unwrap_or(false)
+                schedule.name == *name && schedule.last_sampled_time == Some(state.time_seconds)
             })
         })
         .collect::<Vec<_>>();
@@ -4611,7 +4543,9 @@ fn record_final_outputs(
             .iter()
             .all(|name| scheduled_direct_field_available(name))
     {
-        let mut direct_fields = DirectFieldSnapshotCache::new(problem, state);
+        let mut direct_fields = DirectFieldSnapshotCache::new_with_source_fields(
+            problem, state, None, antenna_field.as_deref(), None,
+        );
         for name in missing_field_names {
             let (snapshot, field_metrics) =
                 direct_fields.scheduled_snapshot(name, step, solver_dt, None)?;
@@ -4629,7 +4563,7 @@ fn record_final_outputs(
 
     if need_scalar
         && final_step_report
-            .is_some_and(|report| same_time(report.time_seconds, state.time_seconds))
+            .is_some_and(|report| report.time_seconds == state.time_seconds)
         && missing_field_names
             .iter()
             .all(|name| scheduled_direct_field_available(name))
@@ -4639,7 +4573,9 @@ fn record_final_outputs(
         artifacts.record_scalar(&stats)?;
         steps.push(stats);
 
-        let mut direct_fields = DirectFieldSnapshotCache::new(problem, state);
+        let mut direct_fields = DirectFieldSnapshotCache::new_with_source_fields(
+            problem, state, None, antenna_field.as_deref(), None,
+        );
         for name in missing_field_names {
             let (snapshot, field_metrics) =
                 direct_fields.scheduled_snapshot(name, step, solver_dt, None)?;
@@ -5051,7 +4987,11 @@ fn direct_field_values_available(name: &str) -> bool {
 }
 
 fn scheduled_direct_field_available(name: &str) -> bool {
-    direct_field_values_available(name) || matches!(name, "eden_mel" | "eden_total")
+    direct_field_values_available(name) || scheduled_energy_density_available(name)
+}
+
+fn scheduled_energy_density_available(name: &str) -> bool {
+    name == "eden_drive" || (name.starts_with("eden_") && direct_scalar_values_available(name))
 }
 
 fn direct_scalar_values_available(name: &str) -> bool {
@@ -5137,15 +5077,28 @@ impl<'a> DirectFieldSnapshotCache<'a> {
         observed: Option<&StateObservables>,
     ) -> Result<(FieldSnapshot, FieldCopyMetrics), RunError> {
         let (values, metrics, component_count, order) = match name.as_str() {
-            "eden_mel" | "eden_total" => {
-                let values = if name == "eden_mel" {
-                    self.problem.magnetoelastic_energy_density(self.state)
-                } else {
-                    self.problem.total_energy_density(self.state)
-                }
-                .map_err(|error| RunError {
+            quantity if scheduled_energy_density_available(quantity) => {
+                let problem = self.problem;
+                let state = self.state;
+                let m = state.magnetization();
+                let field_error = |error| RunError {
                     message: format!("CPU FDM field '{name}': {error}"),
-                })?;
+                };
+                let values = match (quantity, observed) {
+                    ("eden_ex", Some(fields)) => problem.exchange_energy_density_from_field(m, &fields.exchange_field),
+                    ("eden_demag", Some(fields)) => problem.demag_energy_density_from_fields(m, &fields.demag_field),
+                    ("eden_ext", _) => problem.external_energy_density(state).map_err(field_error)?,
+                    ("eden_drive", _) => {
+                        let drive = self.base_values("H_drive", quantity)?;
+                        // The regional-drive term is a separately observable part of the Zeeman energy.
+                        problem.external_energy_density_from_fields(m, drive)
+                    }
+                    ("eden_total", _) => {
+                        let fields = observed.map(|o| (o.exchange_field.as_slice(), o.demag_field.as_slice()));
+                        problem.total_energy_density_with_observed_fields(state, fields).map_err(field_error)?
+                    }
+                    _ => self.select_scalar(quantity)?,
+                };
                 let metrics = FieldCopyMetrics::from_f64_payload(&values, 0);
                 (values, metrics, 1, "scalar")
             }
@@ -7741,6 +7694,54 @@ mod tests {
     }
 
     #[test]
+    fn mixed_prescribed_energy_fields_keep_each_initial_scheduled_and_terminal_state() {
+        let plan = FdmPlanIR {
+            mel_b1: Some(-3.0e6),
+            mel_uniform_strain: Some([0.002, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            static_external_field_xyz: Some(vec![[5.0e3, 0.0, 0.0]; 16]),
+            ..make_test_plan()
+        };
+        let dt = plan.fixed_timestep.unwrap();
+        let ms = plan.material.saturation_magnetisation;
+        let density = -3.0e6 * 0.002;
+        let total = density - crate::MU0 * ms * 5.0e3;
+        let h_x = -2.0 * density / (crate::MU0 * ms);
+        let volume = plan.cell_size.iter().product::<f64>() * 16.0;
+        for save_scalar in [false, true] {
+            let mut outputs: Vec<_> = ["H_mel", "eden_ex", "eden_mel", "eden_total"]
+                .into_iter().map(|name| OutputIR::Field {
+                    name: name.into(), every_seconds: 2.0 * dt,
+                }).collect();
+            outputs.push(OutputIR::Snapshot {
+                field: "H_mel".into(), component: "y".into(),
+                every_seconds: 2.0 * dt, layer: None,
+            });
+            if save_scalar {
+                outputs.push(OutputIR::Scalar { name: "E_total".into(), every_seconds: 2.0 * dt });
+            }
+            let end = 2.0 * dt + 0.5e-18;
+            let run = execute_reference_fdm(&plan, end, &outputs, None, None).unwrap();
+            for (name, components, expected) in [("H_mel", 3, h_x), ("H_mel.y", 3, 0.0),
+                ("eden_ex", 1, 0.0), ("eden_mel", 1, density), ("eden_total", 1, total)] {
+                let samples: Vec<_> = run.field_snapshots.iter().filter(|s| s.name == name).collect();
+                assert_eq!(samples.iter().map(|s| s.step).collect::<Vec<_>>(), [0, 2, 3], "{name}");
+                for sample in samples {
+                    assert_eq!(sample.component_count, components as u8);
+                    assert_eq!(sample.component_order, if components == 1 { "scalar" } else { "xyz" });
+                    assert_eq!(sample.values.len(), 16 * components);
+                    for value in sample.values.chunks_exact(components) {
+                        assert!((value[0] - expected).abs() <= 1e-10 * expected.abs().max(1.0));
+                        assert!(value[1..].iter().all(|v| *v == 0.0));
+                    }
+                }
+            }
+            let last = run.result.steps.last().unwrap();
+            assert_eq!((last.step, last.time), (3, end));
+            assert!((last.e_total - total * volume).abs() <= 1e-10 * (total * volume).abs());
+        }
+    }
+
+    #[test]
     fn scheduled_field_copy_receipt_counts_each_due_snapshot_once() {
         let plan = make_test_plan();
         let outputs = [
@@ -8415,7 +8416,6 @@ mod tests {
             Some(resolved_antenna_zeeman_field(&plan, state.time_seconds)),
             terminal_step,
             0.0,
-            true,
             None,
             &deferred_autosave_fields,
             &field_schedules,
@@ -8591,7 +8591,6 @@ mod tests {
             None,
             271,
             0.0,
-            false,
             None,
             &autosave_final_field_names,
             &[],
@@ -8677,6 +8676,7 @@ mod tests {
             &mut steps,
             &mut artifacts,
             &autosave_initial_field_names,
+            false,
         )
         .expect("publish restored-clock scheduled and autosave fields");
 
@@ -8705,6 +8705,17 @@ mod tests {
         assert_eq!(h_eff.step, checkpoint_step);
         assert_eq!(h_eff.time, checkpoint_time);
         assert_eq!(h_eff.values, initial_h_eff);
+
+        // The scalar row can already exist when a terminal field is sampled off cadence.
+        let mut terminal = ArtifactRecorder::in_memory(ExecutionProvenance::default());
+        let mut rows = vec![StepStats { step: checkpoint_step, time: checkpoint_time, ..Default::default() }];
+        record_final_outputs(
+            &problem, &state, Some(resolved_antenna_zeeman_field(&plan, checkpoint_time)),
+            checkpoint_step, 0.0, None, &["H_ant".into()], &[], &mut rows, &mut terminal,
+        ).expect("publish the terminal field with its antenna source");
+        let (terminal_fields, count, _) = terminal.finish();
+        assert_eq!(count, 1);
+        assert_eq!(terminal_fields[0].values, h_ant.values);
     }
 
     #[test]
@@ -8740,6 +8751,7 @@ mod tests {
             &mut steps,
             &mut artifacts,
             &no_fields_due_at_restored_step,
+            false,
         )
         .expect("do not synthesize an off-cadence resumed field");
 
@@ -10269,7 +10281,6 @@ mod tests {
             None,
             7,
             1e-14,
-            false,
             None,
             &[],
             &field_schedules,
@@ -10339,7 +10350,6 @@ mod tests {
             None,
             9,
             1e-14,
-            true,
             None,
             &[],
             &field_schedules,

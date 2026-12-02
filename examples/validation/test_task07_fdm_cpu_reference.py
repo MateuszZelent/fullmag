@@ -1084,7 +1084,14 @@ def check_v2_prescribed_field_and_energy(device: str, precision: str) -> None:
     ir["study"]["sampling"]["outputs"] = [
         {"kind": "field", "name": name, "every_seconds": 1e-13} for name in ("H_eff", "H_mel", "eden_mel", "eden_total")
     ]
+    if device == "cpu":
+        ir["study"]["sampling"]["outputs"].append({"kind": "field", "name": "eden_ex", "every_seconds": 1e-13})
     summary, directory = expect_run_ok("v2 object prescribed strain", ir, until=1.0e-13)
+    if device == "cpu":
+        for name in ("eden_ex", "eden_mel", "H_mel"):
+            initial = json.loads((directory / "fields" / name / "step_000000.json").read_bytes())
+            assert (initial["step"], initial["time"]) == (0, 0.0)
+        np.testing.assert_array_equal(field_array(load_latest_field(directory, "eden_ex")), np.zeros(64))
     h = field_array(load_latest_field(directory, "H_eff")).reshape(-1, 3)
     density = np.asarray(load_latest_field(directory, "eden_total")["values"]).reshape(-1)
     assert h.shape == (64, 3) and density.shape == (64,)
