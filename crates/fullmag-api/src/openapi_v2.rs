@@ -1284,6 +1284,7 @@ fn openapi_json_on_large_stack() -> Value {
     add_session_collection_paths(&mut doc);
     add_session_scope_header_parameter(&mut doc);
     add_explicit_session_id_paths(&mut doc);
+    add_bearer_security_scheme(&mut doc);
     let build_identity = fullmag_build_info::identity();
     doc["x-fullmag-build-identity"] = json!({
         "built_at_utc": build_identity.built_at_utc,
@@ -1308,6 +1309,25 @@ fn openapi_json_on_large_stack() -> Value {
         });
     normalize_operation_ids(&mut doc);
     doc
+}
+
+fn add_bearer_security_scheme(doc: &mut Value) {
+    if let Some(components) = doc.get_mut("components").and_then(Value::as_object_mut) {
+        let schemes = components
+            .entry("securitySchemes")
+            .or_insert_with(|| json!({}));
+        if let Some(schemes_obj) = schemes.as_object_mut() {
+            schemes_obj.insert(
+                "bearerAuth".to_string(),
+                json!({
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": "Optional Bearer token required when FULLMAG_API_AUTH_TOKEN is configured"
+                }),
+            );
+        }
+    }
+    doc["security"] = json!([{}, {"bearerAuth": []}]);
 }
 
 fn add_platform_document_paths(doc: &mut Value) {

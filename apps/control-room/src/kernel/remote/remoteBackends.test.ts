@@ -129,4 +129,47 @@ describe("remoteBackends store", () => {
     expect(result.ok).toBe(false);
     expect(result.error).toBeTruthy();
   });
+
+  it("enforces strict remote URL validation in both connect and testRemoteBackendConnection", async () => {
+    const invalidCases: Array<{ baseUrl: string; authToken?: string; expectedPattern: RegExp }> = [
+      { baseUrl: "/relative/path", expectedPattern: /absolute/i },
+      { baseUrl: "ftp://example.com/fullmag", expectedPattern: /http:\/\/ or https:\/\//i },
+      { baseUrl: "https://user:pass@example.com/fullmag", expectedPattern: /credentials/i },
+      { baseUrl: "https://example.com/fullmag?token=abc", expectedPattern: /query string/i },
+      { baseUrl: "https://example.com/fullmag#frag", expectedPattern: /fragment/i },
+      {
+        baseUrl: "http://remote.example.com:8081",
+        authToken: "secret-bearer",
+        expectedPattern: /https:\/\//i,
+      },
+    ];
+
+    for (const testCase of invalidCases) {
+      const testResult = await testRemoteBackendConnection({
+        baseUrl: testCase.baseUrl,
+        authToken: testCase.authToken,
+        useCredentials: false,
+      });
+      expect(testResult.ok).toBe(false);
+      expect(testResult.error).toMatch(testCase.expectedPattern);
+
+      expect(() =>
+        remoteBackends.connect({
+          kind: "direct",
+          baseUrl: testCase.baseUrl,
+          authToken: testCase.authToken,
+          useCredentials: false,
+        }),
+      ).toThrow(testCase.expectedPattern);
+    }
+
+    // Loopback HTTP with Bearer token is explicitly allowed.
+    const localConn = remoteBackends.connect({
+      kind: "direct",
+      baseUrl: "http://127.0.0.1:8081/prefix/",
+      authToken: "local-dev-token",
+      useCredentials: false,
+    });
+    expect(localConn.baseUrl).toBe("http://127.0.0.1:8081/prefix");
+  });
 });

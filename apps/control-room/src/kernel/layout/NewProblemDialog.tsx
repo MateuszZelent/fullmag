@@ -10,7 +10,7 @@ import {
 import type { OutputStorageDefaultsRequest } from "../api/apiTypes";
 import { useKernel } from "../KernelContext";
 import { createProblemWithPendingFormGuard } from "./createProblemWithPendingFormGuard";
-import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
+import { SESSION_STATUS_RESOURCE_KEY, useSessionResourceIdentity } from "../resources/useSessionStatus";
 import { cancelDomainSetupNavigation, requestDomainSetupNavigation } from "./domainSetupNavigation";
 import { useOutputStorageDefaults } from "../resources/useOutputStorageDefaults";
 import { tauriInvoke } from "../persistence/ProjectDocumentController";
@@ -72,6 +72,7 @@ export function NewProblemDialog({
   readonly open: boolean;
 }) {
   const kernel = useKernel();
+  const activeSessionIdentity = useSessionResourceIdentity();
   const defaults = useOutputStorageDefaults(open);
   const projectDocument = useProjectDocumentSnapshot();
   const [timestamp] = useState(() => simulationTimestamp(new Date()));
@@ -157,9 +158,28 @@ export function NewProblemDialog({
     setPending(true);
     setError(null);
     try {
+      const targetSessionId =
+        activeSessionIdentity?.sessionId ??
+        (typeof kernel.api.getActiveSessionId === "function"
+          ? kernel.api.getActiveSessionId()
+          : null);
+      const rawScopeEpoch = activeSessionIdentity?.requestScopeEpoch ?? null;
+      const scopeEpochTail =
+        rawScopeEpoch && rawScopeEpoch.includes(":")
+          ? rawScopeEpoch.slice(rawScopeEpoch.lastIndexOf(":") + 1)
+          : rawScopeEpoch;
+      const parsedEpoch = scopeEpochTail ? Number(scopeEpochTail.trim()) : Number.NaN;
+      const targetSessionEpoch =
+        Number.isSafeInteger(parsedEpoch) && parsedEpoch >= 0 ? parsedEpoch : null;
       const outcome = await createProblemWithPendingFormGuard(kernel.api.sessions, kernel.pendingForms, {
         backend, device, name: name.trim(), precision: "double",
         create_new_slot: !replaceCurrent, replace_current: replaceCurrent, output_storage: storage,
+        ...(replaceCurrent
+          ? {
+              ...(targetSessionId ? { replace_session_id: targetSessionId } : {}),
+              ...(targetSessionEpoch !== null ? { replace_session_epoch: targetSessionEpoch } : {}),
+            }
+          : {}),
       }, () => kernel.authoringHistory?.clear());
       // The ACK is final. Subsequent archive/defaults errors must never enable
       // a second session create with the same form.

@@ -1,12 +1,10 @@
 //! Optional Bearer token authentication middleware for remote `fullmag-api` deployments.
 //!
-//! When `FULLMAG_API_AUTH_TOKEN` is set to a non-empty value, all `/v2` and `/v2/*`
-//! requests (excluding `OPTIONS` CORS preflight) must supply either:
-//! - HTTP header `Authorization: Bearer <token>`, or
-//! - WebSocket subprotocol `fullmag.auth.<token>` in `Sec-WebSocket-Protocol`.
-//!
-//! `/healthz` and static web assets remain accessible so reverse-proxy health checks
-//! and the browser shell can load before the user enters a token.
+//! When `FULLMAG_API_AUTH_TOKEN` is set to a non-empty value, all requests on the
+//! listener (excluding `OPTIONS` CORS preflight and `/healthz`) must supply either:
+//! - HTTP header `Authorization: Bearer <token>`,
+//! - WebSocket subprotocol `fullmag.auth.b64.<base64url-no-pad>` in `Sec-WebSocket-Protocol`, or
+//! - WebSocket subprotocol `fullmag.auth.<token>` in `Sec-WebSocket-Protocol` (ASCII-safe fallback).
 
 use std::sync::Arc;
 
@@ -19,11 +17,15 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use sha2::{Digest, Sha256};
 
 use crate::error::ApiError;
+use crate::router_v2::middleware::{request_id, version};
 
 pub const API_AUTH_TOKEN_ENV: &str = "FULLMAG_API_AUTH_TOKEN";
 pub const WS_AUTH_SUBPROTOCOL_PREFIX: &str = "fullmag.auth.";
+pub const WS_AUTH_B64_SUBPROTOCOL_PREFIX: &str = "fullmag.auth.b64.";
 
 /// Read the configured API Bearer token from `FULLMAG_API_AUTH_TOKEN`, if non-empty.
 pub fn api_auth_token_from_environment() -> Option<Arc<str>> {
@@ -52,7 +54,7 @@ pub async fn bearer_auth_middleware(
     }
 
     let path = req.uri().path();
-    if path == "/healthz" || !(path == "/v2" || path.starts_with("/v2/")) {
+    if path == "/healthz" {
         return next.run(req).await;
     }
 
@@ -70,6 +72,11 @@ pub async fn bearer_auth_middleware(
     response
         .headers_mut()
         .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    version::add_contract_headers(&mut response);
+    let rid = request_id::resolve_request_id(req.headers());
+    if let Ok(value) = HeaderValue::from_str(&rid) {
+        response.headers_mut().insert("x-request-id", value);
+    }
     response
 }
 
@@ -79,7 +86,7 @@ fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
             .strip_prefix("Bearer ")
             .or_else(|| auth_value.strip_prefix("bearer "))
         {
-            if constant_time_eq(token.trim().as_bytes(), expected.as_bytes()) {
+            if constant_time_eq_sha256(token.trim().as_bytes(), expected.as_bytes()) {
                 return true;
             }
         }
@@ -90,8 +97,14 @@ fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
             continue;
         };
         for protocol in raw.split(',').map(str::trim) {
-            if let Some(token) = protocol.strip_prefix(WS_AUTH_SUBPROTOCOL_PREFIX) {
-                if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+            if let Some(b64_token) = protocol.strip_prefix(WS_AUTH_B64_SUBPROTOCOL_PREFIX) {
+                if let Ok(decoded) = URL_SAFE_NO_PAD.decode(b64_token) {
+                    if constant_time_eq_sha256(&decoded, expected.as_bytes()) {
+                        return true;
+                    }
+                }
+            } else if let Some(token) = protocol.strip_prefix(WS_AUTH_SUBPROTOCOL_PREFIX) {
+                if constant_time_eq_sha256(token.as_bytes(), expected.as_bytes()) {
                     return true;
                 }
             }
@@ -101,12 +114,13 @@ fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
     false
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
+/// Constant-time comparison over SHA-256 digests so neither token length nor byte
+/// prefix timing leaks information.
+fn constant_time_eq_sha256(left: &[u8], right: &[u8]) -> bool {
+    let left_digest = Sha256::digest(left);
+    let right_digest = Sha256::digest(right);
     let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
+    for (a, b) in left_digest.iter().zip(right_digest.iter()) {
         diff |= a ^ b;
     }
     diff == 0

@@ -81,6 +81,26 @@ def test_wait_for_change_wakes_on_event() -> None:
     assert stream.last_seq == 1
 
 
+def test_event_stream_and_live_session_send_bearer_token_header() -> None:
+    from fullmag.client import Client
+    from fullmag.live._session import LiveSession
+
+    with FakeEventServer([event("hello", 1, {})]) as server:
+        client = Client(server.url, token="remote-secret-99")
+        session = LiveSession(client, state=None)
+        try:
+            stream = session.start_events()
+            assert stream.connected.wait(5), "event stream should connect with bearer header"
+            for _ in range(50):
+                if stream.last_seq == 1:
+                    break
+                stream.wait_for_change(0.1)
+        finally:
+            session.close()
+        assert server.connections, "server should have received WS upgrade"
+        assert server.connections[0]["headers"].get("authorization") == "Bearer remote-secret-99"
+
+
 @pytest.fixture()
 def live(monkeypatch):
     monkeypatch.delenv("FULLMAG_URL", raising=False)

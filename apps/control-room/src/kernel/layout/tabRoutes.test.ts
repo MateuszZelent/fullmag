@@ -122,10 +122,12 @@ describe("tab addresses", () => {
   });
 
   it("adds history entries only when the tab changes", () => {
-    const session = { kind: "session", slug: "rings", port: null } as const;
+    const session = { kind: "session", slug: "rings", port: null, sessionId: "session-a" } as const;
+    const sessionB = { kind: "session", slug: "session-b", port: null, sessionId: "session-b" } as const;
     const other = { kind: "session", slug: "viewport-qa", port: 3219 } as const;
     expect(tabRouteChangePushes({ kind: "home" }, session, [])).toBe(true);
     expect(tabRouteChangePushes(session, other, [3219])).toBe(true);
+    expect(tabRouteChangePushes(session, sessionB, [])).toBe(true);
     expect(tabRouteChangePushes(session, { ...session, slug: "renamed" }, [])).toBe(false);
     expect(tabRouteChangePushes({ kind: "default" }, session, [])).toBe(false);
     expect(tabRouteChangePushes({ kind: "instance", port: 3219 }, other, [3219])).toBe(false);

@@ -286,10 +286,15 @@ pub(crate) struct AppState {
     /// Concurrent live session registry keyed by `session_id`.
     /// Only locked synchronously to clone an `Arc<LiveSessionContext>` or insert/remove; never held across `.await`.
     pub live_sessions: Arc<std::sync::RwLock<HashMap<String, Arc<LiveSessionContext>>>>,
+    /// Process-level transition lock serializing session creation, replacement, rekeying, and deletion.
+    /// Lock order: `session_registry_transition` precedes per-session `current_live_session_transition`.
+    pub session_registry_transition: Arc<Mutex<()>>,
     /// Default/current `session_id` targeted by `/v2/sessions/current/...` aliases.
     pub current_session_id: Arc<std::sync::RwLock<Option<String>>>,
     /// Per-session accepted-run projector cancellation senders keyed by `session_id`.
     pub live_session_projectors: Arc<std::sync::Mutex<HashMap<String, watch::Sender<bool>>>>,
+    /// Per-session cached Axum routers keyed by `session_id` + `LiveSessionContext` pointer identity.
+    pub session_router_cache: Arc<std::sync::RwLock<HashMap<String, (usize, axum::Router)>>>,
     /// Active `LiveSessionContext` bound to this `AppState` handle (dereferenced by handlers).
     pub bound_session: Arc<LiveSessionContext>,
 }
@@ -337,33 +342,67 @@ impl AppState {
         self.bound_session.clone()
     }
 
+    /// Evict a cached per-session Axum router entry.
+    pub(crate) fn evict_session_router(&self, session_id: &str) {
+        self.session_router_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+    }
+
+    /// Central helper to register a new live session or rekey an existing one,
+    /// keeping `live_sessions`, `current_session_id`, projectors, and router cache in sync.
+    pub(crate) fn register_or_rekey_live_session(
+        &self,
+        old_id: Option<&str>,
+        new_id: String,
+        ctx: Arc<LiveSessionContext>,
+        make_current: bool,
+    ) {
+        if let Some(old) = old_id {
+            if old != new_id {
+                self.cancel_session_projector(old);
+                self.evict_session_router(old);
+                self.live_sessions
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(old);
+            }
+        }
+        self.evict_session_router(&new_id);
+        {
+            let mut map = self
+                .live_sessions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.insert(new_id.clone(), ctx);
+        }
+        let mut current = self
+            .current_session_id
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let old_was_current = old_id.is_some() && current.as_deref() == old_id;
+        if make_current || old_was_current || current.is_none() {
+            *current = Some(new_id);
+        }
+    }
+
     /// Insert or replace a live session context in the registry.
+    #[allow(dead_code)]
     pub(crate) fn insert_live_session(
         &self,
         session_id: String,
         ctx: Arc<LiveSessionContext>,
         make_current: bool,
     ) {
-        {
-            let mut map = self
-                .live_sessions
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.insert(session_id.clone(), ctx);
-        }
-        if make_current {
-            let mut current = self
-                .current_session_id
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *current = Some(session_id);
-        }
+        self.register_or_rekey_live_session(None, session_id, ctx, make_current);
     }
 
-    /// Remove a live session from the registry, cancel its projector, and update
-    /// `current_session_id` if it pointed to the removed session.
+    /// Remove a live session from the registry, cancel its projector, evict its
+    /// cached router, and update `current_session_id` if it pointed to the removed session.
     pub(crate) fn remove_live_session(&self, session_id: &str) -> Option<Arc<LiveSessionContext>> {
         self.cancel_session_projector(session_id);
+        self.evict_session_router(session_id);
         let removed = {
             let mut map = self
                 .live_sessions
@@ -399,6 +438,27 @@ impl AppState {
             .iter()
             .map(|(id, ctx)| (id.clone(), ctx.clone()))
             .collect()
+    }
+
+    /// Ensure at most one background accepted-run projector is running for `session_id`.
+    pub(crate) fn ensure_session_projector(
+        &self,
+        session_id: String,
+        ctx: Arc<LiveSessionContext>,
+    ) {
+        let already_running = {
+            let projectors = self
+                .live_session_projectors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            projectors
+                .get(&session_id)
+                .is_some_and(|tx| !*tx.borrow())
+        };
+        if !already_running {
+            let session_state = self.with_live_session(ctx);
+            crate::live_accepted_projection::spawn_for_session(session_state, session_id);
+        }
     }
 
     /// Register a cancellation sender for a per-session projector, cancelling any prior one for the same ID.

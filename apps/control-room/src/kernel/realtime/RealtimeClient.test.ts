@@ -375,4 +375,31 @@ describe("RealtimeClient", () => {
       `${eventsUrl}?after_seq=14`,
     ]);
   });
+
+  it("encodes authToken containing =+/ as a valid RFC 6455 base64url WebSocket subprotocol", () => {
+    const rawToken = "secret+token/with=padding==";
+    const observedProtocols: string[][] = [];
+    const client = new RealtimeClient({
+      authToken: rawToken,
+      bridge: { handleEvent: () => true },
+      createSocket: (_url, ...protocols) => {
+        observedProtocols.push(protocols);
+        return new FakeWebSocket();
+      },
+      url: `ws://127.0.0.1:8765${SESSION_EVENTS_WS_PATH}`,
+    });
+
+    client.connect();
+    expect(observedProtocols).toHaveLength(1);
+    expect(observedProtocols[0][0]).toBe("fullmag.live.v1");
+    const authProtocol = observedProtocols[0][1];
+    expect(authProtocol).toMatch(/^fullmag\.auth\.b64\.[A-Za-z0-9_-]+$/);
+    // Must not contain RFC 6455 forbidden token characters (=, /, +).
+    expect(authProtocol).not.toMatch(/[=/+]/);
+    // Verify round-trip decoding back to the original token.
+    const b64url = authProtocol.slice("fullmag.auth.b64.".length);
+    const padded = b64url.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (b64url.length % 4)) % 4);
+    expect(atob(padded)).toBe(rawToken);
+    client.close();
+  });
 });

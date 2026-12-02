@@ -232,12 +232,83 @@ export function resolveControlRoomApiBase(
   );
 }
 
+export type RemoteBackendUrlParseResult =
+  | { readonly ok: true; readonly normalizedBaseUrl: string }
+  | { readonly ok: false; readonly error: string };
+
+export function parseRemoteBackendUrl(
+  raw: string,
+  options: { readonly hasAuthToken?: boolean } = {},
+): RemoteBackendUrlParseResult {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      error: "Enter a valid HTTP or HTTPS backend URL (e.g. https://host/prefix or http://127.0.0.1:8081).",
+    };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      error: "Backend URL must be a valid absolute http:// or https:// URL.",
+    };
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      error: "Backend URL must use http:// or https://.",
+    };
+  }
+
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      error: "Backend URL must not include embedded credentials (username or password).",
+    };
+  }
+
+  if (parsed.search) {
+    return {
+      ok: false,
+      error: "Backend URL must not include a query string.",
+    };
+  }
+
+  if (parsed.hash) {
+    return {
+      ok: false,
+      error: "Backend URL must not include a URL fragment (#...).",
+    };
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  const isLoopback = localHostnames.has(hostname);
+  if (options.hasAuthToken && parsed.protocol !== "https:" && !isLoopback) {
+    return {
+      ok: false,
+      error: "Bearer auth tokens require https:// for non-localhost remote backends.",
+    };
+  }
+
+  let pathname = parsed.pathname.replace(/\/+$/, "");
+  if (pathname === "/v2" || pathname.endsWith("/v2")) {
+    pathname = pathname.slice(0, -"/v2".length).replace(/\/+$/, "");
+  }
+  const normalizedBaseUrl = `${parsed.origin}${pathname}`;
+  return { ok: true, normalizedBaseUrl };
+}
+
 export function previewRemoteSessionStatusUrl(apiBaseUrl: string): string {
-  const normalizedBase = normalizeApiBase(apiBaseUrl);
-  if (!normalizedBase) {
+  const parsed = parseRemoteBackendUrl(apiBaseUrl);
+  if (!parsed.ok) {
     return "<baseUrl>/v2/sessions/{session_id}/status";
   }
-  return `${normalizedBase}/v2/sessions/{session_id}/status`;
+  return `${parsed.normalizedBaseUrl}/v2/sessions/{session_id}/status`;
 }
 
 export function resolveControlRoomWebSocketUrl(

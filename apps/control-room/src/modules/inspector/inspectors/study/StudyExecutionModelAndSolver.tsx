@@ -2,7 +2,11 @@
 
 import { Timer } from "lucide-react";
 
-import type { SceneResource } from "@/kernel/api/apiTypes";
+import type {
+  GpuTelemetryResource,
+  PlatformCapabilitiesResource,
+  SceneResource,
+} from "@/kernel/api/apiTypes";
 import type {
   ActiveLaneCapabilitySnapshot,
 } from "@/kernel/resources/useActiveLaneCapabilities";
@@ -36,17 +40,8 @@ export function buildHydratedStudyExecutionBaseline({
   stageDrafts,
 }: {
   globalDraft: StudyGlobalDraft;
-  gpuTelemetry?: {
-    available?: boolean;
-    devices?: readonly { name?: string | null }[];
-  } | null;
-  platformCapabilities?: {
-    lanes?: readonly {
-      backend?: string;
-      device?: string;
-      status?: string;
-    }[];
-  } | null;
+  gpuTelemetry?: GpuTelemetryResource | null;
+  platformCapabilities?: PlatformCapabilitiesResource | null;
   requestedDiscretization: string | null;
   runtimeStatus: {
     capabilities?: {
@@ -67,27 +62,6 @@ export function buildHydratedStudyExecutionBaseline({
     const devicesAvailable = Array.isArray(capRecord.devices_available)
       ? (capRecord.devices_available as string[])
       : [];
-    const telemetryHasGpu =
-      gpuTelemetry?.available === true ||
-      (Array.isArray(gpuTelemetry?.devices) && gpuTelemetry.devices.length > 0);
-    const platformHasGpuLane =
-      Array.isArray(platformCapabilities?.lanes) &&
-      platformCapabilities.lanes.some(
-        (lane) =>
-          lane.device?.toLowerCase() === "gpu" &&
-          lane.status?.toLowerCase() === "available",
-      );
-    const capCudaAvailable =
-      typeof capRecord.cuda_available === "boolean"
-        ? capRecord.cuda_available
-        : devicesAvailable.some((d) => d === "gpu" || d.startsWith("cuda")) ||
-          resolvedDev === "gpu" ||
-          resolvedDev.startsWith("cuda");
-    const cudaAvailable = capCudaAvailable || telemetryHasGpu || platformHasGpuLane;
-    const detectedGpuName =
-      (typeof capRecord.gpu_name === "string" && capRecord.gpu_name) ||
-      gpuTelemetry?.devices?.find((d) => typeof d?.name === "string" && d.name.trim())?.name ||
-      null;
     const rawDev = globalDraft.requestedDevice.toLowerCase();
     const requestedDevice: StudyExecutionDraft["requestedDevice"] =
       rawDev === "gpu" || rawDev.startsWith("cuda")
@@ -108,6 +82,39 @@ export function buildHydratedStudyExecutionBaseline({
               : "auto";
     const precision: StudyExecutionDraft["precision"] =
       globalDraft.requestedPrecision === "single" ? "single" : "double";
+    const engines = platformCapabilities?.engines;
+    const hasEngineMatrix = Array.isArray(engines) && engines.length > 0;
+    const platformSupportsSelectedGpuLane =
+      hasEngineMatrix &&
+      engines.some((engine) => {
+        const engineDevice = engine.device.toLowerCase();
+        if (engineDevice !== "gpu" && !engineDevice.startsWith("cuda")) {
+          return false;
+        }
+        if (engine.status.toLowerCase() !== "available") {
+          return false;
+        }
+        if (
+          (discretization === "fdm" || discretization === "fem") &&
+          engine.backend.toLowerCase() !== discretization
+        ) {
+          return false;
+        }
+        return engine.precision.toLowerCase() === precision;
+      });
+    const capCudaAvailable =
+      typeof capRecord.cuda_available === "boolean"
+        ? capRecord.cuda_available
+        : devicesAvailable.some((d) => d === "gpu" || d.startsWith("cuda")) ||
+          resolvedDev === "gpu" ||
+          resolvedDev.startsWith("cuda");
+    const cudaAvailable = hasEngineMatrix
+      ? platformSupportsSelectedGpuLane
+      : capCudaAvailable;
+    const detectedGpuName =
+      (typeof capRecord.gpu_name === "string" && capRecord.gpu_name) ||
+      gpuTelemetry?.devices?.find((d) => typeof d?.name === "string" && d.name.trim())?.name ||
+      null;
     const qualificationMode: StudyExecutionDraft["qualificationMode"] =
       globalDraft.requestedMode === "extended"
         ? "extended"

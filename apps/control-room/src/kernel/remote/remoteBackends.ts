@@ -3,8 +3,13 @@
 import { useSyncExternalStore } from "react";
 
 import { ControlRoomApi, ControlRoomApiError } from "../api/ControlRoomApi";
-import { normalizeControlRoomApiBase } from "../api/apiRuntimeTarget";
+import {
+  normalizeControlRoomApiBase,
+  parseRemoteBackendUrl,
+} from "../api/apiRuntimeTarget";
 import type { SessionListResource } from "../api/apiTypes";
+
+export { parseRemoteBackendUrl };
 
 export type RemoteBackendSessionSummary = SessionListResource["sessions"][number];
 
@@ -180,12 +185,15 @@ export const remoteBackends = {
     readonly activeSessionId?: string | null;
   }): RemoteBackendConnection {
     ensureHydrated();
-    const normalizedBaseUrl = normalizeControlRoomApiBase(input.baseUrl);
-    if (!normalizedBaseUrl) {
-      throw new Error("Enter a valid backend URL (e.g. https://host/prefix or http://127.0.0.1:8081).");
-    }
-    const label = input.label?.trim() || deriveRemoteBackendLabel(normalizedBaseUrl, input.kind);
     const authToken = input.authToken?.trim() || undefined;
+    const parsedUrl = parseRemoteBackendUrl(input.baseUrl, {
+      hasAuthToken: Boolean(authToken),
+    });
+    if (!parsedUrl.ok) {
+      throw new Error(parsedUrl.error);
+    }
+    const normalizedBaseUrl = parsedUrl.normalizedBaseUrl;
+    const label = input.label?.trim() || deriveRemoteBackendLabel(normalizedBaseUrl, input.kind);
     const connection: RemoteBackendConnection = {
       id: makeRemoteId(),
       kind: input.kind,
@@ -275,34 +283,21 @@ export async function testRemoteBackendConnection(config: {
   readonly useCredentials: boolean;
 }): Promise<RemoteBackendTestResult> {
   const startedAt = performance.now();
-  const normalized = normalizeControlRoomApiBase(config.baseUrl);
-  if (!normalized) {
+  const trimmedToken = config.authToken?.trim() || null;
+  const parsedUrl = parseRemoteBackendUrl(config.baseUrl, {
+    hasAuthToken: Boolean(trimmedToken),
+  });
+  if (!parsedUrl.ok) {
     return {
       ok: false,
       latencyMs: 0,
-      error: "Enter a valid HTTP or HTTPS backend URL.",
+      error: parsedUrl.error,
     };
   }
-
-  try {
-    const parsed = new URL(normalized);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return {
-        ok: false,
-        latencyMs: 0,
-        error: "Backend URL must use http:// or https://.",
-      };
-    }
-  } catch {
-    return {
-      ok: false,
-      latencyMs: 0,
-      error: "Backend URL must be a valid absolute URL (e.g. https://host/prefix).",
-    };
-  }
+  const normalized = parsedUrl.normalizedBaseUrl;
 
   const api = new ControlRoomApi({
-    authToken: config.authToken?.trim() || null,
+    authToken: trimmedToken,
     baseUrl: normalized,
     credentialsMode: config.useCredentials ? "include" : undefined,
     expectedApiInstance: null,

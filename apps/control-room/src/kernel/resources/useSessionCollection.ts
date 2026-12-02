@@ -42,6 +42,89 @@ export function resolveSessionCollectionResourceState(
 
 const subscribeNoop = () => () => undefined;
 
+const FOCUS_REFRESH_DEBOUNCE_MS = 150;
+
+interface FocusRefreshOwner {
+  readonly refetchers: Set<() => void>;
+  timer: ReturnType<typeof setTimeout> | null;
+  readonly handleRefresh: () => void;
+}
+
+const focusRefreshOwners = new WeakMap<object, FocusRefreshOwner>();
+const inflightSessionLists = new WeakMap<object, Promise<SessionListResource>>();
+
+function loadSessionsShared(
+  api: ReturnType<typeof useKernel>["api"],
+  signal: AbortSignal,
+): Promise<SessionListResource> {
+  const existing = inflightSessionLists.get(api);
+  if (existing) {
+    return existing;
+  }
+  const request = api.sessions.list({ signal }).finally(() => {
+    if (inflightSessionLists.get(api) === request) {
+      inflightSessionLists.delete(api);
+    }
+  });
+  inflightSessionLists.set(api, request);
+  return request;
+}
+
+function registerSessionFocusRefresh(
+  api: ReturnType<typeof useKernel>["api"],
+  refetch: () => void,
+): () => void {
+  if (typeof window === "undefined") return () => undefined;
+  let owner = focusRefreshOwners.get(api);
+  if (!owner) {
+    const refetchers = new Set<() => void>();
+    const created: FocusRefreshOwner = {
+      refetchers,
+      timer: null,
+      handleRefresh: () => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+          return;
+        }
+        if (created.timer !== null) {
+          clearTimeout(created.timer);
+        }
+        created.timer = setTimeout(() => {
+          created.timer = null;
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+            return;
+          }
+          if (inflightSessionLists.has(api)) {
+            return;
+          }
+          const firstRefetch = created.refetchers.values().next().value;
+          if (firstRefetch) {
+            void firstRefetch();
+          }
+        }, FOCUS_REFRESH_DEBOUNCE_MS);
+      },
+    };
+    window.addEventListener("focus", created.handleRefresh);
+    document.addEventListener("visibilitychange", created.handleRefresh);
+    focusRefreshOwners.set(api, created);
+    owner = created;
+  }
+  owner.refetchers.add(refetch);
+  return () => {
+    const current = focusRefreshOwners.get(api);
+    if (!current) return;
+    current.refetchers.delete(refetch);
+    if (current.refetchers.size === 0) {
+      if (current.timer !== null) {
+        clearTimeout(current.timer);
+        current.timer = null;
+      }
+      window.removeEventListener("focus", current.handleRefresh);
+      document.removeEventListener("visibilitychange", current.handleRefresh);
+      focusRefreshOwners.delete(api);
+    }
+  };
+}
+
 export function useActiveSessionId(): string | null {
   const { api } = useKernel();
   return useSyncExternalStore(
@@ -64,7 +147,7 @@ export function useSessionCollection(): {
   const { api } = useKernel();
   const activeSessionId = useActiveSessionId();
   const load = useCallback(
-    ({ signal }: { signal: AbortSignal }) => api.sessions.list({ signal }),
+    ({ signal }: { signal: AbortSignal }) => loadSessionsShared(api, signal),
     [api],
   );
   const resource = useResource<SessionListResource>({
@@ -73,19 +156,10 @@ export function useSessionCollection(): {
     resourceKey: SESSIONS_PATH,
   });
   const refetch = resource.refetch;
-  useEffect(() => {
-    if (typeof window === "undefined") return undefined;
-    const handleRefresh = () => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      void refetch();
-    };
-    window.addEventListener("focus", handleRefresh);
-    document.addEventListener("visibilitychange", handleRefresh);
-    return () => {
-      window.removeEventListener("focus", handleRefresh);
-      document.removeEventListener("visibilitychange", handleRefresh);
-    };
-  }, [refetch]);
+  useEffect(
+    () => registerSessionFocusRefresh(api, refetch),
+    [api, refetch],
+  );
   const state = resolveSessionCollectionResourceState(resource, activeSessionId);
 
   return { resource, state };

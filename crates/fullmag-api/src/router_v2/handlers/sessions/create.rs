@@ -38,102 +38,153 @@ pub async fn create(
     let session_id = scene_document.scene.id.clone();
     let snapshot = scratch_snapshot(&session_id, name, &execution, scene_document.clone());
 
+    let _registry_transition = state.session_registry_transition.lock().await;
+    let new_ctx = Arc::new(crate::types::LiveSessionContext::new(
+        256,
+        u64::try_from(unix_time_millis_now()).unwrap_or(u64::MAX),
+    ));
+    {
+        let mut current = new_ctx.current_live_state.write().await;
+        new_ctx
+            .current_live_session_epoch
+            .fetch_add(1, Ordering::AcqRel);
+        *current = Some(snapshot.clone());
+    }
+
+    let make_current: bool;
+    let replaced_old_id: Option<String>;
+
     if request.create_new_slot {
-        let _transition = state.current_live_session_transition.lock().await;
-        let use_bound_slot = state.current_session_id().is_none()
-            && state.bound_session.current_live_state.read().await.is_none();
-        if use_bound_slot {
-            {
-                let mut current = state.current_live_state.write().await;
-                state
-                    .current_live_session_epoch
-                    .fetch_add(1, Ordering::AcqRel);
-                *current = Some(snapshot.clone());
-            }
-            state.insert_live_session(session_id.clone(), state.bound_session.clone(), true);
-            crate::live_accepted_projection::spawn_for_session(state.clone(), session_id.clone());
+        make_current = state.current_session_id().is_none();
+        replaced_old_id = None;
+    } else if request.replace_current {
+        let explicit_target_id = request
+            .replace_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
 
-            let display_revision = state.current_display_selection.read().await.revision;
-            let realtime_state = current_live_realtime_state_from_snapshot(
-                state.as_ref(),
-                &snapshot,
-                display_revision,
-            )
-            .await;
-            publish_current_live_realtime_batch_changed(state.as_ref(), &realtime_state, false, 0)
-                .await?;
-        } else {
-            let new_ctx = Arc::new(crate::types::LiveSessionContext::new(
-                256,
-                u64::try_from(unix_time_millis_now()).unwrap_or(u64::MAX),
+        let target: Option<(String, Arc<crate::types::LiveSessionContext>)> =
+            if let Some(ref target_id) = explicit_target_id {
+                if let Some(ctx) = state.get_live_session(target_id) {
+                    Some((target_id.clone(), ctx))
+                } else {
+                    let matches_bound = state
+                        .bound_session
+                        .current_live_state
+                        .read()
+                        .await
+                        .as_ref()
+                        .is_some_and(|existing| existing.session.session_id == *target_id);
+                    if matches_bound {
+                        Some((target_id.clone(), state.bound_session.clone()))
+                    } else {
+                        None
+                    }
+                }
+            } else if let Some(cur_id) = state.current_session_id() {
+                state.get_live_session(&cur_id).map(|ctx| (cur_id, ctx))
+            } else {
+                let bound_id = state
+                    .bound_session
+                    .current_live_state
+                    .read()
+                    .await
+                    .as_ref()
+                    .map(|existing| existing.session.session_id.clone());
+                bound_id.map(|id| (id, state.bound_session.clone()))
+            };
+
+        if let Some((old_id, old_ctx)) = target {
+            let _old_transition = old_ctx.current_live_session_transition.lock().await;
+            if let Some(expected_epoch) = request.replace_session_epoch {
+                let actual_epoch = old_ctx.current_live_session_epoch.load(Ordering::Acquire);
+                if actual_epoch != expected_epoch {
+                    return Err(ApiError::conflict_with_code(
+                        "request_context_stale",
+                        format!(
+                            "replace_session_epoch {expected_epoch} does not match target session '{old_id}' epoch {actual_epoch}"
+                        ),
+                    ));
+                }
+            }
+            let was_current = state.current_session_id().as_deref() == Some(old_id.as_str())
+                || state.current_session_id().is_none();
+            let old_state = state.with_live_session(old_ctx.clone());
+            reset_current_live_session_resources(&old_state).await;
+            *old_ctx.current_live_state.write().await = None;
+            old_ctx
+                .current_live_session_epoch
+                .fetch_add(1, Ordering::AcqRel);
+            state.cancel_session_projector(&old_id);
+            state.evict_session_router(&old_id);
+            replaced_old_id = Some(old_id);
+            make_current = was_current;
+        } else if let Some(ref missing_id) = explicit_target_id {
+            if request.replace_session_epoch.is_some() {
+                return Err(ApiError::conflict_with_code(
+                    "request_context_stale",
+                    format!("target session '{missing_id}' is no longer active"),
+                ));
+            }
+            return Err(ApiError::not_found_with_code(
+                "session_not_found",
+                format!("live session '{missing_id}' was not found"),
             ));
-            {
-                let mut current = new_ctx.current_live_state.write().await;
-                new_ctx
-                    .current_live_session_epoch
-                    .fetch_add(1, Ordering::AcqRel);
-                *current = Some(snapshot.clone());
+        } else {
+            if request.replace_session_epoch.is_some() {
+                return Err(ApiError::conflict_with_code(
+                    "request_context_stale",
+                    "no active target session matches replace_session_epoch",
+                ));
             }
-            let make_current = state.current_session_id().is_none();
-            state.insert_live_session(session_id.clone(), new_ctx.clone(), make_current);
-            let session_state = state.with_live_session(new_ctx);
-            crate::live_accepted_projection::spawn_for_session(
-                session_state.clone(),
-                session_id.clone(),
-            );
-
-            let display_revision = session_state.current_display_selection.read().await.revision;
-            let realtime_state = current_live_realtime_state_from_snapshot(
-                session_state.as_ref(),
-                &snapshot,
-                display_revision,
-            )
-            .await;
-            publish_current_live_realtime_batch_changed(
-                session_state.as_ref(),
-                &realtime_state,
-                false,
-                0,
-            )
-            .await?;
+            replaced_old_id = None;
+            make_current = state.current_session_id().is_none();
         }
     } else {
-        let _transition = state.current_live_session_transition.lock().await;
-        let previous_id = state
-            .current_live_state
-            .read()
-            .await
-            .as_ref()
-            .map(|existing| existing.session.session_id.clone());
-        let replacing = previous_id.is_some();
-        if replacing && !request.replace_current {
+        let has_active_current = if let Some(cur_id) = state.current_session_id() {
+            if let Some(ctx) = state.get_live_session(&cur_id) {
+                ctx.current_live_state.read().await.is_some()
+            } else {
+                false
+            }
+        } else {
+            state.bound_session.current_live_state.read().await.is_some()
+        };
+        if has_active_current {
             return Err(ApiError::conflict_with_code(
                 "session_already_active",
                 "an active local session already exists; set replace_current to replace it or create_new_slot to open a concurrent session",
             ));
         }
-        if let Some(prev_id) = previous_id {
-            // Remove only the replaced current slot, leaving other concurrent sessions intact.
-            state.remove_live_session(&prev_id);
-            reset_current_live_session_resources(&state).await;
-        }
-        {
-            let mut current = state.current_live_state.write().await;
-            state
-                .current_live_session_epoch
-                .fetch_add(1, Ordering::AcqRel);
-            *current = Some(snapshot.clone());
-        }
-        state.insert_live_session(session_id.clone(), state.bound_session.clone(), true);
-        crate::live_accepted_projection::spawn_for_session(state.clone(), session_id.clone());
-
-        let display_revision = state.current_display_selection.read().await.revision;
-        let realtime_state =
-            current_live_realtime_state_from_snapshot(state.as_ref(), &snapshot, display_revision)
-                .await;
-        publish_current_live_realtime_batch_changed(state.as_ref(), &realtime_state, false, 0)
-            .await?;
+        replaced_old_id = None;
+        make_current = true;
     }
+
+    state.register_or_rekey_live_session(
+        replaced_old_id.as_deref(),
+        session_id.clone(),
+        new_ctx.clone(),
+        make_current,
+    );
+    state.ensure_session_projector(session_id.clone(), new_ctx.clone());
+
+    let session_state = state.with_live_session(new_ctx);
+    let display_revision = session_state.current_display_selection.read().await.revision;
+    let realtime_state = current_live_realtime_state_from_snapshot(
+        session_state.as_ref(),
+        &snapshot,
+        display_revision,
+    )
+    .await;
+    publish_current_live_realtime_batch_changed(
+        session_state.as_ref(),
+        &realtime_state,
+        false,
+        0,
+    )
+    .await?;
 
     let scene = SceneResource::from_scene_document(scene_document).map_err(|error| {
         ApiError::internal(format!(
@@ -179,38 +230,53 @@ pub async fn delete_session(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    if let Some(ctx) = state.remove_live_session(&session_id) {
-        if Arc::ptr_eq(&ctx, &state.bound_session) {
-            let _transition = ctx.current_live_session_transition.lock().await;
-            let bound_state = state.with_live_session(ctx.clone());
-            reset_current_live_session_resources(&bound_state).await;
-            *ctx.current_live_state.write().await = None;
-            ctx.current_live_session_epoch.fetch_add(1, Ordering::AcqRel);
+    let _registry_transition = state.session_registry_transition.lock().await;
+    let target_ctx = if let Some(ctx) = state.get_live_session(&session_id) {
+        Some(ctx)
+    } else {
+        let matches_bound = state
+            .bound_session
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.session.session_id == session_id);
+        if matches_bound {
+            Some(state.bound_session.clone())
+        } else {
+            None
         }
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    let matches_bound = state
-        .bound_session
+    };
+
+    let Some(ctx) = target_ctx else {
+        return Err(ApiError::not_found_with_code(
+            "session_not_found",
+            format!("live session '{session_id}' was not found"),
+        ));
+    };
+
+    let _session_transition = ctx.current_live_session_transition.lock().await;
+    let matches_session_id = ctx
         .current_live_state
         .read()
         .await
         .as_ref()
         .is_some_and(|snapshot| snapshot.session.session_id == session_id);
-    if matches_bound {
-        state.cancel_session_projector(&session_id);
-        let _transition = state.bound_session.current_live_session_transition.lock().await;
-        reset_current_live_session_resources(&state).await;
-        *state.bound_session.current_live_state.write().await = None;
-        state
-            .bound_session
-            .current_live_session_epoch
-            .fetch_add(1, Ordering::AcqRel);
-        return Ok(StatusCode::NO_CONTENT);
+    if !matches_session_id {
+        state.remove_live_session(&session_id);
+        return Err(ApiError::not_found_with_code(
+            "session_not_found",
+            format!("live session '{session_id}' was not found"),
+        ));
     }
-    Err(ApiError::not_found_with_code(
-        "session_not_found",
-        format!("live session '{session_id}' was not found"),
-    ))
+
+    let target_state = state.with_live_session(ctx.clone());
+    reset_current_live_session_resources(&target_state).await;
+    *ctx.current_live_state.write().await = None;
+    ctx.current_live_session_epoch
+        .fetch_add(1, Ordering::AcqRel);
+    state.remove_live_session(&session_id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn validated_execution(
@@ -382,6 +448,8 @@ mod tests {
             device: "cpu".to_string(),
             precision: "double".to_string(),
             replace_current: false,
+            replace_session_id: None,
+            replace_session_epoch: None,
             create_new_slot: false,
             output_storage: None,
         };
@@ -404,6 +472,8 @@ mod tests {
             device: "cpu".to_string(),
             precision: "double".to_string(),
             replace_current: false,
+            replace_session_id: None,
+            replace_session_epoch: None,
             create_new_slot: false,
             output_storage: None,
         };
@@ -432,6 +502,8 @@ mod tests {
             device: "cpu".to_string(),
             precision: "double".to_string(),
             replace_current: false,
+            replace_session_id: None,
+            replace_session_epoch: None,
             create_new_slot: false,
             output_storage: None,
         };

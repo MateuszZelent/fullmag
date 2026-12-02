@@ -3867,6 +3867,7 @@ pub(crate) async fn import_session_commit_with_context(
     // fence until the replacement and its realtime publication are complete.
     // An import into an empty workspace has no request context to validate,
     // but it still must be serialized against other session transitions.
+    let _registry_transition = state.session_registry_transition.lock().await;
     let _transition = state.current_live_session_transition.lock().await;
     if let Some(context) = request_context {
         crate::validate_current_live_request_context(&state, context).await?;
@@ -3876,6 +3877,12 @@ pub(crate) async fn import_session_commit_with_context(
     // Drop queues, replay, and other session-owned side channels before the
     // imported snapshot becomes visible. The imported presentation below then
     // repopulates the workspace-specific stores from the archive.
+    let previous_session_id = state
+        .current_live_state
+        .read()
+        .await
+        .as_ref()
+        .map(|existing| existing.session.session_id.clone());
     crate::reset_current_live_session_resources(&state).await;
     {
         let mut current = state.current_live_state.write().await;
@@ -3884,6 +3891,16 @@ pub(crate) async fn import_session_commit_with_context(
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *current = Some(restored.clone());
     }
+    state.register_or_rekey_live_session(
+        previous_session_id.as_deref(),
+        restored.session.session_id.clone(),
+        state.bound_session.clone(),
+        false,
+    );
+    state.ensure_session_projector(
+        restored.session.session_id.clone(),
+        state.bound_session.clone(),
+    );
     {
         let mut selection = state.current_display_selection.write().await;
         *selection = restored.display_selection.clone();

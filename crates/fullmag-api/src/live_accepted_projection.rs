@@ -328,8 +328,8 @@ pub(crate) fn spawn_for_session(state: Arc<AppState>, session_id: String) {
     tokio::spawn(run_projector_loop(state, Some(cancel_rx)));
 }
 
-/// runtime.  The task remains idle for the native/legacy API lane and exits
-/// only with the process; current-session fencing makes a stale poll harmless.
+/// Legacy single-slot projector entrypoint retained only for compatibility in tests.
+#[allow(dead_code)]
 pub(crate) fn spawn(state: Arc<AppState>) {
     if !crate::live_accepted_execution::docker_api_only_runtime() {
         return;

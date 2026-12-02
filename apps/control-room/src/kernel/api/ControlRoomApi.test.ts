@@ -5914,9 +5914,10 @@ describe("ControlRoomApi", () => {
     }]);
   });
 
-  it("sends the local operator capability when publishing an execution profile", async () => {
+  it("sends the local operator capability in x-fullmag-operator-token while preserving API Bearer auth", async () => {
     let observedHeaders = new Headers();
     const api = new ControlRoomApi({
+      authToken: "api-bearer-secret",
       baseUrl: "http://127.0.0.1:8765",
       fetchImpl: async (_url, init) => {
         observedHeaders = new Headers(init?.headers);
@@ -5938,7 +5939,8 @@ describe("ControlRoomApi", () => {
       operatorCapability: "a".repeat(32),
     });
 
-    expect(observedHeaders.get("authorization")).toBe(`Bearer ${"a".repeat(32)}`);
+    expect(observedHeaders.get("x-fullmag-operator-token")).toBe("a".repeat(32));
+    expect(observedHeaders.get("authorization")).toBe("Bearer api-bearer-secret");
   });
 
   it("reads a durable project run without a current-session target", async () => {

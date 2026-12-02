@@ -195,7 +195,9 @@ export class RealtimeClient {
     }
     const instanceProtocol = pin ? `fullmag.api-instance.${pin}` : undefined;
     const authToken = this.options.authToken?.trim();
-    const authProtocol = authToken ? `fullmag.auth.${authToken}` : undefined;
+    const authProtocol = authToken
+      ? `fullmag.auth.b64.${toBase64UrlNoPad(authToken)}`
+      : undefined;
     const extraProtocols = [instanceProtocol, authProtocol].filter(
       (protocol): protocol is string => Boolean(protocol),
     );
@@ -347,6 +349,15 @@ function realtimeDiagnosticDetail(event: Record<string, unknown>): string {
       ? ` seq=${event.seq}`
       : "";
   return `${coalesced}${windowMs}${seq} changes=${changeSummary}${truncated}`.trim();
+}
+
+export function toBase64UrlNoPad(value: string): string {
+  const bytes = new TextEncoder().encode(value);
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += 1) {
+    binary += String.fromCharCode(bytes[index]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
 function byteLengthFromText(value: string): number {

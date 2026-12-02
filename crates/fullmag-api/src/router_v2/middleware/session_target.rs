@@ -13,20 +13,28 @@
 //! - `DELETE /v2/sessions/<id>` (with no subpath) is forwarded directly to the
 //!   root router so it matches the explicit session deletion handler.
 
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use axum::{
     body::Body,
     extract::State,
-    http::{Method, Request, Uri},
+    http::{HeaderValue, Method, Request, Uri},
     response::{IntoResponse, Response},
     Router,
 };
 use tower::ServiceExt;
 
 use crate::error::ApiError;
+use crate::router_v2::middleware::{request_id, version};
 use crate::types::{AppState, LiveSessionContext};
+
+fn attach_early_contract_headers(req_headers: &axum::http::HeaderMap, response: &mut Response) {
+    version::add_contract_headers(response);
+    let rid = request_id::resolve_request_id(req_headers);
+    if let Ok(val) = HeaderValue::from_str(&rid) {
+        response.headers_mut().insert("x-request-id", val);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RequestedSessionTarget {
@@ -50,8 +58,6 @@ struct SessionTargetDispatcher {
     root_state: Arc<AppState>,
     router_template: Router<Arc<AppState>>,
     root_router: Router,
-    /// Per-session cached `Router<()>` keyed by `session_id` + `LiveSessionContext` pointer identity.
-    router_cache: RwLock<HashMap<String, (usize, Router)>>,
 }
 
 impl SessionTargetDispatcher {
@@ -61,7 +67,6 @@ impl SessionTargetDispatcher {
             root_state,
             router_template,
             root_router,
-            router_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -76,7 +81,8 @@ impl SessionTargetDispatcher {
         let ptr_id = Arc::as_ptr(ctx) as usize;
         if let Some(id) = session_id {
             if let Some((cached_ptr, router)) = self
-                .router_cache
+                .root_state
+                .session_router_cache
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(id)
@@ -88,7 +94,8 @@ impl SessionTargetDispatcher {
             let session_state = self.root_state.with_live_session(ctx.clone());
             let built = self.router_template.clone().with_state(session_state);
             let mut cache = self
-                .router_cache
+                .root_state
+                .session_router_cache
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // Prune entries for sessions that were deleted from `live_sessions`.
@@ -152,24 +159,32 @@ async fn dispatch_session_target(
         let decoded_id = match percent_decode_segment(raw_segment) {
             Some(id) if !id.is_empty() => id,
             _ => {
-                return ApiError::bad_request(format!(
+                let mut response = ApiError::bad_request(format!(
                     "invalid percent-encoded session_id segment: '{raw_segment}'"
                 ))
                 .into_response();
+                attach_early_contract_headers(req.headers(), &mut response);
+                return response;
             }
         };
 
         let Some(ctx) = dispatcher.root_state.get_live_session(&decoded_id) else {
-            return ApiError::not_found_with_code(
+            let mut response = ApiError::not_found_with_code(
                 "session_not_found",
                 format!("live session '{decoded_id}' was not found"),
             )
             .into_response();
+            attach_early_contract_headers(req.headers(), &mut response);
+            return response;
         };
 
         let rewritten_uri = match rewrite_session_uri(req.uri(), rest) {
             Ok(uri) => uri,
-            Err(error) => return error.into_response(),
+            Err(error) => {
+                let mut response = error.into_response();
+                attach_early_contract_headers(req.headers(), &mut response);
+                return response;
+            }
         };
         *req.uri_mut() = rewritten_uri;
 

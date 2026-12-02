@@ -1410,7 +1410,7 @@ export class ControlRoomApi {
         { sessionScopeKey: options.sessionScopeKey, signal: options.signal },
         { path: { node_id: nodeId } },
         {
-          Authorization: `Bearer ${options.operatorCapability}`,
+          "x-fullmag-operator-token": options.operatorCapability,
           "If-Match": `"compute-node-policy:${nodeId}:${options.expectedRevision}"`,
         },
       ),
@@ -1424,7 +1424,7 @@ export class ControlRoomApi {
         input,
         { sessionScopeKey: options.sessionScopeKey, signal: options.signal },
         undefined,
-        { Authorization: `Bearer ${options.operatorCapability}` },
+        { "x-fullmag-operator-token": options.operatorCapability },
       ),
     outputStorageDefaults: (options?: RequestOptions) =>
       this.requestJson<OutputStorageDefaultsResource>(PLATFORM_OUTPUT_STORAGE_PATH, options),

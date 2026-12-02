@@ -17,7 +17,7 @@ import type { DiscoveredInstance } from "../api/apiTypes";
 export type TabRoute =
   | { readonly kind: "home" }
   | { readonly kind: "preview"; readonly id: string }
-  | { readonly kind: "session"; readonly slug: string; readonly port: number | null }
+  | { readonly kind: "session"; readonly slug: string; readonly port: number | null; readonly sessionId?: string | null }
   | { readonly kind: "instance"; readonly port: number }
   | { readonly kind: "default" };
 
@@ -112,7 +112,9 @@ export function tabRouteKey(route: TabRoute): string | null {
     case "instance":
       return `instance:${route.port}`;
     case "session":
-      return route.port === null ? "session" : `instance:${route.port}`;
+      return route.port === null
+        ? `session:${route.sessionId ?? route.slug}`
+        : `instance:${route.port}`;
     case "default":
       return null;
   }
@@ -148,10 +150,20 @@ export function activeTabRoute(state: ActiveTabState): Exclude<TabRoute, { kind:
   if (state.previewId) return { kind: "preview", id: state.previewId };
   if (!state.homeOpen) {
     if (state.activeSessionId && (state.localSessionCount ?? 0) > 1) {
-      return { kind: "session", slug: state.activeSessionId, port: null };
+      return {
+        kind: "session",
+        slug: state.activeSessionId,
+        port: null,
+        sessionId: state.activeSessionId,
+      };
     }
     if (state.currentSessionName !== null) {
-      return { kind: "session", slug: sessionSlug(state.currentSessionName), port: null };
+      return {
+        kind: "session",
+        slug: sessionSlug(state.currentSessionName),
+        port: null,
+        ...(state.activeSessionId ? { sessionId: state.activeSessionId } : {}),
+      };
     }
   }
   return { kind: "home" };

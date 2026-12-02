@@ -134,10 +134,33 @@ async fn acquire_workspace_for_restart_inner(
     allow_restored_terminal_without_display_timestamp: bool,
 ) -> Result<WorkspaceRestartAcquisition<'_>, ApiError> {
     let freeze = state.development_admission.begin_freeze().await?;
+    let _registry_transition = state.session_registry_transition.lock().await;
     let transition = state.current_live_session_transition.lock().await;
     let session_epoch = state
         .current_live_session_epoch
         .load(std::sync::atomic::Ordering::Acquire);
+
+    // Managed restart only hands off the primary bound session. Inspect all
+    // registered concurrent sessions and refuse cleanly if any additional
+    // live session exists (with an active scene or pending commands).
+    let mut additional_live_session_ids = Vec::new();
+    for (session_id, ctx) in state.all_live_sessions() {
+        if std::sync::Arc::ptr_eq(&ctx, &state.bound_session) {
+            continue;
+        }
+        let has_live_state = ctx.current_live_state.read().await.is_some();
+        let has_queued_commands = !ctx.current_control_queue.lock().await.is_empty();
+        if has_live_state || has_queued_commands {
+            additional_live_session_ids.push(session_id);
+        }
+    }
+    if !additional_live_session_ids.is_empty() {
+        additional_live_session_ids.sort();
+        return Err(not_restartable(&format!(
+            "cannot perform managed restart while additional live sessions are active: {}",
+            additional_live_session_ids.join(", ")
+        )));
+    }
 
     let snapshot = state.current_live_state.read().await.clone();
     {
@@ -373,7 +396,12 @@ fn is_idle_scratch(
         // run. Only that exact workspace artifact is equivalent to no input
         // script; other managed scripts still require terminal-run evidence.
         && (snapshot.session.script_path.is_empty()
-            || Path::new(&snapshot.session.script_path) == workspace_root.join("scene_document.py"))
+            || Path::new(&snapshot.session.script_path) == workspace_root.join("scene_document.py")
+            || Path::new(&snapshot.session.script_path)
+                == crate::script::scratch_scene_script_path(
+                    workspace_root,
+                    &snapshot.session.session_id,
+                ))
         && snapshot.stage_execution.is_none()
         && snapshot.live_state.is_none()
         && (scene.scene.source_of_truth == "ui" || trusted_restore)
@@ -1097,6 +1125,8 @@ mod tests {
             device: "cpu".to_string(),
             precision: "double".to_string(),
             replace_current: false,
+            replace_session_id: None,
+            replace_session_epoch: None,
             create_new_slot: false,
             output_storage: None,
         })

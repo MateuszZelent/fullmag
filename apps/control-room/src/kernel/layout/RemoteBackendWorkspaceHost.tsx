@@ -225,11 +225,12 @@ function RemoteBackendLobby({
     setCreating(true);
     setError(null);
     try {
+      const effectivePrecision = backend === "fem" ? "double" : precision;
       const created = await kernel.api.sessions.create({
         backend,
         device,
         name: name.trim(),
-        precision,
+        precision: effectivePrecision,
         create_new_slot: true,
         replace_current: false,
       });
@@ -368,7 +369,13 @@ function RemoteBackendLobby({
                 { label: "FEM", value: "fem" },
               ]}
               value={backend}
-              onValueChange={(value) => setBackend(value as "fdm" | "fem")}
+              onValueChange={(value) => {
+                const nextBackend = value as "fdm" | "fem";
+                setBackend(nextBackend);
+                if (nextBackend === "fem") {
+                  setPrecision("double");
+                }
+              }}
             />
           </div>
 
@@ -393,9 +400,9 @@ function RemoteBackendLobby({
               disabled={creating}
               options={[
                 { label: "Double (f64)", value: "double" },
-                { label: "Single (f32)", value: "single" },
+                { label: "Single (f32)", value: "single", disabled: backend === "fem" },
               ]}
-              value={precision}
+              value={backend === "fem" ? "double" : precision}
               onValueChange={(value) => setPrecision(value as "double" | "single")}
             />
           </div>

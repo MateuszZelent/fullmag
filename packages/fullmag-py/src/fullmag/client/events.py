@@ -224,10 +224,18 @@ class Subscription:
 class EventStream:
     """Background reader of the session's realtime events."""
 
-    def __init__(self, base_url: str, *, connect_timeout: float = 10.0, reconnect_max_s: float = 5.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        connect_timeout: float = 10.0,
+        reconnect_max_s: float = 5.0,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> None:
         self.base_url = base_url
         self.connect_timeout = connect_timeout
         self.reconnect_max_s = reconnect_max_s
+        self.headers: dict[str, str] = dict(headers) if headers else {}
         self.last_seq: Optional[int] = None
         self.hello: Optional[LiveEvent] = None
         self._subscriptions: list[Subscription] = []
@@ -284,7 +292,11 @@ class EventStream:
             query = "" if self.last_seq is None else "?" + urllib.parse.urlencode({"after_seq": self.last_seq})
             try:
                 self._connection = WebSocketConnection.connect(
-                    self.base_url, EVENTS_PATH + query, subprotocol=SUBPROTOCOL, timeout=self.connect_timeout
+                    self.base_url,
+                    EVENTS_PATH + query,
+                    subprotocol=SUBPROTOCOL,
+                    timeout=self.connect_timeout,
+                    headers=self.headers or None,
                 )
                 self._connection.settimeout(None)
                 self.connected.set()

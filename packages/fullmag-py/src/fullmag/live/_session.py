@@ -162,7 +162,9 @@ class LiveSession:
     def start_events(self) -> EventStream:
         """Start the realtime event stream; command waits then wake on events."""
         if self.events is None:
-            self.events = EventStream(self.client.url).start()
+            token = getattr(self.client.transport, "token", None)
+            headers = {"Authorization": f"Bearer {token}"} if token else None
+            self.events = EventStream(self.client.url, headers=headers).start()
             self.client.command_waiter = lambda _command_id, pause: self.events.wait_for_change(pause) if self.events else time.sleep(pause)
         return self.events
 

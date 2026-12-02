@@ -120,6 +120,31 @@ pub(crate) fn script_origin(workspace_root: &Path, script_path: &str) -> &'stati
     }
 }
 
+/// Per-session canonical script path for scratch sessions that have no input script.
+/// Isolates concurrent scratch sessions so syncing one never overwrites another.
+pub(crate) fn scratch_scene_script_path(workspace_root: &Path, session_id: &str) -> PathBuf {
+    let sanitized: String = session_id
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let folder = if sanitized.is_empty() {
+        "default"
+    } else {
+        sanitized.as_str()
+    };
+    workspace_root
+        .join("sessions")
+        .join(folder)
+        .join("scene_document.py")
+}
+
 /// Managed export copy for a user script: `<workspace_root>/exports/<stem>.canonical.py`.
 pub(crate) fn managed_export_copy_path(workspace_root: &Path, script_path: &Path) -> PathBuf {
     let stem = script_path
@@ -182,7 +207,7 @@ pub(crate) async fn sync_current_live_script_with_request(
         let script_path = if has_input_script {
             PathBuf::from(authored_script_path)
         } else {
-            workspace_root.join("scene_document.py")
+            scratch_scene_script_path(&workspace_root, &snapshot.session.session_id)
         };
         (
             script_path,
@@ -250,6 +275,15 @@ pub(crate) async fn sync_current_live_script_with_request(
         let script_path_for_helper = script_path.clone();
         let scene_document = scene_document.clone();
         run_blocking_script_operation(move || {
+            if let Some(parent) = script_path_for_helper.parent() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    ApiError::internal(format!(
+                        "failed to create scratch script directory '{}': {}",
+                        parent.display(),
+                        error
+                    ))
+                })?;
+            }
             render_scene_document_via_python_helper_bounded(
                 &repo_root,
                 &workspace_root,

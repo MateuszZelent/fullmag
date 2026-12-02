@@ -1,8 +1,9 @@
 "use client";
 
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect } from "react";
 
 import { ConnectRemoteBackendDialog } from "@/modules/start/home/ConnectRemoteBackendDialog";
+import { useSetLocalActivitySuspended } from "../KernelProvider";
 import { remoteBackends, useRemoteBackends } from "../remote/remoteBackends";
 import { useHomeViewOpen } from "./homeView";
 import { InstanceTabFrames } from "./InstanceTabFrames";
@@ -29,6 +30,14 @@ export function WorkspaceShell() {
     ? (remoteState.connections.find((conn) => conn.id === remoteState.activeRemoteId) ?? null)
     : null;
   const remoteInFront = activeRemote !== null;
+  const setLocalActivitySuspended = useSetLocalActivitySuspended();
+  useEffect(() => {
+    if (!setLocalActivitySuspended) return;
+    setLocalActivitySuspended(remoteInFront);
+    return () => {
+      setLocalActivitySuspended(false);
+    };
+  }, [remoteInFront, setLocalActivitySuspended]);
   const instanceInFront = !embedded && !remoteInFront && activePort !== null;
   const previewId = useSessionPreviewSelection();
   const visiblePreview = instanceInFront || remoteInFront ? null : previewId;

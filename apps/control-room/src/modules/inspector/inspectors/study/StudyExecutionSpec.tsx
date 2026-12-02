@@ -103,9 +103,7 @@ function ConnectedStudyExecutionInspectorPanel({
       buildHydratedStudyExecutionBaseline({
         globalDraft,
         gpuTelemetry: gpuTelemetry.data,
-        platformCapabilities: platformCapabilities.data as
-          | { lanes?: readonly { backend?: string; device?: string; status?: string }[] }
-          | null,
+        platformCapabilities: platformCapabilities.data,
         requestedDiscretization,
         runtimeStatus,
         sceneData,

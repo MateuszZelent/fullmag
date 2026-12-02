@@ -45,6 +45,14 @@ pub struct CreateSessionRequest {
     pub precision: String,
     #[serde(default)]
     pub replace_current: bool,
+    /// Optional explicit session ID to replace when `replace_current` is true.
+    /// Defaults to the current session when omitted.
+    #[serde(default)]
+    pub replace_session_id: Option<String>,
+    /// Optional optimistic-concurrency epoch guard for targeted replacement.
+    /// Returns `409 request_context_stale` if the target session's epoch no longer matches.
+    #[serde(default)]
+    pub replace_session_epoch: Option<u64>,
     /// When true, allocate a new concurrent live session slot without evicting
     /// existing live sessions (ADR 0069 Variant 2).
     #[serde(default)]

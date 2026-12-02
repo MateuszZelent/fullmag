@@ -707,8 +707,10 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
+        session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
         current_session_id: Arc::new(std::sync::RwLock::new(None)),
         live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        session_router_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
         bound_session: Arc::new(crate::types::LiveSessionContext::new(16, now_ms)),
     })
 }
@@ -1205,6 +1207,8 @@ async fn session_previews_coexist_with_live_run_and_close_independently() {
                 device: "cpu".into(),
                 precision: "double".into(),
                 replace_current: false,
+                replace_session_id: None,
+                replace_session_epoch: None,
                 create_new_slot: false,
                 output_storage: None,
             },
@@ -1394,6 +1398,8 @@ async fn model_readiness_reports_all_empty_scene_blockers_in_stable_order() {
                     name: "Empty".into(),
                     precision: "double".into(),
                     replace_current: false,
+                    replace_session_id: None,
+                    replace_session_epoch: None,
                     create_new_slot: false,
                     output_storage: None,
                 },
@@ -1960,7 +1966,8 @@ async fn create_scratch_session_preserves_fdm_gpu_precision_without_runtime_clai
         assert_eq!(body["status"]["requested_execution"]["device"], "gpu");
         assert_eq!(body["status"]["requested_execution"]["precision"], precision);
         assert!(body["status"]["fallback"].is_null());
-        let guard = state.current_live_state.read().await;
+        let current_ctx = state.current_live_session();
+        let guard = current_ctx.current_live_state.read().await;
         let snapshot = guard.as_ref().unwrap();
         assert_eq!(snapshot.session.requested_precision, precision);
         assert_eq!(snapshot.session.authored_requested_device, "gpu");
@@ -2121,6 +2128,8 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
                 device: "cpu".to_string(),
                 precision: "double".to_string(),
                 replace_current: false,
+                replace_session_id: None,
+                replace_session_epoch: None,
                 create_new_slot: false,
                 output_storage: None,
             }),
@@ -2141,6 +2150,8 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
                 device: "cpu".to_string(),
                 precision: "double".to_string(),
                 replace_current: true,
+                replace_session_id: None,
+                replace_session_epoch: None,
                 create_new_slot: false,
                 output_storage: None,
             }),
@@ -2204,7 +2215,7 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
 #[tokio::test]
 async fn create_scratch_session_replacement_resets_resources_and_invalidates() {
     let state = test_app_state();
-    let app = build_v2_router().with_state(state.clone());
+    let app = crate::router_v2::build_v2_app(state.clone());
     let first = app
         .clone()
         .oneshot(
@@ -2220,7 +2231,10 @@ async fn create_scratch_session_replacement_resets_resources_and_invalidates() {
         .await
         .unwrap();
     assert_eq!(first.status(), StatusCode::CREATED);
-    let mut events = state.current_live_realtime_events.subscribe();
+    let first_ctx = state.current_live_session();
+    let first_epoch = first_ctx
+        .current_live_session_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
 
     let command: SessionCommand = serde_json::from_value(serde_json::json!({
         "seq": 1,
@@ -2229,12 +2243,12 @@ async fn create_scratch_session_replacement_resets_resources_and_invalidates() {
         "created_at_unix_ms": 1
     }))
     .expect("test command must deserialize");
-    state
+    first_ctx
         .current_control_queue
         .lock()
         .await
         .push_back(command.clone());
-    state.current_command_responses.lock().await.push_back((
+    first_ctx.current_command_responses.lock().await.push_back((
         "stale-request".to_string(),
         CommandResponse {
             accepted: true,
@@ -2244,7 +2258,7 @@ async fn create_scratch_session_replacement_resets_resources_and_invalidates() {
             error: None,
         },
     ));
-    state
+    first_ctx
         .current_command_ledger
         .lock()
         .await
@@ -2257,8 +2271,8 @@ async fn create_scratch_session_replacement_resets_resources_and_invalidates() {
             completion_status: None,
             error: None,
         });
-    state.current_display_selection.write().await.revision = 9;
-    state
+    first_ctx.current_display_selection.write().await.revision = 9;
+    first_ctx
         .current_visualization_client_acks
         .write()
         .await
@@ -2275,10 +2289,10 @@ async fn create_scratch_session_replacement_resets_resources_and_invalidates() {
                 received_at_unix_ms: 1,
             },
         );
-    state
+    first_ctx
         .current_visualization_client_ack_revision
         .store(9, std::sync::atomic::Ordering::Relaxed);
-    state
+    first_ctx
         .current_live_state
         .write()
         .await
@@ -2308,22 +2322,36 @@ async fn create_scratch_session_replacement_resets_resources_and_invalidates() {
         .await
         .unwrap();
     assert_eq!(replacement.status(), StatusCode::CREATED);
-    assert!(state.current_control_queue.lock().await.is_empty());
-    assert!(state.current_command_responses.lock().await.is_empty());
-    assert!(state.current_command_ledger.lock().await.is_empty());
-    assert_eq!(state.current_display_selection.read().await.revision, 0);
-    assert!(state
+    let second_ctx = state.current_live_session();
+    assert!(
+        !Arc::ptr_eq(&first_ctx, &second_ctx),
+        "replacement must allocate a fresh LiveSessionContext"
+    );
+    // Old context is cleanly reset and invalidated.
+    assert!(first_ctx.current_control_queue.lock().await.is_empty());
+    assert!(first_ctx.current_command_responses.lock().await.is_empty());
+    assert!(first_ctx.current_command_ledger.lock().await.is_empty());
+    assert_eq!(first_ctx.current_display_selection.read().await.revision, 0);
+    assert!(first_ctx
         .current_visualization_client_acks
         .read()
         .await
         .is_empty());
     assert_eq!(
-        state
+        first_ctx
             .current_visualization_client_ack_revision
             .load(std::sync::atomic::Ordering::Relaxed),
         0
     );
-    assert!(state
+    assert!(first_ctx.current_live_state.read().await.is_none());
+    assert!(
+        first_ctx
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            > first_epoch
+    );
+    // New context starts clean with its initial invalidation event buffered in replay.
+    assert!(second_ctx
         .current_live_state
         .read()
         .await
@@ -2331,11 +2359,10 @@ async fn create_scratch_session_replacement_resets_resources_and_invalidates() {
         .unwrap()
         .preview
         .is_none());
-
-    let event = tokio::time::timeout(std::time::Duration::from_millis(100), events.recv())
-        .await
-        .expect("replacement must publish an invalidation event")
-        .expect("realtime channel must remain open");
+    let replay = second_ctx.current_live_realtime_replay.lock().await;
+    let event = replay
+        .back()
+        .expect("replacement must publish an initial invalidation event in replay");
     let event: LiveRealtimeServerEvent =
         serde_json::from_str(&event.json).expect("invalidation must serialize");
     let LiveRealtimeServerEvent::ResourceBatchChanged { payload, .. } = event else {
@@ -3462,8 +3489,10 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
+        session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
         current_session_id: Arc::new(std::sync::RwLock::new(None)),
         live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        session_router_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
         bound_session: Arc::new(crate::types::LiveSessionContext::new(16, now_ms)),
     });
 
@@ -18623,13 +18652,19 @@ async fn authoring_script_sync_renders_empty_workspace_scene_document() {
     );
     assert_eq!(json["written"], true);
     assert_eq!(json["source_kind"], "scene_document");
-    let script_path = script_dir.join("scene_document.py");
+    let guard = state.current_live_state.read().await;
+    let session_id = guard
+        .as_ref()
+        .expect("live snapshot")
+        .session
+        .session_id
+        .clone();
+    let script_path = crate::script::scratch_scene_script_path(&script_dir, &session_id);
     assert_eq!(json["script_path"], script_path.display().to_string());
     assert!(script_path.is_file());
     assert!(fs::read_to_string(&script_path)
         .expect("canonical scratch script should be readable")
         .contains("study = fm.study"));
-    let guard = state.current_live_state.read().await;
     assert_eq!(
         guard.as_ref().expect("live snapshot").session.script_path,
         script_path.display().to_string()
@@ -18692,7 +18727,7 @@ async fn scene_execution_intent_survives_unrelated_patch_and_export() {
     let json = body_json(response).await;
     assert_eq!(status, StatusCode::OK, "canonical export: {json:?}");
     assert_eq!(json["source_kind"], "scene_document");
-    let source = fs::read_to_string(script_dir.join("scene_document.py")).unwrap();
+    let source = fs::read_to_string(json["script_path"].as_str().unwrap()).unwrap();
     let stage_interactive = source.find(".interactive(True)").expect("stage flag is exported");
     let stage_wait = source.find(".wait_for_solve(False)").expect("stage wait is exported");
     assert!(source.rfind(".interactive(False)").expect("workspace flag is exported") > stage_interactive);
@@ -58008,19 +58043,30 @@ async fn multi_session_concurrent_slots_isolate_status_objects_and_delete() {
 
 #[tokio::test]
 async fn bearer_auth_middleware_enforces_token_on_v2_http_and_ws() {
-    let state = test_app_state();
-    let token: Option<Arc<str>> = Some(Arc::from("hpc-secret-token"));
-    let app = crate::router_v2::build_v2_app(state).layer(axum::middleware::from_fn_with_state(
-        token,
-        crate::router_v2::middleware::auth::bearer_auth_middleware,
-    ));
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
-    // Missing token -> 401
+    let state = test_app_state();
+    // Include characters like '=', '+', '/', and spaces to prove b64url subprotocol handles arbitrary secrets.
+    let raw_token = "hpc-secret/token+with=chars 42";
+    let token: Option<Arc<str>> = Some(Arc::from(raw_token));
+    let app = crate::router_v2::build_v2_app(state)
+        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .route(
+            "/v1/internal/live/current/snapshot",
+            axum::routing::post(|| async { "ok" }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            token,
+            crate::router_v2::middleware::auth::bearer_auth_middleware,
+        ));
+
+    // Missing token -> 401 with standard API contract headers + WWW-Authenticate
     let missing = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/v2/sessions")
+                .header("x-request-id", "req-unauth-1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -58031,6 +58077,42 @@ async fn bearer_auth_middleware_enforces_token_on_v2_http_and_ws() {
         missing.headers().get(header::WWW_AUTHENTICATE).unwrap(),
         "Bearer"
     );
+    assert_eq!(
+        missing.headers().get("x-api-contract-version").unwrap(),
+        "1.0.0"
+    );
+    assert!(missing.headers().get("x-fullmag-api-instance").is_some());
+    assert_eq!(
+        missing.headers().get("x-request-id").unwrap(),
+        "req-unauth-1"
+    );
+
+    // Internal routes are ALSO protected when token is set
+    let internal_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/internal/live/current/snapshot")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(internal_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // /healthz remains open without auth
+    let health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
 
     // Wrong token -> 401
     let wrong = app
@@ -58052,7 +58134,7 @@ async fn bearer_auth_middleware_enforces_token_on_v2_http_and_ws() {
         .oneshot(
             Request::builder()
                 .uri("/v2/sessions")
-                .header(header::AUTHORIZATION, "Bearer hpc-secret-token")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -58060,9 +58142,32 @@ async fn bearer_auth_middleware_enforces_token_on_v2_http_and_ws() {
         .unwrap();
     assert_eq!(valid.status(), StatusCode::OK);
 
-    // Valid WebSocket auth subprotocol passes auth middleware (does not return 401)
-    let ws_subprotocol = app
+    // Valid WebSocket base64url-no-pad auth subprotocol -> 200
+    let b64_token = URL_SAFE_NO_PAD.encode(raw_token.as_bytes());
+    let ws_b64 = app
         .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions")
+                .header(
+                    header::SEC_WEBSOCKET_PROTOCOL,
+                    format!("fullmag.live.v1, fullmag.auth.b64.{b64_token}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_b64.status(), StatusCode::OK);
+
+    // Legacy raw WS subprotocol fallback still works for ASCII-safe tokens
+    let ascii_app = crate::router_v2::build_v2_app(test_app_state()).layer(
+        axum::middleware::from_fn_with_state(
+            Some(Arc::<str>::from("hpc-secret-token")),
+            crate::router_v2::middleware::auth::bearer_auth_middleware,
+        ),
+    );
+    let ws_subprotocol = ascii_app
         .oneshot(
             Request::builder()
                 .uri("/v2/sessions")
@@ -58076,6 +58181,24 @@ async fn bearer_auth_middleware_enforces_token_on_v2_http_and_ws() {
         .await
         .unwrap();
     assert_eq!(ws_subprotocol.status(), StatusCode::OK);
+
+    // x-fullmag-operator-token coexists with Authorization: Bearer <api-token>
+    let operator_secret = "0123456789abcdef0123456789abcdef";
+    let mut coexist_headers = axum::http::HeaderMap::new();
+    coexist_headers.insert(
+        header::AUTHORIZATION,
+        axum::http::HeaderValue::from_str(&format!("Bearer {raw_token}")).unwrap(),
+    );
+    coexist_headers.insert(
+        "x-fullmag-operator-token",
+        axum::http::HeaderValue::from_static(operator_secret),
+    );
+    assert!(
+        crate::router_v2::middleware::compute_operator_auth::is_authorized(
+            &coexist_headers,
+            Some(operator_secret),
+        )
+    );
 
     // OPTIONS preflight is never blocked by Bearer auth
     let preflight = app
@@ -58091,6 +58214,350 @@ async fn bearer_auth_middleware_enforces_token_on_v2_http_and_ws() {
     assert_ne!(preflight.status(), StatusCode::UNAUTHORIZED);
 }
 
+#[tokio::test]
+async fn multi_session_targeted_replace_delete_invalidation_scripts_and_restart_guard() {
+    use sha2::{Digest, Sha256};
+
+    let mut state = test_app_state();
+    let workspace_dir = std::env::temp_dir().join(format!(
+        "fullmag-multi-session-review-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&workspace_dir).unwrap();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test state");
+        state_mut.repo_root = crate::script::repo_root();
+        state_mut.current_workspace_root = workspace_dir.clone();
+    }
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    // 1. Create two concurrent scratch sessions A and B
+    let resp_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Session A",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), StatusCode::CREATED);
+    let id_a = body_json(resp_a).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Session B",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), StatusCode::CREATED);
+    let id_b = body_json(resp_b).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ctx_a = state.get_live_session(&id_a).unwrap();
+    let ctx_b = state.get_live_session(&id_b).unwrap();
+    assert!(!Arc::ptr_eq(&ctx_a, &ctx_b));
+    assert!(!Arc::ptr_eq(&ctx_a, &state.bound_session));
+    assert!(!Arc::ptr_eq(&ctx_b, &state.bound_session));
+
+    // Populate complete valid SceneDocuments with distinct scene names & objects so
+    // canonical Python script rendering succeeds and produces distinct scripts/hashes.
+    {
+        let mut scene_a = sample_scene_document();
+        scene_a.scene.id = id_a.clone();
+        scene_a.scene.name = "Session Alpha Scene".to_string();
+        if let Some(obj) = scene_a.objects.first_mut() {
+            obj.id = "obj_a".to_string();
+            obj.name = "Object Alpha".to_string();
+        }
+        ctx_a
+            .current_live_state
+            .write()
+            .await
+            .as_mut()
+            .unwrap()
+            .scene_document = Some(scene_a);
+
+        let mut scene_b = sample_scene_document();
+        scene_b.scene.id = id_b.clone();
+        scene_b.scene.name = "Session Beta Scene".to_string();
+        if let Some(obj) = scene_b.objects.first_mut() {
+            obj.id = "obj_b".to_string();
+            obj.name = "Object Beta".to_string();
+        }
+        ctx_b
+            .current_live_state
+            .write()
+            .await
+            .as_mut()
+            .unwrap()
+            .scene_document = Some(scene_b);
+    }
+
+    // 2. Sync scratch scripts for A then B -> distinct paths, contents, and SHA-256 hashes!
+    let sync_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{id_a}/model/syncs"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sync_a_status = sync_a.status();
+    let sync_a_json = body_json(sync_a).await;
+    assert_eq!(sync_a_status, StatusCode::OK, "sync_a failed: {sync_a_json:?}");
+    let path_a = PathBuf::from(sync_a_json["script_path"].as_str().unwrap());
+
+    let sync_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{id_b}/model/syncs"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sync_b_status = sync_b.status();
+    let sync_b_json = body_json(sync_b).await;
+    assert_eq!(sync_b_status, StatusCode::OK, "sync_b failed: {sync_b_json:?}");
+    let path_b = PathBuf::from(sync_b_json["script_path"].as_str().unwrap());
+
+    assert_ne!(path_a, path_b);
+    let bytes_a = fs::read(&path_a).expect("session A script must still exist after B syncs");
+    let bytes_b = fs::read(&path_b).expect("session B script must exist");
+    assert_ne!(bytes_a, bytes_b);
+    assert_ne!(Sha256::digest(&bytes_a), Sha256::digest(&bytes_b));
+
+    // 3. Managed restart guard refuses while additional live sessions exist
+    let restart_err =
+        match crate::router_v2::handlers::platform::development_restart::acquire_workspace_for_restart(
+            state.as_ref(),
+        )
+        .await
+        {
+            Ok(_) => panic!("managed restart must refuse when additional live sessions exist"),
+            Err(err) => err,
+        };
+    assert!(
+        restart_err.message.contains(&id_a) && restart_err.message.contains(&id_b),
+        "restart guard error should list active sessions, got: {}",
+        restart_err.message
+    );
+
+    // 4. Targeted replacement of B: wrong epoch -> 409 request_context_stale
+    let epoch_b = ctx_b
+        .current_live_session_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let stale_replace = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Session C Stale",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double",
+                        "replace_current": true,
+                        "replace_session_id": id_b,
+                        "replace_session_epoch": epoch_b + 99
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_replace.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(stale_replace).await["code"], "request_context_stale");
+
+    // 5. Targeted replacement of B with matching epoch -> 201, A survives untouched!
+    let replace_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Session C",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double",
+                        "replace_current": true,
+                        "replace_session_id": id_b,
+                        "replace_session_epoch": epoch_b
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replace_b.status(), StatusCode::CREATED);
+    let id_c = body_json(replace_b).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(id_c, id_b);
+    assert!(ctx_b.current_live_state.read().await.is_none());
+    assert!(
+        ctx_b
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            > epoch_b
+    );
+    assert!(
+        !state
+            .session_router_cache
+            .read()
+            .unwrap()
+            .contains_key(&id_b),
+        "replaced session B must be evicted from router cache"
+    );
+    // Session A survived untouched and is still current!
+    assert_eq!(state.current_session_id().as_deref(), Some(id_a.as_str()));
+    let scene_a_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{id_a}/model/scene"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scene_a_resp.status(), StatusCode::OK);
+    assert_eq!(body_json(scene_a_resp).await["objects"][0]["id"], "obj_a");
+
+    // 6. Delete A (while router cache holds A) -> invalidates ctx_a, bumps epoch, evicts router cache, /current fails over to C
+    assert!(state.session_router_cache.read().unwrap().contains_key(&id_a));
+    let epoch_a = ctx_a
+        .current_live_session_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let delete_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{id_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_a.status(), StatusCode::NO_CONTENT);
+    assert!(ctx_a.current_live_state.read().await.is_none());
+    assert!(
+        ctx_a
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            > epoch_a
+    );
+    assert!(!state.session_router_cache.read().unwrap().contains_key(&id_a));
+
+    // Deleted session 404 carries API contract headers
+    let missing_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{id_a}/status"))
+                .header("x-request-id", "req-404-check")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_a.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing_a.headers().get("x-api-contract-version").unwrap(),
+        "1.0.0"
+    );
+    assert!(missing_a.headers().get("x-fullmag-api-instance").is_some());
+    assert_eq!(
+        missing_a.headers().get("x-request-id").unwrap(),
+        "req-404-check"
+    );
+
+    // 7. After failover to C, POST /v2/sessions with create_new_slot=false & replace_current=false MUST return 409 (never 201!)
+    assert_eq!(state.current_session_id().as_deref(), Some(id_c.as_str()));
+    let implicit_conflict = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Should Conflict",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double",
+                        "create_new_slot": false,
+                        "replace_current": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(implicit_conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        body_json(implicit_conflict).await["code"],
+        "session_already_active"
+    );
+
+    let _ = fs::remove_dir_all(&workspace_dir);
+}
+
 #[test]
 fn openapi_v2_exposes_explicit_session_id_paths_and_delete() {
     let doc = crate::openapi_v2::openapi_json();
@@ -58104,4 +58571,12 @@ fn openapi_v2_exposes_explicit_session_id_paths_and_delete() {
     assert!(params.iter().any(|p| p["name"] == "session_id"
         && p["in"] == "path"
         && p["required"] == true));
+    let bearer = &doc["components"]["securitySchemes"]["bearerAuth"];
+    assert_eq!(bearer["type"], "http");
+    assert_eq!(bearer["scheme"], "bearer");
+    assert!(doc["security"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.get("bearerAuth").is_some()));
 }

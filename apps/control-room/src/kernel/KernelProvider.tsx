@@ -7,7 +7,7 @@ import { SavedResultsPlaybackController } from "./saved-results/SavedResultsPlay
 import { homeView } from "./layout/homeView";
 import { sessionPreviewSelection } from "./layout/sessionPreviewSelection";
 
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import {
   DIAGNOSTICS_SESSION_ERRORS_PATH,
@@ -595,9 +595,16 @@ function ProjectWorkspaceShortcutConnector({
   return null;
 }
 
-function SessionRuntimeConnectors({ kernel }: { kernel: KernelApi }) {
+function SessionRuntimeConnectors({
+  kernel,
+  suspended = false,
+}: {
+  kernel: KernelApi;
+  suspended?: boolean;
+}) {
   const sessions = useSessionCollection();
   const savedRun = useSavedRunSelection();
+  if (suspended) return null;
   if (savedRun) return <ProjectWorkspaceShortcutConnector kernel={kernel} canCreateSession={false} />;
   if (sessions.state !== "ready") {
     return <ProjectWorkspaceShortcutConnector kernel={kernel} canCreateSession={sessions.state === "no-session"} />;
@@ -1245,8 +1252,15 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
   return null;
 }
 
+const KernelActivityControlContext = createContext<((suspended: boolean) => void) | null>(null);
+
+export function useSetLocalActivitySuspended(): ((suspended: boolean) => void) | null {
+  return useContext(KernelActivityControlContext);
+}
+
 export function KernelProvider({ children, connection }: KernelProviderProps) {
   const [kernel] = useState(() => createKernel(connection));
+  const [localActivitySuspended, setLocalActivitySuspended] = useState(false);
 
   useEffect(() => {
     if (connection?.sessionId !== undefined) {
@@ -1255,15 +1269,17 @@ export function KernelProvider({ children, connection }: KernelProviderProps) {
   }, [connection?.sessionId, kernel]);
 
   return (
-    <KernelContext.Provider value={kernel}>
-      <SessionRuntimeConnectors kernel={kernel} />
-      <BrowserAuditConnector kernel={kernel} />
-      <DiagnosticRecorderConnector kernel={kernel} />
-      <SessionErrorConnector kernel={kernel} />
-      <PerformanceDiagnosticsConnector kernel={kernel} />
-      <Viewport3DResourceLifecycleConnector kernel={kernel} />
-      <InstanceTabVisibilityConnector />
-      {children}
-    </KernelContext.Provider>
+    <KernelActivityControlContext.Provider value={setLocalActivitySuspended}>
+      <KernelContext.Provider value={kernel}>
+        <SessionRuntimeConnectors kernel={kernel} suspended={localActivitySuspended} />
+        <BrowserAuditConnector kernel={kernel} />
+        <DiagnosticRecorderConnector kernel={kernel} />
+        <SessionErrorConnector kernel={kernel} />
+        <PerformanceDiagnosticsConnector kernel={kernel} />
+        <Viewport3DResourceLifecycleConnector kernel={kernel} />
+        <InstanceTabVisibilityConnector />
+        {children}
+      </KernelContext.Provider>
+    </KernelActivityControlContext.Provider>
   );
 }

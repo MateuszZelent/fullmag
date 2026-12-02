@@ -182,6 +182,7 @@ describe("NewProblemDialog", () => {
 
       expect(create).toHaveBeenCalledWith({
         backend: "fdm",
+        create_new_slot: true,
         device: "cpu",
         name: expect.stringMatching(/^Simulation /),
         output_storage: expect.objectContaining({
@@ -226,6 +227,7 @@ describe("NewProblemDialog", () => {
 
       expect(create).toHaveBeenCalledWith({
         backend: "fem",
+        create_new_slot: true,
         device: "cpu",
         name: expect.stringMatching(/^Simulation /),
         output_storage: expect.objectContaining({
@@ -260,11 +262,44 @@ describe("NewProblemDialog", () => {
     }
   });
 
-  it("requires explicit shared-checkbox confirmation before replacement", async () => {
+  it("creates a concurrent session slot by default when another session is active", async () => {
+    sessionReadbackState.identity = {
+      requestScopeEpoch: "api-1:4",
+      sessionEpoch: "epoch-a",
+      sessionId: "session-a",
+    };
+    const create = vi.fn(async () => createResponse(1, "session-b"));
+    const { body, dispose } = await mountDialog({ create, hasActiveSession: true });
+
+    try {
+      const createButton = findButton(body, "Create simulation");
+      expect(createButton.disabled).toBe(false);
+
+      await act(async () => submitDialog(body));
+      await settle();
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({
+        create_new_slot: true,
+        replace_current: false,
+      }));
+      expect(create.mock.calls[0]?.[0]).not.toHaveProperty("replace_session_id");
+      expect(create.mock.calls[0]?.[0]).not.toHaveProperty("replace_session_epoch");
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("requires explicit shared-checkbox confirmation and sends target session identity on targeted replacement", async () => {
+    sessionReadbackState.identity = {
+      requestScopeEpoch: "api-1:7",
+      sessionEpoch: "epoch-active-7",
+      sessionId: "session-active-b",
+    };
     const create = vi.fn(async () => createResponse(9));
     const { body, dispose } = await mountDialog({ create, hasActiveSession: true });
 
     try {
+      await act(async () => findRadio(body, "Replace current").click());
+
       const createButton = findButton(body, "Create simulation");
       const checkbox = findElements(
         body,
@@ -282,7 +317,10 @@ describe("NewProblemDialog", () => {
       await act(async () => submitDialog(body));
       await settle();
       expect(create).toHaveBeenCalledWith(expect.objectContaining({
+        create_new_slot: false,
         replace_current: true,
+        replace_session_id: "session-active-b",
+        replace_session_epoch: 7,
       }));
     } finally {
       await dispose();
@@ -290,6 +328,11 @@ describe("NewProblemDialog", () => {
   });
 
   it("invalidates a replacement by session identity when its state version resets", async () => {
+    sessionReadbackState.identity = {
+      requestScopeEpoch: "api-1:2",
+      sessionEpoch: "epoch-prev",
+      sessionId: "session-prev",
+    };
     const create = vi.fn(async () => createResponse(0, "session-fem-replacement"));
     const { body, invalidations, dispose } = await mountDialog({
       create,
@@ -297,6 +340,8 @@ describe("NewProblemDialog", () => {
     });
 
     try {
+      await act(async () => findRadio(body, "Replace current").click());
+
       const checkbox = findElements(
         body,
         (element) => element.tagName === "INPUT",

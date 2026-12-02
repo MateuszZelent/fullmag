@@ -59,7 +59,12 @@ class FakeEventServer:
         headers = {line.split(":", 1)[0].strip().lower(): line.split(":", 1)[1].strip() for line in lines if ":" in line}
         path = request_line.split(" ")[1]
         query = {key: values[-1] for key, values in parse_qs(urlsplit(path).query).items()}
-        self.connections.append({"path": urlsplit(path).path, "query": query, "protocol": headers.get("sec-websocket-protocol")})
+        self.connections.append({
+            "path": urlsplit(path).path,
+            "query": query,
+            "protocol": headers.get("sec-websocket-protocol"),
+            "headers": headers,
+        })
         if headers.get("sec-websocket-protocol") != "fullmag.live.v1":
             client.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
             client.close()

@@ -11994,6 +11994,17 @@ export interface components {
             output_storage?: null | components["schemas"]["OutputStorageSettingsSchema"];
             precision: components["schemas"]["ScratchSessionPrecision"];
             replace_current?: boolean;
+            /**
+             * Format: int64
+             * @description Optional optimistic-concurrency epoch guard for targeted replacement.
+             *     Returns `409 request_context_stale` if the target session's epoch no longer matches.
+             */
+            replace_session_epoch?: number | null;
+            /**
+             * @description Optional explicit session ID to replace when `replace_current` is true.
+             *     Defaults to the current session when omitted.
+             */
+            replace_session_id?: string | null;
         };
         CreateSessionResponse: {
             revisions: components["schemas"]["ScratchSessionRevisionsResource"];

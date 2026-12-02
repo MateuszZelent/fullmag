@@ -4,6 +4,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { installSimulationPreparationTestDom } from "@/kernel/layout/simulationPreparationTestDom.test-support";
+import { KernelContext } from "@/kernel/KernelContext";
+import type { KernelApi } from "@/kernel/types";
 
 import { ANALYSIS_VIEW_PREFERENCES_STORAGE_KEY, serializeAnalysisViewPreferences } from "./analysisViewPreferences";
 import { useAnalysisViewPreferencesHydration } from "./useAnalysisViewPreferencesHydration";
@@ -86,6 +88,75 @@ describe("analysis preference hydration", () => {
 
       expect(container.textContent).toBe("resonance.modal-driven");
       expect(values.get(ANALYSIS_VIEW_PREFERENCES_STORAGE_KEY)).toContain('"resonance-fmr":"resonance.modal-driven"');
+    } finally {
+      mountedPreferences = null;
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("isolates selectedDatasetRef per (apiBaseUrl, sessionId) scope", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const values = new Map<string, string>();
+    Object.defineProperty(globalThis.window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => values.set(key, value),
+      },
+    });
+
+    const listenersA = new Set<() => void>();
+    let activeSession = "session-a";
+    const kernel = {
+      api: {
+        getBaseUrl: () => "https://remote.example/backend_1",
+        getActiveSessionId: () => activeSession,
+        subscribeActiveSessionId: (listener: () => void) => {
+          listenersA.add(listener);
+          return () => listenersA.delete(listener);
+        },
+      },
+    } as unknown as KernelApi;
+
+    function DatasetProbe() {
+      const prefs = useAnalysisViewPreferencesHydration();
+      useEffect(() => {
+        mountedPreferences = prefs;
+      }, [prefs]);
+      return <span>{prefs.preferences.selectedDatasetRef ?? "none"}</span>;
+    }
+
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () =>
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <DatasetProbe />
+          </KernelContext.Provider>,
+        ),
+      );
+      expect(container.textContent).toBe("none");
+
+      await act(async () => {
+        mountedPreferences?.setSelectedDatasetRef("dataset://session-a/run-1");
+      });
+      expect(container.textContent).toBe("dataset://session-a/run-1");
+
+      // Switching to session-b must NOT leak session-a's selectedDatasetRef.
+      await act(async () => {
+        activeSession = "session-b";
+        listenersA.forEach((listener) => listener());
+      });
+      expect(container.textContent).toBe("none");
+
+      // Switching back to session-a restores session-a's selection.
+      await act(async () => {
+        activeSession = "session-a";
+        listenersA.forEach((listener) => listener());
+      });
+      expect(container.textContent).toBe("dataset://session-a/run-1");
     } finally {
       mountedPreferences = null;
       await act(async () => root.unmount());

@@ -9139,6 +9139,22 @@
           },
           "replace_current": {
             "type": "boolean"
+          },
+          "replace_session_epoch": {
+            "description": "Optional optimistic-concurrency epoch guard for targeted replacement.\nReturns `409 request_context_stale` if the target session's epoch no longer matches.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "replace_session_id": {
+            "description": "Optional explicit session ID to replace when `replace_current` is true.\nDefaults to the current session when omitted.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -52898,6 +52914,13 @@
           "zl_mumax3_central_v1"
         ],
         "type": "string"
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "description": "Optional Bearer token required when FULLMAG_API_AUTH_TOKEN is configured",
+        "scheme": "bearer",
+        "type": "http"
       }
     }
   },
@@ -103383,6 +103406,12 @@
       }
     }
   },
+  "security": [
+    {},
+    {
+      "bearerAuth": []
+    }
+  ],
   "tags": [
     {
       "description": "Server-level health, capabilities, and API documents",

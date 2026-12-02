@@ -1796,6 +1796,8 @@ mod scratch_session_lifecycle_tests {
                 device: "cpu".to_string(),
                 precision: "double".to_string(),
                 replace_current: false,
+                replace_session_id: None,
+                replace_session_epoch: None,
                 create_new_slot: false,
                 output_storage: None,
             }),
@@ -1810,6 +1812,8 @@ mod scratch_session_lifecycle_tests {
                 device: "cpu".to_string(),
                 precision: "double".to_string(),
                 replace_current: true,
+                replace_session_id: None,
+                replace_session_epoch: None,
                 create_new_slot: false,
                 output_storage: None,
             }),
@@ -1872,6 +1876,8 @@ mod scratch_session_lifecycle_tests {
                 device: "cpu".to_string(),
                 precision: "double".to_string(),
                 replace_current: false,
+                replace_session_id: None,
+                replace_session_epoch: None,
                 create_new_slot: false,
                 output_storage: None,
             }),
@@ -1936,6 +1942,8 @@ mod scratch_session_lifecycle_tests {
                     device: "cpu".to_string(),
                     precision: "double".to_string(),
                     replace_current: true,
+                    replace_session_id: None,
+                    replace_session_epoch: None,
                     create_new_slot: false,
                     output_storage: None,
                 }),
@@ -2671,8 +2679,10 @@ async fn run_api_server() {
         feature_flags,
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
+        session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
         current_session_id: Arc::new(std::sync::RwLock::new(None)),
         live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        session_router_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
         bound_session: Arc::new(crate::types::LiveSessionContext::new(256, 0)),
     });
 
@@ -2787,8 +2797,9 @@ async fn run_api_server() {
             diagnostic_reason.unwrap_or("runtime-failure-fence")
         );
     } else {
-        // Register any startup-restored session in the multi-session registry so
-        // explicit `/v2/sessions/{session_id}/...` requests can address it immediately.
+        // Register any startup-restored session in the multi-session registry and
+        // start its single cancellable projector only after restores, owner
+        // preparation, and owner publication have succeeded.
         if let Some(restored_id) = state
             .current_live_state
             .read()
@@ -2796,11 +2807,14 @@ async fn run_api_server() {
             .as_ref()
             .map(|snapshot| snapshot.session.session_id.clone())
         {
-            state.insert_live_session(restored_id, state.bound_session.clone(), true);
+            state.register_or_rekey_live_session(
+                None,
+                restored_id.clone(),
+                state.bound_session.clone(),
+                true,
+            );
+            state.ensure_session_projector(restored_id, state.bound_session.clone());
         }
-        // Start the background projector only after restores, owner
-        // preparation, and owner publication have succeeded.
-        live_accepted_projection::spawn(state.clone());
     };
 
     let cors = router_v2::middleware::cors::cors_layer();
@@ -2874,6 +2888,10 @@ async fn run_api_server() {
         let app = attach_static_web_fallback(app.with_state(state.clone()), static_web_root.as_deref());
         app.layer(axum::middleware::from_fn(
             cold_runtime_diagnostic_only_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            api_auth_token,
+            router_v2::middleware::auth::bearer_auth_middleware,
         ))
         // Keep the normal request/contract pin behavior for both allowed
         // diagnostic responses and cold-mode rejections. These outer layers
@@ -4821,6 +4839,9 @@ where
             .await
             .clear();
     }
+    let registered_bootstrap_session_id = first_session_epoch
+        .is_some()
+        .then(|| next.session.session_id.clone());
     {
         let mut current = state.current_live_state.write().await;
         if let Some(epoch) = first_session_epoch {
@@ -4830,6 +4851,15 @@ where
         }
         accepted_scope = current_live_publisher_scope(state, &next);
         *current = Some(next);
+    }
+    if let Some(bootstrap_id) = registered_bootstrap_session_id {
+        state.register_or_rekey_live_session(
+            None,
+            bootstrap_id.clone(),
+            state.bound_session.clone(),
+            state.current_session_id().is_none(),
+        );
+        state.ensure_session_projector(bootstrap_id, state.bound_session.clone());
     }
     if !matches!(kind, CurrentLiveSyncKind::AuthoringGridSnapshot) {
         crate::router_v2::handlers::sessions::status::record_current_live_heartbeat(state).await;

@@ -817,6 +817,8 @@ CreateSessionRequest = TypedDict(
         'output_storage': 'Optional[OutputStorageSettingsSchema]',
         'precision': 'ScratchSessionPrecision',
         'replace_current': 'bool',
+        'replace_session_epoch': 'Optional[int]',
+        'replace_session_id': 'Optional[str]',
     },
     total=False,
 )
