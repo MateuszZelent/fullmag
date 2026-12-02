@@ -6561,6 +6561,7 @@ mod tests {
                 .as_nanos()
         ));
         let context = crate::artifacts::FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "terminal-adaptive-attempt".to_string(),
             ir_version: "v0".to_string(),
             source_hash: None,
@@ -8271,6 +8272,7 @@ mod tests {
                 .as_nanos()
         ));
         let context = crate::artifacts::FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "direct-minimizer-terminal-artifacts".to_string(),
             ir_version: "v0".to_string(),
             source_hash: None,
@@ -8386,6 +8388,7 @@ mod tests {
                 .as_nanos()
         ));
         let context = crate::artifacts::FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "direct-minimizer-terminal-field-union".to_string(),
             ir_version: "v0".to_string(),
             source_hash: None,
@@ -8467,6 +8470,7 @@ mod tests {
                 .as_nanos()
         ));
         let context = crate::artifacts::FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "direct-minimizer-step-271".to_string(),
             ir_version: "v0".to_string(),
             source_hash: None,
@@ -8524,6 +8528,7 @@ mod tests {
                 .as_nanos()
         ));
         let context = crate::artifacts::FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "direct-minimizer-cadence-dedup".to_string(),
             ir_version: "v0".to_string(),
             source_hash: None,

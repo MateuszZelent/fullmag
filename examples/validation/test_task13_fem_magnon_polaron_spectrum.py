@@ -56,6 +56,7 @@ Dual-mode validation script:
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import os
@@ -870,12 +871,14 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     ir_relax = _build_coupled_relax_ir("cpu")
     _, relax_summary, relax_out_dir, relax_log = run_problem_direct(ir_relax, until_s=1.0e-9)
     n_nodes = len(ir_relax["geometry_assets"]["fem_mesh_assets"][0]["mesh"]["nodes"])
-    # Load real relaxed u field from fields/u/step_*.json
-    u_dir = relax_out_dir / "fields" / "u"
-    u_files = sorted(u_dir.glob("step_*.json"))
-    assert u_files, f"Missing relaxed mechanical u snapshot in {u_dir}"
-    eq_u0_path = u_files[-1]
-    u0_raw = json.loads(eq_u0_path.read_text(encoding="utf-8"))
+    assert relax_summary is not None, relax_log
+    step = relax_summary["final_step"]
+    residual = relax_summary["final_elastic_residual_norm"]
+    assert isinstance(step, int) and math.isfinite(residual) and 0.0 <= residual <= 1.0e-10
+    eq_u0_path = relax_out_dir / "fields" / "u" / f"step_{step:06d}.json"
+    u0_bytes = eq_u0_path.read_bytes()
+    u0_raw = json.loads(u0_bytes)
+    assert u0_raw["step"] == step
     u0_vals = np.asarray(u0_raw["values"], dtype=np.float64).reshape(n_nodes, 3)
     assert np.all(np.isfinite(u0_vals)), "Non-finite equilibrium u0"
     assert float(np.max(np.abs(u0_vals))) > 1.0e-18, (
@@ -884,8 +887,31 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
 
     certified_eq = {
         "u0_tensor_id": str(eq_u0_path),
-        "elastic_residual_norm": 1.0e-12,
+        "u0_sha256": hashlib.sha256(u0_bytes).hexdigest(),
+        "elastic_residual_norm": residual,
     }
+    assert fm.EquilibriumMechanicalState.from_ir(certified_eq).to_ir() == certified_eq
+    try:
+        fm.EquilibriumMechanicalState(str(eq_u0_path))
+    except ValueError as exc:
+        assert "elastic_residual_norm" in str(exc)
+    else:
+        raise AssertionError("independent displacement file accepted without an explicit residual")
+
+    # Change an actual displacement component, preserving both the JSON shape and byte count.
+    changed = bytearray(u0_bytes)
+    start = changed.index(b"[", changed.index(b'"values"'))
+    digit = next(i for i in range(start, len(changed)) if 48 <= changed[i] <= 57)
+    changed[digit] = ord("2") if changed[digit] == ord("1") else ord("1")
+    assert len(changed) == len(u0_bytes) and json.loads(changed)["values"] != u0_raw["values"]
+    replaced = relax_out_dir / "tampered_u0.json"
+    replaced.write_bytes(changed)
+    bad_pin = _build_coupled_eigen_ir(
+        name="t13_replaced_u0", device="cpu",
+        equilibrium_mechanics={**certified_eq, "u0_tensor_id": str(replaced)},
+    )
+    rc, _, _, diagnostics = run_problem_direct(bad_pin, expect_ok=False)
+    assert rc != 0 and "u0_sha256 mismatch" in diagnostics, diagnostics
 
     _check_planned_anisotropy(certified_eq)
 
@@ -1059,6 +1085,10 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
         assert spec_path.is_file(), f"Missing {spec_path} (tree: {list(out_eig.rglob('*'))})"
         assert disp_path.is_file(), f"Missing {disp_path}"
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        proof = spec["equilibrium_mechanics"]
+        assert proof["residual_source"] == "author-supplied" and proof["producer"] is None
+        assert proof["elastic_residual_norm"] == residual and proof["u0_sha256"] == certified_eq["u0_sha256"]
+        assert proof["pin_supplied"]
         modes = spec.get("modes") or spec.get("samples", [{}])[0].get("modes", [])
         assert len(modes) >= 4, f"Expected >= 4 coupled modes on {device}, got {len(modes)}"
         assert [m["raw_mode_index"] for m in modes if "mode_fields" in m] == [1]

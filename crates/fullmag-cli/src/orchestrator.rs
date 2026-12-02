@@ -11645,12 +11645,14 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 equilibrium_mechanics,
                 ..
             } => {
-                if equilibrium_mechanics.as_ref().is_some_and(|eq| {
+                let requested = equilibrium_mechanics.as_ref()
+                    .or(stage.ir.equilibrium_mechanical_state.as_ref());
+                if requested.is_some_and(|eq| {
                     eq.u0_tensor_id.trim().eq_ignore_ascii_case("stage_handoff:previous_relax")
                 }) {
-                    if let Some(prev_eq) = continuation_equilibrium_mechanics.clone() {
-                        *equilibrium_mechanics = Some(prev_eq);
-                    }
+                    *equilibrium_mechanics = Some(continuation_equilibrium_mechanics.clone().ok_or_else(|| {
+                        anyhow!("InvalidEquilibriumMechanicalState: previous_relax has no converged quasistatic displacement at its final step")
+                    })?);
                 }
             }
             _ => {}
@@ -12935,14 +12937,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         continuation_stage_source = Some(next_continuation_stage_source);
         continuation_fem_mesh_payload = next_continuation_fem_mesh_payload;
         continuation_relax_handoff = next_relax_handoff;
-        if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. })
-            && stage_result.status == fullmag_runner::RunStatus::Completed
-            && !stage_failed
-            && matches!(
-                &execution_plan.backend_plan,
-                BackendPlanIR::Fem(fem) if fem.mechanics.is_some()
-            )
-        {
+        if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. }) {
+            // Every relaxation supersedes the older state, including one with no final displacement.
+            continuation_equilibrium_mechanics = None;
             let sampling = stage.ir.study.sampling();
             let u_output_scheduled = sampling.outputs.iter().any(|out| {
                 matches!(
@@ -12955,50 +12952,16 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             }) || sampling.stage_autosave.as_ref().is_some_and(|sa| {
                 sa.fields.iter().any(|f| f.quantity == "u")
             });
-            let u_dir = current_stage_artifact_dir.join("fields").join("u");
-            let mut latest_u: Option<PathBuf> = None;
-            if u_output_scheduled || u_dir.is_dir() {
-                let max_attempts = if u_output_scheduled { 200 } else { 1 };
-                for _attempt in 0..max_attempts {
-                    if let Ok(entries) = fs::read_dir(&u_dir) {
-                        let mut paths: Vec<PathBuf> = entries
-                            .flatten()
-                            .map(|e| e.path())
-                            .filter(|p| {
-                                p.is_file()
-                                    && p.file_name()
-                                        .and_then(|n| n.to_str())
-                                        .is_some_and(|n| {
-                                            n.starts_with("step_") && n.ends_with(".json")
-                                        })
-                            })
-                            .collect();
-                        paths.sort();
-                        if let Some(last) = paths.pop() {
-                            latest_u = Some(last);
-                            break;
-                        }
-                    }
-                    if max_attempts > 1 {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
+            if !stage_failed && !forced_relax_handoff
+                && stage_result.status == fullmag_runner::RunStatus::Completed
+                && stage_result.completion.as_ref().is_some_and(|c| c.status == "completed" && c.converged)
+            {
+                if let Some(last) = stage_result.steps.last() {
+                    continuation_equilibrium_mechanics = fullmag_runner::mechanical_equilibrium::capture_quasistatic(
+                        &execution_plan.backend_plan, last, &stage_result.final_magnetization,
+                        &current_stage_artifact_dir, &run_id, &current_stage_id, u_output_scheduled,
+                    ).map_err(|error| anyhow!(error.message))?;
                 }
-            }
-            if let Some(u_path) = latest_u {
-                // I5: Never spoof 0.0 when elastic_residual_norm is missing, NaN, or negative!
-                // Missing/invalid residual propagates as NaN so downstream certification fails closed.
-                let res_norm = stage_result
-                    .steps
-                    .last()
-                    .map(|s| s.elastic_residual_norm)
-                    .filter(|v| v.is_finite() && *v >= 0.0)
-                    .unwrap_or(f64::NAN);
-                continuation_equilibrium_mechanics =
-                    Some(fullmag_ir::EquilibriumMechanicalStateIR {
-                        u0_tensor_id: u_path.to_string_lossy().into_owned(),
-                        eps0_tensor_id: None,
-                        elastic_residual_norm: res_norm,
-                    });
             }
         }
         continuation_source = Some(continuation_source_from_backend_plan(

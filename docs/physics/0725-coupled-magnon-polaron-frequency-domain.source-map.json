@@ -33,6 +33,7 @@
       "id": "eq-mp-coupled-pencil",
       "symbols": ["L_B_mp", "omega_lambda", "K_qu_uq", "nu_herm"],
       "sources": [
+        "source-quasistatic-handoff",
         "source-fem-cubic-crystal-derivatives",
         "source-fem-lowest-positive",
         "source-fem-lowest-full",
@@ -96,6 +97,12 @@
       "path": "native/include/fullmag_coupled_susceptibility.hpp",
       "symbol": "record_column",
       "responsibility": "Applies the conjugate weak unit-field load to a certified physical tangent response and normalizes by magnetic volume and vacuum permeability."
+    },
+    {
+      "id": "source-quasistatic-handoff",
+      "path": "crates/fullmag-runner/src/mechanical_equilibrium.rs",
+      "symbol": "capture_quasistatic",
+      "responsibility": "Binds the measured residual and final displacement to the converged stage, domain and equilibrium magnetization used in the linearization."
     },
     {
       "id": "source-fem-lowest-positive",

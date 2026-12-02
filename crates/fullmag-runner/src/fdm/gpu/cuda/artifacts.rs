@@ -1045,6 +1045,7 @@ mod tests {
             std::process::id()
         ));
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "cuda-time-only-stream".into(),
             ir_version: "v0".into(),
             source_hash: None,
@@ -1147,6 +1148,7 @@ mod tests {
             provenance: ProvenancePlanIR::default(),
         };
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "cuda-step-fields".into(),
             ir_version: problem.ir_version.clone(),
             source_hash: None,

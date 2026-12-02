@@ -5171,6 +5171,11 @@ fn validate_equilibrium_mechanical_state(
             "{label}.eps0_tensor_id must not be empty when provided"
         ));
     }
+    if state.u0_sha256.as_ref().is_some_and(|pin| {
+        pin.len() != 64 || !pin.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        errors.push(format!("{label}.u0_sha256 must contain 64 hexadecimal digits"));
+    }
     if !state.elastic_residual_norm.is_finite() || state.elastic_residual_norm < 0.0 {
         errors.push(format!(
             "{label}.elastic_residual_norm must be finite and >= 0"

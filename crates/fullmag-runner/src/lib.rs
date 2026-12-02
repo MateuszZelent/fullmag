@@ -191,6 +191,7 @@ pub use native_fem_cuda_trace::{fem_cuda_trace_available, FemCudaTrace, FemCudaT
 pub use native_fem::prepare_fem_mesh_space;
 #[cfg(feature = "fem-gpu")]
 pub use native_fem::finalize_native_fem_gpu_modal_runtime;
+pub mod mechanical_equilibrium;
 mod observation;
 mod observation_runtime;
 mod physics_graph_execution;

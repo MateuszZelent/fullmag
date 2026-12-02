@@ -130,23 +130,32 @@ fn parse_u0_json_values(val: &serde_json::Value) -> Result<Vec<f64>, RunError> {
 
 /// Load and strictly validate equilibrium mechanical displacement `u0` from the certified
 /// `EquilibriumMechanicalStateIR` file path (`3 * expected_parent_nodes` finite floats).
-pub fn load_and_validate_equilibrium_u0(
-    eq: Option<&EquilibriumMechanicalStateIR>,
+fn load_and_validate_equilibrium_u0(
+    eq: &EquilibriumMechanicalStateIR,
     expected_parent_nodes: usize,
     context: &str,
-) -> Result<Vec<f64>, RunError> {
-    let path_str = validate_equilibrium_mechanics_metadata(eq, context)?;
+) -> Result<(Vec<f64>, serde_json::Value), RunError> {
+    let path_str = validate_equilibrium_mechanics_metadata(Some(eq), context)?;
     let raw_bytes = std::fs::read(&path_str).map_err(|err| RunError {
         message: format!(
             "InvalidEquilibriumMechanicalState: failed to read equilibrium u0_tensor_id '{path_str}': {err}"
         ),
     })?;
+    let provenance = crate::mechanical_equilibrium::verify_bytes(eq, &raw_bytes)?;
     let json_val: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|err| RunError {
         message: format!(
             "InvalidEquilibriumMechanicalState: failed to parse equilibrium u0_tensor_id '{path_str}' as JSON: {err}"
         ),
     })?;
-    let u0 = parse_u0_json_values(&json_val)?;
+    if json_val.get("observable").is_some() && (
+        json_val["observable"] != "u" || json_val["location"] != "node"
+        || json_val["component_count"] != 3 || json_val["component_order"] != "xyz"
+    ) {
+        return Err(RunError { message: "InvalidEquilibriumMechanicalState: expected a nodal xyz displacement snapshot".into() });
+    }
+    let u0 = crate::mechanical_equilibrium::parent_displacement(
+        &json_val, parse_u0_json_values(&json_val)?, expected_parent_nodes,
+    )?;
     let expected_len = expected_parent_nodes * 3;
     if u0.len() != expected_len {
         return Err(RunError {
@@ -167,7 +176,7 @@ pub fn load_and_validate_equilibrium_u0(
             ),
         });
     }
-    Ok(u0)
+    Ok((u0, provenance))
 }
 
 fn magnetization_aos_to_soa(m_aos: &[[f64; 3]]) -> Vec<f64> {
@@ -876,14 +885,16 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
     validate_harmonic_element_topology(plan, outputs)?;
     let (write_strain, write_stress) = requested_element_tensors(outputs);
     let n_parent = plan.mesh.nodes.len();
-    let u0_nodal = if plan.is_elastic_only() && plan.equilibrium_mechanics.is_none() {
-        vec![0.0_f64; 3 * n_parent]
+    let (u0_nodal, equilibrium_provenance) = if let Some(eq) = &plan.equilibrium_mechanics {
+        crate::mechanical_equilibrium::verify_consumer(eq, &plan.equilibrium_magnetization, || {
+            crate::mechanical_equilibrium::fem_domain(&plan.mesh, &plan.object_segments, &plan.mesh_parts, mech)
+        })?;
+        let (values, provenance) = load_and_validate_equilibrium_u0(eq, n_parent, "frequency_response")?;
+        (values, Some(provenance))
+    } else if plan.is_elastic_only() {
+        (vec![0.0_f64; 3 * n_parent], None)
     } else {
-        load_and_validate_equilibrium_u0(
-            plan.equilibrium_mechanics.as_ref(),
-            n_parent,
-            "frequency_response",
-        )?
+        return Err(RunError { message: "InvalidEquilibriumMechanicalState: missing equilibrium_mechanics for coupled frequency_response".into() });
     };
     if plan.frequencies_hz.values_hz.is_empty() {
         return Err(RunError {
@@ -1195,6 +1206,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
 
         let sweep_v1 = serde_json::json!({
             "schema_version": "magnetic_response_sweep.v1",
+            "equilibrium_mechanics": equilibrium_provenance,
             "backend_engine_id": engine_id,
             "cudss_npivots_max": resp.measured_cudss_pivots,
             "cudss_npivots_status": resp.cudss_pivot_status,
@@ -1219,6 +1231,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         });
         let sweep_v2 = serde_json::json!({
             "schema_version": "magnetic_response_sweep.v2",
+            "equilibrium_mechanics": equilibrium_provenance,
             "source_sweep_artifact": "response/magnetic_response_sweep.v1.json",
             "status": "completed",
             "complete": true,
@@ -1233,6 +1246,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         });
         let manifest = serde_json::json!({
             "schema_version": "frequency_domain_manifest.v1",
+            "equilibrium_mechanics": equilibrium_provenance,
             "solve_kind": "coupled_magnon_polaron_driven_response",
             "observables": crate::frequency_response::coupled_driven_manifest_observables(plan.is_elastic_only(), susceptibility),
             "backend_engine_id": engine_id,
@@ -1327,14 +1341,16 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
         });
     };
     let n_parent = plan.mesh.nodes.len();
-    let u0_nodal = if plan.is_elastic_only() && plan.equilibrium_mechanics.is_none() {
-        vec![0.0_f64; 3 * n_parent]
+    let (u0_nodal, equilibrium_provenance) = if let Some(eq) = &plan.equilibrium_mechanics {
+        crate::mechanical_equilibrium::verify_consumer(eq, &plan.equilibrium_magnetization, || {
+            crate::mechanical_equilibrium::fem_domain(&plan.mesh, &plan.object_segments, &plan.mesh_parts, mech)
+        })?;
+        let (values, provenance) = load_and_validate_equilibrium_u0(eq, n_parent, "eigenmodes")?;
+        (values, Some(provenance))
+    } else if plan.is_elastic_only() {
+        (vec![0.0_f64; 3 * n_parent], None)
     } else {
-        load_and_validate_equilibrium_u0(
-            plan.equilibrium_mechanics.as_ref(),
-            n_parent,
-            "eigenmodes",
-        )?
+        return Err(RunError { message: "InvalidEquilibriumMechanicalState: missing equilibrium_mechanics for coupled eigenmodes".into() });
     };
 
     validate_coupled_spectral_feature_support(
@@ -1567,6 +1583,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
 
         let spectrum_v2 = serde_json::json!({
             "schema_version": "eigen_spectrum.v2",
+            "equilibrium_mechanics": equilibrium_provenance,
             "backend_engine_id": engine_id,
             "coupled_mechanics": true,
             "congruently_scaled": true,
@@ -1587,6 +1604,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
         });
         let manifest = serde_json::json!({
             "schema_version": "frequency_domain_manifest.v1",
+            "equilibrium_mechanics": equilibrium_provenance,
             "solve_kind": "coupled_magnon_polaron_modal_eigen",
             "backend_engine_id": engine_id,
             "artifacts": {

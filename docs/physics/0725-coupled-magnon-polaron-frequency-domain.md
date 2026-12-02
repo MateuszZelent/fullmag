@@ -383,6 +383,17 @@ rotational stress. Air cells are zero outside the active mechanical domain.
 (mp-fd-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
+The quasistatic stage handoff binds the displacement file to the residual
+measured on the same accepted step. Its producer records the run, stage, step,
+resolved static plan, topology and final magnetization. The spectral consumer
+checks the displacement bytes, the topology and the magnetization before
+linearizing. The source plan identifies the material, constraints and loads of
+the preceding relaxation, including static loads that need not occur in a sweep.
+For independent input files the residual is supplied by the author. A
+SHA-256 pin verifies those file bytes. Spectral output records the source of
+the residual so an externally supplied value can be distinguished from a
+solver measurement.
+
 The native study runner exports the coupled response from the mechanical and magnetic
 degrees of freedom. The accepted FEM worker uses a magnetic FMR publication schema.
 Its preflight reports `accepted_coupled_driven_artifacts_unsupported` before a
@@ -556,6 +567,7 @@ Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/wo
 
 | Path | Symbol | Responsibility | Evidence status |
 |---|---|---|---|
+| `crates/fullmag-runner/src/mechanical_equilibrium.rs` | `capture_quasistatic` | Connects a converged quasistatic displacement and its measured residual to the spectral linearization. | `implemented` |
 | `packages/fullmag-py/src/fullmag/world.py` | `frequency_response_stage` | Existing stage-first frequency-response lowering and Floquet metadata entrypoint. | `implemented` |
 | `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp` | `apply_Aomega` | Existing phase-aware magnetic linearized dynamic pencil operator. | `implemented` |
 | `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp` | `assemble_coupled_magnon_polaron_3d` | 3D open/clamped/`floquet_airbox` coupled magnon–polaron pencil assembly with disjoint $K_{qq}^{\text{mel},0}$, $K_{uu}^{\text{rot}}(\mathbf{m}_0)$, $N_i^*$-conjugated $A_{qu}(\mathbf{k})$, and unscaled dynamic magnetostatics. | `implemented` |

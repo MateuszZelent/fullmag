@@ -3068,6 +3068,7 @@ mod tests {
             std::process::id()
         ));
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "native-field-barrier".into(),
             ir_version: "v0".into(),
             source_hash: None,
@@ -3141,6 +3142,7 @@ mod tests {
         let output = tempfile::tempdir().expect("temporary artifact output");
         let autosave = tempfile::tempdir().expect("temporary autosave output");
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "blocked-artifact-writer".into(),
             ir_version: "v0".into(),
             source_hash: None,
@@ -3336,6 +3338,7 @@ mod tests {
             std::process::id()
         ));
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "failed-fdm-gpu-run".into(),
             ir_version: "v0".into(),
             source_hash: None,
@@ -3660,6 +3663,7 @@ mod tests {
             std::process::id()
         ));
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "transport".into(),
             ir_version: "v0".into(),
             source_hash: None,
@@ -3728,6 +3732,7 @@ mod tests {
     fn regular_zarr_metadata_batches_samples_and_publishes_frame_index_after_shapes() {
         let output = tempfile::tempdir().expect("temporary run output");
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "zarr-metadata-batch".into(),
             ir_version: "v0".into(),
             source_hash: None,
@@ -3831,6 +3836,7 @@ mod tests {
     fn zarr_field_sample_indexes_survive_interleaved_buffer_flushes() {
         let output = tempfile::tempdir().expect("temporary run output");
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "zarr-sample-index".into(),
             ir_version: "v0".into(),
             source_hash: None,
@@ -3928,6 +3934,7 @@ mod tests {
             std::process::id()
         ));
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "transport-zarr".into(),
             ir_version: "v0".into(),
             source_hash: None,
@@ -4003,6 +4010,7 @@ mod tests {
             std::process::id()
         ));
         let field_context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "exact-physics-streaming".into(),
             ir_version: "v0".into(),
             source_hash: None,
@@ -4187,6 +4195,7 @@ mod tests {
             let output = tempfile::tempdir().expect("temporary field output");
             let recording = tempfile::tempdir().expect("temporary stage recording");
             let context = FieldArtifactContext {
+                snapshot_owner: None,
                 problem_name: "offset-field-clock".into(),
                 ir_version: "v0".into(),
                 source_hash: None,
@@ -4257,6 +4266,7 @@ mod tests {
             std::process::id()
         ));
         let field_context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "stage-autosave-t0".into(),
             ir_version: "v0".into(),
             source_hash: None,
@@ -4333,6 +4343,7 @@ mod tests {
             std::process::id()
         ));
         let field_context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "autosave-provenance".into(),
             ir_version: "v0".into(),
             source_hash: None,
@@ -4449,6 +4460,7 @@ mod tests {
             std::process::id()
         ));
         let field_context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "fdm-multilayer-provenance".into(),
             ir_version: "v0".into(),
             source_hash: Some("source-hash".into()),
@@ -4631,6 +4643,7 @@ mod tests {
             std::process::id()
         ));
         let context = FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "fem-receipt-stream".into(),
             ir_version: "v0".into(),
             source_hash: None,

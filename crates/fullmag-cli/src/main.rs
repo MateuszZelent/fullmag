@@ -1140,6 +1140,7 @@ fn direct_run_summary(
         "final_e_mel": result.steps.last().map(|step| step.e_mel),
         "final_e_el": result.steps.last().map(|step| step.e_el),
         "final_e_kin_el": result.steps.last().map(|step| step.e_kin_el),
+        "final_step": result.steps.last().map(|step| step.step),
         "final_elastic_residual_norm": result.steps.last().map(|step| step.elastic_residual_norm),
         "mech_amg_coarse_relax_type": result.steps.last().map(|step| step.mech_amg_coarse_relax_type),
         "mech_max_pcg_iters": result.steps.last().map(|step| step.mech_max_pcg_iters),

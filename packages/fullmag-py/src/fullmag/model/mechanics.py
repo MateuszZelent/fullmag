@@ -1709,7 +1709,8 @@ class EquilibriumMechanicalState:
 
     u0_tensor_id: str
     eps0_tensor_id: str | None = None
-    elastic_residual_norm: float = 0.0
+    elastic_residual_norm: float | None = None
+    u0_sha256: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "u0_tensor_id", require_non_empty(self.u0_tensor_id, "u0_tensor_id"))
@@ -1717,11 +1718,18 @@ class EquilibriumMechanicalState:
             object.__setattr__(
                 self, "eps0_tensor_id", require_non_empty(self.eps0_tensor_id, "eps0_tensor_id")
             )
-        object.__setattr__(
-            self,
-            "elastic_residual_norm",
-            _require_non_negative_scalar(self.elastic_residual_norm, "elastic_residual_norm"),
-        )
+        residual = self.elastic_residual_norm
+        if residual is None:
+            if self.u0_tensor_id.casefold() != "stage_handoff:previous_relax":
+                raise ValueError("elastic_residual_norm is required for an independent displacement file")
+            # The orchestrator replaces this placeholder with the measured residual.
+            residual = 0.0
+        object.__setattr__(self, "elastic_residual_norm", _require_non_negative_scalar(residual, "elastic_residual_norm"))
+        if self.u0_sha256 is not None:
+            pin = self.u0_sha256
+            if not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdefABCDEF" for c in pin):
+                raise ValueError("u0_sha256 must contain 64 hexadecimal digits")
+            object.__setattr__(self, "u0_sha256", pin.lower())
 
     def to_ir(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -1730,6 +1738,8 @@ class EquilibriumMechanicalState:
         }
         if self.eps0_tensor_id is not None:
             payload["eps0_tensor_id"] = self.eps0_tensor_id
+        if self.u0_sha256 is not None:
+            payload["u0_sha256"] = self.u0_sha256
         return payload
 
     @classmethod
@@ -1739,7 +1749,8 @@ class EquilibriumMechanicalState:
         return cls(
             u0_tensor_id=str(raw["u0_tensor_id"]),
             eps0_tensor_id=str(raw["eps0_tensor_id"]) if raw.get("eps0_tensor_id") is not None else None,
-            elastic_residual_norm=float(raw.get("elastic_residual_norm", 0.0)),  # type: ignore[arg-type]
+            elastic_residual_norm=float(raw["elastic_residual_norm"]) if raw.get("elastic_residual_norm") is not None else None,  # type: ignore[arg-type]
+            u0_sha256=str(raw["u0_sha256"]) if raw.get("u0_sha256") is not None else None,
         )
 
 

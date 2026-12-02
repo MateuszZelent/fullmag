@@ -135,22 +135,29 @@ fn parse_u0_json_values(val: &serde_json::Value) -> Result<Vec<f64>, RunError> {
 }
 
 /// Load and strictly validate equilibrium cell displacement `u0` (`3 * expected_mech_cells` finite f64).
-pub fn load_and_validate_fdm_equilibrium_u0(
-    eq: Option<&EquilibriumMechanicalStateIR>,
+fn load_and_validate_fdm_equilibrium_u0(
+    eq: &EquilibriumMechanicalStateIR,
     expected_mech_cells: usize,
     context: &str,
-) -> Result<Vec<f64>, RunError> {
-    let path_str = validate_fdm_equilibrium_mechanics_metadata(eq, context)?;
+) -> Result<(Vec<f64>, serde_json::Value), RunError> {
+    let path_str = validate_fdm_equilibrium_mechanics_metadata(Some(eq), context)?;
     let raw_bytes = std::fs::read(&path_str).map_err(|err| RunError {
         message: format!(
             "InvalidEquilibriumMechanicalState: failed to read equilibrium u0_tensor_id '{path_str}': {err}"
         ),
     })?;
+    let provenance = crate::mechanical_equilibrium::verify_bytes(eq, &raw_bytes)?;
     let json_val: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|err| RunError {
         message: format!(
             "InvalidEquilibriumMechanicalState: failed to parse equilibrium u0_tensor_id '{path_str}' as JSON: {err}"
         ),
     })?;
+    if json_val.get("observable").is_some() && (
+        json_val["observable"] != "u" || json_val["location"] != "cell" || json_val["scope"] != "mech_grid"
+        || json_val["component_count"] != 3 || json_val["component_order"] != "xyz"
+    ) {
+        return Err(RunError { message: "InvalidEquilibriumMechanicalState: expected a cell-centered xyz displacement on the mechanical grid".into() });
+    }
     let u0 = parse_u0_json_values(&json_val)?;
     let expected_len = expected_mech_cells * 3;
     if u0.len() != expected_len {
@@ -172,7 +179,7 @@ pub fn load_and_validate_fdm_equilibrium_u0(
             ),
         });
     }
-    Ok(u0)
+    Ok((u0, provenance))
 }
 
 pub(crate) fn validate_fdm_eigen_execution_support(
@@ -583,14 +590,16 @@ pub(crate) fn execute_fdm_coupled_eigen(
 
     let [nx_m, ny_m, nz_m] = elasto.mech_grid.cells;
     let mech_cells = (nx_m as usize) * (ny_m as usize) * (nz_m as usize);
-    let u0 = if plan.is_elastic_only() && plan.equilibrium_mechanics.is_none() {
-        vec![0.0_f64; 3 * mech_cells]
+    let (u0, equilibrium_provenance) = if let Some(eq) = &plan.equilibrium_mechanics {
+        crate::mechanical_equilibrium::verify_consumer(eq, &plan.fdm_base.initial_magnetization, || {
+            crate::mechanical_equilibrium::fdm_domain(&plan.fdm_base, elasto)
+        })?;
+        let (values, provenance) = load_and_validate_fdm_equilibrium_u0(eq, mech_cells, "eigenmodes")?;
+        (values, Some(provenance))
+    } else if plan.is_elastic_only() {
+        (vec![0.0_f64; 3 * mech_cells], None)
     } else {
-        load_and_validate_fdm_equilibrium_u0(
-            plan.equilibrium_mechanics.as_ref(),
-            mech_cells,
-            "eigenmodes",
-        )?
+        return Err(RunError { message: "InvalidEquilibriumMechanicalState: missing equilibrium_mechanics for coupled eigenmodes".into() });
     };
 
     if nz_m == 0 || nx_m == 0 || ny_m == 0 {
@@ -1456,6 +1465,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
 
         let spectrum_v2 = serde_json::json!({
             "schema_version": "eigen_spectrum.v2",
+            "equilibrium_mechanics": equilibrium_provenance,
             "backend_engine_id": engine_id,
             "solver_model": solver_model,
             "used_gpu": res.out_used_gpu != 0,
@@ -1480,6 +1490,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
         });
         let manifest = serde_json::json!({
             "schema_version": "frequency_domain_manifest.v1",
+            "equilibrium_mechanics": equilibrium_provenance,
             "solve_kind": "fdm_coupled_floquet_1d_modal_eigen",
             "backend_engine_id": engine_id,
             "solver_model": solver_model,
@@ -1565,14 +1576,16 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
 
     let [nx_m, ny_m, nz_m] = elasto_orig.mech_grid.cells;
     let mech_cells = (nx_m as usize) * (ny_m as usize) * (nz_m as usize);
-    let u0 = if plan.is_elastic_only() && plan.equilibrium_mechanics.is_none() {
-        vec![0.0_f64; 3 * mech_cells]
+    let (u0, equilibrium_provenance) = if let Some(eq) = &plan.equilibrium_mechanics {
+        crate::mechanical_equilibrium::verify_consumer(eq, &plan.fdm_base.initial_magnetization, || {
+            crate::mechanical_equilibrium::fdm_domain(&plan.fdm_base, elasto_orig)
+        })?;
+        let (values, provenance) = load_and_validate_fdm_equilibrium_u0(eq, mech_cells, "frequency_response")?;
+        (values, Some(provenance))
+    } else if plan.is_elastic_only() {
+        (vec![0.0_f64; 3 * mech_cells], None)
     } else {
-        load_and_validate_fdm_equilibrium_u0(
-            plan.equilibrium_mechanics.as_ref(),
-            mech_cells,
-            "frequency_response",
-        )?
+        return Err(RunError { message: "InvalidEquilibriumMechanicalState: missing equilibrium_mechanics for coupled frequency_response".into() });
     };
 
     let k_vecs = expand_k_sampling(plan.k_sampling.as_ref());
@@ -2151,6 +2164,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
 
         let sweep_v1 = serde_json::json!({
             "schema_version": "magnetic_response_sweep.v1",
+            "equilibrium_mechanics": equilibrium_provenance,
             "backend_engine_id": engine_id,
             "solver_model": solver_model,
             "used_gpu": used_gpu_flag,
@@ -2178,6 +2192,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         });
         let sweep_v2 = serde_json::json!({
             "schema_version": "magnetic_response_sweep.v2",
+            "equilibrium_mechanics": equilibrium_provenance,
             "source_sweep_artifact": "response/magnetic_response_sweep.v1.json",
             "status": "completed",
             "complete": true,
@@ -2193,6 +2208,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         });
         let manifest = serde_json::json!({
             "schema_version": "frequency_domain_manifest.v1",
+            "equilibrium_mechanics": equilibrium_provenance,
             "solve_kind": "fdm_coupled_3d_harmonic_balance_response",
             "observables": crate::frequency_response::coupled_driven_manifest_observables(plan.is_elastic_only(), !susceptibility.is_empty()),
             "backend_engine_id": engine_id,

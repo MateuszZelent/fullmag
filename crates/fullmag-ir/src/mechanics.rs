@@ -370,9 +370,25 @@ impl AcousticDriveIR {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EquilibriumMechanicalStateIR {
     pub u0_tensor_id: String,
+    /// SHA-256 of exactly the displacement bytes passed to the JSON decoder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub u0_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eps0_tensor_id: Option<String>,
     pub elastic_residual_norm: f64,
+    /// Assigned by the stage executor only. Authored JSON cannot claim a measured residual.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<MechanicalEquilibriumProducerIR>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MechanicalEquilibriumProducerIR {
+    pub run_id: String,
+    pub stage_id: String,
+    pub step: u64,
+    pub m0_sha256: String,
+    pub domain_fingerprint: String,
+    pub static_source_sha256: String,
 }
 
 /// External mechanical load.
