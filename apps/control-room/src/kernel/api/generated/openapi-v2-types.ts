@@ -4395,6 +4395,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/model/script/bind": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["model_post_sessions_current_model_script_bind"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/model/script/patch": {
         parameters: {
             query?: never;
@@ -16633,14 +16649,22 @@ export interface components {
             unsaved_to_disk: boolean;
         };
         ScriptAuthoringCapabilityMap: {
-            authoritative_s2_compute: boolean;
-            contract_version: string;
-            cst_analysis: boolean;
-            dsl_schema_endpoint: string;
             dsl_schema_version: string;
-            paired_restore: boolean;
             scene_history_capacity: number;
             surgical_sync: boolean;
+        };
+        ScriptBindRequest: {
+            /** @description Opaque workspace script item identifier registered in `workspace.db` (R2). */
+            workspace_item_id: string;
+        };
+        ScriptBindResponse: {
+            /** Format: int64 */
+            binding_revision: number;
+            disk_sha256?: string | null;
+            disk_write_policy: components["schemas"]["DiskWritePolicy"];
+            script_binding_id: string;
+            /** Format: int64 */
+            script_revision: number;
         };
         /**
          * @description Static facts of a Python script. Nothing is executed: the file is read
@@ -16709,6 +16733,11 @@ export interface components {
             entity_id?: string | null;
             evaluated_value?: unknown;
             field_path: string;
+            /**
+             * @description 0-based execution order index when confirmed by a Python `runtime_trace`
+             *     record (`Some(idx)` = runtime-confirmed; `None` = static CST only).
+             */
+            runtime_trace_index?: number | null;
             scope: string;
             span: components["schemas"]["ByteRange"];
             value_span: components["schemas"]["ByteRange"];
@@ -16736,6 +16765,13 @@ export interface components {
              * @description Base `SceneDocument` revision for ring-buffer diff (defaults to `applied.scene_revision`).
              */
             base_scene_revision?: number | null;
+            /**
+             * @description When `true`, atomically persists a clean `preview` patch into server-owned
+             *     `S2_applied` at `target_scene_revision` (R1: zero Python execution, without
+             *     bumping `scene_revision`), or records `unpatched_scene_drift = true` if any
+             *     scene difference is unpatchable. Defaults to `false` (strictly read-only).
+             */
+            commit?: boolean;
             /** @description Optional strategy for `SingleConstRef` ops derived from scene diffing. */
             const_strategy?: components["schemas"]["ConstEditStrategy"];
             delete_entity_preview?: null | components["schemas"]["DeleteEntityPreviewRequest"];
@@ -16762,6 +16798,8 @@ export interface components {
         ScriptPatchResponse: {
             /** Format: int64 */
             base_scene_revision?: number | null;
+            /** @description True when `commit: true` persisted the patched source into server-owned `S2_applied`. */
+            committed?: boolean;
             derived_ops: components["schemas"]["ScenePatchOp"][];
             patched_source_sha256?: string | null;
             result: components["schemas"]["SurgicalPatchResult"];
@@ -16770,6 +16808,8 @@ export interface components {
             source_sha256: string;
             /** Format: int64 */
             target_scene_revision?: number | null;
+            /** @description Resulting `unpatched_scene_drift` flag on server-owned `S2_applied` when `commit: true`. */
+            unpatched_scene_drift?: boolean | null;
         };
         /** @description Atomic non-executing server-side paired Undo/Redo restore request (ADR 0090 / R1). */
         ScriptRestoreRequest: {
@@ -16840,6 +16880,12 @@ export interface components {
             disk_drift?: boolean;
             /** @description Lowercase hex SHA-256 of the backing disk script file, when present on disk. */
             disk_sha256?: string | null;
+            /**
+             * @description Bounded UTF-8 text (`<= 8 MiB`) of the server-owned backing disk script file,
+             *     populated only when `disk_drift == true` so Compare Diff (vs-disk) and Reload
+             *     operate on actual disk bytes (ADR 0090 / R2).
+             */
+            disk_source?: string | null;
             /**
              * @description Server-resolved save policy for this session script (`direct`,
              *     `explicit_save_only`, `export_copy_only`, or `host_dialog_required`).
@@ -34305,6 +34351,61 @@ export interface operations {
             };
         };
     };
+    model_post_sessions_current_model_script_bind: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScriptBindRequest"];
+            };
+        };
+        responses: {
+            /** @description Active session bound to workspace script item without executing Python (R2) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptBindResponse"];
+                };
+            };
+            /** @description Missing x-fullmag-session-scope or invalid workspace_item_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Desktop authoring pin missing or invalid */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active workspace or unknown/forgotten workspace script item */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session context changed while binding script */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     model_post_sessions_current_model_script_patch: {
         parameters: {
             query?: never;
@@ -34330,7 +34431,7 @@ export interface operations {
                     "application/json": components["schemas"]["ScriptPatchResponse"];
                 };
             };
-            /** @description Invalid patch payload or oversized source */
+            /** @description Invalid patch payload, missing session scope for commit, or oversized source */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -34339,6 +34440,13 @@ export interface operations {
             };
             /** @description No active workspace or requested scene revision evicted from 32-rev ring buffer */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stale scene revision, stale applied source, or active run lock when commit=true */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

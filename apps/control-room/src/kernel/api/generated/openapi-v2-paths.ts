@@ -274,6 +274,7 @@ export const openApiV2PathLiterals = [
   "/v2/sessions/current/model/script",
   "/v2/sessions/current/model/script/analyze",
   "/v2/sessions/current/model/script/apply",
+  "/v2/sessions/current/model/script/bind",
   "/v2/sessions/current/model/script/patch",
   "/v2/sessions/current/model/script/restore",
   "/v2/sessions/current/model/script/save",

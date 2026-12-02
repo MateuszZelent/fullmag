@@ -43446,23 +43446,8 @@
       },
       "ScriptAuthoringCapabilityMap": {
         "properties": {
-          "authoritative_s2_compute": {
-            "type": "boolean"
-          },
-          "contract_version": {
-            "type": "string"
-          },
-          "cst_analysis": {
-            "type": "boolean"
-          },
-          "dsl_schema_endpoint": {
-            "type": "string"
-          },
           "dsl_schema_version": {
             "type": "string"
-          },
-          "paired_restore": {
-            "type": "boolean"
           },
           "scene_history_capacity": {
             "minimum": 0,
@@ -43473,14 +43458,54 @@
           }
         },
         "required": [
-          "contract_version",
           "dsl_schema_version",
-          "dsl_schema_endpoint",
           "surgical_sync",
-          "cst_analysis",
-          "paired_restore",
-          "authoritative_s2_compute",
           "scene_history_capacity"
+        ],
+        "type": "object"
+      },
+      "ScriptBindRequest": {
+        "properties": {
+          "workspace_item_id": {
+            "description": "Opaque workspace script item identifier registered in `workspace.db` (R2).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_item_id"
+        ],
+        "type": "object"
+      },
+      "ScriptBindResponse": {
+        "properties": {
+          "binding_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "disk_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disk_write_policy": {
+            "$ref": "#/components/schemas/DiskWritePolicy"
+          },
+          "script_binding_id": {
+            "type": "string"
+          },
+          "script_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "script_binding_id",
+          "binding_revision",
+          "script_revision",
+          "disk_write_policy"
         ],
         "type": "object"
       },
@@ -43678,6 +43703,14 @@
           "field_path": {
             "type": "string"
           },
+          "runtime_trace_index": {
+            "description": "0-based execution order index when confirmed by a Python `runtime_trace`\nrecord (`Some(idx)` = runtime-confirmed; `None` = static CST only).",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "scope": {
             "type": "string"
           },
@@ -43757,6 +43790,10 @@
               "null"
             ]
           },
+          "commit": {
+            "description": "When `true`, atomically persists a clean `preview` patch into server-owned\n`S2_applied` at `target_scene_revision` (R1: zero Python execution, without\nbumping `scene_revision`), or records `unpatched_scene_drift = true` if any\nscene difference is unpatchable. Defaults to `false` (strictly read-only).",
+            "type": "boolean"
+          },
           "const_strategy": {
             "$ref": "#/components/schemas/ConstEditStrategy",
             "description": "Optional strategy for `SingleConstRef` ops derived from scene diffing."
@@ -43833,6 +43870,10 @@
               "null"
             ]
           },
+          "committed": {
+            "description": "True when `commit: true` persisted the patched source into server-owned `S2_applied`.",
+            "type": "boolean"
+          },
           "derived_ops": {
             "items": {
               "$ref": "#/components/schemas/ScenePatchOp"
@@ -43861,6 +43902,13 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "unpatched_scene_drift": {
+            "description": "Resulting `unpatched_scene_drift` flag on server-owned `S2_applied` when `commit: true`.",
+            "type": [
+              "boolean",
               "null"
             ]
           }
@@ -44090,6 +44138,13 @@
           },
           "disk_sha256": {
             "description": "Lowercase hex SHA-256 of the backing disk script file, when present on disk.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disk_source": {
+            "description": "Bounded UTF-8 text (`<= 8 MiB`) of the server-owned backing disk script file,\npopulated only when `disk_drift == true` so Compare Diff (vs-disk) and Reload\noperate on actual disk bytes (ADR 0090 / R2).",
             "type": [
               "string",
               "null"
@@ -78026,6 +78081,53 @@
         ]
       }
     },
+    "/v2/sessions/current/model/script/bind": {
+      "post": {
+        "operationId": "model_post_sessions_current_model_script_bind",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScriptBindRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScriptBindResponse"
+                }
+              }
+            },
+            "description": "Active session bound to workspace script item without executing Python (R2)"
+          },
+          "400": {
+            "description": "Missing x-fullmag-session-scope or invalid workspace_item_id"
+          },
+          "403": {
+            "description": "Desktop authoring pin missing or invalid"
+          },
+          "404": {
+            "description": "No active workspace or unknown/forgotten workspace script item"
+          },
+          "409": {
+            "description": "Session context changed while binding script"
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
     "/v2/sessions/current/model/script/patch": {
       "post": {
         "operationId": "model_post_sessions_current_model_script_patch",
@@ -78056,10 +78158,13 @@
             "description": "Format-preserving surgical TextEdit patch or rebase_check result"
           },
           "400": {
-            "description": "Invalid patch payload or oversized source"
+            "description": "Invalid patch payload, missing session scope for commit, or oversized source"
           },
           "404": {
             "description": "No active workspace or requested scene revision evicted from 32-rev ring buffer"
+          },
+          "409": {
+            "description": "Stale scene revision, stale applied source, or active run lock when commit=true"
           }
         },
         "tags": [
