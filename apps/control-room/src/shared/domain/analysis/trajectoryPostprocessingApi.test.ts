@@ -1,0 +1,472 @@
+import { describe, expect, it, vi } from "vitest";
+
+import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import {
+  ANALYSIS_SESSIONLESS_PATHS,
+  browseWorkspaceDirectory,
+  createTrajectoryPostprocessingClient,
+  evalWindowWeight,
+  fetchRunScopedDatasets,
+  fetchRunScopedHysteresis,
+  fetchRunScopedMesh,
+  fetchRunScopedVectorField,
+  generateTrajectoryPythonScript,
+  getAnalysisSidecar,
+  inferTrajectoryFormat,
+  nextPowerOfTwo,
+  putAnalysisSidecar,
+  radix2Fft,
+  runLocalTrajectoryTransform,
+  scanTrajectoryFolder,
+  TRAJECTORY_POSTPROCESSING_PATHS,
+  type AnalysisSidecarDocument,
+  type TrajectoryApiTransport,
+  type TrajectoryFolderScanResponse,
+  type TrajectoryInspectResponse,
+  type TrajectoryListResponse,
+  type TrajectoryPipelineSpec,
+  type TrajectoryPostprocessResult,
+  type WorkspaceBrowseResponse,
+} from "./trajectoryPostprocessingApi";
+
+const BASE_SPEC: TrajectoryPipelineSpec = {
+  path: "runs/run_014.zarr",
+  array_name: "m_t",
+  baseline: "mean",
+  roi_crop_absorber: true,
+  window: "hann",
+  zero_pad_factor: 2,
+  component: "mz",
+  operation: "temporal_fft",
+  persist_to_results: false,
+};
+
+describe("trajectoryPostprocessingApi", () => {
+  it("derives canonical v2 trajectory postprocessing routes without hand-built literals", () => {
+    expect(TRAJECTORY_POSTPROCESSING_PATHS.list).toBe(
+      "/v2/sessions/current/analysis/postprocessing/trajectories/list",
+    );
+    expect(TRAJECTORY_POSTPROCESSING_PATHS.inspect).toBe(
+      "/v2/sessions/current/analysis/postprocessing/trajectories/inspect",
+    );
+    expect(TRAJECTORY_POSTPROCESSING_PATHS.run).toBe(
+      "/v2/sessions/current/analysis/postprocessing/trajectories/run",
+    );
+  });
+
+  it("wraps list, inspect, and run endpoints via injected transport cleanly", async () => {
+    const mockList: TrajectoryListResponse = {
+      trajectories: [
+        {
+          path: "runs/run_014.zarr",
+          name: "run_014.zarr",
+          format: "zarr_v3",
+          size_bytes: 1024,
+          source: "session",
+        },
+      ],
+    };
+    const mockInspect: TrajectoryInspectResponse = {
+      format: "zarr_v3",
+      path: "runs/run_014.zarr",
+      selected_array: "m_t",
+      arrays: [
+        {
+          name: "m_t",
+          shape: [256, 64, 64, 4, 3],
+          chunks: [32, 32, 32, 4, 3],
+          dtype: "float32",
+          size_bytes: 1024,
+        },
+      ],
+      dt_s: 2e-12,
+      uniform_sampling: true,
+      nyquist_hz: 250e9,
+      k_max_rad_per_m: Math.PI / 4e-9,
+      cell_size_m: [4e-9, 4e-9, 5e-9],
+      time_s_preview: [0, 2e-12],
+      mean_m_preview: [[1, 1], [0, 0.01], [0, 0.02]],
+    };
+    const mockRun: TrajectoryPostprocessResult = runLocalTrajectoryTransform(BASE_SPEC);
+
+    const requestJson = vi.fn(async (path: string) => {
+      if (path.endsWith("/list")) return mockList;
+      if (path.endsWith("/inspect")) return mockInspect;
+      return mockRun;
+    });
+    const transport: TrajectoryApiTransport = {
+      requestJson: requestJson as TrajectoryApiTransport["requestJson"],
+    };
+
+    const client = createTrajectoryPostprocessingClient({ transport });
+    const listRes = await client.listTrajectories();
+    const inspectRes = await client.inspectTrajectory({ path: "runs/run_014.zarr" });
+    const runRes = await client.runTrajectoryPipeline(BASE_SPEC);
+
+    expect(listRes.trajectories).toHaveLength(1);
+    expect(inspectRes.format).toBe("zarr_v3");
+    expect(runRes.operation).toBe("temporal_fft");
+    expect(requestJson).toHaveBeenNthCalledWith(1, TRAJECTORY_POSTPROCESSING_PATHS.list, {
+      method: "GET",
+      signal: undefined,
+    });
+    expect(requestJson).toHaveBeenNthCalledWith(2, TRAJECTORY_POSTPROCESSING_PATHS.inspect, {
+      method: "POST",
+      body: { path: "runs/run_014.zarr" },
+      signal: undefined,
+    });
+    expect(requestJson).toHaveBeenNthCalledWith(3, TRAJECTORY_POSTPROCESSING_PATHS.run, {
+      method: "POST",
+      body: BASE_SPEC,
+      signal: undefined,
+    });
+  });
+
+  it("falls back seamlessly to local TS transform when fallbackToLocal is enabled and backend returns 404/501", async () => {
+    const failingTransport: TrajectoryApiTransport = {
+      async requestJson() {
+        throw new ControlRoomApiError("Not Found", 404);
+      },
+    };
+
+    const clientWithFallback = createTrajectoryPostprocessingClient({
+      transport: failingTransport,
+      fallbackToLocal: true,
+    });
+    const inspected = await clientWithFallback.inspectTrajectory({ path: "chirp_switch.h5" });
+    expect(inspected.format).toBe("hdf5");
+    expect(inspected.time_s_preview.length).toBeGreaterThan(10);
+
+    const result = await clientWithFallback.runTrajectoryPipeline(BASE_SPEC);
+    expect(result.frequencies_hz.length).toBeGreaterThan(32);
+    expect(result.peaks.length).toBeGreaterThan(0);
+
+    // Without fallback, propagates ControlRoomApiError faithfully
+    const strictClient = createTrajectoryPostprocessingClient({
+      transport: failingTransport,
+      fallbackToLocal: false,
+    });
+    await expect(strictClient.runTrajectoryPipeline(BASE_SPEC)).rejects.toBeInstanceOf(
+      ControlRoomApiError,
+    );
+  });
+
+  it("implements accurate forward & inverse radix-2 FFT and window weights", () => {
+    const n = 64;
+    const re = new Float64Array(n);
+    const im = new Float64Array(n);
+    const orig = new Float64Array(n);
+    const kBin = 7;
+    for (let i = 0; i < n; i++) {
+      const v = Math.cos((2 * Math.PI * kBin * i) / n);
+      re[i] = v;
+      orig[i] = v;
+    }
+
+    radix2Fft(re, im, false);
+    // Pure cosine at bin 7 puts energy strictly at bins 7 and n-7 (magnitude n/2 = 32)
+    expect(Math.hypot(re[kBin]!, im[kBin]!)).toBeCloseTo(n / 2, 5);
+    expect(Math.hypot(re[n - kBin]!, im[n - kBin]!)).toBeCloseTo(n / 2, 5);
+    expect(Math.hypot(re[0]!, im[0]!)).toBeLessThan(1e-9);
+
+    radix2Fft(re, im, true);
+    for (let i = 0; i < n; i++) {
+      expect(re[i]).toBeCloseTo(orig[i]!, 6);
+      expect(im[i]).toBeCloseTo(0, 6);
+    }
+
+    expect(evalWindowWeight("rect", 0, 16)).toBe(1);
+    expect(evalWindowWeight("hann", 0, 17)).toBeCloseTo(0, 6);
+    expect(evalWindowWeight("hann", 8, 17)).toBeCloseTo(1, 6);
+    expect(evalWindowWeight("blackman_harris", 8, 17)).toBeCloseTo(1, 3);
+    expect(evalWindowWeight("kaiser", 8, 17)).toBeCloseTo(1, 6);
+    expect(nextPowerOfTwo(130)).toBe(256);
+    expect(inferTrajectoryFormat("a.zarr.zip")).toBe("zarr_zip");
+  });
+
+  it("extracts exact tone frequency in local Temporal FFT and removes DC with baseline subtraction", () => {
+    const nt = 256;
+    const dt_s = 2e-12; // f_Nyq = 250 GHz
+    const fToneHz = 15.625e9; // exact FFT bin!
+    const time_s = new Float64Array(nt);
+    const signal = new Float64Array(nt);
+    for (let i = 0; i < nt; i++) {
+      time_s[i] = i * dt_s;
+      signal[i] = 3.5 + Math.cos(2 * Math.PI * fToneHz * time_s[i]!);
+    }
+
+    const res = runLocalTrajectoryTransform(
+      { ...BASE_SPEC, baseline: "mean", window: "hann", zero_pad_factor: 2, operation: "temporal_fft" },
+      { time_s, signal },
+    );
+
+    expect(res.peaks.length).toBeGreaterThan(0);
+    expect(res.peaks[0]!.frequency_hz).toBeCloseTo(fToneHz, -7); // within ~10 MHz on 15.625 GHz
+    // DC bin is suppressed by mean baseline subtraction
+    expect(res.psd[0]!).toBeLessThan(res.peaks[0]!.power * 1e-4);
+    expect(res.chi_real.length).toBe(res.frequencies_hz.length);
+    expect(res.chi_imag.length).toBe(res.frequencies_hz.length);
+    expect(res.mode_slice_2d?.nx).toBeGreaterThan(0);
+  });
+
+  it("runs all 5 local transforms: dispersion_1d, dispersion_3d, stft, and core_tracking", () => {
+    // 1. Real 2D space-time traveling wave exp(i(kx*x - 2*pi*f*t)) for dispersion_1d
+    const nt = 64;
+    const nx = 32;
+    const dt_s = 2e-12;
+    const dx_m = 5e-9;
+    const fWave = 31.25e9;
+    const kWave = (2 * Math.PI * 3) / (nx * dx_m); // +3 spatial cycles across domain
+    const stValues = new Float64Array(nt * nx);
+    for (let t = 0; t < nt; t++) {
+      for (let x = 0; x < nx; x++) {
+        stValues[t * nx + x] = Math.cos(kWave * (x * dx_m) - 2 * Math.PI * fWave * (t * dt_s));
+      }
+    }
+    const d1 = runLocalTrajectoryTransform(
+      { ...BASE_SPEC, roi_crop_absorber: false, zero_pad_factor: 1, operation: "dispersion_1d" },
+      { spaceTime1D: { nt, nx, dx_m, dt_s, values: stValues } },
+    );
+    expect(d1.heatmap_2d?.shape).toEqual([nt / 2 + 1, nx]);
+    expect(d1.k_axis_rad_per_m).toHaveLength(nx);
+
+    // 2. 3D dispersion S(kz, ky, f) + IFC slice
+    const d3 = runLocalTrajectoryTransform({ ...BASE_SPEC, operation: "dispersion_3d" });
+    expect(d3.surface_3d_freq_hz?.shape).toEqual([32, 32]);
+    expect(d3.surface_3d_freq_hz?.ifc_slice_values?.length).toBe(32 * 32);
+    expect(d3.heatmap_2d?.shape).toEqual([32, 32]);
+
+    // 3. STFT spectrogram P(t, f)
+    const stft = runLocalTrajectoryTransform({
+      ...BASE_SPEC,
+      operation: "stft",
+      stft_window_samples: 32,
+      stft_hop_samples: 8,
+    });
+    expect(stft.stft_times_s.length).toBeGreaterThan(4);
+    expect(stft.heatmap_2d?.shape[1]).toBe(stft.stft_times_s.length);
+
+    // 4. Core/Skyrmion tracking Q(t)
+    const core = runLocalTrajectoryTransform({ ...BASE_SPEC, operation: "core_tracking" });
+    expect(core.core_trajectory?.t_s.length).toBeGreaterThan(10);
+    expect(core.core_trajectory?.topological_charge.length).toBe(core.core_trajectory?.t_s.length);
+    expect(core.core_trajectory?.gyrotropic_frequency_hz).toBeGreaterThan(0);
+  });
+
+  it("generates reproducible zarr and h5py Python scripts matching pipeline spec", () => {
+    const zarrPy = generateTrajectoryPythonScript({
+      ...BASE_SPEC,
+      path: "runs/run_014.zarr",
+      window: "blackman_harris",
+      zero_pad_factor: 4,
+      operation: "dispersion_1d",
+    });
+    expect(zarrPy).toContain("import zarr");
+    expect(zarrPy).toContain("windows.blackmanharris(nt)");
+    expect(zarrPy).toContain("np.fft.rfft");
+    expect(zarrPy).toContain("run_014.zarr");
+
+    const h5Py = generateTrajectoryPythonScript({
+      ...BASE_SPEC,
+      path: "data/chirp_switch.h5",
+      array_name: "/fields/m_t",
+      baseline: "initial",
+      window: "kaiser",
+      operation: "stft",
+    });
+    expect(h5Py).toContain("import h5py");
+    expect(h5Py).toContain("h5py.File(\"data/chirp_switch.h5\", \"r\")");
+    expect(h5Py).toContain("from scipy.signal import stft");
+    expect(h5Py).toContain("dm = sig - sig[0:1]");
+  });
+
+  it("exposes sessionless routes, folder browse/scan, sidecar CRUD, and run-scoped endpoints with 1:1 wire parity", async () => {
+    expect(ANALYSIS_SESSIONLESS_PATHS.workspaceBrowse).toBe("/v2/workspace/browse");
+    expect(ANALYSIS_SESSIONLESS_PATHS.trajectoriesScanFolder).toBe(
+      "/v2/analysis/postprocessing/trajectories/scan-folder",
+    );
+    expect(ANALYSIS_SESSIONLESS_PATHS.runsBase).toBe("/v2/analysis/runs");
+    expect(ANALYSIS_SESSIONLESS_PATHS.sidecarPersistence).toBe(
+      "/v2/analysis/persistence/sidecar",
+    );
+
+    const calls: Array<{ path: string; method: string; query?: unknown; body?: unknown }> = [];
+    const browsePayload: WorkspaceBrowseResponse = {
+      current_path: "/data/sweeps",
+      parent_path: "/data",
+      entries: [
+        { name: "H_010mT.zarr", path: "/data/sweeps/H_010mT.zarr", kind: "zarr", size_bytes: 2048, readable: true },
+      ],
+    };
+    const scanPayload: TrajectoryFolderScanResponse = {
+      root_path: "/data/sweeps",
+      members: [
+        {
+          path: "/data/sweeps/H_010mT.zarr",
+          name: "H_010mT.zarr",
+          kind: "trajectory",
+          format: "zarr_v3",
+          size_bytes: 2048,
+          sweep_value: 10,
+          sweep_label: "10 mT",
+        },
+      ],
+      detected_sweep: {
+        name: "H",
+        unit: "mT",
+        source: "filename",
+        values: [10],
+        labels: ["10 mT"],
+      },
+      warnings: [],
+    };
+    const sidecarDoc: AnalysisSidecarDocument = {
+      schema_version: "1",
+      records: [
+        {
+          record_id: "rec-1",
+          kind: "postprocess-recipe",
+          source_id: "folder-batch:1",
+          module_id: "analysis.postprocess",
+          label: "Sweep FFT",
+          schema_version: "1",
+          payload: { operation: "temporal_fft" },
+          updated_at_iso: "2026-11-26T00:00:00.000Z",
+        },
+      ],
+    };
+
+    const transport: TrajectoryApiTransport = {
+      async requestJson<TResponse, TBody = unknown>(
+        path: string,
+        opts: { method: "GET" | "POST" | "PUT" | "DELETE"; body?: TBody; query?: Record<string, unknown> },
+      ): Promise<TResponse> {
+        calls.push({ path, method: opts.method, query: opts.query, body: opts.body });
+        if (path === ANALYSIS_SESSIONLESS_PATHS.workspaceBrowse) return browsePayload as TResponse;
+        if (path === ANALYSIS_SESSIONLESS_PATHS.trajectoriesScanFolder) return scanPayload as TResponse;
+        if (path === ANALYSIS_SESSIONLESS_PATHS.sidecarPersistence) return sidecarDoc as TResponse;
+        if (path.endsWith("/datasets")) {
+          return {
+            items: [],
+            revision: "1",
+            run_id: "run-42",
+            schema_version: "1",
+            status: "ready",
+            total_count: 0,
+          } as TResponse;
+        }
+        return { points: [{ field_t: 0.05, m: 0.9 }] } as TResponse;
+      },
+      async requestBinary(path: string, opts: { method: "GET"; query?: Record<string, unknown> }) {
+        calls.push({ path, method: opts.method, query: opts.query });
+        return {
+          buffer: new ArrayBuffer(16),
+          headers: { "x-fullmag-mesh-topology-hash": "abc123" },
+        };
+      },
+    };
+
+    const client = createTrajectoryPostprocessingClient({ transport, sessionless: true });
+    const browsed = await browseWorkspaceDirectory("/data/sweeps", client);
+    expect(browsed.entries[0]?.kind).toBe("zarr");
+
+    const scanned = await scanTrajectoryFolder({ folder_path: "/data/sweeps", recursive: true }, client);
+    expect(scanned.detected_sweep?.name).toBe("H");
+    expect(scanned.members[0]?.kind).toBe("trajectory");
+
+    const gotSidecar = await getAnalysisSidecar("/data/sweeps", client);
+    expect(gotSidecar.records).toHaveLength(1);
+    const putSidecarRes = await putAnalysisSidecar("/data/sweeps", sidecarDoc, client);
+    expect(putSidecarRes.schema_version).toBe("1");
+
+    const ds = await fetchRunScopedDatasets("run-42", { folder_path: "/data/run42" }, client);
+    expect(ds.run_id).toBe("run-42");
+
+    const hyst = await fetchRunScopedHysteresis<{ points: unknown[] }>(
+      { runId: "run-42", stageId: "hyst-1", endpoint: "points", folderPath: "/data/run42" },
+      client,
+    );
+    expect(hyst.points).toHaveLength(1);
+
+    const hystStep = await fetchRunScopedHysteresis<{ points: unknown[] }>(
+      { runId: "run-42", stageId: "hyst-1", endpoint: "step", pointId: 7, folderPath: "/data/run42" },
+      client,
+    );
+    expect(hystStep.points).toHaveLength(1);
+
+    const vecRes = await fetchRunScopedVectorField(
+      { runId: "run-42", quantityId: "m", folderPath: "/data/run42", stageId: "eigen", decode: false },
+      client,
+    );
+    expect(vecRes.buffer.byteLength).toBe(16);
+    expect(vecRes.headers["x-fullmag-mesh-topology-hash"]).toBe("abc123");
+
+    const meshRes = await fetchRunScopedMesh(
+      { runId: "run-42", quantityId: "m", folderPath: "/data/run42", decode: false },
+      client,
+    );
+    expect(meshRes.buffer.byteLength).toBe(16);
+
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      "GET /v2/workspace/browse",
+      "POST /v2/analysis/postprocessing/trajectories/scan-folder",
+      "GET /v2/analysis/persistence/sidecar",
+      "PUT /v2/analysis/persistence/sidecar",
+      "GET /v2/analysis/runs/run-42/datasets",
+      "GET /v2/analysis/runs/run-42/hysteresis/hyst-1/points",
+      "GET /v2/analysis/runs/run-42/hysteresis/hyst-1/steps/7",
+      "GET /v2/analysis/runs/run-42/fields/m/samples/vector",
+      "GET /v2/analysis/runs/run-42/fields/m/mesh",
+    ]);
+  });
+
+  it("retries sessionless trajectory route when current-session route returns 404/409", async () => {
+    const visitedPaths: string[] = [];
+    const expectedRun = runLocalTrajectoryTransform(BASE_SPEC);
+    const transport: TrajectoryApiTransport = {
+      async requestJson<TResponse>(path: string): Promise<TResponse> {
+        visitedPaths.push(path);
+        if (path === TRAJECTORY_POSTPROCESSING_PATHS.run) {
+          throw new ControlRoomApiError("No active session", 409);
+        }
+        return expectedRun as TResponse;
+      },
+    };
+    const client = createTrajectoryPostprocessingClient({ transport });
+    const res = await client.runTrajectoryPipeline(BASE_SPEC);
+    expect(res.cache_key).toBe(expectedRun.cache_key);
+    expect(visitedPaths).toEqual([
+      TRAJECTORY_POSTPROCESSING_PATHS.run,
+      ANALYSIS_SESSIONLESS_PATHS.trajectoriesRun,
+    ]);
+  });
+
+  it("applies roi_box spatial crop in local transforms, cache_key, and Python script export", () => {
+    const nt = 32;
+    const nx = 10;
+    const ny = 10;
+    const values = new Float64Array(nt * ny * nx);
+    for (let t = 0; t < nt; t++) {
+      for (let y = 0; y < ny; y++) {
+        for (let x = 0; x < nx; x++) {
+          values[(t * ny + y) * nx + x] = Math.cos(2 * Math.PI * 15.625e9 * (t * 2e-12));
+        }
+      }
+    }
+    const fullRes = runLocalTrajectoryTransform(
+      { ...BASE_SPEC, roi_crop_absorber: false, roi_box: null },
+      { spaceTime2D: { nt, nx, ny, dx_m: 4e-9, dy_m: 4e-9, dt_s: 2e-12, values } },
+    );
+    const croppedRes = runLocalTrajectoryTransform(
+      { ...BASE_SPEC, roi_crop_absorber: false, roi_box: [2, 6, 3, 8] },
+      { spaceTime2D: { nt, nx, ny, dx_m: 4e-9, dy_m: 4e-9, dt_s: 2e-12, values } },
+    );
+
+    expect(fullRes.mode_slice_2d?.nx).toBe(10);
+    expect(fullRes.mode_slice_2d?.ny).toBe(10);
+    expect(croppedRes.mode_slice_2d?.nx).toBe(4);
+    expect(croppedRes.mode_slice_2d?.ny).toBe(5);
+    expect(croppedRes.cache_key).not.toBe(fullRes.cache_key);
+    expect(croppedRes.python_script).toContain("m_t[i0:i1, 2:6, 3:8, ...]");
+  });
+});

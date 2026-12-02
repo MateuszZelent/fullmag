@@ -87,6 +87,23 @@ pub enum QuantityId {
     TorqueStt,
     /// Spin-orbit torque — damping-like (spatial vector field).
     TorqueSot,
+    // ── Bidirectional magnetoelastic / phonon quantities ──
+    /// Mechanical velocity field v = du/dt (m/s).
+    UDot,
+    /// Total magnetoelastic + magnetorotational coupling energy (J).
+    EMel,
+    /// Spatial elastic strain energy density (J/m³).
+    EdenEl,
+    /// Spatial canonical traceless magnetoelastic + magnetorotational energy density (J/m³).
+    EdenMel,
+    /// Spatial mechanical kinetic energy density (J/m³).
+    EdenKinEl,
+    /// Antisymmetric local lattice rotation [omega_23, omega_13, omega_12] (dimensionless).
+    OmegaRot,
+    /// Antisymmetric Melcher magnetorotational stress [sigma_rot_23, sigma_rot_13, sigma_rot_12] (Pa).
+    SigmaRot,
+    /// Dimensionless phonon participation index chi_ph in [0, 1] per coupled eigenmode.
+    ModeHybridizationIndex,
     /// Two-terminal / differential MTJ stack resistance.
     MtjResistance,
     /// Two-terminal / differential MTJ stack conductance.
@@ -175,6 +192,15 @@ impl QuantityId {
             Self::SpinCurrentTensor => "spin_current_tensor",
             Self::TorqueStt => "torque_stt",
             Self::TorqueSot => "torque_sot",
+            // Bidirectional magnetoelastic / phonon quantities
+            Self::UDot => "u_dot",
+            Self::EMel => "E_mel",
+            Self::EdenEl => "eden_el",
+            Self::EdenMel => "eden_mel",
+            Self::EdenKinEl => "eden_kin_el",
+            Self::OmegaRot => "omega_rot",
+            Self::SigmaRot => "sigma_rot",
+            Self::ModeHybridizationIndex => "mode_hybridization_index",
             Self::MtjResistance => "mtj_resistance",
             Self::MtjConductance => "mtj_conductance",
             Self::MtjVoltage => "mtj_voltage",
@@ -250,6 +276,15 @@ impl QuantityId {
         Self::SpinCurrentTensor,
         Self::TorqueStt,
         Self::TorqueSot,
+        // Bidirectional magnetoelastic / phonon quantities
+        Self::UDot,
+        Self::EMel,
+        Self::EdenEl,
+        Self::EdenMel,
+        Self::EdenKinEl,
+        Self::OmegaRot,
+        Self::SigmaRot,
+        Self::ModeHybridizationIndex,
         Self::MtjResistance,
         Self::MtjConductance,
         Self::MtjVoltage,
@@ -349,6 +384,15 @@ pub fn normalize_quantity_id(requested: &str) -> Result<QuantityId, QuantityIdEr
         "spin_current_tensor" => Ok(QuantityId::SpinCurrentTensor),
         "torque_stt" => Ok(QuantityId::TorqueStt),
         "torque_sot" => Ok(QuantityId::TorqueSot),
+        // Bidirectional magnetoelastic / phonon quantities
+        "u_dot" => Ok(QuantityId::UDot),
+        "E_mel" | "e_mel" => Ok(QuantityId::EMel),
+        "eden_el" => Ok(QuantityId::EdenEl),
+        "eden_mel" => Ok(QuantityId::EdenMel),
+        "eden_kin_el" => Ok(QuantityId::EdenKinEl),
+        "omega_rot" => Ok(QuantityId::OmegaRot),
+        "sigma_rot" => Ok(QuantityId::SigmaRot),
+        "mode_hybridization_index" => Ok(QuantityId::ModeHybridizationIndex),
         "mtj_resistance" => Ok(QuantityId::MtjResistance),
         "mtj_conductance" => Ok(QuantityId::MtjConductance),
         "mtj_voltage" => Ok(QuantityId::MtjVoltage),

@@ -4402,6 +4402,7 @@ mod tests {
         problem.study = StudyIR::Relaxation {
             algorithm: RelaxationAlgorithmIR::ProjectedGradientBb, dynamics: None,
             stop: stop.clone(), sampling: SamplingIR { outputs: vec![], table_autosave: None, stage_autosave: None },
+            mechanics: None,
         };
         problem.problem_meta.runtime_metadata.insert("runtime_selection".into(), serde_json::json!({"device": "gpu"}));
         plan.common.requested_backend = BackendTarget::Fdm;
@@ -4435,6 +4436,7 @@ mod tests {
                 requested_mode: "three_d".into(), resolved_mode: "three_d".into(), eligibility: "eligible".into(),
                 estimated_pair_kernels: 1, estimated_unique_kernels: 1, estimated_kernel_bytes: 0, warnings: vec![],
             },
+            elastodynamics: None,
         });
         (problem, plan)
     }

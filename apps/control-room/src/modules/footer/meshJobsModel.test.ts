@@ -6,7 +6,12 @@ import {
   MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH,
 } from "@/kernel/api/apiPaths";
 
-import { buildMeshJobsModel } from "./meshJobsModel";
+import {
+  buildMeshJobsModel,
+  meshBuildHasActivePhase,
+  meshBuildSummaryTone,
+  serializeMeshJobsSummary,
+} from "./meshJobsModel";
 
 describe("meshJobsModel", () => {
   it("builds a persistent mesh job summary from resources and engine log", () => {
@@ -141,5 +146,29 @@ describe("meshJobsModel", () => {
       { label: "Loaded", value: "waiting" },
       { label: "Rendered", value: "not visible" },
     ]);
+  });
+
+  it("derives summary tones, active phase state, and copyable summary text", () => {
+    const runningModel = buildMeshJobsModel({
+      activeBuild: {
+        mesh_pipeline_status: [{ id: "gmsh_meshing", progress_percent: 45, status: "running" }],
+        status: "running",
+      },
+    });
+    expect(meshBuildHasActivePhase(runningModel)).toBe(true);
+    expect(meshBuildSummaryTone(runningModel, "loading")).toBe("accent");
+
+    const failedModel = buildMeshJobsModel({
+      activeBuild: {
+        last_build_error: "tetgen negative volume",
+      },
+    });
+    expect(meshBuildHasActivePhase(failedModel)).toBe(false);
+    expect(meshBuildSummaryTone(failedModel, "ready")).toBe("danger");
+
+    const summary = serializeMeshJobsSummary(failedModel, "ready");
+    expect(summary).toContain("Last build error: tetgen negative volume");
+    expect(summary).toContain("Published Output:");
+    expect(summary).toContain("Viewport Delivery:");
   });
 });

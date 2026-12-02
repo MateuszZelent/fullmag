@@ -53,7 +53,7 @@ from fullmag.model.mtj import (
 )
 from fullmag.model.current_transport import CurrentTransport
 from fullmag.model.discretization import DiscretizationHints, FEM, PerObjectMeshRecipe
-from fullmag.model.dynamics import LLG
+from fullmag.model.dynamics import LLG, PrescribedStrain
 from fullmag.model.domain_frame import build_domain_frame, geometry_bounds
 from fullmag.model.energy import BulkDMI, CubicAnisotropy, Demag, Exchange, InterfacialDMI, Magnetoelastic, OerstedField, OerstedCylinder, PiecewiseLinear, RotatedInterfacialDMI, StaticFieldMap, ThermalNoise, UniaxialAnisotropy, Zeeman
 from fullmag.model.spin_torque import (
@@ -64,11 +64,18 @@ from fullmag.model.spin_torque import (
 )
 from fullmag.model.spin_transport import DriftDiffusionSpinTorque, SpinDriftDiffusion
 from fullmag.model.mechanics import (
+    AcousticDrive,
     ElasticBody,
     ElasticMaterial,
+    EquilibriumMechanicalState,
+    HarmonicSurfaceTraction,
+    IdtSurfaceTraction,
     MagnetostrictionLaw,
     MechanicalBoundaryCondition,
     MechanicalLoad,
+    ObjectElasticityModule,
+    ObjectMagnetoelasticModule,
+    PicosecondLaserStrain,
 )
 from fullmag.model.physics_scope import build_physics_graph
 from fullmag.model.parameters import ParameterLibrary
@@ -77,6 +84,8 @@ from fullmag.model.outputs import (
     SaveEigenDiagnostics,
     SaveField,
     SaveMode,
+    SaveQuantity,
+    SaveResponse,
     SaveScalar,
     SaveSpectrum,
     Snapshot,
@@ -2800,6 +2809,10 @@ class Problem:
     magnetostriction_laws: Sequence[MagnetostrictionLaw] = ()
     mechanical_bcs: Sequence[MechanicalBoundaryCondition] = ()
     mechanical_loads: Sequence[MechanicalLoad] = ()
+    elasticity_modules: Sequence[ObjectElasticityModule] = ()
+    magnetoelastic_modules: Sequence[ObjectMagnetoelasticModule] = ()
+    acoustic_drives: Sequence[AcousticDrive] = ()
+    equilibrium_mechanical_state: EquilibriumMechanicalState | None = None
     selections: Sequence[SelectionDefinition] = ()
     magnetization_constraints: Sequence[FrozenSpins] = ()
     # Optional versioned authoring parameter library.  It is lowered as
@@ -2827,7 +2840,7 @@ class Problem:
             ).lower()
             for name, role in self.auxiliary_geometry_roles.items()
         }
-        allowed_roles = {"geometry", "conductor", "electrode", "antenna"}
+        allowed_roles = {"geometry", "conductor", "electrode", "antenna", "solid"}
         invalid_roles = sorted(set(roles.values()) - allowed_roles)
         if invalid_roles:
             raise ValueError(
@@ -2872,7 +2885,14 @@ class Problem:
         from fullmag.runtime.domain_mesh_source import accept_domain_mesh_source
         accept_domain_mesh_source(self)
         field_only = isinstance(self.study, FieldOnly)
-        if not self.magnets and not (field_only or isinstance(self.study, AntennaFieldSolve)):
+        antenna_study = isinstance(self.study, AntennaFieldSolve)
+        elastic_only = (
+            not self.magnets
+            and not field_only
+            and not antenna_study
+            and bool(self.elasticity_modules)
+        )
+        if not self.magnets and not (field_only or antenna_study or elastic_only):
             raise ValueError("Problem requires at least one magnet")
         if field_only:
             if not self.auxiliary_geometries:
@@ -2887,7 +2907,179 @@ class Problem:
                 raise ValueError("FieldOnly cannot contain magnetic state, energy or LLG drives")
             if self.spin_torque is not None or self.spin_torques or self.spin_transports or self.magnetization_constraints:
                 raise ValueError("FieldOnly cannot contain magnetic torque, spin transport or constraints")
-        if not (field_only or isinstance(self.study, AntennaFieldSolve)) and not self.energy and not any(
+        if elastic_only:
+            if not self.auxiliary_geometries:
+                raise ValueError("elastic_only requires explicitly authored NonMagneticSolid geometry")
+            solid_object_ids = {
+                self.auxiliary_geometry_object_ids.get(name, name)
+                for name, role in self.auxiliary_geometry_roles.items()
+                if role == "solid"
+            }
+            for module in self.elasticity_modules:
+                if module.object_id not in solid_object_ids:
+                    raise ValueError(
+                        f"elastic_only elasticity module {module.id!r} must target a NonMagneticSolid object "
+                        f"(got {module.object_id!r})"
+                    )
+            if self.energy:
+                raise ValueError(
+                    "elastic_only cannot contain magnetic energy terms (Exchange, Demag, Zeeman, DMI, Anisotropy, Oersted, ThermalNoise)"
+                )
+            if (
+                self.field_drives
+                or self.mask_field_drives
+                or self.solved_antenna_drives
+                or self.current_modules
+                or self.antenna_port_modes
+                or self.antenna_field_solve_stages
+                or self.antenna_target_projections
+                or self.antenna_spectrum_requests
+                or self.excitation_analysis is not None
+            ):
+                raise ValueError("elastic_only cannot contain magnetic field drives, antenna sources, or excitation analysis")
+            if (
+                self.spin_torque is not None
+                or self.spin_torques
+                or self.spin_transports
+                or self.magnetization_constraints
+                or self.couplings
+                or self.magnetoelastic_modules
+                or self.magnetostriction_laws
+                or self.temperature is not None
+            ):
+                raise ValueError(
+                    "elastic_only cannot contain MagnetoelasticCoupling, magnetic torques, spin transport, couplings, or magnetic temperature"
+                )
+            if not isinstance(self.study, (TimeEvolution, Relaxation, Eigenmodes, FrequencyResponse)):
+                raise ValueError(
+                    f"elastic_only does not support study kind {type(self.study).__name__!r}"
+                )
+            if isinstance(self.study, TimeEvolution):
+                if self.study.mechanics in (None, "none"):
+                    raise ValueError(
+                        "elastic_only TimeEvolution requires mechanics ('elastodynamics' or 'quasistatic')"
+                    )
+                if self.study.mechanics == "prescribed_strain" or isinstance(
+                    self.study.mechanics, PrescribedStrain
+                ):
+                    raise ValueError(
+                        "elastic_only TimeEvolution forbids prescribed_strain mechanics"
+                    )
+            if isinstance(self.study, Relaxation):
+                if self.study.mechanics == "prescribed_strain" or isinstance(
+                    self.study.mechanics, PrescribedStrain
+                ):
+                    raise ValueError(
+                        "elastic_only Relaxation forbids prescribed_strain mechanics"
+                    )
+            if isinstance(self.study, Eigenmodes):
+                if self.study.include_demag:
+                    raise ValueError("elastic_only Eigenmodes cannot enable include_demag=True")
+                if not self.study.include_mechanics:
+                    raise ValueError("elastic_only Eigenmodes requires include_mechanics=True")
+                if self.study.bias_field_sweep is not None:
+                    raise ValueError("elastic_only Eigenmodes cannot use bias_field_sweep")
+            if isinstance(self.study, FrequencyResponse):
+                if self.study.include_demag:
+                    raise ValueError("elastic_only FrequencyResponse cannot enable include_demag=True")
+                if not self.study.include_mechanics:
+                    raise ValueError("elastic_only FrequencyResponse requires include_mechanics=True")
+                if any(abs(v) > 0.0 for v in self.study.excitation_field_au_per_m):
+                    raise ValueError(
+                        "elastic_only FrequencyResponse cannot specify non-zero magnetic excitation_field_au_per_m"
+                    )
+            _ELASTIC_ONLY_FIELDS = {
+                "u",
+                "u_dot",
+                "eps",
+                "sigma",
+                "eden_el",
+                "eden_kin_el",
+                "omega_rot",
+            }
+            _ELASTIC_ONLY_SCALARS = {
+                "E_el",
+                "E_kin_el",
+                "E_total",
+                "e_el",
+                "e_kin_el",
+                "e_total",
+                "elastic_residual_norm",
+                "time",
+                "t",
+                "step",
+                "dt",
+                "solver_dt",
+            }
+            _ELASTIC_ONLY_RESPONSE_OBS = {
+                "u_complex",
+                "strain_complex",
+                "stress_complex",
+                "absorbed_power_density",
+                "response_amplitude",
+                "response_phase",
+                "mode_hybridization_index",
+            }
+            _ELASTIC_ONLY_MODE_FIELDS = {"mode", "eigenmode", "u", "u_dot", "eps", "sigma"}
+            for out in getattr(self.study, "outputs", ()):
+                if isinstance(out, SaveField):
+                    if out.field not in _ELASTIC_ONLY_FIELDS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic field output {out.field!r}; "
+                            f"allowed pure-mechanical fields: {sorted(_ELASTIC_ONLY_FIELDS)}"
+                        )
+                elif isinstance(out, Snapshot):
+                    if out.field not in _ELASTIC_ONLY_FIELDS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic snapshot output {out.field!r}; "
+                            f"allowed pure-mechanical fields: {sorted(_ELASTIC_ONLY_FIELDS)}"
+                        )
+                elif isinstance(out, SaveQuantity):
+                    if out.quantity_id not in (_ELASTIC_ONLY_FIELDS | _ELASTIC_ONLY_SCALARS):
+                        raise ValueError(
+                            f"elastic_only forbids magnetic SaveQuantity output {out.quantity_id!r}"
+                        )
+                elif isinstance(out, SaveScalar):
+                    if out.scalar not in _ELASTIC_ONLY_SCALARS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic scalar output {out.scalar!r}; "
+                            f"allowed pure-mechanical scalars: {sorted(_ELASTIC_ONLY_SCALARS)}"
+                        )
+                elif isinstance(out, SaveResponse):
+                    if out.observable not in _ELASTIC_ONLY_RESPONSE_OBS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic response observable {out.observable!r}; "
+                            f"allowed pure-mechanical observables: {sorted(_ELASTIC_ONLY_RESPONSE_OBS)}"
+                        )
+                elif isinstance(out, SaveMode):
+                    if out.field not in _ELASTIC_ONLY_MODE_FIELDS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic eigenmode field {out.field!r}"
+                        )
+            table_autosave = getattr(self.study, "_table_autosave", None)
+            if table_autosave is not None:
+                for q in (*(table_autosave.quantities or ()), *table_autosave.extra_quantities):
+                    if q not in _ELASTIC_ONLY_SCALARS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic table_autosave quantity {q!r}"
+                        )
+            stage_autosave = getattr(self.study, "_stage_autosave", None) or getattr(
+                self.study, "stage_autosave", None
+            )
+            if stage_autosave is not None:
+                if getattr(stage_autosave, "table", None) is not None:
+                    tbl = stage_autosave.table
+                    for q in (*(tbl.quantities or ()), *getattr(tbl, "extra_quantities", ())):
+                        if q not in _ELASTIC_ONLY_SCALARS:
+                            raise ValueError(
+                                f"elastic_only forbids magnetic stage_autosave.table quantity {q!r}"
+                            )
+                for fld in getattr(stage_autosave, "fields", ()):
+                    if fld.quantity not in _ELASTIC_ONLY_FIELDS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic stage_autosave field {fld.quantity!r}"
+                        )
+        if not (field_only or antenna_study or elastic_only) and not self.energy and not any(
             _material_has_anisotropy(magnet.material) for magnet in self.magnets
         ):
             raise IncompletePhysicsError(
@@ -3014,6 +3206,61 @@ class Problem:
             if any(not isinstance(value, expected) for value in values):
                 raise TypeError(f"Problem.{name} must contain {expected.__name__} objects")
             ensure_unique_names((value.id for value in values), f"{name} ids")
+        known_object_ids = {
+            *(magnet.object_id if magnet.object_id is not None else magnet.name for magnet in self.magnets),
+            *(self.auxiliary_geometry_object_ids.get(name, name) for name in self.auxiliary_geometry_roles),
+        }
+        if any(not isinstance(module, ObjectElasticityModule) for module in self.elasticity_modules):
+            raise TypeError("Problem.elasticity_modules must contain ObjectElasticityModule objects")
+        ensure_unique_names((module.id for module in self.elasticity_modules), "elasticity_modules ids")
+        ensure_unique_names(
+            (module.object_id for module in self.elasticity_modules),
+            "elasticity_modules object_ids",
+        )
+        for module in self.elasticity_modules:
+            if module.object_id not in known_object_ids:
+                raise ValueError(
+                    f"elasticity module {module.id!r} references unknown object_id {module.object_id!r}"
+                )
+        if any(not isinstance(module, ObjectMagnetoelasticModule) for module in self.magnetoelastic_modules):
+            raise TypeError(
+                "Problem.magnetoelastic_modules must contain ObjectMagnetoelasticModule objects"
+            )
+        ensure_unique_names(
+            (module.id for module in self.magnetoelastic_modules),
+            "magnetoelastic_modules ids",
+        )
+        ensure_unique_names(
+            (module.object_id for module in self.magnetoelastic_modules),
+            "magnetoelastic_modules object_ids",
+        )
+        for module in self.magnetoelastic_modules:
+            if module.object_id not in known_object_ids:
+                raise ValueError(
+                    f"magnetoelastic module {module.id!r} references unknown object_id {module.object_id!r}"
+                )
+            if module.object_id not in magnetic_object_ids:
+                raise ValueError(
+                    f"magnetoelastic module {module.id!r} targets non-magnetic object {module.object_id!r}; "
+                    "magnetoelastic coupling requires a ferromagnetic object"
+                )
+        if any(
+            not isinstance(drive, (IdtSurfaceTraction, PicosecondLaserStrain, HarmonicSurfaceTraction))
+            for drive in self.acoustic_drives
+        ):
+            raise TypeError("Problem.acoustic_drives must contain canonical AcousticDrive objects")
+        ensure_unique_names((drive.drive_id for drive in self.acoustic_drives), "acoustic_drives drive_ids")
+        for drive in self.acoustic_drives:
+            if drive.object_id not in known_object_ids:
+                raise ValueError(
+                    f"acoustic drive {drive.drive_id!r} references unknown object_id {drive.object_id!r}"
+                )
+        if self.equilibrium_mechanical_state is not None and not isinstance(
+            self.equilibrium_mechanical_state, EquilibriumMechanicalState
+        ):
+            raise TypeError(
+                "Problem.equilibrium_mechanical_state must be an EquilibriumMechanicalState or None"
+            )
         magnet_by_object_id = {
             magnet.object_id: magnet
             for magnet in self.magnets
@@ -3334,6 +3581,19 @@ class Problem:
             runtime_metadata["modal_solver_policy"] = self.study.solver_policy.to_ir()
         if isinstance(self.study, Eigenmodes) and self.study.equilibrium_acceptance == "force":
             runtime_metadata["modal_equilibrium_acceptance"] = "force"
+        if isinstance(self.study, TimeEvolution):
+            mech_policy: dict[str, object] = {}
+            if self.study.mechanical_scheme != "auto":
+                mech_policy["mechanical_scheme"] = self.study.mechanical_scheme
+            if self.study.mechanical_solver != "auto":
+                mech_policy["mechanical_solver"] = self.study.mechanical_solver
+            if mech_policy:
+                runtime_metadata["mechanical_policy"] = mech_policy
+        elif isinstance(self.study, Relaxation):
+            if self.study.mechanical_solver != "auto":
+                runtime_metadata["mechanical_policy"] = {
+                    "mechanical_solver": self.study.mechanical_solver,
+                }
         effective_study_pipeline = _normalize_study_pipeline_value(study_pipeline)
         if effective_study_pipeline is None:
             effective_study_pipeline = _normalize_study_pipeline_value(
@@ -3496,6 +3756,16 @@ class Problem:
             for name, role in self.auxiliary_geometry_roles.items()
         ]
 
+        elasticity_by_object = {
+            module.object_id: module.elasticity for module in self.elasticity_modules
+        }
+        elasticity_modules_ir = [module.to_ir() for module in self.elasticity_modules]
+        magnetoelastic_modules_ir = [
+            module.to_ir(elasticity=elasticity_by_object.get(module.object_id))
+            for module in self.magnetoelastic_modules
+        ]
+        acoustic_drives_ir = [drive.to_ir() for drive in self.acoustic_drives]
+
         default_mtj_barrier_id = (
             self.tunnel_barriers[0].id if len(self.tunnel_barriers) == 1 else None
         )
@@ -3632,6 +3902,18 @@ class Problem:
             "magnetostriction_laws": [ml.to_ir() for ml in self.magnetostriction_laws],
             "mechanical_bcs": [bc.to_ir() for bc in self.mechanical_bcs],
             "mechanical_loads": [ml.to_ir() for ml in self.mechanical_loads],
+            **({"elasticity_modules": elasticity_modules_ir} if elasticity_modules_ir else {}),
+            **(
+                {"magnetoelastic_modules": magnetoelastic_modules_ir}
+                if magnetoelastic_modules_ir
+                else {}
+            ),
+            **({"acoustic_drives": acoustic_drives_ir} if acoustic_drives_ir else {}),
+            **(
+                {"equilibrium_mechanical_state": self.equilibrium_mechanical_state.to_ir()}
+                if self.equilibrium_mechanical_state is not None
+                else {}
+            ),
             # Periodic boundary conditions
             **({"pbc": pbc_ir} if pbc_ir is not None else {}),
         }
@@ -3888,7 +4170,7 @@ class Problem:
         for geometry in self.auxiliary_geometries:
             geometry_name = geometry.geometry_name
             role = self.auxiliary_geometry_roles.get(geometry_name)
-            if role not in {"conductor", "electrode", "geometry", "antenna"}:
+            if role not in {"conductor", "electrode", "geometry", "antenna", "solid"}:
                 continue
             if geometry_name in seen and seen[geometry_name] != geometry_name:
                 raise ValueError(

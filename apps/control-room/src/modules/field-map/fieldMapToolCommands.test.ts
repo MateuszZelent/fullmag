@@ -7,6 +7,7 @@ import { planarToolStore } from "@/kernel/visualization/planarToolStore";
 
 import { fieldMapToolCommands, PLANAR_TOOL_COMMANDS, zoomPlanarViewCentre } from "./fieldMapToolCommands";
 import { fieldMapViewCommands } from "./fieldMapViewCommands";
+import { fieldMapDisplayStore } from "./model/fieldMapDisplayStore";
 import { zoomPlanarInteractionAt } from "./renderer/planarInteraction";
 
 type PlanarState = NonNullable<VisualizationStateResource["planar"]>;
@@ -58,6 +59,7 @@ describe("field-map tool commands", () => {
   afterEach(() => {
     planarToolStore.reset();
     fieldMapSurfaceStore.reset();
+    fieldMapDisplayStore.reset();
   });
 
   it("reports each tool as active exactly when the tool store holds it", async () => {
@@ -194,5 +196,40 @@ describe("field-map tool commands", () => {
     expect(command("field-map.toggle-multislice").disabledReason?.(ctx)).toBe(
       "Combined object fields use one shared section.",
     );
+  });
+
+  it("gates FMCS v4 boundaries on FDM and updates client display options (2D-03, 2D-09, 2D-11)", async () => {
+    const ctx = context();
+    fieldMapSurfaceStore.set({
+      planar: planarState(),
+      sectionGeometry: {
+        layerCount: 8,
+        layerSpacing: 2e-9,
+        nativeResolution: [64, 64],
+        normal: "z",
+        normalExtent: 16e-9,
+        normalMax: 16e-9,
+        normalMin: 0,
+        plane: "xy",
+        u: "x",
+        v: "y",
+      },
+    });
+    expect(command("field-map.toggle-boundaries").isEnabled?.(ctx)).toBe(false);
+    expect(command("field-map.toggle-boundaries").disabledReason?.(ctx)).toContain("FDM");
+
+    fieldMapSurfaceStore.set({ planar: planarState(), sectionGeometry: null });
+    expect(command("field-map.toggle-boundaries").isEnabled?.(ctx)).toBe(true);
+    await command("field-map.toggle-boundaries").run(ctx);
+    expect(ctx.queuePatch).toHaveBeenLastCalledWith({
+      planar: { layers: expect.objectContaining({ boundaries: true }) },
+    });
+
+    await command("field-map.set-aspect-mode").run({ ...ctx, input: { mode: "8x" } });
+    expect(fieldMapDisplayStore.getSnapshot().aspectMode).toBe("8x");
+    await command("field-map.set-raster-smoothing").run({ ...ctx, input: { mode: "smooth" } });
+    expect(fieldMapDisplayStore.getSnapshot().rasterSmoothing).toBe("smooth");
+    await command("field-map.set-contour-levels").run({ ...ctx, input: { levels: 11 } });
+    expect(fieldMapDisplayStore.getSnapshot().contourLevels).toBe(11);
   });
 });

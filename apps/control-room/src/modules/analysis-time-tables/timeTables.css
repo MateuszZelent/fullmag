@@ -1,0 +1,77 @@
+/* Modern Web Guidance: responsive-table (@container stacked layout + sticky headers) */
+.fm-tt-table-region {
+  container-type: inline-size;
+  overflow: auto;
+  overscroll-behavior: contain;
+  max-inline-size: 100%;
+}
+
+.fm-tt-table-region table {
+  inline-size: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.fm-tt-table-region thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+.fm-tt-table-region tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  background: var(--fm-bg-surface);
+}
+
+/* Narrow Inspector dock (< 280px): transform stats table into readable stacked cards */
+@container (width < 280px) {
+  .fm-tt-stats-table table,
+  .fm-tt-stats-table thead,
+  .fm-tt-stats-table tbody,
+  .fm-tt-stats-table tr,
+  .fm-tt-stats-table th,
+  .fm-tt-stats-table td {
+    display: block;
+  }
+
+  .fm-tt-stats-table thead {
+    display: none;
+  }
+
+  .fm-tt-stats-table tr {
+    margin-block-end: 0.5rem;
+    border: 1px solid var(--fm-border-default);
+    border-radius: 0.375rem;
+    background: var(--fm-bg-surface);
+    overflow: hidden;
+  }
+
+  .fm-tt-stats-table tr:last-child {
+    margin-block-end: 0;
+  }
+
+  .fm-tt-stats-table tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    max-inline-size: none;
+    border-inline-end: 0;
+    background: var(--fm-bg-elevated);
+    font-weight: 600;
+  }
+
+  .fm-tt-stats-table tbody td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding-block: 0.25rem;
+  }
+
+  .fm-tt-stats-table tbody td::before {
+    content: attr(data-col-label);
+    color: var(--fm-text-muted);
+    font-weight: 500;
+  }
+}

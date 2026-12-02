@@ -2,6 +2,7 @@ import { MODEL_PHYSICS_GRAPH_PATH } from "@/kernel/api/apiPaths";
 import type {
   AuthoringTransactionRequest,
   AuthoringTransactionResponse,
+  JsonObject,
   ObjectInteractionKind,
   ObjectInteractionPatchRequest,
   PhysicsGraphModuleResource,
@@ -49,7 +50,9 @@ export type BackendWritableObjectInteractionKind =
   | "uniaxial_anisotropy"
   | "cubic_anisotropy"
   | "interfacial_dmi"
-  | "bulk_dmi";
+  | "bulk_dmi"
+  | "elasticity"
+  | "magnetoelastic";
 
 export interface ObjectInteractionToggleRow {
   kind:
@@ -58,6 +61,7 @@ export interface ObjectInteractionToggleRow {
     | "cubic_anisotropy"
     | "interfacial_dmi"
     | "bulk_dmi"
+    | "elasticity"
     | "magnetoelastic";
   label: string;
   subtitle: string;
@@ -162,11 +166,36 @@ export function findObjectPhysicsStackEntry(
   return lastMatch;
 }
 
+export function findSceneMechanicsModule(
+  scene: SceneResource | null | undefined,
+  objectId: string | null | undefined,
+  kind: "elasticity" | "magnetoelastic",
+): Record<string, unknown> | null {
+  if (!scene || !objectId) return null;
+  const sceneRec = scene as unknown as {
+    elasticity_modules?: unknown[];
+    magnetoelastic_modules?: unknown[];
+  };
+  const list =
+    kind === "elasticity"
+      ? sceneRec.elasticity_modules
+      : sceneRec.magnetoelastic_modules;
+  if (!Array.isArray(list)) return null;
+  for (const entry of list) {
+    const rec = asJsonRecord(entry);
+    if (rec && String(rec.object_id ?? "").trim() === objectId) {
+      return rec;
+    }
+  }
+  return null;
+}
+
 export function readObjectInteractionState(
   sceneObj: SceneObject | undefined,
   matProps: Record<string, unknown>,
   studyRec: Record<string, unknown> | null,
   kind: ObjectInteractionToggleRow["kind"],
+  scene?: SceneResource | null,
 ): { present: boolean; enabled: boolean } {
   const stackEntry = findObjectPhysicsStackEntry(sceneObj, kind);
   if (kind === "exchange") {
@@ -185,6 +214,12 @@ export function readObjectInteractionState(
       present: true,
       enabled: stackEntry.enabled !== false,
     };
+  }
+  if (kind === "elasticity" || kind === "magnetoelastic") {
+    const sceneModule = findSceneMechanicsModule(scene, sceneObj?.id, kind);
+    if (sceneModule) {
+      return { present: true, enabled: true };
+    }
   }
   if (kind === "interfacial_dmi") {
     const implicit =
@@ -373,6 +408,8 @@ export function activeLaneOperationIdForModule(
       return "interaction.bulk_dmi";
     case "rotated_interfacial_dmi":
       return "interaction.rotated_interfacial_dmi";
+    case "elasticity":
+      return "interaction.elasticity";
     case "magnetoelastic":
       return "interaction.magnetoelastic";
     case "thermal_noise":
@@ -496,6 +533,7 @@ export type CanonicalPhysicsModuleKind =
   | "interfacial_dmi"
   | "bulk_dmi"
   | "rotated_interfacial_dmi"
+  | "elasticity"
   | "magnetoelastic"
   | "thermal_noise"
   | "periodic_bc";
@@ -538,9 +576,47 @@ export interface PhysicsModuleDraft {
   dbulk: number;
   b1: number;
   b2: number;
+  melB3Pa: number;
+  melB4Pa: number;
+  melLawKind: "cubic" | "isotropic" | "hexagonal";
+  melLambdaS: number;
+  melIncludeLatticeRotation: boolean;
+  melAnisotropyReference: "stress_free" | "clamped";
+  rawMagnetoelasticParams: JsonObject | null;
+  elasticSymmetry:
+    | "isotropic"
+    | "cubic"
+    | "hexagonal"
+    | "trigonal_3m"
+    | "tetragonal_4mmm"
+    | "orthorhombic"
+    | "anisotropic_voigt_21";
+  elasticDensityKgM3: number;
+  elasticLambdaPa: number;
+  elasticMuPa: number;
+  elasticDampingKind:
+    | "none"
+    | "mass_proportional"
+    | "kelvin_voigt"
+    | "rayleigh"
+    | "combined";
+  elasticRayleighAlphaPerS: number;
+  elasticRayleighBetaS: number;
+  elasticMassProportionalEtaPerS: number;
+  elasticKelvinVoigtViscosityPaS: readonly number[];
+  elasticThermalBathEnabled: boolean;
+  rawElasticityParams: JsonObject | null;
   c11: number;
   c12: number;
+  c13: number;
+  c14: number;
+  c22: number;
+  c23: number;
+  c33: number;
   c44: number;
+  c55: number;
+  c66: number;
+  elasticUpperTrianglePa: readonly number[];
   voigtExx: number;
   voigtEyy: number;
   voigtEzz: number;
@@ -572,6 +648,7 @@ export function resolveCanonicalPhysicsModuleKind(
     k === "interfacial_dmi" ||
     k === "bulk_dmi" ||
     k === "rotated_interfacial_dmi" ||
+    k === "elasticity" ||
     k === "magnetoelastic" ||
     k === "thermal_noise" ||
     k === "periodic_bc"
@@ -606,6 +683,8 @@ export function moduleTitleForKind(
       return "Bulk Chiral DMI";
     case "rotated_interfacial_dmi":
       return "Rotated Interfacial DMI";
+    case "elasticity":
+      return "Continuum Elasticity";
     case "magnetoelastic":
       return "Magnetoelastic Coupling";
     case "thermal_noise":
@@ -661,7 +740,11 @@ export function isRestFetchableInteractionKind(
     kind === "exchange" ||
     kind === "demag" ||
     kind === "interfacial_dmi" ||
-    kind === "uniaxial_anisotropy"
+    kind === "bulk_dmi" ||
+    kind === "uniaxial_anisotropy" ||
+    kind === "cubic_anisotropy" ||
+    kind === "elasticity" ||
+    kind === "magnetoelastic"
   );
 }
 

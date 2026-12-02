@@ -10,7 +10,10 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useState,
 } from "react";
+
+import { OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { Button } from "@/shared/ui/Button";
@@ -50,8 +53,49 @@ export function scopeForPostprocessingSelection(
       : "definition";
 }
 
-function copyTextArtifact(payload: string): void {
-  void navigator.clipboard?.writeText(payload).catch(() => undefined);
+function slugifyExportName(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned || "fullmag-postprocessing";
+}
+
+function escapeCsvCell(value: string): string {
+  return `"${value.replaceAll('"', '""')}"`;
+}
+
+/**
+ * Triggers a real browser file download via `Blob` + `URL.createObjectURL`,
+ * falling back to clipboard copy in headless/SSR environments without DOM anchors.
+ */
+function downloadTextArtifact(
+  filename: string,
+  payload: string,
+  mimeType: string,
+): "downloaded" | "copied" {
+  if (
+    typeof document !== "undefined" &&
+    typeof Blob !== "undefined" &&
+    typeof URL !== "undefined" &&
+    typeof URL.createObjectURL === "function"
+  ) {
+    const blob = new Blob([payload], { type: mimeType });
+    const href = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = href;
+    anchor.download = filename;
+    anchor.rel = "noopener";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(href);
+    return "downloaded";
+  }
+  if (typeof navigator !== "undefined") {
+    void navigator.clipboard?.writeText(payload).catch(() => undefined);
+  }
+  return "copied";
 }
 
 export function PostprocessingModelInspectorView({
@@ -77,48 +121,104 @@ export function PostprocessingModelInspectorView({
   const postRef = selection.ref?.type === "postprocessing" ? selection.ref : null;
   const fdRef = selection.ref?.type === "frequency-domain" ? selection.ref : null;
   const isPublished = model.status.availability === "available";
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
 
   const openInAnalysis = useCallback(() => {
-    kernel?.layout?.setActiveViewportMainModule?.("analysis-plots");
-    kernel?.layout?.setFocusedSlot?.("viewport-main");
-    if (kernel) {
+    if (!kernel) return;
+    const activeSource = kernel.analysisContext?.get().activeSource ?? {
+      kind: "active-study" as const,
+      id: "active-study:current",
+      sessionId: "current",
+      runId: fdRef?.analysisRunId ?? "current",
+      status: "completed" as const,
+      label: model.title,
+    };
+    if (kernel.commands?.get?.(OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID)) {
       void kernel.commands.execute(
-        "workspace.focus-selection",
-        createCommandContext("inspector", kernel),
+        OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+        createCommandContext("inspector", kernel, {
+          input: {
+            source: activeSource,
+            moduleId: "analysis.postprocess",
+          },
+          sourceDetail: idPrefix,
+        }),
       );
+      return;
     }
-  }, [kernel]);
+    kernel.layout?.setActiveViewportMainModule?.("analysis-plots");
+    kernel.layout?.setFocusedSlot?.("viewport-main");
+  }, [fdRef?.analysisRunId, idPrefix, kernel, model.title]);
 
   const exportFormatPayload = useCallback(
     (format: "csv" | "json" | "parquet") => {
+      const baseSlug = slugifyExportName(
+        postRef?.ownerId ?? selection.nodeId ?? model.title,
+      );
       const record = {
         breadcrumbs: model.breadcrumbs,
         export_format: format,
+        exported_at_iso: new Date().toISOString(),
         node_id: selection.nodeId,
-        owner: postRef ? `${postRef.ownerKind ?? ""}:${postRef.ownerId ?? ""}` : null,
+        owner: postRef
+          ? `${postRef.ownerKind ?? ""}:${postRef.ownerId ?? ""}`
+          : null,
         properties: Object.fromEntries(
-          model.properties.map((p) => [p.label, sanitizePlaceholderText(p.value)]),
+          model.properties.map((p) => [
+            p.label,
+            sanitizePlaceholderText(p.value),
+          ]),
         ),
         provenance: Object.fromEntries(
-          model.provenance.map((p) => [p.label, sanitizePlaceholderText(p.value)]),
+          model.provenance.map((p) => [
+            p.label,
+            sanitizePlaceholderText(p.value),
+          ]),
         ),
         resource_ref: postRef?.resourceRef ?? fdRef?.resourceRef ?? null,
         title: model.title,
       };
+
       if (format === "csv") {
         const lines = [
           "section,field,value",
           ...model.properties.map(
-            (p) => `"property","${p.label}","${sanitizePlaceholderText(p.value)}"`,
+            (p) =>
+              `${escapeCsvCell("property")},${escapeCsvCell(p.label)},${escapeCsvCell(sanitizePlaceholderText(p.value))}`,
           ),
           ...model.provenance.map(
-            (p) => `"provenance","${p.label}","${sanitizePlaceholderText(p.value)}"`,
+            (p) =>
+              `${escapeCsvCell("provenance")},${escapeCsvCell(p.label)},${escapeCsvCell(sanitizePlaceholderText(p.value))}`,
           ),
         ];
-        copyTextArtifact(lines.join("\n"));
+        const filename = `${baseSlug}.csv`;
+        const outcome = downloadTextArtifact(
+          filename,
+          lines.join("\n"),
+          "text/csv;charset=utf-8",
+        );
+        setExportStatus(
+          outcome === "downloaded"
+            ? `Downloaded ${filename}`
+            : `Copied CSV data for ${model.title}`,
+        );
         return;
       }
-      copyTextArtifact(JSON.stringify(record, null, 2));
+
+      const filename =
+        format === "parquet"
+          ? `${baseSlug}.parquet-manifest.json`
+          : `${baseSlug}.json`;
+      const outcome = downloadTextArtifact(
+        filename,
+        JSON.stringify(record, null, 2),
+        "application/json;charset=utf-8",
+      );
+      setExportStatus(
+        outcome === "downloaded"
+          ? `Downloaded ${filename}`
+          : `Copied ${format.toUpperCase()} descriptor`,
+      );
     },
     [fdRef?.resourceRef, model, postRef, selection.nodeId],
   );
@@ -131,7 +231,7 @@ export function PostprocessingModelInspectorView({
         ...(kernel
           ? {
               primaryHeaderAction: {
-                label: "Open in Analysis",
+                label: "Open in Analyze → Postprocess",
                 icon: ExternalLink,
                 onRun: () => openInAnalysis(),
               },
@@ -140,19 +240,19 @@ export function PostprocessingModelInspectorView({
         extraMenuActions: [
           {
             id: "export-csv",
-            label: "Export CSV Metadata",
+            label: "Download CSV",
             icon: Download,
             onSelect: () => exportFormatPayload("csv"),
           },
           {
             id: "export-json",
-            label: "Export JSON Manifest",
+            label: "Download JSON Manifest",
             icon: Download,
             onSelect: () => exportFormatPayload("json"),
           },
           {
             id: "export-parquet",
-            label: "Copy Parquet Descriptor",
+            label: "Download Parquet Descriptor",
             icon: FileOutput,
             onSelect: () => exportFormatPayload("parquet"),
           },
@@ -166,7 +266,9 @@ export function PostprocessingModelInspectorView({
         entityId: postRef?.ownerId ?? selection.nodeId ?? undefined,
         statePill: () => ({
           tone: isPublished ? "ok" : "neutral",
-          label: isPublished ? "Published" : sanitizePlaceholderText(model.status.execution),
+          label: isPublished
+            ? "Published"
+            : sanitizePlaceholderText(model.status.execution),
         }),
       },
       facts: () => [
@@ -205,7 +307,9 @@ export function PostprocessingModelInspectorView({
                     type: "custom" as const,
                     wide: true,
                     render: () => (
-                      <FrequencyDomainExportsInspectorPanel selection={selection} />
+                      <FrequencyDomainExportsInspectorPanel
+                        selection={selection}
+                      />
                     ),
                   },
                 ],
@@ -214,7 +318,10 @@ export function PostprocessingModelInspectorView({
           : []),
         {
           id: "properties",
-          title: scope === "root" ? `${model.title} Catalog` : "Definition Properties",
+          title:
+            scope === "root"
+              ? `${model.title} Catalog`
+              : "Definition Properties",
           icon,
           defaultOpen: true,
           rows: [
@@ -257,43 +364,58 @@ export function PostprocessingModelInspectorView({
               type: "custom" as const,
               wide: true,
               render: () => (
-                <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Postprocessing actions">
-                  <Button
-                    size="sm"
-                    type="button"
-                    variant="primary"
-                    onClick={openInAnalysis}
+                <div className="grid gap-1.5">
+                  <div
+                    className="flex flex-wrap items-center gap-2"
+                    role="group"
+                    aria-label="Postprocessing actions"
                   >
-                    <ExternalLink aria-hidden="true" size={13} />
-                    <span>Open in Analysis</span>
-                  </Button>
-                  <Button
-                    size="sm"
-                    type="button"
-                    variant="secondary"
-                    onClick={() => exportFormatPayload("csv")}
-                  >
-                    <Download aria-hidden="true" size={13} />
-                    <span>Export CSV</span>
-                  </Button>
-                  <Button
-                    size="sm"
-                    type="button"
-                    variant="secondary"
-                    onClick={() => exportFormatPayload("json")}
-                  >
-                    <Download aria-hidden="true" size={13} />
-                    <span>Export JSON</span>
-                  </Button>
-                  <Button
-                    size="sm"
-                    type="button"
-                    variant="secondary"
-                    onClick={() => exportFormatPayload("parquet")}
-                  >
-                    <FileOutput aria-hidden="true" size={13} />
-                    <span>Export Parquet</span>
-                  </Button>
+                    <Button
+                      size="sm"
+                      type="button"
+                      variant="primary"
+                      onClick={openInAnalysis}
+                    >
+                      <ExternalLink aria-hidden="true" size={13} />
+                      <span>Open in Analyze → Postprocess</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      type="button"
+                      variant="secondary"
+                      onClick={() => exportFormatPayload("csv")}
+                    >
+                      <Download aria-hidden="true" size={13} />
+                      <span>Download CSV</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      type="button"
+                      variant="secondary"
+                      onClick={() => exportFormatPayload("json")}
+                    >
+                      <Download aria-hidden="true" size={13} />
+                      <span>Download JSON</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      type="button"
+                      variant="secondary"
+                      onClick={() => exportFormatPayload("parquet")}
+                    >
+                      <FileOutput aria-hidden="true" size={13} />
+                      <span>Download Parquet Descriptor</span>
+                    </Button>
+                  </div>
+                  {exportStatus ? (
+                    <p
+                      className="m-0 text-fm-2xs text-fm-muted"
+                      data-postprocessing-export-status="true"
+                      role="status"
+                    >
+                      {exportStatus}
+                    </p>
+                  ) : null}
                 </div>
               ),
             },
@@ -325,6 +447,7 @@ export function PostprocessingModelInspectorView({
       emptyDescription,
       emptyTitle,
       exportFormatPayload,
+      exportStatus,
       fdRef,
       hostFrequencyDomainExports,
       icon,

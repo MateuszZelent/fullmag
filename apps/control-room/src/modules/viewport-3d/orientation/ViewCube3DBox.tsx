@@ -1,7 +1,7 @@
 "use client";
 
 import { Line } from "@react-three/drei";
-import { useFrame, useThree } from "@react-three/fiber";
+import { useThree } from "@react-three/fiber";
 import {
   useCallback,
   useEffect,
@@ -28,6 +28,7 @@ import {
 import type { Viewport3DColors, Viewport3DHudColors } from "../viewport3dTypes";
 import { createViewport3DHudRaycaster } from "../viewport3dHudLayer";
 import { holdViewport3DCameraControls } from "../layers/viewport3DCameraControlsHold";
+import { useViewport3DCaptureLayout } from "../layers/useViewport3DCaptureLayout";
 import type { Direction3 } from "./cameraOrientation";
 import { hudAxisColor, resolveHudColors, type HudAxisId } from "./hudColors";
 import { HudTextSprite, useHudTextTexture } from "./hudText";
@@ -214,7 +215,7 @@ export function ViewCube3DBox({
 
   // Cube chrome keeps explicit face/edge visibility; the separate depth-only
   // body below occludes the compass without exposing the widget to scene depth.
-  useFrame(({ camera: frameCamera }) => {
+  useViewport3DCaptureLayout(({ camera: frameCamera }) => {
     const cube = cubeGroupRef.current;
     if (!cube) return;
     viewDirectionTo(cube, frameCamera, visibility.forward);
@@ -855,7 +856,7 @@ function AutoOrientText({
   );
   const labelTexture: CanvasTexture = texture;
 
-  useFrame(({ camera }) => {
+  useViewport3DCaptureLayout(({ camera }) => {
     if (!ref.current || !ref.current.parent) return;
 
     scratch.cameraUp.set(0, 1, 0).applyQuaternion(camera.quaternion);

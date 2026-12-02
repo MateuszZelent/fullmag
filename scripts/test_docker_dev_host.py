@@ -1,4 +1,6 @@
 """Interpreted host admission and Docker command regressions; no builds."""
+import hashlib
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -152,6 +154,93 @@ class DockerDevHostTests(unittest.TestCase):
             "--source-root", "/home/fullmag", "--port", "3197",
             "--recovery-authorization", authorization])
         self.assertEqual(args.recovery_authorization, authorization)
+
+    def test_linux_bind_rejects_stale_wsl_docker_desktop_cache_on_shadowed_device(self):
+        user_data = "/mnt/fullmag-test-data/sp4-user-storage/data/user-data/fullmag-master"
+        alias_hash = hashlib.sha256(user_data.encode()).hexdigest()
+        records = (
+            "1 0 8:96 / / rw - ext4 /dev/sdg rw\n"
+            f"5039 1 8:96 {user_data} /mnt/wsl/docker-desktop-bind-mounts/Ubuntu2/{alias_hash} rw - ext4 /dev/sdg rw\n"
+            "801 1 8:112 / /mnt/fullmag-test-data rw - ext4 /dev/sdh rw\n"
+        )
+        with mock.patch.dict(os.environ, {"WSL_DISTRO_NAME": "Ubuntu2"}), \
+                mock.patch.object(host.Path, "read_text", return_value=records):
+            with self.assertRaisesRegex(
+                ValueError,
+                r"stale Docker Desktop WSL bind-mount cache.*8:96.*expected 8:112",
+            ):
+                host.validate_linux_mounts({Path(user_data): "DEV backend bind /user-data"})
+
+    def test_linux_bind_allows_matching_wsl_docker_desktop_cache_and_ignores_other_distro(self):
+        user_data = "/mnt/fullmag-test-data/sp4-user-storage/data/user-data/fullmag-master"
+        alias_hash = hashlib.sha256(user_data.encode()).hexdigest()
+        records = (
+            "1 0 8:96 / / rw - ext4 /dev/sdg rw\n"
+            f"5039 1 8:96 {user_data} /mnt/wsl/docker-desktop-bind-mounts/OtherDistro/{alias_hash} rw - ext4 /dev/sdg rw\n"
+            "801 1 8:112 / /mnt/fullmag-test-data rw - ext4 /dev/sdh rw\n"
+            f"1232 1 8:112 /sp4-user-storage/data/user-data/fullmag-master /mnt/wsl/docker-desktop-bind-mounts/Ubuntu2/{alias_hash} rw - ext4 /dev/sdh rw\n"
+        )
+        with mock.patch.dict(os.environ, {"WSL_DISTRO_NAME": "Ubuntu2"}), \
+                mock.patch.object(host.Path, "read_text", return_value=records):
+            host.validate_linux_mounts({Path(user_data): "DEV backend bind /user-data"})
+
+    def test_linux_bind_rejects_stale_wsl_cache_with_different_inode_on_same_device(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "user-data"
+            root.mkdir()
+            alias_hash = hashlib.sha256(str(root).encode()).hexdigest()
+            alias_path = Path("/mnt/wsl/docker-desktop-bind-mounts/Ubuntu2") / alias_hash
+            records = (
+                "1 0 8:96 / / rw - ext4 /dev/sdg rw\n"
+                f"5039 1 8:96 {root} {alias_path} rw - ext4 /dev/sdg rw\n"
+            )
+            fake_root_stat = SimpleNamespace(st_dev=2144, st_ino=1001)
+            fake_alias_stat = SimpleNamespace(st_dev=2144, st_ino=9999)
+
+            def fake_lstat(path):
+                if Path(path) == alias_path:
+                    return fake_alias_stat
+                return fake_root_stat
+
+            with mock.patch.dict(os.environ, {"WSL_DISTRO_NAME": "Ubuntu2"}), \
+                    mock.patch.object(host.Path, "read_text", return_value=records), \
+                    mock.patch.object(host.os, "lstat", side_effect=fake_lstat):
+                with self.assertRaisesRegex(ValueError, r"stale Docker Desktop WSL bind-mount cache.*inode"):
+                    host.validate_linux_mounts({root: "workspace user-data root"})
+
+    def test_validate_daemon_bind_aliases_checks_host_and_alias_inodes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            host_dir = base / "user-data"
+            stale_dir = base / "stale"
+            host_dir.mkdir()
+            stale_dir.mkdir()
+            alias_hash = hashlib.sha256(str(host_dir).encode()).hexdigest()
+            distro_dir = base / "bind-mounts" / "Ubuntu2"
+            distro_dir.mkdir(parents=True)
+            stale_alias = distro_dir / alias_hash
+            stale_alias.mkdir()
+            daemon_source = f"/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu2/{alias_hash}"
+            volumes = [{"type": "bind", "source": str(host_dir), "target": "/user-data"}]
+            daemon_binds = {"/user-data": daemon_source}
+
+            with self.assertRaisesRegex(ValueError, r"stale Docker Desktop WSL bind alias"):
+                host.validate_daemon_bind_aliases(
+                    "backend", volumes, daemon_binds, local_alias_root=base / "bind-mounts"
+                )
+
+            host_file = host_dir / "marker"
+            host_file.write_text("ok", encoding="utf-8")
+            matching_hash = "b" * 64
+            matching_alias = distro_dir / matching_hash
+            os.link(host_file, matching_alias)
+            matching_daemon = f"/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu2/{matching_hash}"
+            host.validate_daemon_bind_aliases(
+                "backend",
+                [{"type": "bind", "source": str(host_file), "target": "/run/marker"}],
+                {"/run/marker": matching_daemon},
+                local_alias_root=base / "bind-mounts",
+            )
 
 
 if __name__ == "__main__":

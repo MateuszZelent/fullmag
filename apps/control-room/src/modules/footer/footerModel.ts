@@ -3,6 +3,7 @@ import type {
   TransportChannel,
   TransportDirection,
 } from "@/kernel/api/RequestDiagnosticsController";
+import type { CommandDiagnosticEntry } from "@/kernel/commands/CommandDiagnosticsController";
 
 export type FooterDirectionFilter = "all" | TransportDirection;
 export type FooterChannelFilter = "all" | "transport" | TransportChannel;
@@ -40,6 +41,13 @@ interface TransportEndpointSummary {
 export interface FooterLogFilters {
   channel: FooterChannelFilter;
   direction: FooterDirectionFilter;
+  errorsOnly?: boolean;
+  searchQuery?: string;
+}
+
+export interface FooterCommandFilters {
+  errorsOnly?: boolean;
+  searchQuery?: string;
 }
 
 export interface FooterLogSort {
@@ -47,10 +55,55 @@ export interface FooterLogSort {
   key: FooterLogSortKey;
 }
 
+export function isTransportErrorEntry(entry: RequestDiagnosticEntry): boolean {
+  if (
+    entry.outcome === "error" ||
+    entry.outcome === "network-error" ||
+    entry.outcome === "aborted"
+  ) {
+    return true;
+  }
+  return entry.status !== null && (entry.status >= 400 || entry.status === 0);
+}
+
+export function isCommandErrorEntry(entry: CommandDiagnosticEntry): boolean {
+  return (
+    entry.status === "failed" ||
+    entry.status === "disabled" ||
+    entry.status === "missing"
+  );
+}
+
+export function countTransportErrorEntries(
+  entries: readonly RequestDiagnosticEntry[],
+): number {
+  let count = 0;
+  for (const entry of entries) {
+    if (isFooterLogEntry(entry) && isTransportErrorEntry(entry)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function countCommandErrorEntries(
+  entries: readonly CommandDiagnosticEntry[],
+): number {
+  let count = 0;
+  for (const entry of entries) {
+    if (isCommandErrorEntry(entry)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export function filterTransportEntries(
   entries: readonly RequestDiagnosticEntry[],
   filters: FooterLogFilters,
 ): RequestDiagnosticEntry[] {
+  const query = filters.searchQuery?.trim().toLowerCase() ?? "";
+
   return entries.filter((entry) => {
     if (!isFooterLogEntry(entry)) {
       return false;
@@ -61,15 +114,73 @@ export function filterTransportEntries(
     }
 
     if (filters.channel === "transport") {
-      return entry.channel === "http" || entry.channel === "websocket";
+      if (entry.channel !== "http" && entry.channel !== "websocket") {
+        return false;
+      }
+    } else if (filters.channel !== "all" && entry.channel !== filters.channel) {
+      return false;
     }
 
-    if (filters.channel !== "all" && entry.channel !== filters.channel) {
+    if (filters.errorsOnly && !isTransportErrorEntry(entry)) {
+      return false;
+    }
+
+    if (query.length > 0 && !matchesTransportQuery(entry, query)) {
       return false;
     }
 
     return true;
   });
+}
+
+export function filterCommandEntries(
+  entries: readonly CommandDiagnosticEntry[],
+  filters: FooterCommandFilters,
+): CommandDiagnosticEntry[] {
+  const query = filters.searchQuery?.trim().toLowerCase() ?? "";
+
+  return entries.filter((entry) => {
+    if (filters.errorsOnly && !isCommandErrorEntry(entry)) {
+      return false;
+    }
+
+    if (query.length === 0) {
+      return true;
+    }
+
+    const haystack = [
+      entry.commandId,
+      entry.source,
+      entry.sourceDetail ?? "",
+      entry.status,
+      entry.disabledReason ?? "",
+      entry.message ?? "",
+    ]
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(query);
+  });
+}
+
+function matchesTransportQuery(
+  entry: RequestDiagnosticEntry,
+  normalizedQuery: string,
+): boolean {
+  const haystack = [
+    buildTransportMessagePreview(entry),
+    entry.path,
+    entry.method,
+    entry.messageType ?? "",
+    entry.channel,
+    entry.direction,
+    entry.outcome,
+    entry.status !== null ? String(entry.status) : "",
+    entry.requestId,
+    entry.detail ?? "",
+  ]
+    .join(" ")
+    .toLowerCase();
+  return haystack.includes(normalizedQuery);
 }
 
 function isFooterLogEntry(entry: RequestDiagnosticEntry): boolean {

@@ -11,20 +11,27 @@ import {
   type WebGLRenderer,
 } from "three";
 
+import { alignViewport3DCaptureCamera, updateViewport3DCaptureLayouts } from "./viewport3dCaptureCamera";
+import { viewport3DHudMask } from "./viewport3dHudLayer";
+import type { Viewport3DBounds } from "./viewport3dRenderModel";
+
 export interface Viewport3DCaptureSource {
   renderer: WebGLRenderer;
   scene: Scene;
   camera: Camera;
+  bounds?: Viewport3DBounds | null;
 }
 
 export interface Viewport3DImageCaptureOptions {
   background: "view" | "transparent";
   annotations: boolean;
+  orientationWidgets?: boolean;
+  alignToAxis?: boolean;
   scale?: number;
 }
 
 export interface Viewport3DCapturePipelineRenderOptions {
-  annotations: boolean;
+  overlayMask: number;
   /** Requests the final composed linear premultiplied RGBA16F frame for PNG encoding. */
   pixels?: boolean;
 }
@@ -44,7 +51,6 @@ export interface Viewport3DCapturePipeline {
 const captureSources = new WeakMap<HTMLCanvasElement, Viewport3DCaptureSource>();
 const capturePipelines = new WeakMap<HTMLCanvasElement, Viewport3DCapturePipeline>();
 const sceneLayer = 0;
-const annotationLayer = 31;
 const MAX_CAPTURE_EDGE = 8192;
 const MAX_CAPTURE_PIXELS = 16_000_000;
 
@@ -493,7 +499,7 @@ function renderScenePixels(
   source: Viewport3DCaptureSource,
   canvas: HTMLCanvasElement,
   background: Viewport3DImageCaptureOptions["background"],
-  annotations: boolean,
+  overlayMask: number,
   width: number,
   height: number,
 ): Uint8Array {
@@ -544,9 +550,9 @@ function renderScenePixels(
     }
     camera.layers.mask = 1 << sceneLayer;
     renderer.render(scene, camera);
-    if (annotations) {
+    if (overlayMask) {
       scene.background = null;
-      camera.layers.mask = 1 << annotationLayer;
+      camera.layers.mask = overlayMask;
       renderer.clearDepth();
       renderer.autoClear = false;
       renderer.render(scene, camera);
@@ -727,14 +733,13 @@ function compositeTransparentPipelineCanvas(
 function renderSceneCanvas(
   source: Viewport3DCaptureSource,
   canvas: HTMLCanvasElement,
-  background: Viewport3DImageCaptureOptions["background"],
-  annotations: boolean,
+  { background, annotations, orientationWidgets = false }: Viewport3DImageCaptureOptions,
   width: number,
   height: number,
 ): HTMLCanvasElement {
   return createPixelCanvas(
     canvas,
-    renderScenePixels(source, canvas, background, annotations, width, height),
+    renderScenePixels(source, canvas, background, viewport3DHudMask(annotations, orientationWidgets), width, height),
     width,
     height,
     background,
@@ -746,10 +751,10 @@ function renderPipelineCanvas(
   source: Viewport3DCaptureSource,
   pipeline: Viewport3DCapturePipeline,
   canvas: HTMLCanvasElement,
-  background: Viewport3DImageCaptureOptions["background"],
-  annotations: boolean,
+  { background, annotations, orientationWidgets = false }: Viewport3DImageCaptureOptions,
   width: number,
   height: number,
+  restoreCapturePose: (() => void) | undefined,
 ): HTMLCanvasElement {
   const { renderer, scene, camera } = source;
   const previousSize = renderer.getSize(new Vector2());
@@ -805,7 +810,8 @@ function renderPipelineCanvas(
       scene.background = null;
       renderer.setClearColor(0x000000, 0);
     }
-    const composedFrame = pipeline.render({ annotations, pixels: true });
+    const overlayMask = viewport3DHudMask(annotations, orientationWidgets);
+    const composedFrame = pipeline.render({ overlayMask, pixels: true });
     if (renderer.getContext().isContextLost()) {
       throw fail("the WebGL context was lost while rendering the export. Reopen the viewport and try again.");
     }
@@ -813,7 +819,7 @@ function renderPipelineCanvas(
       output = createComposedFrameCanvas(composedFrame, canvas, background, annotations, width, height);
     } else if (background === "transparent") {
       const beauty = createOutputCanvas(canvas.ownerDocument, canvas, canvas, width, height, false);
-      const coverage = renderScenePixels(source, canvas, "transparent", annotations, width, height);
+      const coverage = renderScenePixels(source, canvas, "transparent", overlayMask, width, height);
       output = compositeTransparentPipelineCanvas(beauty, canvas, width, height, coverage, annotations);
     } else {
       output = createOutputCanvas(canvas.ownerDocument, canvas, canvas, width, height, annotations);
@@ -821,13 +827,14 @@ function renderPipelineCanvas(
   } catch (error) {
     captureError = error;
   } finally {
+    if (restoreCapturePose) restore(restoreCapturePose);
     scene.background = previousBackground;
     camera.layers.mask = previousLayerMask;
     restore(() => renderer.setPixelRatio(previousPixelRatio));
     restore(() => renderer.setSize(previousSize.x, previousSize.y, false));
     restoreRendererState();
     restore(() => pipeline.resize(previousDrawingBufferSize.x, previousDrawingBufferSize.y));
-    restore(() => pipeline.render({ annotations: true }));
+    restore(() => pipeline.render({ overlayMask: viewport3DHudMask(true, true) }));
     restore(() => { scene.background = previousBackground; });
     restore(() => { camera.layers.mask = previousLayerMask; });
     restoreRendererState();
@@ -859,8 +866,24 @@ export async function captureViewport3DImage(
     throw fail(`this device supports export targets up to ${maximum} pixels per side. Choose a smaller viewport or export scale.`);
   }
   const pipeline = capturePipelines.get(canvas);
-  const rendered = pipeline
-    ? renderPipelineCanvas(source, pipeline, canvas, options.background, options.annotations, width, height)
-    : renderSceneCanvas(source, canvas, options.background, options.annotations, width, height);
-  return canvasToBlob(rendered);
+  const restoreCamera = options.alignToAxis && source.bounds
+    ? alignViewport3DCaptureCamera(source.camera, source.bounds, width / height)
+    : null;
+  let restorePose: (() => void) | undefined;
+  if (restoreCamera) {
+    restorePose = () => {
+      restorePose = undefined;
+      restoreCamera();
+      updateViewport3DCaptureLayouts(canvas);
+    };
+  }
+  try {
+    if (restorePose) updateViewport3DCaptureLayouts(canvas);
+    const rendered = pipeline
+      ? renderPipelineCanvas(source, pipeline, canvas, options, width, height, restorePose)
+      : renderSceneCanvas(source, canvas, options, width, height);
+    return canvasToBlob(rendered);
+  } finally {
+    restorePose?.();
+  }
 }

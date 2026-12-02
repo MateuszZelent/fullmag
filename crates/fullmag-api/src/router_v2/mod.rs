@@ -175,6 +175,112 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
                 .delete(handlers::analysis::delete_postprocessing_definition),
         )
         .route(
+            "/v2/sessions/current/analysis/postprocessing/trajectories/list",
+            get(handlers::analysis::list_postprocessing_trajectories),
+        )
+        .route(
+            "/v2/sessions/current/analysis/postprocessing/trajectories/inspect",
+            post(handlers::analysis::inspect_postprocessing_trajectory),
+        )
+        .route(
+            "/v2/sessions/current/analysis/postprocessing/trajectories/run",
+            post(handlers::analysis::run_postprocessing_trajectory),
+        )
+        .route(
+            "/v2/sessions/current/analysis/postprocessing/trajectories/scan-folder",
+            post(handlers::analysis::scan_postprocessing_folder),
+        )
+        .route(
+            "/v2/sessions/current/analysis/postprocessing/trajectories/frame",
+            post(handlers::analysis::get_postprocessing_trajectory_frame),
+        )
+        // Sessionless Analysis Data-Plane routes (Decision 1B)
+        .route(
+            "/v2/analysis/postprocessing/trajectories/list",
+            get(handlers::analysis::list_postprocessing_trajectories),
+        )
+        .route(
+            "/v2/analysis/postprocessing/trajectories/inspect",
+            post(handlers::analysis::inspect_postprocessing_trajectory),
+        )
+        .route(
+            "/v2/analysis/postprocessing/trajectories/run",
+            post(handlers::analysis::run_postprocessing_trajectory),
+        )
+        .route(
+            "/v2/analysis/postprocessing/trajectories/scan-folder",
+            post(handlers::analysis::scan_postprocessing_folder),
+        )
+        .route(
+            "/v2/analysis/postprocessing/trajectories/frame",
+            post(handlers::analysis::get_postprocessing_trajectory_frame),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/tables",
+            get(handlers::analysis::list_sessionless_run_tables),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/tables/:table_id/rows",
+            get(handlers::analysis::get_sessionless_run_table_rows),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/datasets",
+            get(handlers::analysis::get_sessionless_run_datasets),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/datasets/:dataset_id",
+            get(handlers::analysis::get_sessionless_run_dataset_manifest),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/datasets/:dataset_id/axes/:axis_id/values",
+            get(handlers::analysis::get_analysis_result_axis_values),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/datasets/:dataset_id/samples",
+            get(handlers::analysis::get_analysis_result_samples),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/datasets/:dataset_id/items",
+            get(handlers::analysis::get_analysis_result_items),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/datasets/:dataset_id/branches",
+            get(handlers::analysis::get_analysis_result_branches),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/fields/:quantity_id/samples/vector",
+            get(handlers::analysis::get_sessionless_run_field_vector),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/fields/:quantity_id/mesh",
+            get(handlers::analysis::get_sessionless_run_field_mesh),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/hysteresis/:stage_id/points",
+            get(handlers::analysis::get_sessionless_hysteresis_points),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/hysteresis/:stage_id/metrics",
+            get(handlers::analysis::get_sessionless_hysteresis_metrics),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/hysteresis/:stage_id/branches",
+            get(handlers::analysis::get_sessionless_hysteresis_branches),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/hysteresis/:stage_id/minor-loops",
+            get(handlers::analysis::get_sessionless_hysteresis_minor_loops),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/hysteresis/:stage_id/steps/:point_id",
+            get(handlers::analysis::get_sessionless_hysteresis_point_by_id),
+        )
+        .route(
+            "/v2/analysis/persistence/sidecar",
+            get(handlers::analysis::get_analysis_sidecar)
+                .put(handlers::analysis::put_analysis_sidecar),
+        )
+        .route(
             "/v2/sessions/current/model/frozen-spins",
             get(handlers::model::list_frozen_spins)
                 .post(handlers::model::create_frozen_spins),
@@ -1034,6 +1140,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route(
             "/v2/workspace/scan",
             post(handlers::workspace_items::post_scan),
+        )
+        .route(
+            "/v2/workspace/browse",
+            get(handlers::workspace_items::browse_directory),
         )
         .route(
             "/v2/sessions/current/analysis/eigenmodes/spectrum",

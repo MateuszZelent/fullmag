@@ -4447,24 +4447,90 @@ pub(crate) async fn export_field_state_with_context(
         .as_ref()
         .map(|state| &state.latest_step)
         .ok_or_else(|| ApiError::bad_request("field-state export requires live state"))?;
-    let values = latest
-        .magnetization
-        .as_deref()
-        .ok_or_else(|| ApiError::bad_request("field-state export requires live magnetization"))?;
-    if values.len() % 3 != 0 {
-        return Err(ApiError::bad_request(
-            "live magnetization length must be divisible by 3",
-        ));
-    }
-    let vectors = values
-        .chunks_exact(3)
-        .map(|chunk| [chunk[0], chunk[1], chunk[2]])
-        .collect::<Vec<_>>();
-    if vectors.is_empty() {
-        return Err(ApiError::bad_request(
-            "field-state export requires at least one magnetization vector",
-        ));
-    }
+    let vectors: Vec<[f64; 3]> = if req.quantity_id == "m" {
+        let values = latest
+            .magnetization
+            .as_deref()
+            .ok_or_else(|| ApiError::bad_request("field-state export requires live magnetization"))?;
+        if values.len() % 3 != 0 {
+            return Err(ApiError::bad_request(
+                "live magnetization length must be divisible by 3",
+            ));
+        }
+        let vecs = values
+            .chunks_exact(3)
+            .map(|chunk| [chunk[0], chunk[1], chunk[2]])
+            .collect::<Vec<_>>();
+        if vecs.is_empty() {
+            return Err(ApiError::bad_request(
+                "field-state export requires at least one magnetization vector",
+            ));
+        }
+        vecs
+    } else {
+        // Pure-phonon / mechanical vector field export (e.g. `u`, `u_dot`): zero magnetization required.
+        let field_doc = snapshot.latest_fields.get(&req.quantity_id).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "field-state export requires live field '{}'",
+                req.quantity_id
+            ))
+        })?;
+        let raw_values = field_doc
+            .get("values")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "live field '{}' is missing numeric values array",
+                    req.quantity_id
+                ))
+            })?;
+        let mut vecs = Vec::new();
+        if raw_values.first().is_some_and(serde_json::Value::is_array) {
+            for row in raw_values {
+                let Some(arr) = row.as_array() else {
+                    return Err(ApiError::bad_request("malformed mechanical vector entry"));
+                };
+                if arr.len() != 3 {
+                    return Err(ApiError::bad_request(
+                        "mechanical field-state vector entry must have 3 components",
+                    ));
+                }
+                let x = arr[0]
+                    .as_f64()
+                    .ok_or_else(|| ApiError::bad_request("non-numeric vector component"))?;
+                let y = arr[1]
+                    .as_f64()
+                    .ok_or_else(|| ApiError::bad_request("non-numeric vector component"))?;
+                let z = arr[2]
+                    .as_f64()
+                    .ok_or_else(|| ApiError::bad_request("non-numeric vector component"))?;
+                vecs.push([x, y, z]);
+            }
+        } else {
+            if raw_values.len() % 3 != 0 {
+                return Err(ApiError::bad_request(
+                    "flat mechanical vector field length must be divisible by 3",
+                ));
+            }
+            let mut flat = Vec::with_capacity(raw_values.len());
+            for elem in raw_values {
+                flat.push(
+                    elem.as_f64()
+                        .ok_or_else(|| ApiError::bad_request("non-numeric vector component"))?,
+                );
+            }
+            for chunk in flat.chunks_exact(3) {
+                vecs.push([chunk[0], chunk[1], chunk[2]]);
+            }
+        }
+        if vecs.is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "field-state export for '{}' requires at least one mechanical vector",
+                req.quantity_id
+            )));
+        }
+        vecs
+    };
     let artifact_dir = std::path::PathBuf::from(&snapshot.session.artifact_dir);
     let field_revision = field_revision(snapshot);
     let export_grid_shape = active_domain_grid(snapshot).filter(|dims| {
@@ -5796,9 +5862,14 @@ fn checkpoint_compatibility(snapshot: &SessionStateResponse) -> CheckpointCompat
 
 fn validate_supported_field_state_export(req: &FieldStateExportRequest) -> Result<(), ApiError> {
     normalize_field_state_export_format(&req.format)?;
-    if req.quantity_id != "m" || req.target.kind != "object" {
+    let supported_qty = matches!(req.quantity_id.as_str(), "m" | "u" | "u_dot");
+    let supported_target = matches!(
+        req.target.kind.as_str(),
+        "object" | "mechanical_domain" | "domain"
+    );
+    if !supported_qty || !supported_target {
         return Err(ApiError::bad_request(
-            "field-state export currently supports object quantity 'm'",
+            "field-state export supports quantities 'm', 'u', or 'u_dot' on target kind 'object', 'mechanical_domain', or 'domain'",
         ));
     }
     Ok(())

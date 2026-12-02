@@ -6,14 +6,36 @@ import type {
   SimulationPreparationResource,
 } from "@/kernel/api/apiTypes";
 
+export type ProblemTargetAction =
+  | { kind: "focus-object"; label: string; objectId: string }
+  | { kind: "open-operations"; label: string; reason: string }
+  | { kind: "open-logs"; label: string; reason: string };
+
 export interface ProblemProjectionRow {
+  blocks?: readonly string[];
   code: string;
+  commandId?: string | null;
+  commandKind?: string | null;
+  correlationId?: string | null;
   detail: string;
+  geometryPath?: string | null;
   id: string;
   message: string;
+  objectId?: string | null;
   revision: string;
   severity: "error" | "info" | "warning";
   source: "Command" | "Geometry" | "Mesh" | "Preparation";
+  stageId?: string | null;
+  targetAction?: ProblemTargetAction | null;
+}
+
+export type ProblemSeverityFilter = "all" | "error" | "info" | "warning";
+export type ProblemSourceFilter = "all" | ProblemProjectionRow["source"];
+
+export interface ProblemsFilterState {
+  query: string;
+  severity: ProblemSeverityFilter;
+  source: ProblemSourceFilter;
 }
 
 export interface ProblemsProjectionModel {
@@ -94,15 +116,25 @@ export function buildProblemsProjection(
 
   for (const diagnostic of input.geometryDiagnostics?.diagnostics ?? []) {
     rows.push({
+      blocks: diagnostic.blocks ?? [],
       code: diagnostic.code,
       detail: [diagnostic.object_id, diagnostic.geometry_path]
         .filter((value): value is string => Boolean(value))
         .join(" · ") || "Scene-wide geometry diagnostic",
+      geometryPath: diagnostic.geometry_path ?? null,
       id: `geometry:${diagnostic.id}`,
       message: diagnostic.message,
+      objectId: diagnostic.object_id ?? null,
       revision: display(input.geometryDiagnostics?.scene_revision),
       severity: diagnostic.severity,
       source: "Geometry",
+      targetAction: diagnostic.object_id
+        ? {
+            kind: "focus-object",
+            label: "Focus object",
+            objectId: diagnostic.object_id,
+          }
+        : null,
     });
   }
 
@@ -110,6 +142,7 @@ export function buildProblemsProjection(
     const failure = input.preparation.failure;
     rows.push({
       code: failure.error_code,
+      correlationId: failure.diagnostics_correlation_id ?? null,
       detail: [
         `Stage ${failure.stage_id}`,
         failure.detail,
@@ -122,6 +155,12 @@ export function buildProblemsProjection(
       revision: display(input.preparation.revision),
       severity: "error",
       source: "Preparation",
+      stageId: failure.stage_id,
+      targetAction: {
+        kind: "open-operations",
+        label: "View in Operations",
+        reason: failure.stage_id || failure.error_code,
+      },
     });
   }
 
@@ -138,6 +177,11 @@ export function buildProblemsProjection(
       ),
       severity: "error",
       source: "Mesh",
+      targetAction: {
+        kind: "open-operations",
+        label: "View in Operations",
+        reason: "MESH_BUILD_FAILED",
+      },
     });
   }
 
@@ -146,12 +190,19 @@ export function buildProblemsProjection(
     if (!command.error && !["failed", "rejected"].includes(normalized)) continue;
     rows.push({
       code: `COMMAND_${normalized.toUpperCase()}`,
+      commandId: command.command_id,
+      commandKind: command.kind,
       detail: `${command.kind} · command ${command.command_id}`,
       id: `command:${command.command_id}`,
       message: command.error ?? command.reason ?? "Command failed without a published reason",
       revision: display(command.seq),
       severity: "error",
       source: "Command",
+      targetAction: {
+        kind: "open-operations",
+        label: "View in Operations",
+        reason: command.command_id,
+      },
     });
   }
 
@@ -169,4 +220,67 @@ export function buildProblemsProjection(
     rows,
     warningCount: rows.filter((row) => row.severity === "warning").length,
   };
+}
+
+export function filterProblemRows(
+  rows: readonly ProblemProjectionRow[],
+  filters: ProblemsFilterState,
+): ProblemProjectionRow[] {
+  const query = filters.query.trim().toLowerCase();
+  return rows.filter((row) => {
+    if (filters.severity !== "all" && row.severity !== filters.severity) {
+      return false;
+    }
+    if (filters.source !== "all" && row.source !== filters.source) {
+      return false;
+    }
+    if (!query) return true;
+    const haystack = [
+      row.severity,
+      row.source,
+      row.code,
+      row.message,
+      row.detail,
+      row.revision,
+      row.objectId ?? "",
+      row.geometryPath ?? "",
+      row.stageId ?? "",
+      row.commandId ?? "",
+      row.commandKind ?? "",
+      row.correlationId ?? "",
+    ].join(" ").toLowerCase();
+    return haystack.includes(query);
+  });
+}
+
+export function serializeProblemRow(row: ProblemProjectionRow): string {
+  const lines = [
+    `[${row.severity.toUpperCase()}] ${row.source} · ${row.code}`,
+    `Message: ${row.message}`,
+    `Detail: ${row.detail}`,
+    `Revision: ${row.revision}`,
+  ];
+  if (row.objectId) lines.push(`Object: ${row.objectId}`);
+  if (row.geometryPath) lines.push(`Geometry path: ${row.geometryPath}`);
+  if (row.stageId) lines.push(`Stage: ${row.stageId}`);
+  if (row.commandId) lines.push(`Command: ${row.commandId}`);
+  if (row.correlationId) lines.push(`Correlation: ${row.correlationId}`);
+  if (row.blocks && row.blocks.length > 0) lines.push(`Blocks: ${row.blocks.join(", ")}`);
+  return lines.join("\n");
+}
+
+export function serializeProblemsReport(
+  rows: readonly ProblemProjectionRow[],
+  gaps: readonly string[] = [],
+): string {
+  const sections: string[] = [];
+  if (gaps.length > 0) {
+    sections.push(`Projection gaps:\n${gaps.map((gap) => `- ${gap}`).join("\n")}`);
+  }
+  if (rows.length > 0) {
+    sections.push(rows.map(serializeProblemRow).join("\n\n"));
+  } else if (gaps.length === 0) {
+    sections.push("No published problems.");
+  }
+  return sections.join("\n\n");
 }

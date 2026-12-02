@@ -1,19 +1,22 @@
+/* Simulation preparation log: tokenized glass-aligned surface in dark & light themes. */
+
 .fm-simulation-preparation-log {
+  container-type: inline-size;
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr);
-  min-width: 0;
-  min-height: 0;
+  min-inline-size: 0;
+  min-block-size: 0;
   overflow: hidden;
   border: 1px solid var(--fm-border-subtle);
-  border-radius: var(--fm-radius-md);
-  background: var(--fm-bg-panel);
+  border-radius: var(--fm-radius-section);
+  background: var(--fm-section-bg);
   color: var(--fm-text-primary);
 }
 
 .fm-simulation-preparation-log__header {
   display: flex;
-  min-width: 0;
-  min-height: var(--fm-panel-header-height);
+  min-inline-size: 0;
+  min-block-size: var(--fm-panel-header-height);
   align-items: center;
   justify-content: space-between;
   gap: var(--fm-space-2);
@@ -22,11 +25,11 @@
 }
 
 .fm-simulation-preparation-log__header h3 {
-  min-width: 0;
+  min-inline-size: 0;
   margin: 0;
   color: var(--fm-text-secondary);
   font-size: var(--fm-font-size-xs);
-  font-weight: 650;
+  font-weight: var(--fm-font-weight-bold);
   letter-spacing: 0.04em;
   line-height: 1.25;
   text-transform: uppercase;
@@ -34,9 +37,9 @@
 
 .fm-simulation-preparation-log__follow-state {
   flex: 0 0 auto;
-  color: var(--fm-success);
+  color: var(--fm-success-text);
   font-size: var(--fm-font-size-2xs);
-  font-weight: 600;
+  font-weight: var(--fm-font-weight-semibold);
 }
 
 .fm-simulation-preparation-log__tail-button {
@@ -55,7 +58,7 @@
 
 .fm-simulation-preparation-log__field {
   display: grid;
-  min-width: 0;
+  min-inline-size: 0;
   gap: var(--fm-space-1);
   color: var(--fm-text-secondary);
   font-size: var(--fm-font-size-2xs);
@@ -63,13 +66,13 @@
 
 .fm-simulation-preparation-log__search,
 .fm-simulation-preparation-log__level-trigger {
-  min-width: 0;
-  width: 100%;
+  min-inline-size: 0;
+  inline-size: 100%;
 }
 
 .fm-simulation-preparation-log__actions {
   display: flex;
-  min-width: 0;
+  min-inline-size: 0;
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
@@ -79,7 +82,7 @@
 .fm-simulation-preparation-log__count,
 .fm-simulation-preparation-log__action-message {
   grid-column: 1 / -1;
-  min-width: 0;
+  min-inline-size: 0;
   overflow-wrap: anywhere;
   color: var(--fm-text-muted);
   font-size: var(--fm-font-size-2xs);
@@ -91,8 +94,9 @@
 }
 
 .fm-simulation-preparation-log__scroll {
-  min-width: 0;
-  min-height: 0;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overscroll-behavior: contain;
 }
 
 .fm-simulation-preparation-log__entries {
@@ -106,15 +110,15 @@
 
 .fm-simulation-preparation-log__entry {
   display: grid;
-  min-width: 0;
+  min-inline-size: 0;
   gap: var(--fm-space-1);
-  border-bottom: 1px solid color-mix(in srgb, var(--fm-border-subtle) 62%, transparent);
+  border-bottom: 1px solid color-mix(in oklab, var(--fm-border-subtle) 62%, transparent);
   padding: var(--fm-space-2) 0;
 }
 
 .fm-simulation-preparation-log__metadata {
   display: flex;
-  min-width: 0;
+  min-inline-size: 0;
   flex-wrap: wrap;
   align-items: baseline;
   gap: var(--fm-space-1) var(--fm-space-3);
@@ -125,26 +129,26 @@
 
 .fm-simulation-preparation-log__level {
   color: var(--fm-text-secondary);
-  font-weight: 650;
+  font-weight: var(--fm-font-weight-bold);
   text-transform: uppercase;
 }
 
 .fm-simulation-preparation-log__entry[data-level="warning"] .fm-simulation-preparation-log__level {
-  color: var(--fm-warning);
+  color: var(--fm-warning-text);
 }
 
 .fm-simulation-preparation-log__entry[data-level="error"] .fm-simulation-preparation-log__level {
-  color: var(--fm-danger);
+  color: var(--fm-danger-text);
 }
 
 .fm-simulation-preparation-log__stage {
-  min-width: 0;
+  min-inline-size: 0;
   overflow-wrap: anywhere;
   color: var(--fm-text-secondary);
 }
 
 .fm-simulation-preparation-log__message {
-  min-width: 0;
+  min-inline-size: 0;
   overflow-wrap: anywhere;
   color: var(--fm-text-primary);
   white-space: pre-wrap;
@@ -180,5 +184,11 @@
 
   .fm-simulation-preparation-log__tail-button {
     white-space: normal;
+  }
+}
+
+@media (forced-colors: active) {
+  .fm-simulation-preparation-log {
+    border-color: CanvasText;
   }
 }

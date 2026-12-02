@@ -4,6 +4,8 @@ pub(crate) mod artifacts;
 pub(crate) mod charge_transport;
 #[cfg(feature = "cuda")]
 pub(crate) mod direct_minimizer;
+#[cfg(feature = "cuda")]
+pub(crate) mod elastodynamics_binding;
 pub(crate) mod execute;
 #[cfg(test)]
 #[path = "spin_transport_tests.rs"]

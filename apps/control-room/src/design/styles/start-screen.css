@@ -385,7 +385,7 @@
 .fm-start-tiles {
   container: fm-start-tiles / inline-size;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(var(--fm-start-tile-min-width), 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--fm-space-3);
 }
 
@@ -458,7 +458,8 @@
 .fm-start-tile--fem { --fm-start-tile-tone: var(--fm-solver-fem); }
 .fm-start-tile--template { --fm-start-tile-tone: var(--fm-chart-teal); }
 .fm-start-tile--import { --fm-start-tile-tone: var(--fm-chart-peach); }
-.fm-start-tile--script { --fm-start-tile-tone: var(--fm-chart-mauve); }
+.fm-start-tile--analyze { --fm-start-tile-tone: var(--fm-analyze-accent); }
+.fm-start-tile--script { --fm-start-tile-tone: var(--fm-chart-sky); }
 
 .fm-start-tile:hover:not(:disabled) {
   border-color: color-mix(in oklab, var(--fm-start-tile-tone) 42%, var(--fm-glass-line));
@@ -3179,17 +3180,43 @@
   }
 }
 
+/* Analyze Studio section eyebrow & offline launcher cards. */
+.fm-start-page-head__eyebrow--analyze {
+  color: var(--fm-analyze-accent-text);
+}
+
+.fm-start-rail__item[data-section="analyze"][aria-current="page"] {
+  border-color: color-mix(in oklab, var(--fm-analyze-accent) 36%, var(--fm-glass-line));
+  background: color-mix(in oklab, var(--fm-analyze-accent) 14%, var(--fm-glass-strong));
+  color: var(--fm-analyze-accent-text);
+}
+
 /* Explicit read-only entry for durable runs without a project archive. */
 .fm-saved-run-open {
   display: grid;
-  gap: var(--fm-space-2);
-  padding: var(--fm-space-4);
-  margin-bottom: var(--fm-space-4);
-  border: 1px solid var(--fm-border-subtle);
-  border-radius: var(--fm-radius-md);
-  background: var(--fm-bg-panel);
+  gap: var(--fm-space-3);
+  padding: var(--fm-space-5);
+  border: 1px solid var(--fm-glass-line);
+  border-radius: var(--fm-radius-section);
+  background: var(--fm-glass-strong);
+  box-shadow: var(--fm-elevation-sm), inset 0 1px 0 var(--fm-glass-highlight);
 }
-.fm-saved-run-open h2, .fm-saved-run-open p { margin: 0; }
-.fm-saved-run-open p { color: var(--fm-text-muted); }
-.fm-saved-run-open [role="alert"] { color: var(--fm-danger); }
+.fm-saved-run-open h2 {
+  margin: 0;
+  font-size: var(--fm-font-size-md);
+  font-weight: 600;
+  color: var(--fm-text-primary);
+}
+.fm-saved-run-open p {
+  margin: 0;
+  color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-sm);
+  line-height: 1.5;
+}
+.fm-saved-run-open label {
+  font-size: var(--fm-font-size-xs);
+  font-weight: 550;
+  color: var(--fm-text-secondary);
+}
+.fm-saved-run-open [role="alert"] { color: var(--fm-danger-text); }
 .fm-saved-run-open button { justify-self: start; }

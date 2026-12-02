@@ -55,6 +55,10 @@ _SCENE_DOCUMENT_FIELDS = frozenset(
         "spin_torques",
         "spin_transports",
         "oersted_fields",
+        "elasticity_modules",
+        "magnetoelastic_modules",
+        "acoustic_drives",
+        "mechanical_bcs",
         # Read-only compatibility input accepted by the existing builder.
         "oersted_terms",
     }

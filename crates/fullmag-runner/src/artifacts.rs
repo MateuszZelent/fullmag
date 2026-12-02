@@ -280,7 +280,7 @@ fn fdm_multilayer_transfer_realization(
         return None;
     };
     let realization = match execution_provenance.execution_engine.as_str() {
-        "cpu_reference_multilayer" => "volume_weighted_overlap_adjoint",
+        "cpu_reference_multilayer" | "fdm_cpu_native_hpc" => "volume_weighted_overlap_adjoint",
         // The native CUDA push/pull lane currently has a different pull map;
         // keep it explicit so an oracle cannot silently assume CPU semantics.
         "cuda_assisted_multilayer" | "cuda_native_multilayer_single_grid" => "runtime_specific",
@@ -356,6 +356,7 @@ fn fem_relaxation_producer_provenance_artifact(
         return Ok(None);
     };
     if source_plan.relaxation.is_none()
+        || source_plan.is_elastic_only()
         || !matches!(executed.result.status, crate::types::RunStatus::Completed)
     {
         return Ok(None);
@@ -577,7 +578,10 @@ fn effective_execution_request(
                 fullmag_ir::ExecutionDevice::Gpu => "gpu".to_string(),
             }
         }
-        BackendPlanIR::Fdm(_) | BackendPlanIR::FdmMultilayer(_) => {
+        BackendPlanIR::Fdm(_)
+        | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_) => {
             requested_registry_device_for_fdm(problem)
         }
         BackendPlanIR::Fem(_)
@@ -618,7 +622,7 @@ fn canonical_engine_identity(engine: &str) -> &str {
 
 fn actual_engine_backend_and_device(engine: &str) -> std::io::Result<(&'static str, &'static str)> {
     let resolved = match canonical_engine_identity(engine) {
-        "fdm_cpu_reference" | "cpu_reference_multilayer" => ("fdm", "cpu"),
+        "fdm_cpu_reference" | "fdm_cpu_native_hpc" | "cpu_reference_multilayer" => ("fdm", "cpu"),
         "fdm_cuda"
         | "cuda_fdm_charge_only"
         | "cuda_assisted_multilayer"
@@ -626,7 +630,9 @@ fn actual_engine_backend_and_device(engine: &str) -> std::io::Result<(&'static s
         | "cuda_native_multilayer_single_grid"
         | "cuda_native_multilayer_demag_v2"
         | "fdm_gpu_native" => ("fdm", "gpu"),
-        "fem_native_gpu" | "fem_eigen_native_gpu" => ("fem", "gpu"),
+        "fem_native_gpu"
+        | "fem_eigen_native_gpu"
+        | "native_fem.frequency_domain.production_gpu" => ("fem", "gpu"),
         "fem_cpu_native"
         | "fem_eigen_cpu_baseline"
         | "native_fem_cpu"
@@ -649,9 +655,9 @@ fn validate_direct_minimizer_realization(
     resolved_device: &str,
 ) -> std::io::Result<()> {
     let relaxation = match &plan.backend_plan {
-        BackendPlanIR::Fdm(fdm) => fdm.relaxation.as_ref(),
+        BackendPlanIR::Fdm(fdm) if !fdm.is_elastic_only() => fdm.relaxation.as_ref(),
         BackendPlanIR::FdmMultilayer(fdm) => fdm.relaxation.as_ref(),
-        BackendPlanIR::Fem(fem) => fem.relaxation.as_ref(),
+        BackendPlanIR::Fem(fem) if !fem.is_elastic_only() => fem.relaxation.as_ref(),
         _ => None,
     };
     let Some(control) = relaxation else {
@@ -690,9 +696,13 @@ fn validate_direct_minimizer_realization(
             crate::relaxation::native_direct_minimizer_realization(control.algorithm, true)
         }
         BackendPlanIR::Fdm(_) if resolved_device == "cpu" => {
-            Some(crate::relaxation::expected_cpu_direct_minimizer_realization(
-                provenance.fdm_cpu_state_layout.as_ref(),
-            ))
+            if provenance.execution_engine == "fdm_cpu_native_hpc" {
+                Some("fdm_cpu_native_hpc_direct_minimizer")
+            } else {
+                Some(crate::relaxation::expected_cpu_direct_minimizer_realization(
+                    provenance.fdm_cpu_state_layout.as_ref(),
+                ))
+            }
         }
         BackendPlanIR::Fdm(_) if resolved_device == "gpu" => {
             crate::relaxation::cuda_fdm_direct_minimizer_realization(control.algorithm)
@@ -1041,6 +1051,18 @@ fn mesh_runtime_metadata(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Valu
                 |pair| pair.pair_id.as_str(),
             ),
             "mesh_build_report": fem.mesh_build_report,
+        }),
+        BackendPlanIR::FdmEigen(plan) => serde_json::json!({
+            "scope": "fdm_eigen",
+            "grid": plan.fdm_base.grid,
+            "mech_grid": plan.elastodynamics.as_ref().map(|e| &e.mech_grid),
+            "status": "ready",
+        }),
+        BackendPlanIR::FdmFrequencyResponse(plan) => serde_json::json!({
+            "scope": "fdm_frequency_response",
+            "grid": plan.fdm_base.grid,
+            "mech_grid": plan.elastodynamics.as_ref().map(|e| &e.mech_grid),
+            "status": "ready",
         }),
     }
 }
@@ -1962,7 +1984,7 @@ pub fn fem_p1_magnetization_field_semantics(
     let BackendPlanIR::Fem(fem) = &plan.backend_plan else {
         return Ok(None);
     };
-    if fem.fe_order != 1 {
+    if fem.fe_order != 1 || fem.is_elastic_only() {
         return Ok(None);
     }
 
@@ -1972,10 +1994,19 @@ pub fn fem_p1_magnetization_field_semantics(
         .map_err(|errors| errors.join("; "))?;
     let normalized_markers = normalized_runtime_element_markers(fem)
         .map_err(|error| error.message)?;
+    let nm_solid_markers = crate::dispatch::non_magnetic_solid_element_markers(fem);
+    let magnetic_support_markers: Vec<u32> = if nm_solid_markers.is_empty() {
+        normalized_markers
+    } else {
+        normalized_markers
+            .into_iter()
+            .map(|mk| if nm_solid_markers.contains(&mk) { 0 } else { mk })
+            .collect()
+    };
     let active_node_mask = crate::preview::mesh_quantity_active_mask_with_element_markers(
         "m",
         &fem.mesh,
-        &normalized_markers,
+        &magnetic_support_markers,
     )
     .ok_or_else(|| "FEM magnetization active support is unavailable".to_string())?;
     // Preserve the accepted source mesh identity; runtime marker normalization
@@ -2708,6 +2739,17 @@ fn validate_immutable_generation_references(
     }
     Ok(())
 }
+pub(crate) fn is_non_zero_mpi_rank() -> bool {
+    for key in ["OMPI_COMM_WORLD_RANK", "PMIX_RANK", "PMI_RANK"] {
+        if let Ok(val) = std::env::var(key) {
+            if let Ok(rank) = val.trim().parse::<u32>() {
+                return rank != 0;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn write_artifacts(
     output_dir: &Path,
     problem: &fullmag_ir::ProblemIR,
@@ -2715,6 +2757,18 @@ pub(crate) fn write_artifacts(
     executed: &ExecutedRun,
     streamed: Option<&ArtifactPipelineSummary>,
 ) -> std::io::Result<()> {
+    // Under multi-rank MPI execution (OpenMPI/PMIx/PMI), ONLY rank 0 writes
+    // shared output-directory artifacts (metadata.json, scalars.csv, Zarr, fields/*)
+    // so concurrent ranks never clobber or race on shared files.
+    let non_zero_mpi_rank = is_non_zero_mpi_rank()
+        || executed
+            .provenance
+            .fdm_cpu_native_hpc
+            .as_ref()
+            .is_some_and(|h| h.mpi_world_size > 1 && h.mpi_rank != 0);
+    if non_zero_mpi_rank {
+        return Ok(());
+    }
     // Serialize final writes before any member is changed. No stale lease is
     // automatically removed: recovery requires checking its active owner.
     let has_frequency_generation_artifacts = executed.auxiliary_artifacts.iter().any(|artifact| {
@@ -2895,16 +2949,18 @@ pub(crate) fn write_artifacts(
     } else {
         0.0
     };
-    write_field_file(
-        &output_dir.join("m_initial.json"),
-        &field_context,
-        &execution_provenance,
-        "m",
-        0,
-        initial_time,
-        0.0,
-        &executed.initial_magnetization,
-    )?;
+    if !problem.is_elastic_only() {
+        write_field_file(
+            &output_dir.join("m_initial.json"),
+            &field_context,
+            &execution_provenance,
+            "m",
+            0,
+            initial_time,
+            0.0,
+            &executed.initial_magnetization,
+        )?;
+    }
 
     let mut final_stats = accepted_steps.last().cloned().unwrap_or(StepStats {
         step: 0,
@@ -2921,24 +2977,26 @@ pub(crate) fn write_artifacts(
         wall_time_ns: 0,
         ..StepStats::default()
     });
-    let final_snapshot_receipt = final_native_snapshot_receipt(
-        &field_context,
-        executed,
-        &mut final_stats,
-    )?;
-    let final_node_map = final_native_node_map(executed, final_snapshot_receipt.as_ref())?;
-    write_field_file_with_native_snapshot(
-        &output_dir.join("m_final.json"),
-        &field_context,
-        &execution_provenance,
-        "m",
-        final_stats.step,
-        final_stats.time,
-        final_stats.dt,
-        &executed.result.final_magnetization,
-        final_snapshot_receipt.as_ref(),
-        final_node_map.as_ref(),
-    )?;
+    if !problem.is_elastic_only() {
+        let final_snapshot_receipt = final_native_snapshot_receipt(
+            &field_context,
+            executed,
+            &mut final_stats,
+        )?;
+        let final_node_map = final_native_node_map(executed, final_snapshot_receipt.as_ref())?;
+        write_field_file_with_native_snapshot(
+            &output_dir.join("m_final.json"),
+            &field_context,
+            &execution_provenance,
+            "m",
+            final_stats.step,
+            final_stats.time,
+            final_stats.dt,
+            &executed.result.final_magnetization,
+            final_snapshot_receipt.as_ref(),
+            final_node_map.as_ref(),
+        )?;
+    }
 
     if streamed.is_none() {
         let fields_dir = output_dir.join("fields");
@@ -4199,7 +4257,12 @@ fn should_write_plan_periodic_pairs_artifact(
     plan: &fullmag_ir::ExecutionPlanIR,
     executed: &ExecutedRun,
 ) -> bool {
-    if matches!(plan.backend_plan, BackendPlanIR::FemEigen(_)) {
+    if matches!(
+        plan.backend_plan,
+        BackendPlanIR::FemEigen(_)
+            | BackendPlanIR::FdmEigen(_)
+            | BackendPlanIR::FdmFrequencyResponse(_)
+    ) {
         return false;
     }
     if matches!(plan.backend_plan, BackendPlanIR::FemFrequencyResponse(_))
@@ -4765,6 +4828,8 @@ fn periodic_mesh(plan: &fullmag_ir::ExecutionPlanIR) -> Option<&fullmag_ir::Mesh
         BackendPlanIR::FemFrequencyResponse(fem) => Some(&fem.mesh),
         BackendPlanIR::Fdm(_)
         | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => None,
     }
 }
@@ -4789,6 +4854,8 @@ fn periodic_material_fields(
         ),
         BackendPlanIR::Fdm(_)
         | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::FemEigen(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::FemFrequencyResponse(_) => (None, None, None, None),
@@ -6071,15 +6138,19 @@ pub(crate) fn write_field_snapshot_artifact(
     let observable_dir = fields_dir.join(&snapshot.name);
     fs::create_dir_all(&observable_dir)?;
 
-    let Some(layers) = multilayer_field_layers(&context.layout)? else {
+    let Some(layers) = (if snapshot.scope == "mech_grid" {
+        None
+    } else {
+        multilayer_field_layers(&context.layout)?
+    }) else {
         let snapshot_path = observable_dir.join(format!("step_{:06}.json", snapshot.step));
         return write_canonical_field_snapshot_file(&snapshot_path, context, provenance, snapshot);
     };
 
-    if snapshot.component_count != 3 {
+    if snapshot.component_count != 3 && snapshot.component_count != 1 {
         return Err(Error::new(
             ErrorKind::InvalidData,
-            "multilayer field snapshots require three components",
+            "multilayer field snapshots require one or three components",
         ));
     }
 
@@ -6100,7 +6171,13 @@ pub(crate) fn write_field_snapshot_artifact(
         ));
     }
 
-    write_multilayer_field_manifest(&observable_dir, context, &snapshot.name, &layers)?;
+    write_multilayer_field_manifest(
+        &observable_dir,
+        context,
+        &snapshot.name,
+        snapshot.component_count,
+        &layers,
+    )?;
 
     for layer in &layers {
         let layer_dir = observable_dir.join(&layer.directory);
@@ -6116,6 +6193,8 @@ pub(crate) fn write_field_snapshot_artifact(
             snapshot.step,
             snapshot.time,
             snapshot.solver_dt,
+            snapshot.component_count,
+            &snapshot.component_order,
             snapshot.revision,
             layer,
             &snapshot.values[start..end],
@@ -6160,6 +6239,72 @@ fn write_canonical_field_snapshot_file(
         field_provenance["executed_physics_module_ids"] =
             serde_json::json!(provenance.executed_physics_module_ids);
     }
+    let effective_layout = if snapshot.scope == "mech_grid" {
+        if let Some(mech_layout) = context.layout.get("mech_grid_layout") {
+            if let Some(expected) = mech_layout
+                .get("total_cell_count")
+                .and_then(serde_json::Value::as_u64)
+            {
+                if expected as usize != snapshot.sample_count() {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "mechanical field snapshot '{}' has {} samples, expected {} from mech_grid layout",
+                            snapshot.name,
+                            snapshot.sample_count(),
+                            expected
+                        ),
+                    ));
+                }
+            }
+            mech_layout.clone()
+        } else {
+            context.layout.clone()
+        }
+    } else if snapshot.scope == "mech_submesh" {
+        let indices = provenance
+            .fem_mech_submesh_node_indices
+            .as_ref()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "mechanical submesh field snapshot '{}' missing fem_mech_submesh_node_indices mapping",
+                        snapshot.name
+                    ),
+                )
+            })?;
+        if indices.len() != snapshot.sample_count() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "mechanical submesh field snapshot '{}' has {} samples, expected {} from mech_vertex_to_parent",
+                    snapshot.name,
+                    snapshot.sample_count(),
+                    indices.len()
+                ),
+            ));
+        }
+        let mut submesh_layout = context.layout.clone();
+        if let Some(obj) = submesh_layout.as_object_mut() {
+            obj.remove("mech_grid_layout");
+            obj.insert(
+                "mech_submesh_node_count".to_string(),
+                serde_json::json!(indices.len()),
+            );
+            obj.insert(
+                "explicit_node_indices".to_string(),
+                serde_json::json!(indices),
+            );
+        }
+        submesh_layout
+    } else {
+        let mut mag_layout = context.layout.clone();
+        if let Some(obj) = mag_layout.as_object_mut() {
+            obj.remove("mech_grid_layout");
+        }
+        mag_layout
+    };
     let field_json = serde_json::json!({
         "observable": snapshot.name,
         "unit": field_unit(&snapshot.name),
@@ -6171,7 +6316,7 @@ fn write_canonical_field_snapshot_file(
         "location": snapshot.location,
         "scope": snapshot.scope,
         "revision": snapshot.revision,
-        "layout": context.layout,
+        "layout": effective_layout,
         "provenance": field_provenance,
         "values": values,
     });
@@ -6267,15 +6412,22 @@ fn write_multilayer_field_manifest(
     observable_dir: &Path,
     context: &FieldArtifactContext,
     observable: &str,
+    component_count: u8,
     layers: &[MultilayerFieldLayer],
 ) -> std::io::Result<()> {
+    let component_order = if component_count == 1 {
+        serde_json::json!(["scalar"])
+    } else {
+        serde_json::json!(["x", "y", "z"])
+    };
     let manifest = serde_json::json!({
         "schema_version": "fdm_multilayer_field_manifest.v1",
         "observable": observable,
         "unit": field_unit(observable),
         "build_identity": build_identity_json(),
         "storage_layout": "per_layer_json",
-        "component_order": ["x", "y", "z"],
+        "component_count": component_count,
+        "component_order": component_order,
         "layer_count": layers.len(),
         "layers": layers.iter().map(|layer| layer.manifest_entry.clone()).collect::<Vec<_>>(),
         "layout": context.layout.clone(),
@@ -6291,6 +6443,7 @@ fn write_multilayer_field_manifest(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_layer_field_file(
     path: &Path,
     context: &FieldArtifactContext,
@@ -6299,20 +6452,31 @@ fn write_layer_field_file(
     step: u64,
     time: f64,
     solver_dt: f64,
+    component_count: u8,
+    component_order: &str,
     revision: u64,
     layer: &MultilayerFieldLayer,
     values: &[f64],
 ) -> std::io::Result<()> {
-    if values.len() % 3 != 0 {
+    let json_values = if component_count == 3 {
+        if values.len() % 3 != 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "multilayer field snapshot values are not divisible by three",
+            ));
+        }
+        serde_json::json!(values
+            .chunks_exact(3)
+            .map(|value| [value[0], value[1], value[2]])
+            .collect::<Vec<_>>())
+    } else if component_count == 1 {
+        serde_json::json!(values)
+    } else {
         return Err(Error::new(
             ErrorKind::InvalidData,
-            "multilayer field snapshot values are not divisible by three",
+            "multilayer field snapshots require one or three components",
         ));
-    }
-    let nested_values = values
-        .chunks_exact(3)
-        .map(|value| [value[0], value[1], value[2]])
-        .collect::<Vec<_>>();
+    };
     let mut field_provenance = artifact_provenance_json(context, provenance);
     if !provenance.transport_modules.is_empty() {
         field_provenance["transport_modules"] = serde_json::json!(provenance.transport_modules);
@@ -6323,15 +6487,15 @@ fn write_layer_field_file(
         "step": step,
         "time": time,
         "solver_dt": solver_dt,
-        "component_count": 3,
-        "component_order": "xyz",
+        "component_count": component_count,
+        "component_order": if component_count == 3 { "xyz" } else { component_order },
         "location": "cell",
         "scope": "layer",
         "revision": revision,
         "layer": layer.manifest_entry.clone(),
         "layout": context.layout.clone(),
         "provenance": field_provenance,
-        "values": nested_values,
+        "values": json_values,
     });
     fs::write(path, serde_json::to_string_pretty(&field_json).unwrap())
 }
@@ -6463,7 +6627,7 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                 .map(|mask| mask.iter().filter(|is_active| **is_active).count())
                 .unwrap_or(total_cells);
             let inactive_cell_count = total_cells.saturating_sub(active_cell_count);
-            serde_json::json!({
+            let mut layout = serde_json::json!({
                 "backend": "fdm",
                 "origin_m": fdm.origin_m,
                 "grid_cells": fdm.grid.cells,
@@ -6482,7 +6646,34 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                 } else {
                     0.0
                 },
-            })
+            });
+            if let Some(el) = fdm.elastodynamics.as_ref() {
+                let mech_total = el.mech_grid.cells[0] as usize
+                    * el.mech_grid.cells[1] as usize
+                    * el.mech_grid.cells[2] as usize;
+                let mech_active = el
+                    .material_id_mask
+                    .iter()
+                    .filter(|&&mid| mid != 0)
+                    .count();
+                if let Some(obj) = layout.as_object_mut() {
+                    obj.insert(
+                        "mech_grid_layout".to_string(),
+                        serde_json::json!({
+                            "backend": "fdm_mech_grid",
+                            "origin_m": el.mech_origin_m,
+                            "grid_cells": el.mech_grid.cells,
+                            "cell_size": el.mech_cell_m,
+                            "total_cell_count": mech_total,
+                            "active_cell_count": mech_active,
+                            "inactive_cell_count": mech_total.saturating_sub(mech_active),
+                            "mag_subgrid_offset": el.mag_subgrid_offset,
+                            "mechanical_layout": format!("{:?}", el.layout),
+                        }),
+                    );
+                }
+            }
+            layout
         }
         BackendPlanIR::FdmMultilayer(ml) => {
             let mut value_offset = 0usize;
@@ -6502,7 +6693,7 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                     Ok(descriptor)
                 })
                 .collect::<std::io::Result<Vec<_>>>();
-            match layers {
+            let mut layout = match layers {
                 Ok(layers) => serde_json::json!({
                     "backend": "fdm_multilayer",
                     "mode": ml.mode,
@@ -6520,7 +6711,34 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                     "layout_error": error.to_string(),
                     "planner_summary": ml.planner_summary,
                 }),
+            };
+            if let Some(el) = ml.elastodynamics.as_ref() {
+                let mech_total = el.mech_grid.cells[0] as usize
+                    * el.mech_grid.cells[1] as usize
+                    * el.mech_grid.cells[2] as usize;
+                let mech_active = el
+                    .material_id_mask
+                    .iter()
+                    .filter(|&&mid| mid != 0)
+                    .count();
+                if let Some(obj) = layout.as_object_mut() {
+                    obj.insert(
+                        "mech_grid_layout".to_string(),
+                        serde_json::json!({
+                            "backend": "fdm_mech_grid",
+                            "origin_m": el.mech_origin_m,
+                            "grid_cells": el.mech_grid.cells,
+                            "cell_size": el.mech_cell_m,
+                            "total_cell_count": mech_total,
+                            "active_cell_count": mech_active,
+                            "inactive_cell_count": mech_total.saturating_sub(mech_active),
+                            "mag_subgrid_offset": el.mag_subgrid_offset,
+                            "mechanical_layout": format!("{:?}", el.layout),
+                        }),
+                    );
+                }
             }
+            layout
         }
         BackendPlanIR::Fem(fem) => serde_json::json!({
             "backend": "fem",
@@ -6561,6 +6779,22 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
             "n_elements": fem.mesh.cell_count(),
             "frequency_count": fem.frequencies_hz.values_hz.len(),
             "operator": fem.operator,
+        }),
+        BackendPlanIR::FdmEigen(plan) => serde_json::json!({
+            "backend": "fdm_eigen",
+            "grid": plan.fdm_base.grid,
+            "mech_grid": plan.elastodynamics.as_ref().map(|e| &e.mech_grid),
+            "mode_count": plan.count,
+            "operator": plan.operator,
+            "status": "ready",
+        }),
+        BackendPlanIR::FdmFrequencyResponse(plan) => serde_json::json!({
+            "backend": "fdm_frequency_response",
+            "grid": plan.fdm_base.grid,
+            "mech_grid": plan.elastodynamics.as_ref().map(|e| &e.mech_grid),
+            "frequency_count": plan.frequencies_hz.values_hz.len(),
+            "operator": plan.operator,
+            "status": "ready",
         }),
     }
 }
@@ -7855,6 +8089,7 @@ mod tests {
             hot_loop_compute_h2d_bytes: 24,
             hot_loop_compute_d2h_bytes: 24,
             hot_loop_compute_host_sync_count: 2,
+            cuda_wait_mode: None,
             accounting_valid: true,
         });
 
@@ -8417,6 +8652,7 @@ mod tests {
                     estimated_kernel_bytes: 4096,
                     warnings: Vec::new(),
                 },
+                elastodynamics: None,
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
@@ -9319,6 +9555,10 @@ mod tests {
                 k0_kittel_validation: None,
                 solver_policy: None,
                 magnetostatic_bc: Default::default(),
+                include_mechanics: false,
+                mechanical_plan: None,
+                equilibrium_mechanics: None,
+                mechanical_damping_policy: None,
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
@@ -12830,6 +13070,10 @@ mod tests {
             effective_fem_omp_threads: None,
             fem_poisson_demag: None,
             fem_bem_demag: None,
+            resolved_realization: None,
+            resolved_linear_solver: None,
+            fdm_cpu_native_hpc: None,
+            fem_mech_submesh_node_indices: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -13386,6 +13630,10 @@ mod tests {
                     demag_solver_policy: None,
                     periodic_constraint_sets: Vec::new(),
                     equilibrium_provenance: None,
+                    include_mechanics: false,
+                    mechanical_plan: None,
+                    equilibrium_mechanics: None,
+                    mechanical_damping_policy: None,
                 },
             ),
             output_plan,
@@ -13535,6 +13783,10 @@ mod tests {
                     demag_solver_policy: None,
                     periodic_constraint_sets: Vec::new(),
                     equilibrium_provenance: None,
+                    include_mechanics: false,
+                    mechanical_plan: None,
+                    equilibrium_mechanics: None,
+                    mechanical_damping_policy: None,
                 },
             ),
             output_plan,
@@ -13740,6 +13992,10 @@ mod tests {
             effective_fem_omp_threads: None,
             fem_poisson_demag: None,
             fem_bem_demag: None,
+            resolved_realization: None,
+            resolved_linear_solver: None,
+            fdm_cpu_native_hpc: None,
+            fem_mech_submesh_node_indices: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)

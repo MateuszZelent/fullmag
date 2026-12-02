@@ -15,6 +15,7 @@ import { fieldMapSurfaceStore } from "@/kernel/visualization/fieldMapSurfaceStor
 
 import FieldMapModule from "./FieldMapModule";
 import { getRegisteredFieldMapCapture } from "./fieldMapCaptureRegistry";
+import { fieldMapDisplayStore } from "./model/fieldMapDisplayStore";
 
 const mocks = vi.hoisted(() => ({
   meta: vi.fn(),
@@ -265,6 +266,7 @@ describe("FieldMapModule planar state ownership", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     fieldMapSurfaceStore.reset();
+    fieldMapDisplayStore.reset();
     mocks.metaData.clear();
     mocks.renderModel.mockReset();
     mocks.visualization.data = null;

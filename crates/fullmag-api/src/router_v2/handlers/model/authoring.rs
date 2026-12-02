@@ -3295,7 +3295,7 @@ pub async fn patch_authoring_magnetization_asset(
     path = "/v2/sessions/current/model/objects/{object_id}/interactions/{interaction_kind}",
     params(
         ("object_id" = String, Path, description = "Canonical scene object id"),
-        ("interaction_kind" = String, Path, description = "Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy")
+        ("interaction_kind" = String, Path, description = "Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy | elasticity | magnetoelastic")
     ),
     responses(
         (status = 200, description = "Canonical object interaction resource", body = ObjectInteractionResource),
@@ -3326,10 +3326,20 @@ pub async fn get_authoring_object_interaction(
         .find(|entry| entry.id == object_id)
         .ok_or_else(|| ApiError::not_found(format!("object not found: {object_id}")))?;
     let interaction = find_interaction(object, kind);
-    if interaction.is_none() && !is_required_interaction(kind) {
-        return Err(ApiError::not_found(format!(
-            "interaction not found: {interaction_kind}"
-        )));
+    if interaction.is_none() {
+        if let Some(synth) = synthesize_mechanics_interaction_from_scene(&scene, &object_id, kind) {
+            return Ok(Json(build_object_interaction_resource(
+                object,
+                kind,
+                Some(&synth),
+                scene.revision,
+            )));
+        }
+        if !is_required_interaction(kind) {
+            return Err(ApiError::not_found(format!(
+                "interaction not found: {interaction_kind}"
+            )));
+        }
     }
     Ok(Json(build_object_interaction_resource(
         object,
@@ -3344,13 +3354,14 @@ pub async fn get_authoring_object_interaction(
     path = "/v2/sessions/current/model/objects/{object_id}/interactions/{interaction_kind}",
     params(
         ("object_id" = String, Path, description = "Canonical scene object id"),
-        ("interaction_kind" = String, Path, description = "Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy")
+        ("interaction_kind" = String, Path, description = "Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy | elasticity | magnetoelastic")
     ),
     request_body = ObjectInteractionPatchRequest,
     responses(
         (status = 200, description = "Committed canonical object interaction resource", body = ObjectInteractionResource),
         (status = 400, description = "Invalid interaction patch payload"),
         (status = 404, description = "No active workspace or object not found"),
+        (status = 422, description = "Physical mechanics validation failed"),
     ),
     tag = "model"
 )]
@@ -3375,13 +3386,27 @@ pub async fn patch_authoring_object_interaction(
     }
     let material_dind = material_dind_for_object(&scene, &object_id);
     let material_dbulk = material_dbulk_for_object(&scene, &object_id);
-    let object = scene
+    let object_idx = scene
         .objects
-        .iter_mut()
-        .find(|entry| entry.id == object_id)
+        .iter()
+        .position(|entry| entry.id == object_id)
         .ok_or_else(|| ApiError::not_found(format!("object not found: {object_id}")))?;
 
-    apply_interaction_patch(object, kind, material_dind, material_dbulk, req)?;
+    if matches!(
+        kind,
+        ScriptBuilderMagneticInteractionKind::Elasticity
+            | ScriptBuilderMagneticInteractionKind::Magnetoelastic
+    ) {
+        apply_mechanics_interaction_patch(&mut scene, object_idx, kind, req)?;
+    } else {
+        apply_interaction_patch(
+            &mut scene.objects[object_idx],
+            kind,
+            material_dind,
+            material_dbulk,
+            req,
+        )?;
+    }
 
     let committed =
         crate::commit_current_live_scene_document_for_context(&state, &request_context, scene)
@@ -7971,6 +7996,8 @@ fn magnetic_interaction_kind_id(kind: ScriptBuilderMagneticInteractionKind) -> &
         ScriptBuilderMagneticInteractionKind::BulkDmi => "bulk_dmi",
         ScriptBuilderMagneticInteractionKind::UniaxialAnisotropy => "uniaxial_anisotropy",
         ScriptBuilderMagneticInteractionKind::CubicAnisotropy => "cubic_anisotropy",
+        ScriptBuilderMagneticInteractionKind::Elasticity => "elasticity",
+        ScriptBuilderMagneticInteractionKind::Magnetoelastic => "magnetoelastic",
     }
 }
 
@@ -8049,6 +8076,8 @@ fn parse_interaction_kind(raw: &str) -> Result<ScriptBuilderMagneticInteractionK
         "bulk_dmi" => Ok(ScriptBuilderMagneticInteractionKind::BulkDmi),
         "uniaxial_anisotropy" => Ok(ScriptBuilderMagneticInteractionKind::UniaxialAnisotropy),
         "cubic_anisotropy" => Ok(ScriptBuilderMagneticInteractionKind::CubicAnisotropy),
+        "elasticity" => Ok(ScriptBuilderMagneticInteractionKind::Elasticity),
+        "magnetoelastic" => Ok(ScriptBuilderMagneticInteractionKind::Magnetoelastic),
         _ => Err(ApiError::bad_request(format!(
             "unsupported interaction kind: {raw}"
         ))),
@@ -8064,6 +8093,8 @@ fn interaction_kind_str(kind: ScriptBuilderMagneticInteractionKind) -> &'static 
         ScriptBuilderMagneticInteractionKind::BulkDmi => "bulk_dmi",
         ScriptBuilderMagneticInteractionKind::UniaxialAnisotropy => "uniaxial_anisotropy",
         ScriptBuilderMagneticInteractionKind::CubicAnisotropy => "cubic_anisotropy",
+        ScriptBuilderMagneticInteractionKind::Elasticity => "elasticity",
+        ScriptBuilderMagneticInteractionKind::Magnetoelastic => "magnetoelastic",
     }
 }
 
@@ -8124,6 +8155,292 @@ fn build_object_interaction_resource(
         present,
         enabled,
         params,
+    }
+}
+
+fn synthesize_mechanics_interaction_from_scene(
+    scene: &SceneDocument,
+    object_id: &str,
+    kind: ScriptBuilderMagneticInteractionKind,
+) -> Option<ScriptBuilderMagneticInteractionEntry> {
+    match kind {
+        ScriptBuilderMagneticInteractionKind::Elasticity => scene
+            .elasticity_modules
+            .iter()
+            .find(|module| module.object_id == object_id)
+            .and_then(|module| serde_json::to_value(module).ok())
+            .map(|value| ScriptBuilderMagneticInteractionEntry {
+                kind,
+                enabled: true,
+                params: Some(value),
+            }),
+        ScriptBuilderMagneticInteractionKind::Magnetoelastic => scene
+            .magnetoelastic_modules
+            .iter()
+            .find(|module| module.object_id == object_id)
+            .and_then(|module| serde_json::to_value(module).ok())
+            .map(|value| ScriptBuilderMagneticInteractionEntry {
+                kind,
+                enabled: true,
+                params: Some(value),
+            }),
+        _ => None,
+    }
+}
+
+fn default_elasticity_params(object_id: &str) -> Value {
+    serde_json::json!({
+        "id": format!("{object_id}_elasticity"),
+        "object_id": object_id,
+        "density_kg_m3": 5170.0,
+        "stiffness": {
+            "symmetry": "cubic",
+            "c11_pa": 269.0e9,
+            "c12_pa": 107.7e9,
+            "c44_pa": 76.4e9,
+        },
+        "damping": { "kind": "none" },
+        "thermal_bath_enabled": false,
+    })
+}
+
+fn default_magnetoelastic_params(object_id: &str) -> Value {
+    serde_json::json!({
+        "id": format!("{object_id}_magnetoelastic"),
+        "object_id": object_id,
+        "law": {
+            "kind": "cubic",
+            "name": format!("{object_id}_mel"),
+            "b1": 3.48e5,
+            "b2": 6.96e5,
+        },
+        "include_lattice_rotation": true,
+        "include_shape_rotation": false,
+        "include_barnett_gyromagnetic": false,
+        "anisotropy_reference": "stress_free",
+    })
+}
+
+fn validate_mechanics_candidate(
+    scene: &SceneDocument,
+    elasticity_modules: &[fullmag_ir::ObjectElasticityModuleIR],
+    magnetoelastic_modules: &[fullmag_ir::ObjectMagnetoelasticModuleIR],
+) -> Result<(), ApiError> {
+    let known_object_ids: std::collections::BTreeSet<&str> = scene
+        .objects
+        .iter()
+        .map(|object| object.id.as_str())
+        .collect();
+    let ferromagnet_object_ids: std::collections::BTreeSet<&str> = scene
+        .objects
+        .iter()
+        .filter(|object| object.role == "magnet")
+        .map(|object| object.id.as_str())
+        .collect();
+    let object_region_ids: std::collections::BTreeSet<(&str, &str)> = scene
+        .objects
+        .iter()
+        .flat_map(|object| {
+            object
+                .regions
+                .iter()
+                .map(move |region| (object.id.as_str(), region.region_id.as_str()))
+        })
+        .collect();
+    let mut errors = Vec::new();
+    fullmag_ir::validate_v2_mechanics_components(
+        elasticity_modules,
+        magnetoelastic_modules,
+        &scene.acoustic_drives,
+        &scene.mechanical_bcs,
+        None,
+        &known_object_ids,
+        &ferromagnet_object_ids,
+        &object_region_ids,
+        &mut errors,
+    );
+    if !errors.is_empty() {
+        return Err(ApiError::unprocessable(errors.join("; ")));
+    }
+    Ok(())
+}
+
+fn apply_mechanics_interaction_patch(
+    scene: &mut SceneDocument,
+    object_idx: usize,
+    kind: ScriptBuilderMagneticInteractionKind,
+    req: ObjectInteractionPatchRequest,
+) -> Result<(), ApiError> {
+    let object_id = scene.objects[object_idx].id.clone();
+
+    if req.present == Some(false) {
+        let mut candidate_el = scene.elasticity_modules.clone();
+        let mut candidate_mel = scene.magnetoelastic_modules.clone();
+        match kind {
+            ScriptBuilderMagneticInteractionKind::Elasticity => {
+                candidate_el.retain(|module| module.object_id != object_id);
+            }
+            ScriptBuilderMagneticInteractionKind::Magnetoelastic => {
+                candidate_mel.retain(|module| module.object_id != object_id);
+            }
+            _ => {}
+        }
+        validate_mechanics_candidate(scene, &candidate_el, &candidate_mel)?;
+        scene.objects[object_idx]
+            .physics_stack
+            .retain(|entry| entry.kind != kind);
+        scene.elasticity_modules = candidate_el;
+        scene.magnetoelastic_modules = candidate_mel;
+        return Ok(());
+    }
+
+    let existing_entry = scene.objects[object_idx]
+        .physics_stack
+        .iter()
+        .find(|entry| entry.kind == kind)
+        .cloned()
+        .or_else(|| synthesize_mechanics_interaction_from_scene(scene, &object_id, kind));
+    let enabled = req
+        .enabled
+        .unwrap_or_else(|| existing_entry.as_ref().map(|entry| entry.enabled).unwrap_or(true));
+    let mut raw_params = req
+        .params
+        .or_else(|| existing_entry.and_then(|entry| entry.params))
+        .unwrap_or_else(|| match kind {
+            ScriptBuilderMagneticInteractionKind::Elasticity => {
+                default_elasticity_params(&object_id)
+            }
+            ScriptBuilderMagneticInteractionKind::Magnetoelastic => {
+                default_magnetoelastic_params(&object_id)
+            }
+            _ => Value::Object(Default::default()),
+        });
+    let map = raw_params.as_object_mut().ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "invalid params payload for interaction: {}",
+            interaction_kind_str(kind)
+        ))
+    })?;
+    if !map.contains_key("id") {
+        map.insert(
+            "id".to_string(),
+            Value::String(format!("{object_id}_{}", interaction_kind_str(kind))),
+        );
+    }
+    map.insert("object_id".to_string(), Value::String(object_id.clone()));
+
+    match kind {
+        ScriptBuilderMagneticInteractionKind::Elasticity => {
+            let module: fullmag_ir::ObjectElasticityModuleIR =
+                serde_json::from_value(raw_params).map_err(|error| {
+                    ApiError::bad_request(format!("invalid elasticity params: {error}"))
+                })?;
+            let mut candidate_el_with_module = scene.elasticity_modules.clone();
+            candidate_el_with_module.retain(|entry| entry.object_id != object_id);
+            candidate_el_with_module.push(module.clone());
+            // Always validate the module payload itself (SPD / SO(3) / density).
+            validate_mechanics_candidate(
+                scene,
+                &candidate_el_with_module,
+                &scene.magnetoelastic_modules,
+            )?;
+            // If disabling, also validate the committed post-mutation slice without this module
+            // so dangling mechanical_bcs or magnetoelastic modules fail closed.
+            let committed_el = if enabled {
+                candidate_el_with_module
+            } else {
+                let mut without_module = scene.elasticity_modules.clone();
+                without_module.retain(|entry| entry.object_id != object_id);
+                validate_mechanics_candidate(
+                    scene,
+                    &without_module,
+                    &scene.magnetoelastic_modules,
+                )?;
+                without_module
+            };
+            let canonical_params = serde_json::to_value(&module).map_err(|error| {
+                ApiError::internal(format!("failed to serialize elasticity module: {error}"))
+            })?;
+            scene.elasticity_modules = committed_el;
+            upsert_object_physics_stack_entry(
+                &mut scene.objects[object_idx],
+                kind,
+                enabled,
+                canonical_params,
+            );
+        }
+        ScriptBuilderMagneticInteractionKind::Magnetoelastic => {
+            if let Some(law_map) = map.get_mut("law").and_then(Value::as_object_mut) {
+                if !law_map.contains_key("name") {
+                    law_map.insert(
+                        "name".to_string(),
+                        Value::String(format!("{object_id}_mel")),
+                    );
+                }
+            }
+            let module: fullmag_ir::ObjectMagnetoelasticModuleIR =
+                serde_json::from_value(raw_params).map_err(|error| {
+                    ApiError::bad_request(format!("invalid magnetoelastic params: {error}"))
+                })?;
+            let mut candidate_mel_with_module = scene.magnetoelastic_modules.clone();
+            candidate_mel_with_module.retain(|entry| entry.object_id != object_id);
+            candidate_mel_with_module.push(module.clone());
+            // Always validate the module payload itself (law params / ferromagnet check).
+            validate_mechanics_candidate(
+                scene,
+                &scene.elasticity_modules,
+                &candidate_mel_with_module,
+            )?;
+            let committed_mel = if enabled {
+                candidate_mel_with_module
+            } else {
+                let mut without_module = scene.magnetoelastic_modules.clone();
+                without_module.retain(|entry| entry.object_id != object_id);
+                validate_mechanics_candidate(
+                    scene,
+                    &scene.elasticity_modules,
+                    &without_module,
+                )?;
+                without_module
+            };
+            let canonical_params = serde_json::to_value(&module).map_err(|error| {
+                ApiError::internal(format!("failed to serialize magnetoelastic module: {error}"))
+            })?;
+            scene.magnetoelastic_modules = committed_mel;
+            upsert_object_physics_stack_entry(
+                &mut scene.objects[object_idx],
+                kind,
+                enabled,
+                canonical_params,
+            );
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn upsert_object_physics_stack_entry(
+    object: &mut SceneObject,
+    kind: ScriptBuilderMagneticInteractionKind,
+    enabled: bool,
+    params: Value,
+) {
+    if let Some(existing) = object
+        .physics_stack
+        .iter_mut()
+        .find(|entry| entry.kind == kind)
+    {
+        existing.enabled = enabled;
+        existing.params = Some(params);
+    } else {
+        object
+            .physics_stack
+            .push(ScriptBuilderMagneticInteractionEntry {
+                kind,
+                enabled,
+                params: Some(params),
+            });
     }
 }
 

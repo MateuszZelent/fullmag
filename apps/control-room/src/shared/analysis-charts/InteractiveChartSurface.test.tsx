@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { InteractiveChartSurface } from "./InteractiveChartSurface";
 import {
   chartPointFromEChartsClick,
+  chartPointSelectionFromEChartsClick,
   chartSeriesRenderModel,
 } from "./interactiveChartModel";
 
@@ -194,6 +195,56 @@ describe("InteractiveChartSurface", () => {
         id: "analysis:my",
       }),
     ]);
+  });
+
+  it("supports Twin Y seriesAxisMap, Log Y, and real physical point selection payload", () => {
+    const allSeries = [
+      { ...series[0]!, id: "live:mz", columnId: "mz", quantity: "mz", label: "⟨m_z⟩", points: [{ rowIndex: 3, x: 2e-9, y: -0.82 }] },
+      { ...series[0]!, id: "live:mx", columnId: "mx", quantity: "mx", label: "⟨m_x⟩", points: [{ rowIndex: 3, x: 2e-9, y: 0.14 }] },
+    ];
+    const model = chartSeriesRenderModel(
+      allSeries,
+      allSeries,
+      {
+        ariaLabel: "Magnetization",
+        chartId: "live:mag",
+        presentationCopy: { empty: "No live samples", error: "Unavailable", loading: "Loading" },
+        provenance: { dataRevision: 1, decimation: "minmax_lttb", query: "mag", resourceKey: "data.table:default" },
+      },
+      "time [s]",
+      "ready",
+      undefined,
+      {
+        twinY: true,
+        seriesAxisMap: { mz: 0, mx: 1 },
+        yScale: "linear",
+        stageMarkers: [{ x: 1.5e-9, xEnd: 5.2e-9, label: "S2 STT Pulse" }],
+      },
+    );
+
+    expect(model.twinY).toBe(true);
+    expect(model.yAxes).toHaveLength(2);
+    expect(model.series.map((s) => [s.id, s.yAxis])).toEqual([
+      ["live:mz", 0],
+      ["live:mx", 1],
+    ]);
+
+    const selection = chartPointSelectionFromEChartsClick(
+      { seriesId: "live:mz", data: [2e-9, -0.82, 3], dataIndex: 0 },
+      allSeries,
+      [{ x: 1.5e-9, xEnd: 5.2e-9, label: "S2 STT Pulse" }],
+    );
+    expect(selection).toEqual({
+      pointIndex: 0,
+      rowIndex: 3,
+      seriesId: "live:mz",
+      seriesLabel: "⟨m_z⟩",
+      stageLabel: "S2 STT Pulse",
+      unit: "1",
+      xSI: 2e-9,
+      xUnit: "s",
+      ySI: -0.82,
+    });
   });
 
 });

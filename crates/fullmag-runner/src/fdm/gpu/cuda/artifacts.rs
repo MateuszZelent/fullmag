@@ -94,7 +94,7 @@ fn record_cuda_due_transport_fields(
     )?;
     for snapshot in snapshots {
         let name = snapshot.name.clone();
-        artifacts.record_field_snapshot(snapshot)?;
+        artifacts.record_field_snapshot_at_schedule_time(stats.time, snapshot)?;
         capture_ledger.mark_recorded(&name, stats.step, stats.time);
     }
     Ok(())
@@ -312,10 +312,26 @@ pub(crate) fn capture_initial_cuda_fields(
         if is_gpu_m1_transport_publication_quantity(&name) {
             continue;
         }
+        if crate::fdm::cpu::elastodynamics_driver::is_mechanical_field_name(&name) {
+            if let Some(elasto) = plan.elastodynamics.as_ref() {
+                let snapshot = super::elastodynamics_binding::copy_cuda_mechanical_field_snapshot(
+                    backend,
+                    elasto,
+                    cell_count,
+                    &name,
+                    stats.step,
+                    super::canonical_fdm_publication_time(plan, stats.time),
+                    stats.dt,
+                )?;
+                artifacts.record_field_snapshot_at_schedule_time(stats.time, snapshot)?;
+                capture_ledger.mark_recorded(&name, stats.step, stats.time);
+                continue;
+            }
+        }
         if is_host_resolved_field_quantity(&name) {
             let values =
                 copy_cuda_field_snapshot_with_plan(backend, plan, &name, cell_count, stats.time)?;
-            artifacts.record_field_snapshot(FieldSnapshot {
+            let snapshot = FieldSnapshot {
                 name: name.clone(),
                 step: stats.step,
                 time: super::canonical_fdm_publication_time(plan, stats.time),
@@ -326,16 +342,17 @@ pub(crate) fn capture_initial_cuda_fields(
                 scope: "full".into(),
                 revision: (stats.step as u64).saturating_add(1),
                 values: FieldSnapshot::flatten_vec3(values),
-            })?;
+            };
+            artifacts.record_field_snapshot_at_schedule_time(stats.time, snapshot)?;
         } else if artifacts.is_streaming() {
             let snapshot = capture_cuda_field_snapshot_after_pool_drain(
                 || backend.begin_field_snapshot(&name, stats.step, super::canonical_fdm_publication_time(plan, stats.time), stats.dt),
                 || artifacts.drain_prior_native_field_snapshots(),
             )?;
-            artifacts.record_native_field_snapshot(snapshot)?;
+            artifacts.record_native_field_snapshot(stats.time, snapshot)?;
         } else {
             let values = copy_cuda_field_snapshot(backend, &name, cell_count)?;
-            artifacts.record_field_snapshot(FieldSnapshot {
+            let snapshot = FieldSnapshot {
                 name: name.clone(),
                 step: stats.step,
                 time: super::canonical_fdm_publication_time(plan, stats.time),
@@ -346,7 +363,8 @@ pub(crate) fn capture_initial_cuda_fields(
                 scope: "full".into(),
                 revision: (stats.step as u64).saturating_add(1),
                 values: FieldSnapshot::flatten_vec3(values),
-            })?;
+            };
+            artifacts.record_field_snapshot_at_schedule_time(stats.time, snapshot)?;
         }
         capture_ledger.mark_recorded(&name, stats.step, stats.time);
     }
@@ -479,10 +497,26 @@ pub(crate) fn record_cuda_due_outputs(
         gpu_transport,
     )?;
     for name in native_names {
+        if crate::fdm::cpu::elastodynamics_driver::is_mechanical_field_name(&name) {
+            if let Some(elasto) = plan.elastodynamics.as_ref() {
+                let snapshot = super::elastodynamics_binding::copy_cuda_mechanical_field_snapshot(
+                    backend,
+                    elasto,
+                    cell_count,
+                    &name,
+                    stats.step,
+                    super::canonical_fdm_publication_time(plan, stats.time),
+                    stats.dt,
+                )?;
+                artifacts.record_field_snapshot_at_schedule_time(stats.time, snapshot)?;
+                capture_ledger.mark_recorded(&name, stats.step, stats.time);
+                continue;
+            }
+        }
         if is_host_resolved_field_quantity(&name) {
             let values =
                 copy_cuda_field_snapshot_with_plan(backend, plan, &name, cell_count, stats.time)?;
-            artifacts.record_field_snapshot(FieldSnapshot {
+            let snapshot = FieldSnapshot {
                 name: name.clone(),
                 step: stats.step,
                 time: super::canonical_fdm_publication_time(plan, stats.time),
@@ -493,16 +527,17 @@ pub(crate) fn record_cuda_due_outputs(
                 scope: "full".into(),
                 revision: (stats.step as u64).saturating_add(1),
                 values: FieldSnapshot::flatten_vec3(values),
-            })?;
+            };
+            artifacts.record_field_snapshot_at_schedule_time(stats.time, snapshot)?;
         } else if artifacts.is_streaming() {
             let snapshot = capture_cuda_field_snapshot_after_pool_drain(
                 || backend.begin_field_snapshot(&name, stats.step, super::canonical_fdm_publication_time(plan, stats.time), stats.dt),
                 || artifacts.drain_prior_native_field_snapshots(),
             )?;
-            artifacts.record_native_field_snapshot(snapshot)?;
+            artifacts.record_native_field_snapshot(stats.time, snapshot)?;
         } else {
             let values = copy_cuda_field_snapshot(backend, &name, cell_count)?;
-            artifacts.record_field_snapshot(FieldSnapshot {
+            let snapshot = FieldSnapshot {
                 name: name.clone(),
                 step: stats.step,
                 time: super::canonical_fdm_publication_time(plan, stats.time),
@@ -513,7 +548,8 @@ pub(crate) fn record_cuda_due_outputs(
                 scope: "full".into(),
                 revision: (stats.step as u64).saturating_add(1),
                 values: FieldSnapshot::flatten_vec3(values),
-            })?;
+            };
+            artifacts.record_field_snapshot_at_schedule_time(stats.time, snapshot)?;
         }
         capture_ledger.mark_recorded(&name, stats.step, stats.time);
     }
@@ -549,15 +585,19 @@ pub(crate) fn record_cuda_final_outputs(
     let _ = scalar_schedules;
 
     let mut requested_field_names = Vec::new();
+    let is_direct_minimizer =
+        crate::relaxation::direct_minimizer::direct_minimizer_control(plan.relaxation.as_ref())
+            .is_some();
     append_unique_field_names(
         &mut requested_field_names,
         field_schedules
             .iter()
             .filter(|schedule| {
-                schedule
-                    .last_sampled_time
-                    .map(|time| !same_time(time, latest_stats.time))
-                    .unwrap_or(true)
+                is_direct_minimizer
+                    || schedule
+                        .last_sampled_time
+                        .map(|time| !same_time(time, latest_stats.time))
+                        .unwrap_or(true)
             })
             .map(|schedule| schedule.name.clone()),
     );
@@ -591,6 +631,22 @@ pub(crate) fn record_cuda_final_outputs(
     )?;
 
     for name in native_names {
+        if crate::fdm::cpu::elastodynamics_driver::is_mechanical_field_name(&name) {
+            if let Some(elasto) = plan.elastodynamics.as_ref() {
+                let snapshot = super::elastodynamics_binding::copy_cuda_mechanical_field_snapshot(
+                    backend,
+                    elasto,
+                    cell_count,
+                    &name,
+                    latest_stats.step,
+                    super::canonical_fdm_publication_time(plan, latest_stats.time),
+                    latest_stats.dt,
+                )?;
+                artifacts.record_field_snapshot_at_schedule_time(latest_stats.time, snapshot)?;
+                capture_ledger.mark_recorded(&name, latest_stats.step, latest_stats.time);
+                continue;
+            }
+        }
         if is_host_resolved_field_quantity(&name) {
             let values = copy_cuda_field_snapshot_with_plan(
                 backend,
@@ -599,7 +655,7 @@ pub(crate) fn record_cuda_final_outputs(
                 cell_count,
                 latest_stats.time,
             )?;
-            artifacts.record_field_snapshot(FieldSnapshot {
+            let snapshot = FieldSnapshot {
                 name: name.clone(),
                 step: latest_stats.step,
                 time: super::canonical_fdm_publication_time(plan, latest_stats.time),
@@ -610,7 +666,8 @@ pub(crate) fn record_cuda_final_outputs(
                 scope: "full".into(),
                 revision: (latest_stats.step as u64).saturating_add(1),
                 values: FieldSnapshot::flatten_vec3(values),
-            })?;
+            };
+            artifacts.record_field_snapshot_at_schedule_time(latest_stats.time, snapshot)?;
         } else if artifacts.is_streaming() {
             let snapshot = capture_cuda_field_snapshot_after_pool_drain(
                 || {
@@ -623,10 +680,10 @@ pub(crate) fn record_cuda_final_outputs(
                 },
                 || artifacts.drain_prior_native_field_snapshots(),
             )?;
-            artifacts.record_native_field_snapshot(snapshot)?;
+            artifacts.record_native_field_snapshot(latest_stats.time, snapshot)?;
         } else {
             let values = copy_cuda_field_snapshot(backend, &name, cell_count)?;
-            artifacts.record_field_snapshot(FieldSnapshot {
+            let snapshot = FieldSnapshot {
                 name: name.clone(),
                 step: latest_stats.step,
                 time: super::canonical_fdm_publication_time(plan, latest_stats.time),
@@ -637,7 +694,8 @@ pub(crate) fn record_cuda_final_outputs(
                 scope: "full".into(),
                 revision: (latest_stats.step as u64).saturating_add(1),
                 values: FieldSnapshot::flatten_vec3(values),
-            })?;
+            };
+            artifacts.record_field_snapshot_at_schedule_time(latest_stats.time, snapshot)?;
         }
         capture_ledger.mark_recorded(&name, latest_stats.step, latest_stats.time);
     }

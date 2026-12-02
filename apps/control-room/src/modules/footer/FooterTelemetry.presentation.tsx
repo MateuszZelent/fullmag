@@ -573,6 +573,7 @@ export function buildFooterTelemetryModel(
         label: "|avg m|",
         subdetail: magnetizationSource,
         value: formatFixed(magnetizationMagnitude, 6, "—"),
+        numeric: finiteOrNull(magnetizationMagnitude),
       },
       energyMetric("total", "Total", "Energy"),
       energyMetric("exchange", "Exchange", "Exchange"),

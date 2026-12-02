@@ -46,13 +46,19 @@ function frequencyDomainPanelId(kind: string): string {
 }
 
 describe("inspectorRegistry", () => {
-  it("does not retain orphan mode-visualization child routes", () => {
+  it("registers canonical routes for mode-visualization overview and child kinds", () => {
     expect(resolveInspectorRoute("object.mode_visualization")?.id).toBe(
       "object-mode-visualization-overview",
     );
-    expect(resolveInspectorRoute("object.mode_visualization.group")).toBeNull();
-    expect(resolveInspectorRoute("object.mode_visualization.field")).toBeNull();
-    expect(resolveInspectorRoute("object.mode_visualization.view")).toBeNull();
+    expect(resolveInspectorRoute("object.mode_visualization.group")?.id).toBe(
+      "object-mode-visualization-group",
+    );
+    expect(resolveInspectorRoute("object.mode_visualization.field")?.id).toBe(
+      "object-mode-visualization-field",
+    );
+    expect(resolveInspectorRoute("object.mode_visualization.view")?.id).toBe(
+      "object-mode-visualization-view",
+    );
   });
 
   it("routes a pinned Quick Chart to its preview-only Inspector", () => {
@@ -178,10 +184,19 @@ describe("inspectorRegistry", () => {
     );
   });
 
-  it("resolves only the canonical mode visualization owner panel", () => {
-    expect(resolveInspectorPanel({ kind: "object.mode_visualization" })?.id).toBe(
-      "object-mode-visualization-overview",
-    );
+  it("resolves mode visualization overview and child selections onto the canonical mode visualization panel", () => {
+    const overview = resolveInspectorPanel({ kind: "object.mode_visualization" });
+    const group = resolveInspectorPanel({ kind: "object.mode_visualization.group" });
+    const field = resolveInspectorPanel({ kind: "object.mode_visualization.field" });
+    const view = resolveInspectorPanel({ kind: "object.mode_visualization.view" });
+
+    expect(overview?.id).toBe("object-mode-visualization-overview");
+    expect(group?.id).toBe("object-mode-visualization-group");
+    expect(field?.id).toBe("object-mode-visualization-field");
+    expect(view?.id).toBe("object-mode-visualization-view");
+    expect(group?.component).toBe(overview?.component);
+    expect(field?.component).toBe(overview?.component);
+    expect(view?.component).toBe(overview?.component);
   });
 
   it("resolves object region and magnetic texture groups through canonical routes and redirects", () => {

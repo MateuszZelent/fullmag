@@ -149,18 +149,41 @@ describe("LiveChartsModule", () => {
     });
     expect(resolveInspectorPanel(selection.get())?.id).toBe("live-chart");
 
-    interactions.onPointSelected("mx", 1, 7);
+    interactions.onPointSelected("mx", 1, 7, {
+      seriesLabel: "⟨m_x⟩",
+      stageLabel: "2. Precession",
+      unit: "1",
+      xSI: 7.41e-9,
+      xUnit: "s",
+      ySI: -0.1842,
+    });
     expect(selection.get().ref).toMatchObject({
       descriptorId: "magnetization",
       kind: "live.chart-point",
       pointIndex: 1,
       revision: 7,
       seriesId: "mx",
+      seriesLabel: "⟨m_x⟩",
+      stageLabel: "2. Precession",
       type: "live-chart-point",
+      unit: "1",
+      xSI: 7.41e-9,
+      xUnit: "s",
+      ySI: -0.1842,
     });
 
     const Panel = resolveInspectorPanel(selection.get())!.component;
-    expect(renderToStaticMarkup(<Panel selection={selection.get()} />)).toContain("Selected Point");
+    const panelHtml = renderToStaticMarkup(<Panel selection={selection.get()} />);
+    expect(panelHtml).toContain("Selected Point");
+    expect(panelHtml).toContain("7.41");
+    expect(panelHtml).toContain("-0.1842");
+    expect(panelHtml).toContain("2. Precession");
+
+    // LC-10: Missing physical values must NEVER parse pointIndex into ySI.
+    interactions.onPointSelected("mx", 42, 8);
+    const noValueHtml = renderToStaticMarkup(<Panel selection={selection.get()} />);
+    expect(noValueHtml).toContain("Selected Point");
+    expect(noValueHtml).not.toContain("(42, 42)");
   });
 
   it("selects the chart and opens the Inspector when Live Charts is entered", () => {

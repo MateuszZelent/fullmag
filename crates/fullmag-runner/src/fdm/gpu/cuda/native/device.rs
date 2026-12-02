@@ -1,5 +1,5 @@
 use super::{ffi, NativeFdmBackend};
-use crate::types::{FdmGpuExecutionReceipt, RunError};
+use crate::types::{CudaWaitModeProvenance, FdmGpuExecutionReceipt, RunError};
 use std::ffi::CStr;
 
 /// Parsed device info.
@@ -12,6 +12,45 @@ pub(crate) struct DeviceInfo {
 }
 
 impl NativeFdmBackend {
+    pub(crate) fn cuda_wait_mode_provenance(
+        &self,
+    ) -> Result<CudaWaitModeProvenance, RunError> {
+        let mut native = ffi::fullmag_cuda_wait_mode_provenance_v1 {
+            abi_version: ffi::FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1,
+            struct_size: std::mem::size_of::<ffi::fullmag_cuda_wait_mode_provenance_v1>() as u32,
+            requested_mode: 0,
+            resolution: 0,
+            effective_mode: 0,
+            effective_schedule_flags: 0,
+        };
+        let status = unsafe {
+            ffi::fullmag_fdm_backend_get_cuda_wait_mode_provenance_v1(
+                self.handle as *mut _,
+                &mut native,
+            )
+        };
+        if status != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("FDM CUDA wait-mode provenance query failed"));
+        }
+        if native.abi_version != ffi::FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1
+            || native.struct_size
+                != std::mem::size_of::<ffi::fullmag_cuda_wait_mode_provenance_v1>() as u32
+        {
+            return Err(RunError {
+                message: "native FDM CUDA wait-mode provenance ABI mismatch".to_string(),
+            });
+        }
+        CudaWaitModeProvenance::from_native_codes(
+            native.requested_mode,
+            native.resolution,
+            native.effective_mode,
+            native.effective_schedule_flags,
+        )
+        .map_err(|error| RunError {
+            message: format!("invalid native FDM CUDA wait-mode provenance: {error}"),
+        })
+    }
+
     /// Query device info.
     pub fn device_info(&self) -> Result<DeviceInfo, RunError> {
         let mut info = ffi::fullmag_fdm_device_info {

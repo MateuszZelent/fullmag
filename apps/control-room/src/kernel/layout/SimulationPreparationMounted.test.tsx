@@ -866,14 +866,27 @@ describe("mounted simulation preparation UI", () => {
         </KernelContext.Provider>,
       );
     });
-    expect(container.textContent).not.toContain("Recording");
+    expect(
+      findElements(
+        container,
+        (element) =>
+          element.getAttribute("aria-label") === "Diagnostic recorder controls",
+      ),
+    ).toEqual([]);
     await act(async () => findButton(container, "View failure details").click());
     await act(async () => findButton(container, "Open full diagnostics").click());
     expect(kernel.layout.get().activeBottomPanelTab).toBe("diagnostics");
     await settleMountedModule();
 
     expect(container.textContent).toContain("Simulation preparation failed");
-    expect(container.textContent).toContain("Recording");
+    expect(
+      findElement(
+        container,
+        (element) =>
+          element.getAttribute("aria-label") === "Diagnostic recorder controls",
+        "Diagnostic recorder controls",
+      ),
+    ).toBeTruthy();
     expect(container.textContent).not.toContain("failed to mount");
     expect(
       findElement(

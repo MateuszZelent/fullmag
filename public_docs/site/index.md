@@ -59,6 +59,7 @@ source_of_truth: readme.md
     <a class="fm-home-action" href="frontend/index.html">Frontend</a>
     <a class="fm-home-action" href="backend/index.html">Backend</a>
     <a class="fm-home-action" href="python-api/index.html">Python API</a>
+    <a class="fm-home-action" href="examples/index.html">Examples</a>
     <a class="fm-home-action" href="validation/index.html">Validation</a>
     <a class="fm-home-action" href="acknowledgements/index.html">Acknowledgements &amp; EU Grant</a>
     <a class="fm-home-action" href="changelog/index.html">Changelog</a>
@@ -82,6 +83,7 @@ getting-started/index
 frontend/index
 backend/index
 python-api/index
+examples/index
 validation/index
 acknowledgements/index
 ```
@@ -94,6 +96,7 @@ acknowledgements/index
 | What algorithm and data structure does the solver execute? | {doc}`backend/index` |
 | How are FDM/FEM CPU and CUDA solvers accelerated and preflight-checked? | {ref}`numerical-methods-performance` |
 | Which Python command or parameter should I use? | {doc}`python-api/index` |
+| Where are worked end-to-end physics examples (including isolated phonons)? | {doc}`examples/index` |
 | How was a capability validated? | {doc}`validation/index` |
 | How do I run a first study? | {doc}`getting-started/index` |
 | Where are EU grant details, institutional credits, and inspired-solver citations? | {doc}`acknowledgements/index` |

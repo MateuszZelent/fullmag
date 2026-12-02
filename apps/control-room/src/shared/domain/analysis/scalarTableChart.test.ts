@@ -5,7 +5,7 @@ import { DATA_TABLE_ROWS_PATH } from "@/kernel/api/apiPaths";
 import { buildScalarTableSeries, resolveScalarTableXAxisId } from "./scalarTableChart";
 
 describe("buildScalarTableSeries", () => {
-  it("keeps every unit family for a consumer that renders separate panes", () => {
+  it("keeps every unit family without silently dropping a third unit family", () => {
     const table = {
       columns: [
         { column_id: "step", label: "Step", unit: "1" },
@@ -16,7 +16,40 @@ describe("buildScalarTableSeries", () => {
       rows: [[0, 0.8, 1e-18, 2e-3]],
     };
     expect(buildScalarTableSeries({ table, unitLayout: "split-panes" }).map((series) => series.unit)).toEqual(["1", "J", "A/m"]);
-    expect(buildScalarTableSeries({ table }).map((series) => series.unit)).toEqual(["1", "J"]);
+    expect(buildScalarTableSeries({ table }).map((series) => series.unit)).toEqual(["1", "J", "A/m"]);
+  });
+
+  it("supports explicit Twin Y per-series axis assignment via seriesAxisMap", () => {
+    const table = {
+      columns: [
+        { column_id: "t", label: "t", unit: "s" },
+        { column_id: "mx", label: "mx", unit: "1" },
+        { column_id: "my", label: "my", unit: "1" },
+        { column_id: "mz", label: "mz", unit: "1" },
+        { column_id: "e_total", label: "E_tot", unit: "J" },
+        { column_id: "max_torque_Apm", label: "tau_max", unit: "A/m" },
+      ],
+      rows: [[0, 0.05, 0.02, 0.98, -3e-16, 420]],
+    };
+    const assigned = buildScalarTableSeries({
+      table,
+      xAxisId: "t",
+      unitLayout: "twin-y",
+      seriesAxisMap: {
+        mz: 0,
+        mx: 1,
+        my: 1,
+        e_total: 1,
+        max_torque_Apm: 1,
+      },
+    });
+    expect(assigned.map((s) => [s.columnId, s.yAxisIndex])).toEqual([
+      ["mx", 1],
+      ["my", 1],
+      ["mz", 0],
+      ["e_total", 1],
+      ["max_torque_Apm", 1],
+    ]);
   });
   it("keeps canonical quantity, component, reduction, scope, and dimension on table series", () => {
     const [series] = buildScalarTableSeries({

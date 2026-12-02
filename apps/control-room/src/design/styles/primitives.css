@@ -93,17 +93,23 @@
   line-height: var(--fm-line-height-control);
   text-decoration: none;
   white-space: nowrap;
+  /* Do not animate color/background-color out of :disabled or across theme changes,
+     otherwise an enabled button briefly renders at disabled contrast. */
   transition:
-    background-color var(--fm-duration-micro) var(--fm-ease-out-soft),
     border-color var(--fm-duration-micro) var(--fm-ease-out-soft),
     box-shadow var(--fm-duration-micro) var(--fm-ease-out-soft),
-    color var(--fm-duration-micro) var(--fm-ease-out-soft),
     transform var(--fm-duration-instant) var(--fm-ease-out-soft);
   user-select: none;
 }
 
 .fm-button:hover:not(:disabled):not([aria-disabled="true"]):not([data-disabled="true"]) {
   border-color: var(--fm-border-strong);
+  transition:
+    background-color var(--fm-duration-micro) var(--fm-ease-out-soft),
+    border-color var(--fm-duration-micro) var(--fm-ease-out-soft),
+    box-shadow var(--fm-duration-micro) var(--fm-ease-out-soft),
+    color var(--fm-duration-micro) var(--fm-ease-out-soft),
+    transform var(--fm-duration-instant) var(--fm-ease-out-soft);
 }
 
 /* Pointer-down feedback is separate from disabled and aria-disabled states. */

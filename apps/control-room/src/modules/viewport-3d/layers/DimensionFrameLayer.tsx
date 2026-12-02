@@ -14,6 +14,7 @@ import type {
 } from "../viewport3dStore";
 import type { Viewport3DColors } from "../viewport3dTypes";
 import { VIEWPORT_3D_HUD_LAYER } from "../viewport3dHudLayer";
+import { useViewport3DCaptureLayout } from "./useViewport3DCaptureLayout";
 
 import { useHudTextTexture } from "../orientation/hudText";
 import {
@@ -486,7 +487,7 @@ function DimensionFrameLabels({
     }
   }, []);
 
-  useFrame(({ camera, size }) => {
+  useViewport3DCaptureLayout(({ camera, size }) => {
     const sprites = spritesRef.current;
     if (!sprites) return;
     const frameState = frameStateRef.current ?? createLabelFrameState();

@@ -1,6 +1,6 @@
 //! Runtime selection helpers for user/env policy, registry lookup, and device hints.
 
-use fullmag_ir::{ExecutionDevice, FdmPlanIR, FemPlanIR, ProblemIR};
+use fullmag_ir::{ExecutionDevice, FdmPlanIR, FemPlanIR, MechanicsIR, ProblemIR};
 use serde_json::Value;
 
 use crate::fdm::gpu::cuda::native as native_fdm;
@@ -52,16 +52,68 @@ pub(crate) fn runtime_precision(problem: &ProblemIR) -> &str {
         })
 }
 
+pub(crate) fn explicit_fdm_cpu_native_hpc_requested(problem: &ProblemIR) -> bool {
+    if let Ok(env_val) = std::env::var("FULLMAG_FDM_EXECUTION") {
+        let trimmed = env_val.trim();
+        if matches!(
+            trimmed,
+            "fdm_cpu_native_hpc" | "cpu_native_hpc" | "native_hpc"
+        ) {
+            return true;
+        }
+        if matches!(trimmed, "cpu" | "cuda" | "gpu") {
+            return false;
+        }
+    }
+    let metadata_requests_hpc = problem
+        .problem_meta
+        .runtime_metadata
+        .get("fdm_cpu_realization")
+        .and_then(Value::as_str)
+        .is_some_and(|v| matches!(v, "fdm_cpu_native_hpc" | "cpu_native_hpc" | "native_hpc"))
+        || runtime_selection(problem)
+            .and_then(|sel| {
+                sel.get("realization")
+                    .or_else(|| sel.get("fdm_cpu_realization"))
+            })
+            .and_then(Value::as_str)
+            .is_some_and(|v| matches!(v, "fdm_cpu_native_hpc" | "cpu_native_hpc" | "native_hpc"));
+    if metadata_requests_hpc {
+        return true;
+    }
+    let mpi_batch = env_flag_enabled(std::env::var("FULLMAG_MPI_BATCH").ok().as_deref());
+    let has_bidirectional_mechanics = matches!(
+        problem.study.mechanics(),
+        Some(MechanicsIR::QuasistaticElasticity { .. } | MechanicsIR::Elastodynamics { .. })
+    );
+    mpi_batch && has_bidirectional_mechanics && runtime_fdm_policy(problem) != "cuda"
+}
+
 pub(crate) fn requested_registry_device_for_fdm(problem: &ProblemIR) -> String {
     match std::env::var("FULLMAG_FDM_EXECUTION").ok().as_deref() {
-        Some("cpu") => "cpu".to_string(),
+        Some("cpu")
+        | Some("fdm_cpu_native_hpc")
+        | Some("cpu_native_hpc")
+        | Some("native_hpc") => "cpu".to_string(),
         Some("cuda") => "gpu".to_string(),
-        Some("auto") => runtime_device(problem)
-            .unwrap_or("auto")
-            .replace("cuda", "gpu"),
-        None => effective_fdm_runtime_device(problem)
-            .unwrap_or("auto")
-            .replace("cuda", "gpu"),
+        Some("auto") => {
+            if explicit_fdm_cpu_native_hpc_requested(problem) {
+                "cpu".to_string()
+            } else {
+                runtime_device(problem)
+                    .unwrap_or("auto")
+                    .replace("cuda", "gpu")
+            }
+        }
+        None => {
+            if explicit_fdm_cpu_native_hpc_requested(problem) {
+                "cpu".to_string()
+            } else {
+                effective_fdm_runtime_device(problem)
+                    .unwrap_or("auto")
+                    .replace("cuda", "gpu")
+            }
+        }
         Some(other) => other.replace("cuda", "gpu"),
     }
 }
@@ -90,6 +142,9 @@ pub(super) fn public_fdm_gpu_charge_device_request_from_sources(
 ) -> String {
     match execution_env {
         Some("gpu") | Some("cuda") => "gpu".to_string(),
+        Some("fdm_cpu_native_hpc") | Some("cpu_native_hpc") | Some("native_hpc") => {
+            "cpu".to_string()
+        }
         Some(other) => other.to_string(),
         None => script_device.unwrap_or("auto").replace("cuda", "gpu"),
     }
@@ -268,11 +323,12 @@ pub(crate) fn runtime_fdm_policy(problem: &ProblemIR) -> &'static str {
 fn normalize_fdm_execution_policy(value: &str) -> Result<&str, RunError> {
     match value {
         "cpu" => Ok("cpu"),
+        "fdm_cpu_native_hpc" | "cpu_native_hpc" | "native_hpc" => Ok("fdm_cpu_native_hpc"),
         "gpu" | "cuda" => Ok("cuda"),
         "auto" => Ok("auto"),
         other => Err(RunError {
             message: format!(
-                "unsupported FULLMAG_FDM_EXECUTION={other}; expected cpu, gpu, cuda, or auto"
+                "unsupported FULLMAG_FDM_EXECUTION={other}; expected cpu, fdm_cpu_native_hpc, gpu, cuda, or auto"
             ),
         }),
     }
@@ -385,6 +441,17 @@ pub(crate) fn resolve_fdm_engine_with_trail(
         Err(_) => ir_policy.to_string(),
     };
     let policy = normalize_fdm_execution_policy(&requested_policy)?;
+
+    // Explicit ADR-0032 realization selection: never silently switches default
+    // `device="cpu"` runs away from `fdm_cpu_reference`.
+    if policy == "fdm_cpu_native_hpc"
+        || (policy != "cuda" && explicit_fdm_cpu_native_hpc_requested(problem))
+    {
+        return Ok(EngineResolution {
+            engine: FdmEngine::CpuNativeHpc,
+            fallback: None,
+        });
+    }
 
     let availability_route = crate::fdm::gpu::cuda::route::resolve_fdm_gpu_availability_route(
         policy,

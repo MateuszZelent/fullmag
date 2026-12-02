@@ -79,12 +79,10 @@ describe("buildPhysicsFirstResultsTree", () => {
         "Resonance Peaks",
         "Frequency Points",
         "Response Fields",
-        "Analysis Views",
-        "Derived Values",
-        "Tables",
-        "Exports",
       ]),
     );
+    expect(nodes.map((node) => node.label)).not.toContain("Analysis Views unavailable");
+    expect(nodes.map((node) => node.label)).not.toContain("Derived Values unavailable");
     expect(nodes.map((node) => node.label)).not.toContain("RF Coupling / FMR Activity");
     // Families that published nothing in this run are not shown as placeholders.
     expect(nodes.map((node) => node.label)).not.toContain("Dispersion & k-resolved response");
@@ -287,7 +285,7 @@ describe("buildPhysicsFirstResultsTree", () => {
     });
   });
 
-  it("omits empty analysis families and keeps empty postprocessing roots unavailable", () => {
+  it("omits empty analysis families and omits permanent contract-gap postprocessing placeholders", () => {
     const nodes = flattenExplorerNodes(
       buildPhysicsFirstResultsTree({
         entries: [],
@@ -296,23 +294,19 @@ describe("buildPhysicsFirstResultsTree", () => {
     );
     const labels = nodes.map((candidate) => candidate.label);
 
-    for (const label of ["Dynamics", "Resonance & FMR", "Dispersion & k-resolved response", "Hysteresis"]) {
-      expect(labels).not.toContain(label);
-    }
-
     for (const label of [
+      "Dynamics",
+      "Resonance & FMR",
+      "Dispersion & k-resolved response",
+      "Hysteresis",
       "Analysis Views",
+      "Analysis Views unavailable",
       "Derived Values",
+      "Derived Values unavailable",
       "Tables",
       "Exports",
     ]) {
-      const node = nodes.find((candidate) => candidate.label === label);
-      expect(node).toBeDefined();
-      expect(node).toMatchObject({
-        availability: "unavailable",
-        executionState: "not_started",
-      });
-      expect(node?.status).not.toBe("ready");
+      expect(labels).not.toContain(label);
     }
   });
 
@@ -351,13 +345,13 @@ describe("buildPhysicsFirstResultsTree", () => {
     const nodes = flattenExplorerNodes(tree);
 
     expect(nodes.map((node) => node.label)).toEqual(expect.arrayContaining([
-      "Analysis Views unavailable",
-      "Derived Values unavailable",
       "Tables",
       "Exports",
       "energy",
       "energy.csv",
     ]));
+    expect(nodes.map((node) => node.label)).not.toContain("Analysis Views unavailable");
+    expect(nodes.map((node) => node.label)).not.toContain("Derived Values unavailable");
 
     const tableNode = nodes.find((node) => node.label === "energy");
     const artifactNode = nodes.find((node) => node.label === "energy.csv");

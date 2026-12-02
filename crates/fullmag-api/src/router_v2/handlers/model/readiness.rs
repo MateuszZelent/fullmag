@@ -243,6 +243,22 @@ fn build_model_readiness(
             );
             check.reason = Some(reason.into());
         }
+    } else if validation_error.is_none()
+        && solve_objects.is_empty()
+        && elastic_only_scene(scene)
+    {
+        for check in &mut checks {
+            let reason = match check.id.as_str() {
+                "geometry" => "Elastic solid geometry is authored for pure-phonon (elastic_only) mode.",
+                "material" => "Object elasticity modules supply the mechanical material parameters.",
+                "texture" => "Pure-phonon (elastic_only) mode has no magnetic state.",
+                "interactions" => "Pure-phonon (elastic_only) mode uses object elasticity without magnetic interactions.",
+                _ => continue,
+            };
+            check.state = ModelReadinessCheckState::Complete;
+            check.target_resource = Some("model/scene".into());
+            check.reason = Some(reason.into());
+        }
     }
     let mut blockers = checks
         .iter()
@@ -283,6 +299,44 @@ fn build_model_readiness(
             scale: unavailable_transform_capability(),
         },
     }
+}
+
+fn elastic_only_scene(scene: &fullmag_authoring::SceneDocument) -> bool {
+    if scene.elasticity_modules.is_empty() {
+        return false;
+    }
+    let all_targets_are_solid = scene.elasticity_modules.iter().all(|module| {
+        scene
+            .objects
+            .iter()
+            .any(|object| object.id == module.object_id && object.role == "solid")
+    });
+    all_targets_are_solid
+        && !scene.objects.iter().any(|object| object.role == "magnet")
+        && scene.materials.is_empty()
+        && scene.magnetization_assets.is_empty()
+        && !scene.study.exchange_enabled
+        && !scene.study.demag_enabled
+        && !scene
+            .study
+            .external_field
+            .is_some_and(|h| h.iter().any(|&v| v != 0.0))
+        && !scene
+            .study
+            .rotated_interfacial_dmi
+            .is_some_and(|d| d != 0.0)
+        && scene.magnetoelastic_modules.is_empty()
+        && scene.field_drives.drives.is_empty()
+        && scene.field_drives.mask_drives.is_empty()
+        && scene.spin_torques.is_empty()
+        && scene.oersted_fields.is_empty()
+        && scene.current_transports.is_empty()
+        && scene.spin_transports.is_empty()
+        && scene.antenna_port_modes.is_empty()
+        && scene.antenna_field_solve_stages.is_empty()
+        && scene.antenna_target_projections.is_empty()
+        && scene.solved_antenna_drives.is_empty()
+        && scene.antenna_spectrum_requests.is_empty()
 }
 
 fn authored_closed_loop_field_only_scene(scene: &fullmag_authoring::SceneDocument) -> bool {

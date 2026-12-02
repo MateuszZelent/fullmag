@@ -148,6 +148,8 @@ pub(crate) enum Command {
     },
     ValidateJson {
         path: PathBuf,
+        #[arg(long, default_value_t = false)]
+        migrate_v04: bool,
     },
     /// Export only the immutable preparation inputs of one verified saved antenna source.
     ExportAntennaSourcePreparation {
@@ -217,6 +219,53 @@ pub(crate) enum Command {
         until: f64,
         #[arg(long, default_value = "run_output")]
         output_dir: PathBuf,
+    },
+    /// Execute a kernel-level verification probe on the reference Rust FDM CPU elastodynamics engine.
+    #[command(name = "fdm-cpu-mechanics-probe", hide = true)]
+    FdmCpuMechanicsProbe {
+        #[arg(long)]
+        case: String,
+    },
+    #[command(name = "fdm-gpu-mechanics-probe", hide = true)]
+    FdmGpuMechanicsProbe {
+        #[arg(long)]
+        case: String,
+    },
+    /// Execute a kernel-level verification probe on the ADR-0032 native CPU HPC FDM backend.
+    #[command(name = "fdm-cpu-hpc-probe", hide = true)]
+    FdmCpuHpcProbe {
+        #[arg(long)]
+        case: String,
+    },
+    /// Execute a kernel-level verification probe on the native FEM CPU mechanics core (Task 10).
+    #[command(name = "fem-cpu-mechanics-probe", hide = true)]
+    FemCpuMechanicsProbe {
+        #[arg(long)]
+        case: String,
+    },
+    /// Execute a kernel-level verification probe on the native FEM GPU mechanics core (Task 11).
+    #[command(name = "fem-gpu-mechanics-probe", hide = true)]
+    FemGpuMechanicsProbe {
+        #[arg(long)]
+        case: String,
+    },
+    /// Execute a kernel-level verification probe on the native FEM CPU HPC solvers (Task 12).
+    #[command(name = "fem-cpu-hpc-probe", hide = true)]
+    FemCpuHpcProbe {
+        #[arg(long)]
+        case: String,
+    },
+    /// Execute a kernel-level verification probe on the coupled FEM magnon-polaron solver (Task 13).
+    #[command(name = "fem-magnon-polaron-probe", hide = true)]
+    FemMagnonPolaronProbe {
+        #[arg(long)]
+        case: String,
+    },
+    /// Execute a kernel-level verification probe on the coupled FDM spectral solvers (Task 14).
+    #[command(name = "fdm-spectral-probe", hide = true)]
+    FdmSpectralProbe {
+        #[arg(long)]
+        case: String,
     },
     /// Resume an exact FDM CPU checkpoint, including Frozen Spins state.
     ResumeJson {

@@ -58,6 +58,14 @@ pub struct SceneDocument {
     pub solved_antenna_drives: Vec<fullmag_ir::SolvedAntennaDriveIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub antenna_spectrum_requests: Vec<fullmag_ir::AntennaSpectrumRequestIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elasticity_modules: Vec<fullmag_ir::ObjectElasticityModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub magnetoelastic_modules: Vec<fullmag_ir::ObjectMagnetoelasticModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acoustic_drives: Vec<fullmag_ir::AcousticDriveIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_bcs: Vec<fullmag_ir::MechanicalBoundaryConditionIR>,
     #[serde(default)]
     pub study: SceneStudyState,
     #[serde(default)]
@@ -95,6 +103,10 @@ impl Default for SceneDocument {
             antenna_target_projections: Vec::new(),
             solved_antenna_drives: Vec::new(),
             antenna_spectrum_requests: Vec::new(),
+            elasticity_modules: Vec::new(),
+            magnetoelastic_modules: Vec::new(),
+            acoustic_drives: Vec::new(),
+            mechanical_bcs: Vec::new(),
             study: SceneStudyState::default(),
             outputs: SceneOutputsState::default(),
             editor: SceneEditorState::default(),

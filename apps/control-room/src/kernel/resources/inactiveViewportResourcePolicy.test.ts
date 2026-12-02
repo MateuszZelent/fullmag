@@ -104,7 +104,7 @@ describe("inactiveViewportResourcePolicy", () => {
 
   it("keeps 3D resources active for a visible companion and resumes pause when it closes", () => {
     const layout = new LayoutController(new EventBus<KernelEventMap>());
-    layout.setActiveViewportMainModule("analysis-plots");
+    layout.setActiveViewportMainModule("live-charts");
 
     const activePredicates = new Set<(resourceKey: string) => boolean>();
     const releasesByPredicate = new Map<
@@ -208,7 +208,7 @@ describe("inactiveViewportResourcePolicy", () => {
 
   it("keeps 3D resources loading while the 3D viewport is the split companion", () => {
     const layout = new LayoutController(new EventBus<KernelEventMap>());
-    layout.setActiveViewportMainModule("analysis-plots");
+    layout.setActiveViewportMainModule("live-charts");
     layout.setViewportCompanion({ moduleId: "viewport-3d", placement: "beside" });
     const pausedPredicates: Array<(resourceKey: string) => boolean> = [];
     const runtimeStore = {

@@ -8,6 +8,7 @@
  */
 
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "../interactions/dmi_boundary.cuh"
 #include "fsal_policy.hpp"
 
@@ -90,6 +91,9 @@ __global__ void multilayer_llg_rhs_kernel(
     const Scalar * __restrict__ h_ex_x,
     const Scalar * __restrict__ h_ex_y,
     const Scalar * __restrict__ h_ex_z,
+    const Scalar * __restrict__ h_mel_x,
+    const Scalar * __restrict__ h_mel_y,
+    const Scalar * __restrict__ h_mel_z,
     const Scalar * __restrict__ h_mtj_x,
     const Scalar * __restrict__ h_mtj_y,
     const Scalar * __restrict__ h_mtj_z,
@@ -262,6 +266,11 @@ __global__ void multilayer_llg_rhs_kernel(
         h0 += h_ex_x[idx];
         h1 += h_ex_y[idx];
         h2 += h_ex_z[idx];
+    }
+    if (h_mel_x != nullptr) {
+        h0 += h_mel_x[idx];
+        h1 += h_mel_y[idx];
+        h2 += h_mel_z[idx];
     }
     if (h_mtj_x != nullptr) {
         h0 += h_mtj_x[idx];
@@ -515,12 +524,33 @@ bool compute_rhs_into(
         return false;
     }
     cudaStream_t stream = context_compute_stream(ctx);
+    if (ctx.elasto_ws != nullptr) {
+        if (ctx.elasto_ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, ctx.current_time, true, stream)) {
+                context_end_compute_stream_work(ctx, operation);
+                return false;
+            }
+        } else {
+            if (!elastodynamics::elasto_push_multilayer_m_to_mech(ctx, ctx.elasto_ws->d_cell_m_mech, stream) ||
+                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, ctx.current_time, true, stream)) {
+                context_end_compute_stream_work(ctx, operation);
+                return false;
+            }
+        }
+    }
 
-    for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
+    for (size_t li = 0; li < ctx.multilayer_layers.size(); ++li) {
+        DeviceMultilayerLayer &layer = ctx.multilayer_layers[li];
         int grid = 0;
         if (!layer_launch_grid(ctx, layer.cell_count, operation, grid)) {
             context_end_compute_stream_work(ctx, operation);
             return false;
+        }
+        const Scalar *h_mel_x = nullptr, *h_mel_y = nullptr, *h_mel_z = nullptr;
+        if (ctx.elasto_ws != nullptr && li < ctx.elasto_ws->d_layer_h_mel_x.size()) {
+            h_mel_x = static_cast<const Scalar *>(ctx.elasto_ws->d_layer_h_mel_x[li]);
+            h_mel_y = static_cast<const Scalar *>(ctx.elasto_ws->d_layer_h_mel_y[li]);
+            h_mel_z = static_cast<const Scalar *>(ctx.elasto_ws->d_layer_h_mel_z[li]);
         }
         DeviceVectorField &out = layer.*stage;
         const double alpha = layer.material.damping;
@@ -547,6 +577,9 @@ bool compute_rhs_into(
             static_cast<const Scalar *>(layer.h_ex.x),
             static_cast<const Scalar *>(layer.h_ex.y),
             static_cast<const Scalar *>(layer.h_ex.z),
+            h_mel_x,
+            h_mel_y,
+            h_mel_z,
             ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.x) : nullptr,
             ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.y) : nullptr,
             ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.z) : nullptr,

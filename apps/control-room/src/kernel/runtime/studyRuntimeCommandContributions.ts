@@ -29,6 +29,16 @@ import {
   SIMULATION_STAGES_EXECUTION_PATH,
   VISUALIZATION_STATE_PATH,
 } from "../api/apiPaths";
+import {
+  analysisContextStore,
+  OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+  openAnalyzeForSource,
+  resolveStageAnalyzeTarget,
+  type ActiveResultFieldRef,
+  type AnalysisFocus,
+  type AnalysisSource,
+  type AnalyzeModuleId,
+} from "../analysis";
 import { ControlRoomApiError } from "../api/ControlRoomApi";
 import type {
   CommandDetailResource,
@@ -2540,10 +2550,6 @@ function plannedCommandMessage(title: string): string {
   return `${title} is not implemented yet.`;
 }
 
-function plannedCommandDisabledReason(title: string): () => string {
-  return () => plannedCommandMessage(title);
-}
-
 function plannedCommandRun(title: string) {
   return () => ({
     message: plannedCommandMessage(title),
@@ -3547,15 +3553,45 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       };
     },
   },
+  // Re-enabled Study → Analyze Studio commands (Hybrid A+B, Spec §4.2)
   {
     id: "study.open-dynamics-workbench",
     title: "Open Dynamics Workbench",
     category: "Study",
     group: "study-runtime",
     scope: "workspace",
-    isEnabled: () => false,
-    disabledReason: plannedCommandDisabledReason("Open Dynamics Workbench"),
-    run: plannedCommandRun("Open Dynamics Workbench"),
+    isEnabled: (context) => openDynamicsWorkbenchDisabledReason(context) === null,
+    disabledReason: openDynamicsWorkbenchDisabledReason,
+    run: async (context) => {
+      const reason = openDynamicsWorkbenchDisabledReason(context);
+      if (reason) {
+        return { status: "failed", message: reason };
+      }
+      const source =
+        resolveStudyAnalyzeSource(context) ?? {
+          kind: "active-study" as const,
+          id: "active-study:current",
+          sessionId: "current",
+          runId: "current",
+          status: "completed" as const,
+          label: "Active Study",
+        };
+      const moduleId = resolveModuleForDynamicsWorkbench(context);
+      const focus = resolveStudyFocusFromContext(context);
+      const outcome = await openAnalyzeForSource(
+        {
+          source,
+          ...(moduleId ? { moduleId } : {}),
+          ...(focus ? { focus } : {}),
+        },
+        { layout: context.layout },
+      );
+      return {
+        status: "completed",
+        commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+        message: `Opened ${outcome.source.label} in ${outcome.moduleId}.`,
+      };
+    },
   },
   {
     id: "study.plot-selected-mode",
@@ -3563,9 +3599,51 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
     category: "Study",
     group: "study-runtime",
     scope: "selection",
-    isEnabled: () => false,
-    disabledReason: plannedCommandDisabledReason("Plot Selected Mode"),
-    run: plannedCommandRun("Plot Selected Mode"),
+    isEnabled: (context) => plotSelectedModeDisabledReason(context) === null,
+    disabledReason: plotSelectedModeDisabledReason,
+    run: async (context) => {
+      const reason = plotSelectedModeDisabledReason(context);
+      const target = selectedModalTargetInfo(context);
+      if (reason || !target) {
+        return { status: "failed", message: reason ?? "No eigenmode selected." };
+      }
+      const source =
+        resolveStudyAnalyzeSource(context) ?? {
+          kind: "active-study" as const,
+          id: "active-study:current",
+          sessionId: "current",
+          runId: "current",
+          ...(target.stageId ? { stageId: target.stageId } : {}),
+          status: "completed" as const,
+          label: target.label,
+        };
+      const outcome = await openAnalyzeForSource(
+        {
+          source,
+          moduleId: target.isDispersion ? "analysis.dispersion" : "analysis.eigensolve",
+          viewSurface: "analyze-2d",
+          splitMode: "split-2d",
+          focus: {
+            ...(target.stageId ? { stageId: target.stageId } : {}),
+            ...(target.modeId ? { modeId: target.modeId } : {}),
+            ...(target.frequencyHz !== undefined ? { frequencyHz: target.frequencyHz } : {}),
+          },
+        },
+        { layout: context.layout },
+      );
+      const fieldRef = buildSpatialFieldRefFromTarget(source, {
+        ...target,
+        sourceKind: "eigen-mode",
+      });
+      if (fieldRef) {
+        analysisContextStore.setActiveResultFieldRef(fieldRef);
+      }
+      return {
+        status: "completed",
+        commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+        message: `Plotted ${target.label} in ${outcome.moduleId}.`,
+      };
+    },
   },
   {
     id: "study.plot-selected-response-field",
@@ -3573,9 +3651,50 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
     category: "Study",
     group: "study-runtime",
     scope: "selection",
-    isEnabled: () => false,
-    disabledReason: plannedCommandDisabledReason("Plot Selected Response Field"),
-    run: plannedCommandRun("Plot Selected Response Field"),
+    isEnabled: (context) => plotSelectedResponseFieldDisabledReason(context) === null,
+    disabledReason: plotSelectedResponseFieldDisabledReason,
+    run: async (context) => {
+      const reason = plotSelectedResponseFieldDisabledReason(context);
+      const target = selectedResponseFieldTargetInfo(context);
+      if (reason || !target) {
+        return { status: "failed", message: reason ?? "No response field selected." };
+      }
+      const source =
+        resolveStudyAnalyzeSource(context) ?? {
+          kind: "active-study" as const,
+          id: "active-study:current",
+          sessionId: "current",
+          runId: "current",
+          ...(target.stageId ? { stageId: target.stageId } : {}),
+          status: "completed" as const,
+          label: target.label,
+        };
+      const outcome = await openAnalyzeForSource(
+        {
+          source,
+          moduleId: target.isDispersionMap ? "analysis.dispersion" : "analysis.resonance",
+          viewSurface: "analyze-2d",
+          splitMode: "split-2d",
+          focus: {
+            ...(target.stageId ? { stageId: target.stageId } : {}),
+            ...(target.frequencyHz !== undefined ? { frequencyHz: target.frequencyHz } : {}),
+          },
+        },
+        { layout: context.layout },
+      );
+      const fieldRef = buildSpatialFieldRefFromTarget(source, {
+        ...target,
+        sourceKind: "frequency-response",
+      });
+      if (fieldRef) {
+        analysisContextStore.setActiveResultFieldRef(fieldRef);
+      }
+      return {
+        status: "completed",
+        commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+        message: `Plotted ${target.label} in ${outcome.moduleId}.`,
+      };
+    },
   },
   {
     id: "study.animate-phase",
@@ -3583,9 +3702,57 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
     category: "Study",
     group: "study-runtime",
     scope: "viewport",
-    isEnabled: () => false,
-    disabledReason: plannedCommandDisabledReason("Animate Phase"),
-    run: plannedCommandRun("Animate Phase"),
+    isEnabled: (context) => animatePhaseDisabledReason(context) === null,
+    disabledReason: animatePhaseDisabledReason,
+    run: async (context) => {
+      const reason = animatePhaseDisabledReason(context);
+      if (reason) {
+        return { status: "failed", message: reason };
+      }
+      const overlay = context.analysisFieldOverlay?.getSnapshot?.() ?? null;
+      const nextAnimating = !(overlay?.animation?.animatePhase ?? false);
+      if (overlay && context.analysisFieldOverlay) {
+        context.analysisFieldOverlay.update({
+          animation: {
+            animatePhase: nextAnimating,
+            animationRateHz: overlay.animation?.animationRateHz ?? 0.5,
+            direction: overlay.animation?.direction ?? 1,
+            loop: overlay.animation?.loop ?? true,
+          },
+        });
+      }
+      const source =
+        resolveStudyAnalyzeSource(context) ?? {
+          kind: "active-study" as const,
+          id: "active-study:current",
+          sessionId: "current",
+          runId: "current",
+          status: "completed" as const,
+          label: "Active Study",
+        };
+      const currentState = analysisContextStore.get();
+      await openAnalyzeForSource(
+        {
+          source,
+          moduleId:
+            currentState.activeModuleId === "analysis.runs"
+              ? "analysis.eigensolve"
+              : currentState.activeModuleId,
+          viewSurface:
+            currentState.viewSurface === "analyze-3d" ? "analyze-3d" : "analyze-2d",
+          splitMode:
+            currentState.splitMode === "solo" ? "split-2d" : currentState.splitMode,
+        },
+        { layout: context.layout },
+      );
+      return {
+        status: "completed",
+        commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+        message: nextAnimating
+          ? "Started harmonic phase animation in Analyze Studio."
+          : "Paused harmonic phase animation in Analyze Studio.",
+      };
+    },
   },
   {
     id: "study.compare-selected-peak",
@@ -3593,9 +3760,46 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
     category: "Study",
     group: "study-runtime",
     scope: "selection",
-    isEnabled: () => false,
-    disabledReason: plannedCommandDisabledReason("Compare Selected Peak"),
-    run: plannedCommandRun("Compare Selected Peak"),
+    isEnabled: (context) => compareSelectedPeakDisabledReason(context) === null,
+    disabledReason: compareSelectedPeakDisabledReason,
+    run: async (context) => {
+      const reason = compareSelectedPeakDisabledReason(context);
+      if (reason) {
+        return { status: "failed", message: reason };
+      }
+      const source =
+        resolveStudyAnalyzeSource(context) ?? {
+          kind: "active-study" as const,
+          id: "active-study:current",
+          sessionId: "current",
+          runId: "current",
+          status: "completed" as const,
+          label: "Active Study",
+        };
+      analysisContextStore.pinCompareSource(source);
+      const modalTarget = selectedModalTargetInfo(context);
+      const moduleId: AnalyzeModuleId = modalTarget
+        ? modalTarget.isDispersion
+          ? "analysis.dispersion"
+          : "analysis.eigensolve"
+        : "analysis.resonance";
+      const focus = resolveStudyFocusFromContext(context);
+      const outcome = await openAnalyzeForSource(
+        {
+          source,
+          moduleId,
+          splitMode: "compare-ab",
+          rightToolId: modalTarget ? "overlap" : "compare",
+          ...(focus ? { focus } : {}),
+        },
+        { layout: context.layout },
+      );
+      return {
+        status: "completed",
+        commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+        message: `Opened ${outcome.source.label} in ${outcome.moduleId} comparison view.`,
+      };
+    },
   },
   {
     id: "study.export-selected-metadata",
@@ -3603,9 +3807,60 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
     category: "Study",
     group: "study-runtime",
     scope: "selection",
-    isEnabled: () => false,
-    disabledReason: plannedCommandDisabledReason("Export Selected Metadata"),
-    run: plannedCommandRun("Export Selected Metadata"),
+    isEnabled: (context) => exportSelectedMetadataDisabledReason(context) === null,
+    disabledReason: exportSelectedMetadataDisabledReason,
+    run: async (context) => {
+      const reason = exportSelectedMetadataDisabledReason(context);
+      if (reason) {
+        return { status: "failed", message: reason };
+      }
+      const state = analysisContextStore.get();
+      const selection = context.selection?.get() ?? null;
+      const source = resolveStudyAnalyzeSource(context);
+      const focus = resolveStudyFocusFromContext(context) ?? state.focus;
+      const payload = {
+        schema_version: "fullmag_analysis_metadata.v1",
+        exported_at_iso: new Date().toISOString(),
+        source,
+        active_module_id: state.activeModuleId,
+        focus,
+        active_result_field: state.activeResultFieldRef,
+        selection: selection
+          ? {
+              kind: selection.kind,
+              label: selection.label,
+              node_id: selection.nodeId,
+              ref: selection.ref,
+            }
+          : null,
+      };
+      const fileStem =
+        (focus?.stageId || selection?.label || source?.label || "analysis-metadata")
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]+/g, "-")
+          .replace(/^-+|-+$/g, "") || "analysis-metadata";
+      maybeDownloadBinaryExport(
+        `${fileStem}-metadata.json`,
+        new TextEncoder().encode(JSON.stringify(payload, null, 2)),
+        "application/json;charset=utf-8",
+      );
+      if (source && context.layout) {
+        await openAnalyzeForSource(
+          {
+            source,
+            moduleId: state.activeModuleId,
+            rightToolId: "export",
+            ...(focus ? { focus } : {}),
+          },
+          { layout: context.layout },
+        );
+      }
+      return {
+        status: "completed",
+        commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+        message: `Exported ${fileStem}-metadata.json.`,
+      };
+    },
   },
   {
     id: "study.trigger-field-calculation",
@@ -3637,3 +3892,452 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
     run: plannedCommandRun("Update k-Path"),
   },
 ];
+
+function isAnalysisSourceLike(value: unknown): value is AnalysisSource {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.id === "string" &&
+    candidate.id.trim().length > 0 &&
+    (candidate.kind === "active-study" ||
+      candidate.kind === "saved-run" ||
+      candidate.kind === "folder-batch" ||
+      candidate.kind === "standalone-file")
+  );
+}
+
+function studyCommandInputRecord(input: unknown): Record<string, unknown> | null {
+  return input && typeof input === "object" && !Array.isArray(input)
+    ? (input as Record<string, unknown>)
+    : null;
+}
+
+function sessionStatusFromStudyContext(
+  context: CommandContext,
+): Partial<LiveStatusResource> | null {
+  const raw = context.resourceData?.[SESSION_STATUS_RESOURCE_KEY];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const data = rec.data && typeof rec.data === "object" ? rec.data : raw;
+  return data as Partial<LiveStatusResource>;
+}
+
+function studyCapabilityBlockedReason(
+  context: CommandContext,
+  capability: "eigen_modes" | "frequency_response" | "binary_fields",
+  actionLabel: string,
+): string | null {
+  const status = sessionStatusFromStudyContext(context);
+  const capabilities = status?.capabilities as Record<string, unknown> | undefined;
+  if (capabilities && capabilities[capability] === false) {
+    return `Active session does not support ${capability} for ${actionLabel}.`;
+  }
+  return null;
+}
+
+function resolveStudyAnalyzeSource(context: CommandContext): AnalysisSource | null {
+  const input = studyCommandInputRecord(context.input);
+  if (isAnalysisSourceLike(input?.source)) {
+    return input.source;
+  }
+  const activeSource = analysisContextStore.get().activeSource;
+  if (activeSource) return activeSource;
+
+  const currentRun = context.resourceData?.[SIMULATION_RUN_CURRENT_PATH] as
+    | Partial<CurrentRunResource>
+    | null
+    | undefined;
+  const status = sessionStatusFromStudyContext(context);
+  const selection = context.selection?.get();
+  const ref = selection?.ref;
+  const refRunId =
+    ref?.type === "frequency-domain" || ref?.type === "mode-visualization"
+      ? ref.analysisRunId
+      : ref?.type === "analysis-result" || ref?.type === "observation-frame"
+        ? ref.runId
+        : undefined;
+  const refStageId =
+    ref?.type === "frequency-domain" || ref?.type === "mode-visualization"
+      ? ref.analysisStageId
+      : ref?.type === "study-stage" || ref?.type === "analysis-result"
+        ? ref.stageId
+        : undefined;
+
+  const inputRunId = typeof input?.runId === "string" && input.runId.trim() ? input.runId.trim() : null;
+  const inputStageId = typeof input?.stageId === "string" && input.stageId.trim() ? input.stageId.trim() : null;
+  const runId = inputRunId ?? refRunId ?? currentRun?.run_id ?? status?.run?.run_id ?? null;
+  const sessionId = currentRun?.session_id ?? status?.session?.session_id ?? null;
+  const stageId = inputStageId ?? refStageId;
+  const discretizationRaw = status?.domain?.discretization?.toLowerCase();
+  const discretization =
+    discretizationRaw === "fdm" || discretizationRaw === "fem"
+      ? discretizationRaw
+      : undefined;
+
+  if (!runId && !sessionId && !stageId && !ref) {
+    return null;
+  }
+  const resolvedRunId = runId || "current";
+  return {
+    kind: "active-study",
+    id: `active-study:${resolvedRunId}`,
+    sessionId: sessionId || "current",
+    runId: resolvedRunId,
+    ...(stageId ? { stageId } : {}),
+    status: currentRun?.status === "running" ? "partial" : "completed",
+    label: runId ? `Run ${runId}` : "Active Study",
+    ...(discretization ? { discretization } : {}),
+  };
+}
+
+function resolveStudyFocusFromContext(context: CommandContext): AnalysisFocus | undefined {
+  const input = studyCommandInputRecord(context.input);
+  const selection = context.selection?.get();
+  const ref = selection?.ref;
+  const stageId =
+    (typeof input?.stageId === "string" ? input.stageId : undefined) ??
+    (ref?.type === "frequency-domain" || ref?.type === "mode-visualization"
+      ? ref.analysisStageId
+      : ref?.type === "study-stage" || ref?.type === "analysis-result"
+        ? ref.stageId
+        : undefined);
+  const datasetId =
+    (typeof input?.datasetId === "string" ? input.datasetId : undefined) ??
+    (ref?.type === "frequency-domain" || ref?.type === "analysis-result"
+      ? ref.datasetId
+      : undefined);
+  const modeId =
+    (typeof input?.modeId === "string" ? input.modeId : undefined) ??
+    (ref?.type === "frequency-domain" ? ref.modeId : undefined);
+  const frequencyHz =
+    (typeof input?.frequencyHz === "number" && Number.isFinite(input.frequencyHz)
+      ? input.frequencyHz
+      : undefined) ??
+    (ref?.type === "frequency-domain" || ref?.type === "mode-visualization"
+      ? ref.frequencyHz
+      : undefined);
+  const branchId =
+    (typeof input?.branchId === "string" ? input.branchId : undefined) ??
+    (ref?.type === "frequency-domain" ? ref.branchId : undefined);
+
+  if (
+    stageId === undefined &&
+    datasetId === undefined &&
+    modeId === undefined &&
+    frequencyHz === undefined &&
+    branchId === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(stageId !== undefined ? { stageId } : {}),
+    ...(datasetId !== undefined ? { datasetId } : {}),
+    ...(modeId !== undefined ? { modeId } : {}),
+    ...(frequencyHz !== undefined ? { frequencyHz } : {}),
+    ...(branchId !== undefined ? { branchId } : {}),
+  };
+}
+
+function resolveModuleForDynamicsWorkbench(context: CommandContext): AnalyzeModuleId | undefined {
+  const input = studyCommandInputRecord(context.input);
+  if (typeof input?.moduleId === "string" && input.moduleId.startsWith("analysis.")) {
+    return input.moduleId as AnalyzeModuleId;
+  }
+  const selection = context.selection?.get();
+  const kind = selection?.kind ?? "";
+  if (kind.startsWith("study.stage.")) {
+    const stageKind = kind.slice("study.stage.".length).split(".")[0] ?? "";
+    return resolveStageAnalyzeTarget(stageKind, input).moduleId;
+  }
+  if (kind.startsWith("results.dispersion.")) return "analysis.dispersion";
+  if (kind.startsWith("results.hysteresis.")) return "analysis.hysteresis";
+  if (kind.startsWith("results.eigen.")) return "analysis.eigensolve";
+  if (kind.startsWith("results.resonance.")) return "analysis.resonance";
+  return undefined;
+}
+
+function selectedModalTargetInfo(context: CommandContext): {
+  readonly fieldId?: string;
+  readonly frequencyHz?: number;
+  readonly isDispersion: boolean;
+  readonly label: string;
+  readonly modeId?: string;
+  readonly modeIndex?: number;
+  readonly stageId?: string;
+} | null {
+  const input = studyCommandInputRecord(context.input);
+  const selection = context.selection?.get();
+  const ref = selection?.ref;
+  const activeField = analysisContextStore.get().activeResultFieldRef;
+
+  if (
+    typeof input?.fieldId === "string" ||
+    typeof input?.modeIndex === "number" ||
+    typeof input?.modeId === "string"
+  ) {
+    const kKind = typeof input.kContextKind === "string" ? input.kContextKind : "";
+    return {
+      ...(typeof input.fieldId === "string" ? { fieldId: input.fieldId } : {}),
+      ...(typeof input.frequencyHz === "number" ? { frequencyHz: input.frequencyHz } : {}),
+      isDispersion: kKind === "k_path" || kKind === "k_grid",
+      label: typeof input.label === "string" ? input.label : "Selected Mode",
+      ...(typeof input.modeId === "string" ? { modeId: input.modeId } : {}),
+      ...(typeof input.modeIndex === "number" ? { modeIndex: input.modeIndex } : {}),
+      ...(typeof input.stageId === "string" ? { stageId: input.stageId } : {}),
+    };
+  }
+
+  if (
+    ref?.type === "frequency-domain" &&
+    (ref.studyProduct === "modal_eigen" ||
+      ref.modeIndex !== undefined ||
+      Boolean(ref.modeId) ||
+      Boolean(ref.fieldId?.startsWith("analysis:eigen:")))
+  ) {
+    return {
+      ...(ref.fieldId ? { fieldId: ref.fieldId } : {}),
+      ...(ref.frequencyHz !== undefined ? { frequencyHz: ref.frequencyHz } : {}),
+      isDispersion: ref.kContextKind === "k_path" || ref.kContextKind === "k_grid",
+      label: selection?.label || "Selected Mode",
+      ...(ref.modeId ? { modeId: ref.modeId } : {}),
+      ...(ref.modeIndex !== undefined ? { modeIndex: ref.modeIndex } : {}),
+      ...(ref.analysisStageId ? { stageId: ref.analysisStageId } : {}),
+    };
+  }
+
+  if (ref?.type === "mode-visualization" && ref.source === "eigen-mode") {
+    return {
+      fieldId: ref.fieldId,
+      ...(ref.frequencyHz !== undefined ? { frequencyHz: ref.frequencyHz } : {}),
+      isDispersion: ref.kContextKind === "k_path" || ref.kContextKind === "k_grid",
+      label: selection?.label || "Selected Mode",
+      ...(ref.modeIndex !== undefined ? { modeIndex: ref.modeIndex } : {}),
+      ...(ref.analysisStageId ? { stageId: ref.analysisStageId } : {}),
+    };
+  }
+
+  if (ref?.type === "study-stage" && ref.kind.startsWith("study.stage.eigenmodes")) {
+    return {
+      isDispersion: false,
+      label: selection?.label || "Eigenmodes",
+      stageId: ref.stageId,
+    };
+  }
+
+  if (activeField?.sourceKind === "eigen-mode") {
+    return {
+      ...(activeField.fieldId ? { fieldId: activeField.fieldId } : {}),
+      ...(activeField.frequencyHz !== undefined ? { frequencyHz: activeField.frequencyHz } : {}),
+      isDispersion: false,
+      label: activeField.label,
+      ...(activeField.modeId ? { modeId: activeField.modeId } : {}),
+      ...(activeField.modeIndex !== undefined ? { modeIndex: activeField.modeIndex } : {}),
+      ...(activeField.stageId ? { stageId: activeField.stageId } : {}),
+    };
+  }
+
+  return null;
+}
+
+function selectedResponseFieldTargetInfo(context: CommandContext): {
+  readonly fieldId?: string;
+  readonly frequencyHz?: number;
+  readonly frequencyIndex?: number;
+  readonly isDispersionMap: boolean;
+  readonly label: string;
+  readonly stageId?: string;
+} | null {
+  const input = studyCommandInputRecord(context.input);
+  const selection = context.selection?.get();
+  const ref = selection?.ref;
+  const activeField = analysisContextStore.get().activeResultFieldRef;
+
+  if (
+    typeof input?.fieldId === "string" ||
+    typeof input?.frequencyIndex === "number"
+  ) {
+    const kKind = typeof input.kContextKind === "string" ? input.kContextKind : "";
+    return {
+      ...(typeof input.fieldId === "string" ? { fieldId: input.fieldId } : {}),
+      ...(typeof input.frequencyHz === "number" ? { frequencyHz: input.frequencyHz } : {}),
+      ...(typeof input.frequencyIndex === "number" ? { frequencyIndex: input.frequencyIndex } : {}),
+      isDispersionMap: kKind === "k_path" || kKind === "k_grid",
+      label: typeof input.label === "string" ? input.label : "Response Field",
+      ...(typeof input.stageId === "string" ? { stageId: input.stageId } : {}),
+    };
+  }
+
+  if (
+    ref?.type === "frequency-domain" &&
+    (ref.studyProduct === "driven_response" ||
+      ref.frequencyIndex !== undefined ||
+      Boolean(ref.fieldId?.startsWith("analysis:frequency-response:")))
+  ) {
+    return {
+      ...(ref.fieldId ? { fieldId: ref.fieldId } : {}),
+      ...(ref.frequencyHz !== undefined ? { frequencyHz: ref.frequencyHz } : {}),
+      ...(ref.frequencyIndex !== undefined ? { frequencyIndex: ref.frequencyIndex } : {}),
+      isDispersionMap: ref.kContextKind === "k_path" || ref.kContextKind === "k_grid",
+      label: selection?.label || "Response Field",
+      ...(ref.analysisStageId ? { stageId: ref.analysisStageId } : {}),
+    };
+  }
+
+  if (ref?.type === "mode-visualization" && ref.source === "frequency-response") {
+    return {
+      fieldId: ref.fieldId,
+      ...(ref.frequencyHz !== undefined ? { frequencyHz: ref.frequencyHz } : {}),
+      ...(ref.frequencyIndex !== undefined ? { frequencyIndex: ref.frequencyIndex } : {}),
+      isDispersionMap: ref.kContextKind === "k_path" || ref.kContextKind === "k_grid",
+      label: selection?.label || "Response Field",
+      ...(ref.analysisStageId ? { stageId: ref.analysisStageId } : {}),
+    };
+  }
+
+  if (ref?.type === "study-stage" && ref.kind.startsWith("study.stage.frequency_response")) {
+    return {
+      isDispersionMap: false,
+      label: selection?.label || "Frequency Response",
+      stageId: ref.stageId,
+    };
+  }
+
+  if (activeField?.sourceKind === "frequency-response") {
+    return {
+      ...(activeField.fieldId ? { fieldId: activeField.fieldId } : {}),
+      ...(activeField.frequencyHz !== undefined ? { frequencyHz: activeField.frequencyHz } : {}),
+      ...(activeField.frequencyIndex !== undefined ? { frequencyIndex: activeField.frequencyIndex } : {}),
+      isDispersionMap: false,
+      label: activeField.label,
+      ...(activeField.stageId ? { stageId: activeField.stageId } : {}),
+    };
+  }
+
+  return null;
+}
+
+function openDynamicsWorkbenchDisabledReason(context: CommandContext): string | null {
+  const source = resolveStudyAnalyzeSource(context);
+  if (!source && !context.layout) {
+    return "Open a study, saved run, or folder to launch Analyze Studio.";
+  }
+  const status = sessionStatusFromStudyContext(context);
+  const capabilities = status?.capabilities as Record<string, unknown> | undefined;
+  if (
+    capabilities &&
+    capabilities.eigen_modes === false &&
+    capabilities.frequency_response === false &&
+    capabilities.binary_fields === false &&
+    !analysisContextStore.get().activeSource
+  ) {
+    return "Active backend does not publish dynamics or analysis field capabilities.";
+  }
+  return null;
+}
+
+function plotSelectedModeDisabledReason(context: CommandContext): string | null {
+  const capReason = studyCapabilityBlockedReason(context, "eigen_modes", "plotting eigenmodes");
+  if (capReason) return capReason;
+  if (!selectedModalTargetInfo(context)) {
+    return "Select an eigenmode or eigenmodes stage to plot its spatial mode.";
+  }
+  return null;
+}
+
+function plotSelectedResponseFieldDisabledReason(context: CommandContext): string | null {
+  const capReason = studyCapabilityBlockedReason(
+    context,
+    "frequency_response",
+    "plotting response fields",
+  );
+  if (capReason) return capReason;
+  if (!selectedResponseFieldTargetInfo(context)) {
+    return "Select a frequency-response point or stage to plot its spatial response field.";
+  }
+  return null;
+}
+
+function animatePhaseDisabledReason(context: CommandContext): string | null {
+  const activeField = analysisContextStore.get().activeResultFieldRef;
+  const activeOverlay = context.analysisFieldOverlay?.getSnapshot?.() ?? null;
+  const input = studyCommandInputRecord(context.input);
+  const ref = context.selection?.get()?.ref;
+  const hasSelectedField =
+    (ref?.type === "frequency-domain" && Boolean(ref.fieldId)) ||
+    (ref?.type === "mode-visualization" && Boolean(ref.fieldId)) ||
+    typeof input?.fieldId === "string";
+  if (!activeField && !activeOverlay && !hasSelectedField) {
+    return "Select or open a spatial mode or response field before animating harmonic phase.";
+  }
+  return null;
+}
+
+function compareSelectedPeakDisabledReason(context: CommandContext): string | null {
+  const input = studyCommandInputRecord(context.input);
+  const ref = context.selection?.get()?.ref;
+  const activeSource = analysisContextStore.get().activeSource;
+  const hasPeakOrMode =
+    activeSource !== null ||
+    typeof input?.frequencyHz === "number" ||
+    typeof input?.modeId === "string" ||
+    typeof input?.datasetId === "string" ||
+    isAnalysisSourceLike(input?.source) ||
+    ref?.type === "frequency-domain" ||
+    ref?.type === "analysis-result" ||
+    ref?.type === "mode-visualization";
+  if (!hasPeakOrMode) {
+    return "Select a resonance peak, mode, or analysis dataset to compare.";
+  }
+  return null;
+}
+
+function exportSelectedMetadataDisabledReason(context: CommandContext): string | null {
+  const input = studyCommandInputRecord(context.input);
+  const ref = context.selection?.get()?.ref;
+  const activeSource = analysisContextStore.get().activeSource;
+  if (!ref && !activeSource && !input) {
+    return "Select a study stage, mode, peak, or active analysis source to export metadata.";
+  }
+  return null;
+}
+
+function buildSpatialFieldRefFromTarget(
+  source: AnalysisSource,
+  target: {
+    readonly fieldId?: string;
+    readonly frequencyHz?: number;
+    readonly frequencyIndex?: number;
+    readonly label: string;
+    readonly modeId?: string;
+    readonly modeIndex?: number;
+    readonly sourceKind: "eigen-mode" | "frequency-response";
+    readonly stageId?: string;
+  },
+): ActiveResultFieldRef | null {
+  if (!target.fieldId) return null;
+  const discretization =
+    source.kind === "active-study" || source.kind === "saved-run"
+      ? (source.discretization ?? "fdm")
+      : "trajectory";
+  return {
+    id: `${target.sourceKind}:${target.fieldId}`,
+    sourceId: source.id,
+    sourceKind: target.sourceKind,
+    discretization,
+    label: target.label,
+    ...(source.kind === "active-study" || source.kind === "saved-run"
+      ? { runId: source.runId }
+      : {}),
+    ...(target.stageId ? { stageId: target.stageId } : {}),
+    fieldId: target.fieldId,
+    ...(target.modeId ? { modeId: target.modeId } : {}),
+    ...(target.modeIndex !== undefined ? { modeIndex: target.modeIndex } : {}),
+    ...(target.frequencyIndex !== undefined ? { frequencyIndex: target.frequencyIndex } : {}),
+    ...(target.frequencyHz !== undefined ? { frequencyHz: target.frequencyHz } : {}),
+    representation: "amplitude",
+    showNodes: false,
+    showArrows: false,
+    plane: "xy",
+    sliceFraction: 0.5,
+  };
+}

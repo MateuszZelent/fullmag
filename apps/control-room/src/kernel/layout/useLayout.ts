@@ -42,7 +42,10 @@ export function useLayoutSelector<T>(
   const selectedRef = useRef<{ selected: T } | null>(null);
 
   const subscribe = useCallback(
-    (onStoreChange: () => void) => layout.subscribe(onStoreChange),
+    (onStoreChange: () => void) =>
+      typeof layout?.subscribe === "function"
+        ? layout.subscribe(onStoreChange)
+        : () => undefined,
     [layout],
   );
   const getSelectedSnapshot = useCallback(() => {

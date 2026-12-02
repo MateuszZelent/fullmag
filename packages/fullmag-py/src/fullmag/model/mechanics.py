@@ -1,29 +1,1749 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+import math
+from typing import Literal, Mapping, Sequence, TypeAlias
 
-from fullmag._validation import as_vector3, require_non_empty, require_positive, require_non_negative
+from fullmag._validation import (
+    as_vector3,
+    require_finite,
+    require_non_empty,
+    require_non_negative,
+    require_positive,
+)
+from fullmag.model.absorbing_boundary import AbsorbingGeometry, SpatialAbsorbingLayer
+from fullmag.model.spin_torque import (
+    ConstantEnvelope,
+    PiecewiseLinearEnvelope,
+    PulseEnvelope,
+    SincEnvelope,
+    SinusoidalEnvelope,
+    TabulatedEnvelope,
+    TimeEnvelope,
+    TimeEnvelopePoint,
+)
 
 
-# ── Elastic material ──────────────────────────────────────
+SO3_TOLERANCE = 1.0e-12
+VOIGT21_DIAGONAL_INDICES: tuple[int, ...] = (0, 6, 11, 15, 18, 20)
+
+ElasticSymmetry: TypeAlias = Literal[
+    "isotropic",
+    "cubic",
+    "hexagonal",
+    "trigonal_3m",
+    "tetragonal_4mmm",
+    "orthorhombic",
+    "anisotropic",
+]
+
+MagnetoelasticKind: TypeAlias = Literal["cubic", "isotropic", "hexagonal"]
+AnisotropyReference: TypeAlias = Literal["stress_free", "clamped"]
+
+
+def _require_finite_scalar(value: object, name: str) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a real number, got bool")
+    return require_finite(value, name)
+
+
+def _require_positive_scalar(value: object, name: str) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a positive real number, got bool")
+    return require_positive(value, name)
+
+
+def _require_non_negative_scalar(value: object, name: str) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a non-negative real number, got bool")
+    return require_non_negative(value, name)
+
+
+def _upper21_from_matrix6(matrix: Sequence[Sequence[float]]) -> tuple[float, ...]:
+    values: list[float] = []
+    for row in range(6):
+        for col in range(row, 6):
+            values.append(float(matrix[row][col]))
+    return tuple(values)
+
+
+def _matrix6_from_upper21(upper_21: Sequence[float], field_name: str) -> list[list[float]]:
+    if isinstance(upper_21, (str, bytes)) or len(upper_21) != 21:
+        raise ValueError(f"{field_name} must contain exactly 21 upper-triangular Voigt entries")
+    entries = [_require_finite_scalar(v, f"{field_name}[{idx}]") for idx, v in enumerate(upper_21)]
+    mat = [[0.0] * 6 for _ in range(6)]
+    idx = 0
+    for row in range(6):
+        for col in range(row, 6):
+            val = entries[idx]
+            mat[row][col] = val
+            mat[col][row] = val
+            idx += 1
+    return mat
+
+
+def _validate_voigt6x6_spd(matrix: Sequence[Sequence[float]], context: str) -> None:
+    """Verify strict positive definiteness (Born stability) via 6x6 Cholesky."""
+    for i in range(6):
+        if not math.isfinite(matrix[i][i]) or matrix[i][i] <= 0.0:
+            raise ValueError(
+                f"{context}: stiffness matrix violates Born stability (non-positive diagonal C[{i + 1},{i + 1}]={matrix[i][i]!r})"
+            )
+    lower = [[0.0] * 6 for _ in range(6)]
+    for i in range(6):
+        for j in range(i + 1):
+            total = float(matrix[i][j])
+            for k in range(j):
+                total -= lower[i][k] * lower[j][k]
+            if i == j:
+                if not math.isfinite(total) or total <= 0.0:
+                    raise ValueError(
+                        f"{context}: 6x6 Voigt stiffness matrix is not strictly positive definite (Born stability violated at pivot {i + 1})"
+                    )
+                lower[i][j] = math.sqrt(total)
+            else:
+                lower[i][j] = total / lower[j][j]
+
+
+def _sym_min_eigenvalue_6x6(matrix: Sequence[Sequence[float]]) -> float:
+    """Compute the exact minimum eigenvalue of a symmetric 6x6 matrix via cyclic Jacobi."""
+    a = [[float(matrix[i][j]) for j in range(6)] for i in range(6)]
+    frob = math.sqrt(sum(a[i][j] * a[i][j] for i in range(6) for j in range(6)))
+    if frob == 0.0:
+        return 0.0
+    eps = 1.0e-15 * frob
+    for _ in range(100):
+        max_off = 0.0
+        for p in range(6):
+            for q in range(p + 1, 6):
+                apq = a[p][q]
+                abs_apq = abs(apq)
+                if abs_apq > max_off:
+                    max_off = abs_apq
+                if abs_apq <= eps:
+                    continue
+                tau = (a[q][q] - a[p][p]) / (2.0 * apq)
+                if tau >= 0.0:
+                    t = 1.0 / (tau + math.hypot(1.0, tau))
+                else:
+                    t = -1.0 / (-tau + math.hypot(1.0, tau))
+                c = 1.0 / math.hypot(1.0, t)
+                s = t * c
+                a[p][p] -= t * apq
+                a[q][q] += t * apq
+                a[p][q] = 0.0
+                a[q][p] = 0.0
+                for k in range(6):
+                    if k == p or k == q:
+                        continue
+                    akp = a[k][p]
+                    akq = a[k][q]
+                    vkp = c * akp - s * akq
+                    vkq = s * akp + c * akq
+                    a[k][p] = vkp
+                    a[p][k] = vkp
+                    a[k][q] = vkq
+                    a[q][k] = vkq
+        if max_off <= eps:
+            break
+    return min(a[i][i] for i in range(6))
+
+
+def _validate_voigt21_psd(entries: Sequence[float], field_name: str) -> tuple[float, ...]:
+    if isinstance(entries, (str, bytes)) or len(entries) != 21:
+        raise ValueError(f"{field_name} must contain exactly 21 upper-triangular Voigt entries")
+    resolved = tuple(_require_finite_scalar(v, f"{field_name}[{idx}]") for idx, v in enumerate(entries))
+    for diag_idx in VOIGT21_DIAGONAL_INDICES:
+        if resolved[diag_idx] < 0.0:
+            raise ValueError(f"{field_name} diagonal entry at index {diag_idx} must be >= 0")
+    mat = _matrix6_from_upper21(resolved, field_name)
+    frob = math.sqrt(sum(mat[i][j] * mat[i][j] for i in range(6) for j in range(6)))
+    min_eig = _sym_min_eigenvalue_6x6(mat)
+    tol = 1.0e-12 * max(frob, 1.0)
+    if min_eig < -tol:
+        raise ValueError(
+            f"{field_name}: 6x6 Voigt viscosity tensor is not positive semi-definite "
+            f"(lambda_min={min_eig:.6e} < -{tol:.3e})"
+        )
+    return resolved
+
+
+def _time_envelope_to_ir(envelope: TimeEnvelope | Mapping[str, object]) -> dict[str, object]:
+    if isinstance(
+        envelope,
+        (
+            ConstantEnvelope,
+            SinusoidalEnvelope,
+            PulseEnvelope,
+            PiecewiseLinearEnvelope,
+            SincEnvelope,
+            TabulatedEnvelope,
+        ),
+    ):
+        return envelope.to_ir()
+    if isinstance(envelope, Mapping):
+        return time_envelope_from_ir(envelope).to_ir()
+    raise TypeError(
+        "envelope must be a canonical TimeEnvelope (ConstantEnvelope, SinusoidalEnvelope, "
+        "PulseEnvelope, PiecewiseLinearEnvelope, SincEnvelope, or TabulatedEnvelope)"
+    )
+
+
+def time_envelope_from_ir(raw: Mapping[str, object]) -> TimeEnvelope:
+    if not isinstance(raw, Mapping):
+        raise ValueError("time envelope payload must be a mapping")
+    kind = str(raw.get("kind") or "").strip().lower()
+    if kind == "constant":
+        return ConstantEnvelope(value=float(raw["value"]))  # type: ignore[arg-type]
+    if kind == "sinusoidal":
+        return SinusoidalEnvelope(
+            amplitude=float(raw["amplitude"]),  # type: ignore[arg-type]
+            frequency_hz=float(raw["frequency_hz"]),  # type: ignore[arg-type]
+            phase_rad=float(raw.get("phase_rad", 0.0)),  # type: ignore[arg-type]
+            offset=float(raw.get("offset", 0.0)),  # type: ignore[arg-type]
+        )
+    if kind == "pulse":
+        return PulseEnvelope(
+            amplitude=float(raw["amplitude"]),  # type: ignore[arg-type]
+            t_on_s=float(raw["t_on_s"]),  # type: ignore[arg-type]
+            t_off_s=float(raw["t_off_s"]),  # type: ignore[arg-type]
+        )
+    if kind == "piecewise_linear":
+        raw_points = raw.get("points")
+        if not isinstance(raw_points, Sequence):
+            raise ValueError("piecewise_linear envelope requires a list of points")
+        return PiecewiseLinearEnvelope(
+            tuple(
+                TimeEnvelopePoint(time_s=float(pt["time_s"]), value=float(pt["value"]))
+                for pt in raw_points
+            )
+        )
+    if kind == "sinc":
+        return SincEnvelope(
+            amplitude=float(raw["amplitude"]),  # type: ignore[arg-type]
+            center_s=float(raw.get("center_s", 0.0)),  # type: ignore[arg-type]
+            bandwidth_hz=float(raw["bandwidth_hz"]),  # type: ignore[arg-type]
+            offset=float(raw.get("offset", 0.0)),  # type: ignore[arg-type]
+        )
+    if kind == "tabulated":
+        bw = raw.get("bandwidth_hz")
+        return TabulatedEnvelope(
+            artifact_ref=str(raw["artifact_ref"]),
+            interpolation=str(raw.get("interpolation", "linear")),
+            extrapolation=str(raw.get("extrapolation", "error")),
+            bandwidth_hz=float(bw) if bw is not None else None,  # type: ignore[arg-type]
+        )
+    raise ValueError(f"unsupported time envelope kind {kind!r}")
+
+
+# ── Crystal orientation SO(3) ─────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class CrystalOrientation:
+    """Proper rotation ``R in SO(3)`` mapping crystal coordinates to lab coordinates.
+
+    Columns of ``R`` are crystal basis vectors ``[c1, c2, c3]`` expressed in the
+    laboratory frame; equivalently, rows of ``R`` are the laboratory unit axes
+    ``(x_lab, y_lab, z_lab)`` expressed in the crystal frame, so
+    ``v_lab = R @ v_crystal`` with ``R^T R = I`` and ``det(R) = +1``.
+    """
+
+    matrix: tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ]
+    miller_x: tuple[int, int, int] | None = None
+    miller_z: tuple[int, int, int] | None = None
+
+    def __post_init__(self) -> None:
+        if len(self.matrix) != 3 or any(len(row) != 3 for row in self.matrix):
+            raise ValueError("CrystalOrientation.matrix must be a 3x3 matrix")
+        rows = tuple(
+            tuple(_require_finite_scalar(val, f"matrix[{r}][{c}]") for c, val in enumerate(row))
+            for r, row in enumerate(self.matrix)
+        )
+        # Verify R^T R = I within SO3_TOLERANCE
+        for i in range(3):
+            for j in range(3):
+                dot = rows[0][i] * rows[0][j] + rows[1][i] * rows[1][j] + rows[2][i] * rows[2][j]
+                expected = 1.0 if i == j else 0.0
+                if abs(dot - expected) > SO3_TOLERANCE:
+                    raise ValueError(
+                        f"CrystalOrientation matrix must be orthonormal within {SO3_TOLERANCE:e} "
+                        f"(got (R^T R)[{i},{j}]={dot!r})"
+                    )
+        det = (
+            rows[0][0] * (rows[1][1] * rows[2][2] - rows[1][2] * rows[2][1])
+            - rows[0][1] * (rows[1][0] * rows[2][2] - rows[1][2] * rows[2][0])
+            + rows[0][2] * (rows[1][0] * rows[2][1] - rows[1][1] * rows[2][0])
+        )
+        if abs(det - 1.0) > SO3_TOLERANCE:
+            raise ValueError(
+                f"CrystalOrientation matrix must have det(R) == +1 within {SO3_TOLERANCE:e} "
+                f"(got det(R)={det!r})"
+            )
+        object.__setattr__(self, "matrix", rows)
+
+    @classmethod
+    def miller(
+        cls,
+        *,
+        x: tuple[int, int, int],
+        z: tuple[int, int, int],
+    ) -> CrystalOrientation:
+        """Construct a right-handed SO(3) crystal orientation from orthogonal Miller indices."""
+        vx = as_vector3(x, "x")
+        vz = as_vector3(z, "z")
+        nx = math.hypot(*vx)
+        nz = math.hypot(*vz)
+        if nx <= 1.0e-15:
+            raise ValueError("CrystalOrientation.miller: x must be non-zero")
+        if nz <= 1.0e-15:
+            raise ValueError("CrystalOrientation.miller: z must be non-zero")
+        xh = (vx[0] / nx, vx[1] / nx, vx[2] / nx)
+        zh = (vz[0] / nz, vz[1] / nz, vz[2] / nz)
+        dot_xz = xh[0] * zh[0] + xh[1] * zh[1] + xh[2] * zh[2]
+        if abs(dot_xz) > 1.0e-12:
+            raise ValueError(
+                f"CrystalOrientation.miller requires orthogonal x and z directions (dot={dot_xz:.3e})"
+            )
+        # Right-handed triad: y_hat = z_hat x x_hat => x_hat x y_hat = z_hat, det(R) = +1
+        yr = (
+            zh[1] * xh[2] - zh[2] * xh[1],
+            zh[2] * xh[0] - zh[0] * xh[2],
+            zh[0] * xh[1] - zh[1] * xh[0],
+        )
+        ny = math.hypot(*yr)
+        if ny <= 1.0e-15:
+            raise ValueError("CrystalOrientation.miller: x and z must not be collinear")
+        yh = (yr[0] / ny, yr[1] / ny, yr[2] / ny)
+        # Re-orthogonalize x_hat = y_hat x z_hat to guarantee |det(R) - 1| <= 1e-15
+        xr = (
+            yh[1] * zh[2] - yh[2] * zh[1],
+            yh[2] * zh[0] - yh[0] * zh[2],
+            yh[0] * zh[1] - yh[1] * zh[0],
+        )
+        nx2 = math.hypot(*xr)
+        xh = (xr[0] / nx2, xr[1] / nx2, xr[2] / nx2)
+        miller_x = (
+            tuple(int(v) for v in x)
+            if all(isinstance(v, int) and not isinstance(v, bool) for v in x)
+            else None
+        )
+        miller_z = (
+            tuple(int(v) for v in z)
+            if all(isinstance(v, int) and not isinstance(v, bool) for v in z)
+            else None
+        )
+        return cls(matrix=(xh, yh, zh), miller_x=miller_x, miller_z=miller_z)
+
+    @classmethod
+    def from_matrix(cls, matrix: Sequence[Sequence[float]]) -> CrystalOrientation:
+        if len(matrix) != 3 or any(len(row) != 3 for row in matrix):
+            raise ValueError("CrystalOrientation.from_matrix expects a 3x3 sequence")
+        rows = tuple(
+            tuple(_require_finite_scalar(v, f"matrix[{r}][{c}]") for c, v in enumerate(row))
+            for r, row in enumerate(matrix)
+        )
+        return cls(matrix=rows)  # type: ignore[arg-type]
+
+    @classmethod
+    def from_ir(cls, raw: Sequence[Sequence[float]]) -> CrystalOrientation:
+        return cls.from_matrix(raw)
+
+    def determinant(self) -> float:
+        r = self.matrix
+        return (
+            r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+            - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+            + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0])
+        )
+
+    def to_ir(self) -> list[list[float]]:
+        return [list(row) for row in self.matrix]
+
+
+# ── Mechanical damping models ─────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class NoMechanicalDamping:
+    """Zero mechanical damping (strict default when damping is omitted)."""
+
+    def to_ir(self, stiffness_voigt_6x6: Sequence[Sequence[float]] | None = None) -> dict[str, object]:
+        return {"kind": "none"}
+
+
+@dataclass(frozen=True, slots=True)
+class MassProportionalDamping:
+    """Mass-proportional damping ``f_damp = -rho * eta_m * v``."""
+
+    eta_m_per_s: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "eta_m_per_s", _require_non_negative_scalar(self.eta_m_per_s, "eta_m_per_s")
+        )
+
+    def to_ir(self, stiffness_voigt_6x6: Sequence[Sequence[float]] | None = None) -> dict[str, object]:
+        return {"kind": "mass_proportional", "eta_m_per_s": self.eta_m_per_s}
+
+
+@dataclass(frozen=True, slots=True)
+class KelvinVoigtDamping:
+    """Kelvin–Voigt viscous stress damping ``sigma_visc = eta_V : eps_dot``.
+
+    Construct either directly with 21 upper-triangular Voigt viscosity entries
+    ``[Pa*s]`` or lazily from Akhiezer ``f*Q`` products via
+    :meth:`KelvinVoigtDamping.from_fQ`, which resolves against the object's
+    6x6 Voigt stiffness tensor via SPD congruence ``eta_V = D C_V D`` with
+    ``D = diag(sqrt(tau_L), sqrt(tau_L), sqrt(tau_L), sqrt(tau_T), sqrt(tau_T), sqrt(tau_T))``,
+    ``tau = 1 / (2 * pi * fQ)``.
+    """
+
+    viscosity_voigt_pa_s: tuple[float, ...] | None = None
+    fQ_longitudinal: float | None = None
+    fQ_transverse: float | None = None
+
+    def __init__(
+        self,
+        viscosity_voigt_pa_s: Sequence[float] | None = None,
+        *,
+        fQ_longitudinal: float | None = None,
+        fQ_transverse: float | None = None,
+    ) -> None:
+        has_voigt = viscosity_voigt_pa_s is not None
+        has_fq = fQ_longitudinal is not None or fQ_transverse is not None
+        if has_voigt and has_fq:
+            raise ValueError(
+                "KelvinVoigtDamping accepts either viscosity_voigt_pa_s or (fQ_longitudinal, fQ_transverse), not both"
+            )
+        if not has_voigt and not has_fq:
+            raise ValueError(
+                "KelvinVoigtDamping requires viscosity_voigt_pa_s or KelvinVoigtDamping.from_fQ(...)"
+            )
+        if has_voigt:
+            resolved = _validate_voigt21_psd(
+                viscosity_voigt_pa_s,  # type: ignore[arg-type]
+                "viscosity_voigt_pa_s",
+            )
+            object.__setattr__(self, "viscosity_voigt_pa_s", resolved)
+            object.__setattr__(self, "fQ_longitudinal", None)
+            object.__setattr__(self, "fQ_transverse", None)
+        else:
+            if fQ_longitudinal is None or fQ_transverse is None:
+                raise ValueError("KelvinVoigtDamping.from_fQ requires both fQ_longitudinal and fQ_transverse")
+            fq_l = _require_positive_scalar(fQ_longitudinal, "fQ_longitudinal")
+            fq_t = _require_positive_scalar(fQ_transverse, "fQ_transverse")
+            object.__setattr__(self, "viscosity_voigt_pa_s", None)
+            object.__setattr__(self, "fQ_longitudinal", fq_l)
+            object.__setattr__(self, "fQ_transverse", fq_t)
+
+    @classmethod
+    def from_fQ(
+        cls,
+        *,
+        fQ_longitudinal: float,
+        fQ_transverse: float,
+    ) -> KelvinVoigtDamping:
+        return cls(fQ_longitudinal=fQ_longitudinal, fQ_transverse=fQ_transverse)
+
+    def resolve_viscosity_voigt_pa_s(
+        self, stiffness_voigt_6x6: Sequence[Sequence[float]] | None = None
+    ) -> tuple[float, ...]:
+        if self.viscosity_voigt_pa_s is not None:
+            return self.viscosity_voigt_pa_s
+        if stiffness_voigt_6x6 is None:
+            raise ValueError(
+                "KelvinVoigtDamping created via from_fQ() requires an Elasticity stiffness tensor to materialize viscosity_voigt_pa_s"
+            )
+        assert self.fQ_longitudinal is not None and self.fQ_transverse is not None
+        tau_l = 1.0 / (2.0 * math.pi * self.fQ_longitudinal)
+        tau_t = 1.0 / (2.0 * math.pi * self.fQ_transverse)
+        scale = (
+            math.sqrt(tau_l),
+            math.sqrt(tau_l),
+            math.sqrt(tau_l),
+            math.sqrt(tau_t),
+            math.sqrt(tau_t),
+            math.sqrt(tau_t),
+        )
+        eta_upper: list[float] = []
+        for row in range(6):
+            for col in range(row, 6):
+                eta_upper.append(float(stiffness_voigt_6x6[row][col]) * scale[row] * scale[col])
+        return tuple(eta_upper)
+
+    def to_ir(self, stiffness_voigt_6x6: Sequence[Sequence[float]] | None = None) -> dict[str, object]:
+        return {
+            "kind": "kelvin_voigt",
+            "viscosity_voigt_pa_s": list(self.resolve_viscosity_voigt_pa_s(stiffness_voigt_6x6)),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RayleighDamping:
+    """Rayleigh proportional damping ``C = alpha_R M + beta_R K``."""
+
+    alpha_r_per_s: float = 0.0
+    beta_r_s: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "alpha_r_per_s",
+            _require_non_negative_scalar(self.alpha_r_per_s, "alpha_r_per_s"),
+        )
+        object.__setattr__(
+            self,
+            "beta_r_s",
+            _require_non_negative_scalar(self.beta_r_s, "beta_r_s"),
+        )
+
+    @classmethod
+    def from_Q_window(cls, *, f1_hz: float, f2_hz: float, Q: float) -> RayleighDamping:
+        f1 = _require_positive_scalar(f1_hz, "f1_hz")
+        f2 = _require_positive_scalar(f2_hz, "f2_hz")
+        q_val = _require_positive_scalar(Q, "Q")
+        w1 = 2.0 * math.pi * f1
+        w2 = 2.0 * math.pi * f2
+        denom = q_val * (w1 + w2)
+        return cls(alpha_r_per_s=(w1 * w2) / denom, beta_r_s=1.0 / denom)
+
+    def to_ir(self, stiffness_voigt_6x6: Sequence[Sequence[float]] | None = None) -> dict[str, object]:
+        return {
+            "kind": "rayleigh",
+            "alpha_r_per_s": self.alpha_r_per_s,
+            "beta_r_s": self.beta_r_s,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CombinedMechanicalDamping:
+    """Combined mass-proportional and Kelvin–Voigt mechanical damping."""
+
+    eta_m_per_s: float
+    viscosity_voigt_pa_s: tuple[float, ...]
+
+    def __init__(
+        self,
+        eta_m_per_s: float,
+        viscosity_voigt_pa_s: Sequence[float],
+    ) -> None:
+        object.__setattr__(
+            self,
+            "eta_m_per_s",
+            _require_non_negative_scalar(eta_m_per_s, "eta_m_per_s"),
+        )
+        object.__setattr__(
+            self,
+            "viscosity_voigt_pa_s",
+            _validate_voigt21_psd(viscosity_voigt_pa_s, "viscosity_voigt_pa_s"),
+        )
+
+    def to_ir(self, stiffness_voigt_6x6: Sequence[Sequence[float]] | None = None) -> dict[str, object]:
+        return {
+            "kind": "combined",
+            "eta_m_per_s": self.eta_m_per_s,
+            "viscosity_voigt_pa_s": list(self.viscosity_voigt_pa_s),
+        }
+
+
+MechanicalDampingSpec: TypeAlias = (
+    NoMechanicalDamping
+    | MassProportionalDamping
+    | KelvinVoigtDamping
+    | RayleighDamping
+    | CombinedMechanicalDamping
+)
+
+
+def mechanical_damping_from_ir(raw: Mapping[str, object] | None) -> MechanicalDampingSpec | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("mechanical damping payload must be a mapping")
+    kind = str(raw.get("kind") or "none").strip().lower()
+    if kind == "none":
+        return None
+    if kind == "mass_proportional":
+        return MassProportionalDamping(eta_m_per_s=float(raw["eta_m_per_s"]))  # type: ignore[arg-type]
+    if kind == "kelvin_voigt":
+        return KelvinVoigtDamping(viscosity_voigt_pa_s=raw["viscosity_voigt_pa_s"])  # type: ignore[arg-type]
+    if kind == "rayleigh":
+        return RayleighDamping(
+            alpha_r_per_s=float(raw["alpha_r_per_s"]),  # type: ignore[arg-type]
+            beta_r_s=float(raw["beta_r_s"]),  # type: ignore[arg-type]
+        )
+    if kind == "combined":
+        return CombinedMechanicalDamping(
+            eta_m_per_s=float(raw["eta_m_per_s"]),  # type: ignore[arg-type]
+            viscosity_voigt_pa_s=raw["viscosity_voigt_pa_s"],  # type: ignore[arg-type]
+        )
+    raise ValueError(f"unsupported mechanical damping kind {kind!r}")
+
+
+# ── Multi-domain object elasticity module ─────────────────
+
+
+_SYMMETRY_ALIASES: dict[str, ElasticSymmetry] = {
+    "isotropic": "isotropic",
+    "cubic": "cubic",
+    "hexagonal": "hexagonal",
+    "trigonal_3m": "trigonal_3m",
+    "trigonal3m": "trigonal_3m",
+    "tetragonal_4mmm": "tetragonal_4mmm",
+    "tetragonal4mmm": "tetragonal_4mmm",
+    "orthorhombic": "orthorhombic",
+    "anisotropic": "anisotropic",
+    "anisotropic_voigt21": "anisotropic",
+}
+
+
+class Elasticity:
+    """Multi-domain linear elasticity specification attached to an FM or solid object.
+
+    Validates strict positive definiteness (Born stability) of the full 6x6 Voigt
+    stiffness tensor via Cholesky decomposition for all 7 crystal symmetries.
+    Default mechanical damping is strictly zero (``MechanicalDampingIR::None``).
+    """
+
+    def __init__(
+        self,
+        *,
+        symmetry: ElasticSymmetry,
+        rho: float,
+        C11: float | None = None,
+        C12: float | None = None,
+        C13: float | None = None,
+        C14: float | None = None,
+        C22: float | None = None,
+        C23: float | None = None,
+        C33: float | None = None,
+        C44: float | None = None,
+        C55: float | None = None,
+        C66: float | None = None,
+        E: float | None = None,
+        nu: float | None = None,
+        voigt_21: Sequence[float] | None = None,
+        crystal_axes: CrystalOrientation | None = None,
+        damping: MechanicalDampingSpec | None = None,
+        thermal_bath: bool = False,
+        absorbing_boundary: SpatialAbsorbingLayer | None = None,
+    ) -> None:
+        raw_sym = str(symmetry).strip().lower()
+        canonical_sym = _SYMMETRY_ALIASES.get(raw_sym)
+        if canonical_sym is None:
+            raise ValueError(
+                f"Elasticity symmetry must be one of isotropic, cubic, hexagonal, "
+                f"trigonal_3m, tetragonal_4mmm, orthorhombic, anisotropic; got {symmetry!r}"
+            )
+        self.symmetry: ElasticSymmetry = canonical_sym
+        self.rho: float = _require_positive_scalar(rho, "rho")
+        if crystal_axes is not None and not isinstance(crystal_axes, CrystalOrientation):
+            raise TypeError("crystal_axes must be a CrystalOrientation or None")
+        self.crystal_axes: CrystalOrientation | None = crystal_axes
+        if damping is not None and not isinstance(
+            damping,
+            (
+                NoMechanicalDamping,
+                MassProportionalDamping,
+                KelvinVoigtDamping,
+                RayleighDamping,
+                CombinedMechanicalDamping,
+            ),
+        ):
+            raise TypeError("damping must be a canonical MechanicalDampingSpec or None")
+        self.damping: MechanicalDampingSpec | None = (
+            None if isinstance(damping, NoMechanicalDamping) else damping
+        )
+        if not isinstance(thermal_bath, bool):
+            raise TypeError("thermal_bath must be a bool")
+        self.thermal_bath: bool = thermal_bath
+        if absorbing_boundary is not None and not isinstance(absorbing_boundary, SpatialAbsorbingLayer):
+            raise TypeError("absorbing_boundary must be a SpatialAbsorbingLayer or None")
+        self._absorbing_boundary: SpatialAbsorbingLayer | None = absorbing_boundary
+
+        self.C11: float | None = None
+        self.C12: float | None = None
+        self.C13: float | None = None
+        self.C14: float | None = None
+        self.C22: float | None = None
+        self.C23: float | None = None
+        self.C33: float | None = None
+        self.C44: float | None = None
+        self.C55: float | None = None
+        self.C66: float | None = None
+        self.E: float | None = None
+        self.nu: float | None = None
+        self.lambda_pa: float | None = None
+        self.mu_pa: float | None = None
+        self.voigt_21: tuple[float, ...] | None = None
+
+        self._voigt_6x6: tuple[tuple[float, ...], ...] = self._build_and_validate_stiffness(
+            C11=C11,
+            C12=C12,
+            C13=C13,
+            C14=C14,
+            C22=C22,
+            C23=C23,
+            C33=C33,
+            C44=C44,
+            C55=C55,
+            C66=C66,
+            E=E,
+            nu=nu,
+            voigt_21=voigt_21,
+        )
+
+    def _build_and_validate_stiffness(
+        self,
+        *,
+        C11: float | None,
+        C12: float | None,
+        C13: float | None,
+        C14: float | None,
+        C22: float | None,
+        C23: float | None,
+        C33: float | None,
+        C44: float | None,
+        C55: float | None,
+        C66: float | None,
+        E: float | None,
+        nu: float | None,
+        voigt_21: Sequence[float] | None,
+    ) -> tuple[tuple[float, ...], ...]:
+        sym = self.symmetry
+        mat = [[0.0] * 6 for _ in range(6)]
+
+        def _req(val: float | None, name: str) -> float:
+            if val is None:
+                raise ValueError(f"Elasticity(symmetry={sym!r}) requires {name}")
+            return _require_finite_scalar(val, name)
+
+        provided = {
+            name
+            for name, val in (
+                ("C11", C11),
+                ("C12", C12),
+                ("C13", C13),
+                ("C14", C14),
+                ("C22", C22),
+                ("C23", C23),
+                ("C33", C33),
+                ("C44", C44),
+                ("C55", C55),
+                ("C66", C66),
+                ("E", E),
+                ("nu", nu),
+                ("voigt_21", voigt_21),
+            )
+            if val is not None
+        }
+
+        def _reject_unexpected(allowed: set[str], label: str | None = None) -> None:
+            extra = sorted(provided - allowed)
+            if extra:
+                ctx = label or f"Elasticity(symmetry={sym!r})"
+                raise ValueError(
+                    f"{ctx} does not accept incompatible elastic constant(s): {', '.join(extra)}"
+                )
+
+        if sym == "isotropic":
+            if E is not None or nu is not None:
+                _reject_unexpected({"E", "nu"}, "isotropic Elasticity with (E, nu)")
+                e_val = _require_positive_scalar(_req(E, "E"), "E")
+                nu_val = _req(nu, "nu")
+                if nu_val <= -1.0 or nu_val >= 0.5:
+                    raise ValueError(
+                        f"isotropic Elasticity requires -1 < nu < 0.5 for Born stability, got nu={nu_val!r}"
+                    )
+                lam = (e_val * nu_val) / ((1.0 + nu_val) * (1.0 - 2.0 * nu_val))
+                mu = e_val / (2.0 * (1.0 + nu_val))
+                self.E = e_val
+                self.nu = nu_val
+                self.lambda_pa = lam
+                self.mu_pa = mu
+            elif C11 is not None:
+                _reject_unexpected({"C11", "C12", "C44"}, "isotropic Elasticity with (C11, C12)")
+                c11 = _req(C11, "C11")
+                c12 = _req(C12, "C12")
+                lam = c12
+                mu = 0.5 * (c11 - c12)
+                if C44 is not None:
+                    c44 = _req(C44, "C44")
+                    if not math.isclose(c44, mu, rel_tol=1.0e-9, abs_tol=1.0e-6):
+                        raise ValueError("isotropic Elasticity requires C44 == (C11 - C12) / 2")
+                self.lambda_pa = lam
+                self.mu_pa = mu
+                if (lam + mu) != 0.0:
+                    self.E = (mu * (3.0 * lam + 2.0 * mu)) / (lam + mu)
+                    self.nu = lam / (2.0 * (lam + mu))
+            elif C12 is not None or C44 is not None:
+                _reject_unexpected({"C12", "C44"}, "isotropic Elasticity with Lame (C12, C44)")
+                lam = _req(C12, "C12")
+                mu = _req(C44, "C44")
+                self.lambda_pa = lam
+                self.mu_pa = mu
+                if (lam + mu) != 0.0:
+                    self.E = (mu * (3.0 * lam + 2.0 * mu)) / (lam + mu)
+                    self.nu = lam / (2.0 * (lam + mu))
+            else:
+                _reject_unexpected(set(), "isotropic Elasticity")
+                raise ValueError("isotropic Elasticity requires (E, nu), (C11, C12), or (C12, C44)")
+            c11 = self.lambda_pa + 2.0 * self.mu_pa  # type: ignore[operator]
+            c12 = self.lambda_pa  # type: ignore[assignment]
+            c44 = self.mu_pa  # type: ignore[assignment]
+            self.C11, self.C12, self.C44 = c11, c12, c44
+            for i in range(3):
+                mat[i][i] = c11
+                for j in range(3):
+                    if i != j:
+                        mat[i][j] = c12
+            for i in range(3, 6):
+                mat[i][i] = c44
+
+        elif sym == "cubic":
+            _reject_unexpected({"C11", "C12", "C44"})
+            c11 = _req(C11, "C11")
+            c12 = _req(C12, "C12")
+            c44 = _req(C44, "C44")
+            self.C11, self.C12, self.C44 = c11, c12, c44
+            for i in range(3):
+                mat[i][i] = c11
+                for j in range(3):
+                    if i != j:
+                        mat[i][j] = c12
+            for i in range(3, 6):
+                mat[i][i] = c44
+
+        elif sym == "hexagonal":
+            _reject_unexpected({"C11", "C12", "C13", "C33", "C44"})
+            c11 = _req(C11, "C11")
+            c12 = _req(C12, "C12")
+            c13 = _req(C13, "C13")
+            c33 = _req(C33, "C33")
+            c44 = _req(C44, "C44")
+            c66 = 0.5 * (c11 - c12)
+            self.C11, self.C12, self.C13, self.C33, self.C44, self.C66 = c11, c12, c13, c33, c44, c66
+            mat[0][0] = mat[1][1] = c11
+            mat[2][2] = c33
+            mat[0][1] = mat[1][0] = c12
+            mat[0][2] = mat[2][0] = mat[1][2] = mat[2][1] = c13
+            mat[3][3] = mat[4][4] = c44
+            mat[5][5] = c66
+
+        elif sym == "trigonal_3m":
+            _reject_unexpected({"C11", "C12", "C13", "C14", "C33", "C44"})
+            c11 = _req(C11, "C11")
+            c12 = _req(C12, "C12")
+            c13 = _req(C13, "C13")
+            c14 = _req(C14, "C14")
+            c33 = _req(C33, "C33")
+            c44 = _req(C44, "C44")
+            c66 = 0.5 * (c11 - c12)
+            self.C11, self.C12, self.C13, self.C14, self.C33, self.C44, self.C66 = (
+                c11,
+                c12,
+                c13,
+                c14,
+                c33,
+                c44,
+                c66,
+            )
+            mat[0][0] = mat[1][1] = c11
+            mat[2][2] = c33
+            mat[0][1] = mat[1][0] = c12
+            mat[0][2] = mat[2][0] = mat[1][2] = mat[2][1] = c13
+            mat[0][3] = mat[3][0] = c14
+            mat[1][3] = mat[3][1] = -c14
+            mat[4][5] = mat[5][4] = c14
+            mat[3][3] = mat[4][4] = c44
+            mat[5][5] = c66
+
+        elif sym == "tetragonal_4mmm":
+            _reject_unexpected({"C11", "C12", "C13", "C33", "C44", "C66"})
+            c11 = _req(C11, "C11")
+            c12 = _req(C12, "C12")
+            c13 = _req(C13, "C13")
+            c33 = _req(C33, "C33")
+            c44 = _req(C44, "C44")
+            c66 = _req(C66, "C66")
+            self.C11, self.C12, self.C13, self.C33, self.C44, self.C66 = c11, c12, c13, c33, c44, c66
+            mat[0][0] = mat[1][1] = c11
+            mat[2][2] = c33
+            mat[0][1] = mat[1][0] = c12
+            mat[0][2] = mat[2][0] = mat[1][2] = mat[2][1] = c13
+            mat[3][3] = mat[4][4] = c44
+            mat[5][5] = c66
+
+        elif sym == "orthorhombic":
+            _reject_unexpected({"C11", "C12", "C13", "C22", "C23", "C33", "C44", "C55", "C66"})
+            c11 = _req(C11, "C11")
+            c12 = _req(C12, "C12")
+            c13 = _req(C13, "C13")
+            c22 = _req(C22, "C22")
+            c23 = _req(C23, "C23")
+            c33 = _req(C33, "C33")
+            c44 = _req(C44, "C44")
+            c55 = _req(C55, "C55")
+            c66 = _req(C66, "C66")
+            self.C11, self.C12, self.C13 = c11, c12, c13
+            self.C22, self.C23, self.C33 = c22, c23, c33
+            self.C44, self.C55, self.C66 = c44, c55, c66
+            mat[0][0] = c11
+            mat[1][1] = c22
+            mat[2][2] = c33
+            mat[0][1] = mat[1][0] = c12
+            mat[0][2] = mat[2][0] = c13
+            mat[1][2] = mat[2][1] = c23
+            mat[3][3] = c44
+            mat[4][4] = c55
+            mat[5][5] = c66
+
+        elif sym == "anisotropic":
+            _reject_unexpected({"voigt_21"})
+            if voigt_21 is None:
+                raise ValueError("anisotropic Elasticity requires voigt_21 (21 upper-triangular entries)")
+            mat = _matrix6_from_upper21(voigt_21, "voigt_21")
+            self.voigt_21 = _upper21_from_matrix6(mat)
+
+        _validate_voigt6x6_spd(mat, f"Elasticity({sym})")
+        return tuple(tuple(row) for row in mat)
+
+    @property
+    def absorbing_layer(self) -> SpatialAbsorbingLayer | None:
+        return self._absorbing_boundary
+
+    def absorbing_boundary(
+        self,
+        layer: SpatialAbsorbingLayer | None = None,
+        *,
+        total_width: float | None = None,
+        ramp_width: float | None = None,
+        max_damping: float | None = None,
+        target_reflection: float | None = None,
+        faces: Sequence[str] = ("x+",),
+        profile: str = "smootherstep",
+        frame: str = "object",
+        expression: str | None = None,
+        layer_id: str | None = None,
+        name: str | None = None,
+        region_id: str | None = None,
+        enabled: bool = True,
+    ) -> SpatialAbsorbingLayer:
+        """Attach an acoustic absorbing boundary layer (reusing ``SpatialAbsorbingLayerIR``)."""
+        if layer is not None:
+            if not isinstance(layer, SpatialAbsorbingLayer):
+                raise TypeError("layer must be a SpatialAbsorbingLayer instance")
+            self._absorbing_boundary = layer
+            return layer
+        if total_width is None or ramp_width is None:
+            raise TypeError("absorbing_boundary requires total_width and ramp_width")
+        if max_damping is not None and target_reflection is not None:
+            raise ValueError(
+                "absorbing_boundary accepts either max_damping [s^-1] or target_reflection in (0, 1), not both"
+            )
+        resolved_damping: float
+        resolved_reflection: float | None = None
+        if max_damping is not None:
+            resolved_damping = _require_non_negative_scalar(max_damping, "max_damping")
+        elif target_reflection is not None:
+            refl = _require_positive_scalar(target_reflection, "target_reflection")
+            if refl >= 1.0:
+                raise ValueError("target_reflection must be strictly in (0, 1)")
+            resolved_damping = 0.0
+            resolved_reflection = refl
+        else:
+            raise TypeError("absorbing_boundary requires max_damping or target_reflection")
+        resolved = SpatialAbsorbingLayer(
+            layer_id=layer_id or "elastic_abl",
+            name=name or "elastic_abl",
+            geometry=AbsorbingGeometry.faces(faces),
+            total_width_m=float(total_width),
+            ramp_width_m=float(ramp_width),
+            max_damping=float(resolved_damping),
+            target_reflection=resolved_reflection,
+            profile=profile,
+            frame=frame,
+            expression=expression,
+            region_id=region_id,
+            enabled=enabled,
+        )
+        self._absorbing_boundary = resolved
+        return resolved
+
+    def voigt_matrix_6x6(self) -> list[list[float]]:
+        return [list(row) for row in self._voigt_6x6]
+
+    def voigt_upper_triangle_21(self) -> list[float]:
+        return list(_upper21_from_matrix6(self._voigt_6x6))
+
+    def stiffness_to_ir(self) -> dict[str, object]:
+        sym = self.symmetry
+        if sym == "isotropic":
+            return {
+                "symmetry": "isotropic",
+                "lambda_pa": float(self.lambda_pa),  # type: ignore[arg-type]
+                "mu_pa": float(self.mu_pa),  # type: ignore[arg-type]
+            }
+        if sym == "cubic":
+            return {
+                "symmetry": "cubic",
+                "c11_pa": float(self.C11),  # type: ignore[arg-type]
+                "c12_pa": float(self.C12),  # type: ignore[arg-type]
+                "c44_pa": float(self.C44),  # type: ignore[arg-type]
+            }
+        if sym == "hexagonal":
+            return {
+                "symmetry": "hexagonal",
+                "c11_pa": float(self.C11),  # type: ignore[arg-type]
+                "c12_pa": float(self.C12),  # type: ignore[arg-type]
+                "c13_pa": float(self.C13),  # type: ignore[arg-type]
+                "c33_pa": float(self.C33),  # type: ignore[arg-type]
+                "c44_pa": float(self.C44),  # type: ignore[arg-type]
+            }
+        if sym == "trigonal_3m":
+            return {
+                "symmetry": "trigonal3m",
+                "c11_pa": float(self.C11),  # type: ignore[arg-type]
+                "c12_pa": float(self.C12),  # type: ignore[arg-type]
+                "c13_pa": float(self.C13),  # type: ignore[arg-type]
+                "c14_pa": float(self.C14),  # type: ignore[arg-type]
+                "c33_pa": float(self.C33),  # type: ignore[arg-type]
+                "c44_pa": float(self.C44),  # type: ignore[arg-type]
+            }
+        if sym == "tetragonal_4mmm":
+            return {
+                "symmetry": "tetragonal4mmm",
+                "c11_pa": float(self.C11),  # type: ignore[arg-type]
+                "c12_pa": float(self.C12),  # type: ignore[arg-type]
+                "c13_pa": float(self.C13),  # type: ignore[arg-type]
+                "c33_pa": float(self.C33),  # type: ignore[arg-type]
+                "c44_pa": float(self.C44),  # type: ignore[arg-type]
+                "c66_pa": float(self.C66),  # type: ignore[arg-type]
+            }
+        if sym == "orthorhombic":
+            return {
+                "symmetry": "orthorhombic",
+                "c11_pa": float(self.C11),  # type: ignore[arg-type]
+                "c12_pa": float(self.C12),  # type: ignore[arg-type]
+                "c13_pa": float(self.C13),  # type: ignore[arg-type]
+                "c22_pa": float(self.C22),  # type: ignore[arg-type]
+                "c23_pa": float(self.C23),  # type: ignore[arg-type]
+                "c33_pa": float(self.C33),  # type: ignore[arg-type]
+                "c44_pa": float(self.C44),  # type: ignore[arg-type]
+                "c55_pa": float(self.C55),  # type: ignore[arg-type]
+                "c66_pa": float(self.C66),  # type: ignore[arg-type]
+            }
+        return {
+            "symmetry": "anisotropic_voigt21",
+            "upper_triangle_pa": list(self.voigt_21 or ()),
+        }
+
+    def damping_to_ir(self) -> dict[str, object]:
+        if self.damping is None:
+            return {"kind": "none"}
+        return self.damping.to_ir(self._voigt_6x6)
+
+    def to_module_ir(self, object_id: str, *, module_id: str | None = None) -> dict[str, object]:
+        oid = require_non_empty(object_id, "object_id")
+        mid = require_non_empty(module_id, "module_id") if module_id is not None else f"{oid}:elasticity"
+        payload: dict[str, object] = {
+            "id": mid,
+            "object_id": oid,
+            "density_kg_m3": self.rho,
+            "stiffness": self.stiffness_to_ir(),
+            "damping": self.damping_to_ir(),
+            "thermal_bath_enabled": self.thermal_bath,
+        }
+        if self.crystal_axes is not None:
+            payload["crystal_rotation_so3"] = self.crystal_axes.to_ir()
+        if self._absorbing_boundary is not None:
+            payload["absorbing_boundary"] = self._absorbing_boundary.to_ir()
+        return payload
+
+    @classmethod
+    def from_module_ir(cls, raw: Mapping[str, object]) -> tuple[str, str, Elasticity]:
+        if not isinstance(raw, Mapping):
+            raise ValueError("elasticity module payload must be a mapping")
+        module_id = require_non_empty(str(raw.get("id") or ""), "elasticity_module.id")
+        object_id = require_non_empty(str(raw.get("object_id") or ""), "elasticity_module.object_id")
+        rho = float(raw["density_kg_m3"])  # type: ignore[arg-type]
+        stiffness = raw.get("stiffness")
+        if not isinstance(stiffness, Mapping):
+            raise ValueError("elasticity_module.stiffness must be an object")
+        raw_sym = str(stiffness.get("symmetry") or "").strip().lower()
+        sym = _SYMMETRY_ALIASES.get(raw_sym)
+        if sym is None:
+            raise ValueError(f"unsupported stiffness symmetry {raw_sym!r}")
+        kwargs: dict[str, object] = {"symmetry": sym, "rho": rho}
+        if sym == "isotropic":
+            # Pass exact Lame constants (C12=lambda_pa, C44=mu_pa) to preserve
+            # IEEE-754 bit identity without lossy (E, nu) conversions.
+            kwargs["C12"] = float(stiffness["lambda_pa"])  # type: ignore[arg-type]
+            kwargs["C44"] = float(stiffness["mu_pa"])  # type: ignore[arg-type]
+        elif sym == "cubic":
+            kwargs["C11"] = float(stiffness["c11_pa"])  # type: ignore[arg-type]
+            kwargs["C12"] = float(stiffness["c12_pa"])  # type: ignore[arg-type]
+            kwargs["C44"] = float(stiffness["c44_pa"])  # type: ignore[arg-type]
+        elif sym == "hexagonal":
+            kwargs["C11"] = float(stiffness["c11_pa"])  # type: ignore[arg-type]
+            kwargs["C12"] = float(stiffness["c12_pa"])  # type: ignore[arg-type]
+            kwargs["C13"] = float(stiffness["c13_pa"])  # type: ignore[arg-type]
+            kwargs["C33"] = float(stiffness["c33_pa"])  # type: ignore[arg-type]
+            kwargs["C44"] = float(stiffness["c44_pa"])  # type: ignore[arg-type]
+        elif sym == "trigonal_3m":
+            kwargs["C11"] = float(stiffness["c11_pa"])  # type: ignore[arg-type]
+            kwargs["C12"] = float(stiffness["c12_pa"])  # type: ignore[arg-type]
+            kwargs["C13"] = float(stiffness["c13_pa"])  # type: ignore[arg-type]
+            kwargs["C14"] = float(stiffness["c14_pa"])  # type: ignore[arg-type]
+            kwargs["C33"] = float(stiffness["c33_pa"])  # type: ignore[arg-type]
+            kwargs["C44"] = float(stiffness["c44_pa"])  # type: ignore[arg-type]
+        elif sym == "tetragonal_4mmm":
+            kwargs["C11"] = float(stiffness["c11_pa"])  # type: ignore[arg-type]
+            kwargs["C12"] = float(stiffness["c12_pa"])  # type: ignore[arg-type]
+            kwargs["C13"] = float(stiffness["c13_pa"])  # type: ignore[arg-type]
+            kwargs["C33"] = float(stiffness["c33_pa"])  # type: ignore[arg-type]
+            kwargs["C44"] = float(stiffness["c44_pa"])  # type: ignore[arg-type]
+            kwargs["C66"] = float(stiffness["c66_pa"])  # type: ignore[arg-type]
+        elif sym == "orthorhombic":
+            for py_key, ir_key in (
+                ("C11", "c11_pa"),
+                ("C12", "c12_pa"),
+                ("C13", "c13_pa"),
+                ("C22", "c22_pa"),
+                ("C23", "c23_pa"),
+                ("C33", "c33_pa"),
+                ("C44", "c44_pa"),
+                ("C55", "c55_pa"),
+                ("C66", "c66_pa"),
+            ):
+                kwargs[py_key] = float(stiffness[ir_key])  # type: ignore[arg-type]
+        elif sym == "anisotropic":
+            kwargs["voigt_21"] = stiffness["upper_triangle_pa"]
+
+        if raw.get("crystal_rotation_so3") is not None:
+            kwargs["crystal_axes"] = CrystalOrientation.from_ir(raw["crystal_rotation_so3"])  # type: ignore[arg-type]
+        kwargs["damping"] = mechanical_damping_from_ir(raw.get("damping"))  # type: ignore[arg-type]
+        kwargs["thermal_bath"] = bool(raw.get("thermal_bath_enabled", False))
+        if raw.get("absorbing_boundary") is not None:
+            kwargs["absorbing_boundary"] = SpatialAbsorbingLayer.from_ir(raw["absorbing_boundary"])  # type: ignore[arg-type]
+        return module_id, object_id, cls(**kwargs)  # type: ignore[arg-type]
+
+
+# ── Magnetoelastic coupling ───────────────────────────────
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MagnetoelasticCoupling:
+    """Magnetoelastic coupling attached to a ferromagnetic object (``Omega_FM``).
+
+    Supports direct stress-coupling constants ``(B1, B2)`` (cubic),
+    ``(B1, B2, B3, B4)`` (hexagonal), ``lambda_s`` (isotropic), or lazy cubic
+    magnetostriction coefficients ``(lambda_100, lambda_111)`` converted in
+    ``to_ir()`` against the same object's ``.elasticity`` module via:
+
+    * ``B1 = -1.5 * lambda_100 * (C11 - C12)``
+    * ``B2 = -3.0 * lambda_111 * C44``
+    """
+
+    kind: MagnetoelasticKind = "cubic"
+    name: str | None = None
+    B1: float | None = None
+    B2: float | None = None
+    B3: float | None = None
+    B4: float | None = None
+    lambda_100: float | None = None
+    lambda_111: float | None = None
+    lambda_s: float | None = None
+    include_rotation: bool = True
+    include_shape_rotation: bool = False
+    include_barnett_field: bool = False
+    anisotropy_reference: AnisotropyReference = "stress_free"
+
+    def __post_init__(self) -> None:
+        kind = str(self.kind).strip().lower()
+        if kind not in ("cubic", "isotropic", "hexagonal"):
+            raise ValueError(
+                f"MagnetoelasticCoupling kind must be 'cubic', 'isotropic', or 'hexagonal', got {self.kind!r}"
+            )
+        object.__setattr__(self, "kind", kind)
+        if self.name is not None:
+            object.__setattr__(self, "name", require_non_empty(self.name, "name"))
+        if not isinstance(self.include_rotation, bool):
+            raise TypeError("include_rotation must be a bool")
+        if not isinstance(self.include_shape_rotation, bool):
+            raise TypeError("include_shape_rotation must be a bool")
+        if not isinstance(self.include_barnett_field, bool):
+            raise TypeError("include_barnett_field must be a bool")
+        ref = str(self.anisotropy_reference).strip().lower()
+        if ref not in ("stress_free", "clamped"):
+            raise ValueError(
+                f"anisotropy_reference must be 'stress_free' or 'clamped', got {self.anisotropy_reference!r}"
+            )
+        object.__setattr__(self, "anisotropy_reference", ref)
+
+        for field_name in ("B1", "B2", "B3", "B4", "lambda_100", "lambda_111", "lambda_s"):
+            val = getattr(self, field_name)
+            if val is not None:
+                object.__setattr__(self, field_name, _require_finite_scalar(val, field_name))
+
+        if kind == "cubic":
+            if any(v is not None for v in (self.B3, self.B4, self.lambda_s)):
+                raise ValueError("cubic MagnetoelasticCoupling does not accept B3, B4, or lambda_s")
+            if self.B1 is not None and self.lambda_100 is not None:
+                raise ValueError("cubic MagnetoelasticCoupling cannot specify both B1 and lambda_100")
+            if self.B2 is not None and self.lambda_111 is not None:
+                raise ValueError("cubic MagnetoelasticCoupling cannot specify both B2 and lambda_111")
+            if all(v is None for v in (self.B1, self.B2, self.lambda_100, self.lambda_111)):
+                raise ValueError(
+                    "cubic MagnetoelasticCoupling requires (B1, B2) or (lambda_100, lambda_111)"
+                )
+            if self.B1 is not None and self.B2 is None and self.lambda_111 is None:
+                raise ValueError("cubic MagnetoelasticCoupling with B1 also requires B2 or lambda_111")
+            if self.B2 is not None and self.B1 is None and self.lambda_100 is None:
+                raise ValueError("cubic MagnetoelasticCoupling with B2 also requires B1 or lambda_100")
+        elif kind == "isotropic":
+            if self.lambda_s is None:
+                raise ValueError("isotropic MagnetoelasticCoupling requires lambda_s")
+            if any(v is not None for v in (self.B1, self.B2, self.B3, self.B4, self.lambda_100, self.lambda_111)):
+                raise ValueError("isotropic MagnetoelasticCoupling only accepts lambda_s")
+        elif kind == "hexagonal":
+            if any(v is None for v in (self.B1, self.B2, self.B3, self.B4)):
+                raise ValueError("hexagonal MagnetoelasticCoupling requires B1, B2, B3, and B4")
+            if any(v is not None for v in (self.lambda_100, self.lambda_111, self.lambda_s)):
+                raise ValueError("hexagonal MagnetoelasticCoupling does not accept lambda_100, lambda_111, or lambda_s")
+
+    def requires_elasticity_for_conversion(self) -> bool:
+        return self.kind == "cubic" and (self.lambda_100 is not None or self.lambda_111 is not None)
+
+    def resolve_law_ir(
+        self,
+        elasticity: Elasticity | None = None,
+        *,
+        default_name: str = "magnetoelastic",
+    ) -> dict[str, object]:
+        resolved_name = self.name or require_non_empty(default_name, "default_name")
+        if self.kind == "isotropic":
+            return {
+                "kind": "isotropic",
+                "name": resolved_name,
+                "lambda_s": float(self.lambda_s),  # type: ignore[arg-type]
+            }
+        if self.kind == "hexagonal":
+            return {
+                "kind": "hexagonal",
+                "name": resolved_name,
+                "b1_pa": float(self.B1),  # type: ignore[arg-type]
+                "b2_pa": float(self.B2),  # type: ignore[arg-type]
+                "b3_pa": float(self.B3),  # type: ignore[arg-type]
+                "b4_pa": float(self.B4),  # type: ignore[arg-type]
+            }
+        # Cubic
+        if self.requires_elasticity_for_conversion():
+            if elasticity is None:
+                raise ValueError(
+                    f"MagnetoelasticCoupling '{resolved_name}' specifies lambda_100/lambda_111 "
+                    "and requires an attached .elasticity module on the same object to convert to (B1, B2)"
+                )
+            if elasticity.symmetry == "cubic":
+                c11 = float(elasticity.C11)  # type: ignore[arg-type]
+                c12 = float(elasticity.C12)  # type: ignore[arg-type]
+                c44 = float(elasticity.C44)  # type: ignore[arg-type]
+            elif elasticity.symmetry == "isotropic":
+                mu = float(elasticity.mu_pa)  # type: ignore[arg-type]
+                lam = float(elasticity.lambda_pa)  # type: ignore[arg-type]
+                c11 = lam + 2.0 * mu
+                c12 = lam
+                c44 = mu
+            else:
+                raise ValueError(
+                    f"cubic (lambda_100, lambda_111) -> (B1, B2) conversion requires cubic or "
+                    f"isotropic elasticity, got symmetry={elasticity.symmetry!r}"
+                )
+            b1 = (
+                -1.5 * self.lambda_100 * (c11 - c12)
+                if self.lambda_100 is not None
+                else (float(self.B1) if self.B1 is not None else 0.0)
+            )
+            b2 = (
+                -3.0 * self.lambda_111 * c44
+                if self.lambda_111 is not None
+                else (float(self.B2) if self.B2 is not None else 0.0)
+            )
+            return {"kind": "cubic", "name": resolved_name, "b1": float(b1), "b2": float(b2)}
+        return {
+            "kind": "cubic",
+            "name": resolved_name,
+            "b1": float(self.B1),  # type: ignore[arg-type]
+            "b2": float(self.B2),  # type: ignore[arg-type]
+        }
+
+    def energy_density(
+        self,
+        m: Sequence[float],
+        strain_voigt: Sequence[float],
+        *,
+        elasticity: Elasticity | None = None,
+    ) -> float:
+        """Evaluate crystal-frame magnetoelastic energy density ``e_mel [J/m^3]``.
+
+        ``strain_voigt`` uses engineering Voigt order ``[e11, e22, e33, 2*e23, 2*e13, 2*e12]``.
+        """
+        m1, m2, m3 = as_vector3(m, "m")
+        if len(strain_voigt) != 6:
+            raise ValueError("strain_voigt must have 6 entries [e11, e22, e33, 2*e23, 2*e13, 2*e12]")
+        e11, e22, e33, g23, g13, g12 = (
+            _require_finite_scalar(v, f"strain_voigt[{i}]") for i, v in enumerate(strain_voigt)
+        )
+        law = self.resolve_law_ir(elasticity, default_name=self.name or "mel")
+        if law["kind"] == "hexagonal":
+            b1 = float(law["b1_pa"])  # type: ignore[arg-type]
+            b2 = float(law["b2_pa"])  # type: ignore[arg-type]
+            b3 = float(law["b3_pa"])  # type: ignore[arg-type]
+            b4 = float(law["b4_pa"])  # type: ignore[arg-type]
+            return (
+                b1 * (e11 * m1 * m1 + g12 * m1 * m2 + e22 * m2 * m2 - (e11 + e22) / 3.0)
+                + b2 * (e11 + e22) * (m3 * m3 - 1.0 / 3.0)
+                + b3 * e33 * (m3 * m3 - 1.0 / 3.0)
+                + b4 * (g13 * m1 * m3 + g23 * m2 * m3)
+            )
+        if law["kind"] == "cubic":
+            b1 = float(law["b1"])  # type: ignore[arg-type]
+            b2 = float(law["b2"])  # type: ignore[arg-type]
+            return (
+                b1 * (e11 * m1 * m1 + e22 * m2 * m2 + e33 * m3 * m3 - (e11 + e22 + e33) / 3.0)
+                + b2 * (g12 * m1 * m2 + g23 * m2 * m3 + g13 * m1 * m3)
+            )
+        # Isotropic: B1 = B2 = -3 * lambda_s * mu (canonical traceless v2 form)
+        if elasticity is None or elasticity.mu_pa is None:
+            raise ValueError("isotropic magnetoelastic energy_density requires isotropic elasticity (mu)")
+        b_iso = -3.0 * float(law["lambda_s"]) * float(elasticity.mu_pa)  # type: ignore[arg-type]
+        return b_iso * (
+            e11 * m1 * m1
+            + e22 * m2 * m2
+            + e33 * m3 * m3
+            - (e11 + e22 + e33) / 3.0
+            + g12 * m1 * m2
+            + g23 * m2 * m3
+            + g13 * m1 * m3
+        )
+
+    def to_module_ir(
+        self,
+        object_id: str,
+        *,
+        elasticity: Elasticity | None = None,
+        module_id: str | None = None,
+    ) -> dict[str, object]:
+        oid = require_non_empty(object_id, "object_id")
+        mid = require_non_empty(module_id, "module_id") if module_id is not None else f"{oid}:magnetoelastic"
+        return {
+            "id": mid,
+            "object_id": oid,
+            "law": self.resolve_law_ir(elasticity, default_name=f"{oid}_mel"),
+            "include_lattice_rotation": self.include_rotation,
+            "include_shape_rotation": self.include_shape_rotation,
+            "include_barnett_gyromagnetic": self.include_barnett_field,
+            "anisotropy_reference": self.anisotropy_reference,
+        }
+
+    @classmethod
+    def from_module_ir(cls, raw: Mapping[str, object]) -> tuple[str, str, MagnetoelasticCoupling]:
+        if not isinstance(raw, Mapping):
+            raise ValueError("magnetoelastic module payload must be a mapping")
+        module_id = require_non_empty(str(raw.get("id") or ""), "magnetoelastic_module.id")
+        object_id = require_non_empty(str(raw.get("object_id") or ""), "magnetoelastic_module.object_id")
+        law = raw.get("law")
+        if not isinstance(law, Mapping):
+            raise ValueError("magnetoelastic_module.law must be an object")
+        kind = str(law.get("kind") or "").strip().lower()
+        law_name = str(law.get("name") or f"{object_id}_mel")
+        common: dict[str, object] = {
+            "kind": kind,
+            "name": law_name,
+            "include_rotation": bool(raw.get("include_lattice_rotation", True)),
+            "include_shape_rotation": bool(raw.get("include_shape_rotation", False)),
+            "include_barnett_field": bool(raw.get("include_barnett_gyromagnetic", False)),
+            "anisotropy_reference": str(raw.get("anisotropy_reference", "stress_free")),
+        }
+        if kind == "cubic":
+            common["B1"] = float(law["b1"])  # type: ignore[arg-type]
+            common["B2"] = float(law["b2"])  # type: ignore[arg-type]
+        elif kind == "isotropic":
+            common["lambda_s"] = float(law["lambda_s"])  # type: ignore[arg-type]
+        elif kind == "hexagonal":
+            common["B1"] = float(law["b1_pa"])  # type: ignore[arg-type]
+            common["B2"] = float(law["b2_pa"])  # type: ignore[arg-type]
+            common["B3"] = float(law["b3_pa"])  # type: ignore[arg-type]
+            common["B4"] = float(law["b4_pa"])  # type: ignore[arg-type]
+        else:
+            raise ValueError(f"unsupported magnetoelastic law kind {kind!r}")
+        return module_id, object_id, cls(**common)  # type: ignore[arg-type]
+
+
+# ── Bound Problem-level module records ────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectElasticityModule:
+    """Elasticity module bound to an explicit object identity in a Problem."""
+
+    id: str
+    object_id: str
+    elasticity: Elasticity
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "id", require_non_empty(self.id, "id"))
+        object.__setattr__(self, "object_id", require_non_empty(self.object_id, "object_id"))
+        if not isinstance(self.elasticity, Elasticity):
+            raise TypeError("elasticity must be an Elasticity instance")
+
+    def to_ir(self) -> dict[str, object]:
+        return self.elasticity.to_module_ir(self.object_id, module_id=self.id)
+
+    @classmethod
+    def from_ir(cls, raw: Mapping[str, object]) -> ObjectElasticityModule:
+        mid, oid, elasticity = Elasticity.from_module_ir(raw)
+        return cls(id=mid, object_id=oid, elasticity=elasticity)
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectMagnetoelasticModule:
+    """Magnetoelastic coupling module bound to a ferromagnetic object in a Problem."""
+
+    id: str
+    object_id: str
+    coupling: MagnetoelasticCoupling
+    resolved_law: Mapping[str, object] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "id", require_non_empty(self.id, "id"))
+        object.__setattr__(self, "object_id", require_non_empty(self.object_id, "object_id"))
+        if not isinstance(self.coupling, MagnetoelasticCoupling):
+            raise TypeError("coupling must be a MagnetoelasticCoupling instance")
+        if self.resolved_law is not None:
+            object.__setattr__(self, "resolved_law", dict(self.resolved_law))
+
+    def to_ir(self, elasticity: Elasticity | None = None) -> dict[str, object]:
+        if self.resolved_law is not None:
+            return {
+                "id": self.id,
+                "object_id": self.object_id,
+                "law": dict(self.resolved_law),
+                "include_lattice_rotation": self.coupling.include_rotation,
+                "include_shape_rotation": self.coupling.include_shape_rotation,
+                "include_barnett_gyromagnetic": self.coupling.include_barnett_field,
+                "anisotropy_reference": self.coupling.anisotropy_reference,
+            }
+        return self.coupling.to_module_ir(self.object_id, elasticity=elasticity, module_id=self.id)
+
+    @classmethod
+    def from_ir(cls, raw: Mapping[str, object]) -> ObjectMagnetoelasticModule:
+        mid, oid, coupling = MagnetoelasticCoupling.from_module_ir(raw)
+        law = raw.get("law")
+        return cls(
+            id=mid,
+            object_id=oid,
+            coupling=coupling,
+            resolved_law=dict(law) if isinstance(law, Mapping) else None,
+        )
+
+
+# ── Acoustic / optoacoustic drives ────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class IdtSurfaceTraction:
+    """Interdigital transducer (IDT) surface acoustic traction drive."""
+
+    drive_id: str
+    object_id: str
+    surface: str
+    center_m: tuple[float, float, float]
+    direction: tuple[float, float, float]
+    pitch_m: float
+    finger_pairs: int
+    metallization_ratio: float
+    aperture_m: float
+    traction_amplitude_pa: tuple[float, float, float]
+    frequency_hz: float
+    phase_rad: float = 0.0
+    envelope: TimeEnvelope | None = None
+
+    def __init__(
+        self,
+        *,
+        drive_id: str,
+        object_id: str,
+        surface: str,
+        center_m: Sequence[float],
+        direction: Sequence[float],
+        pitch_m: float,
+        finger_pairs: int,
+        metallization_ratio: float = 0.5,
+        aperture_m: float,
+        traction_amplitude_pa: Sequence[float],
+        frequency_hz: float,
+        phase_rad: float = 0.0,
+        envelope: TimeEnvelope | Mapping[str, object] | None = None,
+    ) -> None:
+        object.__setattr__(self, "drive_id", require_non_empty(drive_id, "drive_id"))
+        object.__setattr__(self, "object_id", require_non_empty(object_id, "object_id"))
+        object.__setattr__(self, "surface", require_non_empty(surface, "surface"))
+        object.__setattr__(self, "center_m", as_vector3(center_m, "center_m"))
+        dir_vec = as_vector3(direction, "direction")
+        if math.hypot(*dir_vec) <= 0.0:
+            raise ValueError("direction must be non-zero")
+        object.__setattr__(self, "direction", dir_vec)
+        object.__setattr__(self, "pitch_m", _require_positive_scalar(pitch_m, "pitch_m"))
+        if isinstance(finger_pairs, bool) or not isinstance(finger_pairs, int) or finger_pairs < 1:
+            raise ValueError("finger_pairs must be an integer >= 1")
+        object.__setattr__(self, "finger_pairs", finger_pairs)
+        m_ratio = _require_positive_scalar(metallization_ratio, "metallization_ratio")
+        if m_ratio >= 1.0:
+            raise ValueError("metallization_ratio must be in (0, 1)")
+        object.__setattr__(self, "metallization_ratio", m_ratio)
+        object.__setattr__(self, "aperture_m", _require_positive_scalar(aperture_m, "aperture_m"))
+        object.__setattr__(
+            self, "traction_amplitude_pa", as_vector3(traction_amplitude_pa, "traction_amplitude_pa")
+        )
+        object.__setattr__(
+            self, "frequency_hz", _require_non_negative_scalar(frequency_hz, "frequency_hz")
+        )
+        object.__setattr__(self, "phase_rad", _require_finite_scalar(phase_rad, "phase_rad"))
+        if envelope is None:
+            object.__setattr__(self, "envelope", None)
+        elif isinstance(envelope, Mapping):
+            object.__setattr__(self, "envelope", time_envelope_from_ir(envelope))
+        else:
+            _time_envelope_to_ir(envelope)
+            object.__setattr__(self, "envelope", envelope)
+
+    def to_ir(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "kind": "idt_surface_traction",
+            "drive_id": self.drive_id,
+            "object_id": self.object_id,
+            "surface": self.surface,
+            "center_m": list(self.center_m),
+            "direction": list(self.direction),
+            "pitch_m": self.pitch_m,
+            "finger_pairs": self.finger_pairs,
+            "metallization_ratio": self.metallization_ratio,
+            "aperture_m": self.aperture_m,
+            "traction_amplitude_pa": list(self.traction_amplitude_pa),
+            "frequency_hz": self.frequency_hz,
+            "phase_rad": self.phase_rad,
+        }
+        if self.envelope is not None:
+            payload["envelope"] = _time_envelope_to_ir(self.envelope)
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class PicosecondLaserStrain:
+    """Picosecond optoacoustic thermoelastic strain pulse drive."""
+
+    drive_id: str
+    object_id: str
+    surface: str
+    sigma_peak_pa: float
+    absorption_depth_m: float
+    spot_radius_m: float | None
+    t0_s: float
+    tau_rise_s: float
+    tau_cool_s: float
+
+    def __init__(
+        self,
+        *,
+        drive_id: str,
+        object_id: str,
+        surface: str,
+        sigma_peak_pa: float,
+        absorption_depth_m: float,
+        spot_radius_m: float | None = None,
+        t0_s: float,
+        tau_rise_s: float,
+        tau_cool_s: float,
+    ) -> None:
+        object.__setattr__(self, "drive_id", require_non_empty(drive_id, "drive_id"))
+        object.__setattr__(self, "object_id", require_non_empty(object_id, "object_id"))
+        object.__setattr__(self, "surface", require_non_empty(surface, "surface"))
+        object.__setattr__(self, "sigma_peak_pa", _require_finite_scalar(sigma_peak_pa, "sigma_peak_pa"))
+        object.__setattr__(
+            self,
+            "absorption_depth_m",
+            _require_positive_scalar(absorption_depth_m, "absorption_depth_m"),
+        )
+        object.__setattr__(
+            self,
+            "spot_radius_m",
+            _require_positive_scalar(spot_radius_m, "spot_radius_m")
+            if spot_radius_m is not None
+            else None,
+        )
+        object.__setattr__(self, "t0_s", _require_finite_scalar(t0_s, "t0_s"))
+        object.__setattr__(self, "tau_rise_s", _require_positive_scalar(tau_rise_s, "tau_rise_s"))
+        object.__setattr__(self, "tau_cool_s", _require_positive_scalar(tau_cool_s, "tau_cool_s"))
+
+    def to_ir(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "kind": "picosecond_laser_strain",
+            "drive_id": self.drive_id,
+            "object_id": self.object_id,
+            "surface": self.surface,
+            "sigma_peak_pa": self.sigma_peak_pa,
+            "absorption_depth_m": self.absorption_depth_m,
+            "t0_s": self.t0_s,
+            "tau_rise_s": self.tau_rise_s,
+            "tau_cool_s": self.tau_cool_s,
+        }
+        if self.spot_radius_m is not None:
+            payload["spot_radius_m"] = self.spot_radius_m
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class HarmonicSurfaceTraction:
+    """Frequency-domain harmonic surface traction phasor ``[[re, im]; 3]`` [Pa]."""
+
+    drive_id: str
+    object_id: str
+    surface: str
+    traction_phasor_pa: tuple[tuple[float, float], tuple[float, float], tuple[float, float]]
+
+    def __init__(
+        self,
+        *,
+        drive_id: str,
+        object_id: str,
+        surface: str,
+        traction_phasor_pa: Sequence[Sequence[float]],
+    ) -> None:
+        object.__setattr__(self, "drive_id", require_non_empty(drive_id, "drive_id"))
+        object.__setattr__(self, "object_id", require_non_empty(object_id, "object_id"))
+        object.__setattr__(self, "surface", require_non_empty(surface, "surface"))
+        if len(traction_phasor_pa) != 3 or any(len(c) != 2 for c in traction_phasor_pa):
+            raise ValueError("traction_phasor_pa must have shape (3, 2) of finite [re, im] pairs")
+        phasor = tuple(
+            (
+                _require_finite_scalar(comp[0], f"traction_phasor_pa[{i}][0]"),
+                _require_finite_scalar(comp[1], f"traction_phasor_pa[{i}][1]"),
+            )
+            for i, comp in enumerate(traction_phasor_pa)
+        )
+        object.__setattr__(self, "traction_phasor_pa", phasor)
+
+    def to_ir(self) -> dict[str, object]:
+        return {
+            "kind": "harmonic_surface_traction",
+            "drive_id": self.drive_id,
+            "object_id": self.object_id,
+            "surface": self.surface,
+            "traction_phasor_pa": [list(comp) for comp in self.traction_phasor_pa],
+        }
+
+
+AcousticDrive: TypeAlias = IdtSurfaceTraction | PicosecondLaserStrain | HarmonicSurfaceTraction
+
+
+def acoustic_drive_from_ir(raw: Mapping[str, object]) -> AcousticDrive:
+    if not isinstance(raw, Mapping):
+        raise ValueError("acoustic drive payload must be a mapping")
+    kind = str(raw.get("kind") or "").strip().lower()
+    if kind == "idt_surface_traction":
+        return IdtSurfaceTraction(
+            drive_id=str(raw["drive_id"]),
+            object_id=str(raw["object_id"]),
+            surface=str(raw["surface"]),
+            center_m=raw["center_m"],  # type: ignore[arg-type]
+            direction=raw["direction"],  # type: ignore[arg-type]
+            pitch_m=float(raw["pitch_m"]),  # type: ignore[arg-type]
+            finger_pairs=int(raw["finger_pairs"]),  # type: ignore[arg-type]
+            metallization_ratio=float(raw.get("metallization_ratio", 0.5)),  # type: ignore[arg-type]
+            aperture_m=float(raw["aperture_m"]),  # type: ignore[arg-type]
+            traction_amplitude_pa=raw["traction_amplitude_pa"],  # type: ignore[arg-type]
+            frequency_hz=float(raw["frequency_hz"]),  # type: ignore[arg-type]
+            phase_rad=float(raw.get("phase_rad", 0.0)),  # type: ignore[arg-type]
+            envelope=raw.get("envelope"),  # type: ignore[arg-type]
+        )
+    if kind == "picosecond_laser_strain":
+        spot = raw.get("spot_radius_m")
+        return PicosecondLaserStrain(
+            drive_id=str(raw["drive_id"]),
+            object_id=str(raw["object_id"]),
+            surface=str(raw["surface"]),
+            sigma_peak_pa=float(raw["sigma_peak_pa"]),  # type: ignore[arg-type]
+            absorption_depth_m=float(raw["absorption_depth_m"]),  # type: ignore[arg-type]
+            spot_radius_m=float(spot) if spot is not None else None,  # type: ignore[arg-type]
+            t0_s=float(raw["t0_s"]),  # type: ignore[arg-type]
+            tau_rise_s=float(raw["tau_rise_s"]),  # type: ignore[arg-type]
+            tau_cool_s=float(raw["tau_cool_s"]),  # type: ignore[arg-type]
+        )
+    if kind == "harmonic_surface_traction":
+        return HarmonicSurfaceTraction(
+            drive_id=str(raw["drive_id"]),
+            object_id=str(raw["object_id"]),
+            surface=str(raw["surface"]),
+            traction_phasor_pa=raw["traction_phasor_pa"],  # type: ignore[arg-type]
+        )
+    raise ValueError(f"unsupported acoustic drive kind {kind!r}")
+
+
+# ── Certified equilibrium mechanical state handoff ────────
+
+
+@dataclass(frozen=True, slots=True)
+class EquilibriumMechanicalState:
+    """Certified equilibrium displacement/strain handoff from quasistatic relaxation."""
+
+    u0_tensor_id: str
+    eps0_tensor_id: str | None = None
+    elastic_residual_norm: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "u0_tensor_id", require_non_empty(self.u0_tensor_id, "u0_tensor_id"))
+        if self.eps0_tensor_id is not None:
+            object.__setattr__(
+                self, "eps0_tensor_id", require_non_empty(self.eps0_tensor_id, "eps0_tensor_id")
+            )
+        object.__setattr__(
+            self,
+            "elastic_residual_norm",
+            _require_non_negative_scalar(self.elastic_residual_norm, "elastic_residual_norm"),
+        )
+
+    def to_ir(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "u0_tensor_id": self.u0_tensor_id,
+            "elastic_residual_norm": self.elastic_residual_norm,
+        }
+        if self.eps0_tensor_id is not None:
+            payload["eps0_tensor_id"] = self.eps0_tensor_id
+        return payload
+
+    @classmethod
+    def from_ir(cls, raw: Mapping[str, object]) -> EquilibriumMechanicalState:
+        if not isinstance(raw, Mapping):
+            raise ValueError("equilibrium_mechanical_state payload must be a mapping")
+        return cls(
+            u0_tensor_id=str(raw["u0_tensor_id"]),
+            eps0_tensor_id=str(raw["eps0_tensor_id"]) if raw.get("eps0_tensor_id") is not None else None,
+            elastic_residual_norm=float(raw.get("elastic_residual_norm", 0.0)),  # type: ignore[arg-type]
+        )
+
+
+# ── Legacy v1 Elastic material / body / law ───────────────
 
 
 @dataclass(frozen=True, slots=True)
 class ElasticMaterial:
-    """Linear elastic material with cubic or isotropic symmetry.
-
-    Parameters
-    ----------
-    name : str
-        Unique material name.
-    C11, C12, C44 : float
-        Independent cubic elastic constants [Pa].
-    rho : float
-        Mass density [kg/m³].
-    eta_mech : float, optional
-        Mechanical damping coefficient (dimensionless).
-    """
+    """Linear elastic material with cubic or isotropic symmetry (v1 compatibility)."""
 
     name: str
     C11: float
@@ -54,22 +1774,9 @@ class ElasticMaterial:
         return ir
 
 
-# ── Elastic body ──────────────────────────────────────────
-
-
 @dataclass(frozen=True, slots=True)
 class ElasticBody:
-    """Elastic domain bound to a geometry and an elastic material.
-
-    Parameters
-    ----------
-    name : str
-        Unique body name.
-    geometry : Geometry
-        Geometry object defining the domain.
-    elastic_material : ElasticMaterial
-        Elastic material properties.
-    """
+    """Elastic domain bound to a geometry and an elastic material (v1 compatibility)."""
 
     name: str
     geometry: object  # fullmag.model.geometry.Geometry
@@ -86,45 +1793,46 @@ class ElasticBody:
         }
 
 
-# ── Magnetostriction law ─────────────────────────────────
-
-
 @dataclass(frozen=True, slots=True)
 class MagnetostrictionLaw:
-    """Magnetostriction coupling law.
-
-    Parameters
-    ----------
-    name : str
-        Unique law name.
-    kind : str
-        ``"cubic"`` or ``"isotropic"``.
-    B1, B2 : float, optional
-        Cubic coupling constants [Pa]. Required for ``kind="cubic"``.
-    lambda_s : float, optional
-        Isotropic saturation magnetostriction [1]. Required for ``kind="isotropic"``.
-    """
+    """Magnetostriction coupling law (v1/v2 compatible)."""
 
     name: str
     kind: str = "cubic"
     B1: float | None = None
     B2: float | None = None
+    B3: float | None = None
+    B4: float | None = None
     lambda_s: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", require_non_empty(self.name, "name"))
-        if self.kind not in ("cubic", "isotropic"):
-            raise ValueError(f"MagnetostrictionLaw kind must be 'cubic' or 'isotropic', got {self.kind!r}")
+        if self.kind not in ("cubic", "isotropic", "hexagonal"):
+            raise ValueError(
+                f"MagnetostrictionLaw kind must be 'cubic', 'isotropic', or 'hexagonal', got {self.kind!r}"
+            )
         if self.kind == "cubic":
             if self.B1 is None or self.B2 is None:
                 raise ValueError("Cubic magnetostriction requires B1 and B2")
         if self.kind == "isotropic":
             if self.lambda_s is None:
                 raise ValueError("Isotropic magnetostriction requires lambda_s")
+        if self.kind == "hexagonal":
+            if any(v is None for v in (self.B1, self.B2, self.B3, self.B4)):
+                raise ValueError("Hexagonal magnetostriction requires B1, B2, B3, and B4")
 
     def to_ir(self) -> dict[str, object]:
         if self.kind == "cubic":
             return {"kind": "cubic", "name": self.name, "b1": self.B1, "b2": self.B2}
+        if self.kind == "hexagonal":
+            return {
+                "kind": "hexagonal",
+                "name": self.name,
+                "b1_pa": self.B1,
+                "b2_pa": self.B2,
+                "b3_pa": self.B3,
+                "b4_pa": self.B4,
+            }
         return {"kind": "isotropic", "name": self.name, "lambda_s": self.lambda_s}
 
 
@@ -133,50 +1841,100 @@ class MagnetostrictionLaw:
 
 @dataclass(frozen=True, slots=True)
 class MechanicalBoundaryCondition:
-    """Mechanical boundary condition.
-
-    Parameters
-    ----------
-    kind : str
-        One of ``"traction_free"``, ``"clamped"``, ``"prescribed_displacement"``,
-        ``"prescribed_traction"``.
-    surface : str
-        Name of the boundary surface.
-    u : sequence of 3 floats, optional
-        Prescribed displacement [m]. Required for ``"prescribed_displacement"``.
-    t : sequence of 3 floats, optional
-        Prescribed traction [Pa]. Required for ``"prescribed_traction"``.
-    """
+    """Mechanical boundary condition (v1 + v2 variants)."""
 
     kind: str
-    surface: str
+    surface: str | None = None
     u: tuple[float, float, float] | None = None
     t: tuple[float, float, float] | None = None
+    pair_id: str | None = None
+    faces: tuple[str, ...] | None = None
+    width_m: float | None = None
+    target_reflection: float | None = None
+    f0_hz: float | None = None
 
-    _ALLOWED_KINDS = ("traction_free", "clamped", "prescribed_displacement", "prescribed_traction")
+    _ALLOWED_KINDS = (
+        "traction_free",
+        "clamped",
+        "prescribed_displacement",
+        "prescribed_traction",
+        "roller_symmetry",
+        "periodic",
+        "lysmer_kuhlemeyer",
+        "ade_cfs_pml",
+    )
 
     def __init__(
         self,
         kind: str,
-        surface: str,
+        surface: str | None = None,
         u: Sequence[float] | None = None,
         t: Sequence[float] | None = None,
+        *,
+        pair_id: str | None = None,
+        faces: Sequence[str] | None = None,
+        width_m: float | None = None,
+        target_reflection: float | None = None,
+        f0_hz: float | None = None,
     ) -> None:
         if kind not in self._ALLOWED_KINDS:
             raise ValueError(
                 f"MechanicalBoundaryCondition kind must be one of {self._ALLOWED_KINDS!r}, got {kind!r}"
             )
         object.__setattr__(self, "kind", kind)
-        object.__setattr__(self, "surface", require_non_empty(surface, "surface"))
-        object.__setattr__(self, "u", as_vector3(u, "u") if u is not None else None)
-        object.__setattr__(self, "t", as_vector3(t, "t") if t is not None else None)
+        object.__setattr__(self, "surface", None)
+        object.__setattr__(self, "u", None)
+        object.__setattr__(self, "t", None)
+        object.__setattr__(self, "pair_id", None)
+        object.__setattr__(self, "faces", None)
+        object.__setattr__(self, "width_m", None)
+        object.__setattr__(self, "target_reflection", None)
+        object.__setattr__(self, "f0_hz", None)
 
-        if kind == "prescribed_displacement" and self.u is None:
-            raise ValueError("prescribed_displacement requires u")
-        if kind == "prescribed_traction" and self.t is None:
-            raise ValueError("prescribed_traction requires t")
+        if kind in {
+            "traction_free",
+            "clamped",
+            "prescribed_displacement",
+            "prescribed_traction",
+            "roller_symmetry",
+            "lysmer_kuhlemeyer",
+        }:
+            object.__setattr__(self, "surface", require_non_empty(surface, "surface"))
+            if kind == "prescribed_displacement":
+                if u is None:
+                    raise ValueError("prescribed_displacement requires u")
+                object.__setattr__(self, "u", as_vector3(u, "u"))
+            elif kind == "prescribed_traction":
+                if t is None:
+                    raise ValueError("prescribed_traction requires t")
+                object.__setattr__(self, "t", as_vector3(t, "t"))
+        elif kind == "periodic":
+            object.__setattr__(self, "pair_id", require_non_empty(pair_id, "pair_id"))
+        elif kind == "ade_cfs_pml":
+            if not faces or isinstance(faces, (str, bytes)):
+                raise ValueError("ade_cfs_pml requires a non-empty sequence of face names")
+            resolved_faces = tuple(require_non_empty(str(face), "faces[]") for face in faces)
+            object.__setattr__(self, "faces", resolved_faces)
+            if width_m is None or target_reflection is None or f0_hz is None:
+                raise ValueError("ade_cfs_pml requires width_m, target_reflection, and f0_hz")
+            object.__setattr__(self, "width_m", _require_positive_scalar(width_m, "width_m"))
+            refl = _require_positive_scalar(target_reflection, "target_reflection")
+            if refl >= 1.0:
+                raise ValueError("target_reflection must be in (0, 1)")
+            object.__setattr__(self, "target_reflection", refl)
+            object.__setattr__(self, "f0_hz", _require_positive_scalar(f0_hz, "f0_hz"))
 
     def to_ir(self) -> dict[str, object]:
+        if self.kind == "periodic":
+            return {"kind": "periodic", "pair_id": self.pair_id}
+        if self.kind == "ade_cfs_pml":
+            return {
+                "kind": "ade_cfs_pml",
+                "faces": list(self.faces or ()),
+                "width_m": self.width_m,
+                "target_reflection": self.target_reflection,
+                "f0_hz": self.f0_hz,
+            }
         ir: dict[str, object] = {"kind": self.kind, "surface": self.surface}
         if self.u is not None:
             ir["u"] = list(self.u)
@@ -184,25 +1942,35 @@ class MechanicalBoundaryCondition:
             ir["t"] = list(self.t)
         return ir
 
+    @classmethod
+    def from_ir(cls, raw: Mapping[str, object]) -> MechanicalBoundaryCondition:
+        if not isinstance(raw, Mapping):
+            raise ValueError("mechanical_bc payload must be a mapping")
+        kind = str(raw.get("kind") or "").strip().lower()
+        if kind == "periodic":
+            return cls(kind="periodic", pair_id=str(raw["pair_id"]))
+        if kind == "ade_cfs_pml":
+            return cls(
+                kind="ade_cfs_pml",
+                faces=raw["faces"],  # type: ignore[arg-type]
+                width_m=float(raw["width_m"]),  # type: ignore[arg-type]
+                target_reflection=float(raw["target_reflection"]),  # type: ignore[arg-type]
+                f0_hz=float(raw["f0_hz"]),  # type: ignore[arg-type]
+            )
+        return cls(
+            kind=kind,
+            surface=str(raw["surface"]),
+            u=raw.get("u"),  # type: ignore[arg-type]
+            t=raw.get("t"),  # type: ignore[arg-type]
+        )
+
 
 # ── Mechanical loads ──────────────────────────────────────
 
 
 @dataclass(frozen=True, slots=True)
 class MechanicalLoad:
-    """External mechanical load.
-
-    Parameters
-    ----------
-    kind : str
-        One of ``"body_force"``, ``"prescribed_strain"``, ``"prescribed_stress"``.
-    f : sequence of 3 floats, optional
-        Body force density [N/m³]. Required for ``"body_force"``.
-    strain : sequence of 6 floats, optional
-        Prescribed strain (Voigt). Required for ``"prescribed_strain"``.
-    stress : sequence of 6 floats, optional
-        Prescribed stress (Voigt, Pa). Required for ``"prescribed_stress"``.
-    """
+    """External mechanical load."""
 
     kind: str
     f: tuple[float, float, float] | None = None
@@ -236,3 +2004,36 @@ class MechanicalLoad:
         if self.stress is not None:
             ir["stress"] = list(self.stress)
         return ir
+
+
+__all__ = [
+    "AcousticDrive",
+    "AnisotropyReference",
+    "CombinedMechanicalDamping",
+    "CrystalOrientation",
+    "ElasticBody",
+    "ElasticMaterial",
+    "ElasticSymmetry",
+    "Elasticity",
+    "EquilibriumMechanicalState",
+    "HarmonicSurfaceTraction",
+    "IdtSurfaceTraction",
+    "KelvinVoigtDamping",
+    "MagnetoelasticCoupling",
+    "MagnetoelasticKind",
+    "MagnetostrictionLaw",
+    "MassProportionalDamping",
+    "MechanicalBoundaryCondition",
+    "MechanicalDampingSpec",
+    "MechanicalLoad",
+    "NoMechanicalDamping",
+    "ObjectElasticityModule",
+    "ObjectMagnetoelasticModule",
+    "PicosecondLaserStrain",
+    "RayleighDamping",
+    "SO3_TOLERANCE",
+    "VOIGT21_DIAGONAL_INDICES",
+    "acoustic_drive_from_ir",
+    "mechanical_damping_from_ir",
+    "time_envelope_from_ir",
+]

@@ -2,7 +2,9 @@ import { act, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { ChartRangePreference } from "@/kernel/workspace/liveChartPreferences";
 import { LiveChartControls } from "./components/LiveChartControls";
+import { liveChartsUiStore, resetLiveChartsUiStoreForTests } from "./liveChartsUiStore";
 import { useLiveChartsController } from "./useLiveChartsController";
 import { installSimulationPreparationTestDom } from "@/kernel/layout/simulationPreparationTestDom.test-support";
 
@@ -10,7 +12,7 @@ const mocks = vi.hoisted(() => {
   const descriptor = {
     displayUnits: {},
     liveMode: "following" as const,
-    range: { mode: "follow" as const },
+    range: { mode: "follow" } as ChartRangePreference,
     selectedSeriesIds: ["my"],
     targetPoints: 800 as const,
     xAxisId: "mx",
@@ -98,6 +100,8 @@ function ControllerControls() {
 
 afterEach(() => {
   latestController = null;
+  resetLiveChartsUiStoreForTests();
+  mocks.descriptor.range = { mode: "follow" };
   mocks.workspace.clearRange.mockClear();
   mocks.workspace.setRange.mockClear();
   mocks.workspace.setSelectedDescriptorId.mockClear();
@@ -138,6 +142,42 @@ describe("useLiveChartsController range controls", () => {
         "magnetization",
         { mode: "follow" },
       );
+    } finally {
+      act(() => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("resets both server fixed range and manual Y1/Y2 bounds when Fit is triggered (LC-09)", () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as HTMLElement);
+    mocks.descriptor.range = { mode: "fixed", fromSI: 1e-9, toSI: 5e-9 };
+    liveChartsUiStore.setXDomain([1e-9, 5e-9]);
+    liveChartsUiStore.updatePane("mag", () => ({
+      y1Auto: false,
+      y1Domain: [-0.5, 0.5],
+      y2Auto: false,
+      y2Domain: [-0.2, 0.2],
+    }));
+
+    try {
+      act(() => root.render(<ControllerControls />));
+      const initialFit = latestController?.fitRequest ?? 0;
+
+      act(() => latestController?.onFit());
+
+      expect(mocks.workspace.clearRange).toHaveBeenCalled();
+      expect(mocks.preferences.setDescriptorRange).toHaveBeenLastCalledWith(
+        "magnetization",
+        { mode: "follow" },
+      );
+      expect(liveChartsUiStore.getSnapshot().xDomain).toBeNull();
+      expect(liveChartsUiStore.getSnapshot().panes.mag.y1Auto).toBe(true);
+      expect(liveChartsUiStore.getSnapshot().panes.mag.y1Domain).toBeNull();
+      expect(liveChartsUiStore.getSnapshot().panes.mag.y2Auto).toBe(true);
+      expect(liveChartsUiStore.getSnapshot().panes.mag.y2Domain).toBeNull();
+      expect(latestController?.fitRequest).toBe(initialFit + 1);
     } finally {
       act(() => root.unmount());
       dom.restore();

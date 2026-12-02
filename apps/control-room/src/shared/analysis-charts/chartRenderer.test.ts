@@ -183,7 +183,7 @@ describe("chart renderer owner", () => {
     owner.update(model);
     expect(chart.setOption).toHaveBeenCalledWith(expect.objectContaining({
       series: [expect.objectContaining({ id: "mx", data: [[1, 0.25, 7]] })],
-    }), { notMerge: false, replaceMerge: ["series"] });
+    }), { notMerge: false, replaceMerge: ["series", "yAxis"] });
   });
 
   it("keeps dimensionless axes unscaled, enables ECharts aria and removes the bottom slider", () => {
@@ -194,12 +194,14 @@ describe("chart renderer owner", () => {
     expect(option.xAxis).toMatchObject({ name: "time [s]" });
     expect(option.yAxis).toEqual(expect.arrayContaining([expect.objectContaining({ name: "magnetization" })]));
     const formatter = (option.tooltip as { formatter: (params: unknown) => string }).formatter;
-    expect(formatter([{
+    const tooltipHtml = formatter([{
       axisValue: 1,
       data: [1, 0.10317, 7],
       seriesName: "mx",
       value: [1, 0.10317, 7],
-    }])).toContain("0.10317");
+    }]);
+    expect(tooltipHtml).toContain("time: 1");
+    expect(tooltipHtml).toContain("0.10317");
     expect(JSON.stringify(option)).not.toContain("var(--fm-");
   });
 
@@ -346,9 +348,102 @@ describe("chart renderer owner", () => {
           itemStyle: { color: "green" },
         }),
         itemStyle: { color: "transparent" },
-        lineStyle: { color: "green", width: 1.5 },
+        lineStyle: { color: "green", width: 1.8 },
       }),
     ]);
+  });
+
+  it("renders pure shadcn/ui styling: zero shadowBlur/shadowColor, horizontal-only dashed gridlines, and single-series area gradient only", () => {
+    const singleOption = chartRenderModelToEChartsOption(model);
+    const serialized = JSON.stringify(singleOption);
+    expect(serialized).not.toContain("shadowBlur");
+    expect(serialized).not.toContain("shadowColor");
+    expect(serialized).not.toContain("var(--fm-");
+    expect(singleOption.xAxis).toMatchObject({
+      axisLine: { show: false },
+      axisTick: { show: false },
+      splitLine: { show: false },
+    });
+    expect((singleOption.yAxis as Array<Record<string, unknown>>)[0]).toMatchObject({
+      axisLine: { show: false },
+      axisTick: { show: false },
+      splitLine: { show: true, lineStyle: expect.objectContaining({ type: [3, 3] }) },
+    });
+    expect((singleOption.series as Array<Record<string, unknown>>)[0]?.areaStyle).toBeDefined();
+
+    const multiOption = chartRenderModelToEChartsOption({
+      ...model,
+      series: [
+        model.series[0]!,
+        { ...model.series[0]!, id: "mz", label: "mz", colorToken: "blue" },
+      ],
+    });
+    for (const s of multiOption.series as Array<Record<string, unknown>>) {
+      expect(s.areaStyle).toBeUndefined();
+    }
+  });
+
+  it("supports Log Y scale mapping <= 0 points to null, Twin Y1|Y2, stage hairlines, A/B cursors, and escaped tooltips", () => {
+    const option = chartRenderModelToEChartsOption({
+      ...model,
+      yScale: "log",
+      twinY: true,
+      y1Domain: { min: 0.1, max: 1e4 },
+      y2Domain: { min: -1, max: 1 },
+      stageMarkers: [
+        { x: 0, xEnd: 1.5e-9, label: "S1 Relax" },
+        { x: 1.5e-9, xEnd: 5.2e-9, label: "S2 STT Pulse" },
+      ],
+      deltaCursors: { a: 1e-9, b: 3e-9, enabled: true },
+      series: [
+        {
+          id: "tau_max",
+          kind: "line",
+          label: "max_torque_Apm",
+          points: [
+            { rowIndex: 0, x: 0, y: 1e4 },
+            { rowIndex: 1, x: 2e-9, y: 0 },
+            { rowIndex: 2, x: 4e-9, y: -5 },
+            { rowIndex: 3, x: 5e-9, y: 12 },
+          ],
+          unit: "A/m",
+          yAxis: 0,
+        },
+        {
+          id: "mz",
+          kind: "line",
+          label: "<script>mz</script>",
+          points: [{ rowIndex: 0, x: 2e-9, y: 0.5 }],
+          unit: "1",
+          yAxis: 1,
+        },
+      ],
+      yAxes: [
+        { label: "Torque", unit: "A/m", scale: "log" },
+        { label: "Magnetization", unit: "1", scale: "linear" },
+      ],
+    });
+
+    const yAxes = option.yAxis as Array<Record<string, unknown>>;
+    expect(yAxes).toHaveLength(2);
+    expect(yAxes[0]).toMatchObject({ type: "log", logBase: 10, min: 0.1, max: 1e4 });
+    expect(yAxes[1]).toMatchObject({ type: "value", position: "right", min: -1, max: 1 });
+    const firstSeries = (option.series as Array<Record<string, unknown>>)[0]!;
+    expect(firstSeries.data).toEqual([
+      [0, 1e4, 0],
+      [2e-9, null, null],
+      [4e-9, null, null],
+      [5e-9, 12, 3],
+    ]);
+    expect(firstSeries.markLine).toBeDefined();
+    expect(firstSeries.markArea).toBeDefined();
+    const formatter = (option.tooltip as { formatter: (params: unknown) => string }).formatter;
+    const html = formatter([
+      { axisValue: 2e-9, seriesName: "mz", value: [2e-9, 0.5, 0], color: "#89b4fa" },
+    ]);
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("S2 STT Pulse");
+    expect(html).toContain("Y2");
   });
 
   it("computes axis scales without flattening every chart point into temporary arrays", () => {

@@ -1172,6 +1172,13 @@ export const PROJECT_STUDY_RESULT_TOPOLOGY_PATH = `${PROJECT_STUDY_RESULT_STATE_
 export const PROJECT_STUDY_RESULT_SUPPORT_PATH = `${PROJECT_STUDY_RESULT_STATE_PATH}/support` as const;
 export const PROJECT_STUDY_RESULT_SCALARS_PATH = `${PROJECT_STUDY_RESULT_STATE_PATH}/scalars` as const;
 
+// Sessionless Analyze Studio data-plane, workspace directory browsing, and sidecar persistence routes
+// (registered in crates/fullmag-api and awaiting managed OpenAPI export).
+export const WORKSPACE_BROWSE_PATH = "/v2/workspace/browse";
+export const ANALYSIS_SESSIONLESS_TRAJECTORIES_BASE_PATH = "/v2/analysis/postprocessing/trajectories";
+export const ANALYSIS_SESSIONLESS_RUNS_BASE_PATH = "/v2/analysis/runs";
+export const ANALYSIS_SIDECAR_PERSISTENCE_PATH = "/v2/analysis/persistence/sidecar";
+
 export const PROJECT_SOLUTION_SET_DISCOVERY_PATH = openApiV2Path(
   "/v2/persistence/projects/{project_id}/runs/{run_id}/solution-sets",
 );

@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod absorbing_boundary;
 pub use absorbing_boundary::{
-    validate_absorbing_boundary, validate_absorbing_boundary_config, AbsorbingBoundaryCoordinate,
+    validate_absorbing_boundary, validate_absorbing_boundary_config,
+    validate_elastic_absorbing_boundary_layer, AbsorbingBoundaryCoordinate,
     ResolvedAbsorbingBoundaryProfile,
 };
 mod time_expression;
@@ -118,6 +119,7 @@ pub use waveguide_frame::{
     WAVEGUIDE_GEOMETRY_TOLERANCE,
 };
 use validation::*;
+pub use validation::validate_v2_mechanics_components;
 
 pub const IR_VERSION: &str = "0.3.0";
 pub const CURRENT_IR_VERSION: &str = IR_VERSION;
@@ -534,6 +536,18 @@ pub struct ProblemIR {
     /// External mechanical loads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_loads: Vec<MechanicalLoadIR>,
+    /// Multi-domain object elasticity modules (Ω_FM and Ω_NM solids).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elasticity_modules: Vec<ObjectElasticityModuleIR>,
+    /// Ferromagnet magnetoelastic coupling modules (Ω_FM).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
+    /// Acoustic / optoacoustic surface and harmonic drives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acoustic_drives: Vec<AcousticDriveIR>,
+    /// Certified equilibrium mechanical state handoff from quasistatic relaxation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equilibrium_mechanical_state: Option<EquilibriumMechanicalStateIR>,
 
     /// User-configurable policy for air-box construction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -554,6 +568,10 @@ pub struct ProblemIR {
     /// carries normalized identity, scope, activation and dependency state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physics_graph: Option<serde_json::Value>,
+    /// Canonical physics object inventory emitted by `fm.study(...)` (including
+    /// non-magnetic `Solid` objects with explicit `object_id != name`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub physics_objects: Vec<PhysicsObjectIR>,
 
     /// Normative MTJ schema extension version ("1.0.0") when MTJ extensions are present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -659,6 +677,14 @@ impl<'de> Deserialize<'de> for ProblemIR {
             #[serde(default)]
             mechanical_loads: Vec<MechanicalLoadIR>,
             #[serde(default)]
+            elasticity_modules: Vec<ObjectElasticityModuleIR>,
+            #[serde(default)]
+            magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
+            #[serde(default)]
+            acoustic_drives: Vec<AcousticDriveIR>,
+            #[serde(default)]
+            equilibrium_mechanical_state: Option<EquilibriumMechanicalStateIR>,
+            #[serde(default)]
             air_box_policy: Option<AirBoxPolicyIR>,
             #[serde(default)]
             pbc: Option<FdmPeriodicityIR>,
@@ -666,6 +692,8 @@ impl<'de> Deserialize<'de> for ProblemIR {
             mesh_semantics: Option<MeshSemanticsIR>,
             #[serde(default)]
             physics_graph: Option<serde_json::Value>,
+            #[serde(default)]
+            physics_objects: Vec<PhysicsObjectIR>,
             #[serde(default)]
             mtj_schema_version: Option<String>,
             #[serde(default)]
@@ -722,10 +750,15 @@ impl<'de> Deserialize<'de> for ProblemIR {
             magnetostriction_laws: wire.magnetostriction_laws,
             mechanical_bcs: wire.mechanical_bcs,
             mechanical_loads: wire.mechanical_loads,
+            elasticity_modules: wire.elasticity_modules,
+            magnetoelastic_modules: wire.magnetoelastic_modules,
+            acoustic_drives: wire.acoustic_drives,
+            equilibrium_mechanical_state: wire.equilibrium_mechanical_state,
             air_box_policy: wire.air_box_policy,
             pbc: wire.pbc,
             mesh_semantics: wire.mesh_semantics,
             physics_graph: wire.physics_graph,
+            physics_objects: wire.physics_objects,
             mtj_schema_version: wire.mtj_schema_version,
             exchange_bias_interfaces: wire.exchange_bias_interfaces,
             interfacial_anisotropies: wire.interfacial_anisotropies,
@@ -832,6 +865,7 @@ impl ProblemIR {
                         },
                     ],
                 },
+                mechanics: None,
             },
             backend_policy: BackendPolicyIR {
                 requested_backend: BackendTarget::Fdm,
@@ -886,16 +920,31 @@ impl ProblemIR {
             magnetostriction_laws: vec![],
             mechanical_bcs: vec![],
             mechanical_loads: vec![],
+            elasticity_modules: vec![],
+            magnetoelastic_modules: vec![],
+            acoustic_drives: vec![],
+            equilibrium_mechanical_state: None,
             air_box_policy: None,
             pbc: None,
             mesh_semantics: None,
             physics_graph: None,
+            physics_objects: Vec::new(),
             mtj_schema_version: None,
             exchange_bias_interfaces: vec![],
             interfacial_anisotropies: vec![],
             tunnel_barriers: vec![],
             external_circuits: vec![],
         }
+    }
+
+    /// Returns `true` for first-class pure-phonon / elastic-only studies with zero magnets
+    /// and at least one `ObjectElasticityModuleIR` attached to non-magnetic solid geometry.
+    pub fn is_elastic_only(&self) -> bool {
+        !matches!(
+            self.study,
+            StudyIR::FieldOnly { .. } | StudyIR::AntennaFieldSolve { .. }
+        ) && self.magnets.is_empty()
+            && !self.elasticity_modules.is_empty()
     }
 
     pub fn validate(&self) -> Result<(), Vec<String>> {
@@ -1001,13 +1050,15 @@ impl ProblemIR {
         let field_only = matches!(self.study, StudyIR::FieldOnly { .. });
         let antenna_study = matches!(self.study, StudyIR::AntennaFieldSolve { .. });
         let source_only = field_only || antenna_study;
-        if self.regions.is_empty() && !source_only {
+        let elastic_only = self.is_elastic_only();
+        let no_magnet_mode = source_only || elastic_only;
+        if self.regions.is_empty() && !no_magnet_mode {
             errors.push("at least one region is required".to_string());
         }
-        if self.materials.is_empty() && !source_only {
+        if self.materials.is_empty() && !no_magnet_mode {
             errors.push("at least one material is required".to_string());
         }
-        if self.magnets.is_empty() && !source_only {
+        if self.magnets.is_empty() && !no_magnet_mode {
             errors.push("at least one magnet is required".to_string());
         }
         let has_material_anisotropy = self.materials.iter().any(|material| {
@@ -1030,7 +1081,11 @@ impl ProblemIR {
                 .couplings
                 .iter()
                 .any(|c| c.enabled && matches!(c.parameters, CouplingParametersIR::InterlayerExchange { .. }));
-        if !source_only && self.energy_terms.is_empty() && !has_material_anisotropy && !has_mtj_interfaces {
+        if !no_magnet_mode
+            && self.energy_terms.is_empty()
+            && !has_material_anisotropy
+            && !has_mtj_interfaces
+        {
             errors.push("at least one interaction or material anisotropy is required".to_string());
         }
         if field_only {
@@ -1049,6 +1104,274 @@ impl ProblemIR {
                 || !self.external_circuits.is_empty()
             {
                 errors.push("field_only cannot contain magnetic state, interactions, dynamics or torque".into());
+            }
+        }
+        if elastic_only {
+            fn is_elastic_only_field_name(name: &str) -> bool {
+                matches!(
+                    name,
+                    "u" | "u_dot" | "eps" | "sigma" | "eden_el" | "eden_kin_el" | "omega_rot"
+                )
+            }
+            fn is_elastic_only_scalar_name(name: &str) -> bool {
+                matches!(
+                    name,
+                    "E_el"
+                        | "E_kin_el"
+                        | "E_total"
+                        | "e_el"
+                        | "e_kin_el"
+                        | "e_total"
+                        | "elastic_residual_norm"
+                        | "time"
+                        | "t"
+                        | "step"
+                        | "dt"
+                        | "solver_dt"
+                )
+            }
+            fn is_elastic_only_quantity_id(qid: &str) -> bool {
+                is_elastic_only_field_name(qid) || is_elastic_only_scalar_name(qid)
+            }
+
+            if self.geometry.entries.is_empty() {
+                errors.push("elastic_only requires explicitly authored solid geometry".into());
+            }
+            if !self.materials.is_empty()
+                || !self.energy_terms.is_empty()
+                || !self.magnetoelastic_modules.is_empty()
+                || !self.magnetostriction_laws.is_empty()
+                || !self.field_drives.is_empty()
+                || !self.mask_field_drives.is_empty()
+                || !self.solved_antenna_drives.is_empty()
+                || !self.current_modules.is_empty()
+                || !self.antenna_port_modes.is_empty()
+                || !self.antenna_field_solve_stages.is_empty()
+                || !self.antenna_target_projections.is_empty()
+                || !self.antenna_spectrum_requests.is_empty()
+                || self.excitation_analysis.is_some()
+                || !self.spin_torque_modules.is_empty()
+                || !self.spin_transport_modules.is_empty()
+                || !self.magnetization_constraints.is_empty()
+                || !self.couplings.is_empty()
+                || self.temperature.is_some()
+                || self.current_density.is_some()
+            {
+                errors.push(
+                    "elastic_only cannot contain magnetic materials, energy terms, magnetoelastic couplings, field drives, antennas, excitation analysis, or torques"
+                        .into(),
+                );
+            }
+            let mut solid_targets: BTreeSet<&str> = BTreeSet::new();
+            for obj in &self.physics_objects {
+                if obj.object_type == PhysicsObjectTypeIR::Solid {
+                    solid_targets.insert(obj.object_id.as_str());
+                    solid_targets.insert(obj.name.as_str());
+                    solid_targets.insert(obj.geometry_id.as_str());
+                    for region in &self.regions {
+                        if region.geometry == obj.geometry_id {
+                            solid_targets.insert(region.name.as_str());
+                        }
+                    }
+                }
+            }
+            if let Some(objects) = self
+                .physics_graph
+                .as_ref()
+                .and_then(|graph| graph.get("objects"))
+                .and_then(|value| value.as_array())
+            {
+                for entry in objects {
+                    if entry.get("type").and_then(|v| v.as_str()) == Some("solid") {
+                        if let Some(oid) = entry.get("object_id").and_then(|v| v.as_str()) {
+                            solid_targets.insert(oid);
+                        }
+                        if let Some(name) = entry.get("name").and_then(|v| v.as_str()) {
+                            solid_targets.insert(name);
+                        }
+                        if let Some(gid) = entry.get("geometry_id").and_then(|v| v.as_str()) {
+                            solid_targets.insert(gid);
+                        }
+                    }
+                }
+            }
+            for module in &self.elasticity_modules {
+                if !solid_targets.contains(module.object_id.as_str()) {
+                    errors.push(format!(
+                        "elastic_only elasticity module '{}' must target a NonMagneticSolid (type='solid') object; got '{}'",
+                        module.id, module.object_id
+                    ));
+                }
+            }
+            match &self.study {
+                StudyIR::Hysteresis { .. } => {
+                    errors.push("elastic_only does not support hysteresis studies".into());
+                }
+                StudyIR::IvSweep { .. }
+                | StudyIR::BiasCurrentSweep { .. }
+                | StudyIR::RfFrequencySweep { .. } => {
+                    errors.push("elastic_only does not support electrical/MTJ sweep studies".into());
+                }
+                StudyIR::FieldOnly { .. } | StudyIR::AntennaFieldSolve { .. } => {
+                    errors.push("elastic_only does not support field_only or antenna_field_solve studies".into());
+                }
+                StudyIR::TimeEvolution { mechanics, .. } => match mechanics {
+                    None => {
+                        errors.push(
+                            "elastic_only time_evolution requires mechanics (elastodynamics or quasistatic_elasticity)"
+                                .into(),
+                        );
+                    }
+                    Some(MechanicsIR::PrescribedStrain { .. }) => {
+                        errors.push(
+                            "elastic_only time_evolution forbids prescribed_strain mechanics"
+                                .into(),
+                        );
+                    }
+                    Some(
+                        MechanicsIR::QuasistaticElasticity { .. }
+                        | MechanicsIR::Elastodynamics { .. },
+                    ) => {}
+                },
+                StudyIR::Relaxation { mechanics, .. } => {
+                    if matches!(mechanics, Some(MechanicsIR::PrescribedStrain { .. })) {
+                        errors.push(
+                            "elastic_only relaxation forbids prescribed_strain mechanics".into(),
+                        );
+                    }
+                }
+                StudyIR::Eigenmodes {
+                    operator,
+                    include_mechanics,
+                    bias_field_sweep,
+                    ..
+                } => {
+                    if operator.include_demag {
+                        errors.push("elastic_only eigenmodes cannot enable include_demag=true".into());
+                    }
+                    if !include_mechanics {
+                        errors.push("elastic_only eigenmodes requires include_mechanics=true".into());
+                    }
+                    if bias_field_sweep.is_some() {
+                        errors.push("elastic_only eigenmodes cannot use bias_field_sweep".into());
+                    }
+                }
+                StudyIR::FrequencyResponse {
+                    operator,
+                    include_mechanics,
+                    excitation,
+                    ..
+                } => {
+                    if operator.include_demag {
+                        errors.push(
+                            "elastic_only frequency_response cannot enable include_demag=true"
+                                .into(),
+                        );
+                    }
+                    if !include_mechanics {
+                        errors.push(
+                            "elastic_only frequency_response requires include_mechanics=true".into(),
+                        );
+                    }
+                    if excitation
+                        .field_au_per_m
+                        .iter()
+                        .any(|v| v.abs() > 0.0)
+                    {
+                        errors.push(
+                            "elastic_only frequency_response cannot specify non-zero magnetic excitation.field_au_per_m"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            for output in &self.study.sampling().outputs {
+                match output {
+                    OutputIR::Field { name, .. }
+                    | OutputIR::FieldAuto { name, .. }
+                    | OutputIR::FieldResolvedAuto { name, .. } => {
+                        if !is_elastic_only_field_name(name) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic field output '{name}'"
+                            ));
+                        }
+                    }
+                    OutputIR::Snapshot { field, .. } => {
+                        if !is_elastic_only_field_name(field) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic snapshot output '{field}'"
+                            ));
+                        }
+                    }
+                    OutputIR::SaveQuantity { quantity_id, .. } => {
+                        if !is_elastic_only_quantity_id(quantity_id) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic save_quantity output '{quantity_id}'"
+                            ));
+                        }
+                    }
+                    OutputIR::Scalar { name, .. }
+                    | OutputIR::ScalarAuto { name, .. }
+                    | OutputIR::ScalarResolvedAuto { name, .. } => {
+                        if !is_elastic_only_scalar_name(name) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic scalar output '{name}'"
+                            ));
+                        }
+                    }
+                    OutputIR::FrequencyResponseOutput { observable } => {
+                        if matches!(
+                            observable,
+                            FrequencyResponseOutputIR::MComplex
+                                | FrequencyResponseOutputIR::SusceptibilityTensor
+                        ) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic frequency_response observable '{observable:?}'"
+                            ));
+                        }
+                    }
+                    OutputIR::EigenMode { field, .. } => {
+                        if !matches!(
+                            field.as_str(),
+                            "mode" | "eigenmode" | "u" | "u_dot" | "eps" | "sigma"
+                        ) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic eigen_mode field '{field}'"
+                            ));
+                        }
+                    }
+                    OutputIR::EigenSpectrum { .. }
+                    | OutputIR::DispersionCurve { .. }
+                    | OutputIR::EigenDiagnostics { .. } => {}
+                }
+            }
+            if let Some(table) = &self.study.sampling().table_autosave {
+                for q in &table.quantities {
+                    if !is_elastic_only_scalar_name(q) {
+                        errors.push(format!(
+                            "elastic_only forbids magnetic table_autosave quantity '{q}'"
+                        ));
+                    }
+                }
+            }
+            if let Some(stage_autosave) = &self.study.sampling().stage_autosave {
+                if let Some(table) = &stage_autosave.table {
+                    for q in &table.quantities {
+                        if !is_elastic_only_scalar_name(q) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic stage_autosave.table quantity '{q}'"
+                            ));
+                        }
+                    }
+                }
+                for field in &stage_autosave.fields {
+                    if !is_elastic_only_field_name(&field.quantity) {
+                        errors.push(format!(
+                            "elastic_only forbids magnetic stage_autosave field '{}'",
+                            field.quantity
+                        ));
+                    }
+                }
             }
         }
         errors.extend(validate_study_contracts(

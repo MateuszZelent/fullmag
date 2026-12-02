@@ -128,8 +128,23 @@ inline FsalReuseDecision rhs_allows_fsal_reuse(const Context &ctx, double dt) {
     return rhs_allows_fsal_reuse(input);
 }
 
+inline FsalReuseDecision rhs_allows_coupled_fsal_reuse(const Context &ctx) {
+    FsalReuseInput input;
+    input.cache_valid = ctx.fsal_valid;
+    input.temperature = ctx.temperature;
+    input.waveform_discontinuity = ctx.oersted_time_dep_kind != 0 ||
+                                   ctx.gpu_transport_rhs.active ||
+                                   !ctx.slonczewski_time_program.empty();
+    input.cached = context_cached_fsal_identity(ctx);
+    input.requested = context_current_fsal_identity(ctx, 0.0);
+    /* Coupled k_7 = f(t_{n+1}, m_{n+1}, u_{n+1}) is strictly independent of dt_next! */
+    input.cached.accepted_dt_bits = input.requested.accepted_dt_bits;
+    return rhs_allows_fsal_reuse(input);
+}
+
 inline bool context_should_use_adaptive_device_graph(const Context &ctx) {
-    return ctx.adaptive_enabled &&
+    return ctx.elasto_ws == nullptr &&
+           ctx.adaptive_enabled &&
            ctx.stats_mode == FULLMAG_FDM_STATS_NONE &&
            ctx.temperature <= 0.0 &&
            !(ctx.has_oersted_field && ctx.oersted_time_dep_kind != 0) &&

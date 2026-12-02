@@ -343,8 +343,13 @@ straight linear light before restoring coverage, avoiding bright translucent
 edges. Pure additive glow outside geometry receives the smallest non-clipping
 alpha derived from its linear RGB, retaining its black-background composition.
 Standard PNG alpha cannot reproduce purely additive light on every background.
-Export omits
-both the HUD pass and DOM annotations when annotations are disabled. Limits
+The annotation setting controls the reference frame and legend. A separate
+switch includes the visible HSL sphere and orientation cube, both omitted by default.
+An optional centered capture fits the scene bounds along the closest signed
+coordinate axis using the active projection. This pose and the corresponding
+camera-dependent draw layout apply only during the synchronous PNG draw. The
+live camera is restored before redrawing, without publishing a camera change.
+Limits
 (8192 pixels per side, 16 million pixels and device texture limits) fail with
 an actionable error before allocating oversized targets. Export restores
 renderer/composer dimensions and state even on failure. Ray tracing is outside

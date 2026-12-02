@@ -1,6 +1,4 @@
 "use client";
-import { useSavedResultsPlaybackSelection } from "@/kernel/saved-results/useSavedResultsPlayback";
-import SavedResultsPlaybackViewport from "./SavedResultsPlaybackViewport";
 import { hasViewport3DQuantityData } from "./model/viewport3DQuantityData";
 import { Viewport3DFieldLabel } from "./Viewport3DFieldLabel";
 import { artifactRenderedSurfaceRanges } from "./model/artifactFieldOverlayModel";
@@ -385,6 +383,8 @@ async function completePendingViewport3DCapture(
       scale: appearance.exportScale,
       background: appearance.exportBackground,
       annotations: appearance.exportAnnotations,
+      orientationWidgets: appearance.exportOrientationWidgets,
+      alignToAxis: appearance.exportAlignToAxis,
     });
     url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -488,8 +488,7 @@ interface Viewport3DFrameProps
 }
 
 export default function Viewport3DModule(props: ModuleProps) {
-  const saved = useSavedResultsPlaybackSelection();
-  return saved ? <SavedResultsPlaybackViewport /> : <LiveViewport3DModule {...props} />;
+  return <LiveViewport3DModule {...props} />;
 }
 
 function LiveViewport3DModule({
@@ -2289,6 +2288,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
             bounds={artifactBounds}
             selectionBounds={ownUniverseInspection ? artifactBounds : sceneProps.selectionBounds}
             fieldModel={artifactField.historical ? null : sceneProps.fieldModel}
+            mechanicalDisplacementField={artifactField.historical ? null : sceneProps.mechanicalDisplacementField}
             fdmVectorSegments={artifactField.historical ? null : sceneProps.fdmVectorSegments}
             fdmVectorColors={artifactField.historical ? null : sceneProps.fdmVectorColors}
             adoptionRegistry={visualizationDebugAdoptionRegistry}

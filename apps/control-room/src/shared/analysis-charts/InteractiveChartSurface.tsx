@@ -8,19 +8,39 @@ import { exportChartData, exportChartPng } from "./chartExport";
 import type { ChartExportRequest } from "./chartExport";
 import { EChartsCanvasSurface } from "./EChartsCanvasSurface";
 import { PointsTableDialog } from "./PointsTableDialog";
-import type { ChartRendererInstance, ChartRendererOwner, ChartRenderModel } from "./chartRenderer";
+import type {
+  ChartAxisDomain,
+  ChartAxisRangeChangePayload,
+  ChartAxisSlot,
+  ChartDeltaCursors,
+  ChartPointSelectionPayload,
+  ChartRendererInstance,
+  ChartRendererOwner,
+  ChartRenderModel,
+  ChartStageMarker,
+  ChartYScaleMode,
+} from "./chartRenderer";
+import type { ChartColorName } from "./fullmagChartTokens";
 import type { ChartSeries } from "@/shared/domain/analysis/chartSeries";
 import {
   chartPointFromEChartsClick,
+  chartPointSelectionFromEChartsClick,
   chartSeriesRenderModel,
   type InteractiveChartSurfaceIdentity,
 } from "./interactiveChartModel";
 
 export interface ChartInteractionCallbacks {
+  onAxisRangeChange?: (range: ChartAxisRangeChangePayload) => void;
+  onCursorChange?: (cursor: "a" | "b", xSI: number) => void;
   onExportRequested?: (format: "csv" | "tsv" | "png") => void;
+  /** Emits real physical `{ xSI, ySI, unit, xUnit, seriesId, seriesLabel, pointIndex, rowIndex, stageLabel }`. */
+  onPointClick?: (point: ChartPointSelectionPayload) => void;
+  /** Alias of `onPointClick` emitting the same real physical point payload. */
+  onPointSelect?: (point: ChartPointSelectionPayload) => void;
   onPointSelected?: (seriesId: string, pointIndex: number) => void;
   onRangeSelected?: (fromSI: number, toSI: number) => void;
   onRequestedExportFailed?: () => void;
+  onResetZoom?: (axis: "all" | "x" | "y1" | "y2") => void;
 }
 
 export interface InteractiveChartSurfaceProps extends ChartInteractionCallbacks {
@@ -28,6 +48,7 @@ export interface InteractiveChartSurfaceProps extends ChartInteractionCallbacks 
   /** Optional model used by CSV/TSV controls when the visible pane is only a view. */
   dataExportModel?: ChartRenderModel;
   dataStatus?: string;
+  deltaCursors?: ChartDeltaCursors | null;
   diagnostics?: {
     instanceCreated?: (instance: ChartRendererInstance) => void | (() => void);
     instanceDisposed?: () => void;
@@ -35,14 +56,33 @@ export interface InteractiveChartSurfaceProps extends ChartInteractionCallbacks 
     resized?: () => void;
     setOption?: () => void;
   };
+  emphasizedSeriesIds?: ReadonlySet<string> | readonly string[];
+  enableBoxZoom?: boolean;
   fitRequest?: number;
+  /** Hide the built-in bottom `ChartExportControls` bar when the host provides its own export menu. */
+  hideExportControls?: boolean;
+  hideXLabels?: boolean;
+  highlightedSeriesId?: string | null;
   initialRange?: { fromValue: number; toValue: number } | null;
   presentation?: ChartDataPresentationState;
   requestedExportRequest?: ChartExportRequest | null;
   series: readonly ChartSeries[];
+  seriesAxisMap?: Readonly<Record<string, ChartAxisSlot>>;
+  seriesColorMap?: Readonly<Record<string, ChartColorName | number>>;
+  seriesSymbolLabels?: Readonly<Record<string, string>>;
+  singleSeriesAreaFill?: boolean;
+  stageMarkers?: readonly ChartStageMarker[];
   surface: InteractiveChartSurfaceIdentity;
+  syncGroupId?: string;
+  twinY?: boolean;
   ownerStatus?: string;
   xAxisLabel?: string;
+  xDomain?: ChartAxisDomain | null;
+  y1Domain?: ChartAxisDomain | null;
+  y1Label?: string;
+  y2Domain?: ChartAxisDomain | null;
+  y2Label?: string;
+  yScale?: ChartYScaleMode;
   onRequestedExportHandled?: () => void;
 }
 
@@ -50,20 +90,44 @@ export function InteractiveChartSurface({
   allSeries,
   dataStatus,
   dataExportModel,
+  deltaCursors,
   diagnostics,
+  emphasizedSeriesIds,
+  enableBoxZoom = false,
   fitRequest = 0,
+  hideExportControls = false,
+  hideXLabels,
+  highlightedSeriesId,
   initialRange = null,
+  onAxisRangeChange,
+  onCursorChange,
   onExportRequested,
+  onPointClick,
+  onPointSelect,
   onPointSelected,
   onRangeSelected,
   onRequestedExportHandled,
   onRequestedExportFailed,
+  onResetZoom,
   presentation,
   requestedExportRequest,
   series,
+  seriesAxisMap,
+  seriesColorMap,
+  seriesSymbolLabels,
+  singleSeriesAreaFill,
+  stageMarkers,
   surface,
+  syncGroupId,
+  twinY,
   ownerStatus,
   xAxisLabel,
+  xDomain,
+  y1Domain,
+  y1Label,
+  y2Domain,
+  y2Label,
+  yScale,
 }: InteractiveChartSurfaceProps) {
   const [isTableOpen, setIsTableOpen] = useState(false);
   const [rendererReady, setRendererReady] = useState(false);
@@ -72,8 +136,57 @@ export function InteractiveChartSurface({
   const handledExportRequestRef = useRef<string | null>(null);
   const exportRequest = requestedExportRequest ?? null;
   const model = useMemo(
-    () => chartSeriesRenderModel(series, allSeries ?? series, surface, xAxisLabel, dataStatus, presentation),
-    [allSeries, dataStatus, presentation, series, surface, xAxisLabel],
+    () =>
+      chartSeriesRenderModel(
+        series,
+        allSeries ?? series,
+        surface,
+        xAxisLabel,
+        dataStatus,
+        presentation,
+        {
+          deltaCursors,
+          emphasizedSeriesIds,
+          hideXLabels,
+          highlightedSeriesId,
+          seriesAxisMap,
+          seriesColorMap,
+          seriesSymbolLabels,
+          singleSeriesAreaFill,
+          stageMarkers,
+          twinY,
+          xDomain,
+          y1Domain,
+          y1Label,
+          y2Domain,
+          y2Label,
+          yScale,
+        },
+      ),
+    [
+      allSeries,
+      dataStatus,
+      deltaCursors,
+      emphasizedSeriesIds,
+      hideXLabels,
+      highlightedSeriesId,
+      presentation,
+      series,
+      seriesAxisMap,
+      seriesColorMap,
+      seriesSymbolLabels,
+      singleSeriesAreaFill,
+      stageMarkers,
+      surface,
+      twinY,
+      xAxisLabel,
+      xDomain,
+      y1Domain,
+      y1Label,
+      y2Domain,
+      y2Label,
+      yScale,
+    ],
   );
 
   useEffect(() => {
@@ -114,9 +227,14 @@ export function InteractiveChartSurface({
     <div className="fm-analysis-plots__chart-frame">
       <EChartsCanvasSurface
         diagnostics={diagnostics}
+        enableBoxZoom={enableBoxZoom}
         exportRef={exportRef}
         initialRange={initialRange}
         model={model}
+        syncGroupId={syncGroupId}
+        onAxisRangeChange={onAxisRangeChange}
+        onCursorChange={onCursorChange}
+        onResetZoom={onResetZoom}
         onRendererReady={() => {
           rendererErrorRef.current = false;
           setRendererReady(true);
@@ -133,26 +251,37 @@ export function InteractiveChartSurface({
         onClick={(event) => {
           const point = chartPointFromEChartsClick(event, series);
           if (point) onPointSelected?.(point.seriesId, point.pointIndex);
+          if (onPointClick || onPointSelect) {
+            const payload = chartPointSelectionFromEChartsClick(event, series, stageMarkers);
+            if (payload) {
+              onPointClick?.(payload);
+              onPointSelect?.(payload);
+            }
+          }
         }}
         onDataZoom={(event) => {
           const range = chartRangeFromDataZoomEvent(event);
           if (range) onRangeSelected?.(range.fromValue, range.toValue);
         }}
       />
-      <ChartExportControls
-        model={model}
-        dataModel={dataExportModel}
-        pngReady={rendererReady}
-        rendererRef={exportRef}
-        onExportRequested={onExportRequested}
-        onOpenPointsTable={() => setIsTableOpen(true)}
-      />
-      <PointsTableDialog
-        model={model}
-        open={isTableOpen}
-        onClose={() => setIsTableOpen(false)}
-        onPointSelected={onPointSelected}
-      />
+      {hideExportControls ? null : (
+        <ChartExportControls
+          model={model}
+          dataModel={dataExportModel}
+          pngReady={rendererReady}
+          rendererRef={exportRef}
+          onExportRequested={onExportRequested}
+          onOpenPointsTable={() => setIsTableOpen(true)}
+        />
+      )}
+      {hideExportControls ? null : (
+        <PointsTableDialog
+          model={model}
+          open={isTableOpen}
+          onClose={() => setIsTableOpen(false)}
+          onPointSelected={onPointSelected}
+        />
+      )}
     </div>
   );
 }

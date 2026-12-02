@@ -43,6 +43,11 @@ impl InteractiveFdmPreviewRuntime {
                     total_steps: 0,
                 })
             }
+            FdmEngine::CpuNativeHpc => {
+                return Err(RunError {
+                    message: "interactive live preview is not supported on fdm_cpu_native_hpc; use batch execution or fdm_cpu_reference".to_string(),
+                });
+            }
             FdmEngine::CudaFdm => {
                 #[cfg(feature = "cuda")]
                 {

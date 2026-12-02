@@ -3,6 +3,7 @@ import type {
   ModelTreeSnapshot,
   ModelTreeStudyStageSnapshot,
 } from "../../explorerTypes";
+import type { ModelTreeResources } from "../explorerNodeContract";
 import { buildActionStageNode } from "./actionStageNode";
 import { buildAddFieldDriveStageNode } from "./addFieldDriveStageNode";
 import { buildChangeDeviceStageNode } from "./changeDeviceStageNode";
@@ -54,7 +55,10 @@ const STUDY_RECOVERY_COMMANDS = [
   "study.discard-paused-state",
 ];
 
-export function buildStudyNodes(study: ModelTreeSnapshot["study"]): ExplorerNode {
+export function buildStudyNodes(
+  study: ModelTreeSnapshot["study"],
+  resources?: ModelTreeResources,
+): ExplorerNode {
   const stages = study?.stages ?? [];
   return {
     id: "model:study",
@@ -71,7 +75,7 @@ export function buildStudyNodes(study: ModelTreeSnapshot["study"]): ExplorerNode
       "workspace.focus-selection",
     ],
     children: [
-      buildStudyStagesNode(stages),
+      buildStudyStagesNode(stages, resources),
       buildStudyExecutionNode(),
       buildStudyRecoveryNode(),
     ],
@@ -80,6 +84,7 @@ export function buildStudyNodes(study: ModelTreeSnapshot["study"]): ExplorerNode
 
 function buildStudyStagesNode(
   stages: readonly ModelTreeStudyStageSnapshot[],
+  resources?: ModelTreeResources,
 ): ExplorerNode {
   return {
     id: STUDY_STAGES_NODE_ID,
@@ -90,7 +95,7 @@ function buildStudyStagesNode(
     icon: "layers",
     status: stages.length > 0 ? "ready" : "stale",
     contextCommands: STUDY_ADD_STAGE_COMMANDS,
-    children: stages.map(buildStudyStageNode),
+    children: stages.map((stage) => buildStudyStageNode(stage, resources)),
   };
 }
 
@@ -120,9 +125,12 @@ function buildStudyRecoveryNode(): ExplorerNode {
   };
 }
 
-function buildStudyStageNode(stage: ModelTreeStudyStageSnapshot): ExplorerNode {
+function buildStudyStageNode(
+  stage: ModelTreeStudyStageSnapshot,
+  resources?: ModelTreeResources,
+): ExplorerNode {
   const normalized = stage.kind.toLowerCase();
-  if (normalized === "relax") return buildRelaxStageNode(stage);
+  if (normalized === "relax") return buildRelaxStageNode(stage, resources);
   if (normalized === "add_field_drive") return buildAddFieldDriveStageNode(stage);
   if (normalized === "antenna_field_solve") {
     return buildStudyStageBaseNode({
@@ -130,18 +138,19 @@ function buildStudyStageNode(stage: ModelTreeStudyStageSnapshot): ExplorerNode {
       icon: "wave",
       kind: "study.stage.antenna_field_solve",
       label: `Antenna Field Solve ${stage.index + 1}`,
+      resources,
       stage,
     });
   }
-  if (normalized === "table_autosave") return buildTableAutosaveStageNode(stage);
-  if (normalized === "autosave") return buildAutosaveStageNode(stage);
-  if (normalized === "fft_response") return buildFftResponseStageNode(stage);
-  if (normalized === "run") return buildRunStageNode(stage);
+  if (normalized === "table_autosave") return buildTableAutosaveStageNode(stage, resources);
+  if (normalized === "autosave") return buildAutosaveStageNode(stage, resources);
+  if (normalized === "fft_response") return buildFftResponseStageNode(stage, resources);
+  if (normalized === "run") return buildRunStageNode(stage, resources);
   if (normalized === "change_device") return buildChangeDeviceStageNode(stage);
-  if (normalized === "hysteresis") return buildHysteresisStageNode(stage);
-  if (normalized === "eigenmodes") return buildEigenmodesStageNode(stage);
+  if (normalized === "hysteresis") return buildHysteresisStageNode(stage, resources);
+  if (normalized === "eigenmodes") return buildEigenmodesStageNode(stage, resources);
   if (normalized === "frequency_response") {
-    return buildFrequencyResponseStageNode(stage);
+    return buildFrequencyResponseStageNode(stage, resources);
   }
   if (normalized === "save_state") return buildSaveStateStageNode(stage);
   return buildActionStageNode(stage);

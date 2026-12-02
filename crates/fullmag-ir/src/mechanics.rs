@@ -42,7 +42,61 @@ pub struct ElasticBodyIR {
     pub elastic_material: String,
 }
 
-/// Magnetostriction coupling law.
+/// Elastic stiffness tensor in the crystal frame (Voigt order `[11, 22, 33, 23, 13, 12]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "symmetry", rename_all = "snake_case")]
+pub enum StiffnessTensorIR {
+    Isotropic {
+        lambda_pa: f64,
+        mu_pa: f64,
+    },
+    Cubic {
+        c11_pa: f64,
+        c12_pa: f64,
+        c44_pa: f64,
+    },
+    Hexagonal {
+        c11_pa: f64,
+        c12_pa: f64,
+        c13_pa: f64,
+        c33_pa: f64,
+        c44_pa: f64,
+    },
+    Trigonal3m {
+        c11_pa: f64,
+        c12_pa: f64,
+        c13_pa: f64,
+        c14_pa: f64,
+        c33_pa: f64,
+        c44_pa: f64,
+    },
+    Tetragonal4mmm {
+        c11_pa: f64,
+        c12_pa: f64,
+        c13_pa: f64,
+        c33_pa: f64,
+        c44_pa: f64,
+        c66_pa: f64,
+    },
+    Orthorhombic {
+        c11_pa: f64,
+        c12_pa: f64,
+        c13_pa: f64,
+        c22_pa: f64,
+        c23_pa: f64,
+        c33_pa: f64,
+        c44_pa: f64,
+        c55_pa: f64,
+        c66_pa: f64,
+    },
+    /// Symmetric 6x6 Voigt matrix in `[11, 22, 33, 23, 13, 12]` order,
+    /// row-major upper triangle `[C11..C16, C22..C26, ..., C66]`.
+    AnisotropicVoigt21 {
+        upper_triangle_pa: [f64; 21],
+    },
+}
+
+/// Magnetostriction coupling law (100% backward compatible with v1 `name` field).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MagnetostrictionLawIR {
@@ -50,14 +104,55 @@ pub enum MagnetostrictionLawIR {
     Cubic { name: String, b1: f64, b2: f64 },
     /// Isotropic magnetostriction: saturation magnetostriction λ_s [1].
     Isotropic { name: String, lambda_s: f64 },
+    /// Hexagonal magnetostriction: canonical 4 independent constants [Pa].
+    Hexagonal {
+        name: String,
+        b1_pa: f64,
+        b2_pa: f64,
+        b3_pa: f64,
+        b4_pa: f64,
+    },
 }
 
 impl MagnetostrictionLawIR {
     pub fn name(&self) -> &str {
         match self {
-            Self::Cubic { name, .. } | Self::Isotropic { name, .. } => name,
+            Self::Cubic { name, .. }
+            | Self::Isotropic { name, .. }
+            | Self::Hexagonal { name, .. } => name,
         }
     }
+}
+
+/// Thermodynamic reference state for magnetocrystalline anisotropy constants.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnisotropyReferenceIR {
+    #[default]
+    StressFree,
+    Clamped,
+}
+
+/// Mutually disjoint mechanical damping models (defaults strictly to `None` / `0.0`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MechanicalDampingIR {
+    #[default]
+    None,
+    MassProportional {
+        eta_m_per_s: f64,
+    },
+    KelvinVoigt {
+        viscosity_voigt_pa_s: [f64; 21],
+    },
+    Rayleigh {
+        alpha_r_per_s: f64,
+        beta_r_s: f64,
+    },
+    Combined {
+        eta_m_per_s: f64,
+        viscosity_voigt_pa_s: [f64; 21],
+    },
 }
 
 /// Mechanical boundary condition.
@@ -68,6 +163,216 @@ pub enum MechanicalBoundaryConditionIR {
     Clamped { surface: String },
     PrescribedDisplacement { surface: String, u: [f64; 3] },
     PrescribedTraction { surface: String, t: [f64; 3] },
+    RollerSymmetry { surface: String },
+    Periodic { pair_id: String },
+    LysmerKuhlemeyer { surface: String },
+    AdeCfsPml {
+        faces: Vec<String>,
+        width_m: f64,
+        target_reflection: f64,
+        f0_hz: f64,
+    },
+}
+
+/// Parsed mechanical boundary face selector (`[x-, x+, y-, y+, z-, z+]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MechanicalFaceSelector {
+    pub faces: [bool; 6],
+    /// `true` when `all`/`outer`/`exterior`/`boundary` was requested (matches curved exterior facets too).
+    pub all_exterior: bool,
+}
+
+/// Strictly parse `<face_spec>` or `<owner>:<face_spec>` for a mechanical BC surface.
+///
+/// Fails closed on empty owner/face components or any unrecognized face selector token.
+pub fn parse_mechanical_surface_spec(
+    raw: &str,
+) -> Result<(Option<&str>, MechanicalFaceSelector), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("unassigned_mechanical_bc_face: surface selector must not be empty".to_string());
+    }
+    let (owner_opt, face_spec) = if let Some((owner, face)) = trimmed.split_once(':') {
+        let owner_t = owner.trim();
+        let face_t = face.trim();
+        if owner_t.is_empty() {
+            return Err(format!(
+                "unassigned_mechanical_bc_owner: surface selector '{raw}' has an empty owner prefix before ':'"
+            ));
+        }
+        if face_t.is_empty() {
+            return Err(format!(
+                "unassigned_mechanical_bc_face: surface selector '{raw}' has an empty face selector after ':'"
+            ));
+        }
+        (Some(owner_t), face_t)
+    } else {
+        (None, trimmed)
+    };
+
+    let mut faces = [false; 6];
+    let mut all_exterior = false;
+    let mut token_count = 0usize;
+    for part in face_spec.split([',', ';', ' ', '\t']) {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        token_count += 1;
+        match tok.to_ascii_lowercase().as_str() {
+            "x-" | "xmin" | "x_min" | "left" | "-x" => faces[0] = true,
+            "x+" | "xmax" | "x_max" | "right" | "+x" => faces[1] = true,
+            "y-" | "ymin" | "y_min" | "front" | "-y" => faces[2] = true,
+            "y+" | "ymax" | "y_max" | "back" | "+y" => faces[3] = true,
+            "z-" | "zmin" | "z_min" | "bottom" | "-z" => faces[4] = true,
+            "z+" | "zmax" | "z_max" | "top" | "+z" => faces[5] = true,
+            "all" | "outer" | "exterior" | "boundary" => {
+                faces = [true; 6];
+                all_exterior = true;
+            }
+            _ => {
+                return Err(format!(
+                    "unassigned_mechanical_bc_face: unrecognized mechanical boundary face token '{tok}' in surface '{raw}'; expected x-/x+/y-/y+/z-/z+ or all/outer/exterior/boundary"
+                ));
+            }
+        }
+    }
+    if token_count == 0 {
+        return Err(format!(
+            "unassigned_mechanical_bc_face: surface selector '{raw}' contains no valid face tokens"
+        ));
+    }
+    Ok((
+        owner_opt,
+        MechanicalFaceSelector {
+            faces,
+            all_exterior,
+        },
+    ))
+}
+
+/// Strictly parse canonical FDM periodic axis `pair_id` into axis index `0 (x)`, `1 (y)`, or `2 (z)`.
+///
+/// Fails closed on unassigned or non-canonical `pair_id` tokens (e.g. `unassigned_pair_38`).
+pub fn parse_canonical_fdm_periodic_axis(pair_id: &str) -> Result<usize, String> {
+    let low = pair_id.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "x" | "x_faces" | "x_pair" | "periodic_x" | "x-x+" | "x+x-" | "x-:x+" | "x+:x-"
+        | "x-,x+" | "x+,x-" | "x-/x+" | "x+/x-" | "xmin_xmax" | "x_min_x_max" => Ok(0),
+        "y" | "y_faces" | "y_pair" | "periodic_y" | "y-y+" | "y+y-" | "y-:y+" | "y+:y-"
+        | "y-,y+" | "y+,y-" | "y-/y+" | "y+/y-" | "ymin_ymax" | "y_min_y_max" => Ok(1),
+        "z" | "z_faces" | "z_pair" | "periodic_z" | "z-z+" | "z+z-" | "z-:z+" | "z+:z-"
+        | "z-,z+" | "z+,z-" | "z-/z+" | "z+/z-" | "zmin_zmax" | "z_min_z_max" => Ok(2),
+        _ => Err(format!(
+            "unassigned_mechanical_periodic_pair: mechanical periodic pair_id '{pair_id}' does not resolve to a canonical FDM axis pair (x/y/z, x_faces/y_faces/z_faces, x_pair/y_pair/z_pair, x-x+/y-y+/z-z+)"
+        )),
+    }
+}
+
+/// Multi-domain elasticity module attached to an FM (`Ω_FM`) or NM (`Ω_NM`) object.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ObjectElasticityModuleIR {
+    pub id: String,
+    pub object_id: String,
+    pub density_kg_m3: f64,
+    pub stiffness: StiffnessTensorIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crystal_rotation_so3: Option<[[f64; 3]; 3]>,
+    #[serde(default)]
+    pub damping: MechanicalDampingIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absorbing_boundary: Option<crate::SpatialAbsorbingLayerIR>,
+    #[serde(default)]
+    pub thermal_bath_enabled: bool,
+}
+
+fn default_include_lattice_rotation() -> bool {
+    true
+}
+
+/// Magnetoelastic coupling module attached exclusively to an FM (`Ω_FM`) object.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ObjectMagnetoelasticModuleIR {
+    pub id: String,
+    pub object_id: String,
+    pub law: MagnetostrictionLawIR,
+    #[serde(default = "default_include_lattice_rotation")]
+    pub include_lattice_rotation: bool,
+    /// Deferred to v2.1; fails closed in planner when `true`.
+    #[serde(default)]
+    pub include_shape_rotation: bool,
+    /// Deferred to v2.1; fails closed in planner when `true`.
+    #[serde(default)]
+    pub include_barnett_gyromagnetic: bool,
+    #[serde(default)]
+    pub anisotropy_reference: AnisotropyReferenceIR,
+}
+
+/// External acoustic / optoacoustic surface or harmonic drive.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AcousticDriveIR {
+    IdtSurfaceTraction {
+        drive_id: String,
+        object_id: String,
+        surface: String,
+        center_m: [f64; 3],
+        direction: [f64; 3],
+        pitch_m: f64,
+        finger_pairs: u32,
+        metallization_ratio: f64,
+        aperture_m: f64,
+        traction_amplitude_pa: [f64; 3],
+        frequency_hz: f64,
+        phase_rad: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope: Option<crate::TimeEnvelopeIR>,
+    },
+    PicosecondLaserStrain {
+        drive_id: String,
+        object_id: String,
+        surface: String,
+        sigma_peak_pa: f64,
+        absorption_depth_m: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spot_radius_m: Option<f64>,
+        t0_s: f64,
+        tau_rise_s: f64,
+        tau_cool_s: f64,
+    },
+    HarmonicSurfaceTraction {
+        drive_id: String,
+        object_id: String,
+        surface: String,
+        traction_phasor_pa: [[f64; 2]; 3],
+    },
+}
+
+impl AcousticDriveIR {
+    pub fn drive_id(&self) -> &str {
+        match self {
+            Self::IdtSurfaceTraction { drive_id, .. }
+            | Self::PicosecondLaserStrain { drive_id, .. }
+            | Self::HarmonicSurfaceTraction { drive_id, .. } => drive_id,
+        }
+    }
+
+    pub fn object_id(&self) -> &str {
+        match self {
+            Self::IdtSurfaceTraction { object_id, .. }
+            | Self::PicosecondLaserStrain { object_id, .. }
+            | Self::HarmonicSurfaceTraction { object_id, .. } => object_id,
+        }
+    }
+}
+
+/// Certified equilibrium mechanical state handoff from quasistatic relaxation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EquilibriumMechanicalStateIR {
+    pub u0_tensor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eps0_tensor_id: Option<String>,
+    pub elastic_residual_norm: f64,
 }
 
 /// External mechanical load.

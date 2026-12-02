@@ -7,6 +7,8 @@ import {
   buildAutomaticPerformanceChartSeries,
   buildAutomaticPerformancePanelModel,
   formatNanoseconds,
+  resolveAutomaticPerformanceStatusTone,
+  serializeAutomaticPerformanceSnapshot,
 } from "./automaticPerformanceModel";
 
 const performanceResource: RunPerformanceResource = {
@@ -163,5 +165,33 @@ describe("automatic performance panel model", () => {
     expect(formatNanoseconds(1_000_000)).toBe("1 ms");
     expect(formatNanoseconds(2_000_000_000)).toBe("2 s");
     expect(formatNanoseconds(null)).toBe("N/A");
+  });
+
+  it("maps resource and run states to semantic status tones", () => {
+    expect(resolveAutomaticPerformanceStatusTone("ready", "running", false)).toBe("live");
+    expect(resolveAutomaticPerformanceStatusTone("ready", "completed", false)).toBe("success");
+    expect(resolveAutomaticPerformanceStatusTone("ready", "paused", false)).toBe("warning");
+    expect(resolveAutomaticPerformanceStatusTone("error", "running", false)).toBe("danger");
+    expect(resolveAutomaticPerformanceStatusTone("ready", "running", true)).toBe("info");
+    expect(resolveAutomaticPerformanceStatusTone("idle", undefined, false)).toBe("neutral");
+  });
+
+  it("serializes automatic performance diagnostics snapshots with identity and notices", () => {
+    const withPoint = {
+      ...performanceResource,
+      gpu_unavailable_reason: "NVML disabled",
+      points: [performanceResource.points[0]!],
+      reason: "Steady state sampling",
+    };
+    const model = buildAutomaticPerformancePanelModel(withPoint);
+    const text = serializeAutomaticPerformanceSnapshot(withPoint, model, "Running");
+
+    expect(model.hasVerifiedSnapshot).toBe(true);
+    expect(text).toContain("Automatic Performance (Running)");
+    expect(text).toContain("Run run-19 · Task task-19 · Step stage-2 · Attempt attempt-7 · Epoch 3");
+    expect(text).toContain("Elapsed: 4 s | Stage rate: 2 steps/s | CPU/core: 175% | GPU/device: 61%");
+    expect(text).toContain("GPU power: 72.5 W");
+    expect(text).toContain("Notice: Steady state sampling");
+    expect(text).toContain("GPU telemetry notice: NVML disabled");
   });
 });

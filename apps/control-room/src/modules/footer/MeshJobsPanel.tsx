@@ -1,10 +1,20 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Check,
+  Circle,
+  CircleCheckBig,
+  Copy,
+  Eye,
+  Layers,
+  LoaderCircle,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { restoreMeshBuildObservation } from "@/kernel/authoring/geometryLifecycleCommandContributions";
-import { Button } from "@/shared/ui/Button";
 import { useKernel } from "@/kernel/KernelContext";
 import {
   useMeshBuildCurrent,
@@ -13,11 +23,23 @@ import {
   useMeshSharedDomainManifestResource,
 } from "@/kernel/resources/geometryLifecycleResources";
 import { useEngineLogResource } from "@/kernel/resources/studyRuntimeResources";
+import { copyTextToClipboard } from "@/shared/browser/copyTextToClipboard";
+import { Button } from "@/shared/ui/Button";
 
-import { buildMeshJobsModel, type MeshJobsModel } from "./meshJobsModel";
+import {
+  buildMeshJobsModel,
+  meshBuildSummaryTone,
+  serializeMeshJobsSummary,
+  type MeshJobsModel,
+  type MeshJobsSummaryTone,
+} from "./meshJobsModel";
 import { MeshBuildLogConsole } from "./MeshBuildLogConsole";
 
-export function MeshJobsPanel() {
+export function MeshJobsPanel({
+  onOpenProblems,
+}: {
+  onOpenProblems?: () => void;
+} = {}) {
   const kernel = useKernel();
   const [viewportConfirmation, setViewportConfirmation] = useState<{
     meshRevision: number | string;
@@ -53,178 +75,413 @@ export function MeshJobsPanel() {
     ? history.data.history.length
     : 0;
 
+  const handleOpenProblems =
+    onOpenProblems ??
+    (() => {
+      kernel.bus.emit("footer:tab-requested", {
+        reason: "mesh-build-error",
+        tab: "problems",
+      });
+    });
+
   return (
     <MeshJobsPanelView
       activeStatus={activeBuild.status}
-      onObserve={activeBuild.data?.provenance?.command_id ? () => {
-        void restoreMeshBuildObservation(createCommandContext("inspector", kernel), activeBuild.data!.provenance!.command_id!);
-      } : undefined}
+      onObserve={
+        activeBuild.data?.provenance?.command_id
+          ? () => {
+              void restoreMeshBuildObservation(
+                createCommandContext("inspector", kernel),
+                activeBuild.data!.provenance!.command_id!,
+              );
+            }
+          : undefined
+      }
+      onOpenProblems={handleOpenProblems}
       historyCount={historyCount}
       model={model}
     />
   );
 }
 
+function StatusToneIcon({ tone }: { tone: MeshJobsSummaryTone }) {
+  switch (tone) {
+    case "danger":
+      return <AlertTriangle size={11} aria-hidden="true" />;
+    case "warning":
+      return <AlertTriangle size={11} aria-hidden="true" />;
+    case "success":
+      return <CircleCheckBig size={11} aria-hidden="true" />;
+    case "accent":
+      return <LoaderCircle size={11} aria-hidden="true" className="fm-mesh-jobs__spin" />;
+    default:
+      return <Circle size={7} strokeWidth={0} fill="currentColor" aria-hidden="true" />;
+  }
+}
+
+function phaseTone(status: string): MeshJobsSummaryTone {
+  const token = status.trim().toLowerCase();
+  if (token === "failed" || token === "error") return "danger";
+  if (token === "running" || token === "active" || token === "in_progress") return "accent";
+  if (token === "completed" || token === "done" || token === "ready") return "success";
+  if (token === "cancelled" || token === "canceled" || token === "skipped") return "warning";
+  return "neutral";
+}
+
 export function MeshJobsPanelView({
   activeStatus,
   onObserve,
+  onOpenProblems,
   historyCount,
   model,
 }: {
   activeStatus: string;
   onObserve?: () => void;
+  onOpenProblems?: () => void;
   historyCount: number;
   model: MeshJobsModel;
 }) {
+  const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<string>("");
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const summaryTone = meshBuildSummaryTone(model, activeStatus);
+  const selectedHistoryRow =
+    model.historyRows.find((row) => row.id === selectedHistoryId) ?? null;
+
+  const handleCopySummary = async () => {
+    try {
+      await copyTextToClipboard(serializeMeshJobsSummary(model, activeStatus));
+      setCopyFeedback("Mesh build summary copied.");
+    } catch {
+      setCopyFeedback("Could not copy mesh build summary.");
+    }
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => setCopyFeedback(""), 2200);
+  };
+
   return (
-    <div className="fm-footer-mesh-jobs">
-      <section className="fm-footer-diagnostics__panel" aria-label="Active mesh build">
-        <div className="fm-footer-diagnostics__heading">
-          <span>Active Build</span>
-          <span className="fm-footer-diagnostics__meta">
-            {activeStatus}
-          </span>
+    <div className="fm-mesh-jobs" data-mesh-status={activeStatus}>
+      <div className="fm-mesh-jobs__grid">
+        <div
+          className="fm-footer-scroll fm-mesh-jobs__overview"
+          tabIndex={0}
+          role="region"
+          aria-label="Mesh build status and history"
+        >
+          <section
+            className="fm-footer-card fm-mesh-jobs__card"
+            data-category="operations"
+            aria-label="Active mesh build"
+          >
+            <header className="fm-footer-card__header">
+              <span className="fm-footer-card__title">
+                <span className="fm-footer-card__dot" aria-hidden="true" />
+                <span>Active Build</span>
+              </span>
+              <span className="fm-footer-badge" data-tone={summaryTone}>
+                <StatusToneIcon tone={summaryTone} />
+                <span>{activeStatus}</span>
+              </span>
+              <div className="fm-mesh-jobs__card-actions">
+                {onObserve ? (
+                  <Button size="sm" type="button" variant="secondary" onClick={onObserve}>
+                    <Eye size={12} aria-hidden="true" />
+                    <span>Observe current build</span>
+                  </Button>
+                ) : null}
+                <Button
+                  size="sm"
+                  type="button"
+                  variant="ghost"
+                  onClick={() => void handleCopySummary()}
+                >
+                  {copyFeedback.includes("copied") ? (
+                    <Check size={12} aria-hidden="true" />
+                  ) : (
+                    <Copy size={12} aria-hidden="true" />
+                  )}
+                  <span>Copy summary</span>
+                </Button>
+              </div>
+            </header>
+
+            <div className="fm-mesh-jobs__active-body">
+              <output className="fm-mesh-jobs__active-title">
+                {model.activeTitle}
+              </output>
+
+              {model.lastBuildError ? (
+                <div className="fm-mesh-jobs__error" role="alert">
+                  <div className="fm-mesh-jobs__error-head">
+                    <AlertTriangle size={13} aria-hidden="true" />
+                    <span className="fm-mesh-jobs__error-label">Last build error</span>
+                    {onOpenProblems ? (
+                      <Button
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                        className="fm-mesh-jobs__error-jump"
+                        onClick={onOpenProblems}
+                      >
+                        <span>View in Problems</span>
+                        <ArrowUpRight size={12} aria-hidden="true" />
+                      </Button>
+                    ) : null}
+                  </div>
+                  <span className="fm-mesh-jobs__error-message">{model.lastBuildError}</span>
+                </div>
+              ) : null}
+
+              <div className="fm-mesh-jobs__facts">
+                <section
+                  className="fm-mesh-jobs__fact-group"
+                  aria-label="Published mesh output"
+                >
+                  <div className="fm-mesh-jobs__fact-heading">
+                    <span>Published Output</span>
+                    <span className="fm-mesh-jobs__fact-meta">resources</span>
+                  </div>
+                  <dl className="fm-mesh-jobs__kv-list">
+                    {model.publishedRows.map((row) => (
+                      <div className="fm-footer-kv-row fm-mesh-jobs__kv" key={row.label}>
+                        <dt className="fm-footer-kv-row__label">{row.label}</dt>
+                        <dd className="fm-footer-kv-row__value" title={row.value}>
+                          {row.value}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </section>
+
+                <section
+                  className="fm-mesh-jobs__fact-group"
+                  aria-label="Latest successful mesh"
+                >
+                  <div className="fm-mesh-jobs__fact-heading">
+                    <span>Latest Success</span>
+                    <span className="fm-mesh-jobs__fact-meta">{historyCount} builds</span>
+                  </div>
+                  <dl className="fm-mesh-jobs__kv-list">
+                    {model.latestRows.map((row) => (
+                      <div className="fm-footer-kv-row fm-mesh-jobs__kv" key={row.label}>
+                        <dt className="fm-footer-kv-row__label">{row.label}</dt>
+                        <dd className="fm-footer-kv-row__value" title={row.value}>
+                          {row.value}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </section>
+
+                <section
+                  className="fm-mesh-jobs__fact-group"
+                  aria-label="Viewport mesh confirmation"
+                >
+                  <div className="fm-mesh-jobs__fact-heading">
+                    <span>Viewport Delivery</span>
+                    <span className="fm-mesh-jobs__fact-meta">diagnostic</span>
+                  </div>
+                  <dl className="fm-mesh-jobs__kv-list">
+                    {model.viewportRows.map((row) => (
+                      <div className="fm-footer-kv-row fm-mesh-jobs__kv" key={row.label}>
+                        <dt className="fm-footer-kv-row__label">{row.label}</dt>
+                        <dd className="fm-footer-kv-row__value" title={row.value}>
+                          {row.value}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </section>
+              </div>
+            </div>
+          </section>
+
+          <section
+            className="fm-footer-card fm-mesh-jobs__card"
+            aria-label="Mesh build pipeline"
+          >
+            <header className="fm-footer-card__header">
+              <span className="fm-footer-card__title">
+                <Layers size={12} aria-hidden="true" />
+                <span>Pipeline</span>
+              </span>
+              <span className="fm-footer-card__meta">
+                {model.phaseRows.length} phases
+              </span>
+            </header>
+            {model.phaseRows.length > 0 ? (
+              <div
+                className="fm-footer-scroll fm-mesh-jobs__table-wrap"
+                tabIndex={0}
+                role="region"
+                aria-label="Mesh build pipeline"
+              >
+                <table aria-label="Mesh build pipeline" className="fm-mesh-jobs__table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Phase</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Progress</th>
+                      <th scope="col">Detail</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {model.phaseRows.map((phase) => {
+                      const tone = phaseTone(phase.status);
+                      return (
+                        <tr className="fm-mesh-jobs__row" key={phase.id}>
+                          <th scope="row">{phase.label}</th>
+                          <td>
+                            <span className="fm-footer-badge" data-tone={tone}>
+                              <StatusToneIcon tone={tone} />
+                              <span>{phase.status}</span>
+                            </span>
+                          </td>
+                          <td>
+                            {phase.progressPercent === null ? (
+                              <span className="fm-mesh-jobs__muted">-</span>
+                            ) : (
+                              <span className="fm-mesh-jobs__progress-cell">
+                                <span className="fm-footer-meter" aria-hidden="true">
+                                  <span
+                                    className="fm-footer-meter__fill"
+                                    data-tone={tone === "neutral" ? "accent" : tone}
+                                    style={{ width: `${Math.min(100, Math.max(0, phase.progressPercent))}%` }}
+                                  />
+                                </span>
+                                <span>{phase.progressPercent}%</span>
+                              </span>
+                            )}
+                          </td>
+                          <td className="fm-mesh-jobs__detail-cell">
+                            {phase.detail || "-"}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="fm-footer-empty-strip" role="status">
+                No active mesh pipeline phases.
+              </div>
+            )}
+          </section>
+
+          <section
+            className="fm-footer-card fm-mesh-jobs__card"
+            aria-label="Mesh build history"
+          >
+            <header className="fm-footer-card__header">
+              <span className="fm-footer-card__title">
+                <span>Build History</span>
+              </span>
+              <span className="fm-footer-card__meta">
+                {historyCount} builds
+              </span>
+            </header>
+            {model.historyRows.length > 0 ? (
+              <>
+                <div
+                  className="fm-footer-scroll fm-mesh-jobs__table-wrap"
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Mesh build history"
+                >
+                  <table aria-label="Mesh build history" className="fm-mesh-jobs__table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Mesh</th>
+                        <th scope="col">Target</th>
+                        <th scope="col">Reason</th>
+                        <th scope="col" className="fm-mesh-jobs__col-num">Nodes</th>
+                        <th scope="col" className="fm-mesh-jobs__col-num">Elements</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {model.historyRows.map((row) => {
+                        const isSelected = selectedHistoryId === row.id;
+                        return (
+                          <tr
+                            className="fm-mesh-jobs__row fm-mesh-jobs__row--selectable"
+                            data-selected={isSelected || undefined}
+                            key={row.id}
+                          >
+                            <td>
+                              <button
+                                type="button"
+                                className="fm-mesh-jobs__row-btn"
+                                aria-pressed={isSelected}
+                                onClick={() =>
+                                  setSelectedHistoryId((current) =>
+                                    current === row.id ? null : row.id,
+                                  )
+                                }
+                              >
+                                {row.mesh}
+                              </button>
+                            </td>
+                            <td>{row.target}</td>
+                            <td>{row.reason}</td>
+                            <td className="fm-mesh-jobs__col-num">{row.nodes}</td>
+                            <td className="fm-mesh-jobs__col-num">{row.elements}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                {selectedHistoryRow ? (
+                  <div className="fm-mesh-jobs__history-detail" role="region" aria-label="Selected mesh build details">
+                    <span><strong>{selectedHistoryRow.mesh}</strong></span>
+                    <span>Target: {selectedHistoryRow.target}</span>
+                    <span>Reason: {selectedHistoryRow.reason}</span>
+                    <span>Nodes: {selectedHistoryRow.nodes}</span>
+                    <span>Elements: {selectedHistoryRow.elements}</span>
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              <div className="fm-footer-empty-strip" role="status">
+                No recorded mesh builds yet.
+              </div>
+            )}
+          </section>
         </div>
-        {onObserve ? <Button size="sm" variant="secondary" onClick={onObserve}>Observe current build</Button> : null}
-        <output className="fm-footer__empty">
-          {model.activeTitle}
-        </output>
-        {model.lastBuildError ? (
-          <div className="fm-footer-mesh-jobs__error" role="alert">
-            <span className="fm-footer-mesh-jobs__error-label">Last build error</span>
-            <span className="fm-footer-mesh-jobs__error-message">{model.lastBuildError}</span>
+
+        <section
+          className="fm-footer-card fm-mesh-jobs__log-card"
+          aria-label="Mesh build log"
+        >
+          <header className="fm-footer-card__header">
+            <span className="fm-footer-card__title">
+              <span>Build Log</span>
+            </span>
+            <span className="fm-footer-card__meta">
+              {model.logRows.length} mesh entries
+            </span>
+          </header>
+          <div className="fm-mesh-jobs__log-body">
+            <MeshBuildLogConsole rows={model.logRows} />
           </div>
-        ) : null}
-      </section>
+        </section>
+      </div>
 
-      <section className="fm-footer-diagnostics__panel" aria-label="Mesh build pipeline">
-        <div className="fm-footer-diagnostics__heading">
-          <span>Pipeline</span>
-          <span className="fm-footer-diagnostics__meta">
-            {model.phaseRows.length} phases
-          </span>
-        </div>
-        <table aria-label="Mesh build pipeline" className="fm-footer-diagnostics__profile-table">
-          <thead>
-            <tr className="fm-footer-diagnostics__profile-row fm-footer-diagnostics__profile-row--header">
-              <th scope="col">Phase</th>
-              <th scope="col">Status</th>
-              <th scope="col">Progress</th>
-              <th scope="col">Detail</th>
-            </tr>
-          </thead>
-          <tbody>
-            {model.phaseRows.map((phase) => (
-              <tr className="fm-footer-diagnostics__profile-row" key={phase.id}>
-                <th scope="row">{phase.label}</th>
-                <td>{phase.status}</td>
-                <td>
-                  {phase.progressPercent === null ? "-" : `${phase.progressPercent}%`}
-                </td>
-                <td>{phase.detail || "-"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
-
-      <section className="fm-footer-diagnostics__panel" aria-label="Published mesh output">
-        <div className="fm-footer-diagnostics__heading">
-          <span>Published Output</span>
-          <span className="fm-footer-diagnostics__meta">
-            resources
-          </span>
-        </div>
-        <table aria-label="Published mesh output" className="fm-footer-diagnostics__profile-table">
-          <tbody>
-            {model.publishedRows.map((row) => (
-              <tr className="fm-footer-diagnostics__profile-row" key={row.label}>
-                <th scope="row">{row.label}</th>
-                <td>{row.value}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
-
-      <section className="fm-footer-diagnostics__panel" aria-label="Latest successful mesh">
-        <div className="fm-footer-diagnostics__heading">
-          <span>Latest Success</span>
-          <span className="fm-footer-diagnostics__meta">
-            {historyCount} builds
-          </span>
-        </div>
-        <table aria-label="Latest successful mesh" className="fm-footer-diagnostics__profile-table">
-          <tbody>
-            {model.latestRows.map((row) => (
-              <tr className="fm-footer-diagnostics__profile-row" key={row.label}>
-                <th scope="row">{row.label}</th>
-                <td>{row.value}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
-
-      <section className="fm-footer-diagnostics__panel" aria-label="Mesh build history">
-        <div className="fm-footer-diagnostics__heading">
-          <span>Build History</span>
-          <span className="fm-footer-diagnostics__meta">
-            {historyCount} builds
-          </span>
-        </div>
-        <table aria-label="Mesh build history" className="fm-footer-diagnostics__profile-table">
-          <thead>
-            <tr className="fm-footer-diagnostics__profile-row fm-footer-diagnostics__profile-row--header">
-              <th scope="col">Mesh</th>
-              <th scope="col">Target</th>
-              <th scope="col">Reason</th>
-              <th scope="col">Nodes</th>
-              <th scope="col">Elements</th>
-            </tr>
-          </thead>
-          <tbody>
-            {model.historyRows.map((row) => (
-              <tr className="fm-footer-diagnostics__profile-row" key={row.id}>
-                <td>{row.mesh}</td>
-                <td>{row.target}</td>
-                <td>{row.reason}</td>
-                <td>{row.nodes}</td>
-                <td>{row.elements}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
-
-      <section className="fm-footer-diagnostics__panel" aria-label="Viewport mesh confirmation">
-        <div className="fm-footer-diagnostics__heading">
-          <span>Viewport Delivery</span>
-          <span className="fm-footer-diagnostics__meta">
-            diagnostic
-          </span>
-        </div>
-        <table className="fm-footer-diagnostics__profile-table">
-          <tbody>
-            {model.viewportRows.map((row) => (
-              <tr className="fm-footer-diagnostics__profile-row" key={row.label}>
-                <th scope="row">{row.label}</th>
-                <td>{row.value}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
-
-      <section className="fm-footer-diagnostics__panel" aria-label="Mesh build log">
-        <div className="fm-footer-diagnostics__heading">
-          <span>Build Log</span>
-          <span className="fm-footer-diagnostics__meta">
-            {model.logRows.length} mesh entries
-          </span>
-        </div>
-        <MeshBuildLogConsole rows={model.logRows} />
-      </section>
+      <span className="fm-footer-live-region" role="status" aria-live="polite">
+        {copyFeedback}
+      </span>
     </div>
   );
 }
