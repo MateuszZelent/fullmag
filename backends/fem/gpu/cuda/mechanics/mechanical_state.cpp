@@ -2729,8 +2729,7 @@ bool configure_gpu_mechanics_from_abi(
             }
         }
         runtime_assemble_f_mel(active_rt, m0.x, m0.y, m0.z, active_rt.d_f_mel, stream);
-        if (!runtime_evaluate_acoustic_drives(active_rt, ctx.state.current_time,
-            active_rt.d_f_ext, stream, error)) {
+        if (!runtime_evaluate_acoustic_drives(active_rt, ctx.state.current_time, stream, error)) {
             destroy_gpu_mechanics_runtime(ctx);
             return false;
         }
