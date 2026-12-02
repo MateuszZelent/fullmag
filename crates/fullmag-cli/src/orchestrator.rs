@@ -6827,6 +6827,36 @@ fn renormalize_magnetization(values: &mut [[f64; 3]]) {
     }
 }
 
+struct AdaptiveRelaxationPass {
+    directory: PathBuf,
+    final_step: Option<fullmag_runner::StepStats>,
+}
+
+fn completed_quasistatic_state(
+    plan: &BackendPlanIR,
+    result: &fullmag_runner::RunResult,
+    directory: &Path,
+    adaptive_pass: Option<&AdaptiveRelaxationPass>,
+    run_id: &str,
+    stage_id: &str,
+) -> Result<Option<fullmag_ir::EquilibriumMechanicalStateIR>> {
+    if result.status != fullmag_runner::RunStatus::Completed ||
+        !result.completion.as_ref().is_some_and(|c| c.status == "completed" && c.converged)
+    {
+        return Ok(None);
+    }
+    // Adaptive stage history uses offset steps. Field files use the native
+    // step of the final remeshed solve in the directory owned by that solve.
+    let (directory, final_step) = match adaptive_pass {
+        Some(pass) => (pass.directory.as_path(), pass.final_step.as_ref()),
+        None => (directory, result.steps.last()),
+    };
+    let Some(last) = final_step else { return Ok(None); };
+    fullmag_runner::mechanical_equilibrium::capture_quasistatic(
+        plan, last, &result.final_magnetization, directory, run_id, stage_id,
+    ).map_err(|error| anyhow!(error.message))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_execute_adaptive_relaxation_followup_passes(
     stage: &mut ResolvedScriptStage,
@@ -6847,12 +6877,12 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
     current_fem_mesh_override: &mut Option<fullmag_ir::MeshIR>,
     current_fem_hmax_override: &mut Option<f64>,
     current_adaptive_runtime_state: &mut Option<serde_json::Value>,
-) -> Result<bool> {
+) -> Result<Option<AdaptiveRelaxationPass>> {
     let Some(settings) = adaptive_mesh_settings(&stage.ir) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !settings.enabled || settings.policy != "auto" || settings.max_passes == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     if let Some(reason) = adaptive_remesh_backend_legality_reason(&execution_plan.backend_plan) {
         return Err(anyhow!(
@@ -6869,17 +6899,17 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
             "warning",
             "Adaptive mesh auto policy is currently implemented only for FEM relaxation stages",
         );
-        return Ok(false);
+        return Ok(None);
     }
     if stage.ir.geometry.entries.len() != 1 {
         live_workspace.push_log(
             "warning",
             "Adaptive mesh auto policy currently requires exactly one geometry entry",
         );
-        return Ok(false);
+        return Ok(None);
     }
     if !matches!(stage_result.status, fullmag_runner::RunStatus::Completed) {
-        return Ok(false);
+        return Ok(None);
     }
     let runtime_engine = fullmag_runner::resolve_runtime_engine(&stage.ir)
         .map_err(|error| anyhow!(error.message))?;
@@ -6891,7 +6921,7 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
                 runtime_engine.engine_label
             ),
         );
-        return Ok(false);
+        return Ok(None);
     }
     let resolved_convergence_metric =
         resolve_adaptive_convergence_metric(&settings.convergence_metric).map_err(|reason| {
@@ -6919,7 +6949,7 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
             .get("stage_start_time_s")
             .and_then(serde_json::Value::as_f64)
             .unwrap_or(0.0));
-    let mut mutated = false;
+    let mut last_pass = None;
     let mut previous_solve_summary: Option<RelaxationSolveSummary> = None;
     let torque_mode = torque_display_mode(&stage.ir);
     let indicator_effective = match settings.indicator.as_str() {
@@ -6934,7 +6964,7 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
                     unsupported
                 ),
             );
-            return Ok(false);
+            return Ok(None);
         }
     };
 
@@ -7232,7 +7262,6 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
         // Commit only after transfer, marker propagation, IR validation and replanning succeed.
         *stage = candidate_stage;
         *execution_plan = candidate_execution_plan;
-        mutated = true;
         *current_mesh_quality = remesh_result.quality.clone();
         *current_fem_mesh_override = Some(new_mesh.clone());
         *current_fem_hmax_override = Some(remesh_hmax);
@@ -7368,7 +7397,7 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
         if let Some(mut heartbeat) = stage_heartbeat.take() {
             heartbeat.finish();
         }
-        let pass_result = pass_result.map_err(|error| anyhow!(error.message))?;
+        let mut pass_result = pass_result.map_err(|error| anyhow!(error.message))?;
 
         let pass_steps = offset_step_stats(&pass_result.steps, local_step_offset, 0.0);
         if let Some(last) = pass_steps.last() {
@@ -7378,6 +7407,11 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
         stage_result.steps.extend(pass_steps);
         stage_result.final_magnetization = pass_result.final_magnetization;
         stage_result.status = pass_result.status;
+        stage_result.completion = pass_result.completion;
+        last_pass = Some(AdaptiveRelaxationPass {
+            directory: pass_output_dir,
+            final_step: pass_result.steps.pop(),
+        });
         *stage_fem_mesh_asset = Some(remeshed_mesh_asset);
 
         eprintln!(
@@ -7389,7 +7423,7 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
         );
     }
 
-    Ok(mutated)
+    Ok(last_pass)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12611,7 +12645,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             }
         };
 
-        let adaptive_followup_ran = maybe_execute_adaptive_relaxation_followup_passes(
+        let final_adaptive_pass = maybe_execute_adaptive_relaxation_followup_passes(
             &mut stage,
             &mut execution_plan,
             &mut stage_result,
@@ -12631,7 +12665,15 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             &mut current_fem_hmax_override,
             &mut current_adaptive_runtime_state,
         )?;
-        if adaptive_followup_ran {
+        if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. }) {
+            // Capture the plan that ran before rebuilding the post-stage mesh summary.
+            // Every new relaxation supersedes the older state even when its evidence is absent.
+            continuation_equilibrium_mechanics = completed_quasistatic_state(
+                &execution_plan.backend_plan, &stage_result, &current_stage_artifact_dir,
+                final_adaptive_pass.as_ref(), &run_id, &current_stage_id,
+            )?;
+        }
+        if final_adaptive_pass.is_some() {
             current_plan_summary = stage
                 .ir
                 .plan_for(args.backend.map(BackendTarget::from))
@@ -12952,21 +12994,6 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         continuation_stage_source = Some(next_continuation_stage_source);
         continuation_fem_mesh_payload = next_continuation_fem_mesh_payload;
         continuation_relax_handoff = next_relax_handoff;
-        if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. }) {
-            // Every relaxation supersedes the older state, including one with no final displacement.
-            continuation_equilibrium_mechanics = None;
-            if !stage_failed && !forced_relax_handoff
-                && stage_result.status == fullmag_runner::RunStatus::Completed
-                && stage_result.completion.as_ref().is_some_and(|c| c.status == "completed" && c.converged)
-            {
-                if let Some(last) = stage_result.steps.last() {
-                    continuation_equilibrium_mechanics = fullmag_runner::mechanical_equilibrium::capture_quasistatic(
-                        &execution_plan.backend_plan, last, &stage_result.final_magnetization,
-                        &current_stage_artifact_dir, &run_id, &current_stage_id,
-                    ).map_err(|error| anyhow!(error.message))?;
-                }
-            }
-        }
         continuation_source = Some(continuation_source_from_backend_plan(
             &execution_plan.backend_plan,
         ));
@@ -19484,6 +19511,57 @@ mod tests {
             problem.problem_meta.runtime_metadata["runtime_selection"]["device"],
             "gpu"
         );
+    }
+
+    #[test]
+    fn adaptive_quasistatic_handoff_uses_last_pass_directory_step_and_completion() {
+        let BackendPlanIR::Fem(mut fem) = tiny_fem_plan() else { unreachable!() };
+        fem.mechanics = Some(serde_json::from_value(serde_json::json!({
+            "mode":"quasistatic_elasticity",
+            "body":{"name":"film","geometry":"film","elastic_material":"YIG"},
+            "elastic_material":{"name":"YIG","c11":3.0,"c12":1.0,"c44":1.0,"density":1.0},
+            "magnetostriction_law":{"kind":"cubic","name":"YIG","b1":1.0,"b2":1.0},
+        })).unwrap());
+        let plan = BackendPlanIR::Fem(fem);
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("adaptive_pass_01");
+        let stats = |step, residual| fullmag_runner::StepStats {
+            step, time: 1.0e-10, elastic_residual_norm: residual, ..Default::default()
+        };
+        let mut pass = super::AdaptiveRelaxationPass {
+            directory: directory.clone(), final_step: Some(stats(3, 5.0e-13)),
+        };
+        let mut result = fullmag_runner::RunResult {
+            status: fullmag_runner::RunStatus::Completed,
+            steps: vec![stats(10, 5.0e-13)],
+            final_magnetization: vec![[0.0,0.0,1.0];4],
+            completion: Some(serde_json::from_value(serde_json::json!({
+                "status":"completed","converged":true,
+            })).unwrap()),
+        };
+        let capture = |result: &fullmag_runner::RunResult, pass: &super::AdaptiveRelaxationPass| {
+            super::completed_quasistatic_state(&plan, result, root.path(), Some(pass), "run", "relax").unwrap()
+        };
+        for (dir, step) in [(root.path(),10), (directory.as_path(),3)] {
+            let fields=dir.join("fields/u");
+            std::fs::create_dir_all(&fields).unwrap();
+            let stamp=serde_json::json!({
+                "observable":"u","step":step,"time":1e-10,"component_count":3,
+                "component_order":"xyz","location":"node","scope":"mech_submesh",
+                "provenance":{"producer_run_id":"run","producer_stage_id":"relax"},
+                "layout":{"explicit_node_indices":[0,1,2,3]},"values":[[0,0,0],[0,0,0],[0,0,0],[0,0,0]],
+            });
+            std::fs::write(fields.join(format!("step_{step:06}.json")),stamp.to_string()).unwrap();
+        }
+        let source = capture(&result, &pass).unwrap();
+        assert_eq!(std::path::Path::new(&source.u0_tensor_id), directory.join("fields/u/step_000003.json"));
+        assert_eq!(source.elastic_residual_norm, 5.0e-13);
+        assert_eq!(source.producer.unwrap().step, 3);
+        result.completion.as_mut().unwrap().converged = false;
+        assert!(capture(&result, &pass).is_none());
+        result.completion.as_mut().unwrap().converged = true;
+        pass.final_step = None;
+        assert!(capture(&result, &pass).is_none());
     }
 
     fn tiny_fem_plan() -> BackendPlanIR {
