@@ -875,6 +875,7 @@ struct CpuHpcWorkspace {
     std::vector<double> cell_sigma_norm;
     std::vector<double> cell_sigma_voigt;
     std::vector<double> cell_h_mel_mech;
+    std::vector<double> magnetic_sample_density;
     std::vector<double> scratch_mpi_magnetic_field;
     std::vector<double> cell_eden_el;
     std::vector<double> cell_eden_mel;

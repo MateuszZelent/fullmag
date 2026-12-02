@@ -2912,6 +2912,7 @@ bool cpu_hpc_workspace_init(
     ws.cell_sigma_norm.assign(3u * ws.n_cells, 0.0);
     ws.cell_sigma_voigt.assign(6u * ws.n_cells, 0.0);
     ws.cell_h_mel_mech.assign(3u * ws.magnetic_sample_count, 0.0);
+    if (!ws.magnetic_offsets.empty()) ws.magnetic_sample_density.assign(ws.magnetic_sample_count, 0.0);
     ws.scratch_mpi_magnetic_field.assign(3u * ws.magnetic_sample_count, 0.0);
     ws.cell_eden_el.assign(ws.n_cells, 0.0);
     ws.cell_eden_mel.assign(ws.n_cells, 0.0);
@@ -4638,8 +4639,10 @@ bool cpu_hpc_eval_h_mel_and_energies(
                 ws.cell_sigma_voigt[6u * c + k] = 0.0;
             }
             const auto q = ws.magnetic_quadrature();
-            for (uint64_t k = q.begin(c); k < q.end(c); ++k)
+            for (uint64_t k = q.begin(c); k < q.end(c); ++k) {
                 for (int j = 0; j < 3; ++j) ws.cell_h_mel_mech[3*k+j] = 0.0;
+                if (!ws.magnetic_sample_density.empty()) ws.magnetic_sample_density[k] = 0.0;
+            }
             ws.cell_mel_rot[3u * c + 0u] = 0.0;
             ws.cell_mel_rot[3u * c + 1u] = 0.0;
             ws.cell_mel_rot[3u * c + 2u] = 0.0;
@@ -4728,7 +4731,8 @@ bool cpu_hpc_eval_h_mel_and_energies(
 
         const double omega[3] = {om_yz, om_xz, om_xy};
         const auto magnetic = evaluate_magnetic_cell(mat, ws.magnetic_quadrature(), c,
-            m_mech, e_v, omega, ws.cell_h_mel_mech.data());
+            m_mech, e_v, omega, ws.cell_h_mel_mech.data(),
+            ws.magnetic_sample_density.empty() ? nullptr : ws.magnetic_sample_density.data());
         const auto &sig_mel = magnetic.stress;
         for (int j = 0; j < 3; ++j) ws.cell_mel_rot[3*c + j] = magnetic.rotation_stress[j];
 
@@ -4887,6 +4891,20 @@ bool cpu_hpc_reconstruct_and_copy_field_f64(
     uint64_t out_len)
 {
     if (out_host == nullptr) return false;
+    if (!ws.magnetic_offsets.empty() && field_id == FULLMAG_FDM_MECH_FIELD_H_MEL) {
+        if (out_len != 3u * ws.magnetic_sample_count) return false;
+        std::copy(ws.cell_h_mel_mech.begin(), ws.cell_h_mel_mech.end(), out_host);
+        return true;
+    }
+    if (field_id == FULLMAG_FDM_MECH_FIELD_EDEN_MEL_SAMPLE) {
+        if (ws.magnetic_offsets.empty() || out_len != ws.magnetic_sample_density.size()) return false;
+        if (ws.mpi_halo && ws.mpi_halo->active() && ws.mpi_halo->world_size() > 1) {
+            return ws.mpi_halo->allgather_owned_cells_f64(ws, 1u, ws.magnetic_sample_density.data(),
+                out_host, ws.magnetic_offsets.data());
+        }
+        std::copy(ws.magnetic_sample_density.begin(), ws.magnetic_sample_density.end(), out_host);
+        return true;
+    }
     const uint64_t nc = ws.n_cells;
     uint32_t comps = 1u;
     if (field_id == FULLMAG_FDM_MECH_FIELD_U || field_id == FULLMAG_FDM_MECH_FIELD_U_DOT ||

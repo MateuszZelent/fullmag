@@ -315,7 +315,7 @@ FULLMAG_MEL_HD inline void magnetic_cell_rotation(
 template <class Material>
 FULLMAG_MEL_HD inline MagneticCellResult evaluate_magnetic_cell(
     const Material &mat, MagneticQuadrature q, uint64_t c, const double *spins,
-    const double strain[6], const double omega[3], double *sample_field)
+    const double strain[6], const double omega[3], double *sample_field, double *sample_density = nullptr)
 {
     MagneticCellResult total{};
     for (uint64_t k = q.begin(c); k < q.end(c); ++k) {
@@ -323,6 +323,7 @@ FULLMAG_MEL_HD inline MagneticCellResult evaluate_magnetic_cell(
         const double ms = sample ? sample->ms : mat.ms;
         double *field = sample_field ? sample_field + 3*k : nullptr;
         if (field) for (int j = 0; j < 3; ++j) field[j] = 0.0;
+        if (sample_density) sample_density[k] = 0.0;
         if (!spins || !mat.is_magnetic || ms <= 0.0) continue;
         const double *m = spins + 3*k;
         const double w = sample ? sample->cell_weight : 1.0;
@@ -333,6 +334,7 @@ FULLMAG_MEL_HD inline MagneticCellResult evaluate_magnetic_cell(
             if (sample) rotational_mel(*sample, m, omega, er, sr, dr);
             else rotational_mel(mat, m, omega, er, sr, dr);
         }
+        if (sample_density) sample_density[k] = es + er;
         total.energy += w * (es + er);
         for (int j = 0; j < 6; ++j) total.stress[j] += w * sig[j];
         for (int j = 0; j < 3; ++j) {

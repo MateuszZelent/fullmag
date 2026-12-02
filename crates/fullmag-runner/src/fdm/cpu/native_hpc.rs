@@ -1648,25 +1648,23 @@ mod native_impl {
         Ok(txt)
     }
 
-    fn pull_ml_scalar_to_layers(
-        mapping: &MultilayerMagneticMapping,
-        scalar_mech: &[f64],
-    ) -> Vec<Vec<f64>> {
-        let mut out: Vec<Vec<f64>> = mapping
-            .layer_cells
-            .iter()
-            .map(|&[nx, ny, nz]| vec![0.0_f64; nx * ny * nz])
-            .collect();
-        for (c, overlaps) in mapping.table.cell_overlaps.iter().enumerate() {
-            let val = scalar_mech.get(c).copied().unwrap_or(0.0);
-            for ov in overlaps {
-                let v_nat = mapping.table.layer_native_volumes[ov.layer];
-                if v_nat > 0.0 {
-                    out[ov.layer][ov.native_idx] += (ov.overlap_vol / v_nat) * val;
-                }
-            }
+    fn pull_magnetic_density_to_layers(
+        handle: &NativeCpuHpcHandle, mapping: &MultilayerMagneticMapping,
+    ) -> Result<Vec<Vec<f64>>, RunError> {
+        let count = mapping.table.cell_overlaps.iter().map(Vec::len).sum();
+        let mut density = vec![0.0; count];
+        if count > 0 {
+            let rc = unsafe { ffi::fullmag_fdm_cpu_hpc_copy_mech_field_f64_v1(handle.raw,
+                ffi::FULLMAG_FDM_MECH_FIELD_EDEN_MEL_SAMPLE, density.as_mut_ptr(), count as u64) };
+            if rc != ffi::FULLMAG_FDM_OK { return Err(RunError {
+                message: format!("native HPC magnetic-sample energy readback failed (rc={rc})"),
+            }); }
         }
-        out
+        let mut out: Vec<_> = mapping.layer_cells.iter().map(|&[nx,ny,nz]| vec![0.; nx*ny*nz]).collect();
+        for (ov, e) in mapping.table.cell_overlaps.iter().flatten().zip(density) {
+            out[ov.layer][ov.native_idx] += ov.overlap_vol / mapping.table.layer_native_volumes[ov.layer] * e;
+        }
+        Ok(out)
     }
 
     fn lin_comb_m(base: &[[f64; 3]], h: f64, terms: &[(&[[f64; 3]], f64)], out: &mut Vec<[f64; 3]>) {
@@ -3484,9 +3482,7 @@ mod native_impl {
                 h_mel_layers.iter().flat_map(|v| v.iter().copied()).collect();
             let needs_eden_mel = names.iter().any(|n| n == "eden_total" || n == "eden_mel");
             let eden_mel_layers: Vec<Vec<f64>> = if needs_eden_mel {
-                let eden_mech =
-                    hnd.copy_mech_field("eden_mel", None, step, time, solver_dt)?;
-                pull_ml_scalar_to_layers(&mapping, &eden_mech.values)
+                pull_magnetic_density_to_layers(hnd, &mapping)?
             } else {
                 ms.iter().map(|v| vec![0.0_f64; v.len()]).collect()
             };

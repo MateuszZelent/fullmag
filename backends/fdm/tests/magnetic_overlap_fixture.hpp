@@ -40,7 +40,10 @@ FULLMAG_TEST_MEL_HD int magnetic_overlap_contract() {
     auto near = [](double a, double b, double tol) {
         return ((a>b)?a-b:b-a) <= tol * (1.0 + ((b>0)?b:-b));
     };
-    const auto value = evaluate(0,field);
+    double density[2]{};
+    const auto value = evaluate_magnetic_cell(mat, quadrature, 0, spins, strain, omega, field, density);
+    // The local values remain distinct although these two objects contribute zero net cell energy.
+    if (!near(density[0],0.05,1e-14) || !near(density[1],-0.05,1e-14)) return 8;
     const auto empty = evaluate(1,nullptr);
     // sigma_xx = f B1 (1/2 - 1/3), sigma_xy = f B2/2.
     if (!near(value.stress[0],0.5,1e-14) || !near(value.stress[5],1.0,1e-14) ||

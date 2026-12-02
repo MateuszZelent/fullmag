@@ -3038,6 +3038,9 @@ void fullmag_fdm_cpu_hpc_backend_destroy_v1(
 #define FULLMAG_FDM_MECH_FIELD_OMEGA_ROT 7u
 #define FULLMAG_FDM_MECH_FIELD_SIGMA_ROT 8u
 #define FULLMAG_FDM_MECH_FIELD_H_MEL 9u
+/* With magnetic extension v2, CPU HPC exposes the unweighted density per
+ * intersection in cell_offsets order. H_MEL uses the same sample order (xyz). */
+#define FULLMAG_FDM_MECH_FIELD_EDEN_MEL_SAMPLE 10u
 
 typedef struct fullmag_fdm_drive_face_entry_v1 {
     uint8_t axis;

@@ -3137,6 +3137,7 @@ pub const FULLMAG_FDM_MECH_FIELD_EDEN_KIN_EL: u32 = 6;
 pub const FULLMAG_FDM_MECH_FIELD_OMEGA_ROT: u32 = 7;
 pub const FULLMAG_FDM_MECH_FIELD_SIGMA_ROT: u32 = 8;
 pub const FULLMAG_FDM_MECH_FIELD_H_MEL: u32 = 9;
+pub const FULLMAG_FDM_MECH_FIELD_EDEN_MEL_SAMPLE: u32 = 10;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
