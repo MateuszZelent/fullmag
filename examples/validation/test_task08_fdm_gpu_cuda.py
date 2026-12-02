@@ -1500,6 +1500,8 @@ def test_weak_rigid_curvature_gpu() -> None:
 
 
 def main() -> int:
+    from test_task07_fdm_cpu_reference import check_coupled_rotated_dmi_scalars
+    check_coupled_rotated_dmi_scalars("gpu", run_problem_direct)
     test_heun_subcycle_magnetic_backaction()
     test_weak_rigid_curvature_gpu()
     test_thermal_kelvin_voigt_gpu_capability()

@@ -405,7 +405,9 @@ with per-cell stabilizer $\theta_c$, Kelvin–Mandel CFL bounds (`cfl_safety`, `
   plus the magnetoelastic density transferred from the mechanical grid. Each
   active DMI or field source contributes once. `eden_el` and `eden_kin_el` are
   separate densities on the mechanical grid. Their integrals also enter the
-  global `E_total` in joules.
+  global `E_total` in joules. With rotated interfacial DMI alone, the signed
+  `E_rotated_dmi` equals the aggregate `E_dmi`. Coupled CPU and CUDA scalar
+  outputs add `E_dmi` once to the other magnetic and mechanical terms.
 - **Requested intent and resolved execution:** Requested `mechanical_scheme` (`auto`, `verlet`,
   `imex_z`, `implicit_hht`) and `mechanical_solver` (`auto`, `direct`, `iterative`) are preserved
   as requested intent while `FdmPlanIR.elastodynamics` and the execution receipt record the

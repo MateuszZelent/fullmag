@@ -1495,6 +1495,10 @@ def test_weak_rigid_curvature_cpu() -> None:
 
 
 def main() -> None:
+    from test_task07_fdm_cpu_reference import check_coupled_rotated_dmi_scalars
+    for layers in (1, 2):
+        check_coupled_rotated_dmi_scalars("cpu", run_problem_direct,
+            {"FULLMAG_FDM_EXECUTION": "fdm_cpu_native_hpc"}, layers=layers)
     test_weak_rigid_curvature_cpu()
     test_thermal_kelvin_voigt_hpc_capability()
     test_group0_c_abi_cpu_hpc_lifecycle()

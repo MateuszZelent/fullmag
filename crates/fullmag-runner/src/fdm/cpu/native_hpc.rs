@@ -2254,6 +2254,7 @@ mod native_impl {
             Ok((obs, h_mel_mag, mech_sum))
         };
 
+        let rotated_only = super::super::elastodynamics_driver::has_rotated_only_dmi(&problem);
         let make_stats = |step: u64,
                           time: f64,
                           dt: f64,
@@ -2264,6 +2265,8 @@ mod native_impl {
                           max_dm_dt: f64|
          -> StepStats {
             let mm = mean_magnetization(&problem, m_cur);
+            let (e_dmi, e_rotated_dmi) =
+                crate::types::split_rotated_only_dmi_energy(rotated_only, obs.dmi_energy_joules);
             StepStats {
                 step,
                 time,
@@ -2275,7 +2278,8 @@ mod native_impl {
                 e_demag: obs.demag_energy_joules,
                 e_ext: obs.external_energy_joules,
                 e_ani: obs.anisotropy_energy_joules,
-                e_dmi: obs.dmi_energy_joules,
+                e_dmi,
+                e_rotated_dmi,
                 e_mel: mech.e_mel,
                 e_el: mech.e_el,
                 e_kin_el: mech.e_kin_el,
@@ -3563,6 +3567,10 @@ mod native_impl {
             dm0 = dm0.max(r);
         }
         let mm0 = mean_ml_m(&layer_ms);
+        // A legal multilayer plan cannot mix rotated and conventional DMI. Layer-scoped
+        // rotated DMI contributes zero from all layers outside that scope.
+        let rotated_only = layer_problems.iter().any(super::super::elastodynamics_driver::has_rotated_only_dmi);
+        let (e_dmi, e_rotated_dmi) = crate::types::split_rotated_only_dmi_energy(rotated_only, e_dmi0);
         let init_stats = StepStats {
             step: 0,
             time: cur_time,
@@ -3573,7 +3581,8 @@ mod native_impl {
             e_ex: e_ex0,
             e_ext: e_ext0,
             e_ani: e_ani0,
-            e_dmi: e_dmi0,
+            e_dmi,
+            e_rotated_dmi,
             e_mel: mech0.e_mel,
             e_el: mech0.e_el,
             e_kin_el: mech0.e_kin_el,
@@ -3994,6 +4003,7 @@ mod native_impl {
                 dm_n = dm_n.max(r);
             }
             let mm = mean_ml_m(&layer_ms);
+            let (e_dmi, e_rotated_dmi) = crate::types::split_rotated_only_dmi_energy(rotated_only, e_dmi);
             let st = StepStats {
                 step: step_count,
                 time: cur_time,
@@ -4005,6 +4015,7 @@ mod native_impl {
                 e_ext,
                 e_ani,
                 e_dmi,
+                e_rotated_dmi,
                 e_mel: mech_n.e_mel,
                 e_el: mech_n.e_el,
                 e_kin_el: mech_n.e_kin_el,

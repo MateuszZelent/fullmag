@@ -1216,6 +1216,53 @@ def test_free_bilayer_rejects_net_quasistatic_traction() -> None:
     assert rc != 0 and "quasistatic_unbalanced_external_load_on_free_component" in diagnostic, diagnostic
 
 
+def check_coupled_rotated_dmi_scalars(device, run_problem, extra_env=None, layers=1):
+    """Four signed x faces per layer. E_dmi includes E_rotated_dmi exactly once."""
+    import csv
+
+    fm.reset()
+    study = fm.study("coupled_rotated_dmi_scalars")
+    study.engine("fdm")
+    study.device(device, precision="double")
+    study.mode("strict")
+    h, d, dt = 2e-9, -1e-3, 1e-15
+    study.cell(h, h, h)
+    for layer in range(layers):
+        box = fm.Box(2*h, 2*h, 2*h).translate((0., 0., layer*2*h))
+        film = study.geometry(box, name=f"film{layer}", object_id=f"film-{layer}")
+        film.Ms, film.Aex, film.alpha = 8e5, 1.3e-11, 0.1
+        film.m = fm.texture.uniform(0., 0., 1.)
+        film.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5000.)
+        film.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0., B2=0.,
+            include_rotation=False, anisotropy_reference="clamped")
+    study.exchange()
+    study.disable_demag()
+    # Scope the rotation to layer 0. A second magnetic layer tests native-layer selection.
+    study.terms.add(fm.RotatedInterfacialDMI(d, object_ids=["film-0"]))
+    study.solver(integrator="rk4", fix_dt=dt)
+    study.stages.add_run(dt, mechanics="elastodynamics", mechanical_scheme="verlet", mechanical_dt=dt)
+    ir = study.to_ir(stage_index=0, include_geometry_assets=False)
+    for magnet in ir["magnets"]:
+        magnet["initial_magnetization"] = {"kind": "sampled_field", "values": [[0.,0.,1.], [1.,0.,0.]] * 4}
+    ir["study"]["sampling"]["outputs"] = [
+        {"kind": "scalar", "name": name, "every_seconds": dt}
+        for name in ("E_total", "E_dmi", "E_rotated_dmi")
+    ]
+    rc, summary, out, message = run_problem(ir, until=dt, **({"extra_env": extra_env} if extra_env else {}))
+    assert rc == 0, message
+    with (out / "scalars.csv").open() as fp:
+        rows = list(csv.DictReader(fp))
+    assert [int(r["step"]) for r in rows] == [0, 1], rows
+    np.testing.assert_allclose(float(rows[0]["E_rotated_dmi"]), 4*d*h*h, rtol=2e-10, atol=1e-33)
+    for row in rows:
+        aggregate, component = float(row["E_dmi"]), float(row["E_rotated_dmi"])
+        np.testing.assert_allclose(component, aggregate, rtol=2e-10, atol=1e-33)
+        np.testing.assert_allclose(float(row["E_total"]), float(row["E_ex"]) + aggregate,
+                                   rtol=2e-10, atol=1e-33)
+    np.testing.assert_allclose(summary["final_total_energy"], float(rows[-1]["E_total"]),
+                               rtol=2e-10, atol=1e-33)
+
+
 def check_weak_rigid_curvature(device, run_problem, extra_env=None):
     """The stationary magnetic spin can still be mechanically unstable to a lattice rotation."""
     for ku, direction, stable in [(0., (0., 0., 1.), True),
@@ -1255,6 +1302,7 @@ def test_weak_rigid_curvature_reference():
 
 
 def main() -> int:
+    check_coupled_rotated_dmi_scalars("cpu", run_problem_direct)
     test_weak_rigid_curvature_reference()
     test_reference_thermal_stress_covariance()
     test_v2_prescribed_field_and_energy()
