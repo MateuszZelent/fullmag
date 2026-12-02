@@ -305,6 +305,21 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                     f"{rel_path} missing structured JSON record field `{key}` (Chapter 06 §4)",
                 )
 
+    def test_g8_requires_each_rank_count_and_finite_measurement(self) -> None:
+        from examples.validation.magnetoelastic_g8_four_lane_parity import _fdm_mpi_error
+
+        good = dict(case="mpi_column_halo_g2", mpi_ranks=2, rel_u_diff=0.0, rel_v_diff=1e-14,
+                    rel_e_el_diff=0.0, rel_e_mel_diff=0.0)
+        self.assertEqual(_fdm_mpi_error(good, 2), 1e-14)
+        for key in ("rel_u_diff", "rel_v_diff", "rel_e_el_diff", "rel_e_mel_diff"):
+            for value in (None, float("nan"), float("inf"), -1.0, True):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    _fdm_mpi_error(dict(good, **{key: value}), 2)
+            with self.assertRaises(ValueError):
+                _fdm_mpi_error({k: v for k, v in good.items() if k != key}, 2)
+        with self.assertRaises(ValueError):
+            _fdm_mpi_error(good, 4)
+
     def test_g8_supports_mpi_batch_import_hook(self) -> None:
         g8_source = (REPO_ROOT / G_SCRIPTS[7][1]).read_text(encoding="utf-8")
         self.assertIn(

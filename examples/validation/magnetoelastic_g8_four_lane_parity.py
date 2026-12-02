@@ -219,6 +219,18 @@ def run_probe(cmd_name: str, case: str, *, mpi_np: int = 1) -> dict[str, Any]:
     return _extract_json(proc.stdout)
 
 
+def _fdm_mpi_error(result: dict[str, Any], ranks: int) -> float:
+    if result.get("case") != "mpi_column_halo_g2" or result.get("mpi_ranks") != ranks:
+        raise ValueError(f"G8 MPI expected mpi_column_halo_g2 on {ranks} ranks")
+    errors = []
+    for key in ("rel_u_diff", "rel_v_diff", "rel_e_el_diff", "rel_e_mel_diff"):
+        value = result.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"G8 MPI invalid or missing {key} on {ranks} ranks")
+        errors.append(value)
+    return max(errors)
+
+
 def _load_zarr_field_last(out_dir: Path, name: str) -> np.ndarray:
     if name == "m":
         mf = out_dir / "m_final.json"
@@ -839,9 +851,8 @@ def _run_part_b_four_lane_and_mpi_parity(work_dir: Path) -> tuple[list[dict[str,
     fdm_mpi_2 = run_probe("fdm-cpu-hpc-probe", "mpi_column_halo_g2", mpi_np=2)
     fdm_mpi_4 = run_probe("fdm-cpu-hpc-probe", "mpi_column_halo_g2", mpi_np=4)
     fdm_mpi_err = max(
-        float(r.get(k, 0.0))
-        for r in (fdm_mpi_1, fdm_mpi_2, fdm_mpi_4)
-        for k in ("rel_u_diff", "rel_v_diff", "rel_e_el_diff", "rel_e_mel_diff")
+        _fdm_mpi_error(result, ranks)
+        for ranks, result in ((1, fdm_mpi_1), (2, fdm_mpi_2), (4, fdm_mpi_4))
     )
     assert fdm_mpi_err < 1.0e-12, f"[G8:MPI_FDM] parity {fdm_mpi_err:.3e} >= 1e-12"
 
