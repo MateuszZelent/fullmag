@@ -2568,6 +2568,10 @@ bool execute_coupled_magnon_polaron_api(
                 rd, is_fm, default_ms, default_ku1, default_ku2, default_ea, default_kc1, mat, error)) {
             return false;
         }
+        if (mat.is_ferromagnet && ctx.anisotropy.cubic_enabled) {
+            mat.set_magnetic_cubic_frame(ctx.anisotropy.cubic_Kc2, ctx.anisotropy.cubic_Kc3,
+                ctx.anisotropy.cubic_axis1, ctx.anisotropy.cubic_axis2);
+        }
         mech_markers.push_back(mat.element_marker);
         if (mat.is_ferromagnet) {
             fm_markers.insert(mat.element_marker);
@@ -2714,6 +2718,14 @@ bool execute_coupled_magnon_polaron_api(
     base_opts.include_damping = include_damping;
     base_opts.periodic_axis_mask = periodic_axis_mask;
     base_opts.nodal_ms = ctx.material_fields.Ms_field;
+    if (ctx.anisotropy.uniaxial_enabled) {
+        base_opts.nodal_ku = {ctx.material_fields.Ku_field, ctx.material_fields.Ku2_field};
+        base_opts.nodal_easy_axis = {ctx.anisotropy.uniaxial_axis_x_field,
+            ctx.anisotropy.uniaxial_axis_y_field, ctx.anisotropy.uniaxial_axis_z_field};
+    }
+    if (ctx.anisotropy.cubic_enabled) {
+        base_opts.nodal_kc = {ctx.material_fields.Kc1_field, ctx.material_fields.Kc2_field, ctx.material_fields.Kc3_field};
+    }
     base_opts.nodal_aex = ctx.exchange.enabled ? ctx.material_fields.A_field : std::vector<double>{};
     base_opts.nodal_alpha = include_damping ? ctx.material_fields.alpha_field : std::vector<double>{};
 
@@ -3280,6 +3292,87 @@ bool probe_fix_round1_audit_checks(std::string &out_json, std::string &error) {
             box, space, {yig}, bcs, m0_soa.data(), u0_zero.data(), p3opts, p3_ok, error)) {
         return false;
     }
+    // Independently differentiate the cubic energy in laboratory coordinates. Magnetic axes
+    // have a 3:4:5 rotation relative to the elastic crystal; use both a general and a symmetry direction.
+    double cubic_derivative_error = 0.0;
+    for (int term = -1; term < 3; ++term) {
+        ElasticRegionMaterial crystal{};
+        crystal.is_ferromagnet = crystal.include_lattice_rotation = true;
+        crystal.crystal_rotation = {{{1,0,0},{0,1,0},{0,0,1}}};
+        crystal.magnetic_cubic_axes = Mat3{{{0.6,-0.8,0},{0.8,0.6,0},{0,0,1}}};
+        crystal.ku2_j_m3 = term == -1 ? 1.0 : 0.0;
+        crystal.kc1_j_m3 = term == 0 ? 1.0 : 0.0;
+        crystal.kc2_j_m3 = term == 1 ? 1.0 : 0.0;
+        crystal.kc3_j_m3 = term == 2 ? 1.0 : 0.0;
+        auto energy = [term](const Vec3 &m) {
+            if (term == -1) return -std::pow(m[2], 4);
+            const double x = 0.6 * m[0] + 0.8 * m[1], y = -0.8 * m[0] + 0.6 * m[1], z = m[2];
+            const double sigma = x*x*y*y + y*y*z*z + z*z*x*x;
+            return term == 0 ? sigma : (term == 1 ? x*x*y*y*z*z : sigma*sigma);
+        };
+        const Vec3 theta{0.11, -0.15, 0.06};
+        for (const Vec3 m : {Vec3{0.36, -0.48, 0.80}, Vec3{0.0, 0.0, 1.0}}) {
+            Vec3 neg_g{};
+            Mat3 hessian{};
+            evaluate_magnetic_anisotropy_field_and_hessian(crystal, m, neg_g, hessian);
+            const auto rot = evaluate_melcher_rotational_coupling(crystal, m, theta);
+            const auto mixed = evaluate_d_sigma_mag_dm(crystal, m, theta);
+            const auto rot_h = evaluate_d2_e_mel_dm2(crystal, m, {}, theta);
+            constexpr double h = 1e-4;
+            for (int i = 0; i < 3; ++i) {
+                Vec3 p = m, n = m;
+                p[i] += h;
+                n[i] -= h;
+                auto rp = evaluate_melcher_rotational_coupling(crystal, p, theta);
+                auto rn = evaluate_melcher_rotational_coupling(crystal, n, theta);
+                cubic_derivative_error = std::max(cubic_derivative_error, std::abs(neg_g[i] + (energy(p)-energy(n))/(2*h)));
+                cubic_derivative_error = std::max(cubic_derivative_error, std::abs(rot.neg_de_rot_dm[i] + (rp.energy_density_j_m3-rn.energy_density_j_m3)/(2*h)));
+                for (int j = 0; j < 3; ++j) {
+                    Vec3 pp=p, pn=p, np=n, nn=n;
+                    pp[j]+=h; pn[j]-=h; np[j]+=h; nn[j]-=h;
+                    const double curvature = (energy(pp)-energy(pn)-energy(np)+energy(nn))/(4*h*h);
+                    cubic_derivative_error = std::max(cubic_derivative_error, std::abs(hessian[i][j]-curvature));
+                    cubic_derivative_error = std::max(cubic_derivative_error, std::abs(rot_h[j][i] + (rp.neg_de_rot_dm[j]-rn.neg_de_rot_dm[j])/(2*h)));
+                    for (int k = 0; k < 3; ++k) {
+                        cubic_derivative_error = std::max(cubic_derivative_error, std::abs(mixed[i][j][k] - (rp.sigma_rot[j][k]-rn.sigma_rot[j][k])/(2*h)));
+                    }
+                }
+            }
+        }
+    }
+    // Uniform m = [111] in a rotated cubic frame. The tangent curvature is the same
+    // along both perpendicular directions, so a constant q integrates the nodal inputs exactly.
+    auto sample = yig;
+    sample.mel_kind = MagnetostrictionKind::None;
+    sample.include_lattice_rotation = false;
+    sample.easy_axis_lab = {1, 0, 0};
+    const double inv_sqrt3 = 1.0 / std::sqrt(3.0);
+    sample.set_magnetic_cubic_frame(0.0, 0.0,
+        {std::sqrt(2.0 / 3.0), 0.0, inv_sqrt3},
+        {-1.0 / std::sqrt(6.0), 1.0 / std::sqrt(2.0), inv_sqrt3});
+    MagnonPolaron3DAssemblyOptions local_opts{};
+    local_opts.aex_uniform_j_m = 0.0;
+    local_opts.h_ext_a_m = {};
+    for (auto &axis : local_opts.nodal_easy_axis) axis.assign(nv, 0.0);
+    local_opts.nodal_easy_axis[2].assign(nv, 1.0);
+    for (uint32_t a = 0; a < nv; ++a) {
+        const double x = box.nodes_xyz[3 * a] / L;
+        local_opts.nodal_ku[1].push_back(4.0 + 2.0 * x);
+        local_opts.nodal_kc[0].push_back(0.5 + x);
+        local_opts.nodal_kc[1].push_back(1.0 + 2.0 * x);
+        local_opts.nodal_kc[2].push_back(4.0 - 2.0 * x);
+    }
+    CoupledMagnonPolaronPencil local_pencil;
+    if (!assemble_coupled_magnon_polaron_3d(box, space, {sample}, bcs, m0_soa.data(),
+            u0_zero.data(), local_opts, local_pencil, error)) return false;
+    const double mean_curvature = 4.0 * 5.0 - (4.0 / 3.0) * 1.0 - (4.0 / 9.0) * 2.0 - (8.0 / 9.0) * 3.0;
+    double assembled_error = 0.0;
+    for (int direction = 0; direction < 2; ++direction) {
+        std::vector<Complex> q(local_pencil.n_q);
+        for (int i = direction; i < local_pencil.n_q; i += 2) q[i] = 1.0;
+        const Complex density = local_pencil.A_qq.quadratic_form(q, q) / (L * L * L);
+        assembled_error = std::max(assembled_error, std::abs(density - mean_curvature));
+    }
     bool seam_roundtrip = true;
     for (double kx : {0.0, 0.5 / L}) {
         auto seam_opts = p3opts;
@@ -3333,6 +3426,8 @@ bool probe_fix_round1_audit_checks(std::string &out_json, std::string &error) {
         << "\"nb3_sphere_mode0_freq_hz\":" << seres.modes[0].frequency_hz << ","
         << "\"nb3_sphere_mode0_res\":" << seres.modes[0].max_block_residual << ","
         << "\"nb3_sphere_unmatched_rejected_fail_closed\":" << (sphere_nomatch_rejected ? "true" : "false") << ","
+        << "\"assembled_nodal_anisotropy_curvature_error_j_m3\":" << assembled_error << ","
+        << "\"cubic_magnetic_and_rotational_derivative_error\":" << cubic_derivative_error << ","
         << "\"periodic_displacement_envelope_roundtrip\":" << (seam_roundtrip ? "true" : "false") << ","
         << "\"nb3_periodic3d_outer_facets\":" << p3_ok.assembled_airbox_outer_facets << ","
         << "\"nb3_periodic3d_gauge_pin_applied\":" << (p3_ok.phi_gauge_pin_applied ? "true" : "false") << ","

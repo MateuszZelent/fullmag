@@ -820,6 +820,38 @@ def _extract_sweep_m_complex(out_dir: Path) -> list[np.ndarray]:
     return out
 
 
+def _check_planned_anisotropy(certified_eq: dict[str, Any]) -> None:
+    inputs = (
+        _build_coupled_relax_ir("cpu"),
+        _build_coupled_eigen_ir(name="nodal_eigen", device="cpu", equilibrium_mechanics=certified_eq),
+        _build_audit_p02_fr_ir(name="nodal_response", device="cpu", include_mechanics=True,
+                               frequencies_hz=[5e9], equilibrium_mechanics=certified_eq),
+    )
+    delta = (0.696e6)**2 / (2 * 76.4e9) - (0.348e6)**2 / (269e9 - 107.7e9)
+    with tempfile.TemporaryDirectory(prefix="fullmag_fem_nodal_plan_") as scratch:
+        path = Path(scratch) / "input.json"
+        for ir in inputs:
+            count = len(ir["geometry_assets"]["fem_mesh_assets"][0]["mesh"]["nodes"])
+            fields = {key: (np.arange(count) + j).tolist() for j, key in enumerate(
+                ("ku_field", "ku2_field", "kc1_field", "kc2_field", "kc3_field"))}
+            ir["materials"][0].update(fields)
+            for reference, shift in (("clamped", 0.0), ("stress_free", delta)):
+                ir["magnetoelastic_modules"][0]["anisotropy_reference"] = reference
+                path.write_text(json.dumps(ir), encoding="utf-8")
+                result = subprocess.run([_find_cli_binary(), "plan-json", "--execution-plan", str(path)],
+                                        capture_output=True, text=True, check=True)
+                material = _extract_json(result.stdout)["backend_plan"]["material"]
+                for key, original in fields.items():
+                    expected = np.asarray(original) + (shift if key == "kc1_field" else 0.0)
+                    np.testing.assert_allclose(material[key], expected, rtol=2e-14, atol=1e-14)
+            # With purely nodal cubic coefficients the default magnetic frame remains intrinsic.
+            ir["elasticity_modules"][0]["crystal_rotation_so3"] = [[0.6, -0.8, 0], [0.8, 0.6, 0], [0, 0, 1]]
+            path.write_text(json.dumps(ir), encoding="utf-8")
+            result = subprocess.run([_find_cli_binary(), "plan-json", "--execution-plan", str(path)],
+                                    capture_output=True, text=True, check=False)
+            assert result.returncode != 0 and "stress_free_crystal_orientation_mismatch" in result.stderr + result.stdout
+
+
 def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     print(
         "[5/6] Testing Audit #1 P0.2 E2E (coupled vs magnetic FrequencyResponse at 4 & 5 GHz "
@@ -846,6 +878,8 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
         "u0_tensor_id": str(eq_u0_path),
         "elastic_residual_norm": 1.0e-12,
     }
+
+    _check_planned_anisotropy(certified_eq)
 
     # 5b. Audit #1 P0.2 E2E on BOTH FEM CPU and FEM GPU:
     #     Purely magnetic control vs coupled magnetoelastic with 0.1 MPa harmonic traction at 4 & 5 GHz
@@ -1058,6 +1092,8 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     fr1 = run_magnon_polaron_probe("fix_round1_audit_checks", mpi_np=1)
     assert fr1["ok"] is True, fr1
     assert fr1["periodic_displacement_envelope_roundtrip"], fr1
+    assert 0.0 <= float(fr1["cubic_magnetic_and_rotational_derivative_error"]) < 2e-6, fr1
+    assert 0.0 <= float(fr1["assembled_nodal_anisotropy_curvature_error_j_m3"]) < 1e-8, fr1
     # C2: corrupting a weak mechanical block by 50% MUST report O(1) eps_u (> 0.1) and FAIL <= 1e-8!
     assert float(fr1["c2_clean_eps_u"]) <= 1.0e-8, fr1
     assert float(fr1["c2_corrupted_weak_block_eps_u"]) > 0.1, (

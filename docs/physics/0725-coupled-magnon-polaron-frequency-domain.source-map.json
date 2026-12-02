@@ -33,6 +33,7 @@
       "id": "eq-mp-coupled-pencil",
       "symbols": ["L_B_mp", "omega_lambda", "K_qu_uq", "nu_herm"],
       "sources": [
+        "source-fem-cubic-crystal-derivatives",
         "source-native-pencil-base",
         "source-fem-mp-pencil-3d",
         "source-fem-mp-waveguide-2p5d",
@@ -83,6 +84,12 @@
     {"id": "nu_herm", "latex": "$\\nu_-^{\\text{Herm}}$", "meaning": "lossless Hermitian Sylvester negative eigenvalue count", "si_unit": "$1$"}
   ],
   "sources": [
+    {
+      "id": "source-fem-cubic-crystal-derivatives",
+      "path": "backends/fem/core/cubic_anisotropy_derivatives.hpp",
+      "symbol": "cubic_crystal_derivatives",
+      "responsibility": "Magnetic-frame gradient, Hessian and contracted third derivative of Kc1 sigma + Kc2 pi + Kc3 sigma squared for the FEM equilibrium and rotational linearization."
+    },
     {
       "id": "source-py-fd-stage",
       "path": "packages/fullmag-py/src/fullmag/world.py",

@@ -1574,22 +1574,16 @@ fn build_resolved_materials(
                                 .is_some_and(|v| v != 0.0)
                                 || mag_mat.cubic_anisotropy_kc2.is_some_and(|v| v != 0.0)
                                 || mag_mat.cubic_anisotropy_kc3.is_some_and(|v| v != 0.0)
+                                || [&mag_mat.kc1_field, &mag_mat.kc2_field, &mag_mat.kc3_field]
+                                    .into_iter().flatten().any(|field| field.iter().any(|&v| v != 0.0))
                                 || mag_mat.cubic_anisotropy_axis1.is_some()
                                 || mag_mat.cubic_anisotropy_axis2.is_some();
                             if has_existing_cubic {
-                                let m1 = normalize3(
+                                let magnetic_axes = cubic_axis_triad([
                                     mag_mat.cubic_anisotropy_axis1.unwrap_or([1.0, 0.0, 0.0]),
-                                );
-                                let raw_m2 =
-                                    mag_mat.cubic_anisotropy_axis2.unwrap_or([0.0, 1.0, 0.0]);
-                                let proj = dot3(raw_m2, m1);
-                                let m2 = normalize3([
-                                    raw_m2[0] - proj * m1[0],
-                                    raw_m2[1] - proj * m1[1],
-                                    raw_m2[2] - proj * m1[2],
+                                    mag_mat.cubic_anisotropy_axis2.unwrap_or([0.0, 1.0, 0.0]),
                                 ]);
-                                let m3 = normalize3(cross3(m1, m2));
-                                if !triads_equivalent_under_cubic_symmetry(el_triad, [m1, m2, m3]) {
+                                if !triads_equivalent_under_cubic_symmetry(el_triad, magnetic_axes) {
                                     errors.push(format!(
                                         "stress_free_crystal_orientation_mismatch_with_magnetic_cubic_axes: object '{}' uses anisotropy_reference='stress_free' with rotated elastic crystal_rotation_so3 that does not align with magnetic cubic_anisotropy_axis1/2; align cubic_anisotropy_axis1/2 to the crystal orientation or use anisotropy_reference='clamped'",
                                         module.object_id

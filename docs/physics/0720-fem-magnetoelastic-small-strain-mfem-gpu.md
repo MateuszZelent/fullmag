@@ -143,6 +143,15 @@ realization requires planar cardinal facets for an exterior selector.
    - **Mixed Taylor–Hood $P_2 / P_1^{\text{cont}}$ (`v2.1`):** scheduled for $\nu_{\text{eff}} \ge 0.499$
      on general tetrahedral meshes using continuous pressure $p_h \in H^1(\Omega_{\text{mech}}, P_1^{\text{cont}}) \cap L^2_0$
      and symmetric indefinite saddle-point solves.
+   - The variational force, field and rotational stiffness use the same local anisotropy law
+     $-K_{u1}s^2-K_{u2}s^4+K_{c1}\sigma+K_{c2}\pi+K_{c3}\sigma^2$, with $s=m\cdot u$,
+     $\sigma=x^2y^2+y^2z^2+z^2x^2$ and $\pi=x^2y^2z^2$ in magnetic crystal coordinates.
+     Spatial coefficients use P1 interpolation and a spatial easy axis is normalized after interpolation.
+     The magnetic crystal axes may differ from the elastic axes under `clamped` reference.
+     Rotational terms of degree six and eight increase directional quadrature order to at least
+     $6p_m+2p_u$ and $8p_m+2p_u$, respectively, with one additional degree for nodal data.
+     For the central-difference curvature bound, a monomial of degree $p$ and coefficient $a$
+     contributes at most $p^2|a|$ to $\|\nabla e\|+\|\nabla^2 e\|$ for $\|m\|\le1$.
 
 The CUDA partial-assembly fine operator applies $c_M M+c_K K$ through libCEED.
 Its sparse contribution $c_D D$ uses the assembled damping matrix from the

@@ -545,17 +545,26 @@ bool FemElasticOperators::has_spatial_anisotropy_fields() const noexcept {
     return (spatial_mag_.ku1_node != nullptr && spatial_mag_.ku1_node_len > 0u) ||
            (spatial_mag_.ku2_node != nullptr && spatial_mag_.ku2_node_len > 0u) ||
            (spatial_mag_.kc1_node != nullptr && spatial_mag_.kc1_node_len > 0u) ||
+           (spatial_mag_.kc2_node != nullptr && spatial_mag_.kc2_node_len > 0u) ||
+           (spatial_mag_.kc3_node != nullptr && spatial_mag_.kc3_node_len > 0u) ||
            (spatial_mag_.ea_x_node != nullptr && spatial_mag_.ea_y_node != nullptr &&
             spatial_mag_.ea_z_node != nullptr && spatial_mag_.ea_node_len > 0u);
 }
 
 bool FemElasticOperators::rotation_active(const ElasticRegionMaterial &mat) const noexcept {
     return mat.include_lattice_rotation && (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0 ||
-        mat.kc1_j_m3 != 0.0 || has_spatial_anisotropy_fields());
+        mat.has_cubic_anisotropy() || has_spatial_anisotropy_fields());
 }
 
 int FemElasticOperators::coupling_quadrature_order(const mfem::FiniteElement &fe,
     const ElasticRegionMaterial &mat) const {
+    if (mat.include_lattice_rotation) {
+        const bool eighth_order = mat.kc3_j_m3 != 0.0 || spatial_mag_.kc3_node_len > 0;
+        const bool sixth_order = mat.kc2_j_m3 != 0.0 || spatial_mag_.kc2_node_len > 0;
+        if (eighth_order || sixth_order) {
+            return (eighth_order ? 8 : 6) + 2 * fe.GetOrder() + int(has_spatial_anisotropy_fields());
+        }
+    }
     const bool fourth_order = mat.include_lattice_rotation && (mat.ku2_j_m3 != 0.0 ||
         mat.kc1_j_m3 != 0.0 || (spatial_mag_.ku2_node && spatial_mag_.ku2_node_len > 0) ||
         (spatial_mag_.kc1_node && spatial_mag_.kc1_node_len > 0));
@@ -611,30 +620,20 @@ ElasticRegionMaterial FemElasticOperators::resolve_local_material_at_qp(
         }
         local.ms_a_m = ms_q;
     }
-    if (spatial_mag_.ku1_node != nullptr && spatial_mag_.ku1_node_len == n_parent) {
-        double ku1_q = 0.0;
+    auto interpolate = [&](const double *field, uint32_t size, double fallback) {
+        if (!field || size != n_parent) return fallback;
+        double value = 0.0;
         for (int a = 0; a < nv; ++a) {
-            const uint32_t pv = mesh_space_->mech_vertex_to_parent[static_cast<size_t>(elem_verts[a])];
-            ku1_q += m_shape(a) * spatial_mag_.ku1_node[pv];
+            const auto parent = mesh_space_->mech_vertex_to_parent[static_cast<size_t>(elem_verts[a])];
+            value += m_shape(a) * field[parent];
         }
-        local.ku1_j_m3 = ku1_q;
-    }
-    if (spatial_mag_.ku2_node != nullptr && spatial_mag_.ku2_node_len == n_parent) {
-        double ku2_q = 0.0;
-        for (int a = 0; a < nv; ++a) {
-            const uint32_t pv = mesh_space_->mech_vertex_to_parent[static_cast<size_t>(elem_verts[a])];
-            ku2_q += m_shape(a) * spatial_mag_.ku2_node[pv];
-        }
-        local.ku2_j_m3 = ku2_q;
-    }
-    if (spatial_mag_.kc1_node != nullptr && spatial_mag_.kc1_node_len == n_parent) {
-        double kc1_q = 0.0;
-        for (int a = 0; a < nv; ++a) {
-            const uint32_t pv = mesh_space_->mech_vertex_to_parent[static_cast<size_t>(elem_verts[a])];
-            kc1_q += m_shape(a) * spatial_mag_.kc1_node[pv];
-        }
-        local.kc1_j_m3 = kc1_q;
-    }
+        return value;
+    };
+    local.ku1_j_m3 = interpolate(spatial_mag_.ku1_node, spatial_mag_.ku1_node_len, local.ku1_j_m3);
+    local.ku2_j_m3 = interpolate(spatial_mag_.ku2_node, spatial_mag_.ku2_node_len, local.ku2_j_m3);
+    local.kc1_j_m3 = interpolate(spatial_mag_.kc1_node, spatial_mag_.kc1_node_len, local.kc1_j_m3);
+    local.kc2_j_m3 = interpolate(spatial_mag_.kc2_node, spatial_mag_.kc2_node_len, local.kc2_j_m3);
+    local.kc3_j_m3 = interpolate(spatial_mag_.kc3_node, spatial_mag_.kc3_node_len, local.kc3_j_m3);
     if (spatial_mag_.ea_x_node != nullptr && spatial_mag_.ea_y_node != nullptr &&
         spatial_mag_.ea_z_node != nullptr && spatial_mag_.ea_node_len == n_parent) {
         Vec3 ea{0.0, 0.0, 0.0};
@@ -838,7 +837,7 @@ bool FemElasticOperators::initialize(
     for (const auto &mat : materials) {
         materials_by_marker_[mat.element_marker] = mat;
         if (mat.is_ferromagnet && mat.include_lattice_rotation &&
-            (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0 || mat.kc1_j_m3 != 0.0)) {
+            (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0 || mat.has_cubic_anisotropy())) {
             has_any_rotation_ = true;
         }
     }
@@ -1128,21 +1127,23 @@ bool FemElasticOperators::central_difference_limit(
             dref.SetSize(fe.GetDof(), 3);
             dphys.SetSize(fe.GetDof(), 3);
             shape.SetSize(vertices.Size());
-            const bool fourth_order = mat->kc1_j_m3 != 0.0 || mat->ku2_j_m3 != 0.0 ||
-                spatial_mag_.kc1_node_len > 0u || spatial_mag_.ku2_node_len > 0u;
-            const auto &rule = mfem::IntRules.Get(geom, magnetoelastic_quadrature_order(geom, 1, fe.GetOrder(), fourth_order));
+            const auto &rule = mfem::IntRules.Get(geom, coupling_quadrature_order(fe, *mat));
             std::vector<double> column_norms(static_cast<size_t>(vdofs.Size()));
             for (int q = 0; q < rule.GetNPoints(); ++q) {
                 const auto &ip = rule.IntPoint(q);
                 tr.SetIntPoint(&ip);
                 mag_fe->CalcShape(ip, shape);
                 const auto local = resolve_local_material_at_qp(e, vertices, shape, *mat);
-                // |d² E(R(t)m)/dt²| <= |grad E| + ||Hess E||, for |m| <= 1.
-                // Include uniform GPU coefficients as well as spatial CPU coefficients.
-                const double curvature =
-                    4.0 * std::max(std::abs(local.ku1_j_m3), std::abs(mat->ku1_j_m3)) +
-                    12.0 * std::max(std::abs(local.ku2_j_m3), std::abs(mat->ku2_j_m3)) +
-                    12.0 * std::max(std::abs(local.kc1_j_m3), std::abs(mat->kc1_j_m3));
+                // Bound the interpolated moment even if a quadrature point lies outside the element.
+                double norm_bound = 0.0;
+                for (int i = 0; i < shape.Size(); ++i) norm_bound += std::abs(shape(i));
+                const double r2 = norm_bound * norm_bound;
+                const double r4 = r2 * r2;
+                // On an axial rotation, a degree-p monomial contributes at most p² |a| r^p.
+                // The cubic K3 basis sigma² contains nine monomials before grouping.
+                const double curvature = 4.0 * std::abs(local.ku1_j_m3) * r2 +
+                    (16.0 * std::abs(local.ku2_j_m3) + 12.0 * std::abs(local.kc1_j_m3)) * r4 +
+                    36.0 * std::abs(local.kc2_j_m3) * r4 * r2 + 576.0 * std::abs(local.kc3_j_m3) * r4 * r4;
                 if (curvature == 0.0) continue;
                 fe.CalcDShape(ip, dref);
                 mfem::Mult(dref, tr.InverseJacobian(), dphys);
@@ -1226,7 +1227,7 @@ bool FemElasticOperators::assemble_rotational_stiffness(
         if (mat == nullptr || !mat->is_ferromagnet || !mat->include_lattice_rotation) {
             continue;
         }
-        if (!spatial_ani && mat->ku1_j_m3 == 0.0 && mat->ku2_j_m3 == 0.0 && mat->kc1_j_m3 == 0.0) {
+        if (!spatial_ani && mat->ku1_j_m3 == 0.0 && mat->ku2_j_m3 == 0.0 && !mat->has_cubic_anisotropy()) {
             continue;
         }
         const mfem::FiniteElement &fe = *u_fespace_->GetFE(e);

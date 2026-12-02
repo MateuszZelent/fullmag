@@ -148,7 +148,7 @@ Mat3 evaluate_d2_e_mel_dm2(
     const Vec3 &theta0);
 
 /// Exact 3x3 symmetric Hessian d^2(e_ani) / dm^2 and -d(e_ani)/dm at m0 [J/m^3]
-/// for uniaxial (Ku1, Ku2) and cubic (Kc1) magnetocrystalline anisotropy.
+/// for uniaxial (Ku1, Ku2) and cubic (Kc1, Kc2, Kc3) magnetocrystalline anisotropy.
 void evaluate_magnetic_anisotropy_field_and_hessian(
     const ElasticRegionMaterial &mat,
     const Vec3 &m0,
@@ -364,6 +364,9 @@ struct MagnonPolaron3DAssemblyOptions {
     std::vector<double> nodal_ms;
     std::vector<double> nodal_aex;
     std::vector<double> nodal_alpha;
+    std::array<std::vector<double>, 2> nodal_ku; // Ku1, Ku2 [J/m³].
+    std::array<std::vector<double>, 3> nodal_easy_axis; // Unit vectors in lab coordinates.
+    std::array<std::vector<double>, 3> nodal_kc; // Optional parent-node Kc1, Kc2, Kc3 in J/m³.
     // Static equilibrium H_demag0 [A/m] (optional, SoA 3*N_nodes)
     std::vector<double> h_demag0_soa;
 };

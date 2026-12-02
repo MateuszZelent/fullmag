@@ -43,6 +43,10 @@ struct SpatialMagneticFieldViews {
     uint32_t ku2_node_len = 0u;
     const double *kc1_node = nullptr;
     uint32_t kc1_node_len = 0u;
+    const double *kc2_node = nullptr;
+    uint32_t kc2_node_len = 0u;
+    const double *kc3_node = nullptr;
+    uint32_t kc3_node_len = 0u;
     const double *ea_x_node = nullptr;
     const double *ea_y_node = nullptr;
     const double *ea_z_node = nullptr;

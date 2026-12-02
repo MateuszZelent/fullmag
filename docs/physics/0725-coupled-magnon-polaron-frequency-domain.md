@@ -61,6 +61,27 @@ $C_{44} = 76.4\,\mathrm{GPa}$, $M_s = 140\,\mathrm{kA/m}$):
   \Delta H_{\text{mel},0}^{[111]} = \frac{B_2^2}{\mu_0 M_s C_{44}} = \mathbf{36.040\,\mathrm{A/m}}.
   $$
 
+For $s=m\cdot u$ along the magnetic easy axis, the uniaxial energy density is
+$e_u=-K_{u1}s^2-K_{u2}s^4$. Its derivatives along $s$ are
+$e'_u=-2K_{u1}s-4K_{u2}s^3$, $e''_u=-2K_{u1}-12K_{u2}s^2$, and
+$e^{\prime\prime\prime}_u=-24K_{u2}s$. The FEM magnetic Hessian and lattice rotation use this same convention.
+
+For the FEM cubic anisotropy, let $x_i = m\cdot c_i$ in the magnetic crystal axes,
+$\sigma=x_1^2x_2^2+x_2^2x_3^2+x_3^2x_1^2$ and $\pi=x_1^2x_2^2x_3^2$.
+The energy density is $e=K_{c1}\sigma+K_{c2}\pi+K_{c3}\sigma^2$ in $\mathrm{J/m^3}$.
+The laboratory Hessian is the rotated sum of $(K_{c1}+2K_{c3}\sigma)\nabla^2\sigma$,
+$K_{c2}\nabla^2\pi$ and $2K_{c3}\nabla\sigma\,\nabla\sigma^T$. The cubic frame is
+independent of the elastic tensor frame. A supplied nodal coefficient is interpolated
+at each integration point. A `stress_free` reference shifts each supplied $K_{c1}$
+value by the owning magnetic body's $\Delta K_{c1}^{ms}$ before interpolation.
+For a nonzero shift the intrinsic cubic axes must agree with the elastic axes up to
+cubic symmetry, including when the intrinsic coefficients are purely nodal.
+The Melcher energy, rotational stiffness and mixed stress
+derivatives use the same local cubic law. The local polynomial has degree eight when
+$K_{c3}$ is present. The symmetric eight-point differentiation stencil used for its
+mixed blocks is exact for this polynomial in exact arithmetic. Spatial quadrature
+is elevated for these terms; nonuniform normalized spin textures require mesh convergence.
+
 ### 2.2 Coupled first-order pencil $L_{\text{mp}}\Psi = \lambda B_{\text{mp}}\Psi$ and exact Schur elimination of $\delta\mathbf{v}$
 
 Using Fullmag's canonical phasor ansatz $\exp(+\mathrm{i}\omega t)$ ($\lambda = \mathrm{i}\omega = -\Gamma + \mathrm{i}\omega_r$,

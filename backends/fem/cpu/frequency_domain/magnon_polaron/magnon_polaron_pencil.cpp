@@ -42,13 +42,6 @@ inline Vec3 mat3_vec(const Mat3 &A, const Vec3 &v) noexcept {
     };
 }
 
-inline Vec3 mat3_t_vec(const Mat3 &A, const Vec3 &v) noexcept {
-    return {
-        A[0][0] * v[0] + A[1][0] * v[1] + A[2][0] * v[2],
-        A[0][1] * v[0] + A[1][1] * v[1] + A[2][1] * v[2],
-        A[0][2] * v[0] + A[1][2] * v[1] + A[2][2] * v[2],
-    };
-}
 
 inline Mat3 unpack_voigt_symmetric(const Vec6 &s) noexcept {
     // Voigt ordering: [0]=xx, [1]=yy, [2]=zz, [3]=yz, [4]=xz, [5]=xy
@@ -466,6 +459,24 @@ bool build_tangent_frames_masked(
     return true;
 }
 
+// Differentiate the local constitutive polynomial exactly with a symmetric stencil.
+// Four nodes suffice through degree four; the highest cubic invariant has degree eight.
+template <class Accumulate>
+void differentiate_material_polynomial(const ElasticRegionMaterial &material, const Vec3 &m,
+                                      int axis, Accumulate accumulate) {
+    const bool high = material.include_lattice_rotation && (material.kc2_j_m3 != 0.0 || material.kc3_j_m3 != 0.0);
+    const std::array<double, 4> weights = high
+        ? std::array<double, 4>{4.0/5.0, -1.0/5.0, 4.0/105.0, -1.0/280.0}
+        : std::array<double, 4>{2.0/3.0, -1.0/12.0, 0.0, 0.0};
+    constexpr double h = 0.25;
+    for (int j = 0; j < (high ? 4 : 2); ++j) {
+        Vec3 plus = m, minus = m;
+        plus[axis] += (j + 1) * h;
+        minus[axis] -= (j + 1) * h;
+        accumulate(plus, minus, weights[j]/h);
+    }
+}
+
 } // namespace
 
 bool build_tangent_frames(
@@ -504,27 +515,13 @@ std::array<Mat3, 3> evaluate_d_sigma_mag_dm(
         return s;
     };
 
-    // Total magnetic stress is an exact polynomial of degree <= 4 in m (no internal normalization).
-    // 4-point central difference with h = 0.25 has truncation error O(h^4 f^(5)) == 0 identically!
-    constexpr double h = 0.25;
     for (int r = 0; r < 3; ++r) {
-        Vec3 mp1 = m0, mm1 = m0, mp2 = m0, mm2 = m0;
-        mp1[static_cast<size_t>(r)] += h;
-        mm1[static_cast<size_t>(r)] -= h;
-        mp2[static_cast<size_t>(r)] += 2.0 * h;
-        mm2[static_cast<size_t>(r)] -= 2.0 * h;
-
-        const Mat3 sp1 = eval_total_sigma(mp1);
-        const Mat3 sm1 = eval_total_sigma(mm1);
-        const Mat3 sp2 = eval_total_sigma(mp2);
-        const Mat3 sm2 = eval_total_sigma(mm2);
-
-        for (int a = 0; a < 3; ++a) {
-            for (int b = 0; b < 3; ++b) {
-                out[static_cast<size_t>(r)][a][b] =
-                    (8.0 * (sp1[a][b] - sm1[a][b]) - (sp2[a][b] - sm2[a][b])) / (12.0 * h);
+        differentiate_material_polynomial(mat, m0, r, [&](const Vec3 &p, const Vec3 &n, double weight) {
+            const Mat3 plus = eval_total_sigma(p), minus = eval_total_sigma(n);
+            for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+                out[r][i][j] += weight * (plus[i][j] - minus[i][j]);
             }
-        }
+        });
     }
     return out;
 }
@@ -559,24 +556,11 @@ Mat3 evaluate_d2_e_mel_dm2(
         return grad;
     };
 
-    // grad_e_mel(m) is an exact polynomial of degree <= 3 in m.
-    constexpr double h = 0.25;
-    for (int col = 0; col < 3; ++col) {
-        Vec3 mp1 = m0, mm1 = m0, mp2 = m0, mm2 = m0;
-        mp1[static_cast<size_t>(col)] += h;
-        mm1[static_cast<size_t>(col)] -= h;
-        mp2[static_cast<size_t>(col)] += 2.0 * h;
-        mm2[static_cast<size_t>(col)] -= 2.0 * h;
-
-        const Vec3 gp1 = eval_grad_e_mel(mp1);
-        const Vec3 gm1 = eval_grad_e_mel(mm1);
-        const Vec3 gp2 = eval_grad_e_mel(mp2);
-        const Vec3 gm2 = eval_grad_e_mel(mm2);
-
-        for (int row = 0; row < 3; ++row) {
-            hess[row][col] =
-                (8.0 * (gp1[row] - gm1[row]) - (gp2[row] - gm2[row])) / (12.0 * h);
-        }
+    for (int c = 0; c < 3; ++c) {
+        differentiate_material_polynomial(mat, m0, c, [&](const Vec3 &p, const Vec3 &n, double weight) {
+            const Vec3 plus = eval_grad_e_mel(p), minus = eval_grad_e_mel(n);
+            for (int r = 0; r < 3; ++r) hess[r][c] += weight * (plus[r] - minus[r]);
+        });
     }
     for (int a = 0; a < 3; ++a) {
         for (int b = a + 1; b < 3; ++b) {
@@ -593,67 +577,8 @@ void evaluate_magnetic_anisotropy_field_and_hessian(
     Vec3 &out_neg_de_ani_dm,
     Mat3 &out_hess_ani)
 {
-    out_neg_de_ani_dm = {0.0, 0.0, 0.0};
-    out_hess_ani = {};
-
-    // Uniaxial anisotropy: e_u = Ku1 * (1 - s^2) + Ku2 * (1 - s^2)^2, s = m . e_u
-    if (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0) {
-        const Vec3 &eu = mat.easy_axis_lab;
-        const double s = dot3(m0, eu);
-        const double de_ds = -2.0 * mat.ku1_j_m3 * s - 4.0 * mat.ku2_j_m3 * s * (1.0 - s * s);
-        const double d2e_ds2 = -2.0 * mat.ku1_j_m3 - 4.0 * mat.ku2_j_m3 * (1.0 - 3.0 * s * s);
-        for (int i = 0; i < 3; ++i) {
-            out_neg_de_ani_dm[i] -= de_ds * eu[i];
-            for (int j = 0; j < 3; ++j) {
-                out_hess_ani[i][j] += d2e_ds2 * eu[i] * eu[j];
-            }
-        }
-    }
-
-    // Cubic anisotropy: e_c = Kc1 * (mx^2 my^2 + my^2 mz^2 + mz^2 mx^2), mc = R^T * m
-    if (mat.kc1_j_m3 != 0.0) {
-        const Vec3 mc = mat3_t_vec(mat.crystal_rotation, m0);
-        const double x2 = mc[0] * mc[0];
-        const double y2 = mc[1] * mc[1];
-        const double z2 = mc[2] * mc[2];
-        const Vec3 gc{
-            2.0 * mat.kc1_j_m3 * mc[0] * (y2 + z2),
-            2.0 * mat.kc1_j_m3 * mc[1] * (z2 + x2),
-            2.0 * mat.kc1_j_m3 * mc[2] * (x2 + y2),
-        };
-        Mat3 hc{};
-        hc[0][0] = 2.0 * mat.kc1_j_m3 * (y2 + z2);
-        hc[1][1] = 2.0 * mat.kc1_j_m3 * (z2 + x2);
-        hc[2][2] = 2.0 * mat.kc1_j_m3 * (x2 + y2);
-        hc[0][1] = hc[1][0] = 4.0 * mat.kc1_j_m3 * mc[0] * mc[1];
-        hc[1][2] = hc[2][1] = 4.0 * mat.kc1_j_m3 * mc[1] * mc[2];
-        hc[0][2] = hc[2][0] = 4.0 * mat.kc1_j_m3 * mc[0] * mc[2];
-
-        const Vec3 gl = mat3_vec(mat.crystal_rotation, gc);
-        for (int i = 0; i < 3; ++i) {
-            out_neg_de_ani_dm[i] -= gl[i];
-        }
-        // H_lab = R * H_c * R^T
-        Mat3 tmp{};
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                double s = 0.0;
-                for (int k = 0; k < 3; ++k) {
-                    s += mat.crystal_rotation[i][k] * hc[k][j];
-                }
-                tmp[i][j] = s;
-            }
-        }
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                double s = 0.0;
-                for (int k = 0; k < 3; ++k) {
-                    s += tmp[i][k] * mat.crystal_rotation[j][k];
-                }
-                out_hess_ani[i][j] += s;
-            }
-        }
-    }
+    evaluate_anisotropy_derivatives(mat, m0, out_neg_de_ani_dm, out_hess_ani);
+    for (double &component : out_neg_de_ani_dm) component = -component;
 }
 
 // ============================================================================
@@ -1339,6 +1264,17 @@ bool assemble_coupled_magnon_polaron_3d(
     const uint32_t n_parent_nodes = static_cast<uint32_t>(parent_mesh.GetNV());
     const uint32_t n_mech_nodes = static_cast<uint32_t>(submesh.GetNV());
     const int n_mech_vdofs = 3 * static_cast<int>(n_mech_nodes);
+    auto valid_anisotropy_fields = [&](const auto &fields) {
+        return std::all_of(fields.begin(), fields.end(), [&](const auto &field) {
+            return field.empty() || field.size() == n_parent_nodes;
+        });
+    };
+    const auto &axes = opts.nodal_easy_axis;
+    if (!valid_anisotropy_fields(opts.nodal_kc) || !valid_anisotropy_fields(opts.nodal_ku) ||
+        !valid_anisotropy_fields(axes) || axes[0].size() != axes[1].size() || axes[0].size() != axes[2].size()) {
+        error = "coupled FEM anisotropy fields must contain one value per parent vertex and all three axis components";
+        return false;
+    }
 
     // Map materials by element attribute marker
     std::unordered_map<uint32_t, const ElasticRegionMaterial *> mat_by_marker;
@@ -1614,7 +1550,7 @@ bool assemble_coupled_magnon_polaron_3d(
                     std::to_string(marker);
             return false;
         }
-        const ElasticRegionMaterial &mat = *it_mat->second;
+        ElasticRegionMaterial mat = *it_mat->second;
 
         mfem::ElementTransformation *tr = sub_scalar_fespace.GetElementTransformation(e);
         const mfem::FiniteElement *fe = sub_scalar_fespace.GetFE(e);
@@ -1622,7 +1558,9 @@ bool assemble_coupled_magnon_polaron_3d(
         sub_scalar_fespace.GetElementDofs(e, edofs);
         const int nd = edofs.Size();
 
-        const int q_order = std::max(2 * fe->GetOrder() + 2, 3);
+        const int degree = mat.kc3_j_m3 != 0.0 || !opts.nodal_kc[2].empty() ? 8 :
+                           mat.kc2_j_m3 != 0.0 || !opts.nodal_kc[1].empty() ? 6 : 0;
+        const int q_order = degree == 0 ? 2 * fe->GetOrder() + 2 : (degree + 2) * fe->GetOrder() + 1;
         const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), q_order);
 
         mfem::Vector shape(nd);
@@ -1649,7 +1587,7 @@ bool assemble_coupled_magnon_polaron_3d(
             const mfem::IntegrationPoint &ip = ir.IntPoint(q);
             tr->SetIntPoint(&ip);
             const double w = ip.weight * tr->Weight();
-            if (w <= 0.0) continue;
+            if (w == 0.0) continue;
 
             fe->CalcShape(ip, shape);
             fe->CalcDShape(ip, dshape_ref);
@@ -1712,6 +1650,24 @@ bool assemble_coupled_magnon_polaron_3d(
             }
             m0_qp = normalize3(m0_qp);
 
+            if (mat.is_ferromagnet) {
+                auto interpolate = [&](const std::vector<double> &field, double fallback) {
+                    if (field.empty()) return fallback;
+                    double value = 0.0;
+                    for (int a = 0; a < nd; ++a) value += shape(a) * field[parent_verts[a]];
+                    return value;
+                };
+                mat.ku1_j_m3 = interpolate(opts.nodal_ku[0], mat.ku1_j_m3);
+                mat.ku2_j_m3 = interpolate(opts.nodal_ku[1], mat.ku2_j_m3);
+                mat.kc1_j_m3 = interpolate(opts.nodal_kc[0], mat.kc1_j_m3);
+                mat.kc2_j_m3 = interpolate(opts.nodal_kc[1], mat.kc2_j_m3);
+                mat.kc3_j_m3 = interpolate(opts.nodal_kc[2], mat.kc3_j_m3);
+                if (!axes[0].empty()) {
+                    Vec3 axis{interpolate(axes[0], 0.0), interpolate(axes[1], 0.0), interpolate(axes[2], 0.0)};
+                    mat.easy_axis_lab = norm3(axis) > 1e-12 ? normalize3(axis) : it_mat->second->easy_axis_lab;
+                }
+            }
+
             // Engineering Voigt static strain eps0_voigt & axial rotation theta0 = 0.5 * curl(u0)
             const Vec6 eps0_voigt{
                 grad_u0[0][0],
@@ -1747,7 +1703,7 @@ bool assemble_coupled_magnon_polaron_3d(
             // Rotational stiffness K_rot_theta(m0) if lattice rotation active on FM element
             MelcherRotationalPointEval rot_eval{};
             bool has_krot = mat.is_ferromagnet && mat.include_lattice_rotation &&
-                            (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0 || mat.kc1_j_m3 != 0.0);
+                            (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0 || mat.has_cubic_anisotropy());
             if (has_krot) {
                 rot_eval = evaluate_melcher_rotational_coupling(mat, m0_qp, theta0);
             }
@@ -2484,7 +2440,9 @@ bool assemble_waveguide_2p5d_template(
         fes2d.GetElementDofs(e, edofs);
         const int nd = edofs.Size();
 
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder() + 2);
+        const int degree = mat.kc3_j_m3 != 0.0 ? 8 : mat.kc2_j_m3 != 0.0 ? 6 : 0;
+        const int q_order = degree == 0 ? 2 * fe->GetOrder() + 2 : (degree + 2) * fe->GetOrder();
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), q_order);
         mfem::Vector shape(nd);
         mfem::DenseMatrix dshape_ref(nd, 2);
         mfem::DenseMatrix dshape_phys(nd, 2);
@@ -2493,7 +2451,7 @@ bool assemble_waveguide_2p5d_template(
             const mfem::IntegrationPoint &ip = ir.IntPoint(q);
             tr->SetIntPoint(&ip);
             const double w = ip.weight * tr->Weight();
-            if (w <= 0.0) continue;
+            if (w == 0.0) continue;
 
             fe->CalcShape(ip, shape);
             fe->CalcDShape(ip, dshape_ref);
@@ -2575,7 +2533,7 @@ bool assemble_waveguide_2p5d_template(
             };
 
             const bool has_krot = mat.is_ferromagnet && mat.include_lattice_rotation &&
-                                  (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0 || mat.kc1_j_m3 != 0.0);
+                                  (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0 || mat.has_cubic_anisotropy());
             const MelcherRotationalPointEval rot_eval =
                 has_krot ? evaluate_melcher_rotational_coupling(mat, m0_qp, theta0)
                          : MelcherRotationalPointEval{};

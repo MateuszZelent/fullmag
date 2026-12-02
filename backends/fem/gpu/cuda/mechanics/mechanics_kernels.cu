@@ -15,6 +15,7 @@
  *   - GPU cubic Hermite stage interpolation & submesh vertex field reconstruction
  */
 
+#include "core/cubic_anisotropy_derivatives.hpp"
 #include "gpu/cuda/mechanics/cudss_elastic_solver.hpp"
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
 
@@ -192,8 +193,8 @@ __device__ __forceinline__ void dev_eval_anisotropy_derivs(
 
     if (ani.ku1 != 0.0 || ani.ku2 != 0.0) {
         const double s = dev_dot3(m_lab, ani.axis);
-        const double de_ds = -2.0 * ani.ku1 * s - 4.0 * ani.ku2 * s * (1.0 - s * s);
-        const double d2e_ds2 = -2.0 * ani.ku1 - 4.0 * ani.ku2 * (1.0 - 3.0 * s * s);
+        const double de_ds = -2.0 * ani.ku1 * s - 4.0 * ani.ku2 * s * s * s;
+        const double d2e_ds2 = -2.0 * ani.ku1 - 12.0 * ani.ku2 * s * s;
         for (int i = 0; i < 3; ++i) {
             g[i] += de_ds * ani.axis[i];
             for (int j = 0; j < 3; ++j) {
@@ -201,36 +202,20 @@ __device__ __forceinline__ void dev_eval_anisotropy_derivs(
             }
         }
     }
-    if (ani.kc1 != 0.0) {
-        double mc[3];
-        dev_mat3_t_vec(mat.R_cryst_to_lab, m_lab, mc);
-        const double x2 = mc[0] * mc[0], y2 = mc[1] * mc[1], z2 = mc[2] * mc[2];
-        const double gc[3] = {
-            2.0 * ani.kc1 * mc[0] * (y2 + z2),
-            2.0 * ani.kc1 * mc[1] * (z2 + x2),
-            2.0 * ani.kc1 * mc[2] * (x2 + y2),
-        };
-        double hc[3][3] = {
-            {2.0 * ani.kc1 * (y2 + z2), 4.0 * ani.kc1 * mc[0] * mc[1], 4.0 * ani.kc1 * mc[0] * mc[2]},
-            {4.0 * ani.kc1 * mc[0] * mc[1], 2.0 * ani.kc1 * (z2 + x2), 4.0 * ani.kc1 * mc[1] * mc[2]},
-            {4.0 * ani.kc1 * mc[0] * mc[2], 4.0 * ani.kc1 * mc[1] * mc[2], 2.0 * ani.kc1 * (x2 + y2)},
-        };
-        double gl[3];
-        dev_mat3_vec(mat.R_cryst_to_lab, gc, gl);
-        for (int i = 0; i < 3; ++i) g[i] += gl[i];
-        double tmp[3][3];
+    if (ani.kc1 != 0.0 || ani.kc2 != 0.0 || ani.kc3 != 0.0) {
+        const double *axes = mat.R_cubic_to_lab;
+        double mc[3], gl[3];
+        dev_mat3_t_vec(axes, m_lab, mc);
+        const auto cubic = cubic_crystal_derivatives(mc, ani.kc1, ani.kc2, ani.kc3);
+        dev_mat3_vec(axes, cubic.gradient, gl);
         for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                tmp[i][j] = mat.R_cryst_to_lab[i * 3 + 0] * hc[0][j] +
-                            mat.R_cryst_to_lab[i * 3 + 1] * hc[1][j] +
-                            mat.R_cryst_to_lab[i * 3 + 2] * hc[2][j];
-            }
-        }
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                H[i][j] += tmp[i][0] * mat.R_cryst_to_lab[j * 3 + 0] +
-                           tmp[i][1] * mat.R_cryst_to_lab[j * 3 + 1] +
-                           tmp[i][2] * mat.R_cryst_to_lab[j * 3 + 2];
+            g[i] += gl[i];
+            for (int a = 0; a < 3; ++a) {
+                for (int j = 0; j < 3; ++j) {
+                    for (int b = 0; b < 3; ++b) {
+                        H[i][j] += axes[3 * i + a] * cubic.hessian[a][b] * axes[3 * j + b];
+                    }
+                }
             }
         }
     }
@@ -251,7 +236,8 @@ __device__ __forceinline__ void dev_eval_melcher_rot(
     out_neg_de_dm[0] = out_neg_de_dm[1] = out_neg_de_dm[2] = 0.0;
     for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) out_krot_theta[i][j] = 0.0;
 
-    if (mat.include_rotation == 0u || (ani.ku1 == 0.0 && ani.ku2 == 0.0 && ani.kc1 == 0.0)) {
+    if (mat.include_rotation == 0u || (ani.ku1 == 0.0 && ani.ku2 == 0.0 &&
+        ani.kc1 == 0.0 && ani.kc2 == 0.0 && ani.kc3 == 0.0)) {
         return;
     }
     double g[3], H[3][3];
@@ -310,20 +296,15 @@ __device__ __forceinline__ void dev_eval_melcher_rot(
     if (ani.ku2 != 0.0) {
         const double s = dev_dot3(m_lab, ani.axis);
         const double ve = dev_dot3(d1m, ani.axis);
-        const double c = 12.0 * ani.ku2 * s * ve * ve;
+        const double c = -12.0 * ani.ku2 * s * ve * ve;
         for (int p = 0; p < 3; ++p) d3[p] += c * ani.axis[p];
     }
-    if (ani.kc1 != 0.0) {
-        double mc[3], vc[3];
-        dev_mat3_t_vec(mat.R_cryst_to_lab, m_lab, mc);
-        dev_mat3_t_vec(mat.R_cryst_to_lab, d1m, vc);
-        const double gc3[3] = {
-            2.0 * ani.kc1 * (mc[0] * (vc[1] * vc[1] + vc[2] * vc[2]) + 2.0 * vc[0] * (vc[1] * mc[1] + vc[2] * mc[2])),
-            2.0 * ani.kc1 * (mc[1] * (vc[2] * vc[2] + vc[0] * vc[0]) + 2.0 * vc[1] * (vc[2] * mc[2] + vc[0] * mc[0])),
-            2.0 * ani.kc1 * (mc[2] * (vc[0] * vc[0] + vc[1] * vc[1]) + 2.0 * vc[2] * (vc[0] * mc[0] + vc[1] * mc[1])),
-        };
-        double gl3[3];
-        dev_mat3_vec(mat.R_cryst_to_lab, gc3, gl3);
+    if (ani.kc1 != 0.0 || ani.kc2 != 0.0 || ani.kc3 != 0.0) {
+        double mc[3], vc[3], gl3[3];
+        dev_mat3_t_vec(mat.R_cubic_to_lab, m_lab, mc);
+        dev_mat3_t_vec(mat.R_cubic_to_lab, d1m, vc);
+        const auto cubic = cubic_crystal_derivatives(mc, ani.kc1, ani.kc2, ani.kc3, vc);
+        dev_mat3_vec(mat.R_cubic_to_lab, cubic.half_third_vv, gl3);
         for (int p = 0; p < 3; ++p) d3[p] += gl3[p];
     }
     for (int p = 0; p < 3; ++p) {
@@ -637,7 +618,7 @@ __device__ __forceinline__ DeviceMelAnisotropy quadrature_anisotropy(
     const MelQuadratureView &grid, int q, const DeviceMelMaterial &mat)
 {
     if (grid.d_q_anisotropy) return grid.d_q_anisotropy[q];
-    return {mat.ku1, mat.ku2, mat.kc1, {mat.easy_axis[0], mat.easy_axis[1], mat.easy_axis[2]}};
+    return {mat.ku1, mat.ku2, mat.kc1, mat.kc2, mat.kc3, {mat.easy_axis[0], mat.easy_axis[1], mat.easy_axis[2]}};
 }
 
 __device__ __forceinline__ void interpolate_m(const MelQuadratureView &grid, int e, int q,

@@ -118,10 +118,13 @@ DeviceMelMaterial pack_device_mel_material(const ElasticRegionMaterial &m)
     out.ku1 = m.ku1_j_m3;
     out.ku2 = m.ku2_j_m3;
     out.kc1 = m.kc1_j_m3;
+    out.kc2 = m.kc2_j_m3;
+    out.kc3 = m.kc3_j_m3;
     for (int i = 0; i < 3; ++i) out.easy_axis[i] = m.easy_axis_lab[i];
     for (int i = 0; i < 3; ++i) {
         for (int j = 0; j < 3; ++j) {
             out.R_cryst_to_lab[i * 3 + j] = m.crystal_rotation[i][j];
+            out.R_cubic_to_lab[i * 3 + j] = m.cubic_axes_lab()[i][j];
         }
     }
     out.viscous_stress = m.has_kelvin_voigt || m.rayleigh_beta_s > 0.0;
@@ -877,7 +880,7 @@ bool build_device_csr_triple(const FemElasticOperators &ops,
             q_grad.push_back(static_cast<int>(u_values.size()));
             if (spatial) {
                 const auto local = ops.resolve_local_material_at_qp(e, ev, psi, *mat);
-                anisotropy.push_back({local.ku1_j_m3, local.ku2_j_m3, local.kc1_j_m3,
+                anisotropy.push_back({local.ku1_j_m3, local.ku2_j_m3, local.kc1_j_m3, local.kc2_j_m3, local.kc3_j_m3,
                     {local.easy_axis_lab[0], local.easy_axis_lab[1], local.easy_axis_lab[2]}});
             }
         }
@@ -2088,6 +2091,10 @@ bool configure_gpu_mechanics_from_abi(
                 default_ea, default_kc1, mat, error)) {
             return false;
         }
+        if (mat.is_ferromagnet && ctx.anisotropy.cubic_enabled) {
+            mat.set_magnetic_cubic_frame(ctx.anisotropy.cubic_Kc2, ctx.anisotropy.cubic_Kc3,
+                ctx.anisotropy.cubic_axis1, ctx.anisotropy.cubic_axis2);
+        }
         for (const auto &abl : sponge_abls) {
             if (!std::isfinite(abl.thickness_m) || !(abl.thickness_m > 0.0) ||
                 !std::isfinite(abl.max_damping_per_s) || abl.max_damping_per_s < 0.0 ||
@@ -2185,6 +2192,14 @@ bool configure_gpu_mechanics_from_abi(
     if (!ctx.material_fields.Kc1_field.empty()) {
         smf.kc1_node = ctx.material_fields.Kc1_field.data();
         smf.kc1_node_len = static_cast<uint32_t>(ctx.material_fields.Kc1_field.size());
+    }
+    if (!ctx.material_fields.Kc2_field.empty()) {
+        smf.kc2_node = ctx.material_fields.Kc2_field.data();
+        smf.kc2_node_len = static_cast<uint32_t>(ctx.material_fields.Kc2_field.size());
+    }
+    if (!ctx.material_fields.Kc3_field.empty()) {
+        smf.kc3_node = ctx.material_fields.Kc3_field.data();
+        smf.kc3_node_len = static_cast<uint32_t>(ctx.material_fields.Kc3_field.size());
     }
     if (!ctx.anisotropy.uniaxial_axis_x_field.empty() &&
         ctx.anisotropy.uniaxial_axis_x_field.size() == ctx.anisotropy.uniaxial_axis_y_field.size() &&
@@ -4702,6 +4717,7 @@ bool probe_coupling_quadrature_parity(mfem::Element::Type type, int order, cudaS
     first.crystal_rotation = {{{std::cos(angle), -std::sin(angle), 0},
         {std::sin(angle), std::cos(angle), 0}, {0, 0, 1}}};
     first.bond_m_sigma = compute_bond_m_sigma(first.crystal_rotation);
+    first.magnetic_cubic_axes = Mat3{{{0.6, -0.8, 0}, {0.8, 0.6, 0}, {0, 0, 1}}};
     auto second = first;
     second.element_marker = 2;
     second.mel_kind = MagnetostrictionKind::None;
@@ -4710,12 +4726,13 @@ bool probe_coupling_quadrature_parity(mfem::Element::Type type, int order, cudaS
     FemElasticOperators ops;
     if (!init_probe_ops_with_bcs(space, {first, second, passive}, {}, false, false, constraints, ops, error)) return false;
     const int np = mesh->GetNV(), nd = ops.n_vdofs(), ne = mesh->GetNE();
-    std::vector<double> m(3 * np), pvol(np), ms(np), ms_elem(ne), ku2(np), kc1(np), ax(np), ay(np), az(np);
+    std::vector<double> m(3 * np), pvol(np), ms(np), ms_elem(ne), ku2(np), kc1(np), kc2(np), kc3(np), ax(np), ay(np), az(np);
     for (int a = 0; a < np; ++a) {
         const double t = 0.31 * (a + 1);
         m[a] = std::cos(t); m[np + a] = std::sin(t) * std::cos(2*t); m[2*np + a] = std::sin(t) * std::sin(2*t);
         ms[a] = 4.0e5 + 2.0e4 * a;
         ku2[a] = 0.6 + 0.04 * a; kc1[a] = -0.5 + 0.07 * a;
+        kc2[a] = 4.1 - 0.16 * a; kc3[a] = -3.1 + 0.09 * a;
         ax[a] = 0.4 + std::sin(t); ay[a] = 0.3 + std::cos(t); az[a] = 1.0;
     }
     mfem::Array<int> ev;
@@ -4729,6 +4746,8 @@ bool probe_coupling_quadrature_parity(mfem::Element::Type type, int order, cudaS
     if (order == 2) { fields.ms_elem = ms_elem.data(); fields.ms_elem_len = ne; }
     fields.ku2_node = ku2.data(); fields.ku2_node_len = np;
     fields.kc1_node = kc1.data(); fields.kc1_node_len = np;
+    fields.kc2_node = kc2.data(); fields.kc2_node_len = np;
+    fields.kc3_node = kc3.data(); fields.kc3_node_len = np;
     fields.ea_x_node = ax.data(); fields.ea_y_node = ay.data(); fields.ea_z_node = az.data(); fields.ea_node_len = np;
     ops.set_spatial_magnetic_fields(fields);
     mfem::Vector u(nd), v(nd), force;

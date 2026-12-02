@@ -4,6 +4,7 @@
  */
 
 #include "core/fem_elastic_material_bond.hpp"
+#include "core/cubic_anisotropy_derivatives.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -145,6 +146,8 @@ double symmetric_eigen_6x6(const Mat6 &a_in, std::array<double, 6> &evals, Mat6 
     return scale;
 }
 
+} // namespace
+
 // Evaluate magnetocrystalline anisotropy energy density e_ani(m), gradient g = d(e_ani)/dm,
 // and Hessian H = d^2(e_ani)/(dm dm) in the lab frame.
 void evaluate_anisotropy_derivatives(
@@ -156,15 +159,12 @@ void evaluate_anisotropy_derivatives(
     grad_lab = {0.0, 0.0, 0.0};
     hess_lab = {};
 
-    // Uniaxial anisotropy: e_u = Ku1 * (1 - s^2) + Ku2 * (1 - s^2)^2, s = m . e_u
+    // Fullmag uniaxial energy density: -Ku1 s² - Ku2 s⁴, s = m . easy_axis.
     if (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0) {
         const Vec3 &eu = mat.easy_axis_lab;
         const double s = dot3(m_lab, eu);
-        const double one_m_s2 = 1.0 - s * s;
-        // de/ds = -2*Ku1*s - 4*Ku2*s*(1 - s^2)
-        const double de_ds = -2.0 * mat.ku1_j_m3 * s - 4.0 * mat.ku2_j_m3 * s * one_m_s2;
-        // d^2e/ds^2 = -2*Ku1 - 4*Ku2*(1 - 3*s^2)
-        const double d2e_ds2 = -2.0 * mat.ku1_j_m3 - 4.0 * mat.ku2_j_m3 * (1.0 - 3.0 * s * s);
+        const double de_ds = -2.0 * mat.ku1_j_m3 * s - 4.0 * mat.ku2_j_m3 * s * s * s;
+        const double d2e_ds2 = -2.0 * mat.ku1_j_m3 - 12.0 * mat.ku2_j_m3 * s * s;
         for (int i = 0; i < 3; ++i) {
             grad_lab[i] += de_ds * eu[i];
             for (int j = 0; j < 3; ++j) {
@@ -173,58 +173,27 @@ void evaluate_anisotropy_derivatives(
         }
     }
 
-    // Cubic anisotropy: e_c = Kc1 * (mc0^2 mc1^2 + mc1^2 mc2^2 + mc2^2 mc0^2), mc = R^T * m
-    if (mat.kc1_j_m3 != 0.0) {
-        const Vec3 mc = mat3_t_vec(mat.crystal_rotation, m_lab);
-        const double x2 = mc[0] * mc[0];
-        const double y2 = mc[1] * mc[1];
-        const double z2 = mc[2] * mc[2];
-        const Vec3 gc{
-            2.0 * mat.kc1_j_m3 * mc[0] * (y2 + z2),
-            2.0 * mat.kc1_j_m3 * mc[1] * (z2 + x2),
-            2.0 * mat.kc1_j_m3 * mc[2] * (x2 + y2),
-        };
-        Mat3 hc{};
-        hc[0][0] = 2.0 * mat.kc1_j_m3 * (y2 + z2);
-        hc[1][1] = 2.0 * mat.kc1_j_m3 * (z2 + x2);
-        hc[2][2] = 2.0 * mat.kc1_j_m3 * (x2 + y2);
-        hc[0][1] = hc[1][0] = 4.0 * mat.kc1_j_m3 * mc[0] * mc[1];
-        hc[1][2] = hc[2][1] = 4.0 * mat.kc1_j_m3 * mc[1] * mc[2];
-        hc[0][2] = hc[2][0] = 4.0 * mat.kc1_j_m3 * mc[0] * mc[2];
-
-        const Vec3 gl = mat3_vec(mat.crystal_rotation, gc);
+    if (mat.has_cubic_anisotropy()) {
+        const auto &axes = mat.cubic_axes_lab();
+        const Vec3 mc = mat3_t_vec(axes, m_lab);
+        const auto cubic = cubic_crystal_derivatives(mc.data(), mat.kc1_j_m3, mat.kc2_j_m3, mat.kc3_j_m3);
         for (int i = 0; i < 3; ++i) {
-            grad_lab[i] += gl[i];
-        }
-        // H_lab += R * H_c * R^T
-        Mat3 tmp{};
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                double s = 0.0;
-                for (int k = 0; k < 3; ++k) {
-                    s += mat.crystal_rotation[i][k] * hc[k][j];
+            for (int a = 0; a < 3; ++a) {
+                grad_lab[i] += axes[i][a] * cubic.gradient[a];
+                for (int j = 0; j < 3; ++j) {
+                    for (int b = 0; b < 3; ++b) {
+                        hess_lab[i][j] += axes[i][a] * cubic.hessian[a][b] * axes[j][b];
+                    }
                 }
-                tmp[i][j] = s;
-            }
-        }
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                double s = 0.0;
-                for (int k = 0; k < 3; ++k) {
-                    s += tmp[i][k] * mat.crystal_rotation[j][k];
-                }
-                hess_lab[i][j] += s;
             }
         }
     }
 }
 
-// Third derivative contraction: d/dm_p [ 0.5 * g_i * d2m_i + 0.5 * d1m_i * H_ik * d1m_k ]
-// where d1m = -omega * m = theta x m (Wait: omega*m = -theta x m => -omega*m = +theta x m!
-// Let's keep exact omega_ij = -eps_ijk theta_k so (-omega*m)_i = -omega_ij m_j = (theta x m)_i,
-// and (0.5 * omega^2 * m)_i = 0.5 * omega_ik omega_kj m_j = 0.5 * (theta x (theta x m))_i!).
-// We evaluate e_rot(m, theta) = g(m) . d1m + 0.5 * g(m) . d2m + 0.5 * d1m . H(m) . d1m
-// and its EXACT analytical derivative d(e_rot)/dm_p (including third derivative of cubic/Ku2!).
+namespace {
+
+// Gradient of 0.5 v^T H(m) v with v held fixed. This is the cubic and Ku2
+// contribution to the magnetic derivative of the second-order Melcher energy.
 void evaluate_anisotropy_third_deriv_contracted(
     const ElasticRegionMaterial &mat,
     const Vec3 &m_lab,
@@ -238,29 +207,18 @@ void evaluate_anisotropy_third_deriv_contracted(
         const Vec3 &eu = mat.easy_axis_lab;
         const double s = dot3(m_lab, eu);
         const double ve = dot3(v_lab, eu);
-        // d^3e/ds^3 = 24 * Ku2 * s
-        const double coeff = 0.5 * 24.0 * mat.ku2_j_m3 * s * ve * ve;
+        const double coeff = -12.0 * mat.ku2_j_m3 * s * ve * ve;
         for (int p = 0; p < 3; ++p) {
             out_d_vhv_dm[p] += coeff * eu[p];
         }
     }
 
-    if (mat.kc1_j_m3 != 0.0) {
-        const Vec3 mc = mat3_t_vec(mat.crystal_rotation, m_lab);
-        const Vec3 vc = mat3_t_vec(mat.crystal_rotation, v_lab);
-        // 0.5 * vc^T H_c(mc) vc = Kc1 * [ vc0^2*(mc1^2+mc2^2) + vc1^2*(mc2^2+mc0^2) + vc2^2*(mc0^2+mc1^2)
-        //                                 + 4*vc0*vc1*mc0*mc1 + 4*vc1*vc2*mc1*mc2 + 4*vc0*vc2*mc0*mc2 ]
-        const Vec3 gc_3{
-            2.0 * mat.kc1_j_m3 * (mc[0] * (vc[1] * vc[1] + vc[2] * vc[2]) +
-                                  2.0 * vc[0] * (vc[1] * mc[1] + vc[2] * mc[2])),
-            2.0 * mat.kc1_j_m3 * (mc[1] * (vc[2] * vc[2] + vc[0] * vc[0]) +
-                                  2.0 * vc[1] * (vc[2] * mc[2] + vc[0] * mc[0])),
-            2.0 * mat.kc1_j_m3 * (mc[2] * (vc[0] * vc[0] + vc[1] * vc[1]) +
-                                  2.0 * vc[2] * (vc[0] * mc[0] + vc[1] * mc[1])),
-        };
-        const Vec3 gl_3 = mat3_vec(mat.crystal_rotation, gc_3);
-        for (int p = 0; p < 3; ++p) {
-            out_d_vhv_dm[p] += gl_3[p];
+    if (mat.has_cubic_anisotropy()) {
+        const auto &axes = mat.cubic_axes_lab();
+        const Vec3 mc = mat3_t_vec(axes, m_lab), vc = mat3_t_vec(axes, v_lab);
+        const auto cubic = cubic_crystal_derivatives(mc.data(), mat.kc1_j_m3, mat.kc2_j_m3, mat.kc3_j_m3, vc.data());
+        for (int i = 0; i < 3; ++i) {
+            for (int a = 0; a < 3; ++a) out_d_vhv_dm[i] += axes[i][a] * cubic.half_third_vv[a];
         }
     }
 }
@@ -741,17 +699,17 @@ MelcherRotationalPointEval evaluate_melcher_rotational_coupling(
     if (!mat.is_ferromagnet || !mat.include_lattice_rotation) {
         return out;
     }
-    if (mat.ku1_j_m3 == 0.0 && mat.ku2_j_m3 == 0.0 && mat.kc1_j_m3 == 0.0) {
+    if (mat.ku1_j_m3 == 0.0 && mat.ku2_j_m3 == 0.0 && !mat.has_cubic_anisotropy()) {
         return out;
     }
 
     // Objectivity under lattice rotation R_lat = exp(omega):
     // m_lat = R_lat^T m = m - omega*m + 0.5 * omega^2 * m + O(omega^3),
     // where omega_ij = -eps_ijk theta_k, so:
-    //   d1m = -omega * m = theta x m,
+    //   d1m = -omega * m = m x theta,
     //   d2m = omega^2 * m = theta x (theta x m).
     // Taylor expansion of e_ani(m_lat) to O(theta^2):
-    //   e_rot^(1) = g(m) . (theta x m) = (m x g(m)) . theta,
+    //   e_rot^(1) = g(m) . (m x theta) = (g(m) x m) . theta,
     //   e_rot^(2) = 0.5 * g(m) . (theta x (theta x m)) + 0.5 * (theta x m)^T H(m) (theta x m)
     //             = 0.5 * theta^T K_rot_theta(m) theta.
     Vec3 g{};

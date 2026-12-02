@@ -70,8 +70,11 @@ struct DeviceMelMaterial {
     double ku1 = 0.0;
     double ku2 = 0.0;
     double kc1 = 0.0;
+    double kc2 = 0.0;
+    double kc3 = 0.0;
     double easy_axis[3]{0.0, 0.0, 1.0};
     double R_cryst_to_lab[9]{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    double R_cubic_to_lab[9]{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     double C21[21]{}; // symmetric upper-triangle lab stiffness (for reconstruction)
     double eta21[21]{}; // lab Kelvin-Voigt + stiffness-proportional Rayleigh viscosity, Pa s
     bool viscous_stress = false;
@@ -96,7 +99,7 @@ struct DeviceAcousticDriveSpec {
 
 /// Optional spatial anisotropy at an MFEM quadrature point.
 struct DeviceMelAnisotropy {
-    double ku1, ku2, kc1;
+    double ku1, ku2, kc1, kc2, kc3;
     double axis[3];
 };
 

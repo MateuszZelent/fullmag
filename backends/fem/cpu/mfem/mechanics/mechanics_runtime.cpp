@@ -884,6 +884,9 @@ bool probe_prism6_mitc6_eas1_quadrature_and_cantilever(std::string &out_json, st
         m_adj.ku1_j_m3 = with_rotation ? 3.0e5 : 0.0;
         m_adj.ku2_j_m3 = with_rotation ? 0.5e5 : 0.0;
         m_adj.kc1_j_m3 = with_rotation ? 1.2e5 : 0.0;
+        m_adj.kc2_j_m3 = with_rotation ? 2.4e5 : 0.0;
+        m_adj.kc3_j_m3 = with_rotation ? -1.6e5 : 0.0;
+        m_adj.magnetic_cubic_axes = Mat3{{{0.6, -0.8, 0}, {0.8, 0.6, 0}, {0, 0, 1}}};
         m_adj.easy_axis_lab = {0.2, 0.3, std::sqrt(1.0 - 0.13)};
 
         FemElasticOperators op_adj;
@@ -2572,6 +2575,10 @@ bool configure_cpu_mechanics_from_abi(
                 error)) {
             return false;
         }
+        if (mat.is_ferromagnet && ctx.anisotropy.cubic_enabled) {
+            mat.set_magnetic_cubic_frame(ctx.anisotropy.cubic_Kc2, ctx.anisotropy.cubic_Kc3,
+                ctx.anisotropy.cubic_axis1, ctx.anisotropy.cubic_axis2);
+        }
         mech_markers.push_back(mat.element_marker);
         if (mat.is_ferromagnet) {
             fm_markers.insert(mat.element_marker);
@@ -2682,6 +2689,14 @@ bool configure_cpu_mechanics_from_abi(
     if (!ctx.material_fields.Kc1_field.empty()) {
         spatial_views.kc1_node = ctx.material_fields.Kc1_field.data();
         spatial_views.kc1_node_len = static_cast<uint32_t>(ctx.material_fields.Kc1_field.size());
+    }
+    if (!ctx.material_fields.Kc2_field.empty()) {
+        spatial_views.kc2_node = ctx.material_fields.Kc2_field.data();
+        spatial_views.kc2_node_len = static_cast<uint32_t>(ctx.material_fields.Kc2_field.size());
+    }
+    if (!ctx.material_fields.Kc3_field.empty()) {
+        spatial_views.kc3_node = ctx.material_fields.Kc3_field.data();
+        spatial_views.kc3_node_len = static_cast<uint32_t>(ctx.material_fields.Kc3_field.size());
     }
     if (!ctx.anisotropy.uniaxial_axis_x_field.empty() &&
         ctx.anisotropy.uniaxial_axis_x_field.size() == ctx.anisotropy.uniaxial_axis_y_field.size() &&
