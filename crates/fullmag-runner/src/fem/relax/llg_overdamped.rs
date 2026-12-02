@@ -202,6 +202,9 @@ pub(crate) fn execute_llg_overdamped(
     let has_physical_events = time_event_schedule_s
         .iter()
         .any(|&time| time > plan.time_stage.start_time_s && time < until_seconds);
+    let at_physical_end = |time| {
+        has_physical_events && crate::time_events::same_physical_time(time, until_seconds)
+    };
     let adaptive_bounds = plan
         .adaptive_timestep
         .as_ref()
@@ -258,7 +261,7 @@ pub(crate) fn execute_llg_overdamped(
         .as_ref()
         .is_some_and(|consumer| consumer.initial_snapshot);
 
-    while !cancelled && !paused && current_time < until_seconds {
+    while !cancelled && !paused && current_time < until_seconds && !at_physical_end(current_time) {
         if pending_initial_snapshot {
             pending_initial_snapshot = false;
             if let Some(live) = live.as_mut() {
@@ -773,7 +776,7 @@ pub(crate) fn execute_llg_overdamped(
             "[fullmag-runner] native-fem loop exited: time={:.4e} until={} (time_limit_reached={})",
             current_time,
             until_label,
-            current_time >= until_seconds,
+            current_time >= until_seconds || at_physical_end(current_time),
         );
     }
 

@@ -186,6 +186,11 @@ pub(crate) fn extend_absolute_time_expression_events(
     schedule.times_s.dedup_by(|right, left| *right == *left);
 }
 
+/// Equivalent physical timestamps after rounding a clock product and adding its origin.
+pub(crate) fn same_physical_time(a: f64, b: f64) -> bool {
+    a == b || (a.is_finite() && b.is_finite() && a.min(b).next_up().next_up() >= a.max(b))
+}
+
 /// Direct energy minimizers advance in accepted minimization steps, not in
 /// physical time. Building sub-picosecond output events across their synthetic
 /// `until_seconds` horizon can therefore allocate an unbounded vector that the
@@ -200,15 +205,27 @@ pub(crate) fn build_native_fem_stage_event_schedule(
     physical_time_events_required: bool,
 ) -> Option<TimeEventSchedule> {
     physical_time_events_required.then(|| {
-        build_resolved_stage_event_schedule_with_origin(
+        let start = stage.start_time_s;
+        let end = start + duration_s;
+        let mut schedule = build_resolved_stage_event_schedule_with_origin(
             drives,
             solved_bases,
-            stage.start_time_s,
+            start,
             stage.waveform_origin_time_s(),
-            stage.start_time_s + duration_s,
+            end,
             outputs,
             0.0,
-        )
+        );
+        schedule.times_s.dedup_by(|later, earlier| {
+            if !same_physical_time(*earlier, *later) || (*earlier == start && *later == end) {
+                return false;
+            }
+            if *later == end {
+                *earlier = end;
+            }
+            true
+        });
+        schedule
     })
 }
 
@@ -221,26 +238,31 @@ pub(crate) fn native_fem_physical_event_dt(
     events: &[f64],
     adaptive_bounds: Option<(f64, f64)>,
 ) -> Result<f64, String> {
-    let next_index = events.partition_point(|&time| time <= current_s);
+    let next_index =
+        events.partition_point(|&time| time <= current_s || same_physical_time(time, current_s));
     let Some(&next_s) = events.get(next_index) else {
         return Ok(proposed_dt_s);
     };
     let remaining_s = next_s - current_s;
-    let mut dt = if current_s + proposed_dt_s > next_s {
+    let proposed_end = current_s + proposed_dt_s;
+    let mut dt = if proposed_end > next_s || same_physical_time(proposed_end, next_s) {
         remaining_s
     } else {
         proposed_dt_s
     };
     if let Some((dt_min, dt_max)) = adaptive_bounds {
         let candidate_end = current_s + dt;
-        if candidate_end < next_s && next_s - candidate_end < dt_min {
+        if candidate_end < next_s
+            && !same_physical_time(candidate_end, next_s)
+            && next_s - candidate_end < dt_min
+        {
             // Avoid leaving a remainder that the controller cannot integrate.
             // If two legal steps do not fit, attempt the event in one step.
             let half = 0.5 * remaining_s;
             dt = if half >= dt_min { half } else { remaining_s };
         }
         let bounded = dt.clamp(dt_min, dt_max);
-        if bounded != dt && current_s + bounded != next_s {
+        if bounded != dt && !same_physical_time(current_s + bounded, next_s) {
             return Err(format!(
                 "native FEM cannot reach physical event {next_s:e} s from {current_s:e} s within adaptive timestep bounds [{dt_min:e}, {dt_max:e}] s"
             ));
@@ -248,7 +270,7 @@ pub(crate) fn native_fem_physical_event_dt(
         dt = bounded;
     }
     let end_s = current_s + dt;
-    if end_s <= current_s || end_s > next_s {
+    if end_s <= current_s || (end_s > next_s && !same_physical_time(end_s, next_s)) {
         return Err(format!(
             "native FEM cannot advance from {current_s:e} s toward physical event {next_s:e} s with dt {dt:e} s"
         ));

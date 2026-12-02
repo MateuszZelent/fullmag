@@ -12383,7 +12383,15 @@ mod tests {
             "stage_waveform_origin_time_s".into(),
             json!(GAMMA_RUN_START_S - period),
         );
-        metadata.insert("spin_wave_response".into(), json!({"analysis": "gamma"}));
+        metadata.insert(
+            "spin_wave_response".into(),
+            json!({
+                "schema_version": "spin_wave_response.request.v1",
+                "analysis": "gamma",
+                "response_component": "my",
+                "detrend": "linear"
+            }),
+        );
         problem.field_drives = serde_json::from_value(json!([{
             "id": "test-sinc", "name": "Test sinc", "kind": "regional",
             "amplitude_B_T": MU0, "direction": [0.0, 1.0, 0.0],

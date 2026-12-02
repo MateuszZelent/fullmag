@@ -434,7 +434,8 @@ fn gamma_table_rows(
             "Γ response requires a finite positive sampling window",
         ));
     }
-    if start_s + 3.0 * period_s >= end_s {
+    let inside_window = |time| time < end_s && !crate::time_events::same_physical_time(time, end_s);
+    if !inside_window(start_s + 3.0 * period_s) {
         return Err(run_error(
             "Γ analysis requires at least four observations on the table clock",
         ));
@@ -450,7 +451,7 @@ fn gamma_table_rows(
         }
         last_time = Some(row.time);
     }
-    let mut rows = physical.take_while(|row| row.time < end_s).peekable();
+    let mut rows = physical.take_while(|row| inside_window(row.time)).peekable();
     let mut before = None;
     let mut selected = Vec::new();
     let mut previous_time = start_s;
@@ -460,7 +461,7 @@ fn gamma_table_rows(
     let tolerance = crate::schedules::OUTPUT_TIME_TOLERANCE.min(relative_tolerance * period_s);
     for index in 1_usize.. {
         let target = start_s + index as f64 * period_s;
-        if target >= end_s {
+        if !inside_window(target) {
             break;
         }
         while rows.peek().is_some_and(|row| row.time < target) {
@@ -722,6 +723,52 @@ mod tests {
         mesh.cells.offsets[2] = 9;
         let error = fem_lumped_weights(&mesh, None, &BTreeSet::new()).unwrap_err();
         assert!(error.message.contains("Γ response requires P1 tetrahedra"));
+    }
+
+    #[test]
+    fn gamma_table_clock_coalesces_two_native_cadences_and_preserves_run_end() {
+        use crate::time_events::{
+            build_native_fem_stage_event_schedule, native_fem_physical_event_dt,
+        };
+        use fullmag_ir::{OutputIR, TimeStageContextIR};
+
+        let period: f64 = 1e-13;
+        let coarse: f64 = 3e-13;
+        let end = (6.0 * period).next_up();
+        assert_ne!(3.0 * period, coarse);
+        let outputs = [period, coarse].map(|every_seconds| OutputIR::Scalar {
+            name: "my".into(),
+            every_seconds,
+        });
+        let times = build_native_fem_stage_event_schedule(
+            &[], &[], &TimeStageContextIR::default(), end, &outputs, true,
+        )
+        .unwrap()
+        .times_s;
+        assert_eq!(times.len(), 7);
+        assert_eq!(times[0], 0.0);
+        assert_eq!(times[6], end);
+
+        let mut current = 0.0;
+        let mut steps = Vec::new();
+        for &event in &times[1..] {
+            let dt = native_fem_physical_event_dt(
+                current, period, &times, Some((1e-16, 2.0 * period)),
+            )
+            .expect("each canonical event can be reached with an ordinary adaptive step");
+            current += dt;
+            assert_eq!(current, event);
+            steps.push(StepStats {
+                time: current,
+                ..Default::default()
+            });
+        }
+        let rows = gamma_table_rows(&steps, 0.0, end, period).unwrap();
+        let observed_times: Vec<_> = rows.iter().map(|row| row.time).collect();
+        assert_eq!(observed_times, times[1..6]);
+        let dt = native_fem_physical_event_dt(times[5], period, &times, Some((1e-16, period)))
+            .expect("roundoff at the Run end respects dt_max");
+        assert!(dt <= period && crate::time_events::same_physical_time(times[5] + dt, end));
     }
 
     #[test]
