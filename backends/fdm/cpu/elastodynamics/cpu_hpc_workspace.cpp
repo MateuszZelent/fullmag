@@ -1934,6 +1934,16 @@ bool cpu_hpc_workspace_init(
     ws.solver_requested = (ext && ext->solver_override != 0u)
                           ? ext->solver_override
                           : static_cast<uint32_t>(desc.linear_solver);
+    if (ws.mode == FULLMAG_FDM_MECH_MODE_IMPLICIT_HHT) {
+        err_out = "fdm_cpu_native_hpc_implicit_hht_unsupported";
+        return false;
+    }
+    if (ws.mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC &&
+        ws.solver_requested != FULLMAG_FDM_LINEAR_SOLVER_AUTO &&
+        ws.solver_requested != FULLMAG_FDM_LINEAR_SOLVER_DIRECT_CUDSS_MKL) {
+        err_out = "fdm_cpu_native_hpc_quasistatic_solver_unsupported: this CPU engine implements PARDISO";
+        return false;
+    }
     ws.plane_stress_2d = (desc.layout == FULLMAG_FDM_MECH_LAYOUT_PLANE_STRESS_2D) ||
                          (ext != nullptr && ext->plane_stress_2d != 0u);
     ws.include_rotation = (desc.include_rotational_mel != 0u) ||
@@ -3016,12 +3026,11 @@ bool cpu_hpc_workspace_init(
         const int parsed = std::atoi(ooc_env);
         if (parsed == 1 || parsed == 2) ws.mkl_ooc_mode = parsed;
     }
-    ws.resolved_linear_solver = (ws.mkl_ooc_mode == 1 || ws.mkl_ooc_mode == 2)
-                                ? "mkl_pardiso_ooc" : "mkl_pardiso_incore";
-
-    /* Pre-initialize MKL PARDISO factorization for quasistatic mode */
-    ws.mkl_solver = std::make_unique<MklPardisoElasticSolver>();
+    ws.mkl_solver.reset();
+    ws.resolved_linear_solver = ws.mode == FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI
+                              ? "imex_z_column_thomas" : "none";
     if (ws.mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC && ws.n_dof > 0u) {
+        ws.mkl_solver = std::make_unique<MklPardisoElasticSolver>();
         if (!ws.mkl_solver->init_elastic(ws, ws.mkl_ooc_mode, err_out)) {
             return false;
         }
@@ -5064,12 +5073,12 @@ std::string cpu_hpc_format_runtime_info_json(const CpuHpcWorkspace &ws) {
         << "\"proc_maps_has_libgomp\":" << (maps.has_libgomp ? "true" : "false") << ","
         << "\"proc_maps_has_libiomp5\":" << (maps.has_libiomp5 ? "true" : "false") << ","
         << "\"proc_maps_has_mkl_gnu_thread\":" << (maps.has_mkl_gnu_thread ? "true" : "false") << ","
-        << "\"mkl_mtype\":" << (ws.mkl_solver ? ws.mkl_solver->mtype() : 2) << ","
-        << "\"mkl_ooc_mode\":" << ws.mkl_ooc_mode << ","
+        << "\"mkl_mtype\":" << (ws.mkl_solver ? ws.mkl_solver->mtype() : 0) << ","
+        << "\"mkl_ooc_mode\":" << (ws.mkl_solver ? ws.mkl_ooc_mode : 0) << ","
         << "\"mkl_iparm_23\":" << (ws.mkl_solver ? ws.mkl_solver->iparm(23) : 0) << ","
         << "\"mkl_iparm_24\":" << (ws.mkl_solver ? ws.mkl_solver->iparm(24) : 0) << ","
         << "\"mkl_iparm_59\":" << (ws.mkl_solver ? ws.mkl_solver->iparm(59) : 0) << ","
-        << "\"mkl_csr_storage\":\"" << (ws.mkl_solver ? ws.mkl_solver->csr_storage_name() : "upper_triangle_csr_with_diagonal") << "\","
+        << "\"mkl_csr_storage\":\"" << (ws.mkl_solver ? ws.mkl_solver->csr_storage_name() : "none") << "\","
         << "\"n_dof\":" << ws.n_dof << ","
         << "\"rbm_modes\":" << ws.rbm.total_modes << ","
         << "\"mpi_world_size\":" << mpi_size << ","

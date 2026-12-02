@@ -1016,6 +1016,13 @@ def test_group2_omp_determinism_and_verlet_imex_parity() -> None:
         sum_ref, out_ref = expect_run_ok(f"{label}_ref", ir, until=until_s)
         sum_t1, out_t1 = expect_run_ok(f"{label}_hpc_t1", ir, until=until_s, extra_env=env_t1)
         sum_t4, out_t4 = expect_run_ok(f"{label}_hpc_t4", ir, until=until_s, extra_env=env_t4)
+        for output in (out_t1, out_t4):
+            provenance = load_metadata(output)["execution_provenance"]
+            expected = "imex_z_column_thomas" if label == "imex_z" else "none"
+            assert provenance["resolved_linear_solver"] == expected, provenance
+            assert provenance["fdm_cpu_native_hpc"]["mkl_mtype"] == 0
+            assert provenance["fdm_cpu_native_hpc"]["mkl_csr_storage"] == "none"
+
 
         for key in ("final_e_el", "final_e_mel", "final_e_kin_el", "final_total_energy"):
             v1, v4 = float(sum_t1[key]), float(sum_t4[key])

@@ -767,7 +767,7 @@ mod native_impl {
                     ffi::fullmag_fdm_mech_layout::FULLMAG_FDM_MECH_LAYOUT_PLANE_STRESS_2D
                 }
             };
-            let abi_solver = match elasto.resolved_linear_solver {
+            let abi_solver = match elasto.requested_linear_solver {
                 FdmMechanicalSolverKindIR::DirectCudssMkl => {
                     ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_DIRECT_CUDSS_MKL
                 }

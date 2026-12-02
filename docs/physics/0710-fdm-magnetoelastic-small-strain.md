@@ -445,6 +445,10 @@ headroom is compared with the library peak estimate. The explicit solver cap
 also includes the resident CSR, permutations and work vectors. An unsuccessful
 factorization or an unreadable diagnostic terminates the solve.
 
+On the native HPC CPU, quasistatics uses PARDISO and reports its actual storage mode.
+Explicit Verlet has no linear solver, and IMEX-z reports the column Thomas solve.
+A requested multigrid quasistatic solve on this CPU implementation is rejected.
+
 - Staircased curved geometries on regular Cartesian grids incur $\mathcal{O}(h)$ geometric
   approximation unless subcell Backus–Schoenberg–Muir homogenization or FEM (`0720`) is selected.
 - Strong anisotropic interface contrast with $\min_c \theta_c < 0.5$ incurs local interface

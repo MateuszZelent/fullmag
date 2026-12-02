@@ -961,7 +961,7 @@ struct CpuHpcWorkspace {
     double last_eta_u = 0.0;
 
     /* Runtime provenance */
-    std::string resolved_linear_solver = "mkl_pardiso_incore";
+    std::string resolved_linear_solver = "none";
     int64_t mkl_ooc_mode = 0;
     MpiHaloParityMetrics last_mpi_metrics{};
     std::string last_error;
