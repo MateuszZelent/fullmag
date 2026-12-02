@@ -681,10 +681,10 @@ def test_3_device_csr_triple_fd_and_gpu_primal_dual() -> None:
     assert res["rigid_curvature_projection_error"] <= 1e-12, res
     assert res["coupling_cpu_quadrature_rel_error"] <= 1e-12, res
     for order in (1, 2):
-        energy, work, mean_density, density_cpu_error, field_error, stress_error = res[f"tet_p{order}_moments"]
+        energy, work, mean_density, nodal_density_error, field_error, stress_error = res[f"tet_p{order}_moments"]
         for moment in (energy, work, mean_density):
             assert abs(moment - 3.0 / 20.0) <= 5e-14, (order, res)
-        assert density_cpu_error <= 5e-14, (order, res)
+        assert nodal_density_error <= 5e-14, (order, res)
         assert field_error <= 5e-14, (order, res)
         assert stress_error <= 5e-14, (order, res)
     print(

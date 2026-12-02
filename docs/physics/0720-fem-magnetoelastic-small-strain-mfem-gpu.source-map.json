@@ -44,6 +44,7 @@
         "source-fem-cpu-bond",
         "source-fem-cpu-policy",
         "source-fem-cpu-operators",
+        "source-fem-tet-snapshot-moments",
         "source-fem-cpu-absorbers-fdt",
         "source-fem-ade-layer-quadrature",
         "source-fem-cpu-quasistatic",
@@ -146,6 +147,12 @@
       "path": "backends/fem/cpu/mfem/mechanics/elastic_operators.cpp",
       "symbol": "compute_prism6_mitc6_eas1_element_stiffness",
       "responsibility": "MITC6/ANS + EAS-1 anti-locking Prism6 stiffness (rank 12, torsion 1/36), Tet10/Hex8 B-bar (P2/P0), split 12-pt magnetoelastic RHS quadrature, and exact discrete variational adjoint H_mel."
+    },
+    {
+      "id": "source-fem-tet-snapshot-moments",
+      "path": "backends/fem/cpu/mfem/mechanics/elastic_operators.cpp",
+      "symbol": "FemElasticOperators::coupling_quadrature_order",
+      "responsibility": "The shared CPU/CUDA tetrahedral rule integrates the additional linear test function in the nodal stress and magnetoelastic density."
     },
     {
       "id": "source-fem-ade-layer-quadrature",

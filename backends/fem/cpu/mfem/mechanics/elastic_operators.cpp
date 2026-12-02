@@ -589,7 +589,13 @@ int FemElasticOperators::coupling_quadrature_order(const mfem::FiniteElement &fe
     const bool fourth_order = mat.include_lattice_rotation && (mat.ku2_j_m3 != 0.0 ||
         mat.kc1_j_m3 != 0.0 || (spatial_mag_.ku2_node && spatial_mag_.ku2_node_len > 0) ||
         (spatial_mag_.kc1_node && spatial_mag_.kc1_node_len > 0));
-    return magnetoelastic_quadrature_order(fe.GetGeomType(), 1, fe.GetOrder(), fourth_order);
+    const int form_order = magnetoelastic_quadrature_order(fe.GetGeomType(), 1, fe.GetOrder(), fourth_order);
+    if (fe.GetGeomType() != mfem::Geometry::TETRAHEDRON) return form_order;
+    // The affine tetrahedral weak form uses one displacement gradient. Nodal
+    // density and stress carry an additional linear vertex test function.
+    // The quadratic rotation energy also contains a second displacement gradient.
+    return form_order + 1 + (rotation_active(mat)
+        ? fe.GetOrder() - 1 + static_cast<int>(has_spatial_anisotropy_fields()) : 0);
 }
 
 void FemElasticOperators::rebuild_lumped_magnetic_weights() {

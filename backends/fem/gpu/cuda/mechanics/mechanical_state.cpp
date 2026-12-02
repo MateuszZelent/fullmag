@@ -4740,8 +4740,8 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
 }
 
 // A single affine tetrahedron with unit nodal magnetizations and a nonuniform P1
-// interpolant. The exact moment <lambda_0 (1-lambda_0)> is 3/20. Both displacement
-// orders represent the shear exactly, including the edge DOFs in the P2 space.
+// interpolant. The affine P1 shear and the nonuniform P2 shear have the same
+// total coupling (3/20 after normalization) but different projected nodal moments.
 bool probe_tet_magnetoelastic_moments(int order, cudaStream_t stream,
     std::array<double, 6> &result, std::string &error)
 {
@@ -4786,7 +4786,8 @@ bool probe_tet_magnetoelastic_moments(int order, cudaStream_t stream,
     mfem::Vector x(3);
     for (int j = 0; j < dofs.Size(); ++j) {
         tr->Transform(nodes.IntPoint(j), x);
-        u(fes.DofToVDof(dofs[j], 0)) = gamma * x(1);
+        const double correction = order == 2 ? x(0) - 0.5 * x(1) : 0.0;
+        u(fes.DofToVDof(dofs[j], 0)) = gamma * x(1) * (1.0 + correction);
         v(fes.DofToVDof(dofs[j], 0)) = 0.25 * x(1);
     }
     MechanicalFieldSnapshotBuffers cpu_fields;
@@ -4811,18 +4812,26 @@ bool probe_tet_magnetoelastic_moments(int order, cudaStream_t stream,
     result = {};
     result[0] = data.back() / (gamma * volume);
     for (int j = 0; j < nd; ++j) result[1] -= u(j) * f[j] / (gamma * volume);
-    for (int a = 0; a < 4; ++a) {
-        result[2] += density[a] / (4.0 * gamma);
-        result[3] = std::max(result[3], std::abs(density[a] - cpu_fields.eden_mel[a]) / gamma);
-        // The conditional nodal moment of lambda0*(1-lambda0) is 1/5 at vertex 0, 2/15 elsewhere.
-        const double expected_xy = 4.0 * gamma + (a == 0 ? 1.0 / 5.0 : 2.0 / 15.0) + (2.0 + 0.5 * 4.0) * 0.25;
-        result[5] = std::max({result[5], std::abs(sigma[6*a+5] - expected_xy),
-            std::abs(cpu_fields.sigma_6[6*a+5] - expected_xy)});
-        const double hx = (a == 0) ? -0.6 : -0.8;
-        const double hy = (a == 0) ? -0.4 : -0.2;
+    for (int mv = 0; mv < 4; ++mv) {
+        const auto pv = ms.mech_vertex_to_parent[mv];
+        const auto *vertex = mesh.GetVertex(pv);
+        // P2 engineering shear is gamma*(1 + lambda_1 - lambda_2). Integrating
+        // barycentric monomials with the nodal weight gives the corrections below.
+        const double sign = order == 2 ? vertex[0] - vertex[1] : 0.0;
+        const double magnetic_stress = pv == 0 ? 1.0 / 5.0 : 2.0 / 15.0;
+        const double expected_density = magnetic_stress + sign / 42.0;
+        result[2] += density[mv] / (4.0 * gamma);
+        result[3] = std::max({result[3], std::abs(density[mv] - cpu_fields.eden_mel[mv]) / gamma,
+            std::abs(density[mv] / gamma - expected_density),
+            std::abs(cpu_fields.eden_mel[mv] / gamma - expected_density)});
+        const double expected_xy = 4.0 * gamma * (1.0 + sign / 5.0) + magnetic_stress + (2.0 + 0.5 * 4.0) * 0.25;
+        result[5] = std::max({result[5], std::abs(sigma[6*mv+5] - expected_xy),
+            std::abs(cpu_fields.sigma_6[6*mv+5] - expected_xy)});
+        const double hx = (pv == 0 ? -0.6 : -0.8) - sign / 6.0;
+        const double hy = (pv == 0 ? -0.4 : -0.2) - sign / 30.0;
         const double h_scale = kMu0 * mat.ms_a_m / gamma;
-        result[4] = std::max({result[4], std::abs(h_scale * h[a] - hx),
-            std::abs(h_scale * h[4 + a] - hy), std::abs(h_scale * h[8 + a])});
+        result[4] = std::max({result[4], std::abs(h_scale * h[pv] - hx),
+            std::abs(h_scale * h[4 + pv] - hy), std::abs(h_scale * h[8 + pv])});
     }
     return true;
 }

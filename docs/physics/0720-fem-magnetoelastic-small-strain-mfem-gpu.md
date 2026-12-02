@@ -120,8 +120,16 @@ $\sum_{K,q} w_q\psi_a(q)e_q / \sum_{K,q} w_q\psi_a(q)$ in J/m³. Mechanical
 elements with zero coupling contribute to the denominator. For an affine tetrahedron
 of volume $V$, unit vertex moments $(e_x,e_y,e_y,e_y)$ and $u_x=\gamma y$ yield
 $E=B_2\gamma V\langle\lambda_0(1-\lambda_0)\rangle=3 B_2\gamma V/20$.
-The native CUDA regression checks this energy, force work, the field at all four
-vertices and the projected density for both displacement orders. Both FEM lanes
+The nodal projection adds one P1 test function to the integrand. On an affine
+tetrahedron with P1 magnetization and displacement order $p_u$, the symmetric
+magnetoelastic density therefore requires polynomial exactness through degree
+$2+p_u$. The projected magnetostrictive shear stress divided by $B_2$ equals
+$1/5$ at the parent vertex carrying $e_x$ and $2/15$ at the other three.
+Mechanical snapshot arrays store these values in mechanical submesh vertex order.
+The native CUDA regression checks these moments against both FEM realizations
+and also checks the force work and magnetic field. Its P2 case adds a quadratic
+displacement with zero contribution to the integrated coupling energy and a
+nonzero contribution to the local density. Both FEM lanes
 project the total symmetric stress in Pa at the same quadrature points. Its
 viscous part is $(\eta_{\rm KV}^{\rm lab}+\beta_R C^{\rm lab}) B v$ with engineering
 shear rates in $Bv$. On B-bar elements, the elastic energy, elastic stress and
@@ -544,6 +552,7 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
 | `backends/fem/core/fem_elastic_material_bond.cpp` | `compute_bond_m_sigma` | Lab-frame Bond $M_\sigma(\mathbf{R})$ congruence rotation, traceless v2 magnetoelastic stress/energy, and Melcher $\mathcal{O}(\omega^2)$ rotational stress & stiffness $\mathbf{K}_{\text{rot}}(\mathbf{m})$. | `implemented` |
 | `backends/fem/core/fem_mechanical_solver_policy.cpp` | `resolve_fem_mechanical_cpu_solver_policy` | FEM CPU linear solver selection policy (`oneMKL PARDISO` In-Core/OOC, distributed `MUMPS` BLR, `HyprePCG + HypreBoomerAMG`, explicit lumped mass, dense direct fallback) with fail-closed `TangentPlaneImex` & GPU-on-CPU guards. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `compute_prism6_mitc6_eas1_element_stiffness` | `MITC6/ANS + EAS-1` anti-locking `Prism6` stiffness (rank 12, torsion 1/36), `Tet10`/`Hex8` $\bar{\mathbf{B}}$ ($P_2/P_0$), split `12`-pt magnetoelastic RHS quadrature, and exact discrete variational adjoint $\mathbf{H}_{\text{mel}}$. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `FemElasticOperators::coupling_quadrature_order` | Shared CPU/CUDA tetrahedral rule for projected nodal magnetoelastic stress and energy density. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp` | `resolve_ade_cfs_pml` | Per-material Cartesian stretch and local inertia-memory quadrature for both FEM lanes. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp` | `sample_thermal_force` | Displacement-form `ADE-CFS-PML`, `SpongeAbl`, `LysmerKuhlemeyer`, IDT/Thomsen/Harmonic/Tabulated acoustic drives, and quadrature-sampled FDT Langevin noise matching $2k_B T \mathbf{D}_h \Delta t$. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/quasistatic_mechanics.cpp` | `solve_equilibrium` | Baseline CPU `HyprePCG + HypreBoomerAMG` (`SetElasticityOptions`) quasistatic elasticity solver with Fredholm check, RBM orthogonal projection, and primal-dual energy increment $\Delta\mathcal{E}_{\text{mech}}^*$ for `PGBB`/`NCG`. | `implemented` |
