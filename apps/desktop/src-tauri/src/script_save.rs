@@ -336,6 +336,197 @@ pub async fn script_save_new(
     .await
 }
 
+/// Request for R2-compliant `script_save_and_bind`: the renderer proposes at most
+/// a safe leaf filename and the UTF-8 script text. Any unknown field (such as a
+/// renderer-supplied filesystem `path` or `target_path`) is rejected at deserialization.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptSaveAndBindRequest {
+    /// Leaf file name proposed in the native Save dialog; path separators and `..`
+    /// traversal are rejected strictly before any dialog is shown.
+    pub suggested_name: String,
+    /// Full UTF-8 script source text. Leading UTF-8 BOM is stripped; CRLF/LF line
+    /// endings are preserved verbatim without injecting extra lines.
+    pub text: String,
+    /// Optional opaque session scope metadata recorded in workspace provenance
+    /// (never interpreted as a filesystem path).
+    #[serde(default)]
+    pub session_scope_key: Option<String>,
+}
+
+/// Validated `script_save_and_bind` payload ready for the native OS Save dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedSaveAndBind {
+    pub file_name: String,
+    pub text: String,
+    pub session_scope_key: Option<String>,
+}
+
+/// Strictly validates a renderer-suggested leaf file name for `script_save_and_bind`.
+/// Rejects path separators, parent traversal (`..`), drive/ADS colons, NUL bytes,
+/// and control characters before normalizing to a safe `.py` leaf name.
+pub fn validate_suggested_leaf_name(suggested: &str) -> Result<String, String> {
+    if suggested.contains('\0') {
+        return Err("the suggested file name contains a NUL character".to_string());
+    }
+    if suggested.chars().any(char::is_control) {
+        return Err("the suggested file name contains control characters".to_string());
+    }
+    if suggested.contains('/') || suggested.contains('\\') {
+        return Err(
+            "the suggested file name must be a plain leaf name without path separators".to_string(),
+        );
+    }
+    if suggested.contains(':') {
+        return Err(
+            "the suggested file name must not contain a drive or stream separator (':')"
+                .to_string(),
+        );
+    }
+    if suggested.contains("..") {
+        return Err(
+            "the suggested file name must not contain parent directory traversal ('..')".to_string(),
+        );
+    }
+    let trimmed = suggested.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_FILE_NAME.to_string());
+    }
+    if trimmed == "." {
+        return Err("the suggested file name must be a valid leaf file name".to_string());
+    }
+    Ok(sanitize_file_name(trimmed))
+}
+
+/// Validates a `script_save_and_bind` request before any Save dialog is shown.
+/// Strips a leading UTF-8 BOM while preserving exact CRLF (`\r\n`) or LF (`\n`) bytes.
+pub fn prepare_save_and_bind(
+    request: &ScriptSaveAndBindRequest,
+) -> Result<PreparedSaveAndBind, String> {
+    let file_name = validate_suggested_leaf_name(&request.suggested_name)?;
+    if request.text.contains('\0') {
+        return Err("the script contains a NUL character".to_string());
+    }
+    let text = request
+        .text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&request.text)
+        .to_string();
+    if text.trim().is_empty() {
+        return Err("the script is empty".to_string());
+    }
+    if text.len() as u64 > MAX_SCRIPT_BYTES {
+        return Err("the script is larger than 1 MiB".to_string());
+    }
+    let session_scope_key = match request.session_scope_key.as_deref() {
+        None => None,
+        Some(raw) => {
+            if raw.contains('\0') || raw.chars().any(char::is_control) {
+                return Err("the session scope key contains control characters".to_string());
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > MAX_ORIGIN_ID_CHARS {
+                return Err("the session scope key is too long".to_string());
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    };
+    Ok(PreparedSaveAndBind {
+        file_name,
+        text,
+        session_scope_key,
+    })
+}
+
+/// Records `save` and `open` for a script saved via `script_save_and_bind` and
+/// returns the registered opaque `WorkspaceItem`.
+pub fn record_saved_and_bound_script(
+    workspace: &Workspace,
+    path: &Path,
+    session_scope_key: Option<&str>,
+) -> Result<WorkspaceItem, String> {
+    let mut detail = serde_json::Map::new();
+    detail.insert("origin".to_string(), json!("script_editor"));
+    detail.insert("bound_via_save_dialog".to_string(), json!(true));
+    if let Some(scope_key) = session_scope_key {
+        detail.insert("session_scope_key".to_string(), json!(scope_key));
+    }
+    let detail_val = serde_json::Value::Object(detail);
+    let meta_patch = json!({
+        "origin": "script_editor",
+        "bound_via_save_dialog": true,
+    });
+    workspace
+        .record(
+            &RecordEvent::new(ItemKind::Script, path, EventKind::Save, Actor::Desktop)
+                .with_detail(detail_val)
+                .with_meta_patch(meta_patch),
+        )
+        .map_err(|error| format!("the workspace database refused the saved script: {error}"))?;
+    workspace_commands::record_script_open(workspace, path)
+}
+
+/// Executes the host side of `script_save_and_bind` given the native dialog's result.
+/// Returns `Ok(None)` when the dialog was cancelled (`chosen == None`), writing nothing
+/// and leaving the workspace untouched.
+pub fn save_and_bind_choice(
+    workspace: &Workspace,
+    chosen: Option<&Path>,
+    prepared: &PreparedSaveAndBind,
+) -> Result<Option<WorkspaceItem>, String> {
+    let Some(chosen) = chosen else {
+        return Ok(None);
+    };
+    let (target, replace_confirmed) = resolve_target(chosen)?;
+    write_script_atomic(&target, &prepared.text, replace_confirmed)?;
+    record_saved_and_bound_script(workspace, &target, prepared.session_scope_key.as_deref())
+        .map(Some)
+        .map_err(|error| {
+            format!(
+                "the script was saved to {} but could not be registered in the workspace: {error}",
+                workspace_commands::display_path(&target.display().to_string())
+            )
+        })
+}
+
+/// Shows the native Save dialog, atomically writes the active script text as
+/// UTF-8 without BOM (preserving CRLF/LF), registers the chosen path in the
+/// desktop workspace database, and returns the resulting `WorkspaceItem`.
+/// Resolves to `None` when the person cancels the dialog. The renderer never
+/// supplies a destination filesystem path, and the script is never executed.
+#[tauri::command]
+pub async fn script_save_and_bind(
+    app: AppHandle,
+    workspace: State<'_, WorkspaceHost>,
+    request: ScriptSaveAndBindRequest,
+) -> Result<Option<WorkspaceItem>, String> {
+    let prepared = prepare_save_and_bind(&request)?;
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Save and bind Fullmag script")
+        .add_filter("Python script", &["py"])
+        .set_file_name(prepared.file_name.clone());
+    if let Some(folder) = default_folder(&app) {
+        dialog = dialog.set_directory(folder);
+    }
+    let Some(picked) = dialog.blocking_save_file() else {
+        return Ok(None);
+    };
+    let chosen = picked
+        .into_path()
+        .map_err(|_| "the chosen path is not available on this platform".to_string())?;
+    workspace_commands::run(
+        workspace.inner().clone(),
+        workspace_commands::legacy_index_path(&app),
+        move |ws, _| save_and_bind_choice(ws, Some(&chosen), &prepared),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,5 +696,195 @@ mod tests {
         let error = save_and_record(&ws, &dir.path().join("note"), &prepared).unwrap_err();
         assert!(error.contains("already exists"), "{error}");
         assert_eq!(fs::read_to_string(dir.path().join("note.py")).unwrap(), "mine\n");
+    }
+
+    #[test]
+    fn save_and_bind_rejects_unknown_path_fields_and_traversal_suggested_names() {
+        // R2: renderer must never supply a destination filesystem path field.
+        let path_injection = serde_json::from_value::<ScriptSaveAndBindRequest>(json!({
+            "suggested_name": "study.py",
+            "text": "import fullmag as fm\n",
+            "path": "/tmp/attacker.py"
+        }));
+        assert!(
+            path_injection.is_err(),
+            "unknown path field must be rejected by deny_unknown_fields"
+        );
+
+        for bad_name in [
+            "../escape.py",
+            "..\\escape.py",
+            "sub/dir/study.py",
+            "sub\\study.py",
+            "C:study.py",
+            "study.py:stream",
+            "bad\0name.py",
+            "bad\nname.py",
+            ".",
+            "..",
+        ] {
+            let req = ScriptSaveAndBindRequest {
+                suggested_name: bad_name.to_string(),
+                text: "import fullmag as fm\n".to_string(),
+                session_scope_key: None,
+            };
+            assert!(
+                prepare_save_and_bind(&req).is_err(),
+                "invalid suggested_name `{bad_name:?}` must be rejected"
+            );
+        }
+
+        // Empty / BOM-only / NUL / oversized text and control-char scope keys are rejected.
+        for bad_text in ["", "   \n", "\u{feff}  \r\n", "x = 1\0"] {
+            assert!(
+                prepare_save_and_bind(&ScriptSaveAndBindRequest {
+                    suggested_name: "ok.py".to_string(),
+                    text: bad_text.to_string(),
+                    session_scope_key: None,
+                })
+                .is_err(),
+                "invalid script text `{bad_text:?}` must be rejected"
+            );
+        }
+        let oversized = "x".repeat(MAX_SCRIPT_BYTES as usize + 1);
+        assert!(prepare_save_and_bind(&ScriptSaveAndBindRequest {
+            suggested_name: "ok.py".to_string(),
+            text: oversized,
+            session_scope_key: None,
+        })
+        .unwrap_err()
+        .contains("1 MiB"));
+        assert!(prepare_save_and_bind(&ScriptSaveAndBindRequest {
+            suggested_name: "ok.py".to_string(),
+            text: "x = 1\n".to_string(),
+            session_scope_key: Some("bad\nscope".to_string()),
+        })
+        .is_err());
+
+        // Valid leaf names and empty fallback normalize safely.
+        let empty = prepare_save_and_bind(&ScriptSaveAndBindRequest {
+            suggested_name: "   ".to_string(),
+            text: "x = 1\n".to_string(),
+            session_scope_key: Some("sess-1:epoch-2:rev-3".to_string()),
+        })
+        .unwrap();
+        assert_eq!(empty.file_name, "script.py");
+        assert_eq!(
+            empty.session_scope_key.as_deref(),
+            Some("sess-1:epoch-2:rev-3")
+        );
+
+        let reserved = prepare_save_and_bind(&ScriptSaveAndBindRequest {
+            suggested_name: "CON.py".to_string(),
+            text: "x = 1\n".to_string(),
+            session_scope_key: None,
+        })
+        .unwrap();
+        assert_eq!(reserved.file_name, "_CON.py");
+    }
+
+    #[test]
+    fn save_and_bind_preserves_crlf_and_lf_without_bom_writes_atomically_and_registers_workspace_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace(dir.path());
+
+        // 1. CRLF + leading BOM -> BOM stripped, CRLF preserved byte-for-byte, no banner injected.
+        let crlf_req = ScriptSaveAndBindRequest {
+            suggested_name: "win_study.py".to_string(),
+            text: "\u{feff}import fullmag as fm\r\nMS = 800e3\r\n".to_string(),
+            session_scope_key: Some("scope:1:2".to_string()),
+        };
+        let crlf_prepared = prepare_save_and_bind(&crlf_req).unwrap();
+        assert_eq!(crlf_prepared.file_name, "win_study.py");
+        let crlf_target = dir.path().join("win_study.py");
+        let crlf_item = save_and_bind_choice(&ws, Some(&crlf_target), &crlf_prepared)
+            .unwrap()
+            .expect("confirmed dialog choice must return WorkspaceItem");
+        let crlf_bytes = fs::read(&crlf_target).unwrap();
+        assert!(!crlf_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert_eq!(crlf_bytes, b"import fullmag as fm\r\nMS = 800e3\r\n");
+
+        // Verify opaque WorkspaceItem registration + Save & Open events.
+        assert!(crlf_item.id > 0);
+        assert_eq!(crlf_item.kind, "script");
+        assert_eq!(crlf_item.name, "win_study");
+        assert_eq!(crlf_item.meta["origin"], "script_editor");
+        assert_eq!(crlf_item.meta["bound_via_save_dialog"], true);
+        assert_eq!(crlf_item.meta["uses_fullmag"], true);
+        let history = workspace_commands::item_history(&ws, crlf_item.id, None).unwrap();
+        let kinds: Vec<_> = history.events.iter().map(|e| (e.kind, e.actor)).collect();
+        assert!(kinds.contains(&("save", "desktop")), "{kinds:?}");
+        assert!(kinds.contains(&("open", "desktop")), "{kinds:?}");
+        let reopened = workspace_commands::open_script_by_id(&ws, crlf_item.id).unwrap();
+        assert_eq!(reopened.id, crlf_item.id);
+        assert_eq!(reopened.kind, "script");
+
+        // 2. LF preserved verbatim, no leftover .tmp files in directory.
+        let lf_req = ScriptSaveAndBindRequest {
+            suggested_name: "unix_study".to_string(),
+            text: "import fullmag as fm\nMS = 900e3\n".to_string(),
+            session_scope_key: None,
+        };
+        let lf_prepared = prepare_save_and_bind(&lf_req).unwrap();
+        assert_eq!(lf_prepared.file_name, "unix_study.py");
+        let lf_target = dir.path().join("unix_study.py");
+        let lf_item = save_and_bind_choice(&ws, Some(&lf_target), &lf_prepared)
+            .unwrap()
+            .expect("LF save returns WorkspaceItem");
+        assert_eq!(
+            fs::read(&lf_target).unwrap(),
+            b"import fullmag as fm\nMS = 900e3\n"
+        );
+        assert_ne!(lf_item.id, crlf_item.id);
+
+        let entries: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name.ends_with(".tmp")),
+            "no temporary files may remain after atomic rename: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn save_and_bind_returns_none_on_dialog_cancel_and_refuses_unconfirmed_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace(dir.path());
+        let existing = dir.path().join("existing.py");
+        fs::write(&existing, b"original_bytes\n").unwrap();
+
+        let prepared = prepare_save_and_bind(&ScriptSaveAndBindRequest {
+            suggested_name: "existing.py".to_string(),
+            text: "replacement_bytes\n".to_string(),
+            session_scope_key: None,
+        })
+        .unwrap();
+
+        // 1. Dialog cancelled (`None`) -> returns Ok(None), writes nothing, records nothing.
+        let cancelled = save_and_bind_choice(&ws, None, &prepared).unwrap();
+        assert!(cancelled.is_none());
+        assert_eq!(fs::read(&existing).unwrap(), b"original_bytes\n");
+        let items = workspace_commands::list_items(
+            &ws,
+            &workspace_commands::WorkspaceListQuery {
+                kind: workspace_commands::KindFilter::Script,
+                sort: None,
+                search: None,
+                limit: None,
+                include_missing: None,
+            },
+        )
+        .unwrap();
+        assert!(items.is_empty(), "cancelled dialog must not register workspace items");
+
+        // 2. Chosen path without `.py` that maps to existing `existing.py` -> refused (unconfirmed).
+        let unconfirmed_err =
+            save_and_bind_choice(&ws, Some(&dir.path().join("existing")), &prepared).unwrap_err();
+        assert!(
+            unconfirmed_err.contains("already exists"),
+            "unexpected error: {unconfirmed_err}"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"original_bytes\n");
     }
 }
