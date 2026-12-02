@@ -64,7 +64,7 @@ struct MagnonPolaronEigenResult {
     int static_hessian_null_dim = -1;
     bool base_inertia_matches_kernel = false;
     int mpi_size = 1;
-    int cudss_npivots = 0;
+    int cudss_npivots = -2;  // -2 unused, -1 unavailable, otherwise measured.
 };
 
 /// Options for coupled driven frequency response sweep.
@@ -73,7 +73,7 @@ struct MagnonPolaronDrivenResult {
     std::string solver_family;
     std::vector<UnscaledDrivenResponsePoint> points;
     double max_block_residual = 0.0;
-    int cudss_npivots = 0;
+    int cudss_npivots = -2;  // -2 unused, -1 unavailable, otherwise measured.
 };
 
 #if FULLMAG_HAS_MFEM_STACK
@@ -163,7 +163,7 @@ bool execute_coupled_magnon_polaron_api(
     double *out_mean_delta_u_re_im,
     double *out_disp_amplitude_m,
     uint32_t *out_mode_count_found,
-    std::string &error);
+    std::string &error, int32_t *out_max_cudss_pivots = nullptr);
 
 /// Run Task 13 kernel & physics verification probes returning JSON.
 bool run_fem_magnon_polaron_probe_json(

@@ -654,6 +654,26 @@ bool compute_lossless_sylvester_inertia_cudss(
 // 2. GPU Complex cuDSS Driven Frequency Response Sweep (CUDSS_C_64F)
 // ============================================================================
 
+namespace {
+bool read_cudss_pivot_count(cudssHandle_t handle, cudssData_t data, bool hermitian,
+                            int32_t &count, std::string &error) {
+    size_t written = 0;
+    count = -1;
+    const auto status = cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &count, sizeof(count), &written);
+    if (status == CUDSS_STATUS_NOT_SUPPORTED && !hermitian) {
+        count = -1;
+        return true;
+    }
+    if (status != CUDSS_STATUS_SUCCESS || written != sizeof(count) || count < 0) {
+        error = "cuDSS failed to return a complete NPIVOTS diagnostic (status=" +
+                std::to_string(static_cast<int>(status)) + ")";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 bool solve_magnon_polaron_driven_gpu_cudss(
     const CoupledMagnonPolaronPencil &pencil,
     const std::vector<double> &frequencies_hz,
@@ -827,22 +847,18 @@ bool solve_magnon_polaron_driven_gpu_cudss(
             error = "solve_magnon_polaron_driven_gpu_cudss: CUDSS_DATA_INFO=" + std::to_string(info);
             return false;
         }
-        if (use_hermitian) {
-            int32_t npiv = 0;
-            if (cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &npiv, sizeof(npiv), &written) != CUDSS_STATUS_SUCCESS) {
-                cleanup();
-                error = "solve_magnon_polaron_driven_gpu_cudss: failed to query CUDSS_DATA_NPIVOTS";
-                return false;
-            }
-            max_npivots = std::max(max_npivots, static_cast<int>(npiv));
-            if (npiv != 0) {
-                cleanup();
-                error = "solve_magnon_polaron_driven_gpu_cudss: cuDSS reported perturbed pivots NPIVOTS=" +
-                        std::to_string(npiv) + " at f=" + std::to_string(f_hz) +
-                        " (04 §4.1.5 requires NPIVOTS == 0)";
-                return false;
-            }
+        int32_t pivots = -1;
+        if (!read_cudss_pivot_count(handle, data, use_hermitian, pivots, error)) {
+            cleanup();
+            return false;
         }
+        if (use_hermitian && pivots != 0) {
+            cleanup();
+            error = "Hermitian cuDSS factorization perturbed pivots at f=" + std::to_string(f_hz);
+            return false;
+        }
+        if (pivots < 0) max_npivots = -1;
+        else if (max_npivots >= 0) max_npivots = std::max(max_npivots, static_cast<int>(pivots));
 
         std::vector<Complex> q_t(h_sol.begin(), h_sol.begin() + pencil.n_q);
         std::vector<Complex> phi_t(h_sol.begin() + pencil.n_q, h_sol.begin() + off_u);
@@ -850,7 +866,7 @@ bool solve_magnon_polaron_driven_gpu_cudss(
 
         UnscaledDrivenResponsePoint pt = unscale_and_certify_driven_point(
             pencil, omega, q_t, phi_t, u_t, f_q_drive, f_u_drive);
-        if (residual_tol > 0.0 && pt.max_block_residual > residual_tol) {
+        if (!std::isfinite(pt.max_block_residual) || (residual_tol > 0.0 && pt.max_block_residual > residual_tol)) {
             cleanup();
             error = "solve_magnon_polaron_driven_gpu_cudss: unscaled block residual " +
                     std::to_string(pt.max_block_residual) + " exceeded tolerance " +
@@ -1031,13 +1047,11 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
             const bool info_ok =
                 cudssDataGet(cudss, cudss_data, CUDSS_DATA_INFO, &info, sizeof(info), &written) == CUDSS_STATUS_SUCCESS &&
                 info == 0;
-            observed_npivots = 0;
-            bool npiv_ok = true;
-            if (use_hermitian) {
-                npiv_ok =
-                    (cudssDataGet(cudss, cudss_data, CUDSS_DATA_NPIVOTS, &observed_npivots, sizeof(observed_npivots), &written) == CUDSS_STATUS_SUCCESS);
+            if (info_ok && !read_cudss_pivot_count(cudss, cudss_data, use_hermitian, observed_npivots, error)) {
+                cleanup();
+                return false;
             }
-            if (info_ok && (!use_hermitian || (npiv_ok && observed_npivots == 0))) {
+            if (info_ok && (!use_hermitian || observed_npivots == 0)) {
                 factor_ok = true;
                 break;
             }

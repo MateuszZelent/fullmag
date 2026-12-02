@@ -2361,7 +2361,7 @@ bool solve_magnon_polaron_driven_cpu(
         UnscaledDrivenResponsePoint pt_res =
             unscale_and_certify_driven_point(pencil, omega, qt, pt, ut, f_q_drive, f_u_drive);
         out_result.max_block_residual = std::max(out_result.max_block_residual, pt_res.max_block_residual);
-        if (residual_tol > 0.0 && pt_res.max_block_residual > residual_tol) {
+        if (!std::isfinite(pt_res.max_block_residual) || (residual_tol > 0.0 && pt_res.max_block_residual > residual_tol)) {
             error = "solve_magnon_polaron_driven_cpu: unscaled block residual " +
                     std::to_string(pt_res.max_block_residual) + " exceeded tolerance " +
                     std::to_string(residual_tol) + " at f=" + std::to_string(f_hz) + " Hz";
@@ -2479,9 +2479,10 @@ bool execute_coupled_magnon_polaron_api(
     double *out_mean_delta_u_re_im,
     double *out_disp_amplitude_m,
     uint32_t *out_mode_count_found,
-    std::string &error)
+    std::string &error, int32_t *out_max_cudss_pivots)
 {
     error.clear();
+    if (out_max_cudss_pivots) *out_max_cudss_pivots = -2;
 
     if (desc.abi_version != FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION ||
         desc.struct_size != sizeof(fullmag_fem_magnon_polaron_desc_v1)) {
@@ -2802,6 +2803,7 @@ bool execute_coupled_magnon_polaron_api(
 
         const size_t n_parent = static_cast<size_t>(ctx.mesh.n_nodes);
         const size_t n_mech = static_cast<size_t>(mech_space.n_mech_vertices);
+        if (out_max_cudss_pivots) *out_max_cudss_pivots = dres.cudss_npivots;
         // Stride in out_modes_q_u_re_im per frequency point:
         //   2 * (2 * n_parent [tangent q1,q2 complex] + 3 * n_parent [delta_u_xyz on parent nodes]) doubles!
         const size_t stride_doubles = 10u * n_parent;
@@ -2943,6 +2945,12 @@ bool execute_coupled_magnon_polaron_api(
             }
         }
 
+        if (out_max_cudss_pivots) {
+            if (eres.cudss_npivots == -1) *out_max_cudss_pivots = -1;
+            else if (*out_max_cudss_pivots != -1) {
+                *out_max_cudss_pivots = std::max(*out_max_cudss_pivots, static_cast<int32_t>(eres.cudss_npivots));
+            }
+        }
         // I4: Never silently truncate FrequencyWindow Sylvester-certified modes below certified count!
         if (eopts.use_frequency_window && eopts.use_sylvester_inertia &&
             static_cast<uint32_t>(eres.modes.size()) > n_req) {
@@ -3075,6 +3083,12 @@ bool probe_fix_round1_audit_checks(std::string &out_json, std::string &error) {
     for (auto &v : ut_corrupt) v *= 1.5;
     const UnscaledModeCertification corrupt_cert =
         unscale_and_certify_mode(p, clean_mode.omega_rad_s, qt, pt, ut_corrupt, nullptr);
+    ut_corrupt.front() = std::numeric_limits<double>::quiet_NaN();
+    const auto invalid = unscale_and_certify_mode(p, clean_mode.omega_rad_s, qt, pt, ut_corrupt, nullptr);
+    if (std::isfinite(invalid.max_block_residual)) {
+        error = "a non-finite elastic block passed modal certification";
+        return false;
+    }
 
     // 2. C3: Non-uniform helical equilibrium m0(z) = (cos(Qz), sin(Qz), 0) with Q = 2*pi/Lz
     //    on periodic cube, A_ex > 0, H_ext = 0, B = 0:

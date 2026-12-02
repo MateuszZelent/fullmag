@@ -910,6 +910,13 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
         sweep_cpl = json.loads(
             (out_cpl / "response" / "magnetic_response_sweep.v1.json").read_text(encoding="utf-8")
         )
+        pivots = sweep_cpl["cudss_npivots_max"]
+        if device == "cpu":
+            assert sweep_cpl["cudss_npivots_status"] == "not_applicable" and pivots is None
+        elif sweep_cpl["cudss_npivots_status"] == "measured":
+            assert isinstance(pivots, int) and pivots >= 0
+        else:
+            assert sweep_cpl["cudss_npivots_status"] == "unsupported" and pivots is None
         for fi, f_hz in enumerate(freqs):
             diff_norm = float(np.linalg.norm(m_cpl[fi] - m_mag[fi]))
             ref_norm = max(float(np.linalg.norm(m_mag[fi])), 1.0e-30)

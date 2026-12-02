@@ -30,7 +30,7 @@ both direct GPU Cholesky (`GpuElasticCudssSolver` with Frozen-Factor PCG) and ma
 | Solver | Device | Status | Scope and evidence summary |
 |---|---|---|---|
 | FEM | CPU | `implemented` | Executable single-node & MPI `SubMesh` + `FaceKey`, 3-constraint `ParMETIS` (`ncon = 3`) + `ParSubMesh::CreateFromDomain`, `MITC6/ANS+EAS-1`, `Tet10` $\bar{\mathbf{B}}$, Intel `oneMKL PARDISO` (In-Core, NVMe OOC, Frozen-Factor PCG + `mkl_sparse_d_mv` Inspector-Executor), distributed `MUMPS` BLR & exact Sylvester inertia, distributed `HyprePCG+BoomerAMG(SetElasticityOptions)`, `Central Difference`, `Generalized-α`, `ADE-CFS-PML`, acoustic drives, and quadrature FDT implemented in `backends/fem/cpu/mfem/mechanics/*`. |
-| FEM | GPU | `implemented` | Executable GPU-resident `GpuElasticCudssSolver` (cuDSS Cholesky + `CudssDeviceGraph` + sync-free Frozen-Factor PCG with explicit Euclidean residual), `CeedElasticOperator` (`libCEED` PA + `Hex27` LOR + `Tet10`/`Prism15` $p$-MG), dual-path `Hypre 3.1.0` GPU `BoomerAMG` (`coarse_relax_type = 18`, 6-RBM `GM-2` migration), `DeviceCsrTriple` (quadrature-point gradients and magnetic interpolation), GPU `ADE-CFS-PML`/drives/Philox FDT/Defect-Correction `RK45`, and primal-dual `PGBB`/`NCG` implemented in `backends/fem/gpu/cuda/mechanics/*` with zero hot-loop compute H2D/D2H/host sync. |
+| FEM | GPU | `implemented` | Executable GPU-resident `GpuElasticCudssSolver` (cuDSS Cholesky + `CudssDeviceGraph` + sync-free Frozen-Factor PCG with explicit Euclidean residual), `CeedElasticOperator` (`libCEED` PA + `Hex27` LOR + `Tet10`/`Prism15` $p$-MG), dual-path `Hypre 3.1.0` GPU `BoomerAMG` (`coarse_relax_type = 18`, 6-RBM `GM-2` migration), `DeviceCsrTriple` (quadrature-point gradients and magnetic interpolation), GPU `ADE-CFS-PML`/drives/Philox FDT/Defect-Correction `RK45`, and primal-dual `PGBB`/`NCG` implemented in `backends/fem/gpu/cuda/mechanics/*` with device-resident field operations. The free-DOF residual certification reads two scalar norms and synchronizes the solve stream. |
 | FDM | CPU | `not-applicable` | FDM small-strain magnetoelasticity is owned by `docs/physics/0710-fdm-magnetoelastic-small-strain.md`. |
 | FDM | GPU | `not-applicable` | FDM small-strain magnetoelasticity is owned by `docs/physics/0710-fdm-magnetoelastic-small-strain.md`. |
 
@@ -390,7 +390,7 @@ flags (`ncon = 3`).
     (`SetInterpVecVariant(2)`) + 6 RBM vectors via `--enable-unified-memory` (`cudaMemPrefetchAsync`)
     or isolated RAII `hypre_ParAMGData` migration (`hypre_amg_internal_migrate.cpp`).
   Both paths enforce GPU coarse-grid $\ell_1$-Jacobi `type 18` (`max_coarse_size = 96`, 4 sweeps)
-  with zero hot-loop compute H2D/D2H bytes.
+  with device-resident preconditioner application. Convergence checks may transfer scalar norms to the host.
 - **CPU HPC (`oneMKL PARDISO`, 3-weight `ParMETIS`, `MUMPS` BLR, distributed `HypreBoomerAMG`):**
   `oneMKL PARDISO` uses `upper_triangle_csr_with_diagonal` for symmetric/Hermitian types
   (`mtype = 2`: `iparm[7]=0, iparm[23]=1, iparm[24]=2` In-Core; `mtype in {-2, 6, -4}` or OOC:

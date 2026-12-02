@@ -5083,6 +5083,14 @@ FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_ext_v1(
     fullmag_fem_magnon_polaron_result_v1 *out
 );
 
+/* Maximum cuDSS pivot count, -1 if unavailable, -2 when the algorithm did not use cuDSS. */
+FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_diagnostics_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots
+);
+
 FULLMAG_FEM_API int fullmag_fem_magnon_polaron_probe_v1(
     const char *case_name,
     char *out_json,

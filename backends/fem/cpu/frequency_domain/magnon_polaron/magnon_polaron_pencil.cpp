@@ -60,6 +60,16 @@ inline double l2_norm_complex(const std::vector<Complex> &v) noexcept {
     return std::sqrt(acc);
 }
 
+double block_rel_residual(double res_norm, double active_terms_norm, double coupled_row_scale) noexcept {
+    if (!std::isfinite(res_norm) || !std::isfinite(active_terms_norm) || !std::isfinite(coupled_row_scale))
+        return std::numeric_limits<double>::infinity();
+    constexpr double eps_min = 1.0e-30;
+    const double threshold = 1.0e-12 * coupled_row_scale;
+    if (coupled_row_scale > eps_min && active_terms_norm <= threshold && res_norm <= threshold)
+        return res_norm / (coupled_row_scale + eps_min);
+    return res_norm / (active_terms_norm + eps_min);
+}
+
 inline ComplexCsrMatrix scale_csr(const ComplexCsrMatrix &in, Complex factor) {
     ComplexCsrMatrix out = in;
     for (auto &v : out.values) {
@@ -909,20 +919,8 @@ UnscaledModeCertification unscale_and_certify_mode(
     //    Fall back to the coupled row scale ONLY when a block is genuinely decoupled at
     //    floating-point zero in BOTH its operator terms AND its residual (e.g. a pure
     //    longitudinal LA phonon mode with q = 0 and A_qu u = 0 to machine precision).
-    constexpr double eps_min = 1.0e-30;
-    auto block_rel_residual = [](double res_norm, double active_terms_norm, double coupled_row_scale) -> double {
-        const double decouple_thresh = 1.0e-12 * coupled_row_scale;
-        if (coupled_row_scale > eps_min &&
-            active_terms_norm <= decouple_thresh &&
-            res_norm <= decouple_thresh) {
-            return res_norm / (coupled_row_scale + eps_min);
-        }
-        return res_norm / (active_terms_norm + eps_min);
-    };
-    const double z_tilde_norm = std::sqrt(
-        l2_norm_complex(q_tilde) * l2_norm_complex(q_tilde) +
-        l2_norm_complex(phi_tilde) * l2_norm_complex(phi_tilde) +
-        l2_norm_complex(u_tilde) * l2_norm_complex(u_tilde));
+    const double z_tilde_norm = std::hypot(
+        l2_norm_complex(q_tilde), l2_norm_complex(phi_tilde), l2_norm_complex(u_tilde));
     const double row_scale_q = pencil.scales.e_scale_j * z_tilde_norm;
     const double row_scale_phi = (pencil.scales.phi_ref_a > 0.0)
         ? (pencil.scales.e_scale_j / (kMu0 * pencil.scales.phi_ref_a)) * z_tilde_norm
@@ -1035,20 +1033,8 @@ UnscaledDrivenResponsePoint unscale_and_certify_driven_point(
         pt.u_full[full] = pencil.displacement_envelope_at(pt.u, full);
     }
 
-    constexpr double eps_min = 1.0e-30;
-    auto block_rel_residual = [](double res_norm, double active_terms_norm, double coupled_row_scale) -> double {
-        const double decouple_thresh = 1.0e-12 * coupled_row_scale;
-        if (coupled_row_scale > eps_min &&
-            active_terms_norm <= decouple_thresh &&
-            res_norm <= decouple_thresh) {
-            return res_norm / (coupled_row_scale + eps_min);
-        }
-        return res_norm / (active_terms_norm + eps_min);
-    };
-    const double x_tilde_norm = std::sqrt(
-        l2_norm_complex(q_tilde) * l2_norm_complex(q_tilde) +
-        l2_norm_complex(phi_tilde) * l2_norm_complex(phi_tilde) +
-        l2_norm_complex(u_tilde) * l2_norm_complex(u_tilde));
+    const double x_tilde_norm = std::hypot(
+        l2_norm_complex(q_tilde), l2_norm_complex(phi_tilde), l2_norm_complex(u_tilde));
     const double row_scale_q = pencil.scales.e_scale_j * x_tilde_norm;
     const double row_scale_phi = (pencil.scales.phi_ref_a > 0.0)
         ? (pencil.scales.e_scale_j / (kMu0 * pencil.scales.phi_ref_a)) * x_tilde_norm

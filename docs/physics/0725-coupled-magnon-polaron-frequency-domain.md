@@ -147,7 +147,11 @@ Its active-cell mean and maximum vector modulus reproduce the two scalar outputs
 For FDM harmonic balance, a cuDSS pivot count carries the status `measured`,
 `unsupported` or `not_applicable`. A successful factorization on a device
 without this diagnostic is certified by its original SI block residuals.
-An error reading an available diagnostic fails the solve.
+An error reading an available diagnostic fails the solve. FEM reports the maximum
+measured cuDSS pivot count for a sweep or path in `cudss_npivots_max`, together
+with its status. A lossless Hermitian inertia count requires a measured zero.
+Each active magnetic, potential and mechanical residual must be finite before
+the solver accepts a forced response or a positive-frequency mode.
 
 For FEM driven response, `SaveResponse("u_complex")` publishes these values in meters
 at `response/field_payloads.zarr/frequency_NNNN/u_complex`. Each frequency point and

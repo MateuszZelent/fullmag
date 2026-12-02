@@ -3770,6 +3770,8 @@ pub(crate) struct NativeCoupledMagnonPolaronResponse {
     pub modes_q_u_re_im: Vec<f64>,
     pub stride_doubles: usize,
     pub mode_count_found: u32,
+    pub measured_cudss_pivots: Option<u32>,
+    pub cudss_pivot_status: &'static str,
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -6085,8 +6087,11 @@ impl NativeFemBackend {
             out_modes_q_u_re_im: out_modes_q_u.as_mut_ptr(),
         };
 
+        let mut max_pivots = -2;
         let rc = unsafe {
-            ffi::fullmag_fem_solve_coupled_magnon_polaron_ext_v1(&mp_desc, &mp_ext, &mut mp_out)
+            ffi::fullmag_fem_solve_coupled_magnon_polaron_diagnostics_v1(
+                &mp_desc, &mp_ext, &mut mp_out, &mut max_pivots,
+            )
         };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("Coupled FEM magnon-polaron solve failed"));
@@ -6102,6 +6107,12 @@ impl NativeFemBackend {
             modes_q_u_re_im: out_modes_q_u,
             stride_doubles,
             mode_count_found: out_mode_count_found,
+            measured_cudss_pivots: u32::try_from(max_pivots).ok(),
+            cudss_pivot_status: match max_pivots {
+                -2 => "not_applicable",
+                -1 => "unsupported",
+                _ => "measured",
+            },
         })
     }
 

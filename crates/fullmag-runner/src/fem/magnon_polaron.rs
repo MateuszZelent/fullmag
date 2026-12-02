@@ -1185,6 +1185,8 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         let sweep_v1 = serde_json::json!({
             "schema_version": "magnetic_response_sweep.v1",
             "backend_engine_id": engine_id,
+            "cudss_npivots_max": resp.measured_cudss_pivots,
+            "cudss_npivots_status": resp.cudss_pivot_status,
             "solver_model": solver_model,
             "damping_policy": if include_damping { "include" } else { "ignore" },
             "lane_classification": if use_gpu { "fem_gpu_cudss_coupled" } else { "fem_cpu_pardiso_coupled" },
@@ -1209,6 +1211,8 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             "complete": true,
             "interrupted": false,
             "backend_engine_id": engine_id,
+            "cudss_npivots_max": resp.measured_cudss_pivots,
+            "cudss_npivots_status": resp.cudss_pivot_status,
             "solver_model": solver_model,
             "coupled_mechanics": true,
             "frequency_point_artifact_paths": point_paths,
@@ -1531,6 +1535,8 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
             "schema_version": "eigen_solver_diagnostics.v1",
             "status": "ready",
             "backend_engine_id": engine_id,
+            "cudss_npivots_max": resp.measured_cudss_pivots,
+            "cudss_npivots_status": resp.cudss_pivot_status,
             "coupled_mechanics": true,
             "mode_count_found": resp.mode_count_found,
         });

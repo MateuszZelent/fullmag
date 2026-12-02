@@ -8717,6 +8717,15 @@ int fullmag_fem_solve_coupled_magnon_polaron_ext_v1(
     const fullmag_fem_magnon_polaron_ext_v1 *ext,
     fullmag_fem_magnon_polaron_result_v1 *out
 ) {
+    return fullmag_fem_solve_coupled_magnon_polaron_diagnostics_v1(desc, ext, out, nullptr);
+}
+
+int fullmag_fem_solve_coupled_magnon_polaron_diagnostics_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots
+) {
     if (desc == nullptr || out == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_solve_coupled_magnon_polaron_ext_v1 received null desc or out");
@@ -8798,7 +8807,7 @@ int fullmag_fem_solve_coupled_magnon_polaron_ext_v1(
             ext != nullptr ? ext->out_mean_delta_u_re_im : nullptr,
             ext != nullptr ? ext->out_disp_amplitude_m : nullptr,
             ext != nullptr ? ext->out_mode_count_found : nullptr,
-            error)) {
+            error, out_max_cudss_pivots)) {
         fullmag_fem_set_handle_error(desc->backend_handle, error);
         return FULLMAG_FEM_ERR_INVALID;
     }
