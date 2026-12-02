@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
+import stat
 
 from .ast_nodes import (
     AssignStmt,
@@ -60,6 +62,46 @@ _FORBIDDEN_GO_KEYWORDS = frozenset({
 })
 
 
+DEFAULT_MAX_SOURCE_BYTES = 4 * 1024 * 1024
+DEFAULT_MAX_INCLUDES = 64
+DEFAULT_MAX_INCLUDE_DEPTH = 16
+DEFAULT_MAX_NESTING_DEPTH = 64
+
+
+@dataclass
+class _ParseBudget:
+    max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES
+    max_includes: int = DEFAULT_MAX_INCLUDES
+    max_include_depth: int = DEFAULT_MAX_INCLUDE_DEPTH
+    max_nesting_depth: int = DEFAULT_MAX_NESTING_DEPTH
+    total_bytes: int = 0
+    total_includes: int = 0
+
+    def consume_bytes(self, nbytes: int, line: int = 1, col: int = 1) -> None:
+        self.total_bytes += nbytes
+        if self.total_bytes > self.max_source_bytes:
+            raise Mx3SyntaxError(
+                f"total source size exceeds max_source_bytes ({self.max_source_bytes})",
+                line,
+                col,
+            )
+
+    def enter_include(self, next_depth: int, line: int, col: int) -> None:
+        self.total_includes += 1
+        if self.total_includes > self.max_includes:
+            raise Mx3SyntaxError(
+                f"source() include count exceeds max_includes ({self.max_includes})",
+                line,
+                col,
+            )
+        if next_depth > self.max_include_depth:
+            raise Mx3SyntaxError(
+                f"source() nesting exceeds max_include_depth ({self.max_include_depth})",
+                line,
+                col,
+            )
+
+
 class _Mx3Parser:
     """Recursive-descent parser operating on a token list from :func:`tokenize`."""
 
@@ -70,12 +112,31 @@ class _Mx3Parser:
         source_path: Path | None,
         resolve_source_directives: bool,
         seen_files: frozenset[Path],
+        budget: _ParseBudget,
+        include_depth: int = 0,
     ) -> None:
         self._tokens = tokens
         self._pos = 0
         self._source_path = source_path
         self._resolve_source_directives = resolve_source_directives
         self._seen_files = seen_files
+        self._budget = budget
+        self._include_depth = include_depth
+        self._nesting_depth = 0
+
+    def _enter_nesting(self) -> None:
+        self._nesting_depth += 1
+        if self._nesting_depth > self._budget.max_nesting_depth:
+            tok = self._peek()
+            line, col = (tok.line, tok.col) if tok is not None else self._last_loc()
+            raise Mx3SyntaxError(
+                f"syntax nesting exceeds max_nesting_depth ({self._budget.max_nesting_depth})",
+                line,
+                col,
+            )
+
+    def _exit_nesting(self) -> None:
+        self._nesting_depth -= 1
 
     def _peek(self, offset: int = 0) -> Token | None:
         idx = self._pos + offset
@@ -212,111 +273,140 @@ class _Mx3Parser:
                 call.col,
             )
 
-        if not resolved.is_file():
+        if not resolved.exists():
             return SourceDirective(path=rel_path, line=call.line, col=call.col)
 
+        try:
+            st = resolved.stat()
+        except OSError:
+            return SourceDirective(path=rel_path, line=call.line, col=call.col)
+        if not stat.S_ISREG(st.st_mode):
+            raise Mx3SyntaxError(
+                f"source() target {rel_path!r} is not a regular file",
+                call.line,
+                call.col,
+            )
+
+        next_depth = self._include_depth + 1
+        self._budget.enter_include(next_depth, call.line, call.col)
+        self._budget.consume_bytes(st.st_size, call.line, call.col)
         included_src = resolved.read_text(encoding="utf-8", errors="replace")
-        included_prog = parse_mx3(
+        included_prog = _parse_mx3_internal(
             included_src,
             source_path=resolved,
             resolve_source_directives=True,
-            _seen_files=seen,
+            seen_files=seen,
+            budget=self._budget,
+            include_depth=next_depth,
+            consume_root_bytes=False,
         )
         return included_prog.stmts
 
     def _parse_block(self) -> BlockStmt:
-        lbrace = self._expect_text("{")
-        stmts = self._parse_stmt_list(stop_at_rbrace=True)
-        self._expect_text("}")
-        return BlockStmt(stmts=stmts, line=lbrace.line, col=lbrace.col)
+        self._enter_nesting()
+        try:
+            lbrace = self._expect_text("{")
+            stmts = self._parse_stmt_list(stop_at_rbrace=True)
+            self._expect_text("}")
+            return BlockStmt(stmts=stmts, line=lbrace.line, col=lbrace.col)
+        finally:
+            self._exit_nesting()
 
     def _parse_if(self) -> IfStmt:
-        kw = self._expect_text("if")
-        cond = self._parse_expr()
-        then_block = self._parse_block()
-        else_branch: BlockStmt | IfStmt | None = None
-        nxt = self._peek()
-        if nxt is not None and nxt.kind == "KEYWORD" and nxt.text == "else":
-            self._advance()
-            after_else = self._peek()
-            if after_else is None:
-                raise self._error_here("expected '{' or 'if' after 'else'")
-            if after_else.kind == "KEYWORD" and after_else.text == "if":
-                else_branch = self._parse_if()
-            elif after_else.text == "{":
-                else_branch = self._parse_block()
-            else:
-                raise self._error_here(
-                    f"expected '{{' or 'if' after 'else', got {after_else.text!r}",
-                    after_else,
-                )
-        return IfStmt(
-            cond=cond,
-            then_block=then_block,
-            else_branch=else_branch,
-            line=kw.line,
-            col=kw.col,
-        )
+        self._enter_nesting()
+        try:
+            kw = self._expect_text("if")
+            cond = self._parse_expr()
+            then_block = self._parse_block()
+            else_branch: BlockStmt | IfStmt | None = None
+            nxt = self._peek()
+            if nxt is not None and nxt.kind == "KEYWORD" and nxt.text == "else":
+                self._advance()
+                after_else = self._peek()
+                if after_else is None:
+                    raise self._error_here("expected '{' or 'if' after 'else'")
+                if after_else.kind == "KEYWORD" and after_else.text == "if":
+                    else_branch = self._parse_if()
+                elif after_else.text == "{":
+                    else_branch = self._parse_block()
+                else:
+                    raise self._error_here(
+                        f"expected '{{' or 'if' after 'else', got {after_else.text!r}",
+                        after_else,
+                    )
+            return IfStmt(
+                cond=cond,
+                then_block=then_block,
+                else_branch=else_branch,
+                line=kw.line,
+                col=kw.col,
+            )
+        finally:
+            self._exit_nesting()
 
     def _parse_for(self) -> ForStmt:
-        kw = self._expect_text("for")
-        nxt = self._peek()
-        if nxt is None:
-            raise self._error_here("unexpected EOF after 'for'", kw)
+        self._enter_nesting()
+        try:
+            kw = self._expect_text("for")
+            nxt = self._peek()
+            if nxt is None:
+                raise self._error_here("unexpected EOF after 'for'", kw)
 
-        # Infinite loop: for { ... }
-        if nxt.text == "{":
-            body = self._parse_block()
-            return ForStmt(init=None, cond=None, post=None, body=body, line=kw.line, col=kw.col)
-
-        init: Stmt | None = None
-        cond: Expr | None = None
-        post: Stmt | None = None
-
-        if nxt.kind == "SEMI":
-            # 3-clause for with omitted init: for ; [cond]; [post] { ... }
-            self._advance()
-        else:
-            first = self._parse_simple_stmt(allow_define=True)
-            after_first = self._peek()
-            if after_first is not None and after_first.text == "{":
-                # While-style loop: for cond { ... }
-                if not isinstance(first, ExprStmt):
-                    raise self._error_here(
-                        "expected condition expression before '{' in for loop",
-                        after_first,
-                    )
+            # Infinite loop: for { ... }
+            if nxt.text == "{":
                 body = self._parse_block()
-                return ForStmt(
-                    init=None,
-                    cond=first.expr,
-                    post=None,
-                    body=body,
-                    line=kw.line,
-                    col=kw.col,
-                )
-            if after_first is None or after_first.kind != "SEMI":
-                raise self._error_here("expected ';' or '{' in for statement", after_first)
-            self._advance()
-            init = first
+                return ForStmt(init=None, cond=None, post=None, body=body, line=kw.line, col=kw.col)
 
-        # Parse optional condition before second ';'
-        cond_tok = self._peek()
-        if cond_tok is None:
-            raise self._error_here("unexpected EOF in for header", kw)
-        if cond_tok.kind != "SEMI":
-            cond = self._parse_expr()
-        self._expect_text(";")
+            init: Stmt | None = None
+            cond: Expr | None = None
+            post: Stmt | None = None
 
-        # Parse optional post statement before '{'
-        post_tok = self._peek()
-        if post_tok is None:
-            raise self._error_here("unexpected EOF in for header", kw)
-        if post_tok.text != "{":
-            post = self._parse_simple_stmt(allow_define=False)
+            if nxt.kind == "SEMI":
+                # 3-clause for with omitted init: for ; [cond]; [post] { ... }
+                self._advance()
+            else:
+                first = self._parse_simple_stmt(allow_define=True)
+                after_first = self._peek()
+                if after_first is not None and after_first.text == "{":
+                    # While-style loop: for cond { ... }
+                    if not isinstance(first, ExprStmt):
+                        raise self._error_here(
+                            "expected condition expression before '{' in for loop",
+                            after_first,
+                        )
+                    body = self._parse_block()
+                    return ForStmt(
+                        init=None,
+                        cond=first.expr,
+                        post=None,
+                        body=body,
+                        line=kw.line,
+                        col=kw.col,
+                    )
+                if after_first is None or after_first.kind != "SEMI":
+                    raise self._error_here("expected ';' or '{' in for statement", after_first)
+                self._advance()
+                init = first
 
-        body = self._parse_block()
-        return ForStmt(init=init, cond=cond, post=post, body=body, line=kw.line, col=kw.col)
+            # Parse optional condition before second ';'
+            cond_tok = self._peek()
+            if cond_tok is None:
+                raise self._error_here("unexpected EOF in for header", kw)
+            if cond_tok.kind != "SEMI":
+                cond = self._parse_expr()
+            self._expect_text(";")
+
+            # Parse optional post statement before '{'
+            post_tok = self._peek()
+            if post_tok is None:
+                raise self._error_here("unexpected EOF in for header", kw)
+            if post_tok.text != "{":
+                post = self._parse_simple_stmt(allow_define=False)
+
+            body = self._parse_block()
+            return ForStmt(init=init, cond=cond, post=post, body=body, line=kw.line, col=kw.col)
+        finally:
+            self._exit_nesting()
 
     def _parse_simple_stmt(self, *, allow_define: bool) -> Stmt:
         lhs = self._parse_expr(allow_top_source=True)
@@ -353,7 +443,11 @@ class _Mx3Parser:
         return ExprStmt(expr=lhs, line=lhs.line, col=lhs.col)
 
     def _parse_expr(self, *, allow_top_source: bool = False) -> Expr:
-        return self._parse_or(allow_top_source=allow_top_source)
+        self._enter_nesting()
+        try:
+            return self._parse_or(allow_top_source=allow_top_source)
+        finally:
+            self._exit_nesting()
 
     def _parse_or(self, *, allow_top_source: bool = False) -> Expr:
         expr = self._parse_and(allow_top_source=allow_top_source)
@@ -399,9 +493,13 @@ class _Mx3Parser:
         tok = self._peek()
         if tok is not None and tok.kind == "OP":
             if tok.text in ("-", "!"):
-                self._advance()
-                operand = self._parse_unary()
-                return UnaryOp(op=tok.text, operand=operand, line=tok.line, col=tok.col)
+                self._enter_nesting()
+                try:
+                    self._advance()
+                    operand = self._parse_unary()
+                    return UnaryOp(op=tok.text, operand=operand, line=tok.line, col=tok.col)
+                finally:
+                    self._exit_nesting()
             if tok.text == "+":
                 raise self._error_here("unary '+' is not allowed in MuMax3", tok)
         return self._parse_postfix(allow_top_source=allow_top_source)
@@ -525,22 +623,64 @@ class _Mx3Parser:
         raise self._error_here(f"unexpected token {tok.text!r} in expression", tok)
 
 
+def _parse_mx3_internal(
+    source: str,
+    *,
+    source_path: Path | None = None,
+    resolve_source_directives: bool = True,
+    seen_files: frozenset[Path] = frozenset(),
+    budget: _ParseBudget | None = None,
+    include_depth: int = 0,
+    consume_root_bytes: bool = True,
+) -> Program:
+    active_budget = budget if budget is not None else _ParseBudget()
+    if consume_root_bytes:
+        active_budget.consume_bytes(len(source.encode("utf-8", errors="replace")), 1, 1)
+    tokens = tokenize(source)
+    parser = _Mx3Parser(
+        tokens,
+        source_path=source_path,
+        resolve_source_directives=resolve_source_directives,
+        seen_files=seen_files,
+        budget=active_budget,
+        include_depth=include_depth,
+    )
+    return parser.parse_program()
+
+
 def parse_mx3(
     source: str,
     *,
     source_path: Path | None = None,
     resolve_source_directives: bool = True,
     _seen_files: frozenset[Path] = frozenset(),
+    max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
+    max_includes: int = DEFAULT_MAX_INCLUDES,
+    max_include_depth: int = DEFAULT_MAX_INCLUDE_DEPTH,
+    max_nesting_depth: int = DEFAULT_MAX_NESTING_DEPTH,
 ) -> Program:
     """Parse a MuMax3 `.mx3` script into an immutable :class:`Program` AST."""
-    tokens = tokenize(source)
-    parser = _Mx3Parser(
-        tokens,
+    budget = _ParseBudget(
+        max_source_bytes=max_source_bytes,
+        max_includes=max_includes,
+        max_include_depth=max_include_depth,
+        max_nesting_depth=max_nesting_depth,
+    )
+    return _parse_mx3_internal(
+        source,
         source_path=source_path,
         resolve_source_directives=resolve_source_directives,
         seen_files=_seen_files,
+        budget=budget,
+        include_depth=0,
+        consume_root_bytes=True,
     )
-    return parser.parse_program()
 
 
-__all__ = ["parse_mx3"]
+__all__ = [
+    "DEFAULT_MAX_INCLUDES",
+    "DEFAULT_MAX_INCLUDE_DEPTH",
+    "DEFAULT_MAX_NESTING_DEPTH",
+    "DEFAULT_MAX_SOURCE_BYTES",
+    "parse_mx3",
+]

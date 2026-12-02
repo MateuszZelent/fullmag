@@ -228,6 +228,7 @@ class Mx3Slice:
         self.set_calls = 0
         self.disabled = False
         self.freed = False
+        self._sparse_overflow = False
         nx, ny, nz = self.size
         total = max(0, self.ncomp) * max(0, nx) * max(0, ny) * max(0, nz)
         if 0 < total <= _MAX_DENSE_FLOATS:
@@ -276,10 +277,13 @@ class Mx3Slice:
             return
         self._flat_index(c, x, y, z)
         assert self._sparse is not None
+        key = (c, x, y, z)
         if val == 0.0:
-            self._sparse.pop((c, x, y, z), None)
-        elif len(self._sparse) < _MAX_DENSE_FLOATS:
-            self._sparse[(c, x, y, z)] = val
+            self._sparse.pop(key, None)
+        elif key in self._sparse or len(self._sparse) < _MAX_DENSE_FLOATS:
+            self._sparse[key] = val
+        else:
+            self._sparse_overflow = True
 
     def SetScalar(self, ix: int, iy: int, iz: int, value: float) -> None:
         self.Set(0, ix, iy, iz, value)
@@ -316,6 +320,7 @@ class Mx3Slice:
         elif self._sparse is not None and copy_slice._sparse is not None:
             copy_slice._sparse.update(self._sparse)
         copy_slice.set_calls = self.set_calls
+        copy_slice._sparse_overflow = self._sparse_overflow
         return copy_slice
 
     def CPUAccess(self) -> bool:

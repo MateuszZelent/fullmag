@@ -339,7 +339,7 @@ class TestMx3InterpreterAndEmitter(unittest.TestCase):
         self.assertTrue(res_td.ast_valid)
         # Note TwoDomain(left, wall, right) maps to two_domain(left, right, wall, normal_axis="x")
         self.assertIn(
-            'fm.texture.two_domain((1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), normal_axis="x")',
+            'fm.texture.two_domain((1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), normal_axis="x", wall_width=4e-09)',
             res_td.script,
         )
 
@@ -357,7 +357,7 @@ class TestMx3InterpreterAndEmitter(unittest.TestCase):
         self.assertIn("fm.texture.bloch_skyrmion", res_sk.script)
 
     def test_rule08_and_rule09_and_rule10_and_rule11(self) -> None:
-        src = """
+        src_zl = """
         SetGridSize(16, 16, 1)
         SetCellSize(2e-9, 2e-9, 2e-9)
         Msat = 800e3
@@ -368,24 +368,54 @@ class TestMx3InterpreterAndEmitter(unittest.TestCase):
         Pol = 0.7
         Xi = 0.1
         J = vector(1e11, 0, 0)
+        m = Uniform(1, 0, 0)
+        Run(1e-10)
+        """
+        res_zl = translate_mx3(src_zl)
+        self.assertTrue(res_zl.ast_valid)
+        self.assertTrue(res_zl.runnable)
+        self.assertIn("study.thermal_noise(300.0, seed=7)", res_zl.script)
+        self.assertIn("ZhangLiSTT", res_zl.script)
+
+        src_sl = """
+        SetGridSize(16, 16, 1)
+        SetCellSize(2e-9, 2e-9, 2e-9)
+        Msat = 800e3
+        Aex = 13e-12
+        alpha = 0.02
+        Pol = 0.7
+        J = vector(0, 0, 1e11)
         FixedLayer = vector(0, 0, 1)
         Lambda = 1.5
         EpsilonPrime = 0.2
         m = Uniform(1, 0, 0)
+        Run(1e-10)
+        """
+        res = translate_mx3(src_sl)
+        self.assertTrue(res.ast_valid)
+        self.assertTrue(res.runnable)
+        self.assertIn("SlonczewskiSTT", res.script)
+        self.assertNotIn("ZhangLiSTT", res.script)
+        self.assertIn("free_layer_thickness_m=", res.script)
+        self.assertIn("stack_normal=(0.0, 0.0, -1.0)", res.script)
+        self.assertNotIn("fixed_layer_position", res.script)
+
+        src_rel = """
+        SetGridSize(16, 16, 1)
+        SetCellSize(2e-9, 2e-9, 2e-9)
+        Msat = 800e3
+        Aex = 13e-12
+        alpha = 0.02
+        m = Uniform(1, 0, 0)
         ExpectB("relax_ok", Relax(), true)
         """
-        res = translate_mx3(src)
-        self.assertTrue(res.ast_valid)
-        self.assertIn("study.thermal_noise(300.0, seed=7)", res.script)
-        self.assertIn("ZhangLiSTT", res.script)
-        self.assertIn("SlonczewskiSTT", res.script)
-        self.assertIn("free_layer_thickness_m=", res.script)
-        self.assertIn("stack_normal=", res.script)
-        self.assertNotIn("fixed_layer_position", res.script)
-        self.assertIn("study.stages.add_relax(", res.script)
-        self.assertNotIn("solver_tol", res.script)
-        self.assertNotIn("dE_tol", res.script)
-        self.assertGreater(len(res.harness), 0)
+        res_rel = translate_mx3(src_rel)
+        self.assertTrue(res_rel.ast_valid)
+        self.assertTrue(res_rel.runnable)
+        self.assertIn("study.stages.add_relax(", res_rel.script)
+        self.assertNotIn("solver_tol", res_rel.script)
+        self.assertNotIn("dE_tol", res_rel.script)
+        self.assertGreater(len(res_rel.harness), 0)
 
     def test_rule12_13_14_15_16_sinc_field_table_order_and_dmi_aex0(self) -> None:
         src = """
