@@ -181,7 +181,7 @@ class PeriodicAntidotRelaxationExampleTests(unittest.TestCase):
 
         metadata = payload["ir"]["problem_meta"]["runtime_metadata"]
         self.assertEqual(metadata["runtime_selection"]["backend"], "fem")
-        self.assertEqual(metadata["runtime_selection"]["device"], "cuda")
+        self.assertEqual(metadata["runtime_selection"]["device"], "gpu")
         self.assertEqual(metadata["mesh_workflow"]["domain_mesh_mode"], "generated_shared_domain_mesh")
         self.assertEqual(
             metadata["mesh_workflow"]["default_mesh"]["periodic_pair_ids"],
@@ -222,7 +222,7 @@ class PeriodicAntidotRelaxationExampleTests(unittest.TestCase):
             payload["stages"][0]["ir"]["problem_meta"]["runtime_metadata"][
                 "runtime_selection"
             ]["device"],
-            "cuda",
+            "gpu",
         )
         self.assertEqual(minimize["kind"], "relaxation")
         self.assertEqual(minimize["algorithm"], "projected_gradient_bb")
@@ -478,12 +478,41 @@ class PeriodicAntidotRelaxationExampleTests(unittest.TestCase):
         self.assertEqual(study["algorithm"], "projected_gradient_bb")
         self.assertEqual(study["stop"]["max_steps"], 120)
         self.assertEqual(study["stop"]["torque_tolerance_apm"], 5.0e2)
-        self.assert_study_saves_equilibrium_and_demag_fields(study)
-        self.assert_table_logs_pbc_sensitive_quantities(study)
+        sampling = study["sampling"]
+        self.assertNotIn("table_autosave", sampling)
+        self.assertEqual(sampling["outputs"], [])
+        autosave = sampling["stage_autosave"]
+        self.assertEqual(
+            autosave["table"],
+            {
+                "kind": "table_autosave",
+                "table_id": "default",
+                "every_steps": 10,
+                "quantities": [
+                    "t",
+                    "step",
+                    "mx",
+                    "my",
+                    "mz",
+                    "e_ex",
+                    "e_demag",
+                    "e_total",
+                    "max_h_demag",
+                    "max_torque",
+                ],
+            },
+        )
+        self.assertCountEqual(
+            autosave["fields"],
+            [
+                {"kind": "field_autosave", "quantity": name, "every_steps": 10}
+                for name in ("m", "H_demag", "H_eff", "demag_phi")
+            ],
+        )
 
         metadata = payload["ir"]["problem_meta"]["runtime_metadata"]
         self.assertEqual(metadata["runtime_selection"]["backend"], "fem")
-        self.assertEqual(metadata["runtime_selection"]["device"], "cuda")
+        self.assertEqual(metadata["runtime_selection"]["device"], "gpu")
         self.assert_scenario_metadata(
             metadata,
             scenario="uniform_slab",

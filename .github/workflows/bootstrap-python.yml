@@ -157,6 +157,9 @@ jobs:
           packages/fullmag-py/tests/test_script_builder_roundtrip.py
           packages/fullmag-py/tests/test_study_stages.py
 
+      - name: Verify periodic FEM example exports and autosave schedules
+        run: python -B -m unittest discover -s packages/fullmag-py/tests -p 'test_periodic_antidot_relaxation_example.py' -v
+
       - name: Run bounded mesh failure diagnostic contracts
         run: python -B -m unittest discover -s packages/fullmag-py/tests -p 'test_meshing.py' -k MeshFailureDiagnosticTests -v
 
