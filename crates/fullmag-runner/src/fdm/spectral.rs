@@ -152,12 +152,7 @@ fn load_and_validate_fdm_equilibrium_u0(
             "InvalidEquilibriumMechanicalState: failed to parse equilibrium u0_tensor_id '{path_str}' as JSON: {err}"
         ),
     })?;
-    if json_val.get("observable").is_some() && (
-        json_val["observable"] != "u" || json_val["location"] != "cell" || json_val["scope"] != "mech_grid"
-        || json_val["component_count"] != 3 || json_val["component_order"] != "xyz"
-    ) {
-        return Err(RunError { message: "InvalidEquilibriumMechanicalState: expected a cell-centered xyz displacement on the mechanical grid".into() });
-    }
+    crate::mechanical_equilibrium::validate_carrier(&json_val, "cell")?;
     let u0 = parse_u0_json_values(&json_val)?;
     let expected_len = expected_mech_cells * 3;
     if u0.len() != expected_len {

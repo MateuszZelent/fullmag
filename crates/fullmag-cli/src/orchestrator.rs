@@ -2978,6 +2978,21 @@ struct ContinuationStageSource {
     is_relaxation: bool,
 }
 
+fn resolve_previous_mechanical_equilibrium(
+    request: &fullmag_ir::EquilibriumMechanicalStateIR,
+    previous: Option<&fullmag_ir::EquilibriumMechanicalStateIR>,
+) -> Result<fullmag_ir::EquilibriumMechanicalStateIR> {
+    let source = previous.ok_or_else(|| {
+        anyhow!("InvalidEquilibriumMechanicalState: previous_relax has no converged quasistatic displacement at its final step")
+    })?;
+    if let Some(expected) = &request.u0_sha256 {
+        if !source.u0_sha256.as_ref().is_some_and(|actual| actual.eq_ignore_ascii_case(expected)) {
+            bail!("InvalidEquilibriumMechanicalState: previous_relax displacement does not match the requested u0_sha256");
+        }
+    }
+    Ok(source.clone())
+}
+
 fn accepted_relax_handoff_for_eigen_stage(
     backend_plan: &BackendPlanIR,
     continuation_magnetization: Option<&[[f64; 3]]>,
@@ -11647,12 +11662,12 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             } => {
                 let requested = equilibrium_mechanics.as_ref()
                     .or(stage.ir.equilibrium_mechanical_state.as_ref());
-                if requested.is_some_and(|eq| {
+                if let Some(request) = requested.filter(|eq| {
                     eq.u0_tensor_id.trim().eq_ignore_ascii_case("stage_handoff:previous_relax")
                 }) {
-                    *equilibrium_mechanics = Some(continuation_equilibrium_mechanics.clone().ok_or_else(|| {
-                        anyhow!("InvalidEquilibriumMechanicalState: previous_relax has no converged quasistatic displacement at its final step")
-                    })?);
+                    *equilibrium_mechanics = Some(resolve_previous_mechanical_equilibrium(
+                        request, continuation_equilibrium_mechanics.as_ref(),
+                    )?);
                 }
             }
             _ => {}
@@ -12940,18 +12955,6 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. }) {
             // Every relaxation supersedes the older state, including one with no final displacement.
             continuation_equilibrium_mechanics = None;
-            let sampling = stage.ir.study.sampling();
-            let u_output_scheduled = sampling.outputs.iter().any(|out| {
-                matches!(
-                    out,
-                    fullmag_ir::OutputIR::Field { name, .. }
-                        | fullmag_ir::OutputIR::FieldAuto { name, .. }
-                        | fullmag_ir::OutputIR::FieldResolvedAuto { name, .. }
-                        if name == "u"
-                )
-            }) || sampling.stage_autosave.as_ref().is_some_and(|sa| {
-                sa.fields.iter().any(|f| f.quantity == "u")
-            });
             if !stage_failed && !forced_relax_handoff
                 && stage_result.status == fullmag_runner::RunStatus::Completed
                 && stage_result.completion.as_ref().is_some_and(|c| c.status == "completed" && c.converged)
@@ -12959,7 +12962,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 if let Some(last) = stage_result.steps.last() {
                     continuation_equilibrium_mechanics = fullmag_runner::mechanical_equilibrium::capture_quasistatic(
                         &execution_plan.backend_plan, last, &stage_result.final_magnetization,
-                        &current_stage_artifact_dir, &run_id, &current_stage_id, u_output_scheduled,
+                        &current_stage_artifact_dir, &run_id, &current_stage_id,
                     ).map_err(|error| anyhow!(error.message))?;
                 }
             }
@@ -19318,6 +19321,23 @@ mod tests {
                 .map(|field| field.vector_field_values.as_slice()),
             Some(&[0.0, 0.0, -1.0][..])
         );
+    }
+
+    #[test]
+    fn previous_mechanical_relax_preserves_the_requested_pin() {
+        let request: fullmag_ir::EquilibriumMechanicalStateIR = serde_json::from_value(serde_json::json!({
+            "u0_tensor_id": "stage_handoff:previous_relax", "elastic_residual_norm": 0.0,
+            "u0_sha256": "a".repeat(64),
+        })).unwrap();
+        let mut source: fullmag_ir::EquilibriumMechanicalStateIR = serde_json::from_value(serde_json::json!({
+            "u0_tensor_id": "run/fields/u/step_000006.json", "elastic_residual_norm": 3.2e-13,
+            "u0_sha256": "a".repeat(64),
+        })).unwrap();
+        assert_eq!(super::resolve_previous_mechanical_equilibrium(&request, Some(&source)).unwrap(), source);
+        source.u0_sha256 = Some("b".repeat(64));
+        assert!(super::resolve_previous_mechanical_equilibrium(&request, Some(&source)).unwrap_err()
+            .to_string().contains("u0_sha256"));
+        assert!(super::resolve_previous_mechanical_equilibrium(&request, None).is_err());
     }
 
     fn tiny_fdm_plan() -> BackendPlanIR {

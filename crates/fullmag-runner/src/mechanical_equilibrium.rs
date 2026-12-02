@@ -99,6 +99,24 @@ pub(crate) fn verify_bytes(eq: &EquilibriumMechanicalStateIR, bytes: &[u8]) -> R
     }))
 }
 
+/// Independent legacy files may declare just values, or any subset of the
+/// snapshot metadata. Every declared carrier property must match the consumer.
+pub(crate) fn validate_carrier(field: &serde_json::Value, location: &str) -> Result<(), RunError> {
+    let Some(metadata) = field.as_object() else { return Ok(()); };
+    let conflicts = |key: &str, expected: &str| {
+        metadata.get(key).is_some_and(|value| value.as_str() != Some(expected))
+    };
+    if conflicts("observable", "u") || conflicts("location", location)
+        || conflicts("component_order", "xyz")
+        || metadata.get("component_count").is_some_and(|value| value.as_u64() != Some(3))
+        || (location == "cell" && conflicts("scope", "mech_grid"))
+        || (location == "node" && metadata.get("scope").and_then(|v| v.as_str()) == Some("mech_grid"))
+    {
+        return Err(invalid(format!("incompatible displacement metadata for xyz {location} values")));
+    }
+    Ok(())
+}
+
 pub(crate) fn parent_displacement(
     field: &serde_json::Value,
     values: Vec<f64>,
@@ -157,38 +175,30 @@ fn final_snapshot(
     stage_id: &str,
     location: &str,
     scope: &str,
-    wait: bool,
 ) -> Result<Option<(std::path::PathBuf, String)>, RunError> {
     let path = directory.join("fields/u").join(format!("step_{:06}.json", stats.step));
-    // The artifact writer can still be flushing the final scheduled field. An earlier
-    // step or another run's file with the same name cannot certify this endpoint.
-    for attempt in 0..if wait { 200 } else { 1 } {
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                if let Ok(stamp) = serde_json::from_slice::<SnapshotStamp>(&bytes) {
-                    if stamp.observable == "u" && stamp.step == stats.step && stamp.time == stats.time
-                        && stamp.location == location && stamp.scope == scope
-                        && stamp.component_count == 3 && stamp.component_order == "xyz"
-                        && stamp.provenance.producer_run_id == run_id && stamp.provenance.producer_stage_id == stage_id
-                    {
-                        return Ok(Some((path, format!("{:x}", Sha256::digest(&bytes)))));
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(invalid(format!("reading {}: {error}", path.display()))),
-        }
-        if wait && attempt < 199 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+    // The runner joins the field writer before it returns this result.
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(invalid(format!("reading {}: {error}", path.display()))),
+    };
+    let Ok(stamp) = serde_json::from_slice::<SnapshotStamp>(&bytes) else { return Ok(None); };
+    if stamp.observable == "u" && stamp.step == stats.step && stamp.time == stats.time
+        && stamp.location == location && stamp.scope == scope
+        && stamp.component_count == 3 && stamp.component_order == "xyz"
+        && stamp.provenance.producer_run_id == run_id && stamp.provenance.producer_stage_id == stage_id
+    {
+        Ok(Some((path, format!("{:x}", Sha256::digest(&bytes)))))
+    } else {
+        Ok(None)
     }
-    Ok(None)
 }
 
 /// Capture only the displacement belonging to the caller's converged final step.
 pub fn capture_quasistatic(
     plan: &BackendPlanIR, stats: &StepStats, m0: &[[f64; 3]], directory: &Path,
-    run_id: &str, stage_id: &str, wait_for_scheduled_u: bool,
+    run_id: &str, stage_id: &str,
 ) -> Result<Option<EquilibriumMechanicalStateIR>, RunError> {
     if !stats.elastic_residual_norm.is_finite() || !(0.0..=1.0e-10).contains(&stats.elastic_residual_norm) {
         return Ok(None);
@@ -198,7 +208,7 @@ pub fn capture_quasistatic(
         BackendPlanIR::Fdm(fdm) if fdm.elastodynamics.as_ref().is_some_and(|m| m.mode == FdmMechanicalModeIR::Quasistatic) => ("cell", "mech_grid"),
         _ => return Ok(None),
     };
-    let Some((path, digest)) = final_snapshot(directory, stats, run_id, stage_id, location, scope, wait_for_scheduled_u)? else {
+    let Some((path, digest)) = final_snapshot(directory, stats, run_id, stage_id, location, scope)? else {
         return Ok(None);
     };
     let (domain_fingerprint, static_source_sha256) = match plan {
@@ -234,7 +244,7 @@ mod tests {
         std::fs::create_dir_all(&fields).unwrap();
         let stats = StepStats { step: 21, time: 3.2e-10, elastic_residual_norm: 4.0e-13, ..Default::default() };
         for (location, scope) in [("node", "mech_submesh"), ("cell", "mech_grid")] {
-            let capture = || final_snapshot(directory.path(), &stats, "run", "relax", location, scope, false).unwrap();
+            let capture = || final_snapshot(directory.path(), &stats, "run", "relax", location, scope).unwrap();
             let stamp = |step, owner| json!({
                 "observable": "u", "step": step, "time": stats.time,
                 "component_count": 3, "component_order": "xyz", "scope": scope, "location": location,
@@ -264,6 +274,10 @@ mod tests {
         })).unwrap();
         assert_eq!(verify_bytes(&external, bytes).unwrap()["residual_source"], "author-supplied");
         assert!(verify_bytes(&external,b"[0.0,1.0,0.0]").is_err());
+        let changed = b"[0.0,1.0,0.0]";
+        let mut repinned = external.clone();
+        repinned.u0_sha256 = Some(format!("{:x}", Sha256::digest(changed)));
+        assert_eq!(verify_bytes(&repinned, changed).unwrap()["u0_sha256"], repinned.u0_sha256.unwrap());
         let mut measured = external;
         measured.producer = Some(MechanicalEquilibriumProducerIR {
             run_id: "run".into(), stage_id: "relax".into(), step: 21, m0_sha256: m0_digest(&m0).unwrap(),
@@ -275,6 +289,15 @@ mod tests {
         let proof = verify_bytes(&measured, bytes).unwrap();
         assert_eq!(proof["residual_source"], "solver-measured");
         assert_eq!(proof["producer"]["step"], 21);
+    }
+
+    #[test]
+    fn legacy_displacements_can_supply_partial_metadata() {
+        let field = json!({"observable": "u", "values": [[0.0, 0.0, 0.0]]});
+        assert!(validate_carrier(&field, "node").is_ok());
+        assert!(validate_carrier(&field, "cell").is_ok());
+        assert!(validate_carrier(&json!({"values": [0.0,0.0,0.0], "location":"node"}), "cell").is_err());
+        assert!(validate_carrier(&json!({"scope":"mech_grid"}), "node").is_err());
     }
 
     #[test]

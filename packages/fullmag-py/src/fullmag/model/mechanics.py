@@ -1705,7 +1705,12 @@ def acoustic_drive_from_ir(raw: Mapping[str, object]) -> AcousticDrive:
 
 @dataclass(frozen=True, slots=True)
 class EquilibriumMechanicalState:
-    """Certified equilibrium displacement/strain handoff from quasistatic relaxation."""
+    """Equilibrium displacement for spectral linearization.
+
+    Independent files require an explicitly supplied elastic residual. The
+    previous-relax handoff takes the residual from the solver. An optional
+    SHA-256 pin identifies the exact displacement file for either source.
+    """
 
     u0_tensor_id: str
     eps0_tensor_id: str | None = None

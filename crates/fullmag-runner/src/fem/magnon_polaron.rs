@@ -147,12 +147,7 @@ fn load_and_validate_equilibrium_u0(
             "InvalidEquilibriumMechanicalState: failed to parse equilibrium u0_tensor_id '{path_str}' as JSON: {err}"
         ),
     })?;
-    if json_val.get("observable").is_some() && (
-        json_val["observable"] != "u" || json_val["location"] != "node"
-        || json_val["component_count"] != 3 || json_val["component_order"] != "xyz"
-    ) {
-        return Err(RunError { message: "InvalidEquilibriumMechanicalState: expected a nodal xyz displacement snapshot".into() });
-    }
+    crate::mechanical_equilibrium::validate_carrier(&json_val, "node")?;
     let u0 = crate::mechanical_equilibrium::parent_displacement(
         &json_val, parse_u0_json_values(&json_val)?, expected_parent_nodes,
     )?;
