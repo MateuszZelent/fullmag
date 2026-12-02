@@ -1,22 +1,35 @@
 "use client";
 
-import { ExternalLink, House, X } from "lucide-react";
+import { ChartSpline, ExternalLink, House, Plus, X } from "lucide-react";
 
 import { Button } from "@/shared/ui/Button";
 import { Tabs, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 
 import { useInstanceDiscovery } from "../resources/instanceDiscoveryResources";
 import { useSessionCollection } from "../resources/useSessionCollection";
+import {
+  analyzeSessionTabs,
+  useAnalyzeSessionTabs,
+} from "./analyzeSessionTabs";
 import { useSessionTabAddress } from "./useSessionTabAddress";
 import { homeView, useHomeViewOpen } from "./homeView";
 import { instanceTabLabel, sessionTone } from "./instanceTabModel";
-import { instanceOrigin, instanceTabs, useInstanceTabs, usePageLocation } from "./instanceTabs";
-import { sessionPreviewSelection, useSessionPreviewSelection } from "./sessionPreviewSelection";
+import {
+  instanceOrigin,
+  instanceTabs,
+  useInstanceTabs,
+  usePageLocation,
+} from "./instanceTabs";
+import {
+  sessionPreviewSelection,
+  useSessionPreviewSelection,
+} from "./sessionPreviewSelection";
 import { WorkspaceFullscreenButton } from "./WorkspaceFullscreenButton";
 import { useWorkspaceFullscreen } from "./workspaceFullscreenPreference";
 
 const HOME_TAB = "home";
 const SESSION_TAB = "session";
+const ANALYZE_TAB_PREFIX = "analyze:";
 const INSTANCE_TAB_PREFIX = "instance:";
 const PREVIEW_TAB_PREFIX = "preview:";
 
@@ -31,36 +44,56 @@ function selectTab(next: string): void {
     homeView.open();
   } else if (next === SESSION_TAB) {
     instanceTabs.activate(null);
+    analyzeSessionTabs.deactivate();
     homeView.close();
+  } else if (next.startsWith(ANALYZE_TAB_PREFIX)) {
+    analyzeSessionTabs.activate(next.slice(ANALYZE_TAB_PREFIX.length));
   } else if (next.startsWith(INSTANCE_TAB_PREFIX)) {
     instanceTabs.activate(Number(next.slice(INSTANCE_TAB_PREFIX.length)));
   }
 }
 
-function closeTab(port: number, element: HTMLElement): void {
+function focusAdjacentTabAfterClose(element: HTMLElement): void {
   const item = element.closest(".fm-instance-tabs__item");
-  const next = item?.nextElementSibling?.querySelector<HTMLButtonElement>('[role="tab"]')
-    ?? item?.previousElementSibling?.querySelector<HTMLButtonElement>('[role="tab"]')
-    ?? element.closest(".fm-instance-tabs")?.querySelector<HTMLButtonElement>('[data-tab-kind="home"]');
-  instanceTabs.close(port);
+  const next =
+    item?.nextElementSibling?.querySelector<HTMLButtonElement>('[role="tab"]') ??
+    item?.previousElementSibling?.querySelector<HTMLButtonElement>('[role="tab"]') ??
+    element
+      .closest(".fm-instance-tabs")
+      ?.querySelector<HTMLButtonElement>('[data-tab-kind="home"]');
   requestAnimationFrame(() => next?.focus());
 }
 
+function closeInstanceTab(port: number, element: HTMLElement): void {
+  focusAdjacentTabAfterClose(element);
+  instanceTabs.close(port);
+}
+
+function closeAnalyzeTab(tabId: string, element: HTMLElement): void {
+  focusAdjacentTabAfterClose(element);
+  analyzeSessionTabs.close(tabId);
+}
+
 /**
- * Home, this instance's session and one tab per other Fullmag instance on the
- * host (ADR 0069). Switching tabs never stops a session: Home and other
- * instances lie over the mounted workspace.
+ * Home, this instance's session, independent Analyze Studio session tabs, and
+ * one tab per other Fullmag instance on the host (ADR 0069). Switching tabs
+ * never stops a session: Home and other instances lie over the mounted workspace.
  */
 export function InstanceTabStrip() {
   const sessions = useSessionCollection();
   const tabs = useInstanceTabs();
+  const analyzeTabs = useAnalyzeSessionTabs();
   const homeOpen = useHomeViewOpen();
   const workspaceFullscreen = useWorkspaceFullscreen();
   const sessionTabAddress = useSessionTabAddress();
   const location = usePageLocation();
-  const current = sessions.resource.data?.sessions.find((entry) => entry.current) ?? null;
+  const current =
+    sessions.resource.data?.sessions.find((entry) => entry.current) ?? null;
   const previewId = useSessionPreviewSelection();
-  const previews = sessions.resource.data?.sessions.filter((entry) => entry.status === "preview") ?? [];
+  const previews =
+    sessions.resource.data?.sessions.filter(
+      (entry) => entry.status === "preview",
+    ) ?? [];
   // Instance status refreshes while it is on screen: Home (always shown
   // without a session) or any open instance tab. An idle workspace with no
   // instance tabs issues no discovery requests.
@@ -72,18 +105,39 @@ export function InstanceTabStrip() {
   );
   const discoveryKnown = discovery.data !== null;
 
-  const awaitingSession = !homeOpen && sessionTabAddress !== false && sessions.state !== "no-session";
-  const value = tabs.activePort !== null
-    ? `${INSTANCE_TAB_PREFIX}${tabs.activePort}`
-    : previewId
-      ? `${PREVIEW_TAB_PREFIX}${previewId}`
-      : current && !homeOpen ? SESSION_TAB : awaitingSession ? "" : HOME_TAB;
+  const awaitingSession =
+    !homeOpen &&
+    analyzeTabs.activeTabId === null &&
+    sessionTabAddress !== false &&
+    sessions.state !== "no-session";
+  const value =
+    tabs.activePort !== null
+      ? `${INSTANCE_TAB_PREFIX}${tabs.activePort}`
+      : previewId
+        ? `${PREVIEW_TAB_PREFIX}${previewId}`
+        : homeOpen
+          ? HOME_TAB
+          : analyzeTabs.activeTabId !== null
+            ? `${ANALYZE_TAB_PREFIX}${analyzeTabs.activeTabId}`
+            : current
+              ? SESSION_TAB
+              : awaitingSession
+                ? ""
+                : HOME_TAB;
 
   return (
-    <nav aria-label="Sessions" className="fm-instance-tabs" data-instance-tabs="">
+    <nav
+      aria-label="Sessions"
+      className="fm-instance-tabs"
+      data-instance-tabs=""
+    >
       <Tabs onValueChange={selectTab} value={value}>
         <TabsList aria-label="Open sessions" className="fm-instance-tabs__list">
-          <TabsTrigger className="fm-instance-tabs__tab" data-tab-kind="home" value={HOME_TAB}>
+          <TabsTrigger
+            className="fm-instance-tabs__tab"
+            data-tab-kind="home"
+            value={HOME_TAB}
+          >
             <House aria-hidden="true" size={13} />
             Home
           </TabsTrigger>
@@ -94,10 +148,50 @@ export function InstanceTabStrip() {
               title={`${current.name} — ${current.status}`}
               value={SESSION_TAB}
             >
-              <span aria-hidden="true" className="fm-instance-tabs__dot" data-tone={sessionTone(current.status)} />
-              <span className="fm-instance-tabs__name">{current.name || "Untitled simulation"}</span>
+              <span
+                aria-hidden="true"
+                className="fm-instance-tabs__dot"
+                data-tone={sessionTone(current.status)}
+              />
+              <span className="fm-instance-tabs__name">
+                {current.name || "Untitled simulation"}
+              </span>
             </TabsTrigger>
           ) : null}
+          {analyzeTabs.tabs.map((tab) => (
+            <div className="fm-instance-tabs__item" key={tab.id}>
+              <TabsTrigger
+                className="fm-instance-tabs__tab"
+                data-analyze-tab-id={tab.id}
+                data-tab-kind="analyze"
+                onKeyDown={(event) => {
+                  if (event.key !== "Delete") return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  closeAnalyzeTab(tab.id, event.currentTarget);
+                }}
+                title={`${tab.title} — Analyze Studio`}
+                value={`${ANALYZE_TAB_PREFIX}${tab.id}`}
+              >
+                <ChartSpline
+                  aria-hidden="true"
+                  className="fm-instance-tabs__analyze-icon"
+                  size={13}
+                />
+                <span className="fm-instance-tabs__name">{tab.title}</span>
+              </TabsTrigger>
+              <Button
+                aria-label={`Close Analyze tab ${tab.title}`}
+                className="fm-instance-tabs__close"
+                onClick={(event) => closeAnalyzeTab(tab.id, event.currentTarget)}
+                size="icon"
+                type="button"
+                variant="ghost"
+              >
+                <X aria-hidden="true" size={12} />
+              </Button>
+            </div>
+          ))}
           {previews.map(({ session_id: id, name }) => (
             <TabsTrigger
               aria-controls="fm-session-preview"
@@ -125,7 +219,7 @@ export function InstanceTabStrip() {
                     if (event.key !== "Delete") return;
                     event.preventDefault();
                     event.stopPropagation();
-                    closeTab(port, event.currentTarget);
+                    closeInstanceTab(port, event.currentTarget);
                   }}
                   data-tab-kind="instance"
                   data-unavailable={unavailable || undefined}
@@ -135,7 +229,9 @@ export function InstanceTabStrip() {
                   <span
                     aria-hidden="true"
                     className="fm-instance-tabs__dot"
-                    data-tone={unavailable ? "failed" : sessionTone(session?.status)}
+                    data-tone={
+                      unavailable ? "failed" : sessionTone(session?.status)
+                    }
                   />
                   <span className="fm-instance-tabs__name">{label}</span>
                   <span className="fm-instance-tabs__port">:{port}</span>
@@ -143,7 +239,7 @@ export function InstanceTabStrip() {
                 <Button
                   aria-label={`Close tab ${label} (port ${port})`}
                   className="fm-instance-tabs__close"
-                  onClick={(event) => closeTab(port, event.currentTarget)}
+                  onClick={(event) => closeInstanceTab(port, event.currentTarget)}
                   size="icon"
                   type="button"
                   variant="ghost"
@@ -155,6 +251,20 @@ export function InstanceTabStrip() {
           })}
         </TabsList>
       </Tabs>
+      {analyzeTabs.tabs.length > 0 ? (
+        <Button
+          aria-label="New Analyze Studio tab"
+          className="fm-instance-tabs__new-analyze"
+          data-new-analyze-tab="true"
+          onClick={() => analyzeSessionTabs.openNew({ mode: "empty-session" })}
+          size="icon"
+          title="New Analyze Studio tab"
+          type="button"
+          variant="ghost"
+        >
+          <Plus aria-hidden="true" size={13} />
+        </Button>
+      ) : null}
       {tabs.activePort !== null && location !== null ? (
         // An instance older than tab support refuses to be framed; it can
         // still be opened on its own.

@@ -582,12 +582,31 @@ describe("control-room design styles", () => {
   it("keeps footer tab content inside the resizable dock height", () => {
     const footerCss = readAppFile("src/design/styles/footer.css");
     const footerModule = readAppFile("src/modules/footer/FooterModule.tsx");
+    const globalsCss = readAppFile("app/globals.css");
 
     expect(footerCss).toContain(
       ".fm-footer__content {\n  display: flex;",
     );
     expect(footerCss).toContain(".fm-footer__log-content > .fm-footer-log");
     expect(footerCss).toContain("flex: 1 1 auto;");
+    expect(footerCss).toContain(".fm-footer-pane");
+    expect(footerCss).toContain(".fm-footer-board");
+    expect(footerCss).toContain(".fm-footer-card");
+    expect(footerCss).toContain(".fm-footer-tray");
+    expect(footerCss).toContain(".fm-footer-empty-strip");
+    expect(footerCss).toContain(".fm-footer-toolbar");
+    expect(footerCss).toContain(".fm-footer-chip");
+    expect(footerCss).toContain(".fm-footer-badge");
+    expect(footerCss).toContain(".fm-footer-meter");
+    expect(footerCss).toContain(".fm-footer-scroll");
+    expect(footerCss).toContain("@supports not (scrollbar-color: auto)");
+    expect(footerCss).toContain("@supports not (animation-timeline: scroll())");
+    expect(footerCss).toContain("@container footer (width < 1080px)");
+    expect(footerCss).toContain("@media (forced-colors: active)");
+    expect(footerCss).toContain("@media (pointer: coarse)");
+    expect(footerCss).not.toMatch(/#[\da-f]{3,8}\b|rgba?\(|hsla?\(/i);
+    expect(footerCss).not.toContain("in oklch");
+    expect(globalsCss).toContain('footer-problems.css" layer(fm-modules)');
     expect(footerModule).toContain(
       "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
     );

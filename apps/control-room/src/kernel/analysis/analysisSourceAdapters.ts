@@ -1,0 +1,647 @@
+import type { AnalysisResultDatasetCatalogResource, AnalysisResultDatasetSummaryResource } from "@/kernel/api/apiTypes";
+import {
+  fetchRunScopedDatasets,
+  inspectTrajectory,
+  listTrajectories,
+  scanTrajectoryFolder,
+  type RunScopedDatasetsQuery,
+  type TrajectoryFolderScanRequest,
+  type TrajectoryFolderScanResponse,
+  type TrajectoryInspectRequest,
+  type TrajectoryInspectResponse,
+  type TrajectoryListResponse,
+  type TrajectoryPostprocessingClient,
+  type TrajectoryPostprocessingClientOptions,
+} from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+
+import type {
+  ActiveStudyAnalysisSource,
+  AnalysisDatasetDescriptor,
+  AnalysisDatasetKind,
+  AnalysisSource,
+  AnalysisSourceAdapter,
+  AnalysisSourceCapabilities,
+  AnalyzeModuleId,
+  DerivedDataset,
+  FolderBatchAnalysisSource,
+  SavedRunAnalysisSource,
+  StandaloneFileAnalysisSource,
+} from "./analysisContextTypes";
+import {
+  derivedDatasetRegistry,
+  type DerivedDatasetRegistry,
+} from "./derivedDatasetRegistry";
+
+export interface AnalysisSourceAdapterDeps {
+  readonly client?: TrajectoryPostprocessingClient;
+  readonly clientOptions?: TrajectoryPostprocessingClientOptions;
+  readonly derivedRegistry?: DerivedDatasetRegistry;
+  readonly fetchRunDatasets?: (
+    runId: string,
+    query?: RunScopedDatasetsQuery,
+    signal?: AbortSignal,
+  ) => Promise<AnalysisResultDatasetCatalogResource>;
+  readonly scanFolder?: (
+    request: TrajectoryFolderScanRequest,
+    signal?: AbortSignal,
+  ) => Promise<TrajectoryFolderScanResponse>;
+  readonly inspectTrajectory?: (
+    request: TrajectoryInspectRequest,
+    signal?: AbortSignal,
+  ) => Promise<TrajectoryInspectResponse>;
+  readonly listSessionTrajectories?: (
+    signal?: AbortSignal,
+  ) => Promise<TrajectoryListResponse>;
+  /** Decision 2B hint: returns true when material & geometry params exist for ANALYTIC MODEL overlays. */
+  readonly hasMaterialParams?: (source: AnalysisSource) => boolean;
+}
+
+export function mapProductKindToDatasetKind(
+  productKind: string,
+  titleOrStageHint = "",
+): AnalysisDatasetKind {
+  const hint = titleOrStageHint.toLowerCase();
+  switch (productKind) {
+    case "modal_eigen":
+      if (hint.includes("dispersion") || hint.includes("ifc") || hint.includes("k-grid")) {
+        return hint.includes("2d") || hint.includes("ifc") || hint.includes("k-grid")
+          ? "dispersion_2d_ifc"
+          : "dispersion_1d";
+      }
+      if (hint.includes("field") && hint.includes("sweep")) {
+        return "fmr_field_map";
+      }
+      return "eigen_spectrum";
+    case "driven_response":
+      if (hint.includes("dispersion") || hint.includes("response_map") || hint.includes("k-path")) {
+        return "dispersion_1d";
+      }
+      if (hint.includes("field") && hint.includes("map")) {
+        return "fmr_field_map";
+      }
+      return "fmr_spectrum";
+    case "dynamic_structure_factor":
+      return hint.includes("3d") || hint.includes("2d") ? "dsf_3d" : "dsf_1d";
+    case "time_domain_spectrum":
+      return "fmr_spectrum";
+    case "hysteresis_loop":
+      return "hysteresis_loop";
+    default:
+      return "saved_scalar_trace";
+  }
+}
+
+export function deriveSupportedModules(
+  availableDatasets: readonly AnalysisDatasetKind[],
+  sourceKind: AnalysisSource["kind"],
+  hasMaterialParamsForAnalytic: boolean,
+): readonly AnalyzeModuleId[] {
+  const modules = new Set<AnalyzeModuleId>(["analysis.runs"]);
+  const has = (kind: AnalysisDatasetKind) => availableDatasets.includes(kind);
+
+  if (
+    has("dispersion_1d") ||
+    has("dispersion_2d_ifc") ||
+    has("dsf_1d") ||
+    has("dsf_3d") ||
+    has("folder_sweep_map") ||
+    hasMaterialParamsForAnalytic
+  ) {
+    modules.add("analysis.dispersion");
+  }
+
+  if (
+    has("fmr_spectrum") ||
+    has("fmr_field_map") ||
+    has("folder_sweep_map") ||
+    has("folder_overlay_bundle") ||
+    has("eigen_spectrum") ||
+    hasMaterialParamsForAnalytic
+  ) {
+    modules.add("analysis.resonance");
+  }
+
+  if (has("eigen_spectrum")) {
+    modules.add("analysis.eigensolve");
+  }
+
+  if (has("hysteresis_loop") || has("saved_scalar_trace")) {
+    modules.add("analysis.hysteresis");
+  }
+
+  if (
+    sourceKind === "active-study" ||
+    sourceKind === "saved-run" ||
+    sourceKind === "standalone-file" ||
+    sourceKind === "folder-batch" ||
+    has("saved_scalar_trace") ||
+    has("time_trajectory") ||
+    has("hysteresis_loop") ||
+    has("folder_overlay_bundle")
+  ) {
+    modules.add("analysis.time-tables");
+  }
+
+  if (
+    sourceKind === "standalone-file" ||
+    sourceKind === "folder-batch" ||
+    sourceKind === "active-study" ||
+    has("time_trajectory") ||
+    has("stft_spectrogram") ||
+    has("core_trajectory") ||
+    has("folder_sweep_map") ||
+    has("folder_overlay_bundle")
+  ) {
+    modules.add("analysis.postprocess");
+  }
+
+  return Array.from(modules);
+}
+
+function uniqueKinds(kinds: Iterable<AnalysisDatasetKind>): AnalysisDatasetKind[] {
+  return Array.from(new Set(kinds));
+}
+
+function derivedToDescriptor(derived: DerivedDataset): AnalysisDatasetDescriptor {
+  return {
+    datasetId: derived.id,
+    sourceId: derived.parentSourceId,
+    kind: derived.datasetKind,
+    label: derived.label,
+    revision: derived.cacheKey,
+    isDerived: true,
+    derivedDatasetId: derived.id,
+    provenance: {
+      cacheKey: derived.cacheKey,
+      recipeKind: derived.recipe.kind,
+      operation: derived.recipe.spec.operation,
+      hasSpatialModeSlice: derived.hasSpatialModeSlice,
+    },
+  };
+}
+
+function summaryToDescriptor(
+  sourceId: string,
+  item: AnalysisResultDatasetSummaryResource,
+): AnalysisDatasetDescriptor {
+  return {
+    datasetId: item.dataset_id,
+    sourceId,
+    kind: mapProductKindToDatasetKind(item.product_kind, `${item.title} ${item.stage_id}`),
+    label: item.title,
+    stageId: item.stage_id,
+    revision: item.dataset_revision,
+    isDerived: false,
+    provenance: {
+      runId: item.run_id,
+      productKind: item.product_kind,
+      itemCount: item.item_count,
+      sampleCount: item.sample_count,
+      execution: item.status?.execution ?? "ready",
+      completeness: item.status?.completeness ?? "complete",
+    },
+  };
+}
+
+function resolveCatalogFetcher(deps: AnalysisSourceAdapterDeps) {
+  if (deps.fetchRunDatasets) return deps.fetchRunDatasets;
+  const target = deps.client ?? { sessionless: true, ...deps.clientOptions };
+  return (runId: string, query?: RunScopedDatasetsQuery, signal?: AbortSignal) =>
+    fetchRunScopedDatasets(runId, query, target, { signal });
+}
+
+function resolveFolderScanner(deps: AnalysisSourceAdapterDeps) {
+  if (deps.scanFolder) return deps.scanFolder;
+  const target = deps.client ?? { sessionless: true, ...deps.clientOptions };
+  return (request: TrajectoryFolderScanRequest, signal?: AbortSignal) =>
+    scanTrajectoryFolder(request, target, { signal });
+}
+
+function resolveTrajectoryInspector(deps: AnalysisSourceAdapterDeps) {
+  if (deps.inspectTrajectory) return deps.inspectTrajectory;
+  const target = deps.client ?? { sessionless: true, ...deps.clientOptions };
+  return (request: TrajectoryInspectRequest, signal?: AbortSignal) =>
+    inspectTrajectory(request, target, { signal });
+}
+
+function resolveTrajectoryLister(deps: AnalysisSourceAdapterDeps) {
+  if (deps.listSessionTrajectories) return deps.listSessionTrajectories;
+  const target = deps.client ?? deps.clientOptions;
+  return (signal?: AbortSignal) => listTrajectories(target, { signal });
+}
+
+export class ActiveStudySourceAdapter
+  implements AnalysisSourceAdapter<ActiveStudyAnalysisSource>
+{
+  readonly kind = "active-study" as const;
+  private readonly deps: AnalysisSourceAdapterDeps;
+
+  constructor(deps: AnalysisSourceAdapterDeps = {}) {
+    this.deps = deps;
+  }
+
+  async listDatasets(
+    source: ActiveStudyAnalysisSource,
+    signal?: AbortSignal,
+  ): Promise<readonly AnalysisDatasetDescriptor[]> {
+    const registry = this.deps.derivedRegistry ?? derivedDatasetRegistry;
+    const descriptors: AnalysisDatasetDescriptor[] = [];
+
+    try {
+      const catalog = await resolveCatalogFetcher(this.deps)(source.runId, undefined, signal);
+      for (const item of catalog.items ?? []) {
+        descriptors.push(summaryToDescriptor(source.id, item));
+      }
+    } catch {
+      // Partial / in-flight or offline active studies still surface trajectories & derived datasets.
+    }
+
+    try {
+      const trajs = await resolveTrajectoryLister(this.deps)(signal);
+      for (const t of trajs.trajectories ?? []) {
+        descriptors.push({
+          datasetId: `trajectory:${t.path}`,
+          sourceId: source.id,
+          kind: "time_trajectory",
+          label: t.name,
+          revision: String(t.modified_unix_ms ?? t.size_bytes),
+          isDerived: false,
+          provenance: {
+            path: t.path,
+            format: t.format,
+            sizeBytes: t.size_bytes,
+          },
+        });
+      }
+    } catch {
+      // Optional trajectory listing failure must never block stage datasets.
+    }
+
+    for (const derived of registry.listForSource(source.id)) {
+      descriptors.push(derivedToDescriptor(derived));
+    }
+
+    return descriptors;
+  }
+
+  async inspectCapabilities(
+    source: ActiveStudyAnalysisSource,
+    signal?: AbortSignal,
+  ): Promise<AnalysisSourceCapabilities> {
+    const datasets = await this.listDatasets(source, signal);
+    const availableDatasets = uniqueKinds(datasets.map((d) => d.kind));
+    const hasMaterialParamsForAnalytic = this.deps.hasMaterialParams
+      ? this.deps.hasMaterialParams(source)
+      : true;
+
+    return {
+      discretization: source.discretization ?? "fdm",
+      availableDatasets,
+      supportedModules: deriveSupportedModules(
+        availableDatasets,
+        source.kind,
+        hasMaterialParamsForAnalytic,
+      ),
+      supportsSpatial2D: true,
+      supportsSpatial3D: true,
+      supportsComparison: true,
+      isPartial: source.status === "running" || source.status === "partial",
+      hasMaterialParamsForAnalytic,
+    };
+  }
+}
+
+export class SavedRunSourceAdapter implements AnalysisSourceAdapter<SavedRunAnalysisSource> {
+  readonly kind = "saved-run" as const;
+  private readonly deps: AnalysisSourceAdapterDeps;
+
+  constructor(deps: AnalysisSourceAdapterDeps = {}) {
+    this.deps = deps;
+  }
+
+  async listDatasets(
+    source: SavedRunAnalysisSource,
+    signal?: AbortSignal,
+  ): Promise<readonly AnalysisDatasetDescriptor[]> {
+    const registry = this.deps.derivedRegistry ?? derivedDatasetRegistry;
+    const descriptors: AnalysisDatasetDescriptor[] = [];
+
+    try {
+      const catalog = await resolveCatalogFetcher(this.deps)(
+        source.runId,
+        {
+          ...(source.folderPath ? { folder_path: source.folderPath } : {}),
+          ...(source.projectId ? { project_id: source.projectId } : {}),
+        },
+        signal,
+      );
+      for (const item of catalog.items ?? []) {
+        descriptors.push(summaryToDescriptor(source.id, item));
+      }
+    } catch {
+      // Sessionless / partial run folder degrades gracefully instead of crashing.
+    }
+
+    if (source.folderPath) {
+      try {
+        const scan = await resolveFolderScanner(this.deps)(
+          { folder_path: source.folderPath, recursive: false },
+          signal,
+        );
+        for (const member of scan.members ?? []) {
+          if (member.kind === "trajectory") {
+            descriptors.push({
+              datasetId: `trajectory:${member.path}`,
+              sourceId: source.id,
+              kind: "time_trajectory",
+              label: member.name,
+              revision: String(member.modified_unix_ms ?? member.size_bytes ?? 0),
+              isDerived: false,
+              provenance: {
+                path: member.path,
+                kind: member.kind,
+                ...(member.format ? { format: member.format } : {}),
+              },
+            });
+          }
+        }
+      } catch {
+        // Optional trajectory scan inside saved run folder.
+      }
+    }
+
+    for (const derived of registry.listForSource(source.id)) {
+      descriptors.push(derivedToDescriptor(derived));
+    }
+
+    return descriptors;
+  }
+
+  async inspectCapabilities(
+    source: SavedRunAnalysisSource,
+    signal?: AbortSignal,
+  ): Promise<AnalysisSourceCapabilities> {
+    const datasets = await this.listDatasets(source, signal);
+    const availableDatasets = uniqueKinds(datasets.map((d) => d.kind));
+    const hasMaterialParamsForAnalytic = this.deps.hasMaterialParams
+      ? this.deps.hasMaterialParams(source)
+      : false;
+    const isPartial = datasets.some(
+      (d) =>
+        d.provenance?.completeness === "partial" || d.provenance?.execution === "running",
+    );
+
+    return {
+      discretization: source.discretization ?? "fdm",
+      availableDatasets,
+      supportedModules: deriveSupportedModules(
+        availableDatasets,
+        source.kind,
+        hasMaterialParamsForAnalytic,
+      ),
+      supportsSpatial2D: true,
+      supportsSpatial3D: true,
+      supportsComparison: true,
+      isPartial,
+      hasMaterialParamsForAnalytic,
+    };
+  }
+}
+
+export class FolderBatchSourceAdapter
+  implements AnalysisSourceAdapter<FolderBatchAnalysisSource>
+{
+  readonly kind = "folder-batch" as const;
+  private readonly deps: AnalysisSourceAdapterDeps;
+
+  constructor(deps: AnalysisSourceAdapterDeps = {}) {
+    this.deps = deps;
+  }
+
+  async listDatasets(
+    source: FolderBatchAnalysisSource,
+    signal?: AbortSignal,
+  ): Promise<readonly AnalysisDatasetDescriptor[]> {
+    const registry = this.deps.derivedRegistry ?? derivedDatasetRegistry;
+    const descriptors: AnalysisDatasetDescriptor[] = [];
+
+    let scannedMembers: readonly { path: string; name: string; kind: string }[] = [];
+    try {
+      const scan = await resolveFolderScanner(this.deps)(
+        { folder_path: source.rootPath, recursive: true },
+        signal,
+      );
+      scannedMembers = scan.members ?? [];
+    } catch {
+      scannedMembers = source.memberPaths.map((p) => ({
+        path: p,
+        name: p.split(/[\\/]/).pop() ?? p,
+        kind: "trajectory",
+      }));
+    }
+
+    for (const member of scannedMembers) {
+      descriptors.push({
+        datasetId: `batch-member:${member.path}`,
+        sourceId: source.id,
+        kind: member.kind === "run_dir" ? "saved_scalar_trace" : "time_trajectory",
+        label: member.name,
+        revision: String(source.discoveryRevision),
+        isDerived: false,
+        provenance: {
+          path: member.path,
+          memberKind: member.kind,
+        },
+      });
+    }
+
+    for (const derived of registry.listForSource(source.id)) {
+      descriptors.push(derivedToDescriptor(derived));
+    }
+
+    return descriptors;
+  }
+
+  async inspectCapabilities(
+    source: FolderBatchAnalysisSource,
+    signal?: AbortSignal,
+  ): Promise<AnalysisSourceCapabilities> {
+    const datasets = await this.listDatasets(source, signal);
+    const availableDatasets = uniqueKinds(
+      datasets.length > 0 ? datasets.map((d) => d.kind) : ["time_trajectory"],
+    );
+    const hasMaterialParamsForAnalytic = this.deps.hasMaterialParams
+      ? this.deps.hasMaterialParams(source)
+      : false;
+    const hasRunDirs = datasets.some((d) => d.provenance?.memberKind === "run_dir");
+    const hasTrajectories = datasets.some((d) => d.kind === "time_trajectory");
+
+    return {
+      discretization: hasRunDirs && hasTrajectories ? "mixed" : "trajectory",
+      availableDatasets,
+      supportedModules: deriveSupportedModules(
+        availableDatasets,
+        source.kind,
+        hasMaterialParamsForAnalytic,
+      ),
+      supportsSpatial2D: true,
+      supportsSpatial3D: true,
+      supportsComparison: true,
+      isPartial: false,
+      hasMaterialParamsForAnalytic,
+    };
+  }
+}
+
+export class StandaloneTrajectorySourceAdapter
+  implements AnalysisSourceAdapter<StandaloneFileAnalysisSource>
+{
+  readonly kind = "standalone-file" as const;
+  private readonly deps: AnalysisSourceAdapterDeps;
+
+  constructor(deps: AnalysisSourceAdapterDeps = {}) {
+    this.deps = deps;
+  }
+
+  async listDatasets(
+    source: StandaloneFileAnalysisSource,
+    signal?: AbortSignal,
+  ): Promise<readonly AnalysisDatasetDescriptor[]> {
+    const registry = this.deps.derivedRegistry ?? derivedDatasetRegistry;
+    const descriptors: AnalysisDatasetDescriptor[] = [];
+
+    let inspected: TrajectoryInspectResponse | null = null;
+    try {
+      inspected = await resolveTrajectoryInspector(this.deps)(
+        { path: source.path, array_name: source.arrayName ?? null },
+        signal,
+      );
+    } catch {
+      // Metadata preview may be unavailable offline; expose canonical trajectory descriptor regardless.
+    }
+
+    descriptors.push({
+      datasetId: `trajectory:${source.path}`,
+      sourceId: source.id,
+      kind: "time_trajectory",
+      label: source.label,
+      revision: inspected
+        ? `${inspected.selected_array}:${inspected.arrays[0]?.size_bytes ?? 0}`
+        : "0",
+      isDerived: false,
+      provenance: {
+        path: source.path,
+        format: inspected?.format ?? source.format,
+        ...(inspected
+          ? {
+              selectedArray: inspected.selected_array,
+              dtS: inspected.dt_s,
+              nyquistHz: inspected.nyquist_hz,
+              uniformSampling: inspected.uniform_sampling,
+            }
+          : {}),
+      },
+    });
+
+    for (const derived of registry.listForSource(source.id)) {
+      descriptors.push(derivedToDescriptor(derived));
+    }
+
+    return descriptors;
+  }
+
+  async inspectCapabilities(
+    source: StandaloneFileAnalysisSource,
+    signal?: AbortSignal,
+  ): Promise<AnalysisSourceCapabilities> {
+    const datasets = await this.listDatasets(source, signal);
+    const availableDatasets = uniqueKinds(datasets.map((d) => d.kind));
+    const hasMaterialParamsForAnalytic = this.deps.hasMaterialParams
+      ? this.deps.hasMaterialParams(source)
+      : false;
+
+    return {
+      discretization: "trajectory",
+      availableDatasets,
+      supportedModules: deriveSupportedModules(
+        availableDatasets,
+        source.kind,
+        hasMaterialParamsForAnalytic,
+      ),
+      supportsSpatial2D: true,
+      supportsSpatial3D: true,
+      supportsComparison: true,
+      isPartial: false,
+      hasMaterialParamsForAnalytic,
+    };
+  }
+}
+
+export class AnalysisSourceAdapterRegistry {
+  private readonly adapters = new Map<
+    AnalysisSource["kind"],
+    AnalysisSourceAdapter<AnalysisSource>
+  >();
+
+  constructor(initialAdapters: readonly AnalysisSourceAdapter<AnalysisSource>[] = []) {
+    for (const adapter of initialAdapters) {
+      this.register(adapter);
+    }
+  }
+
+  register<TSource extends AnalysisSource>(adapter: AnalysisSourceAdapter<TSource>): void {
+    this.adapters.set(
+      adapter.kind,
+      adapter as unknown as AnalysisSourceAdapter<AnalysisSource>,
+    );
+  }
+
+  get<TSource extends AnalysisSource>(
+    kind: TSource["kind"],
+  ): AnalysisSourceAdapter<TSource> | undefined {
+    return this.adapters.get(kind) as AnalysisSourceAdapter<TSource> | undefined;
+  }
+
+  listKinds(): readonly AnalysisSource["kind"][] {
+    return Array.from(this.adapters.keys());
+  }
+
+  async inspectCapabilities(
+    source: AnalysisSource,
+    signal?: AbortSignal,
+  ): Promise<AnalysisSourceCapabilities> {
+    const adapter = this.adapters.get(source.kind);
+    if (!adapter) {
+      throw new Error(`No AnalysisSourceAdapter registered for source kind "${source.kind}".`);
+    }
+    return adapter.inspectCapabilities(source, signal);
+  }
+
+  async listDatasets(
+    source: AnalysisSource,
+    signal?: AbortSignal,
+  ): Promise<readonly AnalysisDatasetDescriptor[]> {
+    const adapter = this.adapters.get(source.kind);
+    if (!adapter) {
+      throw new Error(`No AnalysisSourceAdapter registered for source kind "${source.kind}".`);
+    }
+    return adapter.listDatasets(source, signal);
+  }
+
+  dispose(source: Pick<AnalysisSource, "kind" | "id">): void {
+    this.adapters.get(source.kind)?.dispose?.(source.id);
+  }
+}
+
+export function createAnalysisSourceAdapterRegistry(
+  deps: AnalysisSourceAdapterDeps = {},
+): AnalysisSourceAdapterRegistry {
+  return new AnalysisSourceAdapterRegistry([
+    new ActiveStudySourceAdapter(deps) as AnalysisSourceAdapter<AnalysisSource>,
+    new SavedRunSourceAdapter(deps) as AnalysisSourceAdapter<AnalysisSource>,
+    new FolderBatchSourceAdapter(deps) as AnalysisSourceAdapter<AnalysisSource>,
+    new StandaloneTrajectorySourceAdapter(deps) as AnalysisSourceAdapter<AnalysisSource>,
+  ]);
+}
+
+export const analysisSourceAdapterRegistry = createAnalysisSourceAdapterRegistry();

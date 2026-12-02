@@ -32,19 +32,6 @@ import {
 } from "@/shared/domain/analysis/frequencyDomainChartModels";
 import type { AnalysisFrequencyPresentationState } from "../hooks/useAnalysisFrequencyData";
 
-const UNKNOWN_FREQUENCY_SOURCE_IDENTITY = {
-  artifactPath: null,
-  backend: null,
-  contentDigest: null,
-  device: null,
-  precision: null,
-  provenance: null,
-  qualification: "unknown",
-  runId: null,
-  schemaVersion: null,
-  stageId: null,
-} as const;
-
 export function AnalysisFrequencySurface({
   chartId,
   calculationMode,
@@ -133,7 +120,7 @@ export function AnalysisFrequencySurface({
       return (
         <ChartSection
           title={surfaceTitle}
-          status={{ presentation, primary: status, trust: "unknown" }}
+          status={{ presentation, primary: status }}
         >
           {physicalMetadata}
           <div
@@ -161,8 +148,6 @@ export function AnalysisFrequencySurface({
         status={{
           presentation,
           primary: status,
-          sourceIdentity: UNKNOWN_FREQUENCY_SOURCE_IDENTITY,
-          trust: "unknown",
         }}
       >
         {physicalMetadata}
@@ -272,10 +257,7 @@ export function AnalysisFrequencySurface({
         presentation,
         primary: status === "ready" ? "Ready" : status,
         revision: series[0]?.dataRevision ?? null,
-        sourceIdentity:
-          series[0]?.sourceIdentity ?? UNKNOWN_FREQUENCY_SOURCE_IDENTITY,
-        // Trust remains unknown until a dedicated validation resource is published.
-        trust: "unknown",
+        sourceIdentity: series[0]?.sourceIdentity,
         pointSummary: formatSeriesCount(series.length),
       }}
       subtitle={workbenchSubtitle}

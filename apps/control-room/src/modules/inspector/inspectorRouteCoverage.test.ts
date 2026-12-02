@@ -578,12 +578,14 @@ describe("inspector route coverage", () => {
         "results.resonance.modal.spectrum",
         "results.resonance.modal.modes",
         "results.resonance.modal.mode",
-        "results.analysis_views.root",
-        "results.derived_values.root",
         "results.tables.root",
         "results.exports.root",
       ]),
     );
+    // Analysis Views and Derived Values roots are hidden when empty (ADR 0054),
+    // while remaining canonically routed when populated.
+    expect(resolveInspectorRoute("results.analysis_views.root")).not.toBeNull();
+    expect(resolveInspectorRoute("results.derived_values.root")).not.toBeNull();
     expect(kindsByTab("jobs")).toEqual(expect.arrayContaining([
       "jobs.root",
       "jobs.run",

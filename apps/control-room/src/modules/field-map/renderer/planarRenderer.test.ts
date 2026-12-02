@@ -377,6 +377,7 @@ describe("planar renderer lifecycle", () => {
       segments: new Float32Array([0, 0, 1, 0, 1, 0, 1, 1, 0, 1, 1, 1]),
     });
     expect(partition.boundarySegments).toEqual(new Float32Array([1, 0, 1, 1]));
+    expect(partition.interiorSegments).toEqual(new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]));
     const context = {
       beginPath: vi.fn(), clearRect: vi.fn(), lineTo: vi.fn(), lineWidth: 0,
       moveTo: vi.fn(), restore: vi.fn(), save: vi.fn(), stroke: vi.fn(), strokeStyle: "",
@@ -415,5 +416,52 @@ describe("planar renderer lifecycle", () => {
       if (descriptor) Object.defineProperty(globalThis, "document", descriptor); else Reflect.deleteProperty(globalThis, "document");
       if (imageData) Object.defineProperty(globalThis, "ImageData", imageData); else Reflect.deleteProperty(globalThis, "ImageData");
     }
+  });
+
+  it("adapts vector and contour halos to Catppuccin light vs dark theme (2D-09)", () => {
+    const makeThemedContext = (theme: "dark" | "light") => {
+      const strokes: string[] = [];
+      const canvas = {
+        ownerDocument: {
+          documentElement: { getAttribute: (name: string) => (name === "data-theme" ? theme : null) },
+        },
+      } as unknown as HTMLCanvasElement;
+      const context = {
+        beginPath: vi.fn(),
+        canvas,
+        clearRect: vi.fn(),
+        lineCap: "butt",
+        lineJoin: "miter",
+        lineTo: vi.fn(),
+        lineWidth: 0,
+        moveTo: vi.fn(),
+        restore: vi.fn(),
+        save: vi.fn(),
+        stroke: vi.fn(() => { strokes.push(String(context.strokeStyle)); }),
+        strokeStyle: "",
+      } as unknown as CanvasRenderingContext2D;
+      return { context, strokes };
+    };
+
+    const dark = makeThemedContext("dark");
+    drawPlanarOverlays(dark.context, 100, 100, {
+      contourHalo: true,
+      contours: [[0, 0, 1, 1]],
+      gridHeight: 2,
+      gridWidth: 2,
+      layers: { contours: true, mesh: false, vectors: false },
+    });
+    const light = makeThemedContext("light");
+    drawPlanarOverlays(light.context, 100, 100, {
+      contourHalo: true,
+      contours: [[0, 0, 1, 1]],
+      gridHeight: 2,
+      gridWidth: 2,
+      layers: { contours: true, mesh: false, vectors: false },
+    });
+    expect(dark.strokes).toHaveLength(2);
+    expect(light.strokes).toHaveLength(2);
+    expect(dark.strokes[0]).not.toBe(light.strokes[0]);
+    expect(dark.strokes[1]).not.toBe(light.strokes[1]);
   });
 });

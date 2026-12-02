@@ -3,7 +3,7 @@ use utoipa::ToSchema;
 
 use crate::schemas::scalars::ScalarSeriesIdentity;
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TableColumnMeta {
     pub column_id: String,
     pub quantity_id: String,

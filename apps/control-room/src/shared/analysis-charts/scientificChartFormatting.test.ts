@@ -2,9 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   axisLabelFormatter,
   detectAxisScale,
+  escapeHtml,
   formatAxisName,
   formatAxisNameWithScale,
   formatAxisValue,
+  formatLogAxisValue,
+  formatPhysicsSymbolHtml,
   formatScaledAxisValue,
   formatScaledTooltipValue,
   formatTooltipValue,
@@ -49,10 +52,18 @@ describe("detectAxisScale", () => {
     expect(detectAxisScale([0, 0])).toEqual({ factor: 1, prefix: "" });
   });
 
-  it("returns no-scale for wide-span data (>3 orders of magnitude)", () => {
-    const scale = detectAxisScale([1e-9, 1]); // 9 orders span
+  it("returns no-scale for wide-span data reaching unit magnitude", () => {
+    const scale = detectAxisScale([1e-9, 1]); // upper magnitude is 1
     expect(scale.prefix).toBe("");
     expect(scale.factor).toBe(1);
+  });
+
+  it("picks f/a/z SI prefixes for micromagnetic energies and adaptive timesteps even across zero crossings", () => {
+    expect(detectAxisScale([1e-21, 3.9e-16])).toEqual({ factor: 1e-18, prefix: "a" });
+    expect(detectAxisScale([1e-21, 1.2e-15])).toEqual({ factor: 1e-15, prefix: "f" });
+    expect(detectAxisScale([1e-23, 4.5e-20])).toEqual({ factor: 1e-21, prefix: "z" });
+    expect(detectAxisScale([1e-14, 7.65e-9])).toEqual({ factor: 1e-9, prefix: "n" });
+    expect(detectAxisScale([2.2e-14, 3.4e-13])).toEqual({ factor: 1e-15, prefix: "f" });
   });
 
   it("picks no-scale for dimensionless 0..1 data (mx, my, mz)", () => {
@@ -126,14 +137,36 @@ describe("formatScaledTooltipValue", () => {
 });
 
 describe("formatAxisValue", () => {
-  it("formats SI prefixes correctly", () => {
+  it("formats SI prefixes correctly including f, a, z", () => {
     expect(formatAxisValue(1500)).toBe("1.5 k");
     expect(formatAxisValue(1e-9)).toBe("1 n");
     expect(formatAxisValue(1e-6)).toBe("1 µ");
+    expect(formatAxisValue(2.5e-15)).toBe("2.5 f");
+    expect(formatAxisValue(390e-18)).toBe("390 a");
+    expect(formatAxisValue(45e-21)).toBe("45 z");
     expect(formatAxisValue(0)).toBe("0");
     expect(formatAxisValue(Infinity)).toBe("∞");
     expect(formatAxisValue(-Infinity)).toBe("-∞");
     expect(formatAxisValue(NaN)).toBe("—");
+  });
+});
+
+describe("formatLogAxisValue & HTML helpers", () => {
+  it("formats powers of 10 with clean Unicode superscripts", () => {
+    expect(formatLogAxisValue(1)).toBe("1");
+    expect(formatLogAxisValue(1e4)).toBe("10⁴");
+    expect(formatLogAxisValue(1e-2)).toBe("10⁻²");
+    expect(formatLogAxisValue(0)).toBe("—");
+  });
+
+  it("escapes HTML and renders STIX physics subscripts safely", () => {
+    expect(escapeHtml(`<img src="x" onerror='alert(1)'>`)).toBe(
+      "&lt;img src=&quot;x&quot; onerror=&#39;alert(1)&#39;&gt;",
+    );
+    expect(formatPhysicsSymbolHtml("mz")).toBe("⟨m<sub>z</sub>⟩");
+    expect(formatPhysicsSymbolHtml("e_total")).toBe("E<sub>tot</sub>");
+    expect(formatPhysicsSymbolHtml("max_torque_Apm")).toBe("τ<sub>max</sub>");
+    expect(formatPhysicsSymbolHtml("<script>x</script>")).toBe("x");
   });
 });
 

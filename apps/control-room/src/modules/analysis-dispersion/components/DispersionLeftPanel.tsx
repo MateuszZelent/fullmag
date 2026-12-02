@@ -1,0 +1,188 @@
+"use client";
+
+import { useEffect, useState, type JSX } from "react";
+
+import {
+  analysisContextStore,
+  derivedDatasetRegistry,
+  useAnalysisContextSelector,
+  type AnalyzeModulePanelProps,
+} from "@/kernel/analysis";
+import { Badge } from "@/shared/ui/Badge";
+import { Button } from "@/shared/ui/Button";
+import { Switch } from "@/shared/ui/Switch";
+import {
+  formatScientificNumber,
+  regimeDisplayLabel,
+  resolveDispersionBundle,
+  type DispersionUiRegime,
+} from "../dispersionModel";
+import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore";
+
+const REGIMES: readonly DispersionUiRegime[] = ["dipolar_de_bv", "exchange_wide", "oop_fvmsw"];
+
+export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const [, setRegistryRev] = useState(0);
+
+  useEffect(() => derivedDatasetRegistry.subscribe(() => setRegistryRev((n) => n + 1)), []);
+
+  const uiRegime = useDispersionSelector((s) => s.uiRegime);
+  const material = useDispersionSelector((s) => s.material);
+  const showPssw = useDispersionSelector((s) => s.showPssw);
+  const f0GHz = useDispersionSelector((s) => s.f0GHz);
+  const pathKind = useDispersionSelector((s) => s.pathKind);
+  const angleDeg = useDispersionSelector((s) => s.angleDeg);
+
+  const bundle = resolveDispersionBundle({
+    activeSource,
+    activeDerivedDatasetId,
+    registry: derivedDatasetRegistry,
+    material,
+    uiRegime,
+    analyticOverlayEnabled,
+    showPssw,
+    f0GHz,
+    pathKind,
+    angleDeg,
+    surfaceGridSize: 20,
+    ifcGridSize: 24,
+  });
+
+  return (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: "var(--fm-space-3)",
+        padding: "var(--fm-space-3)",
+        minInlineSize: 0,
+        scrollbarGutter: "stable",
+        overscrollBehavior: "contain",
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-2)" }}>
+        <strong style={{ fontSize: "var(--fm-font-size-sm)", color: "var(--fm-text-primary)" }}>
+          Dispersion Sources
+        </strong>
+        <Badge variant={bundle.isAnalyticModel ? "warning" : "accent"}>
+          {bundle.provenanceBadge}
+        </Badge>
+      </div>
+
+      <p style={{ margin: 0, fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)" }}>
+        {bundle.provenanceSummary}
+      </p>
+
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          padding: "var(--fm-space-2)",
+          border: "1px solid var(--fm-border-default)",
+          borderRadius: "var(--fm-radius-md)",
+          background: "var(--fm-bg-surface)",
+        }}
+      >
+        <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-secondary)" }}>
+          ANALYTIC MODEL Layer
+        </span>
+        <Switch
+          checked={analyticOverlayEnabled}
+          onCheckedChange={(checked) => analysisContextStore.setAnalyticOverlayEnabled(checked)}
+          aria-label="Toggle ANALYTIC MODEL dispersion layer"
+        />
+      </div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-1)" }}>
+        <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)", fontWeight: 600 }}>
+          Derived &amp; Simulated Datasets
+        </span>
+        {bundle.availableDerivedDatasets.length === 0 ? (
+          <div
+            style={{
+              padding: "var(--fm-space-2)",
+              border: "1px solid var(--fm-border-subtle)",
+              borderRadius: "var(--fm-radius-md)",
+              fontSize: "var(--fm-font-size-xs)",
+              color: "var(--fm-text-muted)",
+            }}
+          >
+            No 2D/1D dispersion datasets registered yet — displaying Kalinikos–Slavin + DMI{" "}
+            <strong>ANALYTIC MODEL</strong>.
+          </div>
+        ) : (
+          bundle.availableDerivedDatasets.map((ds) => {
+            const selected = bundle.activeDerivedDataset?.id === ds.id;
+            return (
+              <Button
+                key={ds.id}
+                size="sm"
+                variant={selected ? "primary" : "secondary"}
+                aria-pressed={selected}
+                onClick={() => analysisContextStore.setActiveDerivedDatasetId(ds.id)}
+                style={{ justifyContent: "space-between", width: "100%" }}
+              >
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {ds.label}
+                </span>
+                <Badge variant="secondary">{ds.datasetKind}</Badge>
+              </Button>
+            );
+          })
+        )}
+      </div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-1)" }}>
+        <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)", fontWeight: 600 }}>
+          Regime Quick Switch
+        </span>
+        <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-1)" }}>
+          {REGIMES.map((r) => (
+            <Button
+              key={r}
+              size="sm"
+              variant={uiRegime === r ? "primary" : "ghost"}
+              aria-pressed={uiRegime === r}
+              onClick={() => dispersionModuleStore.setUiRegime(r)}
+              style={{ justifyContent: "flex-start" }}
+            >
+              {regimeDisplayLabel(r)}
+            </Button>
+          ))}
+        </div>
+      </div>
+
+      <div
+        style={{
+          display: "grid",
+          gap: "var(--fm-space-1)",
+          padding: "var(--fm-space-2)",
+          border: "1px solid var(--fm-border-subtle)",
+          borderRadius: "var(--fm-radius-md)",
+          fontSize: "var(--fm-font-size-xs)",
+          fontVariantNumeric: "tabular-nums",
+          color: "var(--fm-text-secondary)",
+        }}
+      >
+        <div>
+          Kittel <em style={{ fontFamily: "var(--fm-font-symbol)" }}>f</em>(0):{" "}
+          {formatScientificNumber(bundle.fKittelGHz, 2, "GHz")}
+        </div>
+        <div>
+          Slice <em style={{ fontFamily: "var(--fm-font-symbol)" }}>f</em>₀:{" "}
+          {formatScientificNumber(bundle.defaultF0GHz, 2, "GHz")}
+        </div>
+        <div>
+          Caustics:{" "}
+          {bundle.caustics.meanConeHalfAngleDeg != null
+            ? `±${formatScientificNumber(bundle.caustics.meanConeHalfAngleDeg, 1, "°")}`
+            : "Isotropic"}
+        </div>
+      </div>
+    </div>
+  );
+}

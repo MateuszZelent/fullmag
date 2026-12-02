@@ -14,8 +14,14 @@ import {
   Waves,
 } from "lucide-react";
 
-import { DIRECTION_COLORMAP } from "@/shared/visualization/directionColor";
+import {
+  PLANAR_CONTOUR_LEVELS_DEFAULT,
+  PLANAR_CONTOUR_LEVELS_MAX,
+  PLANAR_CONTOUR_LEVELS_MIN,
+} from "@/kernel/visualization/planarSectionModel";
+import { DIRECTION_COLORMAP, isDirectionColormap } from "@/shared/visualization/directionColor";
 import { Button } from "@/shared/ui/Button";
+import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 
 import { FieldRow } from "../primitives/FieldRow";
 import { FormField } from "../primitives/FormField";
@@ -29,9 +35,24 @@ import {
   planarRangeForMode,
 } from "./presentationSemantics";
 import { VisualizationDisplayPassesControl } from "./VisualizationInspectorControls";
-import { effectivePass, layerPassFlag, layerPassPatch, layerVisible, patchFieldLayer, PLANAR_FIELD_LAYERS_MAX, removeFieldLayer, type PlanarFieldLayer, type PlanarFieldQuantityOption, type PlanarLayerPass, type PlanarLayerState } from "./planarFieldLayers";
+import {
+  effectivePass,
+  isScalarQuantityOption,
+  layerPassFlag,
+  layerPassPatch,
+  layerVisible,
+  patchFieldLayer,
+  PLANAR_FIELD_LAYERS_MAX,
+  removeFieldLayer,
+  type PlanarFieldLayer,
+  type PlanarFieldQuantityOption,
+  type PlanarLayerPass,
+  type PlanarLayerState,
+} from "./planarFieldLayers";
 import { PLANAR_FIELD_LAYERS_FULL_REASON, type PlanarFieldLayerCandidate } from "./PlanarFieldLayerList";
 import { planarFieldShownText, quantityName } from "./PlanarTargetFieldSection.model";
+import { planarColormapGradientCss, renderQuantitySymbol } from "./planarFormatting";
+import { PlanarSliderRow } from "./PlanarSliderRow";
 
 type PlanarRange = PlanarFieldLayer["range"];
 type PlanarVectorStyle = PlanarFieldLayer["vector_style"];
@@ -52,7 +73,7 @@ const MAIN_PASS_ITEMS: readonly PassItem[] = [
   { pass: "vectors", label: "Arrows", icon: MoveUpRight },
 ];
 
-/** Less common passes, kept in the collapsed "More drawing" group. */
+/** Less common passes, kept in the "More drawing" group. */
 const MORE_PASS_ITEMS: readonly PassItem[] = [
   { pass: "points", label: "Points", icon: Grip },
   { pass: "mesh", label: "Mesh", icon: Triangle },
@@ -60,7 +81,16 @@ const MORE_PASS_ITEMS: readonly PassItem[] = [
   { pass: "streamlines", label: "Streamlines", icon: Waves },
 ];
 
+const QUICK_VECTOR_COMPONENT_OPTIONS = [
+  { label: "Dir", value: "direction" },
+  { label: "x", value: "x" },
+  { label: "y", value: "y" },
+  { label: "z", value: "z" },
+  { label: "|v|", value: "magnitude" },
+] as const;
+
 const NOT_VECTOR_REASON = "The selected quantity has no vector components.";
+const SCALAR_COMPONENT_REASON = "Scalar field — single component.";
 const NO_QUANTITY_VALUE = "";
 
 function defaultComponent(option: PlanarFieldQuantityOption | undefined): string {
@@ -83,12 +113,20 @@ function numberValue(raw: string): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
+function defaultScalarColormap(current: string): string {
+  return isDirectionColormap(current)
+    ? SCALAR_COLOR_PALETTE_ITEMS[0]?.value ?? "viridis"
+    : current;
+}
+
 /**
  * "Field in <target>" (spec 23 §5): what the selected target shows and the
  * one place where its quantity is chosen. Without an own layer, choosing a
  * quantity is the explicit edit that creates it.
  */
 export function PlanarTargetFieldSection({
+  allowRemove = true,
+  contourLevels = PLANAR_CONTOUR_LEVELS_DEFAULT,
   emptyTarget,
   inherited = null,
   layer,
@@ -97,10 +135,17 @@ export function PlanarTargetFieldSection({
   quantities,
   targetLabel,
   targetReason,
+  vectorBudget,
   viewMasks,
   onAdd,
+  onContourLevelsChange,
+  onVectorBudgetChange,
   onWrite,
 }: {
+  /** Allow removing this layer from the live 2D view (disabled in constrained Analyze views). */
+  allowRemove?: boolean;
+  /** Multi-level iso-contour count (3..15) shared with the 2D HUD. */
+  contourLevels?: number;
   /** Selected target that has no layer yet; choosing a quantity creates it. */
   emptyTarget?: PlanarFieldLayerCandidate | null;
   /** Layer that draws the target while it has no own layer (the `all` layer). */
@@ -111,8 +156,12 @@ export function PlanarTargetFieldSection({
   quantities: readonly PlanarFieldQuantityOption[];
   targetLabel: string;
   targetReason?: string;
+  /** View-wide vector sampling budget (`planar.resolution.vector_budget`). */
+  vectorBudget?: number;
   viewMasks: PlanarLayerState;
   onAdd: (candidate: PlanarFieldLayerCandidate, quantityId?: string) => void;
+  onContourLevelsChange?: (levels: number) => void;
+  onVectorBudgetChange?: (budget: number) => void;
   onWrite: (layers: PlanarFieldLayer[], touchedLayerId: string, options?: PlanarLayerWriteOptions) => void;
 }) {
   const [validationErrors, setValidationErrors] = useState<Record<string, string | null>>({});
@@ -123,7 +172,7 @@ export function PlanarTargetFieldSection({
       return (
         <InspectorGroup icon={<ScanLine aria-hidden="true" size={16} strokeWidth={1.75} />} title="Field">
           <p className="fm-planar-layer-editor__empty">
-            Select an object or the Airbox in the model tree, or a row under 2D view → Field layers, to choose what it shows.
+            Select an object, region, mesh part, layer, or Airbox in the model tree, or pick a row in Field layers.
           </p>
         </InspectorGroup>
       );
@@ -182,22 +231,42 @@ export function PlanarTargetFieldSection({
     onWrite(patchFieldLayer(layers, layerId, patch), layerId, options);
 
   const selectedQuantity = quantityOptions.find((quantity) => quantity.id === layer.quantity_id);
+  const scalarQuantity = isScalarQuantityOption(selectedQuantity);
   const componentOptions = selectedQuantity?.components
     ?? [{ value: String(layer.component), label: String(layer.component) }];
   const vectorQuantity = selectedQuantity
     ? quantityComponentSupportsVectors(selectedQuantity, String(layer.component))
     : layer.quantity_id === "m";
+  const supportsQuickVectorSelector = Boolean(
+    selectedQuantity?.vector &&
+    componentOptions.some((option) => option.value === "x") &&
+    componentOptions.some((option) => option.value === "y") &&
+    componentOptions.some((option) => option.value === "z"),
+  );
+  const quickComponentValue = isDirectionColormap(layer.colormap)
+    ? "direction"
+    : ["x", "y", "z", "magnitude"].includes(String(layer.component))
+      ? String(layer.component)
+      : "";
   const paletteItems = vectorQuantity
-    ? [{ label: "Direction (HSL, mumax3)", value: DIRECTION_COLORMAP }, ...SCALAR_COLOR_PALETTE_ITEMS]
+    ? [{ label: "HSL Direction", value: DIRECTION_COLORMAP }, ...SCALAR_COLOR_PALETTE_ITEMS]
     : SCALAR_COLOR_PALETTE_ITEMS;
+  const activeColormap = !vectorQuantity && isDirectionColormap(layer.colormap)
+    ? SCALAR_COLOR_PALETTE_ITEMS[0]?.value ?? "viridis"
+    : layer.colormap;
   const range = layer.range ?? { mode: "auto" as const, min: null, max: null };
   const vectorStyle = layer.vector_style;
   const disabled = targetReason !== undefined;
   const vectorHint = !vectorQuantity ? NOT_VECTOR_REASON : targetReason;
   const visible = layerVisible(layer);
-  // An object or part layer falls back to the `all` layer; others leave the view.
-  const fallsBackToAll = (layer.view_scope.kind === "object" || layer.view_scope.kind === "mesh_part")
-    && layers.some((entry) => entry.id === "all");
+  const quantitySymbol = renderQuantitySymbol(layer.quantity_id);
+  // An object, part, region, or layer falls back to the `all` layer; others leave the view.
+  const fallsBackToAll = (
+    layer.view_scope.kind === "object" ||
+    layer.view_scope.kind === "mesh_part" ||
+    layer.view_scope.kind === "region" ||
+    layer.view_scope.kind === "layer"
+  ) && layers.some((entry) => entry.id === "all");
 
   const changeQuantity = (nextQuantityId: string) => {
     const nextQuantity = quantityOptions.find((quantity) => quantity.id === nextQuantityId);
@@ -207,7 +276,7 @@ export function PlanarTargetFieldSection({
     write({
       quantity_id: nextQuantityId,
       component: nextComponent as PlanarFieldLayer["component"],
-      colormap: !nextQuantity.vector && layer.colormap === DIRECTION_COLORMAP
+      colormap: !nextQuantity.vector && isDirectionColormap(layer.colormap)
         ? SCALAR_COLOR_PALETTE_ITEMS[0]?.value ?? "viridis"
         : layer.colormap,
       ...(!nextVectors ? { vectors_visible: false, streamlines_visible: false } : {}),
@@ -218,7 +287,25 @@ export function PlanarTargetFieldSection({
     const vectors = quantityComponentSupportsVectors(selectedQuantity, component);
     write({
       component: component as PlanarFieldLayer["component"],
+      ...(isDirectionColormap(layer.colormap) && component !== "orientation"
+        ? { colormap: defaultScalarColormap(layer.colormap) }
+        : {}),
       ...(!vectors ? { vectors_visible: false, streamlines_visible: false } : {}),
+    }, { flush: true });
+  };
+
+  const changeQuickComponent = (value: string) => {
+    if (disabled || scalarQuantity) return;
+    if (value === "direction") {
+      write({
+        component: "magnitude",
+        colormap: DIRECTION_COLORMAP,
+      }, { flush: true });
+      return;
+    }
+    write({
+      component: value as PlanarFieldLayer["component"],
+      colormap: defaultScalarColormap(layer.colormap),
     }, { flush: true });
   };
 
@@ -266,15 +353,21 @@ export function PlanarTargetFieldSection({
   const morePassesOn = MORE_PASS_ITEMS.flatMap(({ pass, label }) =>
     effectivePass(layer, viewMasks, pass) !== "off" ? [label] : [],
   );
+  const contoursEnabled = effectivePass(layer, viewMasks, "contours") !== "off" || layerPassFlag(layer, "contours");
 
   return (
     <InspectorGroup
-      badge="Own setting"
+      badge={scalarQuantity ? "Scalar" : "Own setting"}
       icon={<ScanLine aria-hidden="true" size={16} strokeWidth={1.75} />}
       title={`Field in ${targetLabel}`}
     >
       {targetReason ? <FieldRow label="Availability" value={targetReason} /> : null}
-      <FieldRow label="Shown" value={planarFieldShownText(layer, null, quantities)} />
+      <div className="fm-planar-target-summary" data-slot="planar-target-summary">
+        {quantitySymbol ? <span className="fm-planar-target-summary__symbol">{quantitySymbol}</span> : null}
+        <div className="fm-planar-target-summary__body">
+          <FieldRow label="Shown" value={planarFieldShownText(layer, null, quantities)} />
+        </div>
+      </div>
       {!visible ? (
         <div className="fm-inspector-toolbar">
           <Button size="sm" type="button" variant="secondary" onClick={() => write({ visible: true })}>
@@ -297,9 +390,28 @@ export function PlanarTargetFieldSection({
           <option key={quantity.id} value={quantity.id}>{quantity.label} ({quantity.unit || "1"})</option>
         ))}
       </FormField>
+      {supportsQuickVectorSelector || scalarQuantity ? (
+        <div className="fm-inspector-form-field">
+          <span className="fm-inspector-form-field__label">Vector component</span>
+          <SegmentedControl<string>
+            aria-label="Vector component"
+            disabled={disabled || scalarQuantity}
+            options={QUICK_VECTOR_COMPONENT_OPTIONS.map((option) => ({
+              label: option.label,
+              value: option.value,
+              disabled: disabled || scalarQuantity,
+            }))}
+            value={scalarQuantity ? "magnitude" : quickComponentValue}
+            onValueChange={changeQuickComponent}
+          />
+          {scalarQuantity ? (
+            <span className="fm-inspector-form-field__hint">{SCALAR_COMPONENT_REASON}</span>
+          ) : null}
+        </div>
+      ) : null}
       <FormField
-        disabled={disabled || componentOptions.length === 0}
-        hint={targetReason}
+        disabled={disabled || scalarQuantity || componentOptions.length <= 1}
+        hint={scalarQuantity ? SCALAR_COMPONENT_REASON : targetReason}
         label="Component"
         type="select"
         value={String(layer.component)}
@@ -315,52 +427,96 @@ export function PlanarTargetFieldSection({
       </div>
       <InspectorGroup
         collapsible
-        defaultOpen={false}
+        defaultOpen
         icon={<Palette aria-hidden="true" size={16} strokeWidth={1.75} />}
-        summary={paletteItems.find((item) => item.value === layer.colormap)?.label ?? layer.colormap}
+        summary={paletteItems.find((item) => item.value === activeColormap)?.label ?? activeColormap}
         title="Coloring"
         variant="nav"
       >
-        <FormField
-          disabled={disabled}
-          label="Color map"
-          type="select"
-          value={layer.colormap}
-          onChange={(event) => write({ colormap: event.currentTarget.value })}
-        >
-          {paletteItems.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-        </FormField>
-        <FormField
-          disabled={disabled}
-          error={validationError ?? undefined}
-          label="Range mode"
-          type="select"
-          value={range.mode}
-          onChange={(event) => write({ range: planarRangeForMode(event.currentTarget.value as PlanarRange["mode"], range) })}
-        >
-          {PLANAR_RANGE_MODE_ITEMS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-        </FormField>
+        <div className="fm-inspector-form-field">
+          <span className="fm-inspector-form-field__label">Color map</span>
+          <div
+            aria-label="Color map palette"
+            className="fm-planar-cmap-grid"
+            data-slot="planar-colormap-grid"
+            role="group"
+          >
+            {paletteItems.map((item) => {
+              const selected = activeColormap === item.value;
+              return (
+                <button
+                  key={item.value}
+                  aria-pressed={selected}
+                  className="fm-planar-cmap-card"
+                  disabled={disabled}
+                  type="button"
+                  onClick={() => write({ colormap: item.value })}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="fm-planar-cmap-card__strip"
+                    style={{ background: planarColormapGradientCss(item.value) }}
+                  />
+                  <span className="fm-planar-cmap-card__label">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="fm-inspector-form-field">
+          <span className="fm-inspector-form-field__label">Range mode</span>
+          <SegmentedControl
+            aria-label="Range mode"
+            columns={3}
+            disabled={disabled}
+            options={PLANAR_RANGE_MODE_ITEMS.map((item) => ({
+              label: item.label,
+              value: item.value,
+              disabled,
+            }))}
+            value={range.mode}
+            onValueChange={(value) => {
+              setValidationError(null);
+              write({ range: planarRangeForMode(value as PlanarRange["mode"], range) });
+            }}
+          />
+          {validationError ? (
+            <span className="fm-inspector-form-field__hint fm-inspector-form-field__hint--error">
+              {validationError}
+            </span>
+          ) : null}
+        </div>
         {range.mode === "manual" ? (
-          <>
-            <FormField disabled={disabled} error={validationError ?? undefined} label="Range minimum" type="number" value={range.min ?? ""} onChange={(event) => updateManualRange("min", event.currentTarget.value)} />
-            <FormField disabled={disabled} error={validationError ?? undefined} label="Range maximum" type="number" value={range.max ?? ""} onChange={(event) => updateManualRange("max", event.currentTarget.value)} />
-          </>
+          <div className="fm-planar-crop-grid">
+            <FormField
+              disabled={disabled}
+              error={validationError ?? undefined}
+              inline={false}
+              label="Range minimum"
+              type="number"
+              value={range.min ?? ""}
+              onChange={(event) => updateManualRange("min", event.currentTarget.value)}
+            />
+            <FormField
+              disabled={disabled}
+              error={validationError ?? undefined}
+              inline={false}
+              label="Range maximum"
+              type="number"
+              value={range.max ?? ""}
+              onChange={(event) => updateManualRange("max", event.currentTarget.value)}
+            />
+          </div>
         ) : null}
-        <FormField
+        <PlanarSliderRow
           disabled={disabled}
-          error={validationError ?? undefined}
+          formatValue={(value) => `${Math.round(value * 100)}%`}
           label="Raster opacity"
-          max="1"
-          min="0"
-          step="0.05"
-          type="number"
+          max={1}
+          min={0}
+          step={0.05}
           value={layer.raster_opacity}
-          onChange={(event) => {
-            const value = numberValue(event.currentTarget.value);
-            if (value === null || value < 0 || value > 1) {
-              setValidationError("Raster opacity must be between 0 and 1.");
-              return;
-            }
+          onChange={(value) => {
             setValidationError(null);
             write({ raster_opacity: value });
           }}
@@ -370,19 +526,86 @@ export function PlanarTargetFieldSection({
         collapsible
         defaultOpen={false}
         icon={<ArrowRightLeft aria-hidden="true" size={16} strokeWidth={1.75} />}
-        summary={vectorQuantity ? "Quiver" : "Not a vector quantity"}
+        summary={vectorQuantity ? `${vectorStyle.scale.toFixed(1)}× · ${Math.round(vectorStyle.opacity * 100)}%` : "Scalar field"}
         title="Arrows"
         variant="nav"
       >
-        <FormField disabled={disabled || !vectorQuantity} hint={vectorHint} label="Vector scale" min="0" step="0.1" type="number" value={vectorStyle.scale} onChange={(event) => { const value = numberValue(event.currentTarget.value); if (value !== null && value > 0) patchVectorStyle({ scale: value }); }} />
-        <FormField disabled={disabled || !vectorQuantity} hint={vectorHint} label="Vector opacity" max="1" min="0" step="0.05" type="number" value={vectorStyle.opacity} onChange={(event) => { const value = numberValue(event.currentTarget.value); if (value !== null && value >= 0 && value <= 1) patchVectorStyle({ opacity: value }); }} />
-        <FormField disabled={disabled || !vectorQuantity} hint={vectorHint} label="Vector thickness" max="16" min="0.1" step="0.1" type="number" value={vectorStyle.thickness} onChange={(event) => { const value = numberValue(event.currentTarget.value); if (value !== null && value > 0 && value <= 16) patchVectorStyle({ thickness: value }); }} />
-        <FormField disabled={disabled || !vectorQuantity} hint={vectorHint} label="Vector length mode" type="select" value={vectorStyle.length_mode} onChange={(event) => patchVectorStyle({ length_mode: event.currentTarget.value })}>
-          {PLANAR_VECTOR_LENGTH_MODE_ITEMS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-        </FormField>
-        <FormField disabled={disabled || !vectorQuantity} hint={vectorHint} label="Vector color mode" type="select" value={vectorStyle.color_mode} onChange={(event) => patchVectorStyle({ color_mode: event.currentTarget.value })}>
-          {PLANAR_VECTOR_COLOR_MODE_ITEMS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-        </FormField>
+        {vectorBudget !== undefined && onVectorBudgetChange ? (
+          <PlanarSliderRow
+            disabled={disabled || !vectorQuantity}
+            formatValue={(value) => `${Math.round(value)}`}
+            hint={vectorHint}
+            label="Vector density"
+            max={8000}
+            min={100}
+            step={100}
+            value={vectorBudget}
+            onChange={onVectorBudgetChange}
+          />
+        ) : null}
+        <PlanarSliderRow
+          disabled={disabled || !vectorQuantity}
+          formatValue={(value) => `${value.toFixed(1)}×`}
+          hint={vectorHint}
+          label="Vector scale"
+          max={3}
+          min={0.2}
+          step={0.1}
+          value={vectorStyle.scale}
+          onChange={(value) => patchVectorStyle({ scale: value })}
+        />
+        <PlanarSliderRow
+          disabled={disabled || !vectorQuantity}
+          formatValue={(value) => `${Math.round(value * 100)}%`}
+          hint={vectorHint}
+          label="Vector opacity"
+          max={1}
+          min={0}
+          step={0.05}
+          value={vectorStyle.opacity}
+          onChange={(value) => patchVectorStyle({ opacity: value })}
+        />
+        <PlanarSliderRow
+          disabled={disabled || !vectorQuantity}
+          formatValue={(value) => `${value.toFixed(1)} px`}
+          hint={vectorHint}
+          label="Vector thickness"
+          max={6}
+          min={0.2}
+          step={0.1}
+          value={vectorStyle.thickness}
+          onChange={(value) => patchVectorStyle({ thickness: value })}
+        />
+        <div className="fm-inspector-form-field">
+          <span className="fm-inspector-form-field__label">Vector length mode</span>
+          <SegmentedControl<string>
+            aria-label="Vector length mode"
+            columns={2}
+            disabled={disabled || !vectorQuantity}
+            options={PLANAR_VECTOR_LENGTH_MODE_ITEMS.map((item) => ({
+              label: item.label,
+              value: item.value,
+              disabled: disabled || !vectorQuantity,
+            }))}
+            value={vectorStyle.length_mode}
+            onValueChange={(value) => patchVectorStyle({ length_mode: value })}
+          />
+        </div>
+        <div className="fm-inspector-form-field">
+          <span className="fm-inspector-form-field__label">Vector color mode</span>
+          <SegmentedControl<string>
+            aria-label="Vector color mode"
+            columns={3}
+            disabled={disabled || !vectorQuantity}
+            options={PLANAR_VECTOR_COLOR_MODE_ITEMS.map((item) => ({
+              label: item.label,
+              value: item.value,
+              disabled: disabled || !vectorQuantity,
+            }))}
+            value={vectorStyle.color_mode}
+            onValueChange={(value) => patchVectorStyle({ color_mode: value })}
+          />
+        </div>
         {vectorStyle.color_mode === "monochrome" ? (
           <ColorField disabled={disabled || !vectorQuantity} label="Vector color" value={vectorStyle.monochrome_color} onChange={(color) => patchVectorStyle({ monochrome_color: color })} />
         ) : null}
@@ -391,29 +614,43 @@ export function PlanarTargetFieldSection({
         collapsible
         defaultOpen={false}
         icon={<Layers3 aria-hidden="true" size={16} strokeWidth={1.75} />}
-        summary={morePassesOn.length > 0 ? morePassesOn.join(", ") : "Off"}
+        summary={morePassesOn.length > 0 ? `${morePassesOn.join(", ")}${contoursEnabled ? ` · ${contourLevels} iso` : ""}` : "Off"}
         title="More drawing"
         variant="nav"
       >
         <VisualizationDisplayPassesControl items={passItems(MORE_PASS_ITEMS)} />
+        {onContourLevelsChange ? (
+          <PlanarSliderRow
+            disabled={disabled || !visible}
+            formatValue={(value) => `${Math.round(value)} iso`}
+            label="Contour levels"
+            max={PLANAR_CONTOUR_LEVELS_MAX}
+            min={PLANAR_CONTOUR_LEVELS_MIN}
+            step={2}
+            value={contourLevels}
+            onChange={onContourLevelsChange}
+          />
+        ) : null}
         {morePassReasons.length > 0 ? (
           <p className="fm-planar-layer-editor__reasons">
             {morePassReasons.map(([pass, reason]) => `${pass}: ${reason}`).join(" ")}
           </p>
         ) : null}
       </InspectorGroup>
-      <div className="fm-inspector-toolbar">
-        <Button
-          disabled={disabled}
-          disabledReason={targetReason}
-          size="sm"
-          type="button"
-          variant="secondary"
-          onClick={() => onWrite(removeFieldLayer(layers, layerId), layerId, { flush: true })}
-        >
-          {fallsBackToAll ? "Use All objects setting" : "Remove from 2D view"}
-        </Button>
-      </div>
+      {allowRemove ? (
+        <div className="fm-inspector-toolbar">
+          <Button
+            disabled={disabled}
+            disabledReason={targetReason}
+            size="sm"
+            type="button"
+            variant="secondary"
+            onClick={() => onWrite(removeFieldLayer(layers, layerId), layerId, { flush: true })}
+          >
+            {fallsBackToAll ? "Use All objects setting" : "Remove from 2D view"}
+          </Button>
+        </div>
+      ) : null}
     </InspectorGroup>
   );
 }

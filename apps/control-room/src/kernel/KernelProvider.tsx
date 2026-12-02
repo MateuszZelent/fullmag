@@ -99,6 +99,10 @@ import { ChartViewportHandoffController } from "./visualization/ChartViewportHan
 import { CameraRegistryController } from "./visualization/CameraRegistryController";
 import { AnalysisFieldOverlayController } from "./visualization/AnalysisFieldOverlayController";
 import { ModeCompositionController } from "./visualization/ModeCompositionController";
+import {
+  analysisContextStore,
+  createOpenAnalyzeForSourceCommand,
+} from "./analysis";
 import { ANALYSIS_FIELD_OVERLAY_COMMANDS } from "./visualization/analysisFieldOverlayCommandContributions";
 import { POSTPROCESSING_DEFINITION_COMMANDS } from "./analysis-modules/postprocessingCommandContributions";
 import {
@@ -251,6 +255,12 @@ function createKernel(): KernelApi {
   for (const cmd of POSTPROCESSING_DEFINITION_COMMANDS) {
     commands.register(cmd);
   }
+  commands.register(
+    createOpenAnalyzeForSourceCommand({
+      analysisContext: analysisContextStore,
+      layout,
+    }),
+  );
 
   commands.register({
     id: "workspace.open-results-folder", title: "Open Saved Results",
@@ -303,6 +313,7 @@ function createKernel(): KernelApi {
     savedRun,
     savedResultsPlayback,
     api,
+    analysisContext: analysisContextStore,
     analysisFieldOverlay,
     authoringHistory,
     objectEditSession,

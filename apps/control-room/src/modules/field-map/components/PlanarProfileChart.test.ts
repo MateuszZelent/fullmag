@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import type { PlanarFieldProfileResource } from "@/kernel/api/apiTypes";
 
-import { planarProfileChartModel } from "./PlanarProfileChart.model";
+import {
+  planarProfileChartModel,
+  planarProfileElementFaceCrossings,
+  sampleProfileAtFraction,
+} from "./PlanarProfileChart.model";
 
 function point(
   s_m: number,
@@ -58,5 +62,26 @@ describe("line profile chart model", () => {
       "H",
     );
     expect(model.status).toBe("empty");
+  });
+
+  it("extracts FEM element_face crossings and samples nearest arc-length fraction (2D-11)", () => {
+    const femProfile = {
+      ...profile,
+      points: [
+        point(0, 1, [1, 0, 0]),
+        { ...point(1e-9, 1.5, [0, 1, 0]), kind: "element_face" as const },
+        { ...point(3e-9, 2, [0, 0, 2]), kind: "element_face" as const },
+        point(4e-9, 2, [0, 0, 2]),
+      ],
+    } as unknown as PlanarFieldProfileResource;
+    const display = { lengthScale: 1e9, lengthUnit: "nm", legendUnit: "1", probeScale: 1 };
+    const crossings = planarProfileElementFaceCrossings(femProfile, display);
+    expect(crossings).toHaveLength(2);
+    expect(crossings[0]?.fraction).toBeCloseTo(0.25, 12);
+    expect(crossings[1]?.sDisplay).toBeCloseTo(3, 12);
+
+    const sampled = sampleProfileAtFraction(femProfile, 0.26, display);
+    expect(sampled?.isElementFace).toBe(true);
+    expect(sampled?.scalarDisplay).toBeCloseTo(1.5, 12);
   });
 });

@@ -49,6 +49,8 @@ export interface PlanarSectionGeometry {
   layerSpacing: number | null;
   /** Native FDM cell counts along u and v; null when the source does not publish them. */
   nativeResolution: readonly [number, number] | null;
+  /** Native FDM cell spacing (du, dv) in metres; null when unavailable. */
+  cellSpacing?: readonly [number, number] | null;
   /**
    * Discrete node-plane coordinates of a swept FEM mesh along the normal
    * (from the sample metadata section); null when the section is continuous.
@@ -60,6 +62,126 @@ export interface PlanarSectionGeometry {
    * navigation aid, not a data layer.
    */
   navigationStepM?: number | null;
+}
+
+/** Adaptive SI display unit for section coordinates, ticks and crop inputs. */
+export interface PlanarAdaptiveLengthUnit {
+  scale: number;
+  symbol: "nm" | "µm" | "mm" | "m";
+}
+
+/** Cross-section display aspect mode (fixes extreme thin-film slivers in XZ/YZ). */
+export type PlanarAspectMode = "1:1" | "2x" | "5x" | "8x" | "fill";
+export const PLANAR_ASPECT_MODES: readonly PlanarAspectMode[] = ["1:1", "2x", "5x", "8x", "fill"];
+/** Ratio beyond which thin-film aspect exaggeration is suggested in the 2D HUD. */
+export const THIN_FILM_ASPECT_THRESHOLD = 8;
+
+/** Raster interpolation mode (default: nearest for FDM, smooth for FEM). */
+export type PlanarRasterSmoothingMode = "auto" | "nearest" | "smooth";
+
+/** Multi-level iso-contour bounds shared by the 2D HUD and Inspector. */
+export const PLANAR_CONTOUR_LEVELS_DEFAULT = 7;
+export const PLANAR_CONTOUR_LEVELS_MIN = 3;
+export const PLANAR_CONTOUR_LEVELS_MAX = 15;
+
+export function clampContourLevels(value: number): number {
+  if (!Number.isFinite(value)) return PLANAR_CONTOUR_LEVELS_DEFAULT;
+  return Math.min(PLANAR_CONTOUR_LEVELS_MAX, Math.max(PLANAR_CONTOUR_LEVELS_MIN, Math.round(value)));
+}
+
+export function resolveEffectiveRasterSmoothing(
+  mode: PlanarRasterSmoothingMode,
+  discretization: string | null | undefined,
+): "nearest" | "smooth" {
+  if (mode === "nearest" || mode === "smooth") return mode;
+  return discretization?.trim().toLowerCase() === "fem" ? "smooth" : "nearest";
+}
+
+export function shouldSuggestThinFilmAspect(naturalAspect: number): boolean {
+  if (!Number.isFinite(naturalAspect) || naturalAspect <= 0) return false;
+  return naturalAspect > THIN_FILM_ASPECT_THRESHOLD || 1 / naturalAspect > THIN_FILM_ASPECT_THRESHOLD;
+}
+
+export function formatPlanarAspectModeLabel(mode: PlanarAspectMode): string {
+  switch (mode) {
+    case "1:1": return "1:1";
+    case "2x": return "2×";
+    case "5x": return "5×";
+    case "8x": return "8×";
+    case "fill": return "Fill";
+  }
+}
+
+/**
+ * Effective display u:v aspect ratio for a given aspect mode.
+ * Exaggeration factors (`2x`, `5x`, `8x`) expand the thinner axis toward 1:1
+ * without overshooting past square.
+ */
+export function resolvePlanarAspectFactor(
+  mode: PlanarAspectMode,
+  naturalAspect: number,
+  containerAspect?: number,
+): number {
+  const safeNatural = Number.isFinite(naturalAspect) && naturalAspect > 0 ? naturalAspect : 1;
+  if (mode === "fill") {
+    return containerAspect && Number.isFinite(containerAspect) && containerAspect > 0
+      ? containerAspect
+      : 1;
+  }
+  const factor = mode === "2x" ? 2 : mode === "5x" ? 5 : mode === "8x" ? 8 : 1;
+  if (factor === 1) return safeNatural;
+  return safeNatural >= 1
+    ? Math.max(1, safeNatural / factor)
+    : Math.min(1, safeNatural * factor);
+}
+
+/** Resolve in-plane native FDM grid resolution `[nu, nv]` from `domain.grid`. */
+export function resolveFdmNativeResolution(
+  domain: DomainMetaResource | null | undefined,
+  plane: PlanarSectionPlane,
+): readonly [number, number] | null {
+  if (!domain) return null;
+  const fdm = typeof domain.discretization === "string" &&
+    domain.discretization.trim().toLowerCase() === "fdm";
+  const shape = fdm ? domain.grid?.shape : null;
+  if (!shape || shape.length < 3) return null;
+  const axes = PLANE_AXES[plane];
+  const nativeU = positiveInteger(shape[AXIS_INDEX[axes.u]]);
+  const nativeV = positiveInteger(shape[AXIS_INDEX[axes.v]]);
+  return nativeU !== null && nativeV !== null ? [nativeU, nativeV] : null;
+}
+
+/** Resolve in-plane FDM cell spacing `[du, dv]` in metres from `domain.grid`. */
+export function resolveFdmCellSpacing(
+  domain: DomainMetaResource | null | undefined,
+  plane: PlanarSectionPlane,
+): readonly [number, number] | null {
+  if (!domain) return null;
+  const fdm = typeof domain.discretization === "string" &&
+    domain.discretization.trim().toLowerCase() === "fdm";
+  const spacing = fdm ? domain.grid?.spacing : null;
+  if (!spacing || spacing.length < 3) return null;
+  const axes = PLANE_AXES[plane];
+  const du = spacing[AXIS_INDEX[axes.u]];
+  const dv = spacing[AXIS_INDEX[axes.v]];
+  return typeof du === "number" && Number.isFinite(du) && du > 0 &&
+    typeof dv === "number" && Number.isFinite(dv) && dv > 0
+    ? [du, dv]
+    : null;
+}
+
+/** Attach FDM native resolution and cell spacing from `domain` to a section geometry. */
+export function withDomainNativeResolution(
+  geometry: PlanarSectionGeometry | null,
+  domain: DomainMetaResource | null | undefined,
+): PlanarSectionGeometry | null {
+  if (!geometry || !domain || geometry.layerCount === null) return geometry;
+  const nativeResolution = geometry.nativeResolution ?? resolveFdmNativeResolution(domain, geometry.plane);
+  const cellSpacing = geometry.cellSpacing ?? resolveFdmCellSpacing(domain, geometry.plane);
+  if (nativeResolution === geometry.nativeResolution && cellSpacing === geometry.cellSpacing) {
+    return geometry;
+  }
+  return { ...geometry, cellSpacing, nativeResolution };
 }
 
 /** Attach the navigation stops or step published by the backend section. */
@@ -86,13 +208,14 @@ export function withSectionStops(
 /**
  * Resolve common section geometry from the current base planar sample.
  * Its section identity is authoritative for Airbox bounds and normal layers;
- * the magnetic domain grid does not describe those values. In-plane native
- * resolution is intentionally unavailable because planar metadata does not
- * publish the base carrier's u/v cell counts.
+ * when the FDM `domain` metadata is supplied as the optional 3rd argument,
+ * in-plane native resolution (`[nu, nv]`) and cell spacing (`[du, dv]`) are
+ * derived from `domain.grid` so 1:1 / 1/2 / 1/4 presets stay live.
  */
 export function resolvePlanarSectionGeometryFromMeta(
   section: PlanarFieldMetaResource["section"] | null | undefined,
   plane: PlanarSectionPlane,
+  domain?: DomainMetaResource | null,
 ): PlanarSectionGeometry | null {
   if (!section || section.plane !== plane) return null;
   const axes = PLANE_AXES[plane];
@@ -119,6 +242,21 @@ export function resolvePlanarSectionGeometryFromMeta(
   const hasDiscreteFdmLayers =
     publishedLayerCount !== null && publishedLayerSpacing !== null;
   if (fdmLayers && !hasDiscreteFdmLayers) return null;
+  // Derive in-plane native resolution from `domain.grid` only when the section's
+  // layer count matches the magnetic domain grid along the normal (so expanded
+  // Airbox carriers never inherit the smaller magnetic grid's cell counts).
+  const normalGridCount = domain?.grid?.shape
+    ? positiveInteger(domain.grid.shape[AXIS_INDEX[axes.normal]])
+    : null;
+  const matchesMagneticGrid = hasDiscreteFdmLayers &&
+    normalGridCount !== null &&
+    normalGridCount === publishedLayerCount;
+  const nativeResolution = matchesMagneticGrid && domain
+    ? resolveFdmNativeResolution(domain, plane)
+    : null;
+  const cellSpacing = hasDiscreteFdmLayers && domain
+    ? resolveFdmCellSpacing(domain, plane)
+    : null;
   const geometry: PlanarSectionGeometry = {
     plane,
     ...axes,
@@ -127,7 +265,8 @@ export function resolvePlanarSectionGeometryFromMeta(
     normalExtent: normalMax - normalMin,
     layerCount: hasDiscreteFdmLayers ? publishedLayerCount : null,
     layerSpacing: hasDiscreteFdmLayers ? publishedLayerSpacing : null,
-    nativeResolution: null,
+    nativeResolution,
+    ...(cellSpacing ? { cellSpacing } : {}),
   };
   return withSectionStops(geometry, section);
 }
@@ -329,8 +468,25 @@ export function planarGridResolutionPresets(
   return presets;
 }
 
+export function resolveAdaptiveLengthUnit(extentMeters: number): PlanarAdaptiveLengthUnit {
+  const abs = Number.isFinite(extentMeters) ? Math.abs(extentMeters) : 0;
+  if (abs >= 1) return { scale: 1, symbol: "m" };
+  if (abs >= 1e-3) return { scale: 1e3, symbol: "mm" };
+  if (abs >= 1e-6) return { scale: 1e6, symbol: "µm" };
+  return { scale: 1e9, symbol: "nm" };
+}
+
 export function formatSectionLength(meters: number): string {
   if (!Number.isFinite(meters)) return "—";
+  const absM = Math.abs(meters);
+  if (absM >= 1) {
+    return `${meters.toFixed(absM >= 100 ? 0 : absM >= 10 ? 1 : 2)} m`;
+  }
+  if (absM >= 1e-3) {
+    const mm = meters * 1e3;
+    const absMm = Math.abs(mm);
+    return `${mm.toFixed(absMm >= 100 ? 0 : absMm >= 10 ? 1 : 2)} mm`;
+  }
   const nm = meters * 1e9;
   const abs = Math.abs(nm);
   if (abs >= 1000) return `${(nm / 1000).toFixed(abs >= 10000 ? 1 : 2)} µm`;

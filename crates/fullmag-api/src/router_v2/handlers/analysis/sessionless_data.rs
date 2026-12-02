@@ -1,0 +1,2415 @@
+//! Sessionless Analysis Data-Plane, Call C Host Path Validation, and
+//! `.fullmag-analysis.json` Folder Sidecar Persistence.
+//!
+//! Serves run/folder-scoped datasets, `FMVP v5` vector fields, `FMMT v2` FEM
+//! meshes, and hysteresis results without requiring an active live session.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use axum::{
+    extract::{Path as AxumPath, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::Response,
+    Json,
+};
+
+use crate::error::ApiError;
+use crate::router_v2::handlers::analysis::hysteresis::{
+    read_hysteresis_branches_in_dir, read_hysteresis_metrics_in_dir,
+    read_hysteresis_minor_loops_in_dir, read_hysteresis_point_by_id_in_dir,
+    read_hysteresis_points_in_dir, stage_index_from_id,
+};
+use crate::router_v2::handlers::analysis::results::{
+    get_analysis_result_dataset_catalog, get_analysis_result_dataset_manifest_with_scope,
+    resolve_saved_run_artifact_dir_with_project, resolve_saved_run_candidate,
+    AnalysisResultDatasetCatalogResource, AnalysisResultDatasetManifestResource,
+};
+use crate::router_v2::handlers::data::fields::{
+    build_run_scoped_field_mesh_response, build_run_scoped_field_vector_response,
+};
+use crate::router_v2::handlers::data::tables::table_column_meta;
+use crate::schemas::analysis_sessionless::{
+    AnalysisSidecarDocument, AnalysisSidecarQuery, RunScopedFieldQuery, RunScopedFolderQuery,
+    RunScopedTableRowsQuery,
+};
+use crate::schemas::hysteresis::{
+    HysteresisBranchesResource, HysteresisMetricsResource, HysteresisMinorLoopsResource,
+    HysteresisPointSchema, HysteresisPointsResource,
+};
+use crate::schemas::tables::{
+    TableColumnMeta, TableDecimationMeta, TableListResource, TableResource, TableRowsResource,
+};
+use crate::types::AppState;
+
+const SIDECAR_FILENAME: &str = ".fullmag-analysis.json";
+const MAX_SIDECAR_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SESSIONLESS_TABLE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SESSIONLESS_TABLES_PER_DIR: usize = 32;
+
+// ============================================================================
+// Call C Host Path Validator
+// ============================================================================
+
+/// Check whether `candidate` or any of its ancestor components is a broken symlink.
+fn detect_broken_symlink(candidate: &Path) -> Result<(), ApiError> {
+    let mut prefix = PathBuf::new();
+    for component in candidate.components() {
+        prefix.push(component);
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    match fs::metadata(&prefix) {
+                        Ok(_) => {}
+                        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                            return Err(ApiError::with_status_and_code(
+                                StatusCode::FORBIDDEN,
+                                "path_unreadable",
+                                format!("path is not readable: '{}'", prefix.display()),
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(ApiError::with_status_and_code(
+                                StatusCode::BAD_REQUEST,
+                                "broken_symlink",
+                                format!("path contains a broken symlink: '{}'", prefix.display()),
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::FORBIDDEN,
+                    "path_unreadable",
+                    format!("path is not readable: '{}'", prefix.display()),
+                ));
+            }
+            Err(_) => {
+                // Non-existent suffix; handled by canonicalize below.
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_canonicalize_common(raw: &str) -> Result<PathBuf, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_host_path",
+            "host path must not be empty",
+        ));
+    }
+    if trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_host_path",
+            "host path contains control characters",
+        ));
+    }
+
+    let candidate = Path::new(trimmed);
+    if candidate
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "path_traversal_rejected",
+            "path must not contain '..' parent-directory traversal components",
+        ));
+    }
+    if !candidate.is_absolute() {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_host_path",
+            format!("path must be an explicit absolute host path: '{trimmed}'"),
+        ));
+    }
+
+    detect_broken_symlink(candidate)?;
+
+    let canonical = fs::canonicalize(candidate).map_err(|error| match error.kind() {
+        ErrorKind::PermissionDenied => ApiError::with_status_and_code(
+            StatusCode::FORBIDDEN,
+            "path_unreadable",
+            format!("host path is not readable: '{trimmed}' ({error})"),
+        ),
+        ErrorKind::NotFound => ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "path_not_found",
+            format!("host path does not exist: '{trimmed}'"),
+        ),
+        _ => ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_host_path",
+            format!("failed to canonicalize host path '{trimmed}': {error}"),
+        ),
+    })?;
+
+    Ok(canonical)
+}
+
+/// Call C path validator: allows explicit canonicalized absolute host paths while
+/// rejecting relative `..` traversal, broken symlinks, unreadable paths, and
+/// mismatched directory/file kinds with HTTP 400 or 403.
+pub(crate) fn canonicalize_validated_host_path(
+    raw: &str,
+    expect_dir: bool,
+) -> Result<PathBuf, ApiError> {
+    let canonical = validate_and_canonicalize_common(raw)?;
+    if expect_dir {
+        if !canonical.is_dir() {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "path_not_directory",
+                format!("expected a directory path, got '{}'", canonical.display()),
+            ));
+        }
+        fs::read_dir(&canonical).map_err(|error| {
+            ApiError::with_status_and_code(
+                StatusCode::FORBIDDEN,
+                "path_unreadable",
+                format!("directory is not readable: '{}' ({error})", canonical.display()),
+            )
+        })?;
+    } else {
+        if !canonical.is_file() {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "path_not_file",
+                format!("expected a regular file path, got '{}'", canonical.display()),
+            ));
+        }
+        fs::File::open(&canonical).map_err(|error| {
+            ApiError::with_status_and_code(
+                StatusCode::FORBIDDEN,
+                "path_unreadable",
+                format!("file is not readable: '{}' ({error})", canonical.display()),
+            )
+        })?;
+    }
+    Ok(canonical)
+}
+
+/// Variant of the Call C validator for entries that may be either a readable
+/// directory (e.g. `.zarr` store) or a readable regular file (e.g. `.zarr.zip`, `.h5`).
+pub(crate) fn canonicalize_validated_host_entry(raw: &str) -> Result<PathBuf, ApiError> {
+    let canonical = validate_and_canonicalize_common(raw)?;
+    if canonical.is_dir() {
+        fs::read_dir(&canonical).map_err(|error| {
+            ApiError::with_status_and_code(
+                StatusCode::FORBIDDEN,
+                "path_unreadable",
+                format!("directory is not readable: '{}' ({error})", canonical.display()),
+            )
+        })?;
+        Ok(canonical)
+    } else if canonical.is_file() {
+        fs::File::open(&canonical).map_err(|error| {
+            ApiError::with_status_and_code(
+                StatusCode::FORBIDDEN,
+                "path_unreadable",
+                format!("file is not readable: '{}' ({error})", canonical.display()),
+            )
+        })?;
+        Ok(canonical)
+    } else {
+        Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_host_path",
+            format!("path is neither a file nor directory: '{}'", canonical.display()),
+        ))
+    }
+}
+
+// ============================================================================
+// Run / Folder Resolution Helper (Sessionless-First)
+// ============================================================================
+
+pub(crate) async fn resolve_run_or_folder_artifact_dir(
+    state: &Arc<AppState>,
+    run_id: &str,
+    folder_path: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<PathBuf, ApiError> {
+    if let Some(raw_folder) = folder_path.map(str::trim).filter(|p| !p.is_empty()) {
+        let canonical = canonicalize_validated_host_path(raw_folder, true)?;
+        if let Some(resolved) = resolve_saved_run_candidate(&canonical) {
+            return Ok(resolved);
+        }
+        return Ok(canonical);
+    }
+
+    let active_snapshot = {
+        let guard = state.current_live_state.read().await;
+        guard.as_ref().and_then(|snapshot| {
+            let active_id = snapshot
+                .run
+                .as_ref()
+                .map(|r| r.run_id.clone())
+                .unwrap_or_else(|| snapshot.session.run_id.clone());
+            let dir = crate::session::current_artifact_dir(snapshot)?;
+            Some((active_id, dir))
+        })
+    };
+
+    if run_id == "run:current"
+        || run_id == "current"
+        || active_snapshot
+            .as_ref()
+            .is_some_and(|(active_id, _)| active_id == run_id)
+    {
+        if let Some((_, dir)) = active_snapshot {
+            return Ok(dir);
+        }
+        return Err(ApiError::not_found(format!(
+            "RESULT_RUN_NOT_FOUND: run '{run_id}' requires an active session or explicit folder_path"
+        )));
+    }
+
+    let active_dir = active_snapshot.as_ref().map(|(_, dir)| dir.as_path());
+    resolve_saved_run_artifact_dir_with_project(state, active_dir, run_id, project_id).ok_or_else(
+        || {
+            ApiError::not_found(format!(
+                "RESULT_RUN_NOT_FOUND: run '{run_id}' was not found in saved run storage"
+            ))
+        },
+    )
+}
+
+// ============================================================================
+// Sessionless Run Datasets
+// ============================================================================
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/datasets",
+    params(("run_id" = String, Path), crate::router_v2::handlers::analysis::results::AnalysisResultPageQuery),
+    responses((status = 200, description = "Sessionless run/folder-scoped result dataset catalog", body = AnalysisResultDatasetCatalogResource)),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_run_datasets(
+    state: State<Arc<AppState>>,
+    run_id: AxumPath<String>,
+    query: Query<HashMap<String, String>>,
+) -> Result<Json<AnalysisResultDatasetCatalogResource>, ApiError> {
+    get_analysis_result_dataset_catalog(state, run_id, query).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/datasets/{dataset_id}",
+    params(("run_id" = String, Path), ("dataset_id" = String, Path), RunScopedFolderQuery),
+    responses((status = 200, description = "Sessionless run/folder-scoped result dataset manifest", body = AnalysisResultDatasetManifestResource)),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_run_dataset_manifest(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, dataset_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<AnalysisResultDatasetManifestResource>, ApiError> {
+    get_analysis_result_dataset_manifest_with_scope(
+        &state,
+        &run_id,
+        &dataset_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await
+}
+
+// ============================================================================
+// Sessionless Run-Scoped Binary Fields (FMVP v5) & Mesh (FMMT v2)
+// ============================================================================
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/fields/{quantity_id}/samples/vector",
+    params(("run_id" = String, Path), ("quantity_id" = String, Path), RunScopedFieldQuery),
+    responses(
+        (status = 200, description = "Sessionless run-scoped FMVP v5 binary field vector validated against the run's mesh", content_type = "application/octet-stream"),
+        (status = 400, description = "Invalid host folder path or field parameter"),
+        (status = 404, description = "Run or field payload not found"),
+        (status = 409, description = "Field payload does not match the run's FEM mesh identity"),
+    ),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_run_field_vector(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, quantity_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunScopedFieldQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let artifact_dir = resolve_run_or_folder_artifact_dir(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        build_run_scoped_field_vector_response(&artifact_dir, &run_id, &quantity_id, &query, &headers)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("run-scoped vector field task failed: {error}")))?
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/fields/{quantity_id}/mesh",
+    params(("run_id" = String, Path), ("quantity_id" = String, Path), RunScopedFolderQuery),
+    responses(
+        (status = 200, description = "Sessionless run-scoped FMMT v2 binary FEM mesh", content_type = "application/octet-stream"),
+        (status = 400, description = "Invalid host folder path"),
+        (status = 404, description = "Run or FEM mesh not found"),
+        (status = 409, description = "Run FEM mesh does not match field metadata identity"),
+    ),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_run_field_mesh(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, quantity_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunScopedFolderQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let artifact_dir = resolve_run_or_folder_artifact_dir(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        build_run_scoped_field_mesh_response(&artifact_dir, &run_id, &quantity_id, &headers)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("run-scoped mesh task failed: {error}")))?
+}
+
+// ============================================================================
+// Sessionless Run-Scoped Hysteresis Endpoints
+// ============================================================================
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/hysteresis/{stage_id}/points",
+    params(("run_id" = String, Path), ("stage_id" = String, Path), RunScopedFolderQuery),
+    responses((status = 200, description = "Sessionless hysteresis sweep points", body = HysteresisPointsResource)),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_hysteresis_points(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, stage_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<HysteresisPointsResource>, ApiError> {
+    let artifact_dir = resolve_run_or_folder_artifact_dir(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+    let folder_for_links = query.folder_path.clone();
+    let stage_id_clone = stage_id.clone();
+    let points = tokio::task::spawn_blocking(move || {
+        read_hysteresis_points_in_dir(
+            &artifact_dir,
+            &run_id,
+            &stage_id_clone,
+            folder_for_links.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("hysteresis points task failed: {error}")))??;
+    Ok(Json(HysteresisPointsResource {
+        revision: 1,
+        stage_index: stage_index_from_id(&stage_id),
+        stage_id,
+        points,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/hysteresis/{stage_id}/metrics",
+    params(("run_id" = String, Path), ("stage_id" = String, Path), RunScopedFolderQuery),
+    responses((status = 200, description = "Sessionless hysteresis loop metrics", body = HysteresisMetricsResource)),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_hysteresis_metrics(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, stage_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<HysteresisMetricsResource>, ApiError> {
+    let artifact_dir = resolve_run_or_folder_artifact_dir(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+    let folder_for_links = query.folder_path.clone();
+    let stage_id_clone = stage_id.clone();
+    let metrics = tokio::task::spawn_blocking(move || {
+        read_hysteresis_metrics_in_dir(
+            &artifact_dir,
+            &run_id,
+            &stage_id_clone,
+            folder_for_links.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("hysteresis metrics task failed: {error}")))??;
+    Ok(Json(HysteresisMetricsResource {
+        revision: 1,
+        stage_index: stage_index_from_id(&stage_id),
+        stage_id,
+        metrics,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/hysteresis/{stage_id}/branches",
+    params(("run_id" = String, Path), ("stage_id" = String, Path), RunScopedFolderQuery),
+    responses((status = 200, description = "Sessionless hysteresis loop branches", body = HysteresisBranchesResource)),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_hysteresis_branches(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, stage_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<HysteresisBranchesResource>, ApiError> {
+    let artifact_dir = resolve_run_or_folder_artifact_dir(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+    let folder_for_links = query.folder_path.clone();
+    let stage_id_clone = stage_id.clone();
+    let branches = tokio::task::spawn_blocking(move || {
+        read_hysteresis_branches_in_dir(
+            &artifact_dir,
+            &run_id,
+            &stage_id_clone,
+            folder_for_links.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("hysteresis branches task failed: {error}")))??;
+    Ok(Json(HysteresisBranchesResource {
+        revision: 1,
+        stage_index: stage_index_from_id(&stage_id),
+        stage_id,
+        branches,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/hysteresis/{stage_id}/minor-loops",
+    params(("run_id" = String, Path), ("stage_id" = String, Path), RunScopedFolderQuery),
+    responses((status = 200, description = "Sessionless hysteresis minor loops", body = HysteresisMinorLoopsResource)),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_hysteresis_minor_loops(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, stage_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<HysteresisMinorLoopsResource>, ApiError> {
+    let artifact_dir = resolve_run_or_folder_artifact_dir(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+    let folder_for_links = query.folder_path.clone();
+    let stage_id_clone = stage_id.clone();
+    let minor_loops = tokio::task::spawn_blocking(move || {
+        read_hysteresis_minor_loops_in_dir(
+            &artifact_dir,
+            &run_id,
+            &stage_id_clone,
+            folder_for_links.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("hysteresis minor-loops task failed: {error}")))??;
+    Ok(Json(HysteresisMinorLoopsResource {
+        revision: 1,
+        stage_index: stage_index_from_id(&stage_id),
+        stage_id,
+        minor_loops,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/hysteresis/{stage_id}/steps/{point_id}",
+    params(
+        ("run_id" = String, Path),
+        ("stage_id" = String, Path),
+        ("point_id" = usize, Path),
+        RunScopedFolderQuery
+    ),
+    responses((status = 200, description = "Sessionless hysteresis point detail", body = HysteresisPointSchema)),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_hysteresis_point_by_id(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, stage_id, point_id)): AxumPath<(String, String, usize)>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<HysteresisPointSchema>, ApiError> {
+    let artifact_dir = resolve_run_or_folder_artifact_dir(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+    let folder_for_links = query.folder_path.clone();
+    let point = tokio::task::spawn_blocking(move || {
+        read_hysteresis_point_by_id_in_dir(
+            &artifact_dir,
+            &run_id,
+            &stage_id,
+            point_id,
+            folder_for_links.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("hysteresis step task failed: {error}")))??;
+    Ok(Json(point))
+}
+
+// ============================================================================
+// Sessionless Run-Scoped Scalar Tables (CSV / TSV / MuMax3 table.txt / JSON)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct DiscoveredDiskTable {
+    table_id: String,
+    path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedDiskTable {
+    columns: Vec<TableColumnMeta>,
+    rows: Vec<Vec<f64>>,
+}
+
+fn infer_table_column_meta(raw_header: &str) -> TableColumnMeta {
+    let trimmed = raw_header.trim().trim_matches('"').trim();
+    // Parse optional trailing parenthesized unit, e.g. `t (s)`, `mx ()`, `B_extx (T)`.
+    let (id_part, explicit_unit) = if let Some(open_idx) = trimmed.rfind('(') {
+        if trimmed.ends_with(')') && open_idx > 0 {
+            let name = trimmed[..open_idx].trim();
+            let unit_raw = trimmed[open_idx + 1..trimmed.len() - 1].trim();
+            (name, Some(unit_raw))
+        } else {
+            (trimmed, None)
+        }
+    } else {
+        (trimmed, None)
+    };
+
+    let column_id = if id_part.is_empty() {
+        trimmed.to_string()
+    } else {
+        id_part.to_string()
+    };
+
+    if let Some(mut known) = table_column_meta(&column_id) {
+        if let Some(u) = explicit_unit.filter(|u| !u.is_empty()) {
+            known.unit = u.to_string();
+        }
+        return known;
+    }
+
+    let lower = column_id.to_ascii_lowercase();
+    let (unit, dimension, component) = if let Some(u) = explicit_unit {
+        let dim = match u {
+            "s" | "ns" | "ps" => "time",
+            "T" | "mT" | "Oe" => "magnetic_field",
+            "A/m" => "effective_field",
+            "J" | "J/m^3" | "J/m3" => "energy",
+            "1/s" | "Hz" | "GHz" => "rate",
+            "" | "1" => "dimensionless",
+            _ => "scalar",
+        };
+        let normalized_unit = if u.is_empty() { "1" } else { u };
+        (normalized_unit.to_string(), dim.to_string(), None)
+    } else if lower == "t" || lower == "time" || lower == "time_s" {
+        ("s".to_string(), "time".to_string(), None)
+    } else if lower.starts_with("b_ext") || lower.starts_with("h_ext") || lower.starts_with("b_") {
+        let comp = if lower.ends_with('x') {
+            Some("x".to_string())
+        } else if lower.ends_with('y') {
+            Some("y".to_string())
+        } else if lower.ends_with('z') {
+            Some("z".to_string())
+        } else {
+            None
+        };
+        ("T".to_string(), "magnetic_field".to_string(), comp)
+    } else if lower.starts_with("e_") {
+        ("J".to_string(), "energy".to_string(), None)
+    } else if lower == "m_norm" || lower == "|m|" || lower.starts_with("m_") {
+        ("1".to_string(), "normalized_magnetization".to_string(), None)
+    } else {
+        ("1".to_string(), "scalar".to_string(), None)
+    };
+
+    TableColumnMeta {
+        column_id: column_id.clone(),
+        quantity_id: column_id.clone(),
+        label: column_id,
+        unit,
+        dimension,
+        component,
+        reduction: None,
+        value_type: "float".to_string(),
+        scope: "global".to_string(),
+        object_id: None,
+        expression_id: None,
+        weighting: None,
+    }
+}
+
+fn split_delimited_line<'a>(line: &'a str, delimiter: Option<char>) -> Vec<&'a str> {
+    match delimiter {
+        Some(delim) => line.split(delim).map(str::trim).collect(),
+        None => line.split_whitespace().collect(),
+    }
+}
+
+fn parse_delimited_table(text: &str) -> Result<ParsedDiskTable, ApiError> {
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+
+    let Some(first_line) = lines.next() else {
+        return Ok(ParsedDiskTable {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        });
+    };
+
+    let is_comment_header = first_line.starts_with('#');
+    let header_candidate = if is_comment_header {
+        first_line.trim_start_matches('#').trim()
+    } else {
+        first_line
+    };
+
+    let delimiter = if header_candidate.contains('\t') {
+        Some('\t')
+    } else if header_candidate.contains(',') {
+        Some(',')
+    } else if header_candidate.contains(';') {
+        Some(';')
+    } else {
+        None
+    };
+
+    let raw_headers: Vec<&str> = if delimiter.is_none() && header_candidate.contains('(') {
+        // MuMax3 whitespace-separated header like `t (s)  mx ()  my ()` — split on 2+ spaces or tabs,
+        // or merge trailing `(unit)` tokens back onto the preceding identifier.
+        let tokens: Vec<&str> = header_candidate.split_whitespace().collect();
+        let mut merged = Vec::new();
+        let mut i = 0usize;
+        while i < tokens.len() {
+            if i + 1 < tokens.len()
+                && tokens[i + 1].starts_with('(')
+                && tokens[i + 1].ends_with(')')
+            {
+                // Push slice via original string? Easier: allocate below.
+                merged.push(format!("{} {}", tokens[i], tokens[i + 1]));
+                i += 2;
+            } else {
+                merged.push(tokens[i].to_string());
+                i += 1;
+            }
+        }
+        return parse_delimited_table_with_headers(merged, delimiter, lines);
+    } else {
+        split_delimited_line(header_candidate, delimiter)
+            .into_iter()
+            .filter(|tok| !tok.is_empty())
+            .collect()
+    };
+
+    let first_row_all_numeric = !is_comment_header
+        && !raw_headers.is_empty()
+        && raw_headers
+            .iter()
+            .all(|tok| tok.trim_matches('"').parse::<f64>().is_ok());
+
+    if first_row_all_numeric {
+        let headers: Vec<String> = (0..raw_headers.len())
+            .map(|idx| format!("col_{idx}"))
+            .collect();
+        let mut parsed = parse_delimited_table_with_headers(headers, delimiter, lines)?;
+        let first_vals: Vec<f64> = raw_headers
+            .iter()
+            .map(|tok| tok.trim_matches('"').parse::<f64>().unwrap_or(f64::NAN))
+            .collect();
+        parsed.rows.insert(0, first_vals);
+        return Ok(parsed);
+    }
+
+    let headers: Vec<String> = raw_headers.into_iter().map(str::to_string).collect();
+    parse_delimited_table_with_headers(headers, delimiter, lines)
+}
+
+fn parse_delimited_table_with_headers<'a>(
+    headers: Vec<String>,
+    delimiter: Option<char>,
+    lines: impl Iterator<Item = &'a str>,
+) -> Result<ParsedDiskTable, ApiError> {
+    if headers.is_empty() {
+        return Ok(ParsedDiskTable {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        });
+    }
+    let columns: Vec<TableColumnMeta> = headers
+        .iter()
+        .map(|h| infer_table_column_meta(h))
+        .collect();
+    let expected = columns.len();
+    let mut rows = Vec::new();
+    for line in lines {
+        if line.starts_with('#') {
+            continue;
+        }
+        let tokens = split_delimited_line(line, delimiter);
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut row = Vec::with_capacity(expected);
+        let mut any_finite = false;
+        for col_idx in 0..expected {
+            let val = tokens
+                .get(col_idx)
+                .and_then(|tok| tok.trim_matches('"').parse::<f64>().ok())
+                .unwrap_or(f64::NAN);
+            if val.is_finite() {
+                any_finite = true;
+            }
+            row.push(val);
+        }
+        if any_finite {
+            rows.push(row);
+        }
+    }
+    Ok(ParsedDiskTable { columns, rows })
+}
+
+fn parse_json_table(text: &str) -> Result<ParsedDiskTable, ApiError> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|err| ApiError::bad_request(format!("failed to parse table JSON: {err}")))?;
+
+    if let Some(obj) = value.as_object() {
+        if let (Some(cols_val), Some(rows_val)) =
+            (obj.get("columns").and_then(|v| v.as_array()), obj.get("rows").and_then(|v| v.as_array()))
+        {
+            let mut columns = Vec::with_capacity(cols_val.len());
+            for c in cols_val {
+                if let Some(name) = c.as_str() {
+                    columns.push(infer_table_column_meta(name));
+                } else if let Some(cid) = c
+                    .get("column_id")
+                    .or_else(|| c.get("id"))
+                    .or_else(|| c.get("name"))
+                    .and_then(|v| v.as_str())
+                {
+                    let mut meta = infer_table_column_meta(cid);
+                    if let Some(lbl) = c.get("label").and_then(|v| v.as_str()) {
+                        meta.label = lbl.to_string();
+                    }
+                    if let Some(unit) = c.get("unit").and_then(|v| v.as_str()) {
+                        meta.unit = unit.to_string();
+                    }
+                    columns.push(meta);
+                }
+            }
+            let expected = columns.len();
+            let mut rows = Vec::with_capacity(rows_val.len());
+            for r in rows_val {
+                if let Some(arr) = r.as_array() {
+                    let mut row = Vec::with_capacity(expected);
+                    for i in 0..expected {
+                        row.push(arr.get(i).and_then(|v| v.as_f64()).unwrap_or(f64::NAN));
+                    }
+                    rows.push(row);
+                }
+            }
+            return Ok(ParsedDiskTable { columns, rows });
+        }
+    }
+
+    if let Some(items) = value.as_array() {
+        let mut col_ids: Vec<String> = Vec::new();
+        for item in items {
+            if let Some(obj) = item.as_object() {
+                for (k, v) in obj {
+                    if v.is_number() && !col_ids.iter().any(|existing| existing == k) {
+                        col_ids.push(k.clone());
+                    }
+                }
+            }
+        }
+        let columns: Vec<TableColumnMeta> = col_ids
+            .iter()
+            .map(|id| infer_table_column_meta(id))
+            .collect();
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(obj) = item.as_object() {
+                let row: Vec<f64> = col_ids
+                    .iter()
+                    .map(|id| obj.get(id).and_then(|v| v.as_f64()).unwrap_or(f64::NAN))
+                    .collect();
+                rows.push(row);
+            }
+        }
+        return Ok(ParsedDiskTable { columns, rows });
+    }
+
+    Err(ApiError::bad_request(
+        "unsupported table JSON layout: expected array of objects or { columns, rows }",
+    ))
+}
+
+fn read_disk_table_file(path: &Path) -> Result<ParsedDiskTable, ApiError> {
+    let meta = fs::metadata(path).map_err(|err| {
+        ApiError::not_found(format!("table file '{}' not found: {err}", path.display()))
+    })?;
+    if meta.len() > MAX_SESSIONLESS_TABLE_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "table file '{}' exceeds maximum supported size ({} MiB)",
+            path.display(),
+            MAX_SESSIONLESS_TABLE_BYTES / (1024 * 1024)
+        )));
+    }
+    let text = fs::read_to_string(path).map_err(|err| {
+        ApiError::bad_request(format!(
+            "failed to read table file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "json" {
+        parse_json_table(&text)
+    } else {
+        parse_delimited_table(&text)
+    }
+}
+
+fn discover_disk_tables(target: &Path) -> Vec<DiscoveredDiskTable> {
+    if target.is_file() {
+        let stem = target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        return vec![DiscoveredDiskTable {
+            table_id: stem,
+            path: target.to_path_buf(),
+        }];
+    }
+
+    let mut found: Vec<DiscoveredDiskTable> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::<String>::new();
+
+    // 1) Fullmag runner autosave layout: `<run_dir>/tables/<table_id>/{table.csv, table.json}`
+    let tables_dir = target.join("tables");
+    if tables_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&tables_dir) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            // Ensure `default` is listed first when present.
+            if let Some(pos) = subdirs
+                .iter()
+                .position(|p| p.file_name().and_then(|n| n.to_str()) == Some("default"))
+            {
+                let def = subdirs.remove(pos);
+                subdirs.insert(0, def);
+            }
+            for subdir in subdirs {
+                let Some(id) = subdir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                let csv = subdir.join("table.csv");
+                let json = subdir.join("table.json");
+                let chosen = if csv.is_file() {
+                    Some(csv)
+                } else if json.is_file() {
+                    Some(json)
+                } else {
+                    None
+                };
+                if let Some(path) = chosen {
+                    if seen_ids.insert(id.clone()) {
+                        found.push(DiscoveredDiskTable { table_id: id, path });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Well-known top-level table files (Fullmag / MuMax3 / OOMMF / scripts)
+    for candidate in [
+        "table.csv",
+        "table.txt",
+        "table.tsv",
+        "scalars.csv",
+        "table.json",
+    ] {
+        let path = target.join(candidate);
+        if path.is_file() {
+            let id = if !seen_ids.contains("default") {
+                "default".to_string()
+            } else {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("table")
+                    .to_string()
+            };
+            if seen_ids.insert(id.clone()) {
+                found.push(DiscoveredDiskTable { table_id: id, path });
+            }
+        }
+    }
+
+    // 3) Any other top-level *.csv / *.tsv files in the directory (bounded)
+    if let Ok(entries) = fs::read_dir(target) {
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.is_file())
+            .collect();
+        files.sort();
+        for file_path in files {
+            if found.len() >= MAX_SESSIONLESS_TABLES_PER_DIR {
+                break;
+            }
+            let Some(name) = file_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let ext = file_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext != "csv" && ext != "tsv" {
+                continue;
+            }
+            if found.iter().any(|existing| existing.path == file_path) {
+                continue;
+            }
+            let stem = file_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("table")
+                .to_string();
+            if seen_ids.insert(stem.clone()) {
+                found.push(DiscoveredDiskTable {
+                    table_id: stem,
+                    path: file_path,
+                });
+            }
+        }
+    }
+
+    found
+}
+
+fn decimate_disk_table_indices(
+    rows: &[Vec<f64>],
+    selected_indices: &[usize],
+    target_points: Option<u64>,
+) -> (Vec<usize>, Option<TableDecimationMeta>) {
+    let source_count = selected_indices.len();
+    let Some(budget_u64) = target_points.filter(|&n| n >= 4) else {
+        return (selected_indices.to_vec(), None);
+    };
+    let budget = budget_u64 as usize;
+    if source_count <= budget {
+        return (selected_indices.to_vec(), None);
+    }
+
+    // Preserve endpoints + min/max envelope per bucket across numeric columns (excluding col 0).
+    let bucket_count = (budget / 2).max(2);
+    let inner = &selected_indices[1..source_count - 1];
+    let mut kept = Vec::with_capacity(budget + 2);
+    kept.push(selected_indices[0]);
+
+    let step = (inner.len() as f64) / (bucket_count as f64);
+    for b in 0..bucket_count {
+        let start = (b as f64 * step).floor() as usize;
+        let end = (((b + 1) as f64 * step).floor() as usize)
+            .max(start + 1)
+            .min(inner.len());
+        if start >= end {
+            continue;
+        }
+        let slice = &inner[start..end];
+        let mut min_idx = slice[0];
+        let mut max_idx = slice[0];
+        let mut min_score = f64::INFINITY;
+        let mut max_score = f64::NEG_INFINITY;
+        for &row_idx in slice {
+            let row = &rows[row_idx];
+            let score = if row.len() > 1 {
+                row[1..].iter().copied().filter(|v| v.is_finite()).sum::<f64>()
+            } else {
+                row.first().copied().unwrap_or(0.0)
+            };
+            if score < min_score {
+                min_score = score;
+                min_idx = row_idx;
+            }
+            if score > max_score {
+                max_score = score;
+                max_idx = row_idx;
+            }
+        }
+        if min_idx <= max_idx {
+            if kept.last() != Some(&min_idx) {
+                kept.push(min_idx);
+            }
+            if max_idx != min_idx && kept.last() != Some(&max_idx) {
+                kept.push(max_idx);
+            }
+        } else {
+            if kept.last() != Some(&max_idx) {
+                kept.push(max_idx);
+            }
+            if kept.last() != Some(&min_idx) {
+                kept.push(min_idx);
+            }
+        }
+    }
+    let last = *selected_indices.last().unwrap();
+    if kept.last() != Some(&last) {
+        kept.push(last);
+    }
+
+    let meta = TableDecimationMeta {
+        mode: "minmax".to_string(),
+        source_rows: source_count as u64,
+        target_points: budget_u64,
+        returned_points: kept.len() as u64,
+        endpoints_preserved: true,
+        extrema_preserved: true,
+    };
+    (kept, Some(meta))
+}
+
+fn live_scalar_rows_as_parsed_table(
+    rows: &[crate::types::ScalarRow],
+) -> ParsedDiskTable {
+    let col_ids = [
+        "step",
+        "t",
+        "dt",
+        "mx",
+        "my",
+        "mz",
+        "e_ex",
+        "e_demag",
+        "e_ext",
+        "e_ani",
+        "e_dmi",
+        "e_total",
+        "max_dm_dt",
+        "max_torque_Apm",
+        "max_torque_T",
+    ];
+    let columns: Vec<TableColumnMeta> = col_ids
+        .iter()
+        .map(|id| infer_table_column_meta(id))
+        .collect();
+    let data_rows: Vec<Vec<f64>> = rows
+        .iter()
+        .map(|row| {
+            vec![
+                row.step as f64,
+                row.time,
+                row.solver_dt,
+                row.mx,
+                row.my,
+                row.mz,
+                row.e_ex,
+                row.e_demag,
+                row.e_ext,
+                row.e_ani,
+                row.e_dmi,
+                row.e_total,
+                row.max_dm_dt,
+                row.max_torque_Apm,
+                row.max_torque_T,
+            ]
+        })
+        .collect();
+    ParsedDiskTable {
+        columns,
+        rows: data_rows,
+    }
+}
+
+async fn resolve_table_source_path(
+    state: &Arc<AppState>,
+    run_id: &str,
+    folder_path: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<Option<PathBuf>, ApiError> {
+    if let Some(raw_path) = folder_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let canonical = canonicalize_validated_host_entry(raw_path)?;
+        return Ok(Some(canonical));
+    }
+    match resolve_run_or_folder_artifact_dir(state, run_id, None, project_id).await {
+        Ok(dir) => Ok(Some(dir)),
+        Err(err) if run_id == "active-study" || run_id == "current" => {
+            let has_live = state.current_live_state.read().await.is_some();
+            if has_live {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/tables",
+    params(("run_id" = String, Path), RunScopedFolderQuery),
+    responses(
+        (status = 200, description = "Sessionless run/folder-scoped scalar tables list", body = TableListResource),
+        (status = 400, description = "Invalid host path"),
+        (status = 404, description = "Run or folder not found"),
+    ),
+    tag = "analysis"
+)]
+pub async fn list_sessionless_run_tables(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<TableListResource>, ApiError> {
+    let target = resolve_table_source_path(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+
+    let mut tables = if let Some(path) = target {
+        let run_id_clone = run_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<TableResource>, ApiError> {
+            let discovered = discover_disk_tables(&path);
+            let mut out = Vec::with_capacity(discovered.len());
+            for item in discovered {
+                let parsed = match read_disk_table_file(&item.path) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                if parsed.columns.is_empty() {
+                    continue;
+                }
+                let total_rows = parsed.rows.len() as u64;
+                let base_href = format!(
+                    "/v2/analysis/runs/{run_id_clone}/tables/{}",
+                    item.table_id
+                );
+                out.push(TableResource {
+                    table_id: item.table_id,
+                    revision: total_rows,
+                    schema_revision: 1,
+                    total_rows,
+                    columns: parsed.columns,
+                    rows_href: format!("{base_href}/rows"),
+                    columns_href: format!("{base_href}/rows"),
+                    binary_rows_href: format!("{base_href}/rows"),
+                });
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("sessionless table list task failed: {error}")))??
+    } else {
+        Vec::new()
+    };
+
+    // Fallback to active live session scalar rows when no disk table exists for active-study.
+    if tables.is_empty() && query.folder_path.is_none() {
+        let guard = state.current_live_state.read().await;
+        if let Some(snapshot) = guard.as_ref() {
+            if !snapshot.scalar_rows.is_empty() {
+                let parsed = live_scalar_rows_as_parsed_table(&snapshot.scalar_rows);
+                let total_rows = parsed.rows.len() as u64;
+                tables.push(TableResource {
+                    table_id: "default".to_string(),
+                    revision: total_rows,
+                    schema_revision: 1,
+                    total_rows,
+                    columns: parsed.columns,
+                    rows_href: format!("/v2/analysis/runs/{run_id}/tables/default/rows"),
+                    columns_href: format!("/v2/analysis/runs/{run_id}/tables/default/rows"),
+                    binary_rows_href: format!("/v2/analysis/runs/{run_id}/tables/default/rows"),
+                });
+            }
+        }
+    }
+
+    let revision = tables.iter().map(|t| t.total_rows).sum();
+    Ok(Json(TableListResource { revision, tables }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/tables/{table_id}/rows",
+    params(("run_id" = String, Path), ("table_id" = String, Path), RunScopedTableRowsQuery),
+    responses(
+        (status = 200, description = "Sessionless run/folder-scoped scalar table rows", body = TableRowsResource),
+        (status = 400, description = "Invalid host path or query"),
+        (status = 404, description = "Run or table not found"),
+    ),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_run_table_rows(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, table_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunScopedTableRowsQuery>,
+) -> Result<Json<TableRowsResource>, ApiError> {
+    let target = resolve_table_source_path(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+
+    let parsed_opt = if let Some(path) = target {
+        let table_id_clone = table_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<Option<ParsedDiskTable>, ApiError> {
+            let discovered = discover_disk_tables(&path);
+            let chosen = discovered
+                .iter()
+                .find(|t| t.table_id == table_id_clone)
+                .or_else(|| {
+                    (table_id_clone == "default")
+                        .then(|| discovered.first())
+                        .flatten()
+                });
+            match chosen {
+                Some(item) => Ok(Some(read_disk_table_file(&item.path)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("sessionless table rows task failed: {error}")))??
+    } else {
+        None
+    };
+
+    let parsed = match parsed_opt {
+        Some(p) => p,
+        None => {
+            if query.folder_path.is_none() && table_id == "default" {
+                let guard = state.current_live_state.read().await;
+                if let Some(snapshot) = guard.as_ref() {
+                    live_scalar_rows_as_parsed_table(&snapshot.scalar_rows)
+                } else {
+                    return Err(ApiError::not_found(format!(
+                        "table '{table_id}' not found for run '{run_id}'"
+                    )));
+                }
+            } else {
+                return Err(ApiError::not_found(format!(
+                    "table '{table_id}' not found for run '{run_id}'"
+                )));
+            }
+        }
+    };
+
+    let total_rows = parsed.rows.len() as u64;
+    let time_col_idx = parsed
+        .columns
+        .iter()
+        .position(|c| matches!(c.column_id.as_str(), "t" | "time" | "time_s"));
+
+    // Resolve requested columns (preserving requested order or all columns when omitted).
+    let selected_col_indices: Vec<usize> = if let Some(raw_cols) =
+        query.columns.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let mut indices = Vec::new();
+        for requested in raw_cols.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(pos) = parsed
+                .columns
+                .iter()
+                .position(|c| c.column_id == requested || c.quantity_id == requested)
+            {
+                if !indices.contains(&pos) {
+                    indices.push(pos);
+                }
+            }
+        }
+        if indices.is_empty() {
+            (0..parsed.columns.len()).collect()
+        } else {
+            indices
+        }
+    } else {
+        (0..parsed.columns.len()).collect()
+    };
+
+    // Apply optional time range filter & hard limit.
+    let mut row_indices: Vec<usize> = (0..parsed.rows.len())
+        .filter(|&idx| {
+            if let Some(tc) = time_col_idx {
+                let t = parsed.rows[idx][tc];
+                if let Some(min_t) = query.from_t {
+                    if t < min_t {
+                        return false;
+                    }
+                }
+                if let Some(max_t) = query.to_t {
+                    if t > max_t {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .collect();
+
+    if let Some(limit) = query.limit.filter(|&n| n > 0) {
+        row_indices.truncate(limit as usize);
+    }
+
+    let (kept_indices, decimation) =
+        decimate_disk_table_indices(&parsed.rows, &row_indices, query.target_points);
+
+    let columns: Vec<TableColumnMeta> = selected_col_indices
+        .iter()
+        .map(|&ci| {
+            let src = &parsed.columns[ci];
+            TableColumnMeta {
+                column_id: src.column_id.clone(),
+                quantity_id: src.quantity_id.clone(),
+                label: src.label.clone(),
+                unit: src.unit.clone(),
+                dimension: src.dimension.clone(),
+                component: src.component.clone(),
+                reduction: src.reduction.clone(),
+                value_type: src.value_type.clone(),
+                scope: src.scope.clone(),
+                object_id: src.object_id.clone(),
+                expression_id: src.expression_id.clone(),
+                weighting: src.weighting.clone(),
+            }
+        })
+        .collect();
+
+    let rows: Vec<Vec<f64>> = kept_indices
+        .iter()
+        .map(|&ri| {
+            let src_row = &parsed.rows[ri];
+            selected_col_indices
+                .iter()
+                .map(|&ci| src_row.get(ci).copied().unwrap_or(f64::NAN))
+                .collect()
+        })
+        .collect();
+
+    let returned_rows = rows.len() as u64;
+    let cursor_start = kept_indices.first().map(|&i| i as u64 + 1).unwrap_or(0);
+    let cursor_end = kept_indices.last().map(|&i| i as u64 + 1).unwrap_or(0);
+
+    Ok(Json(TableRowsResource {
+        table_id,
+        revision: total_rows,
+        schema_revision: 1,
+        cursor_start,
+        cursor_end,
+        total_rows,
+        returned_rows,
+        series: None,
+        columns,
+        rows,
+        decimation,
+        resync_required: false,
+    }))
+}
+
+// ============================================================================
+// Sidecar Persistence (`.fullmag-analysis.json`)
+// ============================================================================
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/persistence/sidecar",
+    params(AnalysisSidecarQuery),
+    responses(
+        (status = 200, description = "Folder analysis sidecar document (.fullmag-analysis.json)", body = AnalysisSidecarDocument),
+        (status = 400, description = "Invalid folder path or malformed sidecar JSON"),
+        (status = 403, description = "Folder or sidecar file is unreadable"),
+    ),
+    tag = "analysis"
+)]
+pub async fn get_analysis_sidecar(
+    Query(query): Query<AnalysisSidecarQuery>,
+) -> Result<Json<AnalysisSidecarDocument>, ApiError> {
+    let folder = canonicalize_validated_host_path(&query.folder_path, true)?;
+    let doc = tokio::task::spawn_blocking(move || read_sidecar_document(&folder))
+        .await
+        .map_err(|error| ApiError::internal(format!("sidecar read task failed: {error}")))??;
+    Ok(Json(doc))
+}
+
+#[utoipa::path(
+    put,
+    path = "/v2/analysis/persistence/sidecar",
+    params(AnalysisSidecarQuery),
+    request_body = AnalysisSidecarDocument,
+    responses(
+        (status = 200, description = "Saved folder analysis sidecar document", body = AnalysisSidecarDocument),
+        (status = 400, description = "Invalid folder path or sidecar payload"),
+        (status = 403, description = "Folder is read-only or not writable"),
+    ),
+    tag = "analysis"
+)]
+pub async fn put_analysis_sidecar(
+    Query(query): Query<AnalysisSidecarQuery>,
+    Json(mut document): Json<AnalysisSidecarDocument>,
+) -> Result<Json<AnalysisSidecarDocument>, ApiError> {
+    let folder = canonicalize_validated_host_path(&query.folder_path, true)?;
+    if document.schema_version.trim().is_empty() {
+        document.schema_version = "1".to_string();
+    }
+    let saved = tokio::task::spawn_blocking(move || write_sidecar_document(&folder, document))
+        .await
+        .map_err(|error| ApiError::internal(format!("sidecar write task failed: {error}")))??;
+    Ok(Json(saved))
+}
+
+fn read_sidecar_document(folder: &Path) -> Result<AnalysisSidecarDocument, ApiError> {
+    let path = folder.join(SIDECAR_FILENAME);
+    match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(AnalysisSidecarDocument::default()),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::FORBIDDEN,
+                "sidecar_unreadable",
+                format!("sidecar file is unreadable: '{}'", path.display()),
+            ));
+        }
+        Err(err) => {
+            return Err(ApiError::internal(format!(
+                "failed to stat sidecar '{}': {err}",
+                path.display()
+            )));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "sidecar_symlink_rejected",
+                    "analysis sidecar file must not be a symlink",
+                ));
+            }
+            if meta.len() as usize > MAX_SIDECAR_BYTES {
+                return Err(ApiError::bad_request(
+                    "analysis sidecar file exceeds 8 MiB limit",
+                ));
+            }
+        }
+    }
+
+    let bytes = fs::read(&path).map_err(|error| match error.kind() {
+        ErrorKind::PermissionDenied => ApiError::with_status_and_code(
+            StatusCode::FORBIDDEN,
+            "sidecar_unreadable",
+            format!("sidecar file is unreadable: '{error}'"),
+        ),
+        _ => ApiError::internal(format!("failed to read sidecar: {error}")),
+    })?;
+    serde_json::from_slice::<AnalysisSidecarDocument>(&bytes).map_err(|error| {
+        ApiError::unprocessable(format!(
+            "malformed .fullmag-analysis.json sidecar: {error}"
+        ))
+    })
+}
+
+fn write_sidecar_document(
+    folder: &Path,
+    document: AnalysisSidecarDocument,
+) -> Result<AnalysisSidecarDocument, ApiError> {
+    let bytes = serde_json::to_vec_pretty(&document)
+        .map_err(|error| ApiError::bad_request(format!("failed to serialize sidecar: {error}")))?;
+    if bytes.len() > MAX_SIDECAR_BYTES {
+        return Err(ApiError::bad_request(
+            "analysis sidecar payload exceeds 8 MiB limit",
+        ));
+    }
+
+    let target = folder.join(SIDECAR_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "sidecar_symlink_rejected",
+                "refusing to write through a symlinked .fullmag-analysis.json",
+            ));
+        }
+    }
+
+    let tmp_name = format!(".fullmag-analysis.json.tmp-{}", crate::uuid_v4_hex());
+    let tmp_path = folder.join(tmp_name);
+    fs::write(&tmp_path, &bytes).map_err(|error| match error.kind() {
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
+            ApiError::with_status_and_code(
+                StatusCode::FORBIDDEN,
+                "sidecar_read_only",
+                format!("folder is not writable for sidecar persistence: {error}"),
+            )
+        }
+        _ => ApiError::internal(format!("failed to write sidecar temp file: {error}")),
+    })?;
+    if let Err(error) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(match error.kind() {
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
+                ApiError::with_status_and_code(
+                    StatusCode::FORBIDDEN,
+                    "sidecar_read_only",
+                    format!("folder is not writable for sidecar persistence: {error}"),
+                )
+            }
+            _ => ApiError::internal(format!("failed to commit sidecar file: {error}")),
+        });
+    }
+
+    Ok(document)
+}
+
+// ============================================================================
+// Unit & End-to-End Router Tests (Review Focus #1)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::router_v2::build_v2_router;
+    use crate::schemas::analysis_sessionless::{
+        SavedAnalysisRecordDto, WorkspaceBrowseEntryKind, WorkspaceBrowseResponse,
+    };
+    use crate::schemas::trajectory_postprocessing::TrajectoryFolderScanResponse;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use fullmag_runner::{FemMeshPartPayload, FemMeshPayload};
+    use serde_json::json;
+    use std::time::Instant;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    fn write_minimal_zarr_v2_dir(dir: &Path, extra_attrs: serde_json::Value) {
+        fs::create_dir_all(dir.join("m_t")).unwrap();
+        fs::write(dir.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        let mut attrs = json!({
+            "dt_s": 1.0e-12,
+            "cell_size_m": [5.0e-9, 5.0e-9, 5.0e-9]
+        });
+        if let (Some(dst), Some(src)) = (attrs.as_object_mut(), extra_attrs.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        fs::write(dir.join(".zattrs"), serde_json::to_vec(&attrs).unwrap()).unwrap();
+        fs::write(
+            dir.join("m_t/.zarray"),
+            serde_json::to_vec(&json!({
+                "zarr_format": 2,
+                "shape": [8, 4, 4, 1, 3],
+                "chunks": [8, 4, 4, 1, 3],
+                "dtype": "<f4",
+                "compressor": null,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": null
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn single_tet_fem_mesh(generation_id: &str, scale: f64) -> FemMeshPayload {
+        FemMeshPayload {
+            mesh_name: format!("test-tet-{generation_id}"),
+            mesh_id: format!("mesh-{generation_id}"),
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [scale, 0.0, 0.0],
+                [0.0, scale, 0.0],
+                [0.0, 0.0, scale],
+            ],
+            cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+            element_markers: vec![1],
+            facets: fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![
+                [0, 1, 2],
+                [0, 1, 3],
+                [0, 2, 3],
+                [1, 2, 3],
+            ]),
+            boundary_markers: vec![1, 1, 1, 1],
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            object_segments: Vec::new(),
+            mesh_parts: vec![FemMeshPartPayload {
+                id: "disk".to_string(),
+                label: "Disk".to_string(),
+                role: "magnetic_object".to_string(),
+                object_id: Some("disk".to_string()),
+                geometry_id: Some("disk".to_string()),
+                material_id: None,
+                element_start: 0,
+                element_count: 1,
+                boundary_face_start: 0,
+                boundary_face_count: 4,
+                boundary_face_indices: vec![0, 1, 2, 3],
+                node_start: 0,
+                node_count: 4,
+                node_indices: vec![0, 1, 2, 3],
+                facet_global_ordinals: Vec::new(),
+                bounds_min: Some([0.0, 0.0, 0.0]),
+                bounds_max: Some([scale, scale, scale]),
+            }],
+            domain_mesh_mode: Some("single_domain".to_string()),
+            domain_frame: None,
+            generation_id: Some(generation_id.to_string()),
+            per_domain_quality: HashMap::new(),
+            build_report: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn browse_and_scan_folder_rejects_relative_traversal_and_broken_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+
+        // Populate sweep trajectories + a regular file + a broken symlink.
+        write_minimal_zarr_v2_dir(&root.join("H_010mT.zarr"), json!({}));
+        write_minimal_zarr_v2_dir(&root.join("H_020mT.zarr"), json!({}));
+        let plain_file = root.join("notes.txt");
+        fs::write(&plain_file, b"hello").unwrap();
+
+        #[cfg(unix)]
+        let broken_link = {
+            let link = root.join("broken_link");
+            std::os::unix::fs::symlink(root.join("does_not_exist_target"), &link).unwrap();
+            link
+        };
+
+        let app = build_v2_router().with_state(crate::router_v2::tests::test_app_state());
+
+        // 1. Browse rejects relative `../etc`.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/workspace/browse?path=../etc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(resp.status(), StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN),
+            "expected 400/403 for ../etc, got {}",
+            resp.status()
+        );
+
+        // 2. Scan-folder rejects `../../secret`.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/analysis/postprocessing/trajectories/scan-folder")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({ "folder_path": "../../secret" })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(resp.status(), StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN),
+            "expected 400/403 for ../../secret, got {}",
+            resp.status()
+        );
+
+        // 3. Broken symlink target is rejected with 400/403 on both browse and scan-folder.
+        #[cfg(unix)]
+        {
+            let encoded = crate::router_v2::middleware::session_scope::encode_uri_component(
+                &broken_link.to_string_lossy(),
+            );
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/v2/workspace/browse?path={encoded}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(resp.status(), StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN),
+                "expected 400/403 for broken symlink browse, got {}",
+                resp.status()
+            );
+
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v2/analysis/postprocessing/trajectories/scan-folder")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "folder_path": broken_link.to_string_lossy()
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(resp.status(), StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN),
+                "expected 400/403 for broken symlink scan-folder, got {}",
+                resp.status()
+            );
+        }
+
+        // 4. Non-directory file path is rejected with 400/403.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/analysis/postprocessing/trajectories/scan-folder")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "folder_path": plain_file.to_string_lossy()
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(resp.status(), StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN),
+            "expected 400/403 for non-directory file path, got {}",
+            resp.status()
+        );
+
+        // 5. Valid canonicalized absolute host path succeeds on browse.
+        let encoded_root = crate::router_v2::middleware::session_scope::encode_uri_component(
+            &root.to_string_lossy(),
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/v2/workspace/browse?path={encoded_root}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let browse: WorkspaceBrowseResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(browse.current_path, root.to_string_lossy());
+        assert!(browse.parent_path.is_some());
+        assert!(browse
+            .entries
+            .iter()
+            .any(|e| e.name == "H_010mT.zarr" && e.kind == WorkspaceBrowseEntryKind::Zarr));
+        assert!(browse
+            .entries
+            .iter()
+            .any(|e| e.name == "notes.txt" && e.kind == WorkspaceBrowseEntryKind::File));
+
+        // 6. Valid canonicalized absolute host path succeeds on scan-folder in < 150 ms
+        //    and detects sweep param H (mT) -> [10.0, 20.0].
+        let t0 = Instant::now();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/analysis/postprocessing/trajectories/scan-folder")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "folder_path": root.to_string_lossy()
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            elapsed_ms < 150,
+            "scan-folder took {elapsed_ms} ms, expected < 150 ms"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let scan: TrajectoryFolderScanResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(scan.root_path, root.to_string_lossy());
+        assert_eq!(scan.members.len(), 2);
+        assert_eq!(scan.members[0].name, "H_010mT.zarr");
+        assert_eq!(scan.members[1].name, "H_020mT.zarr");
+        let sweep = scan
+            .detected_sweep
+            .expect("sweep parameter H_010mT / H_020mT must be auto-detected");
+        assert_eq!(sweep.name, "H");
+        assert_eq!(sweep.unit, "mT");
+        assert_eq!(sweep.values, vec![10.0, 20.0]);
+
+        // 7. Compatibility alias under /v2/sessions/current/... also returns 200 OK.
+        let alias_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/analysis/postprocessing/trajectories/scan-folder")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "folder_path": root.to_string_lossy()
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alias_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn sessionless_run_field_and_hysteresis_load_with_partial_files() {
+        let tmp = TempDir::new().unwrap();
+        let run_dir = tmp.path().canonicalize().unwrap();
+
+        // 1. Write run-local FEM mesh + eigenmode metadata + binary complex vector (4 nodes * 6 f64).
+        let run_mesh = single_tet_fem_mesh("run-gen-01", 10.0e-9);
+        let run_fp = fullmag_runner::fem_mesh_topology_fingerprint(&run_mesh);
+        fs::write(
+            run_dir.join("fem_mesh.json"),
+            serde_json::to_vec(&run_mesh).unwrap(),
+        )
+        .unwrap();
+
+        let mode_meta_dir = run_dir.join("eigen/modes/sample_0000");
+        let mode_bin_dir = run_dir.join("eigen/mode_fields/sample_0000/mode_0000");
+        fs::create_dir_all(&mode_meta_dir).unwrap();
+        fs::create_dir_all(&mode_bin_dir).unwrap();
+
+        let mut complex_bytes = Vec::with_capacity(4 * 6 * 8);
+        for node in 0..4usize {
+            let vals: [f64; 6] = [
+                (node as f64 + 1.0) * 0.1,
+                0.05,
+                0.2,
+                -0.1,
+                0.0,
+                0.01 * node as f64,
+            ];
+            for v in vals {
+                complex_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        fs::write(mode_bin_dir.join("vector.bin"), &complex_bytes).unwrap();
+        fs::write(
+            mode_meta_dir.join("mode_0000.json"),
+            serde_json::to_vec(&json!({
+                "component_count": 3,
+                "complex_pair_count": 12,
+                "payload_value_count": 24,
+                "available_views": ["complex", "real", "imag", "abs", "amplitude", "phase", "phase_rotated_real"],
+                "default_view": "complex",
+                "default_phase_rad": 0.0,
+                "component_basis": "global_cartesian_xyz",
+                "source_mesh_identity": {
+                    "mesh_generation_id": "run-gen-01",
+                    "mesh_revision": 1,
+                    "topology_fingerprint": run_fp,
+                    "indexing": "full_domain_node_order",
+                    "node_count": 4
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. Write partial hysteresis folder (ONLY hysteresis_points.json — no metrics/minor-loops!).
+        fs::write(
+            run_dir.join("hysteresis_points.json"),
+            serde_json::to_vec(&json!([
+                {
+                    "point_id": 0,
+                    "field_value_mT": 100.0,
+                    "m_parallel": 0.98,
+                    "m_oop": 0.0,
+                    "m_ip": 0.98,
+                    "m_avg": [0.98, 0.0, 0.0],
+                    "status": "converged"
+                },
+                {
+                    "point_id": 1,
+                    "field_value_mT": 0.0,
+                    "m_parallel": 0.65,
+                    "m_oop": 0.0,
+                    "m_ip": 0.65,
+                    "m_avg": [0.65, 0.0, 0.0],
+                    "status": "converged"
+                },
+                {
+                    "point_id": 2,
+                    "field_value_mT": -20.0,
+                    "m_parallel": -0.55,
+                    "m_oop": 0.0,
+                    "m_ip": -0.55,
+                    "m_avg": [-0.55, 0.0, 0.0],
+                    "status": "converged"
+                },
+                {
+                    "point_id": 3,
+                    "field_value_mT": 25.0,
+                    "m_parallel": 0.60,
+                    "m_oop": 0.0,
+                    "m_ip": 0.60,
+                    "m_avg": [0.60, 0.0, 0.0],
+                    "status": "converged"
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Build empty-session router (state.current_live_state == None!).
+        let state = crate::router_v2::tests::test_app_state();
+        assert!(state.current_live_state.read().await.is_none());
+        let app = build_v2_router().with_state(state);
+        let encoded_folder = crate::router_v2::middleware::session_scope::encode_uri_component(
+            &run_dir.to_string_lossy(),
+        );
+
+        // A. Run-scoped datasets loads cleanly without an active session.
+        let ds_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/runs/ext-fem-run/datasets?folder_path={encoded_folder}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ds_resp.status(), StatusCode::OK);
+
+        // B. Run-scoped FMVP v5 eigenmode vector loads cleanly and validates against run's mesh.
+        let vec_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/runs/ext-fem-run/fields/analysis:eigen:sample-0:mode-0/samples/vector?folder_path={encoded_folder}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vec_resp.status(), StatusCode::OK);
+        assert_eq!(
+            vec_resp
+                .headers()
+                .get("x-fullmag-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("FMVP;version=5")
+        );
+        assert_eq!(
+            vec_resp
+                .headers()
+                .get("x-fullmag-mesh-topology-hash")
+                .and_then(|v| v.to_str().ok()),
+            Some(run_fp.as_str())
+        );
+        let vec_bytes = axum::body::to_bytes(vec_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&vec_bytes[0..4], b"FMVP");
+        assert_eq!(vec_bytes[4], 5);
+
+        // C. Run-scoped FMMT v2 mesh loads cleanly.
+        let mesh_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/runs/ext-fem-run/fields/analysis:eigen:sample-0:mode-0/mesh?folder_path={encoded_folder}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mesh_resp.status(), StatusCode::OK);
+        assert_eq!(
+            mesh_resp
+                .headers()
+                .get("x-fullmag-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("FMMT;version=2")
+        );
+        let mesh_bytes = axum::body::to_bytes(mesh_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&mesh_bytes[0..4], b"FMMT");
+
+        // D. Sessionless hysteresis endpoints load with partial files (points, branches, metrics, minor-loops, step).
+        for suffix in ["points", "branches", "metrics", "minor-loops", "steps/1"] {
+            let h_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!(
+                            "/v2/analysis/runs/ext-fem-run/hysteresis/stage_0/{suffix}?folder_path={encoded_folder}"
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                h_resp.status(),
+                StatusCode::OK,
+                "sessionless hysteresis /{suffix} failed with {}",
+                h_resp.status()
+            );
+        }
+
+        // E. `.fullmag-analysis.json` sidecar GET (empty default) -> PUT -> GET round-trip.
+        let get_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/persistence/sidecar?folder_path={encoded_folder}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_empty.status(), StatusCode::OK);
+        let empty_doc: AnalysisSidecarDocument = serde_json::from_slice(
+            &axum::body::to_bytes(get_empty.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty_doc.schema_version, "1");
+        assert!(empty_doc.records.is_empty());
+
+        let doc_to_save = AnalysisSidecarDocument {
+            schema_version: "1".to_string(),
+            records: vec![SavedAnalysisRecordDto {
+                record_id: "rec-1".to_string(),
+                kind: "postprocess-recipe".to_string(),
+                source_id: "saved-run:ext-fem-run".to_string(),
+                module_id: "analysis.postprocess".to_string(),
+                label: "FMR FFT Recipe".to_string(),
+                schema_version: "1".to_string(),
+                payload: json!({ "operation": "temporal_fft", "window": "hann" }),
+                updated_at_iso: "2026-11-26T00:00:00Z".to_string(),
+            }],
+        };
+        let put_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!(
+                        "/v2/analysis/persistence/sidecar?folder_path={encoded_folder}"
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&doc_to_save).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        assert!(run_dir.join(".fullmag-analysis.json").is_file());
+
+        let get_saved = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/persistence/sidecar?folder_path={encoded_folder}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_saved.status(), StatusCode::OK);
+        let roundtrip: AnalysisSidecarDocument = serde_json::from_slice(
+            &axum::body::to_bytes(get_saved.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(roundtrip, doc_to_save);
+
+        // F. Mesh identity validation fails closed (409) when the run's mesh does NOT match mode metadata.
+        let wrong_mesh = single_tet_fem_mesh("wrong-gen", 99.0e-9);
+        fs::write(
+            run_dir.join("fem_mesh.json"),
+            serde_json::to_vec(&wrong_mesh).unwrap(),
+        )
+        .unwrap();
+        let mismatch_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/runs/ext-fem-run/fields/analysis:eigen:sample-0:mode-0/samples/vector?folder_path={encoded_folder}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatch_resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn sessionless_run_field_validates_against_run_mesh_not_active_session_mesh() {
+        let tmp = TempDir::new().unwrap();
+        let run_dir = tmp.path().canonicalize().unwrap();
+
+        let run_mesh = single_tet_fem_mesh("saved-run-mesh", 15.0e-9);
+        let run_fp = fullmag_runner::fem_mesh_topology_fingerprint(&run_mesh);
+        fs::write(
+            run_dir.join("fem_mesh.json"),
+            serde_json::to_vec(&run_mesh).unwrap(),
+        )
+        .unwrap();
+
+        let mode_meta_dir = run_dir.join("eigen/modes/sample_0000");
+        let mode_bin_dir = run_dir.join("eigen/mode_fields/sample_0000/mode_0000");
+        fs::create_dir_all(&mode_meta_dir).unwrap();
+        fs::create_dir_all(&mode_bin_dir).unwrap();
+        let bytes: Vec<u8> = (0..(4 * 6))
+            .flat_map(|i| ((i as f64) * 0.05).to_le_bytes())
+            .collect();
+        fs::write(mode_bin_dir.join("vector.bin"), &bytes).unwrap();
+        fs::write(
+            mode_meta_dir.join("mode_0000.json"),
+            serde_json::to_vec(&json!({
+                "component_count": 3,
+                "complex_pair_count": 12,
+                "payload_value_count": 24,
+                "available_views": ["complex", "real", "imag", "abs", "amplitude", "phase", "phase_rotated_real"],
+                "default_view": "complex",
+                "default_phase_rad": 0.0,
+                "component_basis": "global_cartesian_xyz",
+                "source_mesh_identity": {
+                    "mesh_generation_id": "saved-run-mesh",
+                    "mesh_revision": 1,
+                    "topology_fingerprint": run_fp,
+                    "indexing": "full_domain_node_order",
+                    "node_count": 4
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Active live session carries a COMPLETELY DIFFERENT FEM mesh.
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut live = state.current_live_state.write().await;
+            let snapshot = live.as_mut().unwrap();
+            let active_mesh = single_tet_fem_mesh("unrelated-active-mesh", 999.0e-9);
+            assert_ne!(
+                fullmag_runner::fem_mesh_topology_fingerprint(&active_mesh),
+                run_fp
+            );
+            snapshot.fem_mesh = Some(active_mesh.into());
+        }
+
+        let app = build_v2_router().with_state(state);
+        let encoded_folder = crate::router_v2::middleware::session_scope::encode_uri_component(
+            &run_dir.to_string_lossy(),
+        );
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/runs/saved-fem/fields/analysis:eigen:sample-0:mode-0/samples/vector?folder_path={encoded_folder}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-fullmag-mesh-topology-hash")
+                .and_then(|v| v.to_str().ok()),
+            Some(run_fp.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn sessionless_run_tables_reads_fullmag_csv_and_mumax3_tsv_with_decimation() {
+        let tmp = TempDir::new().unwrap();
+        let run_dir = tmp.path().join("llg_run");
+        fs::create_dir_all(run_dir.join("tables/default")).unwrap();
+
+        let mut csv_lines = vec!["step,t,mx,my,mz,e_total".to_string()];
+        for i in 0..40 {
+            let t = (i as f64) * 1.0e-11;
+            let mx = (t * 1.0e10).cos();
+            let my = (t * 1.0e10).sin();
+            csv_lines.push(format!("{i},{t:.6e},{mx:.6},{my:.6},0.0,-1.5e-18"));
+        }
+        fs::write(run_dir.join("tables/default/table.csv"), csv_lines.join("\n")).unwrap();
+
+        // Also write a MuMax3-style TSV file alongside it.
+        fs::write(
+            run_dir.join("mumax_extra.tsv"),
+            "# t (s)\tmx ()\tB_extx (T)\n0.0\t1.0\t0.05\n1.0e-11\t0.8\t0.02\n",
+        )
+        .unwrap();
+
+        let state = crate::router_v2::tests::test_app_state();
+        let app = build_v2_router().with_state(state);
+        let encoded_folder = crate::router_v2::middleware::session_scope::encode_uri_component(
+            &run_dir.to_string_lossy(),
+        );
+
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/runs/llg_run/tables?folder_path={encoded_folder}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let list: TableListResource = serde_json::from_slice(&list_body).unwrap();
+        assert_eq!(list.tables.len(), 2);
+        assert_eq!(list.tables[0].table_id, "default");
+        assert_eq!(list.tables[0].total_rows, 40);
+        assert_eq!(list.tables[1].table_id, "mumax_extra");
+        assert_eq!(list.tables[1].columns[2].column_id, "B_extx");
+        assert_eq!(list.tables[1].columns[2].unit, "T");
+
+        // Fetch decimated rows from default table.
+        let rows_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/runs/llg_run/tables/default/rows?folder_path={encoded_folder}&columns=t,mx,my&target_points=12"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows_resp.status(), StatusCode::OK);
+        let rows_body = axum::body::to_bytes(rows_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rows: TableRowsResource = serde_json::from_slice(&rows_body).unwrap();
+        assert_eq!(rows.total_rows, 40);
+        assert_eq!(rows.columns.len(), 3);
+        assert!(rows.decimation.is_some());
+        assert!(rows.rows.len() <= 14 && rows.rows.len() >= 4);
+        // Endpoints preserved.
+        assert!((rows.rows[0][0] - 0.0).abs() < 1e-18);
+        assert!((rows.rows.last().unwrap()[0] - 39.0e-11).abs() < 1e-18);
+    }
+}

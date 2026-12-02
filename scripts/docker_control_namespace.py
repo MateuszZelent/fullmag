@@ -184,6 +184,10 @@ def resolve_namespace(control):
         from docker_volume_failed_bootstrap_quarantine import resolve_cold_namespace
         resolve_cold_namespace(control, registry, raw, receipt)
         return
+    if receipt.get("schema") == "fullmag.docker-failed-diagnostic-quarantine.v1":
+        from docker_volume_failed_diagnostic_quarantine import resolve_failed_diagnostic_namespace
+        resolve_failed_diagnostic_namespace(control, registry, raw, receipt)
+        return
     if receipt.get("schema") == "fullmag.docker-isolated-session-snapshot.v1":
         from docker_isolated_snapshot_namespace import resolve_snapshot_namespace
         resolve_snapshot_namespace(control, registry, raw)
@@ -231,6 +235,11 @@ def assert_namespace_activation(control, request_id=None):
     if record.get("schema") == "fullmag.docker-failed-bootstrap-quarantine.v1" and request_id is not None:
         from docker_volume_failed_bootstrap_quarantine import assert_no_replay
         assert_no_replay(record, request_id)
+    if record.get("schema") == "fullmag.docker-failed-diagnostic-quarantine.v1":
+        if request_id is not None:
+            from docker_volume_failed_diagnostic_quarantine import assert_no_replay
+            assert_no_replay(record, request_id)
+        return
     if request_id is not None and request_id == record["old_request_id"]:
         raise BuildControlError("The quarantined request cannot be replayed in a new namespace")
     if record.get("schema") == "fullmag.docker-isolated-session-snapshot.v1":

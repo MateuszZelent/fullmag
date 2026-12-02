@@ -11,6 +11,7 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useState,
 } from "react";
 import { PIN_MODE_VISUALIZATION_COMMAND } from "@/kernel/analysis-modules/postprocessingCommandContributions";
 import { KernelContext } from "@/kernel/KernelContext";
@@ -25,6 +26,7 @@ import { minMaxFinite } from "@/shared/charts/ScientificEChart";
 import { buildEigenSpectrumChartModel, eigenModeFieldAvailable } from "@/shared/domain/analysis/frequencyDomainChartModels";
 import { formatFrequencyHz } from "@/shared/domain/analysis/frequencyUnits";
 import { Button } from "@/shared/ui/Button";
+import { Slider } from "@/shared/ui/Slider";
 import type { InspectorPanelProps } from "../../../inspectorTypes";
 import type { InspectorSpec } from "../../../template";
 import { ReferenceImportSection } from "../../../panels/analysis-results/ReferenceImportSection";
@@ -48,7 +50,7 @@ import {
   buildRefProvenanceRows,
   DEFAULT_SPECTRAL_RESULT_DRAFT,
   copyCsvText,
-  ModeHarmonicPhaseControls,
+  OpenInAnalyzeSummaryCard,
   type ReadOnlySpectralResultDraft,
 } from "./resonanceShared";
 
@@ -288,13 +290,25 @@ export function ResonanceModeShapesResultInspector({ selection }: InspectorPanel
           kernel.analysisFieldOverlay?.update({ visualizationPhaseRad: 0 });
         },
         facts: [{ id: "encoding", label: "Encoding", value: "Complex tangent vector" }],
-        sectionTitle: "3D Mode Profiles & Eigenmode Browser",
+        sectionTitle: "Analyze Mode Shapes & Eigenmode Browser",
         rows: [
           {
             type: "custom",
-            label: "Harmonic phase preview",
+            label: "Analyze Eigensolve Studio",
             wide: true,
-            render: () => <ModeHarmonicPhaseControls />,
+            render: () => (
+              <OpenInAnalyzeSummaryCard
+                description="Inspect spatial eigenmodes, harmonic phase playback, stiffness breakdown, and Mode A vs B comparison in Analyze Studio."
+                facts={[
+                  { label: "Encoding", value: "Complex tangent vector" },
+                  { label: "Viewer", value: "Analyze 2D / Analyze 3D" },
+                ]}
+                moduleId="analysis.eigensolve"
+                moduleLabel="Eigensolve"
+                selection={selection}
+                splitMode="split-3d"
+              />
+            ),
           },
           ...(kernel
             ? [
@@ -382,9 +396,22 @@ function ModalModeResultInspectorView({
   selection: Selection;
 }) {
   const kernel = useContext(KernelContext);
+  const [phaseDeg, setPhaseDeg] = useState(0);
   const ref = frequencyDomainRef(selection);
   const fieldId = resolvedFieldId;
   const isModeFieldResource = ref?.kind === "results.eigen.mode_field";
+
+  const handlePhaseChange = useCallback(
+    (values: number[]) => {
+      const next = values[0] ?? 0;
+      setPhaseDeg(next);
+      onPhaseChangeDeg?.(next);
+      kernel?.analysisFieldOverlay?.update({
+        visualizationPhaseRad: (next * Math.PI) / 180,
+      });
+    },
+    [kernel, onPhaseChangeDeg],
+  );
 
   const activateModeIn3D = useCallback(async () => {
     if (!kernel || !fieldId) return;
@@ -477,17 +504,62 @@ function ModalModeResultInspectorView({
       sections: [
         {
           id: "phase-animation",
-          title: "3D Mode Shape Animation & Controls",
+          title: "Analyze Spatial Mode & Eigenmode Details",
           icon: Play,
           defaultOpen: true,
           live: true,
           rows: [
             {
               type: "custom",
-              label: "GPU harmonic phase rotation",
+              label: "Analyze Spatial Mode Viewer",
               wide: true,
               render: () => (
-                <ModeHarmonicPhaseControls onPhaseChangeDeg={onPhaseChangeDeg} />
+                <OpenInAnalyzeSummaryCard
+                  description="Harmonic phase playback, amplitude/phase/chirality views, and slice planes are driven canonically inside Analyze Studio."
+                  facts={[
+                    {
+                      label: "Frequency",
+                      value:
+                        typeof ref?.frequencyHz === "number"
+                          ? formatFrequencyHz(ref.frequencyHz)
+                          : "Published",
+                    },
+                    {
+                      label: "Mode",
+                      value: ref?.modeIndex != null ? `#${ref.modeIndex + 1}` : "#1",
+                    },
+                  ]}
+                  focus={{
+                    modeId: ref?.modeId,
+                    frequencyHz:
+                      typeof ref?.frequencyHz === "number" ? ref.frequencyHz : undefined,
+                  }}
+                  moduleId="analysis.eigensolve"
+                  moduleLabel="Eigensolve"
+                  selection={selection}
+                  splitMode="split-3d"
+                />
+              ),
+            },
+            {
+              type: "custom",
+              label: "Local harmonic phase",
+              wide: true,
+              render: () => (
+                <div className="grid gap-1.5 text-xs">
+                  <div className="flex items-center justify-between tabular-nums">
+                    <span className="text-fm-muted">GPU phase rotation</span>
+                    <span className="font-mono">{`${Math.round(phaseDeg)}°`}</span>
+                  </div>
+                  <Slider
+                    aria-label="Harmonic phase angle (degrees)"
+                    max={360}
+                    min={0}
+                    step={1}
+                    value={[phaseDeg]}
+                    onValueChange={handlePhaseChange}
+                  />
+                </div>
               ),
             },
             ...(kernel
@@ -514,6 +586,8 @@ function ModalModeResultInspectorView({
         mode: "liveViewport",
         hasOverrides: () => false,
         onResetDisplay: () => {
+          setPhaseDeg(0);
+          onPhaseChangeDeg?.(0);
           if (!kernel) return;
           void kernel.commands.execute(
             "analysis.frequency-domain.stop-3d-animation",
@@ -528,11 +602,13 @@ function ModalModeResultInspectorView({
       breadcrumbsPrefix,
       defaultTitle,
       fieldId,
+      handlePhaseChange,
       idPrefix,
       isModeFieldResource,
       kernel,
       kindLabel,
       onPhaseChangeDeg,
+      phaseDeg,
       pinModeVisualization,
       ref,
       selection,

@@ -59204,6 +59204,22 @@
             }
           },
           {
+            "in": "query",
+            "name": "folder_path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/FullmagSessionScope"
           }
         ],
@@ -59436,6 +59452,22 @@
             }
           },
           {
+            "in": "query",
+            "name": "folder_path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/FullmagSessionScope"
           }
         ],
@@ -59613,6 +59645,22 @@
           {
             "in": "query",
             "name": "sort",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "folder_path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
             "required": false,
             "schema": {
               "type": "string"
@@ -59859,6 +59907,22 @@
             }
           },
           {
+            "in": "query",
+            "name": "folder_path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/FullmagSessionScope"
           }
         ],
@@ -60036,6 +60100,22 @@
           {
             "in": "query",
             "name": "sort",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "folder_path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
             "required": false,
             "schema": {
               "type": "string"
@@ -60323,6 +60403,22 @@
             }
           },
           {
+            "in": "query",
+            "name": "folder_path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/FullmagSessionScope"
           }
         ],
@@ -60549,6 +60645,22 @@
           {
             "in": "query",
             "name": "sort",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "folder_path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
             "required": false,
             "schema": {
               "type": "string"

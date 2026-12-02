@@ -3031,9 +3031,7 @@ async function qualifyInspectorRoutingMatrix(page, inspector, screenshotFiles, f
     label: "Orphan Mesh Part",
   });
 
-  const resultsTab = page
-    .locator('.fm-side-rail[data-side="left"] [data-rail-item="results"]');
-  if ((await resultsTab.getAttribute("data-active")) !== "true") await resultsTab.click();
+  await openResultsExplorerTab(page);
   const resultRootId = "results:run:inspector-run";
   const resonanceRootId = `${resultRootId}:resonance`;
   const drivenStageId = `${resonanceRootId}:stage:frequency-response:driven_response`;
@@ -3106,8 +3104,8 @@ async function qualifyInspectorRoutingMatrix(page, inspector, screenshotFiles, f
   if ((await modelTab.getAttribute("data-active")) !== "true") await modelTab.click();
   await expandInspectorNode(page, "model:objects");
   await expandInspectorNode(page, "model:object:film");
-  await expandInspectorNode(page, "model:object:film:visualization");
-  await selectInspectorNode(page, inspector, "model:object:film:visualization:mode-visualization", {
+  await openActiveModeVisualizationInspector(page, inspector, {
+    nodeId: "model:object:film:visualization:mode-visualization",
     owner: "object-mode-visualization-overview",
     label: "Film",
   });
@@ -3179,7 +3177,7 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
       fieldSource: "eigen-mode",
       fieldId: "analysis:eigen:sample-0000:mode-0002",
       owner: "frequency-domain-results-resonance-modal-mode",
-      heading: "Sample 0 · Mode 2",
+      heading: /^Mode 3 · 12\.50\s*GHz(?:\s*·\s*.*)?$/,
       label: "Modal eigenmode field",
     },
     {
@@ -3205,7 +3203,7 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
       fieldSource: "frequency-response",
       fieldId: INSPECTOR_DRIVEN_RESPONSE_FIELD_ID,
       owner: "frequency-domain-results-resonance-driven-field",
-      heading: "Frequency 7",
+      heading: /^Response · 12\.50\s*GHz(?:\s*·\s*.*)?$/,
       label: "Driven response field",
     },
     {
@@ -3359,10 +3357,7 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
         `${resultCase.label}: Analysis did not start on the selected Dispersion surface: ${JSON.stringify(before)}`,
       );
 
-      const resultsTab = page
-        .locator('.fm-side-rail[data-side="left"] [data-rail-item="results"]');
-      await resultsTab.waitFor({ state: "visible", timeout: 60_000 });
-      if ((await resultsTab.getAttribute("data-active")) !== "true") await resultsTab.click();
+      await openResultsExplorerTab(page);
       const resultRootId = "results:run:inspector-run";
       const resonanceRootId = `${resultRootId}:resonance`;
       const stageId =
@@ -3428,7 +3423,8 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
       assert(
         after.ribbonContextual === "true" &&
           after.ribbonSelected === "true" &&
-          after.ribbonLabel === "Resonance & FMR",
+          (after.ribbonLabel === "FMR & Resonance" ||
+            after.ribbonLabel === "Resonance & FMR"),
         `${resultCase.label}: Analysis Ribbon context is incorrect: ${JSON.stringify(after)}`,
       );
       assert(
@@ -3541,10 +3537,23 @@ async function qualifyInspectorResonanceLeafRouting(browser, workspaceUrl, outpu
   return { cases: proof.cases, proofFile, screenshots };
 }
 
+async function openResultsExplorerTab(page) {
+  const resultsRibbonTab = page.locator("#fm-ribbon-tab-results");
+  await resultsRibbonTab.waitFor({ state: "visible", timeout: 60_000 });
+  await resultsRibbonTab.click({ timeout: 60_000 });
+  await page.waitForFunction(
+    () =>
+      document.querySelector(".fm-explorer .fm-explorer-tabs__title")?.textContent?.trim() ===
+      "Results",
+    undefined,
+    { timeout: 60_000 },
+  );
+}
+
 async function openAnalysisPlotsForResonanceLeafProof(page) {
-  const analysisTab = page
-    .locator(".fm-viewport-tabs__trigger")
-    .filter({ hasText: /^Analysis$/ });
+  const analysisTab = page.locator(
+    '.fm-viewport-tabs__trigger[data-viewport-tab-id="analysis-plots"]',
+  );
   await analysisTab
     .first()
     .waitFor({ state: "visible", timeout: 60_000 });
@@ -3644,14 +3653,12 @@ async function qualifyModalDispersionAndPostprocessing(page, inspector, screensh
   await waitForInspectorRealtimeConnection(fixture, 1);
   sendInspectorRealtimeHello(fixture, 1);
 
-  const resultsTab = page
-    .locator('.fm-side-rail[data-side="left"] [data-rail-item="results"]');
   const runADispersionRequest = page.waitForRequest((request) =>
     new URL(request.url()).pathname ===
       "/v2/sessions/current/analysis/frequency-domain/eigen/dispersion",
     { timeout: 60_000 },
   );
-  if ((await resultsTab.getAttribute("data-active")) !== "true") await resultsTab.click();
+  await openResultsExplorerTab(page);
   const resultRootId = "results:run:inspector-run";
   const dispersionRootId = `${resultRootId}:k-resolved`;
   const modalStageId = `${dispersionRootId}:stage:eigen-dispersion:modal_eigen`;
@@ -3690,9 +3697,16 @@ async function qualifyModalDispersionAndPostprocessing(page, inspector, screensh
   await inspector.screenshot({ path: resolve(outputDir, branchesScreenshot) });
   screenshotFiles.push(branchesScreenshot);
 
+  for (const [suffix, label] of [
+    ["analysis-views", "Analysis Views"],
+    ["derived-values", "Derived Values"],
+  ]) {
+    assert(
+      (await page.locator(`[data-node-id="${resultRootId}:${suffix}"]`).count()) === 0,
+      `${label} contract-gap placeholder must stay hidden when no definitions are published.`,
+    );
+  }
   for (const [suffix, heading, owner, label] of [
-    ["analysis-views", "Analysis Views", "frequency-domain-results-analysis_views-root", "Analysis Views"],
-    ["derived-values", "Derived Values", "frequency-domain-results-derived_values-root", "Derived Values"],
     ["tables", "Tables", "frequency-domain-results-tables-root", "Tables"],
     ["exports", "Exports", "frequency-domain-results-exports-root", "Exports"],
   ]) {
@@ -3961,14 +3975,10 @@ async function qualifyMatchedRunBModalArtifact(
     fixture,
     realtimeConnectionsBeforeReload + 1,
   );
-  const resultsTab = page
-    .locator('.fm-side-rail[data-side="left"] [data-rail-item="results"]');
   const modelTab = page
     .locator('.fm-side-rail[data-side="left"] [data-rail-item="model"]');
   diagnostic.phase = "select-results-tab";
-  if ((await resultsTab.getAttribute("data-active")) !== "true") {
-    if ((await resultsTab.getAttribute("data-active")) !== "true") await resultsTab.click();
-  }
+  await openResultsExplorerTab(page);
   diagnostic.phase = "wait-run-b-dispersion-response";
   await runBResponse;
   diagnostic.phase = "wait-run-b-request-quiet";
@@ -4044,7 +4054,8 @@ async function qualifyMatchedRunBModalArtifact(
     diagnostic.phase = "switch-to-model-tab";
     if ((await modelTab.getAttribute("data-active")) !== "true") await modelTab.click();
     diagnostic.phase = "select-mode-visualization-node";
-    await selectInspectorNode(page, inspector, "model:object:film:visualization:mode-visualization", {
+    await openActiveModeVisualizationInspector(page, inspector, {
+      nodeId: "model:object:film:visualization:mode-visualization",
       owner: "object-mode-visualization-overview",
       label: "Matched run B mode field from retained branch snapshot",
     });
@@ -4101,9 +4112,7 @@ async function qualifyMatchedRunBModalArtifact(
   await waitForInspectorRequestQuiet(page, fixture);
 
   diagnostic.phase = "restore-results-branch";
-  if ((await resultsTab.getAttribute("data-active")) !== "true") {
-    if ((await resultsTab.getAttribute("data-active")) !== "true") await resultsTab.click();
-  }
+  await openResultsExplorerTab(page);
   await selectInspectorResultBranch(page, inspector, resultRootId, dispersionRootId, modalStageId);
 }
 
@@ -4116,11 +4125,7 @@ async function selectInspectorResultBranch(
 ) {
   let phase = "select-dispersion-result";
   try {
-    const resultsTab = page
-      .locator('.fm-side-rail[data-side="left"] [data-rail-item="results"]');
-    if ((await resultsTab.getAttribute("data-active")) !== "true") {
-      if ((await resultsTab.getAttribute("data-active")) !== "true") await resultsTab.click();
-    }
+    await openResultsExplorerTab(page);
     await expandInspectorNode(page, resultRootId);
     await expandInspectorNode(page, dispersionRootId);
     await expandInspectorNode(page, modalStageId);
@@ -4541,6 +4546,52 @@ async function qualifyExplorerKeyboardNavigation(page) {
     await tree.locator('[role="treeitem"]:focus').count() === 1,
     "Explorer tree keyboard navigation did not retain a focused tree row.",
   );
+}
+
+async function openActiveModeVisualizationInspector(
+  page,
+  inspector,
+  { nodeId, owner, label },
+) {
+  await selectInspectorNode(page, inspector, "model:object:film:visualization", {
+    owner: "object-visualization",
+    label: `${label} object visualization`,
+  });
+  const modeAction = inspector.locator(`[data-target-node-id="${nodeId}"]`);
+  await modeAction.waitFor({ state: "visible", timeout: 60_000 });
+  await modeAction.click();
+  await page.waitForFunction(
+    (expectedOwner) =>
+      Array.from(document.querySelectorAll("[data-inspector-owner]")).some(
+        (element) => element.getAttribute("data-inspector-owner") === expectedOwner,
+      ),
+    owner,
+    { timeout: 60_000 },
+  );
+  await inspector.waitFor({ state: "visible", timeout: 60_000 });
+  const title = await inspector.evaluate((root) => {
+    const heading = root.querySelector(".fm-inspector__title");
+    if (heading?.textContent?.trim()) return heading.textContent.trim();
+    const rename = root.querySelector(".fm-inspector__rename-input");
+    return rename instanceof HTMLInputElement ? rename.value.trim() : "";
+  });
+  const breadcrumbs = await inspector
+    .locator('[aria-label="Inspector breadcrumb"], [aria-label="Selection path"]')
+    .allTextContents();
+  const identityText = [title, ...breadcrumbs].join(" ");
+  assert(
+    (await inspector.getAttribute("data-inspector-owner")) === owner,
+    `${label} selection resolved to the wrong Inspector owner: ${await inspector.getAttribute("data-inspector-owner") ?? "none"}.`,
+  );
+  assert(title.length > 0, `${label} selection has no Inspector title.`);
+  assert(
+    !/^(?:Selection|Placeholder|Nothing selected)$/i.test(title) &&
+      !/placeholder/i.test(identityText),
+    `No placeholder Inspector may own ${label} selection: ${identityText}`,
+  );
+  assert(breadcrumbs.length > 0, `${label} selection has no breadcrumb identity.`);
+  const fitView = inspector.getByRole("button", { name: /^Fit view(?: to selection)?$/ });
+  assert(await fitView.isVisible(), `${label} selection has no visible Fit view action.`);
 }
 
 async function selectInspectorNode(page, inspector, nodeId, { owner, label }) {
@@ -5124,6 +5175,13 @@ async function installInspectorFixtureApi(page, fixture) {
     }
     if (path === "/v2/workspace/items" && request.method() === "GET") {
       return fulfillJson(route, { items: [], outcome: { state: "ready" } });
+    }
+    if (
+      (path === "/v2/analysis/postprocessing/trajectories/list" ||
+        path === "/v2/sessions/current/analysis/postprocessing/trajectories/list") &&
+      request.method() === "GET"
+    ) {
+      return fulfillJson(route, { trajectories: [], scanned_roots: [] });
     }
     if (path === "/v2/sessions/current/diagnostics/cpu" && request.method() === "GET") {
       return fulfillJson(route, {
@@ -7313,9 +7371,12 @@ async function qualifyFirstRunGuideRouting(page, inspector, screenshotFiles, fix
   await assertHealthyViewportCanvas(page, "Collapsed first-run guide");
 }
 
-/** Opens the collapsible "2D view" Inspector group that holds the field layer list (spec 23 §5). */
+/** Opens the collapsible "Field layers" (or legacy "2D view") Inspector group that holds the field layer list (spec 23 §5). */
 async function openPlanarViewGroup(scope) {
-  const trigger = scope.locator('[data-slot="inspector-group-trigger"]').filter({ hasText: /^2D view/ }).first();
+  const trigger = scope
+    .locator('[data-slot="inspector-group-trigger"]')
+    .filter({ hasText: /^(?:Field layers|2D view)/ })
+    .first();
   await trigger.waitFor({ state: "visible", timeout: 30_000 });
   if ((await trigger.getAttribute("aria-expanded")) !== "true") await trigger.click();
 }

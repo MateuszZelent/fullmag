@@ -34,6 +34,7 @@ export interface CommandContext {
     | "palette"
     | "ribbon"
     | "shortcut"
+    | "workspace"
     | "test";
   api?: ControlRoomApi;
   analysisFieldOverlay?: AnalysisFieldOverlayController;

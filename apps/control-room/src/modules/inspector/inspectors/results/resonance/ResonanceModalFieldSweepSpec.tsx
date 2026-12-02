@@ -1,6 +1,5 @@
 "use client";
 
-import type { EChartsOption } from "echarts";
 import {
   useContext,
   useMemo,
@@ -14,8 +13,9 @@ import {
 } from "@/kernel/resources/studyRuntimeResources";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import { navigatorFieldSweepFromResource } from "@/modules/results-navigator/public";
-import { ScientificEChart, type ResolvedChartThemePalette } from "@/shared/charts/ScientificEChart";
+import { minMaxFinite } from "@/shared/charts/ScientificEChart";
 import { buildFmrModalDrivenComparisonModel } from "@/shared/domain/analysis/frequencyDomainChartModels";
+import { formatFrequencyHz } from "@/shared/domain/analysis/frequencyUnits";
 import {
   Select,
   SelectContent,
@@ -40,6 +40,7 @@ import {
   makeSimplePhysicsResultSpec,
   buildRefProvenanceRows,
   DEFAULT_SPECTRAL_RESULT_DRAFT,
+  OpenInAnalyzeSummaryCard,
 } from "./resonanceShared";
 
 export function ResonanceDrivenStageResultInspector({ selection }: InspectorPanelProps) {
@@ -127,64 +128,6 @@ function ConnectedResonanceModalFieldSweep(props: InspectorPanelProps) {
   );
 }
 
-function FieldSweepFrequencyChart({
-  samples,
-}: {
-  samples: NonNullable<ReturnType<typeof navigatorFieldSweepFromResource>>["samples"];
-}) {
-  const buildOption = useMemo(
-    () => (palette: ResolvedChartThemePalette): EChartsOption => {
-      const modeIndices = new Set<number>();
-      for (const s of samples) {
-        for (const m of s.modes) modeIndices.add(m.rawModeIndex);
-      }
-      const series = Array.from(modeIndices)
-        .toSorted((a, b) => a - b)
-        .map((mIdx, idx) => ({
-          type: "line" as const,
-          name: `Mode ${mIdx}`,
-          showSymbol: true,
-          symbolSize: 5,
-          lineStyle: { color: palette.series[idx % palette.series.length] },
-          data: samples.flatMap((s) => {
-            const match = s.modes.find((m) => m.rawModeIndex === mIdx);
-            if (!match || match.frequencyHz === null) return [];
-            const bMt = s.biasFieldMu0T
-              ? Math.hypot(...s.biasFieldMu0T) * 1e3
-              : s.sampleIndex;
-            return [[bMt, match.frequencyHz * 1e-9]];
-          }),
-        }));
-      return {
-        grid: { left: 48, right: 14, top: 18, bottom: 32 },
-        xAxis: {
-          type: "value",
-          name: "mu0 |H| (mT)",
-          nameLocation: "middle",
-          nameGap: 22,
-          splitLine: { lineStyle: { color: palette.borderSubtle } },
-        },
-        yAxis: {
-          type: "value",
-          name: "f (GHz)",
-          splitLine: { lineStyle: { color: palette.borderSubtle } },
-        },
-        series,
-      };
-    },
-    [samples],
-  );
-
-  if (samples.length === 0) return null;
-  return (
-    <ScientificEChart
-      ariaLabel="Eigenfrequency bias-field sweep f_n(H)"
-      height={190}
-      optionBuilder={buildOption}
-    />
-  );
-}
-
 function ResonanceModalFieldSweepView({
   selection,
   sweepResource,
@@ -213,6 +156,34 @@ function ResonanceModalFieldSweepView({
     };
   }, [selectedSampleId, selection]);
 
+  const sweepSummary = useMemo(() => {
+    const samples = typedSweep?.samples ?? [];
+    const fieldsMt: number[] = [];
+    const freqsHz: number[] = [];
+    const modeIndices = new Set<number>();
+    for (const sample of samples) {
+      if (sample.biasFieldMu0T) {
+        fieldsMt.push(Math.hypot(...sample.biasFieldMu0T) * 1e3);
+      }
+      for (const mode of sample.modes) {
+        modeIndices.add(mode.rawModeIndex);
+        if (mode.frequencyHz !== null) freqsHz.push(mode.frequencyHz);
+      }
+    }
+    const fieldBounds = minMaxFinite(fieldsMt);
+    const freqBounds = minMaxFinite(freqsHz);
+    return {
+      sampleCount: samples.length,
+      modeCount: modeIndices.size,
+      fieldSpan: fieldBounds
+        ? `${fieldBounds.min.toFixed(1)} – ${fieldBounds.max.toFixed(1)} mT`
+        : "—",
+      freqSpan: freqBounds
+        ? `${formatFrequencyHz(freqBounds.min)} – ${formatFrequencyHz(freqBounds.max)}`
+        : "—",
+    };
+  }, [typedSweep]);
+
   const spec = useMemo(
     () =>
       makeSimplePhysicsResultSpec({
@@ -232,41 +203,45 @@ function ResonanceModalFieldSweepView({
         sectionTitle: "Field-Dependent Mode Branches",
         rows: [
           {
-            type: "readonly",
-            label: "Continuation tracking",
-            format: () =>
-              "Tracks f_n(H) branches across bias-field steps for Kittel & soft-mode analysis",
+            type: "custom",
+            label: "Analyze FMR & Resonance",
+            wide: true,
+            render: () => (
+              <div className="grid gap-2">
+                <OpenInAnalyzeSummaryCard
+                  description="Explore interactive f_n(H) maps, Kittel fits, and lock-in dP/dH overlays in Analyze Studio."
+                  facts={[
+                    { label: "Field steps", value: String(sweepSummary.sampleCount) },
+                    { label: "Tracked modes", value: String(sweepSummary.modeCount) },
+                    { label: "Bias span", value: sweepSummary.fieldSpan },
+                    { label: "Frequency band", value: sweepSummary.freqSpan },
+                  ]}
+                  moduleId="analysis.resonance"
+                  moduleLabel="FMR & Resonance"
+                  selection={selection}
+                />
+                {typedSweep && typedSweep.samples.length > 0 ? (
+                  <Select
+                    value={
+                      selectedSampleId ?? typedSweep.samples[0]?.sampleId ?? ""
+                    }
+                    onValueChange={setSelectedSampleId}
+                  >
+                    <SelectTrigger aria-label="Bias-field sample">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="fm-inspector-select-content">
+                      {typedSweep.samples.map((smp) => (
+                        <SelectItem key={smp.sampleId} value={smp.sampleId}>
+                          {smp.sampleId}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                ) : null}
+              </div>
+            ),
           },
-          ...(typedSweep && typedSweep.samples.length > 0
-            ? [
-                {
-                  type: "custom" as const,
-                  wide: true,
-                  render: () => (
-                    <div className="grid gap-2">
-                      <FieldSweepFrequencyChart samples={typedSweep.samples} />
-                      <Select
-                        value={
-                          selectedSampleId ?? typedSweep.samples[0]?.sampleId ?? ""
-                        }
-                        onValueChange={setSelectedSampleId}
-                      >
-                        <SelectTrigger aria-label="Bias-field sample">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent className="fm-inspector-select-content">
-                          {typedSweep.samples.map((smp) => (
-                            <SelectItem key={smp.sampleId} value={smp.sampleId}>
-                              {smp.sampleId}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  ),
-                },
-              ]
-            : []),
           ...(kernel
             ? [
                 {
@@ -280,7 +255,7 @@ function ResonanceModalFieldSweepView({
             : []),
         ],
       }),
-    [effectiveSelection, kernel, selectedSampleId, selection.label, selection.nodeId, typedSweep],
+    [effectiveSelection, kernel, selectedSampleId, selection, sweepSummary, typedSweep],
   );
   return (
     <ConnectedInspectorSpec

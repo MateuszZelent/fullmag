@@ -15,6 +15,7 @@
 .fm-footer__bar {
   display: flex;
   min-width: 0;
+  min-block-size: 34px;
   align-items: center;
   gap: var(--fm-space-2);
   border-bottom: 1px solid var(--fm-border-muted);
@@ -24,9 +25,8 @@
 
 /* Dock tabs: one row that scrolls sideways without a visible scrollbar.
    Edge fades show that more tabs sit beyond an edge; each fade grows only
-   as the strip scrolls away from that end (scroll-driven), so a strip
-   that fits has none. Narrow docks drop labels first (see container
-   queries below), so the strip usually fits without scrolling at all. */
+   as the strip scrolls away from that end (scroll-driven, with an
+   IntersectionObserver fallback when scroll-driven animations are absent). */
 @property --fm-footer-fade-start {
   syntax: "<length>";
   inherits: false;
@@ -41,6 +41,9 @@
 
 .fm-footer__tabs {
   --fm-footer-fade-size: 2rem;
+  --fm-footer-fade-dir: right;
+  --fm-footer-fade-start-pos: 0;
+  --fm-footer-fade-end-pos: 100%;
   flex: 1 1 auto;
   min-width: 0;
   justify-content: flex-start;
@@ -48,16 +51,23 @@
   overflow-y: hidden;
   scrollbar-width: none;
   scroll-padding-inline: var(--fm-footer-fade-size);
+  scroll-snap-type: inline proximity;
   border: 0;
   gap: var(--fm-space-1);
   padding-block: 2px;
   mask:
     linear-gradient(black, black) no-clip subtract,
-    linear-gradient(to right, black, transparent) 0 0 / var(--fm-footer-fade-start) 100% no-repeat no-clip,
-    linear-gradient(to right, transparent, black) 100% 0 / var(--fm-footer-fade-end) 100% no-repeat no-clip;
+    linear-gradient(to var(--fm-footer-fade-dir), black, transparent) var(--fm-footer-fade-start-pos) 0 / var(--fm-footer-fade-start) 100% no-repeat no-clip,
+    linear-gradient(to var(--fm-footer-fade-dir), transparent, black) var(--fm-footer-fade-end-pos) 0 / var(--fm-footer-fade-end) 100% no-repeat no-clip;
   animation: fm-footer-fade-start linear both, fm-footer-fade-end linear both;
   animation-timeline: scroll(self inline);
   animation-range: 0 var(--fm-footer-fade-size), calc(100% - var(--fm-footer-fade-size)) 100%;
+}
+
+.fm-footer__tabs:dir(rtl) {
+  --fm-footer-fade-dir: left;
+  --fm-footer-fade-start-pos: 100%;
+  --fm-footer-fade-end-pos: 0;
 }
 
 .fm-footer__tabs::-webkit-scrollbar {
@@ -72,55 +82,153 @@
   from { --fm-footer-fade-end: var(--fm-footer-fade-size); }
 }
 
+/* Fallback for browsers without scroll-driven animations (driven by IntersectionObserver). */
+@supports not (animation-timeline: scroll()) {
+  .fm-footer__tabs {
+    animation: none;
+    transition: --fm-footer-fade-start var(--fm-duration-normal) ease, --fm-footer-fade-end var(--fm-duration-normal) ease;
+  }
+
+  .fm-footer__tabs--more-start {
+    --fm-footer-fade-start: var(--fm-footer-fade-size);
+  }
+
+  .fm-footer__tabs--more-end {
+    --fm-footer-fade-end: var(--fm-footer-fade-size);
+  }
+}
+
 .fm-footer__tab-label {
   min-width: 0;
 }
 
-/* Medium dock: inactive tabs show their icon only; the open tab keeps its
-   label. Labels stay in the accessibility tree (visually hidden). */
+.fm-footer__tab {
+  position: relative;
+  flex: 0 0 auto;
+  min-inline-size: 28px;
+  min-block-size: var(--fm-control-height-compact);
+  gap: var(--fm-space-1-5);
+  border: 1px solid transparent;
+  border-radius: var(--fm-radius-pill);
+  color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-control);
+  font-weight: var(--fm-font-weight-medium);
+  padding-inline: var(--fm-space-2);
+  white-space: nowrap;
+  scroll-margin-inline: var(--fm-space-2);
+  scroll-snap-align: start;
+}
+
+@media (hover: hover) {
+  .fm-footer__tab:hover {
+    background: color-mix(in oklab, var(--fm-text-primary) 7%, transparent);
+    color: var(--fm-text-primary);
+  }
+}
+
+/* Active dock tab: raised pill + non-color shape indicator via pseudo-element
+   border so active selection stays unmistakable in Forced Colors Mode. */
+.fm-footer__tab:is([aria-selected="true"], [data-state="active"]) {
+  color: var(--fm-text-primary);
+  background: var(--fm-raised-bg);
+  border-color: var(--fm-border-subtle);
+  box-shadow: var(--fm-elevation-sm);
+}
+
+.fm-footer__tab:is([aria-selected="true"], [data-state="active"])::after {
+  content: "";
+  position: absolute;
+  inset-inline: var(--fm-space-3);
+  inset-block-end: 1px;
+  border-block-end: 2px solid var(--fm-accent);
+  border-radius: var(--fm-radius-pill);
+  pointer-events: none;
+}
+
+/* Live tab-strip badges & status dots. */
+.fm-footer__tab-badge {
+  --fm-badge-tone: var(--fm-text-muted);
+  --fm-badge-fg: var(--fm-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 16px;
+  block-size: 16px;
+  padding-inline: 5px;
+  border: 1px solid color-mix(in oklab, var(--fm-badge-tone) 38%, transparent);
+  border-radius: var(--fm-radius-pill);
+  background: color-mix(in oklab, var(--fm-badge-tone) 16%, transparent);
+  color: var(--fm-badge-fg);
+  font-size: var(--fm-font-size-2xs);
+  font-weight: var(--fm-font-weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.fm-footer__tab-badge[data-tone="danger"] {
+  --fm-badge-tone: var(--fm-danger);
+  --fm-badge-fg: var(--fm-danger-text);
+}
+
+.fm-footer__tab-badge[data-tone="warning"] {
+  --fm-badge-tone: var(--fm-warning);
+  --fm-badge-fg: var(--fm-warning-text);
+}
+
+.fm-footer__tab-badge[data-tone="accent"] {
+  --fm-badge-tone: var(--fm-accent);
+  --fm-badge-fg: var(--fm-accent-text);
+}
+
+.fm-footer__tab-badge[data-tone="success"] {
+  --fm-badge-tone: var(--fm-success);
+  --fm-badge-fg: var(--fm-success-text);
+}
+
+.fm-footer__tab-dot {
+  --fm-dot-tone: var(--fm-accent);
+  flex: none;
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-dot-tone);
+}
+
+.fm-footer__tab-dot[data-tone="live"] {
+  --fm-dot-tone: var(--fm-success);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--fm-success) 24%, transparent);
+}
+
+.fm-footer__tab-dot[data-tone="danger"] {
+  --fm-dot-tone: var(--fm-danger);
+}
+
+.fm-footer__tab-dot[data-tone="warning"] {
+  --fm-dot-tone: var(--fm-warning);
+}
+
+.fm-footer__tab-dot[data-tone="accent"] {
+  --fm-dot-tone: var(--fm-accent);
+}
+
+/* Medium dock: inactive tabs show their icon (+ badge/dot) only; the open tab
+   keeps its label. Labels stay in the accessibility tree (visually hidden). */
 @container footer (width < 1180px) {
-  .fm-footer__tab:not([data-state="active"]) {
-    position: relative;
+  .fm-footer__tab:not([aria-selected="true"]):not([data-state="active"]) {
     padding-inline: var(--fm-space-2);
   }
 
-  .fm-footer__tab:not([data-state="active"]) .fm-footer__tab-label {
+  .fm-footer__tab:not([aria-selected="true"]):not([data-state="active"]) .fm-footer__tab-label {
     position: absolute;
-    width: 1px;
-    height: 1px;
+    inline-size: 1px;
+    block-size: 1px;
     overflow: hidden;
     clip-path: inset(50%);
     white-space: nowrap;
   }
 }
 
-.fm-footer__tab {
-  flex: 0 0 auto;
-  min-height: var(--fm-control-height-regular);
-  gap: var(--fm-space-2);
-  border: 0;
-  border-radius: var(--fm-radius-pill);
-  color: var(--fm-text-secondary);
-  font-size: var(--fm-font-size-control);
-  padding-inline: var(--fm-space-3);
-  white-space: nowrap;
-  scroll-margin-inline: var(--fm-space-2);
-}
-
-.fm-footer__tab:hover {
-  background: color-mix(in srgb, var(--fm-text-primary) 6%, transparent);
-  color: var(--fm-text-primary);
-}
-
-/* Active dock tab: a raised pill, as in the mockup dock. */
-.fm-footer__tab[data-state="active"] {
-  color: var(--fm-text-primary);
-  background: var(--fm-raised-bg);
-  box-shadow: var(--fm-elevation-sm);
-  font-weight: var(--fm-font-weight-semibold);
-}
-
-.fm-footer :is(button, summary, [tabindex]):focus-visible {
+.fm-footer :is(button, summary, input, select, [tabindex]):focus-visible {
   outline: 2px solid var(--fm-accent);
   outline-offset: -2px;
 }
@@ -134,73 +242,669 @@
   min-height: 0;
   overflow: hidden;
   margin: 0;
+  background: transparent;
 }
 
 .fm-footer__content[hidden] { display: none; }
+
+/* ============================================================================
+ * Shared Footer Design-System Primitives (used by all 7 footer tabs)
+ * ============================================================================ */
+
+/* Container-query host for tab panels. Safe to use `size` containment because
+   .fm-footer__content provides a definite height via grid `minmax(0, 1fr)`. */
+.fm-footer-pane {
+  container: footer-pane / size;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  block-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+  background: transparent;
+  color: var(--fm-text-primary);
+}
+
+.fm-footer-pane--inline {
+  container: footer-pane / inline-size;
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  min-block-size: 0;
+  background: transparent;
+  color: var(--fm-text-primary);
+}
+
+/* Shared thin themed scrollbar utility with mandatory WebKit fallback. */
+.fm-footer-scroll {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--fm-scrollbar-thumb) var(--fm-scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .fm-footer-scroll {
+    scrollbar-width: auto;
+  }
+
+  .fm-footer-scroll::-webkit-scrollbar {
+    inline-size: 8px;
+    block-size: 8px;
+  }
+
+  .fm-footer-scroll::-webkit-scrollbar-thumb {
+    border-radius: var(--fm-radius-pill);
+    background: var(--fm-scrollbar-thumb);
+  }
+
+  .fm-footer-scroll::-webkit-scrollbar-track {
+    background: var(--fm-scrollbar-track);
+  }
+}
+
+/* Single-row responsive bento grid fitting compact dock heights (~220–300px). */
+.fm-footer-board {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--fm-space-2);
+  padding: var(--fm-space-2);
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--fm-scrollbar-thumb) var(--fm-scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .fm-footer-board {
+    scrollbar-width: auto;
+  }
+
+  .fm-footer-board::-webkit-scrollbar {
+    inline-size: 8px;
+    block-size: 8px;
+  }
+
+  .fm-footer-board::-webkit-scrollbar-thumb {
+    border-radius: var(--fm-radius-pill);
+    background: var(--fm-scrollbar-thumb);
+  }
+
+  .fm-footer-board::-webkit-scrollbar-track {
+    background: var(--fm-scrollbar-track);
+  }
+}
+
+@container footer-pane (width >= 760px) {
+  .fm-footer-board {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+    grid-auto-rows: minmax(min-content, 1fr);
+    align-content: stretch;
+  }
+}
+
+/* Adaptive 2-pane split collapsing to a scrollable stack when narrow. */
+.fm-footer-split {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(0, 1.35fr) minmax(260px, 1fr);
+  gap: var(--fm-space-2);
+  padding: var(--fm-space-2);
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+}
+
+@container footer-pane (width < 820px) {
+  .fm-footer-split {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+/* Unified Telemetry-aligned glass card surface. */
+.fm-footer-card {
+  --fm-card-accent: var(--fm-accent);
+  container: footer-card / inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: var(--fm-space-1-5);
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-section);
+  background: var(--fm-section-bg);
+  padding: var(--fm-space-2) var(--fm-space-3);
+}
+
+.fm-footer-card[data-category="runtime"] { --fm-card-accent: var(--fm-category-runtime); }
+.fm-footer-card[data-category="solver"] { --fm-card-accent: var(--fm-category-solver); }
+.fm-footer-card[data-category="magnetization"] { --fm-card-accent: var(--fm-category-magnetization); }
+.fm-footer-card[data-category="energy"] { --fm-card-accent: var(--fm-category-energy); }
+.fm-footer-card[data-category="hardware"] { --fm-card-accent: var(--fm-hue-mesh); }
+.fm-footer-card[data-category="operations"] { --fm-card-accent: var(--fm-hue-study); }
+.fm-footer-card[data-category="problems"] { --fm-card-accent: var(--fm-danger); }
+.fm-footer-card[data-category="diagnostics"] { --fm-card-accent: var(--fm-hue-visualization); }
+
+.fm-footer-card__header {
+  display: flex;
+  flex-shrink: 0;
+  min-inline-size: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fm-space-2);
+}
+
+.fm-footer-card__title {
+  display: inline-flex;
+  min-inline-size: 0;
+  align-items: center;
+  gap: var(--fm-space-1-5);
+  margin: 0;
+  color: var(--fm-text-muted);
+  font-size: var(--fm-font-size-help);
+  font-weight: var(--fm-font-weight-semibold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-footer-card__dot {
+  flex: none;
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-card-accent);
+}
+
+.fm-footer-card__meta {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--fm-space-1-5);
+  margin-inline-start: auto;
+  color: var(--fm-text-tertiary);
+  font-size: var(--fm-font-size-2xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.fm-footer-card__body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--fm-space-1);
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Compact height tier: tighten spacing when the dock is short. */
+@container footer-pane (height < 220px) {
+  .fm-footer-board,
+  .fm-footer-split {
+    gap: var(--fm-space-1-5);
+    padding: var(--fm-space-1-5);
+  }
+
+  .fm-footer-card {
+    gap: var(--fm-space-1);
+    padding: var(--fm-space-1-5) var(--fm-space-2);
+  }
+}
+
+/* Compact horizontal tray & toggle pills for empty/inactive collapsible sections. */
+.fm-footer-tray {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fm-space-1-5);
+  min-inline-size: 0;
+  min-block-size: 30px;
+  padding: var(--fm-space-1) var(--fm-space-2);
+  border-top: 1px solid var(--fm-border-muted);
+  background: transparent;
+}
+
+.fm-footer-pill-toggle {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--fm-space-1-5);
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  padding: 2px var(--fm-space-2);
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-section-bg);
+  color: var(--fm-text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--fm-font-size-xs);
+  white-space: nowrap;
+}
+
+@media (hover: hover) {
+  .fm-footer-pill-toggle:hover {
+    border-color: var(--fm-border-default);
+    background: var(--fm-bg-hover);
+    color: var(--fm-text-primary);
+  }
+}
+
+.fm-footer-pill-toggle:is([aria-expanded="true"], [aria-pressed="true"]) {
+  border-color: var(--fm-accent);
+  background: var(--fm-accent-soft);
+  color: var(--fm-accent-text);
+}
+
+/* Inline compact empty state replacing dead full-height boxes. */
+.fm-footer-empty-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fm-space-2);
+  min-inline-size: 0;
+  min-block-size: 32px;
+  padding: var(--fm-space-1-5) var(--fm-space-3);
+  border: 1px dashed var(--fm-border-subtle);
+  border-radius: var(--fm-radius-field);
+  background: var(--fm-section-bg);
+  color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-xs);
+  line-height: 1.4;
+}
+
+/* Compact single-row toolbar & controls. */
+.fm-footer-toolbar {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  min-inline-size: 0;
+  min-block-size: 32px;
+  align-items: center;
+  gap: var(--fm-space-1-5);
+  border-bottom: 1px solid var(--fm-border-muted);
+  padding: var(--fm-space-1) var(--fm-space-2);
+  background: transparent;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.fm-footer-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+.fm-footer-toolbar__group {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--fm-space-1);
+  min-inline-size: 0;
+}
+
+.fm-footer-toolbar__sep {
+  flex: none;
+  inline-size: 1px;
+  block-size: var(--fm-space-4);
+  margin-inline: var(--fm-space-1);
+  border-inline-start: 1px solid var(--fm-border-default);
+}
+
+.fm-footer-toolbar__spacer {
+  flex: 1 1 auto;
+  min-inline-size: var(--fm-space-1);
+}
+
+.fm-footer-search__wrap {
+  position: relative;
+  display: inline-flex;
+  flex: 1 1 150px;
+  min-inline-size: 120px;
+  max-inline-size: 240px;
+  align-items: center;
+}
+
+.fm-footer-search__icon {
+  position: absolute;
+  inset-inline-start: var(--fm-space-2);
+  color: var(--fm-text-tertiary);
+  pointer-events: none;
+}
+
+.fm-footer-search {
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 24px;
+  padding: 2px var(--fm-space-2);
+  border: 1px solid var(--fm-border-control);
+  border-radius: var(--fm-radius-input);
+  background: var(--fm-field-bg);
+  color: var(--fm-text-primary);
+  font: inherit;
+  font-size: var(--fm-font-size-xs);
+  line-height: 1.3;
+}
+
+.fm-footer-search__wrap .fm-footer-search {
+  padding-inline-start: 26px;
+  padding-inline-end: 28px;
+}
+
+.fm-footer-search::placeholder {
+  color: var(--fm-text-tertiary);
+}
+
+.fm-footer-search__clear {
+  position: absolute;
+  inset-inline-end: 1px;
+  display: inline-grid;
+  place-items: center;
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  border: 0;
+  border-radius: var(--fm-radius-sm);
+  background: transparent;
+  color: var(--fm-text-tertiary);
+  cursor: pointer;
+  padding: 0;
+}
+
+@media (hover: hover) {
+  .fm-footer-search__clear:hover {
+    color: var(--fm-text-primary);
+    background: var(--fm-bg-hover);
+  }
+}
+
+.fm-footer-chip {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--fm-space-1);
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  padding: 0 var(--fm-space-2);
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-pill);
+  background: transparent;
+  color: var(--fm-text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--fm-font-size-xs);
+  white-space: nowrap;
+}
+
+@media (hover: hover) {
+  .fm-footer-chip:hover {
+    border-color: var(--fm-border-default);
+    background: var(--fm-bg-hover);
+    color: var(--fm-text-primary);
+  }
+}
+
+.fm-footer-chip[aria-pressed="true"] {
+  border-color: var(--fm-accent);
+  background: var(--fm-accent-soft);
+  color: var(--fm-accent-text);
+}
+
+.fm-footer-chip[data-tone="danger"][aria-pressed="true"] {
+  border-color: var(--fm-danger);
+  background: color-mix(in oklab, var(--fm-danger) 16%, transparent);
+  color: var(--fm-danger-text);
+}
+
+.fm-footer-chip[data-tone="warning"][aria-pressed="true"] {
+  border-color: var(--fm-warning);
+  background: color-mix(in oklab, var(--fm-warning) 16%, transparent);
+  color: var(--fm-warning-text);
+}
+
+/* Semantic badges / pills (WCAG AA *-text foregrounds + oklab tint + border). */
+.fm-footer-badge {
+  --fm-badge-tone: var(--fm-text-muted);
+  --fm-badge-fg: var(--fm-text-secondary);
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--fm-space-1);
+  min-block-size: 18px;
+  padding: 1px var(--fm-space-1-5);
+  border: 1px solid color-mix(in oklab, var(--fm-badge-tone) 36%, transparent);
+  border-radius: var(--fm-radius-pill);
+  background: color-mix(in oklab, var(--fm-badge-tone) 14%, transparent);
+  color: var(--fm-badge-fg);
+  font-size: var(--fm-font-size-2xs);
+  font-weight: var(--fm-font-weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.fm-footer-badge[data-tone="neutral"] {
+  --fm-badge-tone: var(--fm-text-muted);
+  --fm-badge-fg: var(--fm-text-secondary);
+}
+
+.fm-footer-badge[data-tone="accent"] {
+  --fm-badge-tone: var(--fm-accent);
+  --fm-badge-fg: var(--fm-accent-text);
+}
+
+.fm-footer-badge[data-tone="success"] {
+  --fm-badge-tone: var(--fm-success);
+  --fm-badge-fg: var(--fm-success-text);
+}
+
+.fm-footer-badge[data-tone="warning"] {
+  --fm-badge-tone: var(--fm-warning);
+  --fm-badge-fg: var(--fm-warning-text);
+}
+
+.fm-footer-badge[data-tone="danger"] {
+  --fm-badge-tone: var(--fm-danger);
+  --fm-badge-fg: var(--fm-danger-text);
+}
+
+.fm-footer-badge[data-tone="info"] {
+  --fm-badge-tone: var(--fm-info);
+  --fm-badge-fg: var(--fm-info-text);
+}
+
+.fm-footer-badge[data-tone="live"] {
+  --fm-badge-tone: var(--fm-live);
+  --fm-badge-fg: var(--fm-live-text);
+}
+
+/* Inline utilization / progress meter bar. */
+.fm-footer-meter {
+  position: relative;
+  flex: 1 1 auto;
+  min-inline-size: 40px;
+  block-size: 6px;
+  overflow: hidden;
+  border-radius: var(--fm-radius-pill);
+  background: color-mix(in oklab, var(--fm-text-primary) 10%, transparent);
+}
+
+.fm-footer-meter__fill {
+  --fm-meter-tone: var(--fm-accent);
+  display: block;
+  block-size: 100%;
+  border-radius: inherit;
+  background: var(--fm-meter-tone);
+}
+
+.fm-footer-meter__fill[data-tone="accent"] { --fm-meter-tone: var(--fm-accent); }
+.fm-footer-meter__fill[data-tone="success"] { --fm-meter-tone: var(--fm-success); }
+.fm-footer-meter__fill[data-tone="warning"] { --fm-meter-tone: var(--fm-warning); }
+.fm-footer-meter__fill[data-tone="danger"] { --fm-meter-tone: var(--fm-danger); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .fm-footer-meter__fill {
+    transition: inline-size var(--fm-duration-normal) var(--fm-ease-out-soft);
+  }
+}
+
+/* Crisp tabular key-value readout row. */
+.fm-footer-kv-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--fm-space-2);
+  min-inline-size: 0;
+  min-block-size: 20px;
+}
+
+.fm-footer-kv-row__label {
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  overflow: hidden;
+  color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-footer-kv-row__value {
+  flex: 0 0 auto;
+  color: var(--fm-text-primary);
+  font-family: var(--fm-font-mono);
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-semibold);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Always-mounted live region for one-shot toolbar action feedback. */
+.fm-footer-live-region {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ============================================================================
+ * Logs Tab Shell & Filters (transparent over glass dock)
+ * ============================================================================ */
 
 .fm-footer__filters {
   display: flex;
   flex-shrink: 0;
   min-width: 0;
+  min-block-size: 32px;
   align-items: center;
   gap: var(--fm-space-1);
-  border-bottom: 1px solid var(--fm-border-default);
-  padding: var(--fm-space-1) var(--fm-space-3);
-  background: var(--fm-bg-panel);
+  border-bottom: 1px solid var(--fm-border-muted);
+  padding: var(--fm-space-1) var(--fm-space-2);
+  background: transparent;
   overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.fm-footer__filters::-webkit-scrollbar {
+  display: none;
 }
 
 .fm-footer__filter-label {
   flex: 0 0 auto;
-  color: var(--fm-text-secondary);
+  color: var(--fm-text-tertiary);
   font-size: var(--fm-font-size-help);
   margin-inline-end: var(--fm-space-1);
 }
 
 .fm-footer__filter {
+  display: inline-flex;
   flex: 0 0 auto;
-  height: var(--fm-control-height-compact);
+  align-items: center;
+  gap: var(--fm-space-1);
+  min-inline-size: 24px;
+  min-block-size: 24px;
   border: 1px solid transparent;
-  border-radius: var(--fm-radius-sm);
+  border-radius: var(--fm-radius-pill);
   background: transparent;
   color: var(--fm-text-secondary);
   cursor: pointer;
   font: inherit;
+  font-size: var(--fm-font-size-xs);
   padding-inline: var(--fm-space-2);
   white-space: nowrap;
 }
 
-.fm-footer__filter:hover {
-  border-color: var(--fm-border-default);
-  background: var(--fm-bg-hover);
-  color: var(--fm-text-primary);
+@media (hover: hover) {
+  .fm-footer__filter:hover {
+    border-color: var(--fm-border-default);
+    background: var(--fm-bg-hover);
+    color: var(--fm-text-primary);
+  }
 }
 
-.fm-footer__filter[data-active="true"] {
+.fm-footer__filter:is([aria-pressed="true"], [data-active="true"]) {
   border-color: var(--fm-accent);
   background: var(--fm-accent-soft);
   color: var(--fm-accent-text);
-  font-weight: var(--fm-font-weight-semibold);
+}
+
+.fm-footer__filter[data-tone="danger"]:is([aria-pressed="true"], [data-active="true"]) {
+  border-color: var(--fm-danger);
+  background: color-mix(in oklab, var(--fm-danger) 16%, transparent);
+  color: var(--fm-danger-text);
+}
+
+.fm-footer__filter[data-tone="warning"]:is([aria-pressed="true"], [data-active="true"]) {
+  border-color: var(--fm-warning);
+  background: color-mix(in oklab, var(--fm-warning) 16%, transparent);
+  color: var(--fm-warning-text);
 }
 
 .fm-footer__filter-sep {
-  width: 1px;
-  height: var(--fm-space-4);
-  margin-inline: var(--fm-space-2);
-  background: var(--fm-border-default);
+  inline-size: 1px;
+  block-size: var(--fm-space-4);
+  margin-inline: var(--fm-space-1);
+  border-inline-start: 1px solid var(--fm-border-default);
   flex-shrink: 0;
 }
 
-.fm-footer__filters > .fm-button { flex-shrink: 0; }
+.fm-footer__filters > .fm-button,
+.fm-footer__filters .fm-footer-toolbar__group > .fm-button {
+  flex-shrink: 0;
+  min-inline-size: 24px;
+  min-block-size: 24px;
+}
 
 .fm-footer__log-content {
+  container: footer-logs / size;
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
   overflow: auto;
-  background: var(--fm-bg-panel);
+  overscroll-behavior: contain;
+  background: transparent;
 }
 
 .fm-footer__log-content > .fm-footer-command-audit,
@@ -209,6 +913,49 @@
 .fm-footer__log-content > .fm-footer-log {
   flex: 1 0 100px;
   min-height: 100px;
+}
+
+.fm-footer__log-filter-empty {
+  margin: var(--fm-space-2);
+}
+
+/* Wide dock split: when CommandAuditTable is present, place it in a right-hand
+   pane beside TransportLogTable so both stay visible in compact dock height. */
+@container footer (width >= 1020px) {
+  .fm-footer__log-content:has(> .fm-footer-command-audit) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(280px, 32%);
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 0 var(--fm-space-2);
+    padding-inline: var(--fm-space-2);
+    overflow: hidden;
+  }
+
+  .fm-footer__log-content:has(> .fm-footer-command-audit) > .fm-footer-traffic {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .fm-footer__log-content:has(> .fm-footer-command-audit) > .fm-footer-log {
+    grid-column: 1;
+    grid-row: 2;
+    min-height: 0;
+  }
+
+  .fm-footer__log-content:has(> .fm-footer-command-audit) > .fm-footer__empty,
+  .fm-footer__log-content:has(> .fm-footer-command-audit) > .fm-footer__log-filter-empty {
+    grid-column: 1;
+    grid-row: 1 / -1;
+    align-self: start;
+  }
+
+  .fm-footer__log-content:has(> .fm-footer-command-audit) > .fm-footer-command-audit {
+    grid-column: 2;
+    grid-row: 1 / -1;
+    min-height: 0;
+    overflow: hidden;
+    border-inline-start: 1px solid var(--fm-border-muted);
+  }
 }
 
 .fm-footer .fm-footer__empty {
@@ -220,26 +967,149 @@
   overflow-wrap: anywhere;
 }
 
+/* ============================================================================
+ * Quick Chart Tab (compact glass-native card + action strip)
+ * ============================================================================ */
+
 .fm-footer__chart-panel {
+  container: footer-chart / size;
+  display: flex;
   flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--fm-space-1-5);
   min-width: 0;
   min-height: 0;
-  overflow: auto;
-  padding: var(--fm-space-3);
+  overflow: hidden;
+  padding: var(--fm-space-2);
+  background: transparent;
+}
+
+.fm-footer__chart-header {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fm-space-2);
+  min-inline-size: 0;
+  padding: var(--fm-space-1) var(--fm-space-2);
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-field);
+  background: var(--fm-section-bg);
+  color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-xs);
+}
+
+.fm-footer__chart-identity {
+  display: flex;
+  min-inline-size: 0;
+  flex: 1 1 200px;
+  align-items: center;
+  gap: var(--fm-space-2);
+}
+
+.fm-footer__chart-summary {
+  min-inline-size: 0;
+  overflow: hidden;
+  color: var(--fm-text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-footer__chart-actions {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--fm-space-1);
 }
 
 .fm-footer__chart-panel > .fm-quick-chart {
-  min-height: 200px;
-  border: 1px solid var(--fm-border-default);
-  border-radius: var(--fm-radius-md);
-  background: var(--fm-bg-panel);
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-inline-size: 0;
+  min-block-size: 120px;
+  overflow: hidden;
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-section);
+  background: var(--fm-section-bg);
   padding: var(--fm-space-2);
 }
 
 .fm-footer__chart-panel .fm-analysis-plots__state {
-  min-height: 120px;
+  min-height: 88px;
   font-size: var(--fm-font-size-sm);
   color: var(--fm-text-secondary);
+}
+
+.fm-footer__chart-panel .fm-quick-chart__empty {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 72px;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: var(--fm-space-2) var(--fm-space-4);
+  color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-control);
+  line-height: 1.4;
+  text-align: center;
+}
+
+@container footer-chart (height <= 175px) {
+  .fm-footer__chart-panel {
+    gap: var(--fm-space-1);
+    padding: var(--fm-space-1-5);
+  }
+
+  .fm-footer__chart-panel > .fm-quick-chart {
+    min-block-size: 72px;
+    padding: var(--fm-space-1-5);
+  }
+
+  .fm-footer__chart-panel .fm-quick-chart__empty {
+    min-height: 44px;
+    padding: var(--fm-space-1) var(--fm-space-3);
+  }
+}
+
+/* ============================================================================
+ * Responsive Dock & Accessibility Media Queries
+ * ============================================================================ */
+
+/* Narrow/medium dock (e.g. 960px viewport): drop verbose filter group prefixes
+   and tighten search/chip padding so Clear & Copy stay visible without clipping. */
+@container footer (width < 1080px) {
+  .fm-footer__filters {
+    gap: 2px;
+    padding-inline: var(--fm-space-1-5);
+  }
+
+  .fm-footer__filters .fm-footer-toolbar__group {
+    gap: 2px;
+  }
+
+  .fm-footer__filter-label {
+    display: none;
+  }
+
+  .fm-footer__filters .fm-footer-search__wrap {
+    flex: 1 1 100px;
+    min-inline-size: 92px;
+    max-inline-size: 150px;
+  }
+
+  .fm-footer__filter {
+    padding-inline: var(--fm-space-1-5);
+  }
+
+  .fm-footer__filter-sep {
+    margin-inline: 2px;
+  }
+
+  .fm-footer__filters .fm-footer-toolbar__spacer {
+    min-inline-size: 0;
+  }
 }
 
 @container footer (width < 760px) {
@@ -247,22 +1117,45 @@
   .fm-footer__tab { padding-inline: var(--fm-space-2); }
 }
 
-@media (forced-colors: active) {
-  .fm-footer__tab[data-state="active"],
-  .fm-footer__filter[data-active="true"] { border-color: Highlight; }
+@media (pointer: coarse) {
+  .fm-footer__tab,
+  .fm-footer__filter,
+  .fm-footer-chip,
+  .fm-footer-pill-toggle,
+  .fm-footer-search__clear,
+  .fm-footer__toggle {
+    min-inline-size: 36px;
+    min-block-size: 36px;
+  }
 }
 
-.fm-footer__chart-panel .fm-quick-chart__empty {
-  display: flex;
-  min-height: 120px;
-  align-items: center;
-  justify-content: center;
-  margin: 0;
-  padding: var(--fm-space-4);
-  color: var(--fm-text-secondary);
-  font-size: var(--fm-font-size-control);
-  line-height: 1.5;
-  text-align: center;
+@media (forced-colors: active) {
+  .fm-footer__tab:is([aria-selected="true"], [data-state="active"]) {
+    border-color: Highlight;
+  }
+
+  .fm-footer__tab:is([aria-selected="true"], [data-state="active"])::after {
+    border-block-end-color: Highlight;
+  }
+
+  .fm-footer__filter:is([aria-pressed="true"], [data-active="true"]),
+  .fm-footer-chip[aria-pressed="true"],
+  .fm-footer-pill-toggle:is([aria-expanded="true"], [aria-pressed="true"]) {
+    border-color: Highlight;
+    color: HighlightText;
+    background: Highlight;
+  }
+
+  .fm-footer-badge,
+  .fm-footer-card,
+  .fm-footer-empty-strip,
+  .fm-footer-meter {
+    border: 1px solid CanvasText;
+  }
+
+  .fm-footer-meter__fill {
+    background: Highlight;
+  }
 }
 
 /* Telemetry header slots: run status (portal) beside the Overview/Antenna switch.
@@ -291,29 +1184,27 @@
    the dock is open (folds it down to its tab strip) and up when folded. */
 .fm-footer__toggle {
   flex: none;
-  width: var(--fm-control-height-compact);
-  height: var(--fm-control-height-compact);
+  min-inline-size: var(--fm-control-height-compact);
+  min-block-size: var(--fm-control-height-compact);
   border-radius: var(--fm-radius-pill);
   color: var(--fm-text-muted);
 }
 
 @media (hover: hover) {
   .fm-footer__toggle:hover {
-    background: color-mix(in srgb, var(--fm-text-primary) 6%, transparent);
+    background: color-mix(in oklab, var(--fm-text-primary) 7%, transparent);
     color: var(--fm-text-primary);
   }
 }
 
-.fm-footer__toggle svg {
-  transition: rotate var(--fm-duration-panel) var(--fm-ease-out-soft);
+@media (prefers-reduced-motion: no-preference) {
+  .fm-footer__toggle svg {
+    transition: rotate var(--fm-duration-panel) var(--fm-ease-out-soft);
+  }
 }
 
 .fm-footer[data-expanded="false"] .fm-footer__toggle svg {
   rotate: 180deg;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .fm-footer__toggle svg { transition: none; }
 }
 
 /* Folded dock: only the header row remains; the open tab loses its raised
@@ -330,7 +1221,12 @@
   visibility: hidden;
 }
 
-.fm-footer[data-expanded="false"] .fm-footer__tab[data-state="active"] {
+.fm-footer[data-expanded="false"] .fm-footer__tab:is([aria-selected="true"], [data-state="active"]) {
   background: transparent;
+  border-color: transparent;
   box-shadow: none;
+}
+
+.fm-footer[data-expanded="false"] .fm-footer__tab:is([aria-selected="true"], [data-state="active"])::after {
+  display: none;
 }

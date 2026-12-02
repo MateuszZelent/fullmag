@@ -9,7 +9,9 @@ import {
   normalizeLiveChartRangeForXAxis,
   resolveLiveChartAxisAndRange,
   resolveLiveChartXAxisId,
+  tableHasEnergyColumns,
 } from "./liveChartsModel";
+import { detectActiveLiveStudyModules } from "./liveChartsStudyModules";
 
 describe("liveChartsModel", () => {
   it.each(["magnetization", "energy", "convergence", "custom"] as const)("describes the %s preset", (id) => {
@@ -164,5 +166,27 @@ describe("liveChartsModel", () => {
     expect(liveChartInitialRange({ mode: "fixed", fromSI: 300, toSI: 200 }))
       .toEqual({ fromValue: 200, toValue: 300 });
     expect(liveChartInitialRange({ mode: "follow" })).toBeNull();
+  });
+
+  it("detects unified energy columns in data/tables/default (LC-08) and dynamic study modules only when active", () => {
+    expect(tableHasEnergyColumns([{ column_id: "mx", unit: "1" }])).toBe(false);
+    expect(tableHasEnergyColumns([{ column_id: "e_ex", unit: "J" }, { column_id: "e_total", unit: "J" }])).toBe(true);
+
+    expect(detectActiveLiveStudyModules(null, null)).toEqual({ hysteresis: null, fmr: null });
+    expect(
+      detectActiveLiveStudyModules(
+        {
+          active_stage_index: 1,
+          stages: [
+            { index: 0, kind: "relax", label: "Relax", stage_id: "s0", status: "completed" },
+            { index: 1, kind: "hysteresis", label: "Hysteresis Sweep", stage_id: "s1", status: "running" },
+          ],
+        } as never,
+        null,
+      ),
+    ).toEqual({
+      fmr: null,
+      hysteresis: { label: "Hysteresis Sweep", stageId: "s1" },
+    });
   });
 });

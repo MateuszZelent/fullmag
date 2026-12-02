@@ -43,6 +43,7 @@ import {
 } from "../../../panels/study/ConnectedInspectorSpec";
 import { useKernelStudyAuthoring } from "../../../panels/study/useConnectedStudyAuthoring";
 import {
+  openStageResultInAnalyze,
   StageAutosaveRadixEditor,
   StageInitialStateRadixControl,
   StageLiveTelemetryPanel,
@@ -759,9 +760,10 @@ function RelaxStageInspectorPanelView({
                     )?.length,
                   )}
                   onPreviewResult={
-                    kernel?.savedResultsPlayback
-                      ? (result) =>
-                          kernel.savedResultsPlayback?.openStudyResult(result)
+                    kernel
+                      ? (result) => {
+                          void openStageResultInAnalyze(kernel, result);
+                        }
                       : undefined
                   }
                   sceneRevision={sceneRevision}

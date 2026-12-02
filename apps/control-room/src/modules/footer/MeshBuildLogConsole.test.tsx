@@ -2,7 +2,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { MeshBuildLogConsoleView } from "./MeshBuildLogConsole";
-import { filterMeshBuildLogRows, isLogScrolledToBottom, serializeMeshBuildLogRows, type MeshBuildLogConsoleFilters } from "./MeshBuildLogConsole.model";
+import {
+  countMeshBuildLogLevels,
+  filterMeshBuildLogRows,
+  isLogScrolledToBottom,
+  serializeMeshBuildLogRows,
+  type MeshBuildLogConsoleFilters,
+} from "./MeshBuildLogConsole.model";
 import type { MeshJobsLogRow } from "./meshJobsModel";
 
 const rows: MeshJobsLogRow[] = [
@@ -115,5 +121,57 @@ describe("MeshBuildLogConsole", () => {
 
     expect(html).toContain("2 visible");
     expect(html).toContain("started");
+  });
+
+  it("counts log levels, searches metadata fields, and uses theme-safe 4-column semantic table markup", () => {
+    expect(countMeshBuildLogLevels(rows)).toEqual({
+      all: 3,
+      debug: 0,
+      error: 1,
+      info: 1,
+      warn: 1,
+    });
+
+    expect(
+      filterMeshBuildLogRows(rows, {
+        level: "all",
+        query: "gmsh_meshing",
+        source: "all",
+      }),
+    ).toHaveLength(1);
+
+    const html = renderToStaticMarkup(
+      <MeshBuildLogConsoleView
+        copyStatus="idle"
+        filters={{ level: "all", query: "", source: "all" }}
+        autoScrollPaused={false}
+        levelCounts={countMeshBuildLogLevels(rows)}
+        rows={rows}
+        totalRows={rows.length}
+        onCopy={() => {}}
+        onFiltersChange={() => {}}
+      />,
+    );
+
+    expect(html).toContain('tabindex="0"');
+    expect(html).toContain('role="region"');
+    expect(html).toContain("<thead");
+    expect(html).toContain('aria-pressed="true"');
+    expect(html).toContain("Follow");
+    expect(html).not.toContain("fm-footer-diagnostics__");
+
+    const emptyFilteredHtml = renderToStaticMarkup(
+      <MeshBuildLogConsoleView
+        copyStatus="idle"
+        filters={{ level: "error", query: "nonexistent", source: "all" }}
+        autoScrollPaused={true}
+        rows={[]}
+        totalRows={3}
+        onCopy={() => {}}
+        onFiltersChange={() => {}}
+      />,
+    );
+    expect(emptyFilteredHtml).toContain("No mesh build log entries match the current filter.");
+    expect(emptyFilteredHtml).toContain("Reset filters");
   });
 });

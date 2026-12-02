@@ -4,7 +4,10 @@ import type { ReactNode } from "react";
 import type { Viewport3DInspectorContext } from "@/modules/viewport-3d/public";
 import { Tabs, TabsContent } from "@/shared/ui/Tabs";
 
+export type InspectorContextMode = Viewport3DInspectorContext | "analyze-tool";
+
 export function InspectorContexts({
+  analyzeToolPanel = null,
   children,
   context,
   dirtyFieldCount = 0,
@@ -13,11 +16,12 @@ export function InspectorContexts({
   view,
   viewActions,
 }: {
+  analyzeToolPanel?: ReactNode;
   children: ReactNode;
-  context: Viewport3DInspectorContext;
+  context: InspectorContextMode;
   dirtyFieldCount?: number;
   exportPanel?: ReactNode;
-  onContextChange: (context: Viewport3DInspectorContext) => void;
+  onContextChange: (context: InspectorContextMode) => void;
   view: ReactNode;
   viewActions?: ReactNode;
 }) {
@@ -25,10 +29,10 @@ export function InspectorContexts({
     <Tabs
       className="fm-inspector-contexts"
       value={context}
-      onValueChange={(value) => onContextChange(value as Viewport3DInspectorContext)}
+      onValueChange={(value) => onContextChange(value as InspectorContextMode)}
     >
-      {/* Selection, 3D View and Export are chosen on the right side rail (specs/frontend-v2/10 §1a). */}
-      {context === "view" || context === "export" ? (
+      {/* Selection, Live 3D tools, and Analyze module RightToolPanels are chosen on the right side rail. */}
+      {context === "view" || context === "export" || context === "analyze-tool" ? (
         <div className="fm-inspector-contexts__header">
           {dirtyFieldCount > 0 ? (
             <button
@@ -48,6 +52,7 @@ export function InspectorContexts({
           {viewActions}
         </div>
       ) : null}
+      {/* SelectionInspectorOutlet stays force-mounted via hidden + inert (zero unmount; preserves drafts, tab:*, scroll, focus). */}
       <TabsContent
         className="fm-inspector-contexts__content"
         forceMount
@@ -74,6 +79,15 @@ export function InspectorContexts({
         value="export"
       >
         {exportPanel}
+      </TabsContent>
+      <TabsContent
+        className="fm-inspector-contexts__content"
+        forceMount
+        hidden={context !== "analyze-tool"}
+        inert={context !== "analyze-tool" ? true : undefined}
+        value="analyze-tool"
+      >
+        {analyzeToolPanel}
       </TabsContent>
     </Tabs>
   );

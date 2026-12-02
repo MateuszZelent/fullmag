@@ -1,6 +1,5 @@
 "use client";
 
-import type { EChartsOption } from "echarts";
 import {
   Box,
   Download,
@@ -23,7 +22,6 @@ import {
   useFrequencyDomainResponseSweepResource,
 } from "@/kernel/resources/studyRuntimeResources";
 import type { Selection } from "@/kernel/selection/selectionTypes";
-import { ScientificEChart, type ResolvedChartThemePalette } from "@/shared/charts/ScientificEChart";
 import { buildFrequencyResponseChartModel } from "@/shared/domain/analysis/frequencyDomainChartModels";
 import { formatFrequencyHz } from "@/shared/domain/analysis/frequencyUnits";
 import { Button } from "@/shared/ui/Button";
@@ -39,7 +37,7 @@ import {
   copyCsvText,
   makeSimplePhysicsResultSpec,
   DEFAULT_SPECTRAL_RESULT_DRAFT,
-  ModeHarmonicPhaseControls,
+  OpenInAnalyzeSummaryCard,
   frequencyDomainRef,
   type ReadOnlySpectralResultDraft,
   buildRefProvenanceRows,
@@ -69,96 +67,6 @@ function ConnectedResonanceKittelFit(props: InspectorPanelProps) {
         (kittelRes.data?.payload as Record<string, unknown> | undefined) ?? null
       }
       resourceStatus={kittelRes.status}
-    />
-  );
-}
-
-function KittelDispersionFitChart({ payload }: { payload: Record<string, unknown> }) {
-  const samples = useMemo(
-    () =>
-      Array.isArray(payload.samples)
-        ? (payload.samples as Array<Record<string, unknown>>)
-        : Array.isArray(payload.points)
-          ? (payload.points as Array<Record<string, unknown>>)
-          : [],
-    [payload],
-  );
-
-  const buildOption = useMemo(
-    () => (palette: ResolvedChartThemePalette): EChartsOption => {
-      const measured = samples.flatMap((pt) => {
-        const bVal =
-          typeof pt.bias_field_t === "number"
-            ? pt.bias_field_t * 1e3
-            : typeof pt.bias_field_a_per_m === "number"
-              ? pt.bias_field_a_per_m * 4 * Math.PI * 1e-4
-              : null;
-        const fGhz =
-          typeof pt.frequency_hz === "number"
-            ? pt.frequency_hz * 1e-9
-            : typeof pt.resonance_frequency_hz === "number"
-              ? pt.resonance_frequency_hz * 1e-9
-              : null;
-        return bVal !== null && fGhz !== null ? [[bVal, fGhz]] : [];
-      });
-      const fitted = samples.flatMap((pt) => {
-        const bVal =
-          typeof pt.bias_field_t === "number"
-            ? pt.bias_field_t * 1e3
-            : typeof pt.bias_field_a_per_m === "number"
-              ? pt.bias_field_a_per_m * 4 * Math.PI * 1e-4
-              : null;
-        const fFitGhz =
-          typeof pt.fitted_frequency_hz === "number"
-            ? pt.fitted_frequency_hz * 1e-9
-            : null;
-        return bVal !== null && fFitGhz !== null ? [[bVal, fFitGhz]] : [];
-      });
-      return {
-        grid: { left: 48, right: 14, top: 18, bottom: 32 },
-        xAxis: {
-          type: "value",
-          name: "mu0 H (mT)",
-          nameLocation: "middle",
-          nameGap: 22,
-          splitLine: { lineStyle: { color: palette.borderSubtle } },
-        },
-        yAxis: {
-          type: "value",
-          name: "f_res (GHz)",
-          splitLine: { lineStyle: { color: palette.borderSubtle } },
-        },
-        series: [
-          {
-            type: "scatter",
-            name: "Solved f_res",
-            symbolSize: 7,
-            itemStyle: { color: palette.series[0] },
-            data: measured,
-          },
-          ...(fitted.length > 0
-            ? [
-                {
-                  type: "line" as const,
-                  name: "Kittel fit",
-                  showSymbol: false,
-                  lineStyle: { color: palette.series[1] },
-                  data: fitted,
-                },
-              ]
-            : []),
-        ],
-      };
-    },
-    [samples],
-  );
-
-  if (samples.length === 0) return null;
-  return (
-    <ScientificEChart
-      ariaLabel="Kittel resonance frequency vs bias field f_res(H)"
-      height={190}
-      optionBuilder={buildOption}
     />
   );
 }
@@ -282,30 +190,39 @@ function ResonanceKittelFitView({
                 ? `${artifactMeta.run_id ?? "—"} / ${artifactMeta.stage_id ?? "—"} / ${artifactMeta.revision ?? "—"}`
                 : "—",
           },
-          ...(payload
-            ? [
-                {
-                  type: "custom" as const,
-                  wide: true,
-                  render: () => (
-                    <div className="grid gap-2">
-                      <KittelDispersionFitChart payload={payload} />
-                      <div>
-                        <Button
-                          size="sm"
-                          type="button"
-                          variant="secondary"
-                          onClick={exportKittelCsv}
-                        >
-                          <Download aria-hidden="true" size={13} />
-                          <span>Export Kittel Fit JSON</span>
-                        </Button>
-                      </div>
-                    </div>
-                  ),
-                },
-              ]
-            : []),
+          {
+            type: "custom" as const,
+            wide: true,
+            render: () => (
+              <div className="grid gap-2">
+                <OpenInAnalyzeSummaryCard
+                  description="Interactive Kittel f_res(H) fit, analytic overlay, and Gilbert damping curves live in Analyze Studio."
+                  facts={[
+                    { label: "μ₀ M_eff", value: meffT ?? "—" },
+                    { label: "γ / 2π", value: gammaGhzPerT ?? "—" },
+                    { label: "μ₀ H_k", value: anisotropyFieldMt ?? "—" },
+                    { label: "α_eff", value: alphaGilbert ?? "—" },
+                  ]}
+                  moduleId="analysis.resonance"
+                  moduleLabel="FMR & Resonance"
+                  selection={selection}
+                />
+                {payload ? (
+                  <div>
+                    <Button
+                      size="sm"
+                      type="button"
+                      variant="secondary"
+                      onClick={exportKittelCsv}
+                    >
+                      <Download aria-hidden="true" size={13} />
+                      <span>Export Kittel Fit JSON</span>
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ),
+          },
         ],
       }),
     [
@@ -320,8 +237,7 @@ function ResonanceKittelFitView({
       meffT,
       payload,
       resourceStatus,
-      selection.label,
-      selection.nodeId,
+      selection,
     ],
   );
   return (
@@ -352,13 +268,25 @@ export function ResonanceResponseFieldsResultInspector({ selection }: InspectorP
           kernel.analysisFieldOverlay?.update({ visualizationPhaseRad: 0 });
         },
         facts: [{ id: "encoding", label: "Field type", value: "Complex 3D vector" }],
-        sectionTitle: "Harmonic Field Snapshots & 3D Activation",
+        sectionTitle: "Harmonic Field Snapshots & Analyze Spatial Viewer",
         rows: [
           {
             type: "custom",
-            label: "Phase animation",
+            label: "Analyze Spatial Viewer",
             wide: true,
-            render: () => <ModeHarmonicPhaseControls />,
+            render: () => (
+              <OpenInAnalyzeSummaryCard
+                description="Inspect harmonic response fields, phase rotation, and nodal lines in Analyze Studio."
+                facts={[
+                  { label: "Field type", value: "Complex 3D vector" },
+                  { label: "Viewer", value: "Analyze 2D / Analyze 3D" },
+                ]}
+                moduleId="analysis.resonance"
+                moduleLabel="FMR & Resonance"
+                selection={selection}
+                splitMode="split-3d"
+              />
+            ),
           },
           ...(kernel
             ? [
@@ -451,7 +379,6 @@ function DrivenResponseFieldInspectorView({
   idPrefix,
   isLegacyDsfPoint,
   kindLabel,
-  onPhaseChangeDeg,
   resolvedFieldId,
   selection,
 }: {
@@ -636,10 +563,35 @@ function DrivenResponseFieldInspectorView({
                 rows: [
                   {
                     type: "custom" as const,
-                    label: "Harmonic phase",
+                    label: "Analyze Spatial Viewer",
                     wide: true,
                     render: () => (
-                      <ModeHarmonicPhaseControls onPhaseChangeDeg={onPhaseChangeDeg} />
+                      <OpenInAnalyzeSummaryCard
+                        description="Harmonic phase playback and spatial response slicing are controlled canonically inside Analyze Studio."
+                        facts={[
+                          {
+                            label: "Frequency",
+                            value:
+                              typeof ref?.frequencyHz === "number"
+                                ? formatFrequencyHz(ref.frequencyHz)
+                                : "Published",
+                          },
+                          {
+                            label: "Field",
+                            value: fieldId ?? "Ready",
+                          },
+                        ]}
+                        focus={{
+                          frequencyHz:
+                            typeof ref?.frequencyHz === "number"
+                              ? ref.frequencyHz
+                              : undefined,
+                        }}
+                        moduleId="analysis.resonance"
+                        moduleLabel="FMR & Resonance"
+                        selection={selection}
+                        splitMode="split-3d"
+                      />
                     ),
                   },
                   ...(kernel
@@ -690,7 +642,6 @@ function DrivenResponseFieldInspectorView({
       isLegacyDsfPoint,
       kernel,
       kindLabel,
-      onPhaseChangeDeg,
       pinVisualization,
       ref,
       selection,

@@ -6,6 +6,7 @@ import type { DiscoveredInstance } from "../api/apiTypes";
 import { notifyTabRouteAddressChanged } from "./tabRouteAddressStore";
 import { useInstanceDiscovery } from "../resources/instanceDiscoveryResources";
 import { useSessionCollection } from "../resources/useSessionCollection";
+import { analyzeSessionTabs, useAnalyzeSessionTabs } from "./analyzeSessionTabs";
 import { homeView, useHomeViewOpen } from "./homeView";
 import { instanceTabLabel } from "./instanceTabModel";
 import { sessionPreviewSelection, useSessionPreviewSelection } from "./sessionPreviewSelection";
@@ -28,7 +29,7 @@ function locationRoute(): TabRoute {
   return parseTabRoute(window.location.pathname, window.location.search);
 }
 
-function applyTabRouteAction(action: TabRouteAction, hasSession: boolean): void {
+function applyTabRouteAction(action: TabRouteAction, hasWorkspace: boolean): void {
   if (action.kind === "preview") {
     sessionPreviewSelection.select(action.id);
     return;
@@ -37,10 +38,14 @@ function applyTabRouteAction(action: TabRouteAction, hasSession: boolean): void 
   switch (action.kind) {
     case "home":
       instanceTabs.activate(null);
-      // Without a session Home is the whole page, not a view over a workspace.
-      if (hasSession) homeView.open();
+      // Without an open session or Analyze tab, Home is the whole page.
+      if (hasWorkspace) homeView.open();
+      return;
+    case "analyze":
+      analyzeSessionTabs.activate(action.id);
       return;
     case "session":
+      analyzeSessionTabs.deactivate();
       instanceTabs.activate(null);
       homeView.close();
       return;
@@ -61,6 +66,7 @@ function applyTabRouteAction(action: TabRouteAction, hasSession: boolean): void 
 export function TabRouteSync() {
   const sessions = useSessionCollection();
   const tabs = useInstanceTabs();
+  const analyzeTabs = useAnalyzeSessionTabs();
   const previewId = useSessionPreviewSelection();
   const homeOpen = useHomeViewOpen();
   const discovery = useInstanceDiscovery();
@@ -89,19 +95,29 @@ export function TabRouteSync() {
     let correction = false;
     if (requested !== null && handled.current !== requested) {
       const previewIds = new Set(collection.sessions.filter((entry) => entry.status === "preview").map((entry) => entry.session_id));
-      const action = resolveTabRoute(requested, { currentSessionName, instances, previewIds });
+      const analyzeTabIds = new Set(analyzeSessionTabs.getSnapshot().tabs.map((tab) => tab.id));
+      const action = resolveTabRoute(requested, {
+        analyzeTabIds,
+        currentSessionName,
+        instances,
+        previewIds,
+      });
       if (action === "wait") return;
       handled.current = requested;
-      applyTabRouteAction(action, currentSessionName !== null);
+      const hasWorkspace =
+        currentSessionName !== null || analyzeSessionTabs.getSnapshot().activeTabId !== null;
+      applyTabRouteAction(action, hasWorkspace);
       correction = true;
     }
 
     // Read the stores, which the request above may just have changed.
     const { activePort, openPorts } = instanceTabs.getSnapshot();
+    const { activeTabId: activeAnalyzeTabId } = analyzeSessionTabs.getSnapshot();
     const byPort = instances ? new Map(instances.map((instance) => [instance.port, instance])) : null;
     const route = activeTabRoute({
       homeOpen: homeView.isOpen(),
       activePort,
+      activeAnalyzeTabId,
       currentSessionName,
       instances: byPort,
       previewId: sessionPreviewSelection.getSnapshot(),
@@ -111,13 +127,16 @@ export function TabRouteSync() {
         ? "Home"
         : activePort !== null
           ? instanceTabLabel(byPort?.get(activePort))
-          : route.kind === "preview"
-            ? collection.sessions.find((entry) => entry.session_id === route.id)?.name || "Model preview"
-            : currentSessionName || "Untitled simulation"
+          : route.kind === "analyze"
+            ? analyzeSessionTabs.getTab(route.id)?.title || "Analyze Studio"
+            : route.kind === "preview"
+              ? collection.sessions.find((entry) => entry.session_id === route.id)?.name || "Model preview"
+              : currentSessionName || "Untitled simulation"
     } | ${APP_TITLE}`;
 
     const shown = locationRoute();
     const closedPreview = sessionPreviewSelection.takeClosed();
+    const closedAnalyzeTab = analyzeSessionTabs.takeClosed();
     // Until discovery names an instance's session, keep the address that
     // already points at its tab.
     if (route.kind === "instance" && byPort === null && tabRouteKey(shown) === tabRouteKey(route)) {
@@ -125,13 +144,24 @@ export function TabRouteSync() {
     }
     const href = tabRouteHref(route, window.location.search);
     if (href === `${window.location.pathname}${window.location.search}`) return;
-    if (!correction && tabRouteChangePushes(shown, route, openPorts, closedPreview)) {
+    if (!correction && tabRouteChangePushes(shown, route, openPorts, closedPreview, closedAnalyzeTab)) {
       window.history.pushState(null, "", href);
     } else {
       window.history.replaceState(null, "", href);
     }
     notifyTabRouteAddressChanged();
-  }, [collection, currentSessionName, homeOpen, instances, previewId, requested, tabs.activePort, tabs.openPorts]);
+  }, [
+    analyzeTabs.activeTabId,
+    analyzeTabs.tabs,
+    collection,
+    currentSessionName,
+    homeOpen,
+    instances,
+    previewId,
+    requested,
+    tabs.activePort,
+    tabs.openPorts,
+  ]);
 
   return null;
 }

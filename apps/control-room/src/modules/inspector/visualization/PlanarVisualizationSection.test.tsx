@@ -4,6 +4,8 @@ import { renderToString, renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
+  DomainMetaResource,
+  FdmMultilayerLayoutResource,
   PlanarCropState,
   PlanarFieldMetaResource,
   QuantityCatalogResource,
@@ -13,6 +15,7 @@ import type {
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import { fieldMapSurfaceStore } from "@/kernel/visualization/fieldMapSurfaceStore";
 import { resolvePlanarSectionGeometryFromMeta } from "@/kernel/visualization/planarSectionModel";
+import { fieldMapDisplayStore } from "@/modules/field-map/public";
 import {
   findElements,
   installSimulationPreparationTestDom,
@@ -27,9 +30,52 @@ import { PlanarVisualizationSection } from "./PlanarVisualizationSection";
 
 type Planar = NonNullable<VisualizationStateResource["planar"]>;
 
+vi.mock("@/shared/ui/Slider", () => ({
+  Slider: ({
+    "aria-label": ariaLabel,
+    disabled,
+    max = 100,
+    min = 0,
+    step = 1,
+    value,
+    onValueChange,
+  }: {
+    "aria-label"?: string;
+    disabled?: boolean;
+    max?: number;
+    min?: number;
+    step?: number;
+    value?: number[];
+    onValueChange?: (next: number[]) => void;
+  }) => (
+    <input
+      aria-label={ariaLabel}
+      disabled={disabled}
+      max={max}
+      min={min}
+      role="slider"
+      step={step}
+      type="range"
+      value={String(value?.[0] ?? min)}
+      onChange={(event) => {
+        const next = Number(event.currentTarget.value);
+        if (Number.isFinite(next)) onValueChange?.([next]);
+      }}
+      onInput={(event) => {
+        const next = Number(event.currentTarget.value);
+        if (Number.isFinite(next)) onValueChange?.([next]);
+      }}
+    />
+  ),
+}));
+
 const mocks = vi.hoisted(() => ({
   components: 3,
   discretization: "fem",
+  domain: null as DomainMetaResource | null,
+  fdmMultilayer: null as FdmMultilayerLayoutResource | null,
+  includeScalarQuantity: false,
+  meshQualityEnabled: false,
   section: null as unknown,
   scene: null as SceneResource | null,
   metaUnavailable: false,
@@ -44,7 +90,7 @@ const mocks = vi.hoisted(() => ({
   targets: {
     airbox: { scope: "airbox", scope_id: "airbox", label: "Airbox" },
     objects: [{ scope: "object", scope_id: "free-layer", label: "film" }] as { scope: string; scope_id: string; label?: string }[],
-    parts: [{ scope: "part", scope_id: "tetrahedra" }],
+    parts: [{ scope: "part", scope_id: "tetrahedra", label: "Tetrahedra" }] as { scope: string; scope_id: string; label?: string }[],
   },
   planar: null as unknown as Record<string, unknown>,
 }));
@@ -117,6 +163,16 @@ vi.mock("@/kernel/KernelContext", async (importOriginal) => ({
 }));
 
 vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
+  useDomainMetaResource: () => ({
+    data: mocks.domain,
+    error: null,
+    status: mocks.domain ? "ready" : "idle",
+  }),
+  useFdmMultilayerLayoutResource: () => ({
+    data: mocks.fdmMultilayer,
+    error: null,
+    status: mocks.fdmMultilayer ? "ready" : "idle",
+  }),
   useSceneResource: () => ({
     data: mocks.scene,
     error: null,
@@ -168,21 +224,39 @@ vi.mock("@/kernel/resources/studyRuntimeResources", () => ({
   useQuantityCatalogResource: () => ({
     data: {
       schema_version: "1.0",
-      quantities: ["m", "h_eff", "H_demag"].map((id) => ({
-        id, label: id, description: "", domain: "magnetic_only",
-        shape: mocks.components === 1 ? "spatial_scalar" : "vector_field",
-        unit: id === "m" ? "1" : "A/m", n_comp: mocks.components, location: "node",
-        normalization_hint: "none", interactive_preview: true,
-        supports_preview_2d: true, supports_preview_3d: true,
-        supports_history: false, supports_export: true, capability_state: "supported",
-        solver_capability: "supported", requestable: true, renderable: true,
-        materializable: true, materialization_state: "complete", publication_state: "interactive",
-        resolved_capability: {
-          quantity_id: id, provider: "available",
-          request: "field_vector", materialization: "materialized", render: "renderable",
-          publication: "interactive", scope: "object", lane: "test", precision: "double", carriers: [],
-        },
-      })),
+      quantities: [
+        ...["m", "h_eff", "H_demag"].map((id) => ({
+          id, label: id, description: "", domain: "magnetic_only" as const,
+          shape: (mocks.components === 1 ? "spatial_scalar" : "vector_field") as "spatial_scalar" | "vector_field",
+          unit: id === "m" ? "1" : "A/m", n_comp: mocks.components, location: "node" as const,
+          normalization_hint: "none" as const, interactive_preview: true,
+          supports_preview_2d: true, supports_preview_3d: true,
+          supports_history: false, supports_export: true, capability_state: "supported" as const,
+          solver_capability: "supported" as const, requestable: true, renderable: true,
+          materializable: true, materialization_state: "complete" as const, publication_state: "interactive" as const,
+          resolved_capability: {
+            quantity_id: id, provider: "available" as const,
+            request: "field_vector" as const, materialization: "materialized" as const, render: "renderable" as const,
+            publication: "interactive" as const, scope: "object", lane: "test", precision: "double", carriers: [],
+          },
+        })),
+        ...(mocks.includeScalarQuantity
+          ? [{
+              id: "e_ex", label: "Exchange energy density", description: "", domain: "magnetic_only" as const,
+              shape: "spatial_scalar" as const, unit: "J/m³", n_comp: 1, location: "node" as const,
+              normalization_hint: "none" as const, interactive_preview: true,
+              supports_preview_2d: true, supports_preview_3d: true,
+              supports_history: false, supports_export: true, capability_state: "supported" as const,
+              solver_capability: "supported" as const, requestable: true, renderable: true,
+              materializable: true, materialization_state: "complete" as const, publication_state: "interactive" as const,
+              resolved_capability: {
+                quantity_id: "e_ex", provider: "available" as const,
+                request: "field_vector" as const, materialization: "materialized" as const, render: "renderable" as const,
+                publication: "interactive" as const, scope: "object", lane: "test", precision: "double", carriers: [],
+              },
+            }]
+          : []),
+      ],
     } satisfies QuantityCatalogResource,
     error: null,
     status: "ready",
@@ -194,6 +268,9 @@ vi.mock("@/kernel/resources/studyRuntimeResources", () => ({
             { available: true, components: mocks.components, label: "Magnetization", quantity_id: "m", unit: "1" },
             { available: true, components: mocks.components, label: "Effective field", quantity_id: "h_eff", unit: "A/m" },
             { available: true, components: mocks.components, label: "Demagnetizing field", quantity_id: "H_demag", unit: "A/m" },
+            ...(mocks.includeScalarQuantity
+              ? [{ available: true, components: 1, label: "Exchange energy density", quantity_id: "e_ex", unit: "J/m³" }]
+              : []),
           ]
         : [
             { available: false, components: 3, label: "Magnetization", quantity_id: "m", unit: "1" },
@@ -204,7 +281,23 @@ vi.mock("@/kernel/resources/studyRuntimeResources", () => ({
 
 vi.mock("@/kernel/resources/useSessionStatus", () => ({
   useSessionStatusSelector: (selector: (status: unknown) => unknown) =>
-    selector({ data: { domain: { discretization: mocks.discretization } } }),
+    selector({
+      data: {
+        domain: { discretization: mocks.discretization },
+        capabilities: mocks.meshQualityEnabled
+          ? {
+              explicit_topology: true,
+              active_lane: {
+                source: { kind: "planner" },
+                resolved: { discretization: mocks.discretization },
+                operations: {
+                  shared_mesh_build: { state: "supported", reason_code: null, reason: "", requires: [] },
+                },
+              },
+            }
+          : undefined,
+      },
+    }),
 }));
 
 vi.mock("@/kernel/visualization/useVisualizationStateResource", () => ({
@@ -295,9 +388,15 @@ function lastOverlayWrite(): { layers: PlanarFieldLayer[]; touched: string } {
 describe("PlanarVisualizationSection", () => {
   beforeEach(() => {
     fieldMapSurfaceStore.reset();
+    fieldMapDisplayStore.reset();
     mocks.planar = basePlanar() as unknown as Record<string, unknown>;
     mocks.optimisticPlanar = null;
     mocks.components = 3;
+    mocks.discretization = "fem";
+    mocks.domain = null;
+    mocks.fdmMultilayer = null;
+    mocks.includeScalarQuantity = false;
+    mocks.meshQualityEnabled = false;
     mocks.section = null;
     mocks.scene = null;
     mocks.metaUnavailable = false;
@@ -490,7 +589,7 @@ describe("PlanarVisualizationSection", () => {
       await act(async () => change(position, "900"));
       await act(async () => commit(position));
       expect(mocks.queuePatch.mock.calls.at(-1)![0].planar.default_slice.position_fraction).toBe(1);
-      for (const label of ["Source", "Plane", "Mode"]) expect(findControl(view.container, label)).toBeTruthy();
+      for (const label of ["Source", "Section plane", "Mode"]) expect(findControl(view.container, label)).toBeTruthy();
     } finally {
       await view.unmount();
     }
@@ -677,6 +776,76 @@ describe("PlanarVisualizationSection", () => {
       // Crop placeholders reflect authored bounds
       expect(findControl(view.container, "x min").getAttribute("placeholder")).toBe("-50");
       expect(findControl(view.container, "y max").getAttribute("placeholder")).toBe("40");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("unblocks 1-component scalar quantities and disables vector component controls (2D-08)", async () => {
+    mocks.includeScalarQuantity = true;
+    planar().field_overlays = [filmLayer()];
+    const view = await mount(objectSelection);
+    try {
+      const quantitySelect = findControl(view.container, "Quantity");
+      expect(quantitySelect.textContent).toContain("Exchange energy density (J/m³)");
+      await act(async () => change(quantitySelect, "e_ex"));
+      const write = lastOverlayWrite();
+      expect(write.layers[0]).toMatchObject({
+        quantity_id: "e_ex",
+        component: "magnitude",
+        colormap: "viridis",
+        vectors_visible: false,
+        streamlines_visible: false,
+      });
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("populates FDM native resolution presets from domain.grid and feeds FDM multilayer scopes (2D-07, 2D-08)", async () => {
+    mocks.discretization = "fdm";
+    mocks.domain = {
+      bounds: { min: [0, 0, 0], max: [512e-9, 256e-9, 10e-9] },
+      discretization: "fdm",
+      grid: { shape: [256, 128, 4], spacing: [2e-9, 2e-9, 2.5e-9] },
+    } as unknown as DomainMetaResource;
+    mocks.section = {
+      cut_element_count: null, layer_count: 4, layer_index: 1, layer_spacing_m: 2.5e-9,
+      layer_stops_m: [], navigation_step_kind: "fdm_cell", navigation_step_m: 2.5e-9,
+      normal_axis: "z", normal_max_m: 10e-9, normal_min_m: 0, plane: "xy",
+      requested_coordinate_m: 5e-9, requested_fraction: 0.5, resolved_coordinate_m: 3.75e-9,
+      stops_kind: "fdm_cell_layers",
+    } as NonNullable<PlanarFieldMetaResource["section"]>;
+    mocks.fdmMultilayer = {
+      available: true,
+      layers: [{ layer_id: "bottom", magnet_name: "Bottom film" }],
+    } as unknown as FdmMultilayerLayoutResource;
+
+    const view = await mount(sceneSelection);
+    try {
+      expect(findControl(view.container, "Native grid preset")).toBeTruthy();
+      expect(findControl(view.container, "Grid resolution").textContent).toContain("Native grid (256 × 128)");
+      await act(async () => clickButton(view.container, "Add field"));
+      const menuItems = findElements(view.container, (el) => el.getAttribute("role") === "menuitem").map((el) => el.textContent);
+      expect(menuItems).toContain("Bottom film");
+      expect(menuItems).not.toContain("Tetrahedra");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("discloses FEM shading, FMCS v4 boundary modes, mesh-part scope, and mesh quality view (2D-07, 2D-08)", async () => {
+    mocks.discretization = "fem";
+    mocks.meshQualityEnabled = true;
+    const view = await mount(sceneSelection);
+    try {
+      expect(findControl(view.container, "FEM field shading")).toBeTruthy();
+      expect(findControl(view.container, "FMCS v4 boundaries")).toBeTruthy();
+      await act(async () => clickButton(view.container, "Mesh quality view"));
+      expect(mocks.execute).toHaveBeenCalledWith("mesh.open-quality", expect.anything());
+      await act(async () => clickButton(view.container, "Add field"));
+      const menuItems = findElements(view.container, (el) => el.getAttribute("role") === "menuitem").map((el) => el.textContent);
+      expect(menuItems).toContain("Tetrahedra");
     } finally {
       await view.unmount();
     }

@@ -1,9 +1,11 @@
 import type { PlanarFieldOverlayState, VisualizationStateResource } from "@/kernel/api/apiTypes";
 import {
+  FDM_NATIVE_LAYER_TARGET_PREFIX,
   visualizationStateScopeIdForTarget,
   visualizationTargetKey,
   type VisualizationTargetRef,
 } from "@/kernel/visualization/ObjectVisualizationController";
+import type { PlanarScopeKind } from "@/kernel/visualization/planarCapabilities";
 import { DIRECTION_COLORMAP } from "@/shared/visualization/directionColor";
 
 type Planar = NonNullable<VisualizationStateResource["planar"]>;
@@ -54,10 +56,67 @@ function isAirboxTarget(target: VisualizationTargetRef): boolean {
   return target.kind === "airbox" || visualizationTargetKey(target) === "airbox";
 }
 
-/** True for targets that can own a 2D field layer: All objects, Airbox, objects and mesh parts. */
+function decodeScopeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+function parseRegionTargetId(targetId: string): { objectId: string; regionId: string } | null {
+  const match = /^region:([^:]+):(.+)$/.exec(targetId);
+  if (!match?.[1] || !match[2]) return null;
+  return {
+    objectId: decodeScopeSegment(match[1]),
+    regionId: decodeScopeSegment(match[2]),
+  };
+}
+
+function parseFdmNativeLayerId(targetId: string): string | null {
+  if (targetId.startsWith(FDM_NATIVE_LAYER_TARGET_PREFIX)) {
+    const raw = targetId.slice(FDM_NATIVE_LAYER_TARGET_PREFIX.length);
+    return raw ? decodeScopeSegment(raw) : null;
+  }
+  if (targetId.startsWith("layer:")) {
+    const raw = targetId.slice("layer:".length);
+    return raw ? decodeScopeSegment(raw) : null;
+  }
+  return targetId || null;
+}
+
+/** True when a quantity option has no vector components (1-component scalar field). */
+export function isScalarQuantityOption(
+  option: PlanarFieldQuantityOption | null | undefined,
+): boolean {
+  if (!option) return false;
+  return !option.vector;
+}
+
+/** Canonical planar scope kind for a field layer target. */
+export function scopeKindForTarget(target: PlanarFieldLayerTarget): PlanarScopeKind {
+  if (target === "all") return "monitor_target";
+  if (isAirboxTarget(target)) return "airbox";
+  if (target.kind === "object") return "object";
+  if (target.kind === "part") return "mesh_part";
+  if (target.kind === "region") return "region";
+  if (target.kind === "fdm-native-layer") return "layer";
+  return "monitor_target";
+}
+
+/** True for targets that can own a 2D field layer: All objects, Airbox, objects, regions, mesh parts and FDM layers. */
 export function fieldLayerTargetSupported(target: PlanarFieldLayerTarget | null | undefined): boolean {
   if (!target) return false;
-  return target === "all" || isAirboxTarget(target) || target.kind === "object" || target.kind === "part";
+  if (target === "all" || isAirboxTarget(target) || target.kind === "object" || target.kind === "part") {
+    return true;
+  }
+  if (target.kind === "region") {
+    return parseRegionTargetId(target.id) !== null;
+  }
+  if (target.kind === "fdm-native-layer") {
+    return parseFdmNativeLayerId(target.id) !== null;
+  }
+  return false;
 }
 
 export function layerIdForTarget(target: PlanarFieldLayerTarget): string {
@@ -65,6 +124,14 @@ export function layerIdForTarget(target: PlanarFieldLayerTarget): string {
   if (isAirboxTarget(target)) return "airbox";
   if (target.kind === "object") return `object:${visualizationStateScopeIdForTarget(target)}`;
   if (target.kind === "part") return `part:${visualizationStateScopeIdForTarget(target)}`;
+  if (target.kind === "region") {
+    const parsed = parseRegionTargetId(target.id);
+    return parsed ? `region:${parsed.objectId}:${encodeURIComponent(parsed.regionId)}` : target.id;
+  }
+  if (target.kind === "fdm-native-layer") {
+    const layerId = parseFdmNativeLayerId(target.id);
+    return layerId ? `layer:${layerId}` : visualizationTargetKey(target);
+  }
   return visualizationTargetKey(target);
 }
 
@@ -73,6 +140,16 @@ function viewScopeForTarget(target: PlanarFieldLayerTarget): PlanarFieldLayer["v
   if (isAirboxTarget(target)) return { kind: "airbox" };
   if (target.kind === "object") return { kind: "object", scope_id: visualizationStateScopeIdForTarget(target) };
   if (target.kind === "part") return { kind: "mesh_part", scope_id: visualizationStateScopeIdForTarget(target) };
+  if (target.kind === "region") {
+    const parsed = parseRegionTargetId(target.id);
+    if (!parsed) throw new Error(`Invalid region target id for 2D field layer: ${target.id}`);
+    return { kind: "region", scope_id: parsed.objectId, region_id: parsed.regionId };
+  }
+  if (target.kind === "fdm-native-layer") {
+    const layerId = parseFdmNativeLayerId(target.id);
+    if (!layerId) throw new Error(`Invalid FDM layer target id for 2D field layer: ${target.id}`);
+    return { kind: "layer", scope_id: layerId };
+  }
   throw new Error(`2D field layers do not support ${target.kind} targets`);
 }
 

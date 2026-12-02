@@ -46,7 +46,7 @@ describe("chart export", () => {
       decimation: "minmax_lttb",
       descriptorId: "energy@7",
       device: null,
-      displayUnits: { x: "ns", "y:e,total": "pJ" },
+      displayUnits: { x: "ns", "y:e,total": "aJ" },
       exportedAt: "2026-07-26T00:00:00.000Z",
       precision: null,
       provenance: null,

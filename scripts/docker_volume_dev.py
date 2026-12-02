@@ -23,8 +23,8 @@ from docker_build_control import (BuildControl, BuildControlError, DockerObserva
                                   compose_capture, build_volume_toolchain, build_volume_runtime_images, bounded_capture,
                                   DEV_CUDA_TARGET_ENV, mirror_console, receipt_dev_cuda_target)
 from docker_dev_host import (
-    docker_argv, local_volume, require_host, validate_compose_binds, validate_host_path,
-    validate_linux_mounts,
+    docker_argv, local_volume, require_host, validate_compose_binds,
+    validate_daemon_bind_aliases, validate_host_path, validate_linux_mounts,
 )
 import docker_preclaim_cancelled_restart as preclaim_restart
 import docker_saved_authoring_history as retained_history
@@ -1184,6 +1184,17 @@ def _empty_stopped_namespace_ledger_generation(control):
                 or not isinstance(retirement.get("ledger_volume"), str)):
             raise BuildControlError("Cold quarantine namespace has an invalid fresh-ledger binding")
         return token
+    if retirement.get("schema") == "fullmag.docker-failed-diagnostic-quarantine.v1":
+        token = retirement.get("recovery_id")
+        if (retirement.get("state") != "failed-diagnostic-quarantined-not-drained"
+                or retirement.get("scope") != "stopped-failed-diagnostic-empty-store"
+                or retirement.get("native_owner_drained") is not False
+                or retirement.get("allow_old_request_replay") is not False
+                or not isinstance(token, str) or re.fullmatch(r"[0-9a-f]{32}", token) is None
+                or control.namespace != "namespaces/" + token
+                or not isinstance(retirement.get("ledger_volume"), str)):
+            raise BuildControlError("Failed-diagnostic quarantine namespace has an invalid fresh-ledger binding")
+        return token
     if retirement.get("schema") != "fullmag.docker-control-namespace-empty-quarantine.v1":
         return None
     token = retirement.get("recovery_id")
@@ -1209,7 +1220,10 @@ def _validate_empty_quarantine_ledger_volume(control, empty_generation, volume):
         return
     retirement = control.namespace_registry.get("retirement", {})
     if volume == retirement.get("ledger_volume"):
-        if (retirement.get("schema") == "fullmag.docker-failed-bootstrap-quarantine.v1"
+        if (retirement.get("schema") in {
+                    "fullmag.docker-failed-bootstrap-quarantine.v1",
+                    "fullmag.docker-failed-diagnostic-quarantine.v1",
+                }
                 and volume == control.volume):
             old_subpath = retirement.get("ledger_subpath")
             new_subpath = control.namespace + "/private/ledger"
@@ -3057,9 +3071,13 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
                 if (actual.get("Config", {}).get("Labels", {}).get("com.docker.compose.project") != control.project
                         or actual.get("Config", {}).get("Labels", {}).get("com.docker.compose.service") != service):
                     raise BuildControlError("Cannot pin binds of a foreign service")
-                document["services"][service]["x-fullmag-daemon-binds"] = {
+                daemon_binds = {
                     mount["Destination"]: mount["Source"] for mount in actual.get("Mounts", [])
                     if mount["Type"] == "bind"}
+                validate_daemon_bind_aliases(
+                    service, document["services"][service].get("volumes", ()), daemon_binds
+                )
+                document["services"][service]["x-fullmag-daemon-binds"] = daemon_binds
             control.write(operation["root"] + "/compose.json", document)
         if archive_pins is not None:
             readonly_archive.load_request(control, selected, archive_pins)

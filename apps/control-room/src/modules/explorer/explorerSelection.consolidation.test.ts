@@ -228,15 +228,15 @@ describe("Explorer selection and Inspector route catalog", () => {
     expect(buildRuntimeDiagnosticTree([])[0]?.selectable).not.toBe(false);
   });
 
-  it("splits the 163 canonical routes across 4 disjoint domain registries and redirects legacy/U1..U14 aliases cleanly", () => {
+  it("splits the 166 canonical routes across 4 disjoint domain registries and redirects legacy/U1..U14 aliases cleanly", () => {
     expect(
       MAGNETIC_TEXTURE_ROUTES.length +
         MODEL_PHYSICS_ROUTES.length +
         MESH_ANTENNA_ROUTES.length +
         STUDY_RESULTS_START_ROUTES.length +
         1,
-    ).toBe(163);
-    expect(INSPECTOR_ROUTES).toHaveLength(163);
+    ).toBe(166);
+    expect(INSPECTOR_ROUTES).toHaveLength(166);
     expect(resolveInspectorRoute("object.geometry.node")?.id).toBe("geometry-node");
 
     // Disjoint selectionKinds across all 4 domain registries
