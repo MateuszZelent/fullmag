@@ -56,6 +56,7 @@ pub(crate) fn problem_has_bidirectional_mechanics(problem: &ProblemIR) -> bool {
         Some(MechanicsIR::QuasistaticElasticity { .. } | MechanicsIR::Elastodynamics { .. }) => {
             true
         }
+        Some(MechanicsIR::Disabled) => false,
         Some(MechanicsIR::PrescribedStrain) | None => matches!(
             problem.study,
             StudyIR::Eigenmodes {
@@ -70,7 +71,7 @@ pub(crate) fn problem_has_bidirectional_mechanics(problem: &ProblemIR) -> bool {
 }
 
 pub(crate) fn problem_has_elastic_thermal_bath(problem: &ProblemIR) -> bool {
-    problem
+    !problem.study.disables_mechanics() && problem
         .elasticity_modules
         .iter()
         .any(|module| module.thermal_bath_enabled)
@@ -4084,6 +4085,7 @@ impl DisjointSet {
 // FDM Lowering (Single-Grid, Multilayer, Coupled Eigen & FrequencyResponse)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 pub(crate) struct FdmMechanicsLoweringOutput {
     pub elastodynamics: Option<FdmElastodynamicsPlanIR>,
     /// Legacy one-way Mode 1 fields when `EnergyTermIR::Magnetoelastic` + `PrescribedStrain` is used.
@@ -4126,15 +4128,8 @@ pub(crate) fn lower_fdm_mechanics(
     mag_fixed_timestep: Option<f64>,
     force_spectral_quasistatic: bool,
 ) -> Result<FdmMechanicsLoweringOutput, PlanError> {
-    if !problem_has_any_mechanics(problem) {
-        return Ok(FdmMechanicsLoweringOutput {
-            elastodynamics: None,
-            legacy_mel_b1: None,
-            legacy_mel_b2: None,
-            legacy_mel_uniform_strain: None,
-            delta_kc1_by_object: BTreeMap::new(),
-            cubic_axes_by_object: BTreeMap::new(),
-        });
+    if (!force_spectral_quasistatic && problem.study.disables_mechanics()) || !problem_has_any_mechanics(problem) {
+        return Ok(FdmMechanicsLoweringOutput::default());
     }
 
     validate_deferred_v2_1_flags_and_gpu(problem)?;
@@ -4522,6 +4517,7 @@ pub(crate) fn lower_fdm_mechanics(
         (FdmMechanicalModeIR::Quasistatic, Some(50), Some(1e-10), None)
     } else {
         match problem.study.mechanics() {
+            Some(MechanicsIR::Disabled) => return Ok(FdmMechanicsLoweringOutput::default()),
             Some(MechanicsIR::PrescribedStrain) => {
                 (FdmMechanicalModeIR::PrescribedStrain, None, None, None)
             }
@@ -4825,6 +4821,7 @@ pub(crate) fn lower_fdm_mechanics(
 // FEM Lowering (Multi-Domain Time/Relax, Eigenmodes & FrequencyResponse)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 pub(crate) struct FemMechanicsLoweringOutput {
     pub magnetoelastic: Option<FemMagnetoelasticPlanIR>,
     pub mechanics: Option<FemMechanicalPlanIR>,
@@ -5021,6 +5018,9 @@ pub(crate) fn lower_fem_v2_mechanics(
     fe_order: u32,
     force_spectral_quasistatic: bool,
 ) -> Result<FemMechanicsLoweringOutput, PlanError> {
+    if !force_spectral_quasistatic && problem.study.disables_mechanics() {
+        return Ok(FemMechanicsLoweringOutput::default());
+    }
     validate_deferred_v2_1_flags_and_gpu(problem)?;
 
     let rows = build_resolved_materials(problem)?;
@@ -5525,6 +5525,7 @@ pub(crate) fn lower_fem_v2_mechanics(
             )
         } else {
             match problem.study.mechanics() {
+                Some(MechanicsIR::Disabled) => return Ok(FemMechanicsLoweringOutput::default()),
                 Some(MechanicsIR::PrescribedStrain) => (
                     FemMechanicalModeIR::PrescribedStrain,
                     FemMechanicalTimeSchemeIR::PrescribedStrain,

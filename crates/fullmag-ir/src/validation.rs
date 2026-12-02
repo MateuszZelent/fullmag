@@ -5500,7 +5500,11 @@ pub(crate) fn validate_study_mechanics_contract(
         );
     }
     let mechanics = study.mechanics();
-    if mechanics.is_some() && !has_mechanics_model {
+    if matches!(mechanics, Some(MechanicsIR::Disabled)) && matches!(study,
+        StudyIR::Eigenmodes { include_mechanics: true, .. } | StudyIR::FrequencyResponse { include_mechanics: true, .. }) {
+        errors.push("include_mechanics=true conflicts with explicitly disabled dynamics.mechanics".into());
+    }
+    if !matches!(mechanics, None | Some(MechanicsIR::Disabled)) && !has_mechanics_model {
         errors.push(
             "llg.mechanics requires a Magnetoelastic energy term or elasticity_modules / magnetoelastic_modules"
                 .to_string(),
@@ -5531,7 +5535,7 @@ pub(crate) fn validate_study_mechanics_contract(
                 );
             }
         }
-        Some(MechanicsIR::PrescribedStrain) | None => {}
+        Some(MechanicsIR::PrescribedStrain | MechanicsIR::Disabled) | None => {}
     }
     if let StudyIR::Eigenmodes {
         equilibrium_mechanics: Some(state),

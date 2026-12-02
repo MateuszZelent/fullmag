@@ -1217,8 +1217,11 @@ impl ProblemIR {
                 StudyIR::FieldOnly { .. } | StudyIR::AntennaFieldSolve { .. } => {
                     errors.push("elastic_only does not support field_only or antenna_field_solve studies".into());
                 }
-                StudyIR::TimeEvolution { mechanics, .. } => match mechanics {
-                    None => {
+                StudyIR::TimeEvolution { .. } | StudyIR::Relaxation { .. } if self.study.disables_mechanics() => {
+                    errors.push("elastic_only stage has no active degrees of freedom with mechanics='none'".into());
+                }
+                StudyIR::TimeEvolution { .. } => match self.study.mechanics() {
+                    None | Some(MechanicsIR::Disabled) => {
                         errors.push(
                             "elastic_only time_evolution requires mechanics (elastodynamics or quasistatic_elasticity)"
                                 .into(),
@@ -1235,8 +1238,8 @@ impl ProblemIR {
                         | MechanicsIR::Elastodynamics { .. },
                     ) => {}
                 },
-                StudyIR::Relaxation { mechanics, .. } => {
-                    if matches!(mechanics, Some(MechanicsIR::PrescribedStrain { .. })) {
+                StudyIR::Relaxation { .. } => {
+                    if matches!(self.study.mechanics(), Some(MechanicsIR::PrescribedStrain { .. })) {
                         errors.push(
                             "elastic_only relaxation forbids prescribed_strain mechanics".into(),
                         );

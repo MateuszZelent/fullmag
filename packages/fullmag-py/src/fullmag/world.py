@@ -3494,7 +3494,7 @@ class RelaxStageSpec:
     adaptive_timestep: AdaptiveTimestep | None = None
     field_refresh: FieldRefreshPolicy | None = None
     stop: RelaxStop | None = None
-    mechanics: Literal["none", "prescribed_strain", "quasistatic"] = "none"
+    mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None
     elastic_rtol: float = 1e-10
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
 
@@ -3502,7 +3502,7 @@ class RelaxStageSpec:
 @dataclass(frozen=True, slots=True)
 class RunStageSpec:
     until: float
-    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] = "none"
+    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None
     mechanical_scheme: Literal[
         "auto",
         "verlet",
@@ -3883,7 +3883,7 @@ def relax_stage(
     adaptive_timestep: AdaptiveTimestep | None = None,
     field_refresh: FieldRefreshPolicy | None = None,
     stop: RelaxStop | None = None,
-    mechanics: Literal["none", "prescribed_strain", "quasistatic"] = "none",
+    mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
     elastic_rtol: float = 1e-10,
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
 ) -> RelaxStageSpec:
@@ -3962,7 +3962,7 @@ def relax_stage(
 def run_stage(
     until: float,
     *,
-    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] = "none",
+    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None,
     mechanical_scheme: Literal[
         "auto",
         "verlet",
@@ -5035,7 +5035,7 @@ class StudyStagesBuilder:
         field_refresh: FieldRefreshPolicy | None = None,
         stop: RelaxStop | None = None,
         constraints: Sequence[FrozenSpins] = (),
-        mechanics: Literal["none", "prescribed_strain", "quasistatic"] = "none",
+        mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
         elastic_rtol: float = 1e-10,
         mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     ) -> RelaxStageBuilder:
@@ -5047,7 +5047,7 @@ class StudyStagesBuilder:
         resolved_algorithm = algorithm
         resolved_mechanics = mechanics
         if is_elastic_only:
-            if resolved_mechanics == "none":
+            if resolved_mechanics is None:
                 resolved_mechanics = "quasistatic"
             if (
                 resolved_algorithm == "llg_overdamped"
@@ -5105,7 +5105,7 @@ class StudyStagesBuilder:
         if until is None:
             raise TypeError("add_run() requires until")
         constraints = legacy_run_configuration.pop("constraints", ())
-        mechanics = legacy_run_configuration.pop("mechanics", "none")
+        mechanics = legacy_run_configuration.pop("mechanics", None)
         mechanical_scheme = legacy_run_configuration.pop("mechanical_scheme", "auto")
         mechanical_solver = legacy_run_configuration.pop("mechanical_solver", "auto")
         elastic_rtol = legacy_run_configuration.pop("elastic_rtol", 1e-10)
@@ -11200,7 +11200,7 @@ def _build_problem(
     relax_max_physical_time_s: float | None = None,
     relax_stop: RelaxStop | None = None,
     relax_dynamics: LLG | None = None,
-    relax_mechanics: Literal["none", "prescribed_strain", "quasistatic"] = "none",
+    relax_mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
     relax_elastic_rtol: float = 1e-10,
     relax_mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     run_mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None,
@@ -11602,7 +11602,7 @@ def _build_problem(
         study = mtj_stage_spec
     else:
         resolved_run_mechanics = (
-            ("elastodynamics" if elastic_only else "none")
+            ("elastodynamics" if elastic_only else None)
             if run_mechanics is None
             else run_mechanics
         )

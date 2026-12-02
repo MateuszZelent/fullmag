@@ -2878,31 +2878,10 @@ fn axis_set_label(axes: &BTreeSet<usize>) -> String {
         .join(",")
 }
 
-fn study_mechanics(problem: &ProblemIR) -> Option<&fullmag_ir::MechanicsIR> {
-    match &problem.study {
-        fullmag_ir::StudyIR::TimeEvolution { dynamics, .. }
-        | fullmag_ir::StudyIR::Eigenmodes { dynamics, .. }
-        | fullmag_ir::StudyIR::FrequencyResponse { dynamics, .. } => match dynamics {
-            fullmag_ir::DynamicsIR::Llg { mechanics, .. } => mechanics.as_ref(),
-        },
-        fullmag_ir::StudyIR::Relaxation { dynamics, .. } => {
-            dynamics.as_ref().and_then(|dynamics| {
-                let fullmag_ir::DynamicsIR::Llg { mechanics, .. } = dynamics;
-                mechanics.as_ref()
-            })
-        }
-        fullmag_ir::StudyIR::Hysteresis { .. }
-        | fullmag_ir::StudyIR::IvSweep { .. }
-        | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
-        | fullmag_ir::StudyIR::RfFrequencySweep { .. }
-        | fullmag_ir::StudyIR::FieldOnly { .. }
-        | fullmag_ir::StudyIR::AntennaFieldSolve { .. } => None,
-    }
-}
-
 fn resolve_fem_magnetoelastic_plan(
     problem: &ProblemIR,
 ) -> Result<Option<(FemMagnetoelasticPlanIR, FemMechanicalPlanIR)>, PlanError> {
+    if problem.study.disables_mechanics() { return Ok(None); }
     let mut terms = problem.energy_terms.iter().filter_map(|term| {
         if let EnergyTermIR::Magnetoelastic { body, law, .. } = term {
             Some((body.as_str(), law.as_str()))
@@ -2922,7 +2901,7 @@ fn resolve_fem_magnetoelastic_plan(
         });
     }
 
-    match study_mechanics(problem) {
+    match problem.study.mechanics() {
         Some(fullmag_ir::MechanicsIR::QuasistaticElasticity { .. }) => {
             return Err(PlanError {
                 reasons: vec![
@@ -2939,6 +2918,7 @@ fn resolve_fem_magnetoelastic_plan(
                 ],
             });
         }
+        Some(fullmag_ir::MechanicsIR::Disabled) => return Ok(None),
         Some(fullmag_ir::MechanicsIR::PrescribedStrain) | None => {}
     }
 
@@ -4814,7 +4794,7 @@ pub(crate) fn plan_fem(
                 );
             }
             fullmag_ir::EnergyTermIR::Magnetoelastic { .. } => {
-                if has_magnetoelastic {
+                if has_magnetoelastic && !problem.study.disables_mechanics() {
                     errors.push("Magnetoelastic is declared more than once".to_string());
                 }
                 has_magnetoelastic = true;
@@ -4903,7 +4883,7 @@ pub(crate) fn plan_fem(
         false,
         rotated_interfacial_dmi.is_some(),
         true,
-        has_any_mechanics,
+        has_any_mechanics && !problem.study.disables_mechanics(),
         crate::mechanics::problem_has_bidirectional_mechanics(problem),
         problem
             .energy_terms

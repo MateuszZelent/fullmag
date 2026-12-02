@@ -3204,7 +3204,7 @@ pub(crate) fn plan_fdm(
         has_rotated_interfacial_dmi,
         has_rotated_interfacial_dmi,
         false,
-        has_any_mechanics,
+        has_any_mechanics && !problem.study.disables_mechanics(),
         crate::mechanics::problem_has_bidirectional_mechanics(problem),
         problem
             .energy_terms
@@ -5295,7 +5295,7 @@ pub(crate) fn plan_fdm_multilayer(
         rotated_interfacial_dmi.is_some(),
         rotated_interfacial_dmi.is_some(),
         false,
-        has_any_mechanics,
+        has_any_mechanics && !problem.study.disables_mechanics(),
         crate::mechanics::problem_has_bidirectional_mechanics(problem),
         has_elastic_thermal_bath,
         false,

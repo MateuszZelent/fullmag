@@ -388,6 +388,9 @@ pub enum MechanicalLoadIR {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MechanicsIR {
+    /// Omit elastic evolution and magnetoelastic coupling on this stage.
+    #[serde(rename = "none")]
+    Disabled,
     PrescribedStrain,
     QuasistaticElasticity {
         max_picard_iterations: u32,

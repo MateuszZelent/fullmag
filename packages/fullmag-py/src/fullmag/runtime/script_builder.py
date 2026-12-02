@@ -2246,7 +2246,7 @@ def _render_scene_stage_bootstrap(
         solver_lines = [solver_call] if solver_call is not None else []
         kwargs: dict[str, object] = {"until": until_seconds, **stage_id_arg}
         run_mechanics = _text_value(stage.get("mechanics"))
-        if run_mechanics and run_mechanics != "none":
+        if run_mechanics:
             kwargs["mechanics"] = run_mechanics
         run_mech_scheme = _text_value(stage.get("mechanical_scheme"))
         if run_mech_scheme and run_mech_scheme != "auto":
@@ -3051,7 +3051,7 @@ def _scene_relax_stage_kwargs(
     # Explicit stage controls still reach the public DSL's strict validator.
     kwargs.update(_relax_stage_timestep_kwargs(stage, solver if _scene_relax_uses_llg(stage) else {}))
     relax_mechanics = _text_value(stage.get("mechanics"))
-    if relax_mechanics and relax_mechanics != "none":
+    if relax_mechanics:
         kwargs["mechanics"] = relax_mechanics
     relax_elastic_rtol = _finite_number(stage.get("elastic_rtol"))
     if relax_elastic_rtol is not None:
@@ -4339,7 +4339,7 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
             payload["table_autosave"] = stage.table_autosave.to_ir()
         if stage.autosave is not None:
             payload["autosave"] = stage.autosave.to_ir()
-        if study.mechanics != "none":
+        if study.mechanics is not None:
             payload["mechanics"] = study.mechanics
             payload["elastic_rtol"] = study.elastic_rtol
         if study.mechanical_solver != "auto":
@@ -4516,7 +4516,7 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
     }
     if stage.autosave is not None:
         payload["autosave"] = stage.autosave.to_ir()
-    if study.mechanics != "none":
+    if study.mechanics is not None:
         payload["mechanics"] = study.mechanics
         if study.mechanics == "quasistatic":
             payload["elastic_rtol"] = study.elastic_rtol
@@ -11561,7 +11561,7 @@ def _render_stages(
             relax_mech_solver = _override_string(
                 stage_override, "mechanical_solver", study.mechanical_solver
             ) or study.mechanical_solver
-            if relax_mechanics != "none":
+            if relax_mechanics is not None:
                 call_parts.append(f"mechanics={_py_repr(relax_mechanics)}")
                 if relax_elastic_rtol is not None and relax_elastic_rtol != 1e-10:
                     call_parts.append(f"elastic_rtol={_py_float_roundtrip(relax_elastic_rtol)}")
@@ -11625,7 +11625,7 @@ def _render_stages(
             )
             run_elastic_rtol = _override_number(stage_override, "elastic_rtol", study.elastic_rtol)
             run_mech_dt = _override_number(stage_override, "mechanical_dt", study.mechanical_dt)
-            if run_mechanics != "none":
+            if run_mechanics is not None:
                 run_parts.append(f"mechanics={_py_repr(run_mechanics)}")
                 if run_mechanics == "quasistatic" and run_elastic_rtol is not None and run_elastic_rtol != 1e-10:
                     run_parts.append(f"elastic_rtol={_py_float_roundtrip(run_elastic_rtol)}")

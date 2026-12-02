@@ -507,6 +507,11 @@ spectral contract:
 (shared-mel-implementation-mapping)=
 ## 9. Implementation mapping
 
+For a time-evolution or relaxation stage, `mechanics="none"` omits the
+mechanical energy, magnetostrictive field and force, and elastic thermal bath
+from that stage's equations. The authored elastic model is available to later
+stages. Leaving `mechanics` unspecified preserves the established model default.
+
 Existing Mode 1 prescribed-strain symbols live in `crates/fullmag-ir/src/mechanics.rs`,
 `crates/fullmag-engine/src/magnetoelastic.rs`, `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp`,
 `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu`, and

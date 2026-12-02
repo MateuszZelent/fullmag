@@ -2954,8 +2954,10 @@ class Problem:
                 raise ValueError(
                     f"elastic_only does not support study kind {type(self.study).__name__!r}"
                 )
+            if isinstance(self.study, (TimeEvolution, Relaxation)) and self.study.mechanics == "none":
+                raise ValueError("elastic_only stage has no active degrees of freedom with mechanics='none'")
             if isinstance(self.study, TimeEvolution):
-                if self.study.mechanics in (None, "none"):
+                if self.study.mechanics is None:
                     raise ValueError(
                         "elastic_only TimeEvolution requires mechanics ('elastodynamics' or 'quasistatic')"
                     )
