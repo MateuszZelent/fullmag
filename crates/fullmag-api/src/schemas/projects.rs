@@ -44,6 +44,11 @@ pub(crate) struct ProjectAuthoringUpdateRequest {
     pub expected_revision: u64,
     /// Complete typed `scene.v2` document supplied by the authoring surface.
     pub scene_document: BTreeMap<String, serde_json::Value>,
+    /// Optional applied working Python script (`S2_applied`) persisted to
+    /// `project/source.py` (archiving previous versions under `project/source-history/{sha256}.py`
+    /// while leaving archival `project/source/script.py` strictly immutable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_source: Option<String>,
 }
 
 /// Complete immutable submission inputs. The server parses the JSON objects

@@ -2426,6 +2426,17 @@ pub async fn authoring_update(
     let display_name = request.display_name;
     let archive_base64 = request.archive_base64;
     let expected_revision = request.expected_revision;
+    let applied_source_override: Option<Vec<u8>> = if let Some(explicit) = request.applied_source {
+        let bytes = explicit.into_bytes();
+        if bytes.is_empty() || bytes.len() as u64 > AUTHORING_SOURCE_MAX_BYTES {
+            return Err(ApiError::bad_request(
+                "applied_source must be non-empty and within the 8 MiB limit",
+            ));
+        }
+        Some(bytes)
+    } else {
+        None
+    };
     let resource = tokio::task::spawn_blocking(move || {
         authoring_update_blocking(
             &repo_root,
@@ -2436,6 +2447,7 @@ pub async fn authoring_update(
             expected_revision,
             scene_value,
             scene_document,
+            applied_source_override,
         )
     })
     .await
@@ -2443,6 +2455,7 @@ pub async fn authoring_update(
     Ok(Json(resource))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn authoring_update_blocking(
     repo_root: &FsPath,
     workspace_root: &FsPath,
@@ -2452,6 +2465,7 @@ fn authoring_update_blocking(
     expected_revision: u64,
     scene_value: Value,
     scene_document: SceneDocument,
+    applied_source_override: Option<Vec<u8>>,
 ) -> Result<ProjectDocumentResource, ApiError> {
     let source_bytes = decode_archive(&ProjectArchiveRequest {
         display_name: display_name.clone(),
@@ -2502,7 +2516,9 @@ fn authoring_update_blocking(
     let raw_scene_matches = current.definition.scene.value() == &scene_value;
     let renderable = !scene_document.objects.is_empty()
         && validate_scene_document(&scene_document).is_ok();
-    let generated_source = if renderable {
+    let generated_source = if let Some(applied_bytes) = applied_source_override {
+        Some(applied_bytes)
+    } else if renderable {
         let private_dir = workspace_root.join(format!(
             ".fullmag-authoring-update-{}",
             crate::uuid_v4_hex()
@@ -2569,6 +2585,7 @@ fn authoring_update_blocking(
             .source
             .as_ref()
             .map(|source| source.path().to_string())
+            .filter(|path| path != super::script_project::EMBEDDED_SCRIPT_PATH)
             .unwrap_or_else(|| "project/source.py".to_string());
         if let Some((_, previous_bytes)) = previous_source.as_ref() {
             if previous_bytes != generated_source {

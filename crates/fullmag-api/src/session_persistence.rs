@@ -552,6 +552,127 @@ fn resolve_session_output_target_for_mapping(
     Ok(target)
 }
 
+/// Resolve the writable target path for `POST /v2/sessions/current/model/script/save`
+/// under Docker DEV read-only source checkout / `FULLMAG_SCRIPT_OUTPUT_ROOT` rules
+/// (Review Focus #4). Rejects `..` traversal, symlink escapes, and read-only container
+/// paths outside the configured writable alias with `403 script_path_read_only_in_container`.
+pub(crate) fn resolve_script_save_target(script_path: &Path) -> Result<PathBuf, ApiError> {
+    let output_root = std::env::var_os(SESSION_OUTPUT_ROOT_ENV).map(PathBuf::from);
+    let source_root = output_root.as_ref().map(|_| {
+        std::env::var_os(SESSION_OUTPUT_SOURCE_DIR_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CONTAINER_SOURCE_ROOT))
+    });
+    let container_ro_source = Path::new(DEFAULT_CONTAINER_SOURCE_ROOT);
+    let ro_source = container_ro_source
+        .is_dir()
+        .then_some(container_ro_source);
+    resolve_script_save_target_for_mapping(
+        script_path,
+        output_root.as_deref().zip(source_root.as_deref()),
+        ro_source,
+    )
+}
+
+pub(crate) fn resolve_script_save_target_for_mapping(
+    script_path: &Path,
+    output_mapping: Option<(&Path, &Path)>,
+    container_ro_source: Option<&Path>,
+) -> Result<PathBuf, ApiError> {
+    let forbidden = |msg: String| {
+        ApiError::with_status_and_code(
+            axum::http::StatusCode::FORBIDDEN,
+            "script_path_read_only_in_container",
+            msg,
+        )
+    };
+    if !script_path.is_absolute() {
+        return Err(forbidden(format!(
+            "script path must be absolute: {}",
+            script_path.display()
+        )));
+    }
+    if script_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(forbidden(format!(
+            "script path contains forbidden parent traversal (`..`): {}",
+            script_path.display()
+        )));
+    }
+    validate_path_components(script_path, "session script")
+        .map_err(|error| forbidden(error.message))?;
+
+    let canonical_script = if script_path.exists() {
+        canonical_regular_file(script_path, "session script")
+            .map_err(|error| forbidden(error.message))?
+    } else {
+        let parent = script_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or_else(|| forbidden("session script has no parent directory".to_string()))?;
+        let file_name = script_path
+            .file_name()
+            .ok_or_else(|| forbidden("session script has no file name".to_string()))?;
+        canonical_directory(parent, "session script parent")
+            .map_err(|error| forbidden(error.message))?
+            .join(file_name)
+    };
+
+    if let Some((output_root, source_root)) = output_mapping {
+        require_absolute_path(output_root, SESSION_OUTPUT_ROOT_ENV)
+            .map_err(|error| forbidden(error.message))?;
+        require_absolute_path(source_root, SESSION_OUTPUT_SOURCE_DIR_ENV)
+            .map_err(|error| forbidden(error.message))?;
+        let canonical_output = canonical_directory(output_root, SESSION_OUTPUT_ROOT_ENV)
+            .map_err(|error| forbidden(error.message))?;
+        let canonical_source = canonical_directory(source_root, SESSION_OUTPUT_SOURCE_DIR_ENV)
+            .map_err(|error| forbidden(error.message))?;
+
+        let target = if canonical_script.starts_with(&canonical_output) {
+            canonical_script
+        } else if let Ok(relative) = canonical_script.strip_prefix(&canonical_source) {
+            if relative
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            {
+                return Err(forbidden(format!(
+                    "mapped script relative path contains traversal: {}",
+                    relative.display()
+                )));
+            }
+            canonical_output.join(relative)
+        } else {
+            return Err(forbidden(format!(
+                "session script `{}` lies outside writable container output mapping `{}`",
+                canonical_script.display(),
+                canonical_source.display()
+            )));
+        };
+
+        validate_target_within_root(&target, &canonical_output, SESSION_OUTPUT_ROOT_ENV)
+            .map_err(|error| forbidden(error.message))?;
+        validate_path_components(&target, "mapped script target")
+            .map_err(|error| forbidden(error.message))?;
+        return Ok(target);
+    }
+
+    if let Some(ro_root) = container_ro_source {
+        if let Ok(canonical_ro) = fs::canonicalize(ro_root) {
+            if canonical_script.starts_with(&canonical_ro) {
+                return Err(forbidden(format!(
+                    "session script `{}` is inside read-only container source checkout `{}` without a writable FULLMAG_SCRIPT_OUTPUT_ROOT alias",
+                    canonical_script.display(),
+                    canonical_ro.display()
+                )));
+            }
+        }
+    }
+
+    Ok(canonical_script)
+}
+
 fn validate_session_output_request(
     requested_target: Option<&str>,
     save_to_source: bool,

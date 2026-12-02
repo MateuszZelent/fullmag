@@ -1053,6 +1053,8 @@ pub(crate) struct AppliedScriptSnapshot {
     #[serde(default)]
     pub bindings: Vec<fullmag_script_cst::ScriptEntityBinding>,
     #[serde(default)]
+    pub runtime_trace: Vec<fullmag_script_cst::RuntimeCallSite>,
+    #[serde(default)]
     pub unpatched_scene_drift: bool,
     #[serde(default)]
     pub dependency_fingerprints: BTreeMap<String, String>,

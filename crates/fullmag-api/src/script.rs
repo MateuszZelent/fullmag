@@ -206,7 +206,7 @@ pub(crate) fn render_starter_script_source(snapshot: &SessionStateResponse) -> S
 /// Canonicalize the longest existing ancestor and re-append the missing tail,
 /// so a path that does not exist yet still compares against canonical roots
 /// (Windows canonical paths carry a `\\?\` prefix).
-fn comparable_path(path: &Path) -> PathBuf {
+pub(crate) fn comparable_path(path: &Path) -> PathBuf {
     let mut existing = path;
     let mut tail = Vec::new();
     loop {
@@ -688,6 +688,7 @@ pub(crate) async fn get_current_live_script_source(
                         disk_sha256_at_apply: disk_sha256.clone(),
                         scene_revision: s_rev,
                         bindings: bindings.clone(),
+                        runtime_trace: Vec::new(),
                         unpatched_scene_drift: false,
                         dependency_fingerprints: std::collections::BTreeMap::new(),
                     });
@@ -1214,6 +1215,200 @@ pub(crate) fn load_scene_document_state(
             error
         ))
     })
+}
+
+struct PrivateHelperDirGuard(PathBuf);
+
+impl Drop for PrivateHelperDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Execute `python -m fullmag.runtime.helper export-scene-document --script <logical>
+/// --source-snapshot <tmp> --with-provenance` without modifying any user file on disk.
+/// Preserves `logical_script_path.parent()` for relative imports and STL asset resolution.
+pub(crate) fn export_scene_document_from_source_snapshot(
+    repo_root: &Path,
+    workspace_root: &Path,
+    logical_script_path: &Path,
+    source_bytes: &[u8],
+) -> Result<(SceneDocument, Vec<fullmag_script_cst::RuntimeCallSite>), ApiError> {
+    fs::create_dir_all(workspace_root).map_err(|error| {
+        ApiError::internal(format!("failed to prepare script apply workspace: {error}"))
+    })?;
+    let private_dir = workspace_root.join(format!(".fullmag-script-apply-{}", uuid_v4_hex()));
+    fs::create_dir(&private_dir).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to create private script apply directory: {error}"
+        ))
+    })?;
+    let _guard = PrivateHelperDirGuard(private_dir.clone());
+    let snapshot_path = private_dir.join("source_snapshot.py");
+    fs::write(&snapshot_path, source_bytes).map_err(|error| {
+        ApiError::internal(format!("failed to stage source snapshot: {error}"))
+    })?;
+
+    let helper_args = vec![
+        "-m".to_string(),
+        "fullmag.runtime.helper".to_string(),
+        "export-scene-document".to_string(),
+        "--script".to_string(),
+        logical_script_path.display().to_string(),
+        "--source-snapshot".to_string(),
+        snapshot_path.display().to_string(),
+        "--with-provenance".to_string(),
+    ];
+    let script_parent = logical_script_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+    let output = run_python_helper_with_policy_and_extra_pythonpath(
+        repo_root,
+        &helper_args,
+        PythonHelperOutputPolicy::Bounded {
+            workspace_root: &private_dir,
+        },
+        script_parent,
+    )?;
+    if output.status.code() == Some(2) {
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        let rejection = stdout_str
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|value| {
+                value.get("schema").and_then(Value::as_str)
+                    == Some("fullmag.script-load-rejection.v1")
+            });
+        if let Some(envelope) = rejection {
+            let message = envelope
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("script execution failed");
+            let error_type = envelope
+                .get("error_type")
+                .and_then(Value::as_str)
+                .unwrap_or("ScriptError");
+            let script_line = envelope.get("script_line").and_then(Value::as_u64);
+            let detail = match script_line {
+                Some(line) => format!("{error_type} at line {line}: {message}"),
+                None => format!("{error_type}: {message}"),
+            };
+            return Err(ApiError::unprocessable_with_code("script_load_failed", detail));
+        }
+    }
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(ApiError::unprocessable_with_code(
+            "script_load_failed",
+            format!("python export-scene-document helper failed: {}", stderr.trim()),
+        ));
+    }
+
+    // The script may print to stdout before `helper.py` emits the final JSON line.
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let json_line = stdout_str
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| {
+            ApiError::internal("export-scene-document produced empty stdout")
+        })?;
+    let mut payload: Value = serde_json::from_str(json_line).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to parse export-scene-document JSON payload: {error}"
+        ))
+    })?;
+    let runtime_trace: Vec<fullmag_script_cst::RuntimeCallSite> = payload
+        .as_object_mut()
+        .and_then(|obj| obj.remove("provenance_trace"))
+        .map(|trace_value| {
+            serde_json::from_value(trace_value).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to deserialize provenance_trace from export-scene-document: {error}"
+                ))
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let scene_document: SceneDocument = serde_json::from_value(payload).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to deserialize SceneDocument from export-scene-document: {error}"
+        ))
+    })?;
+    Ok((scene_document, runtime_trace))
+}
+
+/// Execute `python -m fullmag.runtime.helper render-domain-fragment` in a bounded
+/// private temp directory (passing payload & style JSON via files to respect
+/// `helper.py`'s single-stdin rule) and return the rendered Python fragment text.
+pub(crate) fn run_render_domain_fragment_helper(
+    repo_root: &Path,
+    workspace_root: &Path,
+    domain: &str,
+    payload: &Value,
+    surface: &str,
+    style: &Value,
+) -> Result<String, String> {
+    fs::create_dir_all(workspace_root)
+        .map_err(|error| format!("failed to prepare fragment workspace: {error}"))?;
+    let private_dir = workspace_root.join(format!(".fullmag-fragment-{}", uuid_v4_hex()));
+    fs::create_dir(&private_dir)
+        .map_err(|error| format!("failed to create fragment workspace: {error}"))?;
+    let _guard = PrivateHelperDirGuard(private_dir.clone());
+    let payload_path = private_dir.join("payload.json");
+    let style_path = private_dir.join("style.json");
+    let payload_bytes = serde_json::to_vec(payload)
+        .map_err(|error| format!("failed to encode fragment payload JSON: {error}"))?;
+    let style_bytes = serde_json::to_vec(style)
+        .map_err(|error| format!("failed to encode fragment style JSON: {error}"))?;
+    fs::write(&payload_path, payload_bytes)
+        .map_err(|error| format!("failed to write fragment payload JSON: {error}"))?;
+    fs::write(&style_path, style_bytes)
+        .map_err(|error| format!("failed to write fragment style JSON: {error}"))?;
+
+    let helper_args = vec![
+        "-m".to_string(),
+        "fullmag.runtime.helper".to_string(),
+        "render-domain-fragment".to_string(),
+        "--domain".to_string(),
+        domain.to_string(),
+        "--payload-json".to_string(),
+        payload_path.display().to_string(),
+        "--surface".to_string(),
+        surface.to_string(),
+        "--style-json".to_string(),
+        style_path.display().to_string(),
+    ];
+    let output = run_python_helper_bounded(repo_root, &private_dir, &helper_args)
+        .map_err(|error| error.message)?;
+    if output.status.code() == Some(3) {
+        let message = serde_json::from_slice::<Value>(&output.stdout)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("domain fragment `{domain}` rejected by helper"));
+        return Err(message);
+    }
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "render-domain-fragment `{domain}` failed: {}",
+            stderr.trim()
+        ));
+    }
+    #[derive(serde::Deserialize)]
+    struct FragmentPayload {
+        code: String,
+    }
+    serde_json::from_slice::<FragmentPayload>(&output.stdout)
+        .map(|parsed| parsed.code)
+        .map_err(|error| format!("failed to parse render-domain-fragment output: {error}"))
 }
 
 pub(crate) fn scene_document_to_problem_ir(
@@ -1945,6 +2140,15 @@ fn run_python_helper_with_policy(
     args: &[String],
     policy: PythonHelperOutputPolicy<'_>,
 ) -> Result<Output, ApiError> {
+    run_python_helper_with_policy_and_extra_pythonpath(repo_root, args, policy, None)
+}
+
+fn run_python_helper_with_policy_and_extra_pythonpath(
+    repo_root: &Path,
+    args: &[String],
+    policy: PythonHelperOutputPolicy<'_>,
+    extra_pythonpath: Option<&Path>,
+) -> Result<Output, ApiError> {
     let real_root = python_workspace_root(repo_root);
     let interpreter = resolve_python(repo_root)?;
     let uses_bundle = interpreter.isolated;
@@ -1988,6 +2192,11 @@ fn run_python_helper_with_policy(
         }
         if python_extension_root.is_dir() {
             python_paths.push(python_extension_root.display().to_string());
+        }
+        if let Some(extra) = extra_pythonpath {
+            if extra.is_dir() {
+                python_paths.push(extra.display().to_string());
+            }
         }
         if let Some(existing) = &inherited_pythonpath {
             if !existing.is_empty() {

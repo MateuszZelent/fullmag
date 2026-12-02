@@ -2859,6 +2859,9 @@ async fn run_api_server() {
         // Start the background projector only after restores, owner
         // preparation, and owner publication have succeeded.
         live_accepted_projection::spawn(state.clone());
+        router_v2::handlers::model::script_authoring::disk::spawn_active_script_disk_watcher(
+            state.clone(),
+        );
     };
 
     let cors = router_v2::middleware::cors::cors_layer();
