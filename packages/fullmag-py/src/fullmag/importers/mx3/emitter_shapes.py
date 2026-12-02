@@ -12,20 +12,20 @@ _REGION_MATERIAL_ATTR_MAP: dict[str, str] = {
     "msat": "Ms",
     "aex": "Aex",
     "alpha": "Alpha",
-    "ku1": "Ku1",
-    "ku2": "Ku2",
-    "anisu": "AnisotropyAxis",
-    "kc1": "Kc1",
-    "kc2": "Kc2",
-    "kc3": "Kc3",
-    "dind": "Dind",
-    "dbulk": "Dbulk",
 }
 
 _REGION_UNSUPPORTED_PARAMS = frozenset(
     {
+        "ku1",
+        "ku2",
+        "anisu",
+        "kc1",
+        "kc2",
+        "kc3",
         "anisc1",
         "anisc2",
+        "dind",
+        "dbulk",
         "temp",
         "nodemagspins",
         "b1",
@@ -42,6 +42,29 @@ _REGION_UNSUPPORTED_PARAMS = frozenset(
 )
 
 _EMPTY_SHAPE = "__FULLMAG_EMPTY_SHAPE__"
+
+
+def _max_shape_translation(shape: Mx3Shape) -> float:
+    if shape.kind == "Transl" and len(shape.children) == 1:
+        dx, dy, dz = (float(v) for v in shape.args)
+        return math.sqrt(dx * dx + dy * dy + dz * dz) + _max_shape_translation(shape.children[0])
+    if shape.children:
+        return max((_max_shape_translation(c) for c in shape.children), default=0.0)
+    return 0.0
+
+
+def _has_inf_dim(shape: Mx3Shape) -> bool:
+    if shape.kind in {"Cuboid", "Rect", "Square", "Circle", "Cylinder", "Ellipsoid", "Ellipse"}:
+        return any(math.isinf(float(v)) and float(v) > 0.0 for v in shape.args)
+    return any(_has_inf_dim(c) for c in shape.children)
+
+
+def _resolve_pos_dim(raw_val: float, inf_bound: float) -> float | None:
+    if math.isnan(raw_val) or raw_val <= 0.0:
+        return None
+    if math.isinf(raw_val):
+        return inf_bound
+    return raw_val
 
 
 def _clip_range(
@@ -90,54 +113,81 @@ def _emit_shape_expr(
     line: int,
     unsupported: list[UnsupportedItem],
     in_region: bool = False,
+    inf_bound: float | None = None,
 ) -> str | None:
     """Convert an Mx3Shape AST into canonical Fullmag geometry expression source."""
     lx, ly, lz = world_size
     cx, cy, cz = cell_size
     nx, ny, nz = grid_size
     k = shape.kind
+    is_root = inf_bound is None
+    if is_root:
+        diag = math.sqrt(lx * lx + ly * ly + lz * lz)
+        bound = max(lx, ly, lz, diag, 1e-9) * 4.0 + 2.0 * _max_shape_translation(shape)
+        res = _emit_shape_expr(
+            shape,
+            world_size,
+            cell_size,
+            grid_size,
+            line=line,
+            unsupported=unsupported,
+            in_region=in_region,
+            inf_bound=bound,
+        )
+        if res is not None and res != _EMPTY_SHAPE and _has_inf_dim(shape):
+            return f"({res} & fm.Box(({fmt_float(lx)}, {fmt_float(ly)}, {fmt_float(lz)})))"
+        return res
+    bound = inf_bound
 
     if k == "Universe":
         if lx <= 0.0 or ly <= 0.0 or lz <= 0.0:
             return _EMPTY_SHAPE
         return f"fm.Box(({fmt_float(lx)}, {fmt_float(ly)}, {fmt_float(lz)}))"
     if k == "Cuboid":
-        sx, sy, sz = (float(v) for v in shape.args)
-        if sx <= 0.0 or sy <= 0.0 or sz <= 0.0:
+        sx = _resolve_pos_dim(float(shape.args[0]), bound)
+        sy = _resolve_pos_dim(float(shape.args[1]), bound)
+        sz = _resolve_pos_dim(float(shape.args[2]), bound)
+        if sx is None or sy is None or sz is None:
             return _EMPTY_SHAPE
         return f"fm.Box(({fmt_float(sx)}, {fmt_float(sy)}, {fmt_float(sz)}))"
     if k == "Rect":
-        sx, sy = (float(v) for v in shape.args)
-        if sx <= 0.0 or sy <= 0.0 or lz <= 0.0:
+        sx = _resolve_pos_dim(float(shape.args[0]), bound)
+        sy = _resolve_pos_dim(float(shape.args[1]), bound)
+        if sx is None or sy is None or lz <= 0.0:
             return _EMPTY_SHAPE
         return f"fm.Box(({fmt_float(sx)}, {fmt_float(sy)}, {fmt_float(lz)}))"
     if k == "Square":
-        s = float(shape.args[0])
-        if s <= 0.0 or lz <= 0.0:
+        s = _resolve_pos_dim(float(shape.args[0]), bound)
+        if s is None or lz <= 0.0:
             return _EMPTY_SHAPE
         return f"fm.Box(({fmt_float(s)}, {fmt_float(s)}, {fmt_float(lz)}))"
     if k == "Circle":
-        r = 0.5 * float(shape.args[0])
-        if r <= 0.0 or lz <= 0.0:
+        d = _resolve_pos_dim(float(shape.args[0]), bound)
+        if d is None or lz <= 0.0:
             return _EMPTY_SHAPE
-        return f"fm.Cylinder({fmt_float(r)}, {fmt_float(lz)})"
+        return f"fm.Cylinder({fmt_float(0.5 * d)}, {fmt_float(lz)})"
     if k == "Cylinder":
-        r = 0.5 * float(shape.args[0])
-        h = float(shape.args[1])
-        if r <= 0.0 or h <= 0.0:
+        d = _resolve_pos_dim(float(shape.args[0]), bound)
+        h = _resolve_pos_dim(float(shape.args[1]), bound)
+        if d is None or h is None:
             return _EMPTY_SHAPE
-        return f"fm.Cylinder({fmt_float(r)}, {fmt_float(h)})"
+        return f"fm.Cylinder({fmt_float(0.5 * d)}, {fmt_float(h)})"
     if k == "Ellipsoid":
-        rx, ry, rz = (0.5 * float(v) for v in shape.args)
-        if rx <= 0.0 or ry <= 0.0 or rz <= 0.0:
+        dx = _resolve_pos_dim(float(shape.args[0]), bound)
+        dy = _resolve_pos_dim(float(shape.args[1]), bound)
+        dz = _resolve_pos_dim(float(shape.args[2]), bound)
+        if dx is None or dy is None or dz is None:
             return _EMPTY_SHAPE
+        rx, ry, rz = 0.5 * dx, 0.5 * dy, 0.5 * dz
         if rx == ry == rz:
             return f"fm.Sphere({fmt_float(rx)})"
         return f"fm.Ellipsoid({fmt_float(rx)}, {fmt_float(ry)}, {fmt_float(rz)})"
     if k == "Ellipse":
-        rx, ry = (0.5 * float(v) for v in shape.args)
-        if rx <= 0.0 or ry <= 0.0 or lz <= 0.0:
+        dx = _resolve_pos_dim(float(shape.args[0]), bound)
+        dy = _resolve_pos_dim(float(shape.args[1]), bound)
+        if dx is None or dy is None or lz <= 0.0:
             return _EMPTY_SHAPE
+        rx, ry = 0.5 * dx, 0.5 * dy
         if rx == ry:
             return f"fm.Cylinder({fmt_float(rx)}, {fmt_float(lz)})"
         return f"fm.Ellipse({fmt_float(rx)}, {fmt_float(ry)}, {fmt_float(lz)})"
@@ -228,10 +278,10 @@ def _emit_shape_expr(
         return f"fm.PolygonPrism({verts}, {fmt_float(lz)})"
     if k in {"Add", "Sub", "Intersect", "Xor"} and len(shape.children) == 2:
         left = _emit_shape_expr(
-            shape.children[0], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region
+            shape.children[0], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region, inf_bound=bound
         )
         right = _emit_shape_expr(
-            shape.children[1], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region
+            shape.children[1], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region, inf_bound=bound
         )
         if left is None or right is None:
             return None
@@ -261,7 +311,7 @@ def _emit_shape_expr(
         return f"({left} {op} {right})"
     if k == "Inverse" and len(shape.children) == 1:
         inner = _emit_shape_expr(
-            shape.children[0], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region
+            shape.children[0], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region, inf_bound=bound
         )
         if inner is None:
             return None
@@ -270,7 +320,7 @@ def _emit_shape_expr(
         return f"(fm.Box(({fmt_float(lx)}, {fmt_float(ly)}, {fmt_float(lz)})) - {inner})"
     if k == "Transl" and len(shape.children) == 1:
         inner = _emit_shape_expr(
-            shape.children[0], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region
+            shape.children[0], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region, inf_bound=bound
         )
         if inner is None or inner == _EMPTY_SHAPE:
             return inner
@@ -278,7 +328,7 @@ def _emit_shape_expr(
         return f"{inner}.translate(({fmt_float(dx)}, {fmt_float(dy)}, {fmt_float(dz)}))"
     if k in {"RotX", "RotY", "RotZ"} and len(shape.children) == 1:
         inner = _emit_shape_expr(
-            shape.children[0], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region
+            shape.children[0], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region, inf_bound=bound
         )
         if inner is None or inner == _EMPTY_SHAPE:
             return inner
@@ -303,14 +353,14 @@ def _emit_shape_expr(
             )
             return None
         inner = _emit_shape_expr(
-            shape.children[0], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region
+            shape.children[0], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region, inf_bound=bound
         )
         if inner is None or inner == _EMPTY_SHAPE:
             return inner
         return f"{inner}.scale({fmt_float(sx)}, {fmt_float(sy)}, {fmt_float(sz)})"
     if k == "Repeat" and len(shape.children) == 1:
         inner = _emit_shape_expr(
-            shape.children[0], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region
+            shape.children[0], world_size, cell_size, grid_size, line=line, unsupported=unsupported, in_region=in_region, inf_bound=bound
         )
         if inner is None or inner == _EMPTY_SHAPE:
             return inner
@@ -375,13 +425,56 @@ def _emit_texture_expr(
         )
     elif k == "TwoDomain":
         mx1, my1, mz1, wx, wy, wz, mx2, my2, mz2 = (float(v) for v in cfg.args)
-        expr = (
-            f"fm.texture.two_domain("
-            f"({fmt_float(mx1)}, {fmt_float(my1)}, {fmt_float(mz1)}), "
-            f"({fmt_float(mx2)}, {fmt_float(my2)}, {fmt_float(mz2)}), "
-            f"({fmt_float(wx)}, {fmt_float(wy)}, {fmt_float(wz)}), "
-            f'normal_axis="x")'
-        )
+        if (mx1 == 0.0 and my1 == 0.0 and mz1 == 0.0) or (mx2 == 0.0 and my2 == 0.0 and mz2 == 0.0):
+            unsupported.append(
+                UnsupportedItem(
+                    line,
+                    "TwoDomain(...)",
+                    "TwoDomain",
+                    "Fullmag two_domain requires non-zero left and right domain magnetization vectors",
+                    "unsupported",
+                )
+            )
+            return None
+        if wx == 0.0 and wy == 0.0 and wz == 0.0:
+            lnorm = math.sqrt(mx1 * mx1 + my1 * my1 + mz1 * mz1)
+            ux, uy, uz = mx1 / lnorm, my1 / lnorm, mz1 / lnorm
+            wx_emit, wy_emit, wz_emit = (1.0, 0.0, 0.0) if abs(ux) < 0.9 else (0.0, 1.0, 0.0)
+            expr = (
+                f"fm.texture.two_domain("
+                f"({fmt_float(mx1)}, {fmt_float(my1)}, {fmt_float(mz1)}), "
+                f"({fmt_float(mx2)}, {fmt_float(my2)}, {fmt_float(mz2)}), "
+                f"({fmt_float(wx_emit)}, {fmt_float(wy_emit)}, {fmt_float(wz_emit)}), "
+                f'normal_axis="x", '
+                f"sharp=True)"
+            )
+            unsupported.append(
+                UnsupportedItem(
+                    line,
+                    "TwoDomain(...)",
+                    "TwoDomain",
+                    "MuMax3 TwoDomain with zero wall vector (0,0,0) lowered to sharp domain boundary (wall substituted at x=0)",
+                    "partial",
+                )
+            )
+        else:
+            expr = (
+                f"fm.texture.two_domain("
+                f"({fmt_float(mx1)}, {fmt_float(my1)}, {fmt_float(mz1)}), "
+                f"({fmt_float(mx2)}, {fmt_float(my2)}, {fmt_float(mz2)}), "
+                f"({fmt_float(wx)}, {fmt_float(wy)}, {fmt_float(wz)}), "
+                f'normal_axis="x", '
+                f"wall_width={fmt_float(2.0 * cx)})"
+            )
+            unsupported.append(
+                UnsupportedItem(
+                    line,
+                    "TwoDomain(...)",
+                    "TwoDomain",
+                    "MuMax3 TwoDomain uses Gaussian wall profile exp(-(x/(2*dx))^2) whereas Fullmag uses tanh profile",
+                    "partial",
+                )
+            )
     elif k == "VortexWall":
         ml, mr, circ, pol = float(cfg.args[0]), float(cfg.args[1]), int(cfg.args[2]), int(cfg.args[3])
         expr = (
@@ -391,7 +484,23 @@ def _emit_texture_expr(
         )
     elif k == "Helical":
         q = cfg.args[0]
-        expr = f"fm.texture.helical(({fmt_float(q[0])}, {fmt_float(q[1])}, {fmt_float(q[2])}))"
+        qx, qy, qz = float(q[0]), float(q[1]), float(q[2])
+        qnorm = math.sqrt(qx * qx + qy * qy + qz * qz)
+        if qnorm > 0.0:
+            ux, uy, uz = qx / qnorm, qy / qnorm, qz / qnorm
+            if abs(uz) >= 1.0 - 1e-12:
+                ua, ub = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+            else:
+                p = math.sqrt(max(0.0, 1.0 - uz * uz))
+                ua = (ux * uz / p, uy * uz / p, (uz * uz - 1.0) / p)
+                ub = (-uy / p, ux / p, 0.0)
+        else:
+            ua, ub = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+        expr = (
+            f"fm.texture.helical(({fmt_float(qx)}, {fmt_float(qy)}, {fmt_float(qz)}), "
+            f"e1=({fmt_float(ua[0])}, {fmt_float(ua[1])}, {fmt_float(ua[2])}), "
+            f"e2=({fmt_float(ub[0])}, {fmt_float(ub[1])}, {fmt_float(ub[2])}))"
+        )
     elif k == "Conical":
         q, axis, angle = cfg.args
         expr = (
@@ -668,15 +777,17 @@ def _emit_regions_and_couplings(
                         )
                 continue
             if pkey in _REGION_UNSUPPORTED_PARAMS:
+                msg = f"per-region override '{pkey}' is not supported by Fullmag planner (only Ms, Aex, Alpha)"
                 unsupported.append(
                     UnsupportedItem(
                         rdef.line,
                         f"{pkey}.SetRegion({rid}, ...)",
                         f"{pkey}.SetRegion",
-                        f"per-region override '{pkey}' is not supported on Fullmag ObjectRegion",
+                        msg,
                         "unsupported",
                     )
                 )
+                target_blockers.append(msg)
                 continue
             if pkey in _REGION_MATERIAL_ATTR_MAP:
                 if isinstance(pval, (TimeExpr,)) or (isinstance(pval, Mx3Vector) and pval.depends_on_t()):
@@ -747,6 +858,20 @@ def _emit_regions_and_couplings(
     skipped_couplings: dict[str, int] = {}
     for coup in state.couplings:
         if coup.kind in {"scale_dind", "inter_dind"}:
+            continue
+        if coup.value < 0.0:
+            sym = "ext_ScaleExchange" if coup.kind == "scale_exchange" else "ext_InterExchange"
+            msg = f"negative/antiferromagnetic inter-region exchange {sym} ({coup.value}) is not supported by Fullmag"
+            unsupported.append(
+                UnsupportedItem(
+                    coup.line,
+                    f"{sym}({coup.region1}, {coup.region2}, {coup.value})",
+                    sym,
+                    msg,
+                    "unsupported",
+                )
+            )
+            target_blockers.append(msg)
             continue
         r1_var = emitted_regions.get(coup.region1)
         r2_var = emitted_regions.get(coup.region2)

@@ -15,6 +15,7 @@ from .emitter_drives import (
     _emit_spin_torque,
     _emit_uniform_mask_antenna,
 )
+from .emitter_observables import emit_observables, emit_solver_settings
 from .emitter_shapes import (
     _EMPTY_SHAPE,
     _emit_regions_and_couplings,
@@ -22,45 +23,7 @@ from .emitter_shapes import (
     _emit_texture_expr,
 )
 from .interpreter import Mx3ModelState, UnsupportedItem
-from .values import Mx3Config, Mx3Vector, TimeExpr, fmt_float
-
-_FIELD_SAVE_MAP: dict[str, str] = {
-    "m": "m",
-    "b_eff": "H_eff",
-    "b_demag": "H_demag",
-    "b_exch": "H_ex",
-    "b_ext": "H_ext",
-    "b_anis": "H_ani",
-    "b_dmi": "H_dmi",
-    "b_mel": "H_mel",
-    "b_oersted": "H_oe",
-    "b_therm": "H_therm",
-    "edens_total": "eden_total",
-    "edens_exch": "eden_ex",
-    "edens_demag": "eden_demag",
-    "edens_zeeman": "eden_ext",
-    "edens_anis": "eden_ani",
-}
-
-_TABLE_SCALAR_MAP: dict[str, str] = {
-    "e_total": "e_total",
-    "e_exch": "e_ex",
-    "e_demag": "e_demag",
-    "e_zeeman": "e_ext",
-    "e_anis": "e_ani",
-    "maxtorque": "max_torque_T",
-    "dt": "dt",
-    "step": "step",
-    "t": "t",
-}
-
-_SOLVER_ID_MAP: dict[int, str] = {
-    0: "auto",
-    2: "heun",
-    3: "rk23",
-    4: "rk4",
-    5: "rk45",
-}
+from .values import Mx3Config, Mx3Vector, TimeExpr, fmt_float, is_time_dependent
 
 _SOLVER_STAGE_KINDS = frozenset(
     {"relax", "minimize", "run", "steps", "run_while", "run_without_precession"}
@@ -214,6 +177,21 @@ def _b_val_key(bv: Any) -> tuple[Any, ...]:
     return (("raw", repr(bv)),)
 
 
+def _has_static_b_comp(bv: Any) -> bool:
+    if not isinstance(bv, Mx3Vector):
+        return False
+    if not is_time_dependent(bv):
+        tup = bv.as_float_tuple()
+        return tup is not None and (tup[0] != 0.0 or tup[1] != 0.0 or tup[2] != 0.0)
+    for c in (bv.x, bv.y, bv.z):
+        if isinstance(c, TimeExpr) and c.depends_on_t():
+            continue
+        val = float(c.value) if hasattr(c, "value") else float(c)
+        if val != 0.0:
+            return True
+    return False
+
+
 def emit_fullmag_script(
     state: Mx3ModelState,
     *,
@@ -256,17 +234,16 @@ def emit_fullmag_script(
     first_reg_overrides = solver_stages[0].region_overrides_snapshot if solver_stages else None
 
     msat_val = first_snap.get("msat", 0.0)
-    reg_override_source = (
+    reg_override_source = list(
         first_reg_overrides.values()
         if first_reg_overrides is not None
         else (r.params for r in state.regions.values())
     )
-    msat_is_pos = (
-        isinstance(msat_val, (int, float)) and float(msat_val) > 0.0
-    ) or any(
+    has_reg_msat_pos = any(
         isinstance(rp.get("msat"), (int, float)) and float(rp["msat"]) > 0.0
         for rp in reg_override_source
     )
+    msat_global_pos = isinstance(msat_val, (int, float)) and float(msat_val) > 0.0
     if isinstance(msat_val, TimeExpr):
         unsupported.append(
             UnsupportedItem(
@@ -278,9 +255,16 @@ def emit_fullmag_script(
             )
         )
         msat_eval = msat_val.eval_at(0.0, lambda k: state.final_env.get(k.lower(), first_snap.get(k.lower())))
-        msat_is_pos = float(msat_eval) > 0.0
-    if not msat_is_pos:
-        blockers.append("missing positive saturation magnetization Msat")
+        msat_global_pos = float(msat_eval) > 0.0
+    if not msat_global_pos:
+        if has_reg_msat_pos:
+            msg = "global Msat is 0/unset while regional Msat > 0; Fullmag requires strictly positive base body.Ms"
+            unsupported.append(
+                UnsupportedItem(0, "Msat = 0 with regional Msat > 0", "Msat", msg, "unsupported")
+            )
+            blockers.append(msg)
+        else:
+            blockers.append("missing positive saturation magnetization Msat")
 
     if not solver_stages:
         blockers.append("no Relax(), Minimize(), Run(), or Steps() solver stage")
@@ -291,6 +275,27 @@ def emit_fullmag_script(
     dbulk_num = float(dbulk_val) if isinstance(dbulk_val, (int, float)) else 0.0
     if dind_num != 0.0 and dbulk_num != 0.0:
         blockers.append("Dind and Dbulk cannot both be nonzero simultaneously")
+
+    if bool(first_snap.get("openbc", False)):
+        msg = "OpenBC=true is not supported; Fullmag uses Neumann exchange/DMI boundary conditions"
+        unsupported.append(UnsupportedItem(0, "OpenBC = true", "OpenBC", msg, "unsupported"))
+        blockers.append(msg)
+
+    nodemag_raw = first_snap.get("nodemagspins", 0.0)
+    if not isinstance(nodemag_raw, TimeExpr) and float(nodemag_raw) != 0.0:
+        msg = "NoDemagSpins != 0 is not supported in Fullmag"
+        unsupported.append(
+            UnsupportedItem(0, f"NoDemagSpins = {nodemag_raw}", "NoDemagSpins", msg, "unsupported")
+        )
+        blockers.append(msg)
+
+    px, py, pz = first_pbc
+    if dbulk_num != 0.0 and not (px > 0 and py > 0 and pz > 0):
+        msg = "Fullmag BulkDMI requires 3D periodic boundaries (SetPBC(px>0, py>0, pz>0))"
+        unsupported.append(
+            UnsupportedItem(0, f"Dbulk = {dbulk_num} without 3D PBC", "Dbulk", msg, "unsupported")
+        )
+        blockers.append(msg)
 
     lines: list[str] = [
         '"""Auto-translated from MuMax3 (.mx3) into canonical Fullmag Python DSL."""',
@@ -316,17 +321,50 @@ def emit_fullmag_script(
         )
         lines.append(f"study.cell({fmt_float(cx)}, {fmt_float(cy)}, {fmt_float(cz)})")
 
-        px, py, pz = first_pbc
-        if px > 0 or py > 0 or pz > 0:
-            lines.append(
-                f"study.pbc(x={px > 0}, y={py > 0}, z={pz > 0}, "
-                f'demag="truncated_images", images=({px}, {py}, {pz}))'
-            )
+        if px < 0 or py < 0 or pz < 0:
+            msg = f"negative SetPBC counts {(px, py, pz)} are invalid"
+            unsupported.append(UnsupportedItem(0, f"SetPBC({px}, {py}, {pz})", "SetPBC", msg, "unsupported"))
+            blockers.append(msg)
+        elif px > 0 or py > 0 or pz > 0:
+            if (2 * px + 1) * (2 * py + 1) * (2 * pz + 1) > 1_000_000:
+                msg = f"PBC image count {(px, py, pz)} exceeds Fullmag MAX_PERIODIC_IMAGE_TERMS (1,000,000)"
+                unsupported.append(UnsupportedItem(0, f"SetPBC({px}, {py}, {pz})", "SetPBC", msg, "unsupported"))
+                blockers.append(msg)
+            else:
+                if any(p == 1 for p in (px, py, pz)):
+                    unsupported.append(
+                        UnsupportedItem(
+                            0,
+                            f"SetPBC({px}, {py}, {pz})",
+                            "SetPBC",
+                            "MuMax3 SetPBC with count=1 wraps +-(N-1) at zero shift whereas Fullmag images=1 sums {-1, 0, +1} periods",
+                            "partial",
+                        )
+                    )
+                lines.append(
+                    f"study.pbc(x={px > 0}, y={py > 0}, z={pz > 0}, "
+                    f'demag="truncated_images", images=({px}, {py}, {pz}))'
+                )
 
         edge_smooth = int(first_snap.get("edgesmooth", 0))
         if edge_smooth > 0:
-            bc_mode = "full" if edge_smooth >= 4 else "volume"
-            lines.append(f'study.boundary_correction("{bc_mode}")')
+            if px > 0 or py > 0 or pz > 0:
+                msg = "Fullmag FDM capability-gates boundary_correction='volume' with periodic boundaries (SetPBC)"
+                unsupported.append(
+                    UnsupportedItem(0, f"EdgeSmooth = {edge_smooth} with SetPBC", "EdgeSmooth", msg, "unsupported")
+                )
+                blockers.append(msg)
+            lines.append('study.boundary_correction("volume")')
+            if edge_smooth != 4:
+                unsupported.append(
+                    UnsupportedItem(
+                        0,
+                        f"EdgeSmooth = {edge_smooth}",
+                        "EdgeSmooth",
+                        f"MuMax3 EdgeSmooth={edge_smooth} ({edge_smooth}^3 sub-cells) mapped to Fullmag boundary_correction='volume' (fixed 4^3 sub-cells)",
+                        "partial",
+                    )
+                )
 
         # Solid geometry
         shape_expr: str | None = None
@@ -360,10 +398,23 @@ def emit_fullmag_script(
         aex_num = _resolve_scalar_param(
             first_snap, "aex", "Aex", unsupported, state.final_env, eval_time_zero=True
         )
-        if "aex" in first_assigned and aex_num == 0.0:
-            lines.append("study.disable_exchange()")
-        elif aex_num > 0.0:
+        reg_aex_pos = any(
+            isinstance(rp.get("aex"), (int, float)) and float(rp["aex"]) > 0.0
+            for rp in reg_override_source
+        )
+        if aex_num == 0.0:
+            if reg_aex_pos:
+                msg = "global Aex is 0/unset with positive regional Aex; Fullmag requires positive base body.Aex"
+                unsupported.append(UnsupportedItem(0, "Aex = 0 with regional Aex > 0", "Aex", msg, "unsupported"))
+                blockers.append(msg)
+                has_exchange = False
+            else:
+                lines.append("study.disable_exchange()")
+                lines.append("body.Aex = 1e-12  # placeholder required by Material; exchange disabled")
+                has_exchange = False
+        else:
             lines.append(f"body.Aex = {fmt_float(aex_num)}")
+            has_exchange = True
 
         # Trap 6: MuMax3 defaults alpha=0.0 whereas Fullmag defaults alpha=0.01
         alpha_num = _resolve_scalar_param(
@@ -489,11 +540,23 @@ def emit_fullmag_script(
             _emit_absorbing_boundary(lines, state.absorbing_boundary, unsupported)
 
         temp_val = first_snap.get("temp", 0.0)
+        temp_num = 0.0
         if isinstance(temp_val, TimeExpr):
             unsupported.append(UnsupportedItem(0, "Temp = <time_expr>", "Temp", "time-dependent Temp(t) is not supported", "partial"))
         elif float(temp_val) > 0.0:
+            temp_num = float(temp_val)
+            if first_therm_seed is None or first_therm_seed <= 0:
+                unsupported.append(
+                    UnsupportedItem(
+                        0,
+                        f"ThermSeed({first_therm_seed})",
+                        "ThermSeed",
+                        "MuMax3 default/non-positive ThermSeed is deterministic, whereas Fullmag requires seed >= 1 (seed=None uses system entropy)",
+                        "partial",
+                    )
+                )
             seed_arg = f", seed={first_therm_seed}" if (first_therm_seed is not None and first_therm_seed > 0) else ", seed=None"
-            lines.append(f"study.thermal_noise({fmt_float(float(temp_val))}{seed_arg})")
+            lines.append(f"study.thermal_noise({fmt_float(temp_num)}{seed_arg})")
 
         _emit_spin_torque(
             lines,
@@ -504,112 +567,31 @@ def emit_fullmag_script(
             params_map=first_snap,
             blockers=blockers,
         )
+        has_emitted_stt = any("study.spin_torque(" in ln for ln in lines)
 
-        # Solver settings (Rule 1)
-        sid = int(first_snap.get("solver_id", state.solver_id))
-        integrator = _SOLVER_ID_MAP.get(sid)
-        if integrator is None:
-            unsupported.append(
-                UnsupportedItem(
-                    state.solver_history[-1][1] if state.solver_history else 0,
-                    f"SetSolver({sid})",
-                    "SetSolver",
-                    f"MuMax3 solver code {sid} has no direct Fullmag integrator equivalent; using 'auto'",
-                    "partial",
-                )
-            )
-            integrator = "auto"
-
-        gamma_ll = float(first_snap.get("gammall", g.get("gammall", 1.7595e11)))
-        solver_parts = [f'integrator="{integrator}"', f"gamma={fmt_float(gamma_ll)} * 4e-7 * math.pi"]
-        fix_dt = float(first_snap.get("fixdt", g.get("fixdt", 0.0)))
-        min_dt = float(first_snap.get("mindt", g.get("mindt", 0.0)))
-        max_dt = float(first_snap.get("maxdt", g.get("maxdt", 0.0)))
-        max_err = float(first_snap.get("maxerr", g.get("maxerr", 1e-5)))
-        max_angle = float(first_snap.get("maxangle", g.get("maxangle", 0.0)))
-        if fix_dt > 0.0:
-            solver_parts.append(f"fix_dt={fmt_float(fix_dt)}")
-        elif max_angle > 0.0:
-            at_parts = [f"rtol={fmt_float(max_err)}", f"max_spin_rotation={fmt_float(max_angle)}"]
-            if min_dt > 0.0:
-                at_parts.append(f"dt_min={fmt_float(min_dt)}")
-            if max_dt > 0.0:
-                at_parts.append(f"dt_max={fmt_float(max_dt)}")
-            solver_parts.append(f"adaptive_timestep=fm.AdaptiveTimestep({', '.join(at_parts)})")
-        else:
-            solver_parts.append(f"max_err={fmt_float(max_err)}")
-            if min_dt > 0.0:
-                solver_parts.append(f"dt_min={fmt_float(min_dt)}")
-            if max_dt > 0.0:
-                solver_parts.append(f"dt_max={fmt_float(max_dt)}")
-        lines.append(f"study.solver({', '.join(solver_parts)})")
+        # Solver settings (Rule 1 + Finding 10)
+        emit_solver_settings(
+            lines,
+            state,
+            first_snap,
+            first_assigned,
+            g,
+            solver_stages,
+            unsupported,
+            warnings,
+            blockers,
+        )
 
         _emit_b_ext_add_terms(lines, state.b_ext_extra_terms, world_size, cell, grid, state, unsupported)
 
-        # Outputs: TableAutoSave BEFORE TableAdd (Rule 13 & 14)
-        table_quantities = ["step", "t", "mx", "my", "mz", "e_total", "max_torque"]
-        table_add_exprs: list[str] = []
-        for qname, qline in state.table_add:
-            ql = qname.lower()
-            if ql == "m":
-                if "body.m" not in table_add_exprs:
-                    table_add_exprs.append("body.m")
-            elif ql.startswith("m.comp("):
-                comp_idx = ql[7:-1].strip()
-                axis = {"0": "x", "1": "y", "2": "z"}.get(comp_idx)
-                if axis and f"body.m.{axis}" not in table_add_exprs:
-                    table_add_exprs.append(f"body.m.{axis}")
-            elif ql in _TABLE_SCALAR_MAP:
-                mapped = _TABLE_SCALAR_MAP[ql]
-                if mapped not in table_quantities:
-                    table_quantities.append(mapped)
-            else:
-                    unsupported.append(
-                        UnsupportedItem(
-                            qline,
-                            f"TableAdd({qname!r})",
-                            "TableAdd",
-                            f"Fullmag tableadd() only supports body.m[.x/.y/.z] and known global scalar quantities, not {qname!r}",
-                            "unsupported",
-                        )
-                    )
-
-        if state.table_autosave_period is not None and state.table_autosave_period > 0.0:
-            q_lit = "[" + ", ".join(f'"{q}"' for q in table_quantities) + "]"
-            lines.append(f"study.tableautosave({fmt_float(state.table_autosave_period)}, quantities={q_lit})")
-            for expr_str in table_add_exprs:
-                lines.append(f"study.tableadd({expr_str})")
-        elif table_add_exprs:
-            lines.append('study.tableautosave(1e-12, quantities=["step", "t", "mx", "my", "mz", "e_total", "max_torque"])')
-            for expr_str in table_add_exprs:
-                lines.append(f"study.tableadd({expr_str})")
-
-        for qname, period, qline in state.auto_saves:
-            mapped_f = _FIELD_SAVE_MAP.get(qname.lower())
-            if mapped_f is not None and period > 0.0:
-                lines.append(f'study.save("{mapped_f}", every={fmt_float(period)})')
-            else:
-                unsupported.append(
-                    UnsupportedItem(qline, f"AutoSave({qname!r}, {period})", "AutoSave", f"field quantity {qname!r} is not in Fullmag _KNOWN_FIELDS", "unsupported")
-                )
-
-        for qname, period, qline in state.auto_snapshots:
-            mapped_f = _FIELD_SAVE_MAP.get(qname.lower())
-            if mapped_f is not None and period > 0.0:
-                lines.append(f'study.snapshot("{mapped_f}", every={fmt_float(period)})')
-            else:
-                unsupported.append(
-                    UnsupportedItem(qline, f"AutoSnapshot({qname!r}, {period})", "AutoSnapshot", f"snapshot quantity {qname!r} is not supported", "unsupported")
-                )
-
         # Stages & multi-stage B_ext updates (Rule 9 & 12)
+        stage_specs_by_idx: dict[int, tuple[tuple[Any, ...], str, float, float]] = {}
+        needs_stage_drives = False
         if solver_stages:
             first_b = stage_b_vals[0]
             all_uniform_static = all(
                 isinstance(bv, Mx3Vector) and not bv.depends_on_t() for bv in stage_b_vals
             )
-
-            stage_specs_by_idx: dict[int, tuple[tuple[Any, ...], str, float, float]] = {}
             fm_cum_t = 0.0
             reported_b_add_reset = False
             b_add_has_time = any(
@@ -658,6 +640,32 @@ def emit_fullmag_script(
                 len(distinct_b) > 1
                 or any(to != "absolute" for (_bk, to, _ob, _st) in stage_specs_by_idx.values())
             )
+            has_static_zeeman = (not needs_stage_drives) and _has_static_b_comp(first_b)
+            has_any_drive = (
+                bool(state.b_ext_extra_terms)
+                or any("b_ext" in rp for rp in reg_override_source)
+                or any(_b_val_key(bv) != _b_val_key(Mx3Vector(0.0, 0.0, 0.0)) for bv in stage_b_vals)
+            )
+        else:
+            b_fallback = first_snap.get("b_ext", Mx3Vector(0.0, 0.0, 0.0))
+            has_static_zeeman = _has_static_b_comp(b_fallback)
+            has_any_drive = has_static_zeeman or bool(state.b_ext_extra_terms) or any("b_ext" in rp for rp in reg_override_source)
+
+        # Outputs: TableAutoSave BEFORE TableAdd (Rule 13 & 14 + Finding 9)
+        emit_observables(
+            lines,
+            state,
+            unsupported,
+            has_exchange=has_exchange,
+            has_demag=bool(first_snap.get("enabledemag", True)),
+            has_static_zeeman=has_static_zeeman,
+            has_any_drive=has_any_drive,
+            dind_num=dind_emit,
+            dbulk_num=dbulk_emit,
+            temp_num=temp_num,
+        )
+
+        if solver_stages:
 
             active_mask_ant: str | None = None
             active_stage_drive_ids: list[str] = []
@@ -688,6 +696,9 @@ def emit_fullmag_script(
             save_counter = 0
             constraints_arg = f", constraints=[{frozen_constraint_var}]" if frozen_constraint_var else ""
             seen_first_solver = False
+            reported_temp_relax = False
+            reported_relax_thresh = False
+            reported_minimize_stop = False
             for st_idx, st in enumerate(state.stages):
                 if st.kind in {"save", "save_as"}:
                     if st.save_target and st.save_target.lower() == "m":
@@ -785,12 +796,52 @@ def emit_fullmag_script(
                             prev_drive_spec = cur_drive_spec
 
                 if st.kind == "relax":
+                    if temp_num > 0.0 and not reported_temp_relax:
+                        msg = "Fullmag rejects Relax when Temp > 0 (MuMax3 temporarily disables thermal noise during Relax)"
+                        unsupported.append(UnsupportedItem(st.line, f"Relax() with Temp={temp_num}", "Relax", msg, "unsupported"))
+                        blockers.append(msg)
+                        reported_temp_relax = True
+                    if has_emitted_stt:
+                        msg = "Fullmag rejects Relax when Slonczewski/Zhang-Li spin torque is active"
+                        unsupported.append(UnsupportedItem(st.line, "Relax() with spin torque", "Relax", msg, "unsupported"))
+                        blockers.append(msg)
+                    if float(first_snap.get("relaxtorquethreshold", -1.0)) <= 0.0 and not reported_relax_thresh:
+                        unsupported.append(
+                            UnsupportedItem(
+                                st.line,
+                                "Relax()",
+                                "Relax",
+                                "MuMax3 RelaxTorqueThreshold <= 0 uses adaptive energy+torque tightening; Fullmag uses fixed tolT=1e-6",
+                                "partial",
+                            )
+                        )
+                        reported_relax_thresh = True
                     lines.append(
                         f"study.stages.add_relax(tolT={fmt_float(tol_t)}, max_steps=100000, "
                         f"relax_alpha=1.0, max_err=1e-5, dt_min=1e-15, dt_max=1e-11{constraints_arg})"
                     )
                     emitted_solver_stages += 1
                 elif st.kind == "minimize":
+                    if temp_num > 0.0 and not reported_temp_relax:
+                        msg = "Fullmag rejects Minimize when Temp > 0 (MuMax3 temporarily disables thermal noise during Minimize)"
+                        unsupported.append(UnsupportedItem(st.line, f"Minimize() with Temp={temp_num}", "Minimize", msg, "unsupported"))
+                        blockers.append(msg)
+                        reported_temp_relax = True
+                    if has_emitted_stt:
+                        msg = "Fullmag rejects Minimize when Slonczewski/Zhang-Li spin torque is active"
+                        unsupported.append(UnsupportedItem(st.line, "Minimize() with spin torque", "Minimize", msg, "unsupported"))
+                        blockers.append(msg)
+                    if not reported_minimize_stop:
+                        unsupported.append(
+                            UnsupportedItem(
+                                st.line,
+                                "Minimize()",
+                                "Minimize",
+                                "MuMax3 MinimizerStop compares dimensionless max|dm| whereas Fullmag add_minimize uses tolT [T]",
+                                "partial",
+                            )
+                        )
+                        reported_minimize_stop = True
                     lines.append(
                         f"study.stages.add_minimize(tolT={fmt_float(min_stop)}, max_steps={min_steps}{constraints_arg})"
                     )

@@ -339,7 +339,7 @@ class TestMx3InterpreterAndEmitter(unittest.TestCase):
         self.assertTrue(res_td.ast_valid)
         # Note TwoDomain(left, wall, right) maps to two_domain(left, right, wall, normal_axis="x")
         self.assertIn(
-            'fm.texture.two_domain((1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), normal_axis="x")',
+            'fm.texture.two_domain((1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), normal_axis="x", wall_width=4e-09)',
             res_td.script,
         )
 
@@ -389,7 +389,7 @@ class TestMx3InterpreterAndEmitter(unittest.TestCase):
         Lambda = 1.5
         EpsilonPrime = 0.2
         m = Uniform(1, 0, 0)
-        ExpectB("relax_ok", Relax(), true)
+        Run(1e-10)
         """
         res = translate_mx3(src_sl)
         self.assertTrue(res.ast_valid)
@@ -399,10 +399,23 @@ class TestMx3InterpreterAndEmitter(unittest.TestCase):
         self.assertIn("free_layer_thickness_m=", res.script)
         self.assertIn("stack_normal=(0.0, 0.0, -1.0)", res.script)
         self.assertNotIn("fixed_layer_position", res.script)
-        self.assertIn("study.stages.add_relax(", res.script)
-        self.assertNotIn("solver_tol", res.script)
-        self.assertNotIn("dE_tol", res.script)
-        self.assertGreater(len(res.harness), 0)
+
+        src_rel = """
+        SetGridSize(16, 16, 1)
+        SetCellSize(2e-9, 2e-9, 2e-9)
+        Msat = 800e3
+        Aex = 13e-12
+        alpha = 0.02
+        m = Uniform(1, 0, 0)
+        ExpectB("relax_ok", Relax(), true)
+        """
+        res_rel = translate_mx3(src_rel)
+        self.assertTrue(res_rel.ast_valid)
+        self.assertTrue(res_rel.runnable)
+        self.assertIn("study.stages.add_relax(", res_rel.script)
+        self.assertNotIn("solver_tol", res_rel.script)
+        self.assertNotIn("dE_tol", res_rel.script)
+        self.assertGreater(len(res_rel.harness), 0)
 
     def test_rule12_13_14_15_16_sinc_field_table_order_and_dmi_aex0(self) -> None:
         src = """

@@ -57,7 +57,7 @@ from .interpreter_state import (
     UnsupportedItem,
     _default_globals,
 )
-from .registry import lookup_symbol
+from .registry import API_REGISTRY, lookup_symbol
 from .stdlib import STDLIB_FUNCS, call_stdlib, safe_int
 from .values import (
     CallTimeExpr,
@@ -679,23 +679,40 @@ class _Interpreter(_InterpreterOpsMixin):
             self._set_compat_mesh(key, val, line)
             self.state.supported_statements.append(f"L{line}: {raw_name} = {val}")
             return
-        if key in _SCALAR_PARAMS or key in _SCALAR_EXCITATIONS:
-            self.state.globals_map[key] = val
-            self.state.supported_statements.append(f"L{line}: {raw_name} = ...")
-            return
-        if key in _VECTOR_PARAMS or key in _VECTOR_EXCITATIONS or key in _GLOBAL_VECTOR_VARS:
-            self.state.globals_map[key] = val
-            self.state.supported_statements.append(f"L{line}: {raw_name} = ...")
-            return
-        if key in _GLOBAL_SCALAR_OR_BOOL_VARS:
-            self.state.globals_map[key] = val
-            self.state.supported_statements.append(f"L{line}: {raw_name} = ...")
-            return
-        if key in {"enabledemag", "doprecess", "openbc", "edgecarryshift", "shiftgeom", "shiftm", "shiftregions", "enableoersted", "disablezhanglitorque", "disableslonczewskitorque"}:
+        if key == "enabledemag":
             self.state.globals_map[key] = bool(val)
             self.state.supported_statements.append(f"L{line}: {raw_name} = {bool(val)}")
             return
+        if key == "openbc":
+            self.state.globals_map[key] = bool(val)
+            if not bool(val):
+                self.state.supported_statements.append(f"L{line}: {raw_name} = False")
+            return
+        if key in {"edgecarryshift", "shiftgeom", "shiftm", "shiftregions", "enableoersted"}:
+            self.state.globals_map[key] = bool(val)
+        elif key in {"doprecess", "disablezhanglitorque", "disableslonczewskitorque"}:
+            self.state.globals_map[key] = bool(val)
+            self.state.supported_statements.append(f"L{line}: {raw_name} = {bool(val)}")
+            return
+        elif key in {"nodemagspins", "demagaccuracy"}:
+            self.state.globals_map[key] = val
+            if key == "nodemagspins" and float(val) == 0.0:
+                self.state.supported_statements.append(f"L{line}: {raw_name} = 0")
+            return
+
+        reg_entry = API_REGISTRY.get(key)
         self.state.globals_map[key] = val
+        if reg_entry is not None and reg_entry.mapping_status == "unsupported":
+            self.state.unsupported.append(
+                UnsupportedItem(
+                    line=line,
+                    text=f"{raw_name} = ...",
+                    symbol=reg_entry.name,
+                    reason=reg_entry.notes or f"{reg_entry.name} is not supported in Fullmag",
+                    status="unsupported",
+                )
+            )
+            return
         self.state.supported_statements.append(f"L{line}: {raw_name} = ...")
 
     def eval_deferred_and_fix(self, expr: Expr) -> Any:
