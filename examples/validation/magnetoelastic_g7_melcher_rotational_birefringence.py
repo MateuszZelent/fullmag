@@ -230,7 +230,7 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
     disp_shear = 4.0e-13  # gamma0 = 1e-5
     dt = 1.0e-22
 
-    def eval_hmel_for_shear(axis: str) -> float:
+    def eval_hmel_for_shear(axis: str) -> tuple[float, dict[str, Any]]:
         fm.reset()
         st = fm.study(f"g7_matel_{axis}")
         st.engine("fdm")
@@ -265,12 +265,12 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
         ir = st.to_ir(stage_index=0, include_geometry_assets=False)
         ir = _attach_zarr_stage_autosave(ir, stage_id=f"g7_matel_{axis}", fields=("H_eff",), scalars=("E_mel",), every_s=dt)
         out = work_dir / f"g7_matel_{axis}.zarr"
-        run_problem_direct(ir, until_s=dt, out_dir=out)
+        summary, out = run_problem_direct(ir, until_s=dt, out_dir=out)
         h_arr = _load_zarr_frames(out, "H_eff")[-1]
-        return float(np.mean(h_arr[:, 0]))
+        return float(np.mean(h_arr[:, 0])), summary
 
-    hx_kz = eval_hmel_for_shear("z")  # proportional to (B2 - Ku1)
-    hx_kx = eval_hmel_for_shear("x")  # proportional to (B2 + Ku1)
+    hx_kz, summary_z = eval_hmel_for_shear("z")  # proportional to (B2 - Ku1)
+    hx_kx, summary_x = eval_hmel_for_shear("x")  # proportional to (B2 + Ku1)
     ratio_mat_meas = abs(hx_kz) / abs(hx_kx)
     err_mat = abs(ratio_mat_meas - ratio_mat_exact) / ratio_mat_exact
     assert err_mat < 1.0e-9, f"[G7:mat_elem] ratio={ratio_mat_meas:.12f} vs {ratio_mat_exact:.12f} (err={err_mat:.3e})"
@@ -384,6 +384,7 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
     return {
         "ratio_mat_exact": ratio_mat_exact,
         "ratio_mat_meas": ratio_mat_meas,
+        "shear_summaries": {"z": summary_z, "x": summary_x},
         "err_mat": err_mat,
         "ratio_3d_exact": ratio_3d_exact,
         "spec_by_dev": spec_results,
@@ -646,29 +647,59 @@ def _run_power_identity_and_angular_momentum(work_dir: Path) -> dict[str, Any]:
     }
 
 
+def _matrix_element_case(work_dir: Path, mel: dict[str, Any], archives: dict[str, str]) -> dict[str, Any]:
+    lanes = {"cpu_reference": "fdm_cpu_reference", "fdm_cpu_reference": "fdm_cpu_reference",
+             "fdm_cpu_native_hpc": "fdm_cpu_native_hpc"}
+    resolved_lane = None
+    runs = {}
+    digests = {}
+    for role, axis in (("numerator", "z"), ("denominator", "x")):
+        key = f"g7_matel_{axis}"
+        out = work_dir / f"{key}.zarr"
+        summary = mel["shear_summaries"][axis]
+        if (summary.get("status") != "completed" or type(summary.get("final_step")) is not int
+                or summary["final_step"] < 0 or not summary.get("output_dir")
+                or Path(summary["output_dir"]).resolve() != out.resolve() or not (out / "metadata.json").is_file()):
+            raise ValueError(f"G7 {key}: missing completed native run for {out}")
+        # The CLI summary identifies this run; its metadata supplies the observed engine.
+        engine, receipt = extract_lane_and_receipt(out, {})
+        resolved = receipt.get("resolved_execution") or {}
+        expected = {"backend": "fdm", "device": "cpu", "precision": "double", "mode": "strict"}
+        if (engine not in lanes or receipt.get("fallback_occurred") is not False
+                or any(resolved.get(k) != v for k, v in expected.items())):
+            raise ValueError(f"G7 {key}: expected strict double FDM CPU without fallback, got {receipt}")
+        lane = lanes[engine]
+        if resolved_lane is not None and resolved_lane != lane:
+            raise ValueError(f"G7 matrix comparison used different CPU realizations: {resolved_lane}, {lane}")
+        resolved_lane = lane
+        digests[key] = zarr_tree_sha256(out)
+        runs[role] = {"archive_key": key, "output_dir": summary["output_dir"], "status": summary["status"],
+                      "final_step": summary["final_step"], **receipt}
+    archives.update(digests)
+    return {
+        "case_id": "g7_melcher_matrix_element_ratio",
+        "geometry": "40nm isotropic-elastic uniaxial cube (m0 || z || e_u, Ku1=1 MPa, B2=3 MPa)",
+        "boundary_conditions": "Pure affine shear d_z u_x (k || z) vs d_x u_z (k || x), demag=False",
+        "si_parameters": {"B2_MPa": 3.0, "Ku1_MPa": 1.0},
+        "observable_definition": "Mass-normalized single-polarization coupling matrix-element ratio |H_mel(d_z u_x)| / |H_mel(d_x u_z)| vs |B2 - Ku1| / |B2 + Ku1|",
+        "reference_oracle": {"ratio_mat_elem": mel["ratio_mat_exact"]},
+        "measured_value": {"ratio_mat_elem": mel["ratio_mat_meas"]},
+        "error_norm": {"rel_err": mel["err_mat"]},
+        "tolerance": 1.0e-9,
+        "passed": True,
+        "resolved_execution_lane": resolved_lane,
+        "execution_receipt": {"probe": "direct_hmel_shear_ratio", "runs": runs},
+        "zarr_archive_sha256": archives[runs["numerator"]["archive_key"]],
+    }
+
+
 def run_g7(work_dir: Path) -> dict[str, Any]:
     cases: list[dict[str, Any]] = []
     archives: dict[str, str] = {}
 
     print("[G7] Part 1: Melcher rotational birefringence (matrix-element ratio & sqrt(2) 3D spectral gap ratio)...")
     mel = _run_melcher_birefringence(work_dir)
-    cases.append(
-        {
-            "case_id": "g7_melcher_matrix_element_ratio",
-            "geometry": "40nm isotropic-elastic uniaxial cube (m0 || z || e_u, Ku1=1 MPa, B2=3 MPa)",
-            "boundary_conditions": "Pure affine shear d_z u_x (k || z) vs d_x u_z (k || x), demag=False",
-            "si_parameters": {"B2_MPa": 3.0, "Ku1_MPa": 1.0},
-            "observable_definition": "Mass-normalized single-polarization coupling matrix-element ratio |H_mel(d_z u_x)| / |H_mel(d_x u_z)| vs |B2 - Ku1| / |B2 + Ku1|",
-            "reference_oracle": {"ratio_mat_elem": mel["ratio_mat_exact"]},
-            "measured_value": {"ratio_mat_elem": mel["ratio_mat_meas"]},
-            "error_norm": {"rel_err": mel["err_mat"]},
-            "tolerance": 1.0e-9,
-            "passed": True,
-            "resolved_execution_lane": "fdm_cpu_reference",
-            "execution_receipt": {"probe": "direct_hmel_shear_ratio"},
-            "zarr_archive_sha256": zarr_tree_sha256(work_dir / "g7_matel_z.zarr"),
-        }
-    )
+    cases.append(_matrix_element_case(work_dir, mel, archives))
     print(f"  PASS Matrix-element ratio: {mel['ratio_mat_meas']:.12f} vs {mel['ratio_mat_exact']:.12f} (err={mel['err_mat']:.2e})")
 
     for dev, sp in mel["spec_by_dev"].items():

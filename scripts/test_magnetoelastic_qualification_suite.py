@@ -324,6 +324,59 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 write_measurement_archive(out, {}, {"gap_MHz": float("nan")})
 
+    def test_g7_matrix_ratio_indexes_both_measured_fields(self) -> None:
+        import struct
+        from examples.validation import magnetoelastic_g7_melcher_rotational_birefringence as g7
+
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            metrics = {"ratio_mat_meas": 0.5, "ratio_mat_exact": 0.5, "err_mat": 0.0, "shear_summaries": {}}
+            resolved = {"backend": "fdm", "device": "cpu", "precision": "double", "mode": "strict"}
+            provenance = {"execution_resolution": {"resolved_execution": resolved, "fallback_occurred": False}}
+            def write_metadata(axis, engine):
+                out = work / f"g7_matel_{axis}.zarr"
+                (out / "metadata.json").write_text(json.dumps({
+                    "execution_provenance": {"execution_engine": engine, "precision": "double", **provenance},
+                }))
+                metrics["shear_summaries"][axis] = {"status": "completed", "final_step": 1, "output_dir": str(out)}
+
+            paths = {}
+            for axis, field in (("z", 2.0), ("x", 4.0)):
+                group = work / f"g7_matel_{axis}.zarr" / "state.zarr"
+                dataset = group / "stages" / f"g7_matel_{axis}" / "fields" / "H_eff"
+                dataset.mkdir(parents=True)
+                (group / ".zgroup").write_text('{"zarr_format":2}')
+                paths[axis] = dataset / "0.0.0"
+                paths[axis].write_bytes(struct.pack("<3d", field, 0.0, 0.0))
+
+            write_metadata("z", "cpu_reference")
+            write_metadata("x", "fdm_cpu_reference")
+            archives = {}
+            case = g7._matrix_element_case(work, metrics, archives)
+            expected = {key: g7.zarr_tree_sha256(work / f"{key}.zarr") for key in ("g7_matel_z", "g7_matel_x")}
+            self.assertEqual(archives, expected)
+            self.assertEqual(case["zarr_archive_sha256"], expected["g7_matel_z"])
+            self.assertEqual(case["resolved_execution_lane"], "fdm_cpu_reference")
+            runs = case["execution_receipt"]["runs"]
+            self.assertEqual((runs["numerator"]["archive_key"], runs["numerator"]["execution_engine"]), ("g7_matel_z", "cpu_reference"))
+            self.assertEqual((runs["denominator"]["archive_key"], runs["denominator"]["execution_engine"]), ("g7_matel_x", "fdm_cpu_reference"))
+            paths["x"].write_bytes(struct.pack("<3d", -4.0, 0.0, 0.0))
+            g7._matrix_element_case(work, metrics, archives)
+            self.assertNotEqual(archives["g7_matel_x"], expected["g7_matel_x"])
+            self.assertEqual(archives["g7_matel_z"], expected["g7_matel_z"])
+            write_metadata("x", "fdm_cpu_native_hpc")
+            with self.assertRaisesRegex(ValueError, "different CPU realizations"):
+                g7._matrix_element_case(work, metrics, {})
+            write_metadata("z", "fdm_cpu_native_hpc")
+            self.assertEqual(g7._matrix_element_case(work, metrics, {})["resolved_execution_lane"], "fdm_cpu_native_hpc")
+            provenance["execution_resolution"]["fallback_occurred"] = True
+            write_metadata("x", "fdm_cpu_native_hpc")
+            with self.assertRaisesRegex(ValueError, "without fallback"):
+                g7._matrix_element_case(work, metrics, {})
+            metrics["shear_summaries"]["z"]["output_dir"] = metrics["shear_summaries"]["x"]["output_dir"]
+            with self.assertRaisesRegex(ValueError, "missing completed native run"):
+                g7._matrix_element_case(work, metrics, {})
+
     def test_g8_requires_each_rank_count_and_finite_measurement(self) -> None:
         from examples.validation.magnetoelastic_g8_four_lane_parity import _fdm_mpi_error
 
