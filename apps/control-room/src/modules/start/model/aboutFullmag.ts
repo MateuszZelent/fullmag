@@ -67,7 +67,7 @@ export const FULLMAG_LICENSE =
   "FullMag is free software, licensed under the GNU General Public License, version 3 or any later version (GPL-3.0-or-later). The full text is in the LICENSE file at the repository root; the fullmag Python package ships the same text.";
 
 export const FULLMAG_FUNDING =
-  "Mateusz Zelent acknowledges funding from the European Union's Horizon Europe programme under HORIZON-MSCA-2024-PF-01, Marie Skłodowska-Curie Grant Agreement No. 101208951 (CNMA).";
+  "Mateusz Zelent acknowledges funding from the European Union's Horizon Europe programme under HORIZON-MSCA-2024-PF-01, Marie Skłodowska-Curie Grant Agreement No. 101208951 (CNMA) and the Poznan Supercomputing and Networking Center (Grant No. PL0095-01 and PL0095-02).";
 
 /* ── Rich structured extensions derived from the repository README ────────── */
 
