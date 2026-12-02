@@ -568,6 +568,15 @@ BooleanOperandToggle = TypedDict(
     total=False,
 )
 
+ByteRange = TypedDict(
+    'ByteRange',
+    {
+        'end': 'int',
+        'start': 'int',
+    },
+    total=False,
+)
+
 CapabilityMap = Dict[str, Any]
 
 CommandDetailResource = TypedDict(
@@ -869,6 +878,8 @@ CurrentRunResource = TypedDict(
     total=False,
 )
 
+DiskWritePolicy = Literal['direct', 'explicit_save_only', 'export_copy_only', 'host_dialog_required']
+
 DisplaySelection = TypedDict(
     'DisplaySelection',
     {
@@ -898,6 +909,101 @@ DomainSummary = TypedDict(
         'cell_count': 'int',
         'discretization': 'str',
         'generation_id': 'str',
+    },
+    total=False,
+)
+
+EditabilityClass = Union['EditabilityClassLiteral', 'EditabilityClassUnitScaledLiteral', 'EditabilityClassSingleConstRef', 'EditabilityClassComplexExpr', 'EditabilityClassEnvRead', 'EditabilityClassDictLookup', 'EditabilityClassLoopGenerated', 'EditabilityClassUnpackedKwargs', 'EditabilityClassBranchBound', 'EditabilityClassHelperIndirected', 'EditabilityClassUnmapped']
+
+EditabilityClassBranchBound = TypedDict(
+    'EditabilityClassBranchBound',
+    {
+        'kind': "Literal['branch_bound']",
+    },
+    total=False,
+)
+
+EditabilityClassComplexExpr = TypedDict(
+    'EditabilityClassComplexExpr',
+    {
+        'kind': "Literal['complex_expr']",
+    },
+    total=False,
+)
+
+EditabilityClassDictLookup = TypedDict(
+    'EditabilityClassDictLookup',
+    {
+        'kind': "Literal['dict_lookup']",
+    },
+    total=False,
+)
+
+EditabilityClassEnvRead = TypedDict(
+    'EditabilityClassEnvRead',
+    {
+        'kind': "Literal['env_read']",
+    },
+    total=False,
+)
+
+EditabilityClassHelperIndirected = TypedDict(
+    'EditabilityClassHelperIndirected',
+    {
+        'kind': "Literal['helper_indirected']",
+    },
+    total=False,
+)
+
+EditabilityClassLiteral = TypedDict(
+    'EditabilityClassLiteral',
+    {
+        'kind': "Literal['literal']",
+    },
+    total=False,
+)
+
+EditabilityClassLoopGenerated = TypedDict(
+    'EditabilityClassLoopGenerated',
+    {
+        'kind': "Literal['loop_generated']",
+    },
+    total=False,
+)
+
+EditabilityClassSingleConstRef = TypedDict(
+    'EditabilityClassSingleConstRef',
+    {
+        'def_span': 'ByteRange',
+        'kind': "Literal['single_const_ref']",
+        'symbol': 'str',
+        'usage_count': 'int',
+    },
+    total=False,
+)
+
+EditabilityClassUnitScaledLiteral = TypedDict(
+    'EditabilityClassUnitScaledLiteral',
+    {
+        'factor_symbol': 'str',
+        'kind': "Literal['unit_scaled_literal']",
+        'scale_si': 'float',
+    },
+    total=False,
+)
+
+EditabilityClassUnmapped = TypedDict(
+    'EditabilityClassUnmapped',
+    {
+        'kind': "Literal['unmapped']",
+    },
+    total=False,
+)
+
+EditabilityClassUnpackedKwargs = TypedDict(
+    'EditabilityClassUnpackedKwargs',
+    {
+        'kind': "Literal['unpacked_kwargs']",
     },
     total=False,
 )
@@ -1602,6 +1708,7 @@ ResourceRevisionMap = TypedDict(
         'region_topology_revision': 'int',
         'scalars_revision': 'int',
         'scene_revision': 'Optional[int]',
+        'script_revision': 'int',
         'simulation_preparation_revision': 'int',
         'slice_revision': 'int',
         'solver_profile_revision': 'int',
@@ -2350,15 +2457,40 @@ ScratchSessionStatusResource = TypedDict(
     total=False,
 )
 
+ScriptEntityBinding = TypedDict(
+    'ScriptEntityBinding',
+    {
+        'editability': 'EditabilityClass',
+        'entity_id': 'Optional[str]',
+        'evaluated_value': 'Any',
+        'field_path': 'str',
+        'scope': 'str',
+        'span': 'ByteRange',
+        'value_span': 'ByteRange',
+    },
+    total=False,
+)
+
 ScriptSourceResponse = TypedDict(
     'ScriptSourceResponse',
     {
+        'binding_revision': 'int',
+        'bindings': 'List[ScriptEntityBinding]',
         'bytes': 'int',
         'canonical': 'bool',
+        'disk_drift': 'bool',
+        'disk_sha256': 'Optional[str]',
+        'disk_write_policy': 'DiskWritePolicy',
         'managed_copy_path': 'Optional[str]',
         'origin': 'str',
+        'scene_revision': 'Optional[int]',
+        'script_binding_id': 'str',
         'script_path': 'str',
+        'script_revision': 'int',
         'source': 'str',
+        'source_sha256': 'str',
+        'unpatched_scene_drift': 'bool',
+        'unsaved_to_disk': 'bool',
     },
     total=False,
 )
@@ -2650,6 +2782,7 @@ StructuredCommandRequest = Union['StructuredCommandRequestRun', 'StructuredComma
 StructuredCommandRequestClose = TypedDict(
     'StructuredCommandRequestClose',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['close']",
@@ -2664,6 +2797,7 @@ StructuredCommandRequestClose = TypedDict(
 StructuredCommandRequestComputeEnergies = TypedDict(
     'StructuredCommandRequestComputeEnergies',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['compute_energies']",
@@ -2678,6 +2812,7 @@ StructuredCommandRequestComputeEnergies = TypedDict(
 StructuredCommandRequestComputeFields = TypedDict(
     'StructuredCommandRequestComputeFields',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['compute_fields']",
@@ -2692,6 +2827,7 @@ StructuredCommandRequestComputeFields = TypedDict(
 StructuredCommandRequestFdmGridRefresh = TypedDict(
     'StructuredCommandRequestFdmGridRefresh',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['fdm_grid_refresh']",
@@ -2707,6 +2843,7 @@ StructuredCommandRequestFdmGridRefresh = TypedDict(
 StructuredCommandRequestMeshBuild = TypedDict(
     'StructuredCommandRequestMeshBuild',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['mesh_build']",
@@ -2724,6 +2861,7 @@ StructuredCommandRequestMeshBuild = TypedDict(
 StructuredCommandRequestPause = TypedDict(
     'StructuredCommandRequestPause',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['pause']",
@@ -2738,6 +2876,7 @@ StructuredCommandRequestPause = TypedDict(
 StructuredCommandRequestRelax = TypedDict(
     'StructuredCommandRequestRelax',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'energy_tolerance': 'Optional[float]',
         'energy_tolerance_j': 'Optional[float]',
@@ -2765,6 +2904,7 @@ StructuredCommandRequestRelax = TypedDict(
 StructuredCommandRequestResume = TypedDict(
     'StructuredCommandRequestResume',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['resume']",
@@ -2779,6 +2919,7 @@ StructuredCommandRequestResume = TypedDict(
 StructuredCommandRequestRun = TypedDict(
     'StructuredCommandRequestRun',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'fixed_timestep': 'Optional[float]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
@@ -2798,6 +2939,7 @@ StructuredCommandRequestRun = TypedDict(
 StructuredCommandRequestSaveVtk = TypedDict(
     'StructuredCommandRequestSaveVtk',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['save_vtk']",
@@ -2812,6 +2954,7 @@ StructuredCommandRequestSaveVtk = TypedDict(
 StructuredCommandRequestSetSolverProfile = TypedDict(
     'StructuredCommandRequestSetSolverProfile',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['set_solver_profile']",
@@ -2827,6 +2970,7 @@ StructuredCommandRequestSetSolverProfile = TypedDict(
 StructuredCommandRequestSkip = TypedDict(
     'StructuredCommandRequestSkip',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['skip']",
@@ -2841,6 +2985,7 @@ StructuredCommandRequestSkip = TypedDict(
 StructuredCommandRequestSolve = TypedDict(
     'StructuredCommandRequestSolve',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['solve']",
@@ -2855,6 +3000,7 @@ StructuredCommandRequestSolve = TypedDict(
 StructuredCommandRequestStop = TypedDict(
     'StructuredCommandRequestStop',
     {
+        'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['stop']",
@@ -3004,6 +3150,7 @@ REQUIRED_FIELDS: Dict[str, frozenset] = {
     'AuthoringTransactionResponse': frozenset({'committed_scene', 'scene_revision', 'transaction_kind'}),
     'BooleanOperandInput': frozenset({'geometry', 'label'}),
     'BooleanOperandToggle': frozenset({'enabled', 'operand_id'}),
+    'ByteRange': frozenset({'end', 'start'}),
     'CommandDetailResource': frozenset({'command_id', 'created_at_unix_ms', 'kind', 'seq', 'status'}),
     'CommandDiagnosticReferenceResource': frozenset({'message', 'resource_key', 'revision', 'severity'}),
     'CommandExecutionBinding': frozenset({'run_id'}),
@@ -3024,6 +3171,17 @@ REQUIRED_FIELDS: Dict[str, frozenset] = {
     'CurrentRunResource': frozenset({'artifact_dir', 'requested_backend', 'requested_device', 'requested_mode', 'requested_precision', 'revision', 'run_id', 'session_id', 'started_at', 'status', 'total_steps'}),
     'DisplaySelection': frozenset({'active_quantity_id', 'auto_contrast', 'colormap', 'field_component', 'max_points', 'slice_layer', 'slice_mode', 'vector_density', 'vector_glyphs', 'view_mode', 'x_chosen_size', 'y_chosen_size'}),
     'DomainSummary': frozenset({'cell_count', 'discretization', 'generation_id'}),
+    'EditabilityClassBranchBound': frozenset({'kind'}),
+    'EditabilityClassComplexExpr': frozenset({'kind'}),
+    'EditabilityClassDictLookup': frozenset({'kind'}),
+    'EditabilityClassEnvRead': frozenset({'kind'}),
+    'EditabilityClassHelperIndirected': frozenset({'kind'}),
+    'EditabilityClassLiteral': frozenset({'kind'}),
+    'EditabilityClassLoopGenerated': frozenset({'kind'}),
+    'EditabilityClassSingleConstRef': frozenset({'def_span', 'kind', 'symbol', 'usage_count'}),
+    'EditabilityClassUnitScaledLiteral': frozenset({'factor_symbol', 'kind', 'scale_si'}),
+    'EditabilityClassUnmapped': frozenset({'kind'}),
+    'EditabilityClassUnpackedKwargs': frozenset({'kind'}),
     'EnergySummary': frozenset(),
     'ExecutionLayerSchema': frozenset({'origin'}),
     'ExecutionOriginSchema': frozenset({'kind', 'location'}),
@@ -3133,6 +3291,7 @@ REQUIRED_FIELDS: Dict[str, frozenset] = {
     'SceneTextureTransform3D': frozenset(),
     'ScratchSessionRevisionsResource': frozenset({'scene_revision', 'state_version'}),
     'ScratchSessionStatusResource': frozenset({'effective_execution', 'fallback', 'requested_execution'}),
+    'ScriptEntityBinding': frozenset({'editability', 'field_path', 'scope', 'span', 'value_span'}),
     'ScriptSourceResponse': frozenset({'bytes', 'script_path', 'source'}),
     'ScriptSyncRequest': frozenset(),
     'ScriptSyncResponse': frozenset({'bytes_written', 'entrypoint_kind', 'script_path', 'source_kind', 'written'}),
@@ -3179,6 +3338,7 @@ DISCRIMINATED_UNIONS: Dict[str, Dict[str, Any]] = {
     'AuthoringTransactionRequest': {'field': 'kind', 'variants': {'apply_array_3d': 'AuthoringTransactionRequestApplyArray3d', 'apply_magnetization': 'AuthoringTransactionRequestApplyMagnetization', 'assign_study_execution': 'AuthoringTransactionRequestAssignStudyExecution', 'boolean_combine_objects': 'AuthoringTransactionRequestBooleanCombineObjects', 'commit_object_transform': 'AuthoringTransactionRequestCommitObjectTransform', 'create_coupling': 'AuthoringTransactionRequestCreateCoupling', 'create_material': 'AuthoringTransactionRequestCreateMaterial', 'create_object': 'AuthoringTransactionRequestCreateObject', 'create_object_region': 'AuthoringTransactionRequestCreateObjectRegion', 'delete_coupling': 'AuthoringTransactionRequestDeleteCoupling', 'delete_material': 'AuthoringTransactionRequestDeleteMaterial', 'delete_object': 'AuthoringTransactionRequestDeleteObject', 'delete_object_region': 'AuthoringTransactionRequestDeleteObjectRegion', 'duplicate_objects': 'AuthoringTransactionRequestDuplicateObjects', 'merge_patch': 'AuthoringTransactionRequestMergePatch', 'patch_coupling': 'AuthoringTransactionRequestPatchCoupling', 'patch_magnetization': 'AuthoringTransactionRequestPatchMagnetization', 'patch_material': 'AuthoringTransactionRequestPatchMaterial', 'patch_object_geometry': 'AuthoringTransactionRequestPatchObjectGeometry', 'patch_object_material_fields': 'AuthoringTransactionRequestPatchObjectMaterialFields', 'patch_object_region': 'AuthoringTransactionRequestPatchObjectRegion', 'patch_universe': 'AuthoringTransactionRequestPatchUniverse', 'rename_object': 'AuthoringTransactionRequestRenameObject', 'reorder_object_regions': 'AuthoringTransactionRequestReorderObjectRegions', 'replace_scene': 'AuthoringTransactionRequestReplaceScene', 'separate_object': 'AuthoringTransactionRequestSeparateObject', 'update_boolean_operands': 'AuthoringTransactionRequestUpdateBooleanOperands'}},
     'ComputeParallelismSchema': {'field': 'kind', 'variants': {'distributed': 'ComputeParallelismSchemaDistributed', 'single_process': 'ComputeParallelismSchemaSingleProcess'}},
     'ComputeTargetSchema': {'field': 'kind', 'variants': {'local': 'ComputeTargetSchemaLocal', 'node': 'ComputeTargetSchemaNode', 'pool': 'ComputeTargetSchemaPool'}},
+    'EditabilityClass': {'field': 'kind', 'variants': {'branch_bound': 'EditabilityClassBranchBound', 'complex_expr': 'EditabilityClassComplexExpr', 'dict_lookup': 'EditabilityClassDictLookup', 'env_read': 'EditabilityClassEnvRead', 'helper_indirected': 'EditabilityClassHelperIndirected', 'literal': 'EditabilityClassLiteral', 'loop_generated': 'EditabilityClassLoopGenerated', 'single_const_ref': 'EditabilityClassSingleConstRef', 'unit_scaled_literal': 'EditabilityClassUnitScaledLiteral', 'unmapped': 'EditabilityClassUnmapped', 'unpacked_kwargs': 'EditabilityClassUnpackedKwargs'}},
     'MagnetizationApplyTarget': {'field': 'kind', 'variants': {'object': 'MagnetizationApplyTargetObject', 'region': 'MagnetizationApplyTargetRegion'}},
     'MeshCommandTarget': {'field': 'kind', 'variants': {'adaptive_followup': 'MeshCommandTargetAdaptiveFollowup', 'airbox': 'MeshCommandTargetAirbox', 'object_mesh': 'MeshCommandTargetObjectMesh', 'study_domain': 'MeshCommandTargetStudyDomain'}},
     'RuntimeAuthoredInitialStateSource': {'field': 'kind', 'variants': {'prepared': 'RuntimeAuthoredInitialStateSourcePrepared', 'stage': 'RuntimeAuthoredInitialStateSourceStage', 'study': 'RuntimeAuthoredInitialStateSourceStudy'}},
@@ -3195,4 +3355,4 @@ DISCRIMINATED_UNIONS: Dict[str, Dict[str, Any]] = {
     'StructuredCommandRequest': {'field': 'kind', 'variants': {'close': 'StructuredCommandRequestClose', 'compute_energies': 'StructuredCommandRequestComputeEnergies', 'compute_fields': 'StructuredCommandRequestComputeFields', 'fdm_grid_refresh': 'StructuredCommandRequestFdmGridRefresh', 'mesh_build': 'StructuredCommandRequestMeshBuild', 'pause': 'StructuredCommandRequestPause', 'relax': 'StructuredCommandRequestRelax', 'resume': 'StructuredCommandRequestResume', 'run': 'StructuredCommandRequestRun', 'save_vtk': 'StructuredCommandRequestSaveVtk', 'set_solver_profile': 'StructuredCommandRequestSetSolverProfile', 'skip': 'StructuredCommandRequestSkip', 'solve': 'StructuredCommandRequestSolve', 'stop': 'StructuredCommandRequestStop'}},
 }
 
-__all__ = ['AcceptedInspectionArtifactOwner', 'AcceptedObservationFrameRef', 'AcceptedStateGenerationResource', 'AcceptedStateIdResource', 'AcceptedStateRefResource', 'AdaptiveSolverIntegratorRequest', 'AntennaFieldTargetResource', 'AntennaFieldTargetResourceGlobal', 'AntennaFieldTargetResourceObject', 'AntennaFieldTargetResourceRegion', 'AntennaInspectionDiscoveryResource', 'AntennaInspectionDiscoveryState', 'AntennaOperationProgressResource', 'AntennaSampleCarrierResource', 'ApiErrorDiagnosticResponse', 'ApiErrorResponse', 'ArtifactFieldLocatorResource', 'ArtifactFieldOwnerBinding', 'ArtifactSampleIndexing', 'AuthoredInitialStateOrigin', 'AuthoringTransactionRequest', 'AuthoringTransactionRequestApplyArray3d', 'AuthoringTransactionRequestApplyMagnetization', 'AuthoringTransactionRequestAssignStudyExecution', 'AuthoringTransactionRequestBooleanCombineObjects', 'AuthoringTransactionRequestCommitObjectTransform', 'AuthoringTransactionRequestCreateCoupling', 'AuthoringTransactionRequestCreateMaterial', 'AuthoringTransactionRequestCreateObject', 'AuthoringTransactionRequestCreateObjectRegion', 'AuthoringTransactionRequestDeleteCoupling', 'AuthoringTransactionRequestDeleteMaterial', 'AuthoringTransactionRequestDeleteObject', 'AuthoringTransactionRequestDeleteObjectRegion', 'AuthoringTransactionRequestDuplicateObjects', 'AuthoringTransactionRequestMergePatch', 'AuthoringTransactionRequestPatchCoupling', 'AuthoringTransactionRequestPatchMagnetization', 'AuthoringTransactionRequestPatchMaterial', 'AuthoringTransactionRequestPatchObjectGeometry', 'AuthoringTransactionRequestPatchObjectMaterialFields', 'AuthoringTransactionRequestPatchObjectRegion', 'AuthoringTransactionRequestPatchUniverse', 'AuthoringTransactionRequestRenameObject', 'AuthoringTransactionRequestReorderObjectRegions', 'AuthoringTransactionRequestReplaceScene', 'AuthoringTransactionRequestSeparateObject', 'AuthoringTransactionRequestUpdateBooleanOperands', 'AuthoringTransactionResponse', 'BooleanOperandInput', 'BooleanOperandToggle', 'CapabilityMap', 'CommandDetailResource', 'CommandDiagnosticReferenceResource', 'CommandExecutionBinding', 'CommandExecutionReadbackResource', 'CommandQueueStatusResource', 'CommandResourceInvalidationResource', 'CommandResponse', 'CommandStatusResource', 'ComputeParallelismSchema', 'ComputeParallelismSchemaDistributed', 'ComputeParallelismSchemaSingleProcess', 'ComputePlacementSchema', 'ComputeResourcePatchSchema', 'ComputeTargetSchema', 'ComputeTargetSchemaLocal', 'ComputeTargetSchemaNode', 'ComputeTargetSchemaPool', 'CpuAffinitySchema', 'CpuCorePolicySchema', 'CpuResourcePatchSchema', 'CreateSessionRequest', 'CreateSessionResponse', 'CurrentRunResource', 'DISCRIMINATED_UNIONS', 'DisplaySelection', 'DisplayViewMode', 'DomainSummary', 'EnergySummary', 'ExecutionBackendSchema', 'ExecutionDeviceSchema', 'ExecutionLayerSchema', 'ExecutionModeSchema', 'ExecutionOriginKindSchema', 'ExecutionOriginSchema', 'ExecutionPrecisionSchema', 'ExecutionProfileSchema', 'ExecutionProfileSchemaVersion', 'ExecutionRequestPatchSchema', 'ExistingOutputSchema', 'FieldCarrierDescriptor', 'FieldCatalog', 'FieldComponent', 'FieldDescriptor', 'FieldMaterializationRequirement', 'FieldMaterializationState', 'FieldMeta', 'FieldPayloadState', 'FieldPublicationBinding', 'FieldPublicationBundle', 'FieldPublicationResponseRevisions', 'FieldStats', 'FieldVectorPendingResponse', 'FixedSolverIntegratorRequest', 'GpuResourcesSchema', 'GpuSelectorSchema', 'HealthResponse', 'LiveStatus', 'MagnetizationApplyReceiptResource', 'MagnetizationApplyRequest', 'MagnetizationApplyScope', 'MagnetizationApplyStatus', 'MagnetizationApplyTarget', 'MagnetizationApplyTargetObject', 'MagnetizationApplyTargetRegion', 'MaterialLibraryEntryResource', 'MaterialLibraryResource', 'MaterialPatchRequest', 'MaterialPropertiesPatchRequest', 'MaterialPropertiesResource', 'MaterialReferenceResource', 'MemoryResourcePatchSchema', 'MeshCommandTarget', 'MeshCommandTargetAdaptiveFollowup', 'MeshCommandTargetAirbox', 'MeshCommandTargetObjectMesh', 'MeshCommandTargetStudyDomain', 'MetricsSummary', 'NullableF64PatchValue', 'NullableStringPatchValue', 'ObservationFrameListResource', 'ObservationFrameResource', 'ObservationFrameStatus', 'OutputDataFormatSchema', 'OutputStorageSettingsSchema', 'ParallelExecutionTelemetryResource', 'PositiveThreadCountSchema', 'PreparedInitialStateResource', 'PublishedMaterialVersion', 'QuantityCatalogEntry', 'QuantityCatalogResponse', 'QuantityMaterializationCapability', 'QuantityProjectionCapability', 'QuantityProviderCapability', 'QuantityPublicationCapability', 'QuantityRenderCapability', 'QuantityRequestCapability', 'QuantityTensorDescriptor', 'REQUIRED_FIELDS', 'RelaxationAlgorithm', 'RequestedThreadsSchema', 'ResolvedFallbackResource', 'ResolvedQuantityCapability', 'ResourceRevisionMap', 'RunSummary', 'RuntimeAuthoredInitialStateSource', 'RuntimeAuthoredInitialStateSourcePrepared', 'RuntimeAuthoredInitialStateSourceStage', 'RuntimeAuthoredInitialStateSourceStudy', 'RuntimeCommandPrecondition', 'RuntimeCommandReadinessResource', 'RuntimeCommandRunPrecondition', 'RuntimeCommandRunPreconditionNone', 'RuntimeCommandRunPreconditionRun', 'RuntimeCommandTarget', 'RuntimeCommandTargetCommandId', 'RuntimeCommandTargetCurrentStage', 'RuntimeCommandTargetRun', 'RuntimeCommandTargetStageId', 'RuntimeCommandTargetStageIndex', 'RuntimeCommandTargetStudy', 'RuntimeInitialStateRequest', 'RuntimeInitialStateRequestAuthoredInitialState', 'RuntimeInitialStateRequestDefaultForTarget', 'RuntimeInitialStateRequestLatestCompatibleState', 'RuntimeInitialStateRequestStageResult', 'ScalarObservationSource', 'ScalarSeriesIdentity', 'ScalarWindow', 'SceneArrayAxisSpec', 'SceneArrayDirection', 'SceneArraySpacingMode', 'SceneCoupling', 'SceneCouplingCapabilityPolicy', 'SceneCouplingEndpoint', 'SceneCouplingEndpointObject', 'SceneCouplingEndpointRegion', 'SceneCouplingEndpointSurface', 'SceneCouplingKind', 'SceneCouplingParameters', 'SceneCouplingParametersExchange', 'SceneCouplingParametersInterlayerExchange', 'SceneCouplingParametersRkky', 'SceneCouplingPatch', 'SceneExchangeCouplingMode', 'SceneInitialMagnetization', 'SceneInitialMagnetizationPresetTexture', 'SceneInitialMagnetizationRandomSeeded', 'SceneInitialMagnetizationSampledField', 'SceneInitialMagnetizationUniform', 'SceneMaterialFieldLocation', 'SceneMaterialParameterAssignment', 'SceneMaterialParameterField', 'SceneMaterialParameterFieldConstant', 'SceneMaterialParameterFieldFunction', 'SceneMaterialParameterFieldLinear', 'SceneMaterialParameterFieldRadial', 'SceneMaterialParameterFieldSampled', 'SceneMaterialParameterName', 'SceneMaterialParameterValue', 'SceneMaterialReference', 'SceneMaterialSource', 'SceneMaterialSourceKind', 'SceneMaterialSourceProperties', 'SceneMaterialTransition', 'SceneMaterialTransitionMeshRelative', 'SceneMaterialTransitionMetric', 'SceneMaterialTransitionScope', 'SceneMaterialTransitionSharp', 'SceneMaterialVersionSource', 'SceneObjectRegion', 'SceneObjectRegionPatch', 'ScenePatchRequest', 'SceneRegionConflictPolicy', 'SceneRegionFrame', 'SceneRegionMaterialOverride', 'SceneRegionMeshPolicy', 'SceneRegionRealizationPolicy', 'SceneRegionShape', 'SceneRegionShapeBox', 'SceneRegionShapeCsg', 'SceneRegionShapeCylinder', 'SceneRegionShapeSphere', 'SceneResource', 'SceneTextureMapping', 'SceneTextureOverride', 'SceneTextureTransform3D', 'ScratchSceneDocumentResource', 'ScratchSessionBackend', 'ScratchSessionDevice', 'ScratchSessionPrecision', 'ScratchSessionRevisionsResource', 'ScratchSessionStatusResource', 'ScriptSourceResponse', 'ScriptSyncRequest', 'ScriptSyncResponse', 'SessionClientEntry', 'SessionClientHeartbeatRequest', 'SessionClientKind', 'SessionClientsResource', 'SessionCommandability', 'SessionConnectivity', 'SessionExecutionResource', 'SessionLifecycleSummary', 'SessionListResource', 'SessionResourceLifecycle', 'SessionScriptSummary', 'SessionSummary', 'SessionSummaryResource', 'SolverPolicyRequest', 'SolverPolicyRequestAdaptiveAdvanced', 'SolverPolicyRequestAdaptiveMaxError', 'SolverPolicyRequestFixed', 'SolverProfileCommandConfig', 'SolverSummary', 'StageExecutionRecordResource', 'StageExecutionResource', 'StageMetricKind', 'StageMetricUnit', 'StageStopReason', 'StructuredCommandRequest', 'StructuredCommandRequestClose', 'StructuredCommandRequestComputeEnergies', 'StructuredCommandRequestComputeFields', 'StructuredCommandRequestFdmGridRefresh', 'StructuredCommandRequestMeshBuild', 'StructuredCommandRequestPause', 'StructuredCommandRequestRelax', 'StructuredCommandRequestResume', 'StructuredCommandRequestRun', 'StructuredCommandRequestSaveVtk', 'StructuredCommandRequestSetSolverProfile', 'StructuredCommandRequestSkip', 'StructuredCommandRequestSolve', 'StructuredCommandRequestStop', 'TableColumnMeta', 'TableDecimationMeta', 'TableListResource', 'TableResource', 'TableRowsBinaryDescriptor', 'TableRowsResource', 'TempCleanupSchema', 'ThreadAutoSchema']
+__all__ = ['AcceptedInspectionArtifactOwner', 'AcceptedObservationFrameRef', 'AcceptedStateGenerationResource', 'AcceptedStateIdResource', 'AcceptedStateRefResource', 'AdaptiveSolverIntegratorRequest', 'AntennaFieldTargetResource', 'AntennaFieldTargetResourceGlobal', 'AntennaFieldTargetResourceObject', 'AntennaFieldTargetResourceRegion', 'AntennaInspectionDiscoveryResource', 'AntennaInspectionDiscoveryState', 'AntennaOperationProgressResource', 'AntennaSampleCarrierResource', 'ApiErrorDiagnosticResponse', 'ApiErrorResponse', 'ArtifactFieldLocatorResource', 'ArtifactFieldOwnerBinding', 'ArtifactSampleIndexing', 'AuthoredInitialStateOrigin', 'AuthoringTransactionRequest', 'AuthoringTransactionRequestApplyArray3d', 'AuthoringTransactionRequestApplyMagnetization', 'AuthoringTransactionRequestAssignStudyExecution', 'AuthoringTransactionRequestBooleanCombineObjects', 'AuthoringTransactionRequestCommitObjectTransform', 'AuthoringTransactionRequestCreateCoupling', 'AuthoringTransactionRequestCreateMaterial', 'AuthoringTransactionRequestCreateObject', 'AuthoringTransactionRequestCreateObjectRegion', 'AuthoringTransactionRequestDeleteCoupling', 'AuthoringTransactionRequestDeleteMaterial', 'AuthoringTransactionRequestDeleteObject', 'AuthoringTransactionRequestDeleteObjectRegion', 'AuthoringTransactionRequestDuplicateObjects', 'AuthoringTransactionRequestMergePatch', 'AuthoringTransactionRequestPatchCoupling', 'AuthoringTransactionRequestPatchMagnetization', 'AuthoringTransactionRequestPatchMaterial', 'AuthoringTransactionRequestPatchObjectGeometry', 'AuthoringTransactionRequestPatchObjectMaterialFields', 'AuthoringTransactionRequestPatchObjectRegion', 'AuthoringTransactionRequestPatchUniverse', 'AuthoringTransactionRequestRenameObject', 'AuthoringTransactionRequestReorderObjectRegions', 'AuthoringTransactionRequestReplaceScene', 'AuthoringTransactionRequestSeparateObject', 'AuthoringTransactionRequestUpdateBooleanOperands', 'AuthoringTransactionResponse', 'BooleanOperandInput', 'BooleanOperandToggle', 'ByteRange', 'CapabilityMap', 'CommandDetailResource', 'CommandDiagnosticReferenceResource', 'CommandExecutionBinding', 'CommandExecutionReadbackResource', 'CommandQueueStatusResource', 'CommandResourceInvalidationResource', 'CommandResponse', 'CommandStatusResource', 'ComputeParallelismSchema', 'ComputeParallelismSchemaDistributed', 'ComputeParallelismSchemaSingleProcess', 'ComputePlacementSchema', 'ComputeResourcePatchSchema', 'ComputeTargetSchema', 'ComputeTargetSchemaLocal', 'ComputeTargetSchemaNode', 'ComputeTargetSchemaPool', 'CpuAffinitySchema', 'CpuCorePolicySchema', 'CpuResourcePatchSchema', 'CreateSessionRequest', 'CreateSessionResponse', 'CurrentRunResource', 'DISCRIMINATED_UNIONS', 'DiskWritePolicy', 'DisplaySelection', 'DisplayViewMode', 'DomainSummary', 'EditabilityClass', 'EditabilityClassBranchBound', 'EditabilityClassComplexExpr', 'EditabilityClassDictLookup', 'EditabilityClassEnvRead', 'EditabilityClassHelperIndirected', 'EditabilityClassLiteral', 'EditabilityClassLoopGenerated', 'EditabilityClassSingleConstRef', 'EditabilityClassUnitScaledLiteral', 'EditabilityClassUnmapped', 'EditabilityClassUnpackedKwargs', 'EnergySummary', 'ExecutionBackendSchema', 'ExecutionDeviceSchema', 'ExecutionLayerSchema', 'ExecutionModeSchema', 'ExecutionOriginKindSchema', 'ExecutionOriginSchema', 'ExecutionPrecisionSchema', 'ExecutionProfileSchema', 'ExecutionProfileSchemaVersion', 'ExecutionRequestPatchSchema', 'ExistingOutputSchema', 'FieldCarrierDescriptor', 'FieldCatalog', 'FieldComponent', 'FieldDescriptor', 'FieldMaterializationRequirement', 'FieldMaterializationState', 'FieldMeta', 'FieldPayloadState', 'FieldPublicationBinding', 'FieldPublicationBundle', 'FieldPublicationResponseRevisions', 'FieldStats', 'FieldVectorPendingResponse', 'FixedSolverIntegratorRequest', 'GpuResourcesSchema', 'GpuSelectorSchema', 'HealthResponse', 'LiveStatus', 'MagnetizationApplyReceiptResource', 'MagnetizationApplyRequest', 'MagnetizationApplyScope', 'MagnetizationApplyStatus', 'MagnetizationApplyTarget', 'MagnetizationApplyTargetObject', 'MagnetizationApplyTargetRegion', 'MaterialLibraryEntryResource', 'MaterialLibraryResource', 'MaterialPatchRequest', 'MaterialPropertiesPatchRequest', 'MaterialPropertiesResource', 'MaterialReferenceResource', 'MemoryResourcePatchSchema', 'MeshCommandTarget', 'MeshCommandTargetAdaptiveFollowup', 'MeshCommandTargetAirbox', 'MeshCommandTargetObjectMesh', 'MeshCommandTargetStudyDomain', 'MetricsSummary', 'NullableF64PatchValue', 'NullableStringPatchValue', 'ObservationFrameListResource', 'ObservationFrameResource', 'ObservationFrameStatus', 'OutputDataFormatSchema', 'OutputStorageSettingsSchema', 'ParallelExecutionTelemetryResource', 'PositiveThreadCountSchema', 'PreparedInitialStateResource', 'PublishedMaterialVersion', 'QuantityCatalogEntry', 'QuantityCatalogResponse', 'QuantityMaterializationCapability', 'QuantityProjectionCapability', 'QuantityProviderCapability', 'QuantityPublicationCapability', 'QuantityRenderCapability', 'QuantityRequestCapability', 'QuantityTensorDescriptor', 'REQUIRED_FIELDS', 'RelaxationAlgorithm', 'RequestedThreadsSchema', 'ResolvedFallbackResource', 'ResolvedQuantityCapability', 'ResourceRevisionMap', 'RunSummary', 'RuntimeAuthoredInitialStateSource', 'RuntimeAuthoredInitialStateSourcePrepared', 'RuntimeAuthoredInitialStateSourceStage', 'RuntimeAuthoredInitialStateSourceStudy', 'RuntimeCommandPrecondition', 'RuntimeCommandReadinessResource', 'RuntimeCommandRunPrecondition', 'RuntimeCommandRunPreconditionNone', 'RuntimeCommandRunPreconditionRun', 'RuntimeCommandTarget', 'RuntimeCommandTargetCommandId', 'RuntimeCommandTargetCurrentStage', 'RuntimeCommandTargetRun', 'RuntimeCommandTargetStageId', 'RuntimeCommandTargetStageIndex', 'RuntimeCommandTargetStudy', 'RuntimeInitialStateRequest', 'RuntimeInitialStateRequestAuthoredInitialState', 'RuntimeInitialStateRequestDefaultForTarget', 'RuntimeInitialStateRequestLatestCompatibleState', 'RuntimeInitialStateRequestStageResult', 'ScalarObservationSource', 'ScalarSeriesIdentity', 'ScalarWindow', 'SceneArrayAxisSpec', 'SceneArrayDirection', 'SceneArraySpacingMode', 'SceneCoupling', 'SceneCouplingCapabilityPolicy', 'SceneCouplingEndpoint', 'SceneCouplingEndpointObject', 'SceneCouplingEndpointRegion', 'SceneCouplingEndpointSurface', 'SceneCouplingKind', 'SceneCouplingParameters', 'SceneCouplingParametersExchange', 'SceneCouplingParametersInterlayerExchange', 'SceneCouplingParametersRkky', 'SceneCouplingPatch', 'SceneExchangeCouplingMode', 'SceneInitialMagnetization', 'SceneInitialMagnetizationPresetTexture', 'SceneInitialMagnetizationRandomSeeded', 'SceneInitialMagnetizationSampledField', 'SceneInitialMagnetizationUniform', 'SceneMaterialFieldLocation', 'SceneMaterialParameterAssignment', 'SceneMaterialParameterField', 'SceneMaterialParameterFieldConstant', 'SceneMaterialParameterFieldFunction', 'SceneMaterialParameterFieldLinear', 'SceneMaterialParameterFieldRadial', 'SceneMaterialParameterFieldSampled', 'SceneMaterialParameterName', 'SceneMaterialParameterValue', 'SceneMaterialReference', 'SceneMaterialSource', 'SceneMaterialSourceKind', 'SceneMaterialSourceProperties', 'SceneMaterialTransition', 'SceneMaterialTransitionMeshRelative', 'SceneMaterialTransitionMetric', 'SceneMaterialTransitionScope', 'SceneMaterialTransitionSharp', 'SceneMaterialVersionSource', 'SceneObjectRegion', 'SceneObjectRegionPatch', 'ScenePatchRequest', 'SceneRegionConflictPolicy', 'SceneRegionFrame', 'SceneRegionMaterialOverride', 'SceneRegionMeshPolicy', 'SceneRegionRealizationPolicy', 'SceneRegionShape', 'SceneRegionShapeBox', 'SceneRegionShapeCsg', 'SceneRegionShapeCylinder', 'SceneRegionShapeSphere', 'SceneResource', 'SceneTextureMapping', 'SceneTextureOverride', 'SceneTextureTransform3D', 'ScratchSceneDocumentResource', 'ScratchSessionBackend', 'ScratchSessionDevice', 'ScratchSessionPrecision', 'ScratchSessionRevisionsResource', 'ScratchSessionStatusResource', 'ScriptEntityBinding', 'ScriptSourceResponse', 'ScriptSyncRequest', 'ScriptSyncResponse', 'SessionClientEntry', 'SessionClientHeartbeatRequest', 'SessionClientKind', 'SessionClientsResource', 'SessionCommandability', 'SessionConnectivity', 'SessionExecutionResource', 'SessionLifecycleSummary', 'SessionListResource', 'SessionResourceLifecycle', 'SessionScriptSummary', 'SessionSummary', 'SessionSummaryResource', 'SolverPolicyRequest', 'SolverPolicyRequestAdaptiveAdvanced', 'SolverPolicyRequestAdaptiveMaxError', 'SolverPolicyRequestFixed', 'SolverProfileCommandConfig', 'SolverSummary', 'StageExecutionRecordResource', 'StageExecutionResource', 'StageMetricKind', 'StageMetricUnit', 'StageStopReason', 'StructuredCommandRequest', 'StructuredCommandRequestClose', 'StructuredCommandRequestComputeEnergies', 'StructuredCommandRequestComputeFields', 'StructuredCommandRequestFdmGridRefresh', 'StructuredCommandRequestMeshBuild', 'StructuredCommandRequestPause', 'StructuredCommandRequestRelax', 'StructuredCommandRequestResume', 'StructuredCommandRequestRun', 'StructuredCommandRequestSaveVtk', 'StructuredCommandRequestSetSolverProfile', 'StructuredCommandRequestSkip', 'StructuredCommandRequestSolve', 'StructuredCommandRequestStop', 'TableColumnMeta', 'TableDecimationMeta', 'TableListResource', 'TableResource', 'TableRowsBinaryDescriptor', 'TableRowsResource', 'TempCleanupSchema', 'ThreadAutoSchema']
