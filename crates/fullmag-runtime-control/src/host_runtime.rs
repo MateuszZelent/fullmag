@@ -1277,7 +1277,18 @@ impl HostRuntimeAdmission {
         if placement.gpu_uuid.is_some() && !self.current_gpu_inventory_is_available()? {
             return Ok(false);
         }
-        self.gpu_ordinal_matches_placement(problem, placement)
+        if !self.gpu_ordinal_matches_placement(problem, placement)? {
+            return Ok(false);
+        }
+        let active_reservations = fullmag_runner::gpu_reservations::GpuReservationRegistry::open_default()
+            .list_active()
+            .unwrap_or_default();
+        crate::host_allocation::host_gpu_resources_matches_placement(
+            problem,
+            &self.ledger.policy().gpu_vram_bytes_by_uuid,
+            &active_reservations,
+            placement,
+        )
     }
 
     fn gpu_ordinal_matches_placement(
