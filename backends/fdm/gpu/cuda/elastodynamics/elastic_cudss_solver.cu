@@ -1406,8 +1406,11 @@ bool elasto_cudss_solve(
             fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(double));
             fullmag_fdm_record_control_scalar_host_sync(ctx);
 
-            res_norm = std::sqrt(std::max(r2, 0.0));
-            rel_res = res_norm / rhs_norm;
+            rel_res = std::sqrt(r2) / rhs_norm;
+            if (!std::isfinite(rel_res)) {
+                ctx.last_error = "fdm_gpu_cuda.elastic_cudss: non-finite PCG refinement residual";
+                return false;
+            }
             if (rel_res <= rtol) break;
 
             if (!apply_cudss_precond(d_r, d_z, "pcg_zk")) return false;
