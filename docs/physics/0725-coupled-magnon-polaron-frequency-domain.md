@@ -561,3 +561,12 @@ Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/wo
 | `backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp` | `solve_harmonic_balance_3d` | Congruently-scaled 3D Virieux Harmonic Balance driven-response solver (`oneMKL PARDISO mtype=13` CPU / `cuDSS` GPU dispatch) with unscaled block residual and absorbed power certification. | `implemented` |
 | `backends/fdm/gpu/cuda/elastodynamics/floquet_dispersion_1d.cu` | `gpu_cusolver_zgeev_colmajor` | Genuine GPU 1D-in-$z$ Floquet eigensolver via CUDA 12.6 `cusolverDnXgeev` (`CUDA_C_64F`) and GPU 3D Harmonic Balance via complex `cuDSS` (`CUDSS_C_64F`, physical residuals and pivot telemetry) with receipt-accounted transfers. | `implemented` |
 | `crates/fullmag-runner/src/fdm/spectral.rs` | `execute_fdm_coupled_eigen` | Production FDM CPU/GPU runner wiring for `FdmEigenPlanIR` and `FdmFrequencyResponsePlanIR`, strict `EquilibriumMechanicalStateIR` validation, independent sector damping policies, and canonical artifact emission. | `implemented` |
+
+### Baza zespolonego pola magnetycznego w odpowiedzi wymuszonej
+
+W FEM pole `m_complex` zachowuje kolejność par zespolonych $q_1,q_2$ w węźle
+rodzica. Metadane `m_complex_metadata` podają lokalną bazę styczną. Tablica
+Zarr `delta_m_complex` zawiera bezwymiarową amplitudę
+$\delta\mathbf m=q_1\mathbf e_1+q_2\mathbf e_2$ w bazie globalnej XYZ na tych
+samych węzłach. Oba pola zachowują periodyczną obwiednię Blocha. W FDM
+`m_complex` zawiera tę globalną amplitudę w środkach komórek magnetycznych.

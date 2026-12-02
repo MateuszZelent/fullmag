@@ -1035,6 +1035,7 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
                 assert sw.get("used_gpu") is True, f"GPU Harmonic Balance fell back to CPU: {sw}"
             for pt in sw["points"]:
                 assert float(pt["max_block_residual"]) <= 1.0e-8, pt
+                assert pt["m_complex_metadata"]["component_basis"] == "global_xyz"
                 components = np.asarray(pt["m_complex"])
                 phasors = components[:, 0] + 1j * components[:, 1]
                 peak = int(np.argmax(np.abs(phasors)))

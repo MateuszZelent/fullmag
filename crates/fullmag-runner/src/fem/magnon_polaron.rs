@@ -918,7 +918,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         let points_dir = response_dir.join("frequency_points");
         let fd_dir = output_dir.join("frequency_domain");
         if rank0_write {
-            if write_u_complex {
+            if write_u_complex || !plan.is_elastic_only() {
                 crate::mtj_sweeps::write_zarr_group(&response_dir.join("field_payloads.zarr"), None)?;
             }
             std::fs::create_dir_all(&points_dir).map_err(|err| RunError {
@@ -983,6 +983,9 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                 "angular_frequency_rad_per_s": omega,
                 "frequency_point_artifact_path": rel_point_path,
                 "m_complex": m_complex,
+                "m_complex_metadata": {"quantity_id": "q", "unit": "1", "location": "parent_mesh_node",
+                    "component_basis": "local_tangent_frame", "component_order": ["q1", "q2"],
+                    "complex_order": ["real", "imag"], "representation": "periodic_bloch_envelope"},
                 "response_amplitude": response_amplitude,
                 "response_phase": response_phase,
                 "response_phase_status": if response_phase.is_some() { "defined" } else { "undefined_zero_amplitude" },
@@ -999,6 +1002,31 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                 "residual_l2_norm": max_res,
                 "coupled_mechanics": true,
             });
+            if !plan.is_elastic_only() {
+                let group = format!("response/field_payloads.zarr/frequency_{fi:04}");
+                let path = format!("{group}/delta_m_complex");
+                let shape = [n_parent, 3, 2];
+                let attrs = serde_json::json!({
+                    "quantity_id": "delta_m", "unit": "1", "location": "parent_mesh_node",
+                    "axes": ["parent_mesh_node", "component", "complex"], "component_basis": "global_xyz",
+                    "component_order": ["x", "y", "z"], "complex_order": ["real", "imag"],
+                    "representation": "periodic_bloch_envelope", "bloch_phase_convention": "exp_minus_i_k_dot_r",
+                    "time_convention": "exp_plus_i_omega_t", "mesh_name": plan.mesh_name,
+                    "k_rad_per_m": k_vecs[0], "frequency_hz": freq_hz, "backend_engine_id": engine_id,
+                    "solver_model": solver_model,
+                });
+                if rank0_write {
+                    let q = resp.modes_q_u_re_im.get(base..base + 4 * n_parent)
+                        .ok_or_else(|| RunError { message: format!("Incomplete FEM tangent response at frequency index {fi}") })?;
+                    let xyz = crate::eigen::coupled_modes::fem_cartesian_mode(&plan.equilibrium_magnetization, q)?;
+                    crate::mtj_sweeps::write_zarr_group(&output_dir.join(&group), None)?;
+                    crate::mtj_sweeps::write_zarr_f64_nd(&output_dir.join(&path), &shape, &xyz, Some(&attrs))?;
+                }
+                pt_json["delta_m_complex"] = serde_json::json!({
+                    "zarr_array_path": path, "shape": shape, "unit": "1", "component_basis": "global_xyz",
+                    "representation": "periodic_bloch_envelope",
+                });
+            }
             if write_u_complex {
                 let group_path = format!("response/field_payloads.zarr/frequency_{fi:04}");
                 let array_path = format!("{group_path}/u_complex");

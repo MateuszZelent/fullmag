@@ -2056,6 +2056,8 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 "angular_frequency_rad_per_s": omega,
                 "frequency_point_artifact_path": rel_point_path,
                 "m_complex": m_complex,
+                "m_complex_metadata": {"quantity_id": "delta_m", "unit": "1", "location": "magnetic_cell_center",
+                    "component_basis": "global_xyz", "component_order": ["x", "y", "z"], "complex_order": ["real", "imag"]},
                 "response_amplitude": response_amplitude,
                 "response_phase": response_phase,
                 "response_phase_status": if response_phase.is_some() { "defined" } else { "undefined_zero_amplitude" },

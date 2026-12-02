@@ -953,6 +953,14 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
                 f"FEM {device.upper()} zero mechanical displacement under 0.1 MPa traction!"
             )
 
+            assert pt["m_complex_metadata"]["component_basis"] == "local_tangent_frame"
+            dm = out_cpl / pt["delta_m_complex"]["zarr_array_path"]
+            assert json.loads((dm / ".zattrs").read_text())["component_basis"] == "global_xyz"
+            pairs_xyz = np.fromfile(dm / "0.0.0", dtype="<f8").reshape(n_nodes, 3, 2)
+            # At m0=+z native e1=+x and e2=+y. This checks both complex components and every node.
+            np.testing.assert_array_equal(pairs_xyz[:, :2], components.reshape(n_nodes, 2, 2))
+            np.testing.assert_array_equal(pairs_xyz[:, 2], 0.0)
+
             array = out_cpl / pt["u_complex"]["zarr_array_path"]
             attrs = json.loads((array / ".zattrs").read_text())
             meta = json.loads((array / ".zarray").read_text())
