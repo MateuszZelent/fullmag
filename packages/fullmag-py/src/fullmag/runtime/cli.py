@@ -33,6 +33,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Requested backend target. If omitted, use the script runtime policy.",
     )
     parser.add_argument(
+        "--device",
+        choices=("auto", "cpu", "gpu"),
+        help="Requested execution device (auto, cpu, gpu).",
+    )
+    parser.add_argument(
+        "--gpu",
+        help="GPU target: auto, GPU-<uuid>, comma-separated UUID pool, or CUDA ordinal.",
+    )
+    parser.add_argument(
+        "--gpu-policy",
+        choices=("auto", "most_free_vram", "least_utilized", "highest_compute_capability"),
+        default="auto",
+        help="Smart GPU selection policy.",
+    )
+    parser.add_argument(
         "--mode",
         choices=[mode.value for mode in ExecutionMode],
         help="Execution mode. If omitted, use the script runtime policy.",
@@ -76,6 +91,37 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         loaded = load_problem_from_script(Path(args.script))
+        if args.device is not None or args.gpu is not None or args.gpu_policy != "auto":
+            from fullmag.gpu_selection import build_gpu_resources_from_target
+            from fullmag.model.compute_resources import ComputeResources
+
+            problems = [loaded.problem, *(stage.problem for stage in loaded.stages)]
+            for prob in problems:
+                if args.device is not None:
+                    rt_sel = dict(prob.runtime_metadata.get("runtime_selection") or {})
+                    rt_sel["device"] = args.device
+                    prob.runtime_metadata["runtime_selection"] = rt_sel
+                if args.gpu is not None or args.gpu_policy != "auto":
+                    gpu_res = build_gpu_resources_from_target(
+                        args.gpu if args.gpu is not None else "auto",
+                        policy=args.gpu_policy,
+                    )
+                    existing = prob.runtime_metadata.get("compute_resources")
+                    base = (
+                        ComputeResources.from_ir(existing)
+                        if isinstance(existing, dict)
+                        else ComputeResources()
+                    )
+                    updated = ComputeResources(
+                        target=base.target,
+                        cpu=base.cpu,
+                        gpu=gpu_res,
+                        ram=base.ram,
+                        scratch=base.scratch,
+                        parallelism=base.parallelism,
+                        placement=base.placement,
+                    )
+                    prob.runtime_metadata["compute_resources"] = updated.to_ir()
         simulation = Simulation(
             loaded.problem,
             backend=args.backend,
