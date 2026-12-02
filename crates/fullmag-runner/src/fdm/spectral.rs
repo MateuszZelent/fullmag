@@ -1849,7 +1849,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                     let hb_desc = ffi::fullmag_fdm_harmonic_balance_3d_desc_v1 {
                         abi_version: ffi::FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1,
                         struct_size:
-                            std::mem::size_of::<ffi::fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1>()
+                            std::mem::size_of::<ffi::fullmag_fdm_harmonic_balance_3d_desc_v1>()
                                 as u32,
                         mech_desc,
                         mech_ext,
@@ -1891,11 +1891,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                         frequencies_hz: freqs.as_ptr(),
                     };
 
-                    let extended_desc = ffi::fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1 {
-                        base: hb_desc,
-                        out_susceptibility: if susceptibility.is_empty() { std::ptr::null_mut() } else { susceptibility.as_mut_ptr().cast() },
-                        susceptibility_double_count: 22 * susceptibility.len() as u64,
-                    };
+                    let extended_desc = ffi::fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1::with_output(hb_desc, &mut susceptibility);
                     let mut hb_res = ffi::fullmag_fdm_harmonic_balance_3d_result_v1 {
                         abi_version: ffi::FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1,
                         struct_size:

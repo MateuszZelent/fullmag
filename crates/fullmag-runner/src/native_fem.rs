@@ -6058,7 +6058,7 @@ impl NativeFemBackend {
         } else { Vec::new() };
         let mp_base = ffi::fullmag_fem_magnon_polaron_ext_v1 {
             abi_version: ffi::FULLMAG_FEM_MAGNON_POLARON_EXT_V1_ABI_VERSION,
-            struct_size: std::mem::size_of::<ffi::fullmag_fem_magnon_polaron_ext_susceptibility_v1>() as u32,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_magnon_polaron_ext_v1>() as u32,
             include_damping: u32::from(req.include_damping),
             use_gpu: u32::from(req.use_gpu),
             use_sylvester_inertia: u32::from(req.use_sylvester_inertia),
@@ -6073,11 +6073,7 @@ impl NativeFemBackend {
             out_mean_delta_u_re_im: out_mean_u.as_mut_ptr(),
             out_mode_count_found: &mut out_mode_count_found,
         };
-        let mp_ext = ffi::fullmag_fem_magnon_polaron_ext_susceptibility_v1 {
-            base: mp_base,
-            out_susceptibility: if susceptibility.is_empty() { std::ptr::null_mut() } else { susceptibility.as_mut_ptr().cast() },
-            susceptibility_double_count: 22 * susceptibility.len() as u64,
-        };
+        let mp_ext = ffi::fullmag_fem_magnon_polaron_ext_susceptibility_v1::with_output(mp_base, &mut susceptibility);
         let mut mp_out = ffi::fullmag_fem_magnon_polaron_result_v1 {
             out_omega_re_rad_s: out_omega_re.as_mut_ptr(),
             out_omega_im_rad_s: out_omega_im.as_mut_ptr(),

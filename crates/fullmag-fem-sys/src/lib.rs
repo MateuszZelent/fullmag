@@ -4436,6 +4436,29 @@ pub struct fullmag_fem_magnon_polaron_ext_susceptibility_v1 {
     pub susceptibility_double_count: u64,
 }
 
+impl fullmag_fem_magnon_polaron_ext_susceptibility_v1 {
+    /// Advertise the v1 prefix alone when the optional susceptibility output is empty.
+    pub fn with_output(
+        mut base: fullmag_fem_magnon_polaron_ext_v1,
+        output: &mut [[f64; 22]],
+    ) -> Self {
+        base.struct_size = if output.is_empty() {
+            std::mem::size_of::<fullmag_fem_magnon_polaron_ext_v1>()
+        } else {
+            std::mem::size_of::<Self>()
+        } as u32;
+        Self {
+            base,
+            out_susceptibility: if output.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                output.as_mut_ptr().cast()
+            },
+            susceptibility_double_count: 22 * output.len() as u64,
+        }
+    }
+}
+
 extern "C" {
     pub fn fullmag_fem_solve_coupled_magnon_polaron_ext_v1(
         desc: *const fullmag_fem_magnon_polaron_desc_v1,
@@ -4559,6 +4582,28 @@ extern "C" {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests() {
+        use std::mem::{offset_of, size_of};
+        type Base = fullmag_fem_magnon_polaron_ext_v1;
+        type Extended = fullmag_fem_magnon_polaron_ext_susceptibility_v1;
+        assert_eq!(offset_of!(Extended, base), 0);
+        assert_eq!(offset_of!(Extended, out_susceptibility), size_of::<Base>());
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!((size_of::<Base>(), size_of::<Extended>()), (128, 144));
+        // This C descriptor contains only raw pointers and numeric values.
+        let base: Base = unsafe { std::mem::zeroed() };
+        let legacy = Extended::with_output(base, &mut []);
+        assert_eq!(legacy.base.struct_size as usize, size_of::<Base>());
+        assert!(legacy.out_susceptibility.is_null());
+        assert_eq!(legacy.susceptibility_double_count, 0);
+        let mut points = [[0.0; 22]; 2];
+        let extended = Extended::with_output(base, &mut points);
+        assert_eq!(extended.base.struct_size as usize, size_of::<Extended>());
+        assert_eq!(extended.out_susceptibility, points.as_mut_ptr().cast::<f64>());
+        assert_eq!(extended.susceptibility_double_count, 44);
+    }
+
     #[cfg(feature = "build-native")]
     #[test]
     fn artifact_identity_v1_native_boundary_rejects_aliases_and_bad_layout() {
