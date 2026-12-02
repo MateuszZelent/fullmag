@@ -1026,6 +1026,8 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
                     assert rc != 0 and unavailable in log, log
                     assert not (rejected_dir / "response" / "magnetic_response_sweep.v1.json").exists()
             _, _, out_dir, _ = run_problem_direct(ir, expect_ok=True)
+            manifest = json.loads((out_dir / "frequency_domain" / "manifest.v1.json").read_text())
+            assert {"identity": "susceptibility_tensor", "kind": "susceptibility", "unit": "1"} in manifest["observables"]
             sw_path = out_dir / "response" / "magnetic_response_sweep.v1.json"
             assert sw_path.is_file(), f"Missing {sw_path}"
             sw = json.loads(sw_path.read_text(encoding="utf-8"))

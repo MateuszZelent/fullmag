@@ -419,6 +419,17 @@ pub(crate) fn coupled_response_peak(components: impl IntoIterator<Item = [f64; 2
     Ok(result)
 }
 
+pub(crate) fn coupled_driven_manifest_observables(elastic_only: bool, susceptibility: bool) -> Vec<serde_json::Value> {
+    let mut observables = vec![
+        serde_json::json!({"identity": "response_amplitude", "kind": "response_amplitude", "unit": if elastic_only { "m" } else { "1" }}),
+        serde_json::json!({"identity": "absorbed_power_density", "kind": "absorbed_power", "unit": "W/m^3"}),
+    ];
+    if susceptibility {
+        observables.push(serde_json::json!({"identity": "susceptibility_tensor", "kind": "susceptibility", "unit": "1"}));
+    }
+    observables
+}
+
 pub(crate) fn requests_coupled_susceptibility(outputs: &[fullmag_ir::OutputIR]) -> bool {
     outputs.iter().any(|output| matches!(output, fullmag_ir::OutputIR::FrequencyResponseOutput {
         observable: fullmag_ir::ResponseObservableIR::SusceptibilityTensor,

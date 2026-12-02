@@ -7,6 +7,7 @@
  *   - TetraX-style Virtual Microwave Antenna (Uniform, Microstrip, CPW) & mu-BLS mode coupling re-weighting
  */
 
+import { susceptibilityTensorEntries } from "./susceptibilityTensorEntries";
 import { MU0, resolveGammaGHzPerT } from "./magnonicsPhysics";
 
 export type ResonanceFitModel = "lorentzian" | "dyson";
@@ -384,7 +385,7 @@ function extractPrimaryComplexFromSusceptibilityField(
     let bestRe = 0;
     let bestIm = 0;
     let bestMag = -1;
-    for (const entry of raw) {
+    for (const entry of susceptibilityTensorEntries(raw)) {
       let re: number | null = null;
       let im: number | null = null;
       if (Array.isArray(entry) && entry.length >= 2) {

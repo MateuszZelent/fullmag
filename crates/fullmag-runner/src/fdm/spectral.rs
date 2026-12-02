@@ -2194,6 +2194,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         let manifest = serde_json::json!({
             "schema_version": "frequency_domain_manifest.v1",
             "solve_kind": "fdm_coupled_3d_harmonic_balance_response",
+            "observables": crate::frequency_response::coupled_driven_manifest_observables(plan.is_elastic_only(), !susceptibility.is_empty()),
             "backend_engine_id": engine_id,
             "solver_model": solver_model,
             "status": "ready",

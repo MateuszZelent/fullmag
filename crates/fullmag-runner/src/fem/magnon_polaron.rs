@@ -1234,6 +1234,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         let manifest = serde_json::json!({
             "schema_version": "frequency_domain_manifest.v1",
             "solve_kind": "coupled_magnon_polaron_driven_response",
+            "observables": crate::frequency_response::coupled_driven_manifest_observables(plan.is_elastic_only(), susceptibility),
             "backend_engine_id": engine_id,
             "status": "ready",
             "artifacts": {

@@ -921,6 +921,8 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
         _, _, out_mag, _ = run_problem_direct(ir_mag, until_s=1.0e-12)
         _, _, out_cpl, _ = run_problem_direct(ir_cpl, until_s=1.0e-12)
 
+        manifest = json.loads((out_cpl / "frequency_domain" / "manifest.v1.json").read_text())
+        assert {"identity": "susceptibility_tensor", "kind": "susceptibility", "unit": "1"} in manifest["observables"]
         m_mag = _extract_sweep_m_complex(out_mag)
         m_cpl = _extract_sweep_m_complex(out_cpl)
         assert len(m_mag) == 2 and len(m_cpl) == 2
