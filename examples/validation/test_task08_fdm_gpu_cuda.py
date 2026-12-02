@@ -666,6 +666,7 @@ def _build_multilayer_yig_ggg_relax_ir(
     ir["study"]["sampling"]["outputs"] = [
         {"kind": "field", "name": "m", "every_seconds": 1.0e-12},
         {"kind": "field", "name": "eps", "every_seconds": 1.0e-12},
+        {"kind": "field", "name": "u", "every_seconds": 1.0e-12},
     ]
     return ir
 
@@ -857,6 +858,11 @@ def test_group3_quasistatic_solvers_vram_oom_and_fp32() -> None:
     eps_ml_gpu = field_array(load_latest_field(out_ml_gpu, "eps"))
     ml_diff = rel_l2_diff(eps_ml_gpu, eps_ml_cpu)
     assert ml_diff < 1.0e-6, f"Multilayer YIG/GGG CPU<->GPU rel diff={ml_diff:.3e} >= 1e-6"
+    # Displacement includes both passive solids; the magnetic overlap table only covers YIG.
+    u_ml_cpu = field_array(load_latest_field(out_ml_cpu, "u")).reshape(-1, 3)
+    u_ml_gpu = field_array(load_latest_field(out_ml_gpu, "u")).reshape(-1, 3)
+    assert u_ml_gpu.shape == u_ml_cpu.shape == (eps_ml_cpu.size // 6, 3)
+    assert rel_l2_diff(u_ml_gpu, u_ml_cpu) < 1.0e-6
 
     # 3C: GeometricMG with Omega_air void (non-box disk) + high-AR (AR=10) high-nu (nu=0.42) stress test!
     ir_gmg_cpu = _build_void_gmg_relax_ir(device="cpu")

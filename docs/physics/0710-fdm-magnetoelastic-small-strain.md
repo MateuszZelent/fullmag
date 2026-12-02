@@ -158,6 +158,13 @@ and $\zeta_{\text{KV}} = \Delta t_{\text{CFL}}^{\text{hyp}} / \Delta t_{\text{KV
   (`fsal_reused == 1`), controlling step acceptance via the coupled norm $\eta = \max(\eta_m, \eta_u)$.
   Global convergence is $\mathcal{O}(h_n^2 + \delta\tau^2)$ (order `2.0` at fixed $h_n/\delta\tau$),
   order `3.0` when $\delta\tau^2 \ll h_n^3$, and order `5.0` in the frozen-strain limit.
+  During the linear stage predictor all substeps interpolate the same two RK samples.
+  At fractional time $f$, the sample is $(1-f)\mathbf m_a+f\mathbf m_b$ normalized
+  when its norm exceeds $10^{-30}$. For a uniform periodic cubic magnet with
+  $\mathbf m_a=\hat{\mathbf x}$, $\mathbf m_b=\hat{\mathbf y}$ and zero initial
+  displacement and velocity, the endpoint satisfies $\sigma_{yy}-\sigma_{xx}=B_1$
+  after any number of substeps. The CUDA regression exercises two substeps and
+  reads the force assembly's final stress before requesting a displacement snapshot.
 - **Vertically implicit viscous `IMEX-z HEVI` ($\beta_z = 1/2$, `PC2`):**
   Splits $\mathbf{K}_{\text{FDM}} = \mathbf{K}_z^{\text{imp}} + \mathbf{K}_{\text{rem}}$ and
   $\mathbf{C}_{\text{KV}} = \mathbf{C}_{\text{KV},z}^{\text{imp}} + \mathbf{C}_{\text{KV,rem}}$

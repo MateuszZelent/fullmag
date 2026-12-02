@@ -610,7 +610,7 @@ struct ElastodynamicsDeviceWorkspace {
     uint16_t *d_material_id_mask = nullptr;
     double *d_theta_cell = nullptr;
     double *d_static_cell_stress_voigt = nullptr; /* 6 * n_cells */
-    double *d_anis_cell_shear_buf = nullptr;      /* 3 * n_cells (gamma_yz, gamma_xz, gamma_xy) */
+    double *d_cell_vector_scratch = nullptr;      /* 3 * n_cells, transient shears or reconstructed snapshot */
 
     /* Staggered face & edge topology arrays */
     DeviceFaceInfo *d_faces_x = nullptr;
@@ -691,16 +691,19 @@ struct ElastodynamicsDeviceWorkspace {
     double *d_cell_drive_stress = nullptr; /* 6 * n_cells */
     double *d_cell_sigma_norm = nullptr;   /* 3 * n_cells */
     double *d_cell_sigma_voigt = nullptr;  /* 6 * n_cells (observables / full stress) */
-    double *d_cell_m_mech = nullptr;       /* 3 * n_cells (mapped magnetization on mech grid) */
-    double *d_cell_m_stage_a = nullptr;    /* 3 * n_cells (interpolant endpoint A) */
-    double *d_cell_m_stage_b = nullptr;    /* 3 * n_cells (interpolant endpoint B) */
-    double *d_cell_dm_stage_a = nullptr;   /* 3 * n_cells (scratch A) */
-    double *d_cell_dm_stage_b = nullptr;   /* 3 * n_cells (scratch B) */
-    double *d_hermite_m0 = nullptr;        /* 3 * n_cells (Hermite endpoint m0, never aliased!) */
-    double *d_hermite_h_dm0 = nullptr;     /* 3 * n_cells (Hermite h*dm0, never aliased!) */
-    double *d_hermite_m1 = nullptr;        /* 3 * n_cells (Hermite endpoint m1, never aliased!) */
-    double *d_hermite_h_dm1 = nullptr;     /* 3 * n_cells (Hermite h*dm1, never aliased!) */
-    double *d_cell_h_mel_mech = nullptr;   /* 3 * n_cells */
+    /* Interleaved XYZ per magnetic overlap sample. RK stages remain immutable throughout
+     * each mechanical subcycle; both the linear predictor and cubic corrector write only
+     * to the subcycle pair. */
+    double *d_cell_m_mech = nullptr;
+    double *d_cell_m_stage_a = nullptr;
+    double *d_cell_m_stage_b = nullptr;
+    double *d_subcycle_m_a = nullptr;
+    double *d_subcycle_m_b = nullptr;
+    double *d_hermite_m0 = nullptr;
+    double *d_hermite_h_dm0 = nullptr;
+    double *d_hermite_m1 = nullptr;
+    double *d_hermite_h_dm1 = nullptr;
+    double *d_cell_h_mel_mech = nullptr;
     double *d_cell_eden_el = nullptr;      /* n_cells */
     double *d_cell_eden_mel = nullptr;     /* n_cells */
     double *d_cell_eden_kin = nullptr;     /* n_cells */

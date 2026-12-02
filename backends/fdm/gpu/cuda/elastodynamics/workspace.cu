@@ -1687,7 +1687,7 @@ bool elasto_bind_workspace(
         ws_h2d(ctx, ws->d_material_id_mask, ws->h_material_id_mask.data(), ws->n_cells, "elasto.mat_mask.h2d") &&
         ws_alloc(ctx, ws->d_theta_cell, ws->n_cells, "elasto.theta_cell") &&
         ws_h2d(ctx, ws->d_theta_cell, ws->h_theta_cell.data(), ws->n_cells, "elasto.theta_cell.h2d") &&
-        ws_alloc(ctx, ws->d_anis_cell_shear_buf, 3u * ws->n_cells, "elasto.anis_cell_shear_buf") &&
+        ws_alloc(ctx, ws->d_cell_vector_scratch, 3u * ws->n_cells, "elasto.cell_vector_scratch") &&
         ws_alloc(ctx, ws->d_faces_x, ws->n_fx, "elasto.faces_x") &&
         ws_h2d(ctx, ws->d_faces_x, ws->h_faces_x.data(), ws->n_fx, "elasto.faces_x.h2d") &&
         ws_alloc(ctx, ws->d_faces_y, ws->n_fy, "elasto.faces_y") &&
@@ -1768,8 +1768,8 @@ bool elasto_bind_workspace(
          ws_alloc(ctx, ws->d_cell_m_mech, 3u * ws->magnetic_sample_count, "elasto.cell_m_mech") &&
          ws_alloc(ctx, ws->d_cell_m_stage_a, 3u * ws->magnetic_sample_count, "elasto.cell_m_a") &&
          ws_alloc(ctx, ws->d_cell_m_stage_b, 3u * ws->magnetic_sample_count, "elasto.cell_m_b") &&
-         ws_alloc(ctx, ws->d_cell_dm_stage_a, 3u * ws->magnetic_sample_count, "elasto.cell_dm_a") &&
-         ws_alloc(ctx, ws->d_cell_dm_stage_b, 3u * ws->magnetic_sample_count, "elasto.cell_dm_b") &&
+         ws_alloc(ctx, ws->d_subcycle_m_a, 3u * ws->magnetic_sample_count, "elasto.subcycle_m_a") &&
+         ws_alloc(ctx, ws->d_subcycle_m_b, 3u * ws->magnetic_sample_count, "elasto.subcycle_m_b") &&
         ws_alloc(ctx, ws->d_hermite_m0, 3u * ws->magnetic_sample_count, "elasto.hermite_m0") &&
         ws_alloc(ctx, ws->d_hermite_h_dm0, 3u * ws->magnetic_sample_count, "elasto.hermite_h_dm0") &&
         ws_alloc(ctx, ws->d_hermite_m1, 3u * ws->magnetic_sample_count, "elasto.hermite_m1") &&
@@ -2045,8 +2045,8 @@ void elasto_free_workspace(Context &ctx) {
     ws_free(ctx, ws->d_cell_m_mech);
     ws_free(ctx, ws->d_cell_m_stage_a);
     ws_free(ctx, ws->d_cell_m_stage_b);
-    ws_free(ctx, ws->d_cell_dm_stage_a);
-    ws_free(ctx, ws->d_cell_dm_stage_b);
+    ws_free(ctx, ws->d_subcycle_m_a);
+    ws_free(ctx, ws->d_subcycle_m_b);
     ws_free(ctx, ws->d_hermite_m0);
     ws_free(ctx, ws->d_hermite_h_dm0);
     ws_free(ctx, ws->d_hermite_m1);
@@ -2072,7 +2072,7 @@ void elasto_free_workspace(Context &ctx) {
     ws_free(ctx, ws->d_faces_x);
     ws_free(ctx, ws->d_faces_y);
     ws_free(ctx, ws->d_faces_z);
-    ws_free(ctx, ws->d_anis_cell_shear_buf);
+    ws_free(ctx, ws->d_cell_vector_scratch);
     ws_free(ctx, ws->d_theta_cell);
     ws_free(ctx, ws->d_material_id_mask);
     ws_free(ctx, ws->d_materials);
@@ -2437,12 +2437,8 @@ bool elasto_reconstruct_and_copy_field_f64(
         return false;
     }
 
-    /* Reuse pre-allocated 6*n_cells scratch buffer d_cell_sigma_voigt? NO — keep d_cell_sigma_voigt intact,
-     * use d_cell_m_stage_a / d_cell_m_stage_b (6*n_cells combined!) or copy directly!
-     * Wait: for Sigma/EdenEl/EdenMel/EdenKinEl, they ALREADY reside in dedicated device buffers!
-     * For U/UDot/OmegaRot/SigmaRot (3*n_cells), d_cell_m_stage_b is 3*n_cells pre-allocated!
-     * For Eps (6*n_cells), copy d_cell_eps_voigt to host and scale shear components by 0.5 on host!
-     * ZERO device allocations during observation! */
+    /* Snapshot reconstruction uses a mechanical-cell vector. The magnetic sample
+     * count can be smaller than n_cells when a stack contains passive solids. */
     if (field_id == kMechFieldSigma) {
         return ws_d2h(ctx, host_out, ws->d_cell_sigma_voigt, host_len, "elasto.copy.sigma");
     }
@@ -2478,14 +2474,14 @@ bool elasto_reconstruct_and_copy_field_f64(
         ws->d_cell_eden_el, ws->d_cell_eden_mel, ws->d_cell_eden_kin,
         ws->d_edge_omega[0], ws->d_edge_omega[1], ws->d_edge_omega[2],
         ws->d_edge_sigma_rot[0], ws->d_edge_sigma_rot[1], ws->d_edge_sigma_rot[2],
-        ws->plane_stress_2d, field_id, ws->d_cell_m_stage_b);
+        ws->plane_stress_2d, field_id, ws->d_cell_vector_scratch);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         set_cuda_error(ctx, "reconstruct_cell_mech_field", err);
         return false;
     }
     cudaStreamSynchronize(stream);
-    return ws_d2h(ctx, host_out, ws->d_cell_m_stage_b, host_len, "elasto.copy.reconstructed");
+    return ws_d2h(ctx, host_out, ws->d_cell_vector_scratch, host_len, "elasto.copy.reconstructed");
 }
 
 /* ── Transactional Rollback & Predictor Snapshot Helpers (ZERO allocations!) ── */

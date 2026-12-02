@@ -1863,7 +1863,7 @@ bool elasto_evaluate_forces_fp64(
         dims, ws->d_material_id_mask, ws->u.x, ws->u.y, ws->u.z,
         ws->d_edge_eps[0], ws->d_edge_eps[1], ws->d_edge_eps[2],
         ws->d_edge_omega[0], ws->d_edge_omega[1], ws->d_edge_omega[2],
-        ws->plane_stress_2d, ws->d_cell_eps_voigt, ws->d_cell_omega, ws->d_anis_cell_shear_buf);
+        ws->plane_stress_2d, ws->d_cell_eps_voigt, ws->d_cell_omega, ws->d_cell_vector_scratch);
 
     /* 6. ADE-CFS-PML cell normal strain stretching BEFORE stresses! */
     if (ws->pml.enabled) {
@@ -2147,10 +2147,10 @@ bool elasto_advance_stage_subcycled(
         const double *ms = d_m_start;
         const double *me = d_m_end;
         if (ws->magnetic_sample_count && d_m_start != nullptr && d_m_end != nullptr) {
-            lerp_m_mech_kernel<<<blocks, threads, 0, stream>>>(d_m_start, d_m_end, f0, ws->magnetic_sample_count, ws->d_cell_m_stage_a);
-            lerp_m_mech_kernel<<<blocks, threads, 0, stream>>>(d_m_start, d_m_end, f1, ws->magnetic_sample_count, ws->d_cell_m_stage_b);
-            ms = ws->d_cell_m_stage_a;
-            me = ws->d_cell_m_stage_b;
+            lerp_m_mech_kernel<<<blocks, threads, 0, stream>>>(d_m_start, d_m_end, f0, ws->magnetic_sample_count, ws->d_subcycle_m_a);
+            lerp_m_mech_kernel<<<blocks, threads, 0, stream>>>(d_m_start, d_m_end, f1, ws->magnetic_sample_count, ws->d_subcycle_m_b);
+            ms = ws->d_subcycle_m_a;
+            me = ws->d_subcycle_m_b;
         }
         bool ok = false;
         if (ws->scheme == FULLMAG_FDM_MECH_SCHEME_IMEX_Z) {
@@ -2203,20 +2203,20 @@ bool elasto_advance_hermite_corrector_on_stages(
         for (uint32_t s = 0; s < n_sub; ++s) {
             const double ta = th0 + (th1 - th0) * (static_cast<double>(s) / static_cast<double>(n_sub));
             const double tb = th0 + (th1 - th0) * (static_cast<double>(s + 1u) / static_cast<double>(n_sub));
-            if (!elasto_eval_cubic_hermite_m(ctx, d_m0, d_h_dm0, d_m1, d_h_dm1, ta, ws->d_cell_m_stage_a, stream) ||
-                !elasto_eval_cubic_hermite_m(ctx, d_m0, d_h_dm0, d_m1, d_h_dm1, tb, ws->d_cell_m_stage_b, stream)) {
+            if (!elasto_eval_cubic_hermite_m(ctx, d_m0, d_h_dm0, d_m1, d_h_dm1, ta, ws->d_subcycle_m_a, stream) ||
+                !elasto_eval_cubic_hermite_m(ctx, d_m0, d_h_dm0, d_m1, d_h_dm1, tb, ws->d_subcycle_m_b, stream)) {
                 return false;
             }
             const double t0 = t_start + ta * h_step;
             bool ok = false;
             if (ws->scheme == FULLMAG_FDM_MECH_SCHEME_IMEX_Z) {
-                ok = elasto_imex_z_substep_fp64(ctx, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, t0, dt_sub, stream);
+                ok = elasto_imex_z_substep_fp64(ctx, ws->d_subcycle_m_a, ws->d_subcycle_m_b, t0, dt_sub, stream);
             } else if (ws->scheme == FULLMAG_FDM_MECH_SCHEME_IMPLICIT_HHT) {
-                ok = elasto_hht_substep_fp64(ctx, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, t0, dt_sub, stream);
+                ok = elasto_hht_substep_fp64(ctx, ws->d_subcycle_m_a, ws->d_subcycle_m_b, t0, dt_sub, stream);
             } else if (ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
-                ok = elasto_verlet_substep_fp32(ctx, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, t0, dt_sub, stream);
+                ok = elasto_verlet_substep_fp32(ctx, ws->d_subcycle_m_a, ws->d_subcycle_m_b, t0, dt_sub, stream);
             } else {
-                ok = elasto_verlet_substep_fp64(ctx, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, t0, dt_sub, stream);
+                ok = elasto_verlet_substep_fp64(ctx, ws->d_subcycle_m_a, ws->d_subcycle_m_b, t0, dt_sub, stream);
             }
             if (!ok) return false;
         }

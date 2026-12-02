@@ -59,6 +59,7 @@
         "source-fdm-implicit-hht",
         "source-fdm-pml-drives-fdt",
         "source-fdm-gpu-verlet-fp64",
+        "source-fdm-gpu-subcycle-regression",
         "source-fdm-gpu-verlet-fp32",
         "source-fdm-gpu-imex-z",
         "source-fdm-gpu-implicit-hht",
@@ -162,6 +163,12 @@
       "path": "backends/fdm/gpu/cuda/elastodynamics/verlet_3p5d_fp64.cu",
       "symbol": "elasto_verlet_substep_fp64",
       "responsibility": "Race-free 2-kernel 3.5D ping-pong FP64 Velocity-Verlet, localized theta_c, PlaneStress2D, Melcher O(omega^2), L-stable viscoelastic BDF2 ghost closure, and Cubic Hermite multirate corrector (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-subcycle-regression",
+      "path": "backends/fdm/tests/p0_audit_regression_cuda_runtime.cpp",
+      "symbol": "test_mechanical_subcycles_preserve_rk_endpoints",
+      "responsibility": "Check the final cubic magnetostress using orthogonal magnetic stage endpoints over two CUDA Verlet substeps and verify that displacement readback preserves the stage inputs."
     },
     {
       "id": "source-fdm-gpu-verlet-fp32",
