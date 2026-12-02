@@ -23,6 +23,8 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+# The documented script entry point starts Python in scripts/, outside the checkout packages.
+sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "packages/fullmag-py/src")]
 
 G_SCRIPTS: tuple[tuple[str, str], ...] = (
     ("G1", "examples/validation/magnetoelastic_g1_variational_fd.py"),
@@ -306,6 +308,30 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                     source,
                     f"{rel_path} missing structured JSON record field `{key}` (Chapter 06 §4)",
                 )
+
+    def test_qualified_mode_selectors_reach_the_eigenstage_ir(self) -> None:
+        import fullmag as fm
+        from examples.validation.test_task14_fdm_floquet_magnon_polaron import _add_hbar_eigen_stage
+        from examples.validation.test_task15b_pure_phonon_elastic_only import _add_bulk_fem_eigen_stage
+
+        for backend in ("fdm", "fem"):
+            fm.reset()
+            study = fm.study("gate-selected-mode-fields")
+            study.engine(backend)
+            if backend == "fdm":
+                study.cell(1e-8, 1e-8, 1e-8)
+            solid = study.solid(fm.Box(2e-8, 2e-8, 2e-8), name="solid", object_id="solid")
+            solid.elasticity = fm.Elasticity(symmetry="isotropic", rho=5000.0, E=1e11, nu=0.25)
+            if backend == "fdm":
+                _add_hbar_eigen_stage(study)
+                expected = [fm.SaveMode(indices=[1], branches=[0], sample_indices=[1], sample_labels=["KX"]),
+                            fm.SaveMode(all_modes=True, sample_labels=["G"])]
+            else:
+                _add_bulk_fem_eigen_stage(study, 1e7)
+                expected = [fm.SaveMode(indices=[0, 1, 2])]
+            outputs = study.to_ir(stage_index=0, include_geometry_assets=False)["study"]["sampling"]["outputs"]
+            self.assertEqual([o for o in outputs if o["kind"] == "eigen_mode"], [mode.to_ir() for mode in expected])
+            self.assertTrue(any(o["kind"] == "eigen_spectrum" for o in outputs))
 
     def test_g5_probe_archive_contains_the_measured_values(self) -> None:
         from examples.validation.magnetoelastic_g5_yig_magnon_polaron_anticrossing import (

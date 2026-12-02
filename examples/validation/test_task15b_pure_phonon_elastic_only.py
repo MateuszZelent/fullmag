@@ -372,10 +372,6 @@ def find_binary(name: str, env_key: str) -> str:
     raise RuntimeError(f"Could not locate executable {name}")
 
 
-FULLMAG_BIN = find_binary("fullmag-bin", "FULLMAG_BIN")
-FULLMAG_API_BIN = find_binary("fullmag-api", "FULLMAG_API_BIN")
-
-
 def _extract_json(text: str) -> dict[str, Any]:
     start = text.find("{")
     end = text.rfind("}")
@@ -400,7 +396,7 @@ def run_ir_direct(
     if env_overrides:
         env.update(env_overrides)
     cmd = [
-        FULLMAG_BIN,
+        find_binary("fullmag-bin", "FULLMAG_BIN"),
         "run-problem-json-direct",
         str(ir_path),
         "--until",
@@ -765,7 +761,7 @@ class ManagedApiServer:
             if name in os.environ:
                 env[name] = os.environ[name]
         self.proc = subprocess.Popen(
-            [FULLMAG_API_BIN],
+            [find_binary("fullmag-api", "FULLMAG_API_BIN")],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -869,6 +865,20 @@ def _decode_fmvp_v5(raw: bytes) -> dict[str, Any]:
 # Benchmark Group 1: Bulk LA/TA across ALL 4 Lanes (Eigen, FreqResp, TD, QS)
 # ---------------------------------------------------------------------------
 
+def _add_bulk_fem_eigen_stage(study, k_val: float) -> None:
+    study.save("spectrum")
+    study.save("mode", indices=[0, 1, 2])
+    study.stages.add_eigenmodes(
+        count=6,
+        k_sampling=fm.KPoint("KX", (k_val, 0.0, 0.0)),
+        target="lowest",
+        include_demag=False,
+        include_mechanics=True,
+        damping_policy="ignore",
+        bc=fm.FloquetBC(["x_faces", "y_faces", "z_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
+    )
+
+
 def test_group_1_bulk_la_ta_all_4_lanes(results: dict[str, Any]) -> None:
     print("[1/6] Testing Bulk LA / TA across ALL 4 LANES (FDM CPU/GPU, FEM CPU/GPU) with 0 magnets...")
     k_val = 2.0e7  # 20 rad/um -> f_T = 11.986 GHz, f_L = 19.010 GHz
@@ -950,16 +960,7 @@ def test_group_1_bulk_la_ta_all_4_lanes(results: dict[str, Any]) -> None:
         solid = study.solid(fm.Box(20e-9, 20e-9, 20e-9), name="SiO2_bulk", object_id="sio2")
         solid.elasticity = fm.Elasticity(symmetry="isotropic", rho=SIO2_RHO, E=SIO2_E_PA, nu=SIO2_NU)
         study.pbc(x=1, y=1, z=1)
-        study.stages.add_eigenmodes(
-            count=6,
-            k_sampling=fm.KPoint("KX", (k_val, 0.0, 0.0)),
-            target="lowest",
-            include_demag=False,
-            include_mechanics=True,
-            damping_policy="ignore",
-            bc=fm.FloquetBC(["x_faces", "y_faces", "z_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
-        )
-        study.save("mode", indices=[0, 1, 2])
+        _add_bulk_fem_eigen_stage(study, k_val)
         ir = study.to_ir(stage_index=0, include_geometry_assets=False)
         assert ir["magnets"] == []
         geom_name = ir["geometry"]["entries"][0]["name"]

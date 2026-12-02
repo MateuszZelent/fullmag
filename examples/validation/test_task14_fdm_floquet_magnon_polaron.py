@@ -675,6 +675,26 @@ def test_2_rayleigh_de_nonreciprocity_and_time_domain_2d_fft() -> None:
 # =============================================================================
 
 
+def _add_hbar_eigen_stage(study) -> None:
+    study.save("spectrum")
+    study.save("mode", indices=[1], branches=[0], sample_indices=[1], sample_labels=["KX"])
+    study.save("mode", all_modes=True, sample_labels=["G"])
+    study.stages.add_eigenmodes(
+        count=8,
+        target="frequency_window",
+        frequency_min=2.0e9,
+        frequency_max=9.0e9,
+        include_demag=False,
+        include_mechanics=True,
+        damping_policy="ignore",
+        k_sampling=fm.KPath(
+            points=[fm.KPoint("G", (0.0, 0.0, 0.0)), fm.KPoint("KX", (4.0e6, 0.0, 0.0))],
+            samples_per_segment=[4],
+        ),
+        bc=fm.FloquetBC(["x_faces", "y_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
+    )
+
+
 def test_3_cross_lane_parity_vs_fem_and_yig_ggg_hbar_e2e() -> None:
     print(
         "[3/5] Testing cross-lane parity vs Task 13 FEM (< 0.2%) on YIG 5 GHz anticrossing, "
@@ -831,22 +851,7 @@ def test_3_cross_lane_parity_vs_fem_and_yig_ggg_hbar_e2e() -> None:
         s_hb.exchange()
         s_hb.disable_demag()
         s_hb.b_ext(0.0, 0.0, 0.1785)
-        s_hb.stages.add_eigenmodes(
-            count=8,
-            target="frequency_window",
-            frequency_min=2.0e9,
-            frequency_max=9.0e9,
-            include_demag=False,
-            include_mechanics=True,
-            damping_policy="ignore",
-            k_sampling=fm.KPath(
-                points=[fm.KPoint("G", (0.0, 0.0, 0.0)), fm.KPoint("KX", (4.0e6, 0.0, 0.0))],
-                samples_per_segment=[4],
-            ),
-            bc=fm.FloquetBC(["x_faces", "y_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
-        )
-        s_hb.save("mode", indices=[1], branches=[0], sample_indices=[1], sample_labels=["KX"])
-        s_hb.save("mode", all_modes=True, sample_labels=["G"])
+        _add_hbar_eigen_stage(s_hb)
         ir_hb = s_hb.to_ir(stage_index=0, include_geometry_assets=False)
         ir_hb["study"]["equilibrium_mechanics"] = eq_hb
         _, _, hb_out, _ = run_problem_direct(ir_hb, expect_ok=True)
