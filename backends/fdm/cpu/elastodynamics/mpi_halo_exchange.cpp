@@ -154,6 +154,7 @@ void compute_halo_rect(
     }
 }
 
+#if defined(FULLMAG_FDM_HAS_MPI) && FULLMAG_FDM_HAS_MPI
 void pack_face_halo_rect(
     const CpuHpcWorkspace &ws,
     uint32_t rx0, uint32_t rx1, uint32_t ry0, uint32_t ry1,
@@ -851,6 +852,8 @@ void eval_subdomain_region_forces(
         }
     }
 }
+
+#endif // FULLMAG_FDM_HAS_MPI
 
 /* Clone workspace state strictly for the 1-rank vs N-rank parity verification harness */
 CpuHpcWorkspace clone_workspace_for_parity_oracle(const CpuHpcWorkspace &src) {
