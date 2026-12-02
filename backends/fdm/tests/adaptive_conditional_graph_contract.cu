@@ -267,6 +267,7 @@ bool run_case(
     AdaptiveDeviceControl observed{};
     AdaptiveDeviceControl observed_replay{};
     uint32_t expected_graph_launches = 1;
+    ctx.execution_receipt->solver_phase_active = true;
     if (expected_decision == ADAPTIVE_DEVICE_DECISION_ACCEPTED) {
         std::array<AdaptiveDeviceControl, 2> accepted{};
         uint32_t accepted_count = 0;
@@ -288,6 +289,7 @@ bool run_case(
             ctx, initial, observed);
         observed_replay = observed;
     }
+    ctx.execution_receipt->solver_phase_active = false;
     std::array<fullmag_fdm_adaptive_attempt_v1,
                FULLMAG_FDM_ADAPTIVE_ATTEMPT_CAPACITY_V1> trace_batch{};
     if (passed) {
@@ -304,7 +306,13 @@ bool run_case(
         ctx.adaptive_terminal_control_d2h_bytes ==
             sizeof(AdaptiveDeviceBatchState) +
                 expected_graph_launches * sizeof(AdaptiveDeviceControl) &&
-        ctx.adaptive_terminal_control_host_sync_count == 1;
+        ctx.adaptive_terminal_control_host_sync_count == 1 &&
+        ctx.execution_receipt->hot_loop_full_vector_h2d_count == 0 &&
+        ctx.execution_receipt->hot_loop_full_vector_h2d_bytes == 0 &&
+        ctx.execution_receipt->hot_loop_full_vector_d2h_count == 0 &&
+        ctx.execution_receipt->hot_loop_full_vector_d2h_bytes == 0 &&
+        ctx.hot_loop_d2h_bytes == 0 &&
+        ctx.hot_loop_host_sync_count == 0;
     context_destroy_adaptive_step_graph(ctx);
 
     if (!passed) return false;
