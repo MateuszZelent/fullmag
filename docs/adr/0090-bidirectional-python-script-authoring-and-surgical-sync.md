@@ -1,6 +1,6 @@
 # ADR 0090: Bidirectional Python script authoring, modular `script_builder`, surgical CST synchronization, and generalized center split-screen
 
-- Status: Accepted (architecture frozen for Plans A–D; implementation and runtime/browser verification pending)
+- Status: Accepted (Plans A–D implemented across Python, Rust CST/API, OpenAPI v2 codegen, and Control Room; native desktop `src-tauri` build and live browser/WebGL QA tracked separately)
 - Date: 2026-12-01
 - Amends: [ADR 0001](0001-physics-first-python-api.md) (narrowly permits non-executing CST parsing for editor tooling and lossless surgical patching while preserving Python execution / parity-verified `direct_problem.py` as the sole lowering path to `ProblemIR`)
 - Complements: [ADR 0011](0011-resource-first-api.md), [ADR 0024](0024-compositional-physics-object-model.md), [ADR 0047](0047-native-windows-python-runtime-ownership.md), [ADR 0053 (authoring & F8)](0053-authoring-method-and-first-run-domain.md), [ADR 0068](0068-python-live-session-client.md), [ADR 0070](0070-retained-workspace-panel-frames.md)
@@ -75,12 +75,13 @@ Fullmag adopts a unified bidirectional Python script authoring architecture that
 
 - **Canonical HTTP v2 endpoints (`crates/fullmag-api`):**
   1. `GET /v2/platform/dsl-schema` (`ETag`, `schema_sha256`, no active session required, permitted by development admission).
-  2. Extended `GET /v2/sessions/current/model/script` (`script_revision`, `scene_revision`, `script_binding_id`, `binding_revision`, `source_sha256`, `disk_sha256`, `disk_write_policy`, `unsaved_to_disk`, `disk_drift`, `bindings`; returns `S2_applied` or lazily renders starter script for scratch `origin: "none"`).
+  2. Extended `GET /v2/sessions/current/model/script` (`script_revision`, `scene_revision`, `script_binding_id`, `binding_revision`, `source_sha256`, `disk_sha256`, `disk_source` bounded `<= 8 MiB` UTF-8 text populated when `disk_drift == true` for Compare Diff `vs-disk` and safe Reload, `disk_write_policy`, `unsaved_to_disk`, `disk_drift`, `unpatched_scene_drift`, `bindings`; returns `S2_applied` or lazily renders starter script for scratch `origin: "none"`).
   3. `POST /v2/sessions/current/model/script/analyze` (non-executing Rust CST analysis).
-  4. `POST /v2/sessions/current/model/script/patch` (`mode: "preview" | "rebase_check"`, accepting `target_scene_revision` from the 32-revision ring buffer or `proposed_target_scene` / `proposed_target_paths`).
-  5. `POST /v2/sessions/current/model/script/apply` (fast `export-scene-document --source-snapshot --with-provenance`, R3 consent bound to `(script_binding_id, binding_revision, script_sha256)` + scope + Tauri pin, updates S3 and `S2_applied`).
+  4. `POST /v2/sessions/current/model/script/patch` (`mode: "preview" | "rebase_check"`, accepting `target_scene_revision` from the 32-revision ring buffer or `proposed_target_scene` / `proposed_target_paths`, plus optional `commit?: boolean` — when `commit: true` on a clean server-computed `preview` diff, atomically persists `S2_applied` at `target_scene_revision` without Python execution or bumping `scene_revision`, or sets `unpatched_scene_drift = true`, returning `committed` and `unpatched_scene_drift`).
+  5. `POST /v2/sessions/current/model/script/apply` (fast `export-scene-document --source-snapshot --with-provenance`, R3 consent bound to `(script_binding_id, binding_revision, script_sha256)` + scope + Tauri pin, updates S3 and `S2_applied` atomically through the shared scene-mutation transaction).
   6. `POST /v2/sessions/current/model/script/save` (R2/R4 path-free save, `target: "session_script" | "managed_copy"`, `expected_disk_sha256`).
-  7. `POST /v2/sessions/current/model/script/restore` (atomic server-side paired Undo/Redo restore accepting `{ expected_scene_revision, expected_script_revision, target_scene_revision | scene_document, applied_source, applied_source_sha256, bindings? }`; verifies optimistic concurrency `409` on revision mismatch and `409 accepted_execution_input_locked` during active runs, atomically restores BOTH `SceneDocument` (`S3`) and exact historical `S2_applied` bytes WITHOUT re-executing Python, bumps `scene_revision` + `script_revision`, and emits thin WS invalidation for `SceneDocument` + `Script`).
+  7. `POST /v2/sessions/current/model/script/restore` (atomic server-side paired Undo/Redo restore accepting `{ expected_scene_revision, expected_script_revision, target_scene_revision | scene_document, applied_source, applied_source_sha256, bindings? }`; verifies optimistic concurrency `409` on revision mismatch, `409 accepted_execution_input_locked` during active runs, and server-owned 32-entry verified snapshot membership returning `409 script_restore_history_expired` if expired or rebound; atomically restores BOTH `SceneDocument` (`S3`) and exact verified historical `S2_applied` snapshot WITHOUT re-executing Python, bumps `scene_revision` + `script_revision`, and emits thin WS invalidation for `SceneDocument` + `Script`).
+  8. `POST /v2/sessions/current/model/script/bind` (R2-safe path-free active-session script rebind accepting `{ workspace_item_id }` with 3-part `x-fullmag-session-scope` and desktop authoring pin; resolves the `.py` file server-side from `workspace.db`, rejects symlinks/non-regular/non-`.py` items and active runs, updates `script_path`, `script_binding_id`, `binding_revision`, `script_revision`, `disk_sha256`, and `disk_write_policy` without executing Python, and emits thin WS `script` invalidation).
 - **Removal of undocumented alias:** Remove `PUT /v2/sessions/current/model/script` (returns `405 Method Not Allowed`); retain `POST /v2/sessions/current/model/syncs` as the canonical script-export copy route.
 - **Thin status & WebSocket (`fullmag.live.v1`):** Add `status.capabilities.script_authoring`, `RealtimeResourceRevisionMap.script_revision`, and `RealtimeResourceName::Script` (`"script"`). WebSocket carries thin invalidation only — never script text or `SceneDocument` payloads. Align `docs/specs/asyncapi/fullmag-live-realtime-v1.json` with all current Rust `RealtimeResourceName` variants (`planar_monitors`, `planar_fields`, `events`, `script`).
 
@@ -124,13 +125,13 @@ Fullmag adopts a unified bidirectional Python script authoring architecture that
    - *Removal criterion:* Deleted in Plan B Task 6 when `direct_problem.py` replaces the bootstrap renderer and all 9 domain emitters pass golden parity.
 3. **Undocumented `PUT /v2/sessions/current/model/script`:**
    - *Owner:* Plan C Task 5.
-   - *Removal criterion:* Removed immediately when the 7 canonical script routes land; no compatibility shim is retained (`POST /v2/sessions/current/model/syncs` remains the canonical export endpoint).
+   - *Removal criterion:* Removed when the 8 canonical script routes landed (`405 Method Not Allowed`); no compatibility shim is retained (`POST /v2/sessions/current/model/syncs` remains the canonical export endpoint).
 
 ## Migration and Rollback Plan
 
 ### Lifecycle States
-- **Implemented (at ADR creation):** None of the runtime/UI changes in Plans A–D are merged yet; this ADR and companion specs freeze the contract.
-- **Planned:** Delivered incrementally across four independently verifiable plans: Plan A (contracts + generalized Split-Screen), Plan B (modular `script_builder/` + `direct_problem.py`), Plan C (`dsl_schema.v1` + provenance + `crates/fullmag-script-cst` + API v2 + `S2_applied` Compute), and Plan D (`script-editor` + 5-context Inspector + `Outline` + Tauri + shim retirement).
+- **Implemented:** Plans A–D are implemented across `packages/fullmag-py/src/fullmag/runtime/script_builder/`, `crates/fullmag-script-cst`, `crates/fullmag-api` (all 8 canonical routes + `S2_applied` Compute + OpenAPI v2 / AsyncAPI contracts), `apps/desktop/src-tauri/src/script_save.rs`, and `apps/control-room` (remount-free generalized Split-Screen, `script-editor`, 5-context Dynamic Command Inspector, `script-outline`, paired Undo/Redo, and No-Divergence Fence).
+- **Separately tracked verification:** Desktop `src-tauri` native build/tests, full `docker-dev-control-checks all` under clean host I/O, and live browser/WebGL QA are tracked outside static doc/unit gates.
 - **Unsafe states (forbidden):**
   - Executing user Python on file open, keystroke, `/analyze`, or `/patch` (violates R1).
   - Accepting renderer-supplied filesystem paths in HTTP save/apply endpoints (violates R2) or writing to `/opt/fullmag/source` outside `FULLMAG_SCRIPT_OUTPUT_SOURCE_DIR`.

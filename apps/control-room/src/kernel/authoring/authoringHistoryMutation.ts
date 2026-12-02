@@ -226,6 +226,7 @@ export async function recordAuthoringMutationHistory(
       afterScriptCandidate.appliedSourceSha256.length > 0
         ? afterScriptCandidate
         : null;
+    const hasPairedScriptMetadata = Boolean(beforeScript || afterScript);
     history.record({
       after,
       ...(afterWorkspaceState ? { afterWorkspaceState } : {}),
@@ -233,8 +234,12 @@ export async function recordAuthoringMutationHistory(
       ...(beforeWorkspaceState ? { beforeWorkspaceState } : {}),
       committedRevision: afterRevision,
       label,
-      sceneRevisionBefore: beforeRevision,
-      sceneRevisionAfter: afterRevision,
+      ...(hasPairedScriptMetadata
+        ? {
+            sceneRevisionBefore: beforeRevision,
+            sceneRevisionAfter: afterRevision,
+          }
+        : {}),
       ...(beforeScript
         ? {
             scriptBefore: beforeScript.appliedSource,

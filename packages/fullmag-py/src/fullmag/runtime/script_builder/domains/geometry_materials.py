@@ -1427,7 +1427,7 @@ def _render_geometries_from_override(
                         ui_label=mag.get("ui_label") if isinstance(mag.get("ui_label"), str) else None,
                     )
                     lines.append(f"{var_name}.m = {preset_expr}")
-        
+
         lines.append("")
 
     if lines and lines[-1] == "":

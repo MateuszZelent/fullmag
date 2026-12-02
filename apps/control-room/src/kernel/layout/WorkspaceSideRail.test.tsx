@@ -168,6 +168,7 @@ describe("WorkspaceSideRail (left)", () => {
         "diagnostics",
         "helper",
         "errors",
+        "script-outline",
       ]);
 
       const errorsButton = findElement(
