@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import math
 import re
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -304,6 +306,23 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                     source,
                     f"{rel_path} missing structured JSON record field `{key}` (Chapter 06 §4)",
                 )
+
+    def test_g5_probe_archive_contains_the_measured_values(self) -> None:
+        from examples.validation.magnetoelastic_g5_yig_magnon_polaron_anticrossing import (
+            write_measurement_archive, zarr_tree_sha256,
+        )
+
+        with TemporaryDirectory() as directory:
+            out = Path(directory)
+            sha = write_measurement_archive(out, {"lane": "test"}, {"gap_MHz": 79.6, "residual": 0.02})
+            self.assertRegex(sha, r"^[0-9a-f]{64}$")
+            self.assertEqual(sha, zarr_tree_sha256(out))
+            arr = out / "state.zarr" / "measurements"
+            self.assertEqual(json.loads((arr / ".zattrs").read_text())["quantities"], ["gap_MHz", "residual"])
+            np.testing.assert_array_equal(np.fromfile(arr / "0", dtype="<f8"), [79.6, 0.02])
+            self.assertNotEqual(sha, write_measurement_archive(out, {"lane": "test"}, {"gap_MHz": 80.0}))
+            with self.assertRaises(ValueError):
+                write_measurement_archive(out, {}, {"gap_MHz": float("nan")})
 
     def test_g8_requires_each_rank_count_and_finite_measurement(self) -> None:
         from examples.validation.magnetoelastic_g8_four_lane_parity import _fdm_mpi_error
