@@ -145,6 +145,9 @@ struct MechanicalSubMeshSpace {
     std::vector<uint32_t> mech_elem_to_parent;   // [n_mech_elements] -> parent element ID
     std::vector<int32_t> parent_elem_to_mech;    // [n_parent_elements] -> mech element ID or -1
 
+    // Magnetic neighbours outside the mechanical submesh still carry nodal magnetic moment.
+    std::vector<uint32_t> magnetic_only_parent_elements;
+
     // Global & per-region bounding boxes on Omega_mech.
     Vec3 mech_bbox_min{0.0, 0.0, 0.0};
     Vec3 mech_bbox_max{0.0, 0.0, 0.0};

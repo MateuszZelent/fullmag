@@ -277,6 +277,7 @@ bool MechanicalSubMeshSpace::build_from_parent(
     std::vector<uint8_t> parent_vertex_in_mech(parent_state.n_nodes, 0u);
     std::vector<uint8_t> parent_vertex_in_fm(parent_state.n_nodes, 0u);
     size_t expected_mech_elements = 0u;
+    magnetic_only_parent_elements.clear();
 
     for (uint32_t e = 0; e < parent_state.n_elements; ++e) {
         const uint32_t marker = (e < parent_state.cell_markers.size())
@@ -287,6 +288,12 @@ bool MechanicalSubMeshSpace::build_from_parent(
             ? (marker != 0u)
             : (fm_region_markers.find(marker) != fm_region_markers.end()));
         const int attr = is_mech ? static_cast<int>(marker) : parent_air_attribute;
+        if (!is_mech) {
+            const bool parent_magnetic = e < parent_state.magnetic_element_mask.size()
+                ? parent_state.magnetic_element_mask[e] != 0u
+                : marker != 0u && !parent_state.non_magnetic_solid_markers.count(marker);
+            if (parent_magnetic) magnetic_only_parent_elements.push_back(e);
+        }
 
         const uint32_t start = parent_state.cell_offsets[e];
         const uint32_t end = parent_state.cell_offsets[e + 1u];

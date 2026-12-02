@@ -79,6 +79,13 @@ Variational Adjoint Pair** from the exact same discrete quadrature energy $E_{\t
 $\mathbf{g}_{\text{mel},a} = \partial E_{\text{mel},h} / \partial \mathbf{m}_a$, projected via
 $\mathbf{H}_{\text{mel},a} = -(\mu_0 M_{s,a} w_a)^{-1}\mathbf{g}_{\text{mel},a}$ (Lumped-Adjoint)
 or consistent weighted mass $\mathbf{M}_{M_s}$ (Consistent-Mass Adjoint).
+The lumped field denominator at vertex $a$ includes every incident magnetic element,
+including a ferromagnet with zero magnetoelastic constants. For cellwise saturation
+magnetization it is $\mu_0\sum_{K\subset\Omega_{\mathrm{FM}}} M_{s,K}\int_K\psi_a\,dV$.
+Nonmagnetic elastic elements and air contribute zero magnetic moment. At an interface
+between equal-volume affine elements of saturation $M$ and $3M$, a field derivative
+supported only in the first element is divided by four times that element's nodal moment.
+
 
 At every integration point of element $K$, let $m_q=\sum_a\psi_a(q)m_a$ and
 $F_q=\sum_j u_j\otimes\nabla N_j(q)$, with linear magnetic shapes and displacement

@@ -2670,6 +2670,7 @@ bool configure_cpu_mechanics_from_abi(
 
     // Attach spatially varying magnetic material fields (Ms, Ku1, Ku2, Kc1, easy_axis) from Context!
     SpatialMagneticFieldViews spatial_views{};
+    spatial_views.uniform_parent_ms = ctx.material_fields.material.saturation_magnetisation;
     if (!ctx.material_fields.Ms_field.empty()) {
         spatial_views.ms_node = ctx.material_fields.Ms_field.data();
         spatial_views.ms_node_len = static_cast<uint32_t>(ctx.material_fields.Ms_field.size());

@@ -809,7 +809,7 @@ bool build_device_csr_triple(const FemElasticOperators &ops,
     std::vector<double> m_values, u_values, grad_xyz, weights;
     std::vector<DeviceMelAnisotropy> anisotropy;
     std::vector<double> mech_volume(mesh.GetNV(), 0.0);
-    std::vector<double> fm_volume(out.n_parent_nodes, 0.0), magnetic_mass(out.n_parent_nodes, 0.0);
+    std::vector<double> inverse_magnetic_weight(out.n_parent_nodes);
     mfem::H1_FECollection m_linear(1, mesh.Dimension());
     mfem::Array<int> ev, ed;
     mfem::Vector psi, phi;
@@ -861,15 +861,10 @@ bool build_device_csr_triple(const FemElasticOperators &ops,
             weights.push_back(w);
             q_elem.push_back(e);
             for (int a = 0; a < nv; ++a) {
-                const int v = ev[a], pv = space.mech_vertex_to_parent[v];
+                const int v = ev[a];
                 const double wa = w * psi(a);
                 m_values.push_back(psi(a));
                 mech_volume[v] += wa;
-                if (active) {
-                    fm_volume[pv] += wa;
-                    const double ms = ops.nodal_ms(e, pv, *mat);
-                    if (ms > 0.0) magnetic_mass[pv] += wa * kMu0 * ms;
-                }
             }
             for (int j = 0; j < nd; ++j) {
                 const double sign = ed[j] >= 0 ? 1.0 : -1.0;
@@ -889,11 +884,7 @@ bool build_device_csr_triple(const FemElasticOperators &ops,
     out.n_rows = static_cast<int>(q_elem.size());
     for (double &v : mech_volume) v = v > 0.0 ? 1.0 / v : 0.0;
     for (int p = 0; p < out.n_parent_nodes; ++p) {
-        double &denom = magnetic_mass[p];
-        if (size_t(p) < parent_lumped_vol.size() && parent_lumped_vol[p] > 0.0 && fm_volume[p] > 0.0) {
-            denom = (denom / fm_volume[p]) * parent_lumped_vol[p];
-        }
-        denom = denom > 0.0 ? 1.0 / denom : 0.0;
+        inverse_magnetic_weight[p] = ops.inverse_magnetic_weight(p, parent_lumped_vol);
     }
     if (!gpu_upload_vector(elem_q, &out.d_elem_q_offsets, "coupling element rows", error) ||
         !gpu_upload_vector(elem_v, &out.d_elem_vert_offsets, "coupling vertex offsets", error) ||
@@ -911,7 +902,7 @@ bool build_device_csr_triple(const FemElasticOperators &ops,
         !gpu_upload_vector(grad_xyz, &out.d_grad_xyz, "coupling physical gradients", error) ||
         !gpu_upload_vector(weights, &out.d_q_weight, "coupling integration weights", error) ||
         !gpu_upload_vector(mech_volume, &out.d_vertex_inv_volume, "mechanical projection", error) ||
-        !gpu_upload_vector(magnetic_mass, &out.d_parent_inv_mu0_ms_w, "magnetic projection", error) ||
+        !gpu_upload_vector(inverse_magnetic_weight, &out.d_parent_inv_mu0_ms_w, "magnetic projection", error) ||
         !gpu_upload_vector(materials, &out.d_materials, "coupling materials", error) ||
         !gpu_upload_vector(anisotropy, &out.d_q_anisotropy, "coupling spatial anisotropy", error) ||
         !gpu_alloc_zero(q_elem.size(), &out.d_row_energy, "coupling energy reduction", error)) {
@@ -2173,6 +2164,7 @@ bool configure_gpu_mechanics_from_abi(
     }
     // Attach all spatially varying magnetic material fields if present
     SpatialMagneticFieldViews smf{};
+    smf.uniform_parent_ms = ctx.material_fields.material.saturation_magnetisation;
     if (!ctx.material_fields.Ms_field.empty()) {
         smf.ms_node = ctx.material_fields.Ms_field.data();
         smf.ms_node_len = static_cast<uint32_t>(ctx.material_fields.Ms_field.size());
@@ -2413,8 +2405,9 @@ bool configure_gpu_mechanics_from_abi(
     }
 
     // Copy the parent magnetic lumped volume once at setup for the field normalization.
-    std::vector<double> parent_lumped_vol(static_cast<size_t>(n_parent), 0.0);
+    std::vector<double> parent_lumped_vol;
     if (ctx.gpu_state.device.mesh_metrics.lumped_mass != nullptr) {
+        parent_lumped_vol.resize(n_parent);
         if (!check_cuda(cudaMemcpy(parent_lumped_vol.data(), ctx.gpu_state.device.mesh_metrics.lumped_mass,
                                    static_cast<size_t>(n_parent) * sizeof(double), cudaMemcpyDeviceToHost),
                         "read parent lumped mass", error)) {
@@ -4697,6 +4690,86 @@ bool probe_tet_magnetoelastic_moments(int order, cudaStream_t stream,
     return true;
 }
 
+// Three unit Hex8s: uncoupled ferromagnet (3M), active ferromagnet (M), nonmagnetic substrate.
+// A uniform strain gives a constant -de/dmx only in the middle cell. Its contribution
+// to each interface vertex is identical; only the total magnetic moment differs.
+bool probe_magnetic_interface_field(cudaStream_t stream, double &max_error, std::string &error)
+{
+    auto mesh = make_probe_box_mesh(3, 1, 1, 3.0, 1.0, 1.0, mfem::Element::HEXAHEDRON);
+    mfem::Vector center(3);
+    for (int e = 0; e < mesh->GetNE(); ++e) {
+        mesh->GetElementCenter(e, center);
+        mesh->SetAttribute(e, static_cast<int>(center(0)) + 1);
+    }
+    mesh->SetAttributes();
+    const double ms = 4.0e5, gamma = 0.01, b1 = 2.0;
+    auto uncoupled = make_probe_iso_material(1, true);
+    uncoupled.mel_kind = MagnetostrictionKind::None;
+    uncoupled.ms_a_m = 3.0 * ms;
+    auto active = make_probe_iso_material(2, true);
+    active.ms_a_m = ms;
+    active.b1_j_m3 = b1;
+    active.b2_j_m3 = 0.0;
+    const auto substrate = make_probe_iso_material(3, false);
+    const int np = mesh->GetNV();
+    std::vector<double> pvol(np);
+    mfem::Array<int> verts;
+    for (int e = 0; e < mesh->GetNE(); ++e) {
+        if (mesh->GetAttribute(e) == 3) continue;
+        mesh->GetElementVertices(e, verts);
+        for (const int v : verts) pvol[v] += 1.0 / 8.0;
+    }
+    MechanicalSubMeshSpace space;
+    if (!build_probe_submesh(*mesh, {1, 2, 3}, {1, 2}, 1, space, error)) return false;
+    MechanicalConstraintSet constraints;
+    FemElasticOperators ops;
+    if (!init_probe_ops_with_bcs(space, {uncoupled, active, substrate}, {}, false, false, constraints, ops, error)) return false;
+    const int nd = ops.n_vdofs();
+    std::vector<double> data(6 * np + nd + 1, 0.0), cpu(3 * np);
+    std::fill_n(data.data(), np, 1.0);
+    mfem::Vector u(data.data() + 3 * np, nd);
+    for (int v = 0; v < space.submesh->GetNV(); ++v)
+        u(ops.u_fespace().DofToVDof(v, 0)) = gamma * space.submesh->GetVertex(v)[0];
+    const double scale = kMu0 * ms / (2.0 * b1 * gamma);
+    std::vector<double> dg0(mesh->GetNE());
+    for (int e = 0; e < mesh->GetNE(); ++e)
+        dg0[e] = mesh->GetAttribute(e) == 1 ? 3.0 * ms : (mesh->GetAttribute(e) == 2 ? ms : 17.0 * ms);
+    for (bool use_dg0 : {false, true}) {
+        if (use_dg0) {
+            SpatialMagneticFieldViews fields{};
+            fields.ms_elem = dg0.data(); fields.ms_elem_len = static_cast<uint32_t>(dg0.size());
+            ops.set_spatial_magnetic_fields(fields);
+        }
+        for (const auto &volumes : {pvol, std::vector<double>{}}) {
+            double energy = 0.0;
+            if (!ops.project_adjoint_h_mel(data.data(), np, volumes, u, cpu.data(), energy, error)) return false;
+            MechDeviceCsrTriple grid;
+            if (!build_device_csr_triple(ops, volumes, grid, error)) return false;
+            double *raw = nullptr;
+            if (!gpu_upload_vector(data, &raw, "magnetic interface inputs", error)) return false;
+            std::unique_ptr<double, decltype(&cudaFree)> device(raw, &cudaFree);
+            double *gpu = raw + 3 * np + nd;
+            launch_device_csr_triple_h_mel_kernel(grid, raw, raw + np, raw + 2 * np, raw + 3 * np,
+                gpu, gpu + np, gpu + 2 * np, gpu + 3 * np, stream);
+            std::vector<double> field(3 * np);
+            if (!check_cuda(cudaMemcpyAsync(field.data(), gpu, field.size()*sizeof(double), cudaMemcpyDeviceToHost, stream),
+                            "magnetic interface field", error) || !check_cuda(cudaStreamSynchronize(stream), "magnetic interface field", error)) return false;
+            for (int v = 0; v < np; ++v) {
+                const int x = static_cast<int>(std::lround(mesh->GetVertex(v)[0]));
+                const double expected = x == 1 ? -0.25 : (x == 2 ? -1.0 : 0.0);
+                for (int c = 0; c < 3; ++c) {
+                    const double target = c == 0 ? expected : 0.0;
+                    for (double value : {cpu[c*np+v], field[c*np+v]}) {
+                        if (!std::isfinite(value)) { error = "Nonfinite interface H_mel"; return false; }
+                        max_error = std::max(max_error, std::abs(scale * value - target));
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 // Compare each discrete derivative and output with an independently assembled CPU
 // reference, including a rotation-only region and a passive mechanical neighbour.
 bool probe_coupling_quadrature_parity(mfem::Element::Type type, int order, cudaStream_t stream,
@@ -4738,7 +4811,8 @@ bool probe_coupling_quadrature_parity(mfem::Element::Type type, int order, cudaS
     mfem::Array<int> ev;
     for (int e = 0; e < ne; ++e) {
         mesh->GetElementVertices(e, ev);
-        for (const int a : ev) pvol[a] += mesh->GetElementVolume(e) / ev.Size();
+        if (mesh->GetAttribute(e) != 3)
+            for (const int a : ev) pvol[a] += mesh->GetElementVolume(e) / ev.Size();
         ms_elem[e] = 7.0e5 + 3.0e4 * e;
     }
     SpatialMagneticFieldViews fields{};
@@ -5211,6 +5285,10 @@ bool probe_device_csr_triple_fd_and_primal_dual(std::string &out_json, std::stri
         }
     }
     double coupling_cpu_error = 0.0;
+    if (!probe_magnetic_interface_field(stream, coupling_cpu_error, error)) {
+        cudaStreamDestroy(stream);
+        return false;
+    }
     for (auto geometry : {mfem::Element::TETRAHEDRON, mfem::Element::WEDGE, mfem::Element::HEXAHEDRON}) {
         for (int order = 1; order <= 2; ++order) {
             if (!probe_coupling_quadrature_parity(geometry, order, stream, coupling_cpu_error, error)) {

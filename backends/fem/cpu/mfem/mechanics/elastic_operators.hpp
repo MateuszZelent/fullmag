@@ -33,6 +33,7 @@
 namespace fullmag::fem {
 
 struct SpatialMagneticFieldViews {
+    double uniform_parent_ms = 0.0;
     const double *ms_node = nullptr;
     uint32_t ms_node_len = 0u;
     const double *ms_elem = nullptr;
@@ -238,7 +239,7 @@ public:
     // Shared with CUDA setup to keep quadrature, local anisotropy and magnetic mass identical.
     int coupling_quadrature_order(const mfem::FiniteElement &fe, const ElasticRegionMaterial &mat) const;
     bool rotation_active(const ElasticRegionMaterial &mat) const noexcept;
-    double nodal_ms(int elem_idx, uint32_t parent_vertex, const ElasticRegionMaterial &mat) const noexcept;
+    double inverse_magnetic_weight(uint32_t vertex, const std::vector<double> &parent_magnetic_volumes) const noexcept;
     bool has_spatial_anisotropy_fields() const noexcept;
     ElasticRegionMaterial resolve_local_material_at_qp(
         int elem_idx,
@@ -256,6 +257,8 @@ private:
     std::unordered_map<uint32_t, ElasticRegionMaterial> materials_by_marker_;
     MechanicalConstraintSet constraints_;
     SpatialMagneticFieldViews spatial_mag_{};
+    void rebuild_lumped_magnetic_weights();
+    std::vector<double> magnetic_volumes_, magnetic_moments_;
     bool use_mitc6_ans_eas_ = false;
     bool use_b_bar_sri_ = false;
     bool has_any_rotation_ = false;

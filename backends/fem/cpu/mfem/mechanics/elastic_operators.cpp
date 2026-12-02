@@ -571,19 +571,53 @@ int FemElasticOperators::coupling_quadrature_order(const mfem::FiniteElement &fe
     return magnetoelastic_quadrature_order(fe.GetGeomType(), 1, fe.GetOrder(), fourth_order);
 }
 
-double FemElasticOperators::nodal_ms(int elem_idx, uint32_t pv, const ElasticRegionMaterial &mat) const noexcept {
-    if (spatial_mag_.ms_elem && static_cast<size_t>(elem_idx) < mesh_space_->mech_elem_to_parent.size()) {
-        const auto pe = mesh_space_->mech_elem_to_parent[elem_idx];
-        if (pe < spatial_mag_.ms_elem_len) return spatial_mag_.ms_elem[pe];
+void FemElasticOperators::rebuild_lumped_magnetic_weights() {
+    if (!mesh_space_ || !m_linear_fec_) return;
+    auto &parent = *mesh_space_->owned_parent_mesh;
+    magnetic_volumes_.assign(mesh_space_->n_parent_vertices, 0.0);
+    magnetic_moments_.assign(mesh_space_->n_parent_vertices, 0.0);
+    mfem::Array<int> vertices;
+    mfem::Vector shape;
+    auto add_element = [&](uint32_t pe, double material_ms) {
+        const auto geometry = parent.GetElementGeometry(pe);
+        const auto &fe = *m_linear_fec_->FiniteElementForGeometry(geometry);
+        auto &tr = *parent.GetElementTransformation(pe);
+        parent.GetElementVertices(pe, vertices);
+        shape.SetSize(vertices.Size());
+        const auto &ir = mfem::IntRules.Get(geometry, fe.GetOrder() + tr.OrderW());
+        for (int q = 0; q < ir.GetNPoints(); ++q) {
+            const auto &ip = ir.IntPoint(q);
+            tr.SetIntPoint(&ip);
+            fe.CalcShape(ip, shape);
+            const double w = ip.weight * tr.Weight();
+            for (int a = 0; a < vertices.Size(); ++a) {
+                const int v = vertices[a];
+                double ms = material_ms;
+                if (spatial_mag_.ms_elem && pe < spatial_mag_.ms_elem_len) ms = spatial_mag_.ms_elem[pe];
+                else if (spatial_mag_.ms_node && spatial_mag_.ms_node_len == mesh_space_->n_parent_vertices) ms = spatial_mag_.ms_node[v];
+                const double wa = w * shape(a);
+                magnetic_volumes_[v] += wa;
+                magnetic_moments_[v] += wa * ms;
+            }
+        }
+    };
+    for (int e = 0; e < mesh_space_->submesh->GetNE(); ++e) {
+        const auto *mat = material_for_element(e);
+        if (mat && mat->is_ferromagnet) add_element(mesh_space_->mech_elem_to_parent[e], mat->ms_a_m);
     }
-    if (spatial_mag_.ms_node && spatial_mag_.ms_node_len == mesh_space_->n_parent_vertices) {
-        return spatial_mag_.ms_node[pv];
-    }
-    return mat.ms_a_m;
+    for (uint32_t pe : mesh_space_->magnetic_only_parent_elements) add_element(pe, spatial_mag_.uniform_parent_ms);
+}
+
+double FemElasticOperators::inverse_magnetic_weight(uint32_t v, const std::vector<double> &parent_volumes) const noexcept {
+    if (!(magnetic_moments_[v] > 0.0 && magnetic_volumes_[v] > 0.0)) return 0.0;
+    const double volume = parent_volumes.size() == magnetic_volumes_.size() ? parent_volumes[v] : magnetic_volumes_[v];
+    const double effective_ms = magnetic_moments_[v] / magnetic_volumes_[v];
+    return volume > 0.0 ? 1.0 / (kMu0 * effective_ms * volume) : 0.0;
 }
 
 void FemElasticOperators::set_spatial_magnetic_fields(const SpatialMagneticFieldViews &views) {
     spatial_mag_ = views;
+    rebuild_lumped_magnetic_weights();
     if (!has_any_rotation_ && has_spatial_anisotropy_fields()) {
         for (const auto &kv : materials_by_marker_) {
             if (kv.second.is_ferromagnet && kv.second.include_lattice_rotation) {
@@ -871,6 +905,7 @@ bool FemElasticOperators::initialize(
     u_fespace_ = std::make_unique<mfem::FiniteElementSpace>(
         mesh_space_->submesh.get(), fec_.get(), 3, mfem::Ordering::byVDIM);
     m_linear_fec_ = std::make_unique<mfem::H1_FECollection>(1, 3);
+    rebuild_lumped_magnetic_weights();
     return true;
 }
 
@@ -1441,9 +1476,6 @@ bool FemElasticOperators::project_adjoint_h_mel(
     }
 
     std::fill(out_h_mel_soa, out_h_mel_soa + 3u * static_cast<size_t>(n_parent_nodes), 0.0);
-    // Track per-node weighted Ms * V_a (fallback to element volume if parent_node_volumes empty).
-    std::vector<double> node_mu0_ms_vol(static_cast<size_t>(n_parent_nodes), 0.0);
-    std::vector<double> fallback_vol(static_cast<size_t>(n_parent_nodes), 0.0);
 
     mfem::Mesh &sub = *mesh_space_->submesh;
     mfem::Array<int> vdofs;
@@ -1561,34 +1593,14 @@ bool FemElasticOperators::project_adjoint_h_mel(
                 out_h_mel_soa[0u * n_parent_nodes + pv] += wa * neg_de_dm_q[0];
                 out_h_mel_soa[1u * n_parent_nodes + pv] += wa * neg_de_dm_q[1];
                 out_h_mel_soa[2u * n_parent_nodes + pv] += wa * neg_de_dm_q[2];
-                fallback_vol[pv] += wa;
-                const double ms_local = nodal_ms(e, pv, *mat);
-                if (ms_local > 0.0) {
-                    node_mu0_ms_vol[pv] += wa * kMu0 * ms_local;
-                }
             }
         }
     }
 
     // Divide -dE_mel_h/dm_a by mu0 * Ms * V_a to obtain H_mel in [A/m].
     for (uint32_t pv = 0; pv < n_parent_nodes; ++pv) {
-        double denom = node_mu0_ms_vol[pv];
-        if (parent_node_volumes.size() == n_parent_nodes &&
-            parent_node_volumes[pv] > 0.0 && fallback_vol[pv] > 0.0 && denom > 0.0) {
-            // Preserve exact per-node Ms ratio while aligning with parent magnetic mass V_a.
-            const double eff_mu0_ms = denom / fallback_vol[pv];
-            denom = eff_mu0_ms * parent_node_volumes[pv];
-        }
-        if (denom > 0.0) {
-            const double inv = 1.0 / denom;
-            out_h_mel_soa[0u * n_parent_nodes + pv] *= inv;
-            out_h_mel_soa[1u * n_parent_nodes + pv] *= inv;
-            out_h_mel_soa[2u * n_parent_nodes + pv] *= inv;
-        } else {
-            out_h_mel_soa[0u * n_parent_nodes + pv] = 0.0;
-            out_h_mel_soa[1u * n_parent_nodes + pv] = 0.0;
-            out_h_mel_soa[2u * n_parent_nodes + pv] = 0.0;
-        }
+        const double inv = inverse_magnetic_weight(pv, parent_node_volumes);
+        for (size_t axis = 0; axis < 3; ++axis) out_h_mel_soa[axis * n_parent_nodes + pv] *= inv;
     }
 
     out_e_mel_j = total_e_mel;
