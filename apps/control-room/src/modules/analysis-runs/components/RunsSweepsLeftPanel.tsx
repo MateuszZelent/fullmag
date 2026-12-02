@@ -377,7 +377,7 @@ export function RunsSweepsLeftPanel({
       className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--fm-bg-panel)] text-[var(--fm-text-primary)]"
     >
       <div className="grid min-w-0 gap-2 border-b border-[var(--fm-border-subtle)] p-2.5">
-        <div className="grid grid-cols-2 gap-1.5">
+        <div className="grid grid-cols-1 gap-1.5">
           <Button
             className="min-w-0 justify-start px-2 text-fm-xs"
             size="sm"

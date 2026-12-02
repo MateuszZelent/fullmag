@@ -190,7 +190,11 @@ export function RunsCenterWorkspace({
     [activeSource, kernel?.layout, onOpenSource, store],
   );
 
-  const recentFolders = useMemo(() => loadRecentFoldersFromStorage(), []);
+  const recentFolders = useMemo(() => {
+    void activeSource?.id;
+    void dialogState.open;
+    return loadRecentFoldersFromStorage();
+  }, [activeSource?.id, dialogState.open]);
 
   if (!activeSource) {
     return (
