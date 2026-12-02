@@ -1210,7 +1210,25 @@ def render_loaded_problem_as_script(
             constraint.to_ir(selections=authored_problem.selections)
             for constraint in authored_problem._collect_magnetization_constraints()
         ]
+    from fullmag.model import Relaxation, TimeEvolution
+
+    raw_stage_overrides = overrides.get("stages")
+    stage_override_list = raw_stage_overrides if isinstance(raw_stage_overrides, list) else []
+    emitted_constraint_stage_ids = {
+        st.stage_id
+        for idx, st in enumerate(stages)
+        if st.action is None
+        and isinstance(st.problem.study, (Relaxation, TimeEvolution))
+        and isinstance(st.stage_id, str)
+        and st.stage_id.strip()
+        and not (
+            idx < len(stage_override_list)
+            and isinstance(stage_override_list[idx], Mapping)
+            and stage_override_list[idx].get("enabled") is False
+        )
+    }
     region_constraints: list[dict[str, object]] = []
+    study_constraints: list[dict[str, object]] = []
     stage_level_constraints: list[dict[str, object]] = []
     for entry in constraints_ir:
         if str(entry.get("kind") or "frozen_spins").strip().lower() != "frozen_spins":
@@ -1228,13 +1246,22 @@ def render_loaded_problem_as_script(
         if is_region_bound:
             region_constraints.append(entry)
         else:
-            stage_level_constraints.append(entry)
+            act_stage_ids = outputs_monitors._unwrap_frozen_spins_stage_ids(entry)
+            if act_stage_ids is None:
+                # Default all_stages activation must stay all_stages via study.add(...).
+                study_constraints.append(entry)
+            elif act_stage_ids and all(sid in emitted_constraint_stage_ids for sid in act_stage_ids):
+                stage_level_constraints.append(entry)
+            else:
+                study_constraints.append(entry)
 
-    if region_constraints:
+    if region_constraints or study_constraints:
         region_constraint_lines = outputs_monitors._render_region_freeze_spins_lines(
             region_constraints,
             region_vars=region_vars,
             surface="study" if surface == "study" else "flat",
+            study_constraints=study_constraints,
+            selections_by_id=selections_by_id,
         )
         if region_constraint_lines:
             lines.append("")

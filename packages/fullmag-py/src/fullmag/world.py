@@ -7349,9 +7349,15 @@ class StudyBuilder:
                 raise ValueError(f"duplicate coupling_id {coupling.coupling_id!r}")
             _state._couplings._items.append(coupling)
             return component
+        if isinstance(component, FrozenSpins):
+            if any(existing.id == component.id for existing in _state._magnetization_constraints):
+                raise ValueError(f"duplicate magnetization constraint id {component.id!r}")
+            _state._magnetization_constraints.append(component)
+            return component
         raise TypeError(
             "study.add(...) expects ExchangeBiasInterface, InterfacialAnisotropy, "
-            f"TunnelBarrierInterface, ExternalCircuit, or InterlayerExchangeCoupling, got {type(component).__name__}"
+            "TunnelBarrierInterface, ExternalCircuit, InterlayerExchangeCoupling, "
+            f"or FrozenSpins, got {type(component).__name__}"
         )
 
     def new_vector_mask(

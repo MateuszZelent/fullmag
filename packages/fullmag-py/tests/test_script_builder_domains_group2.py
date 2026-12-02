@@ -1106,7 +1106,24 @@ class DomainGroup2EmitterTests(unittest.TestCase):
         self.assertNotIn("body.freeze_spins(", src)
         self.assertIn('constraints=[fm.FrozenSpins(id="freeze_whole", selector=fm.select.in_object("film")', src)
 
-        # Standalone outputs_monitors fragment rejects whole-object MagnetHandle.freeze_spins explicitly
+        # Standalone outputs_monitors fragment renders whole-object all_stages constraint via
+        # study.add(fm.FrozenSpins(...)) on study surface (never invalid MagnetHandle.freeze_spins),
+        # and still rejects it explicitly on flat surface.
+        whole_study_frag = self.render.render_domain_fragment(
+            "outputs_monitors",
+            {
+                "magnetization_constraints": [
+                    {
+                        "kind": "frozen_spins",
+                        "id": "bad_whole",
+                        "selector": {"kind": "in_object", "object_id": "film"},
+                    }
+                ]
+            },
+            surface="study",
+        )
+        self.assertIn('study.add(fm.FrozenSpins(id="bad_whole", selector=fm.select.in_object("film")))', whole_study_frag)
+        self.assertNotIn("film.freeze_spins(", whole_study_frag)
         with self.assertRaises(ValueError):
             self.render.render_domain_fragment(
                 "outputs_monitors",
@@ -1119,8 +1136,11 @@ class DomainGroup2EmitterTests(unittest.TestCase):
                         }
                     ]
                 },
-                surface="study",
+                surface="flat",
             )
+        # Stage-scoped non-region FrozenSpins on flat surface must also fail closed (never silently dropped)
+        with self.assertRaises(ValueError):
+            self.render.build_script_plan(doc, surface="flat")
 
         # 2. Minor #6: mask arbitrary_mask under build_fn + CRLF has clean indentation and zero bare \n
         mask_doc = self.authoring_doc.AuthoringDoc(

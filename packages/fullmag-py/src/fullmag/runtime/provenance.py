@@ -13,7 +13,7 @@ When no ``capture_provenance(...)`` context is active, all hooks take a single
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import functools
@@ -21,6 +21,7 @@ import inspect
 import math
 import os
 from pathlib import Path
+import site
 import sys
 import sysconfig
 from typing import Any, Callable, Literal, TypeVar
@@ -37,20 +38,61 @@ StackClass = Literal[
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 _FULLMAG_PKG_DIR = os.path.normcase(str(Path(__file__).resolve().parents[1]))
-_STDLIB_AND_SITE_PREFIXES: tuple[str, ...] = tuple(
-    sorted(
-        {
-            os.path.normcase(str(Path(p).resolve()))
-            for p in (
-                sys.prefix,
-                sys.base_prefix,
-                os.path.dirname(os.__file__),
-                *sysconfig.get_paths().values(),
-            )
-            if p
-        }
+
+
+def _collect_stdlib_and_site_prefixes() -> tuple[str, ...]:
+    raw_paths: list[str] = [
+        sys.prefix,
+        sys.base_prefix,
+        sys.exec_prefix,
+        sys.base_exec_prefix,
+        os.path.dirname(os.__file__),
+        *sysconfig.get_paths().values(),
+    ]
+    if hasattr(site, "getsitepackages"):
+        try:
+            raw_paths.extend(site.getsitepackages())
+        except Exception:
+            pass
+    if hasattr(site, "getusersitepackages"):
+        try:
+            user_site = site.getusersitepackages()
+            if isinstance(user_site, str):
+                raw_paths.append(user_site)
+            elif isinstance(user_site, (list, tuple)):
+                raw_paths.extend(str(item) for item in user_site)
+        except Exception:
+            pass
+    normalized: set[str] = set()
+    for p in raw_paths:
+        if not p:
+            continue
+        try:
+            normalized.add(os.path.normcase(str(Path(p).resolve())))
+        except OSError:
+            normalized.add(os.path.normcase(str(p)))
+    return tuple(sorted(normalized))
+
+
+_STDLIB_AND_SITE_PREFIXES: tuple[str, ...] = _collect_stdlib_and_site_prefixes()
+_SYSTEM_RUNTIME_PREFIXES: tuple[str, ...] = (
+    (
+        "/proc",
+        "/sys",
+        "/dev",
+        "/etc",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/share",
+        "/usr/include",
+        "/lib",
+        "/lib64",
     )
+    if os.name == "posix"
+    else ()
 )
+_BYTECODE_SUFFIXES = frozenset({".pyc", ".pyo"})
+_AUDIT_HOOK_INSTALLED = False
 _COMPREHENSION_CO_NAMES = frozenset({"<listcomp>", "<dictcomp>", "<setcomp>", "<genexpr>"})
 
 _STAGE_REASSIGNABLE_CALLEES = frozenset(
@@ -99,9 +141,16 @@ def _norm_path(raw: str | Path) -> str:
 def _is_fullmag_internal_path(norm_file: str) -> bool:
     if not norm_file:
         return False
-    if norm_file == _FULLMAG_PKG_DIR:
+    if norm_file == _FULLMAG_PKG_DIR or norm_file.startswith(_FULLMAG_PKG_DIR + os.sep):
         return True
-    return norm_file.startswith(_FULLMAG_PKG_DIR + os.sep)
+    fullmag_mod = sys.modules.get("fullmag")
+    pkg_paths = getattr(fullmag_mod, "__path__", None) if fullmag_mod is not None else None
+    if pkg_paths:
+        for entry in pkg_paths:
+            norm_entry = _norm_path(entry)
+            if norm_file == norm_entry or norm_file.startswith(norm_entry + os.sep):
+                return True
+    return False
 
 
 def _is_stdlib_or_site_path(norm_file: str) -> bool:
@@ -113,17 +162,64 @@ def _is_stdlib_or_site_path(norm_file: str) -> bool:
     return False
 
 
+def _is_system_non_user_path(norm_file: str) -> bool:
+    if not norm_file:
+        return False
+    for prefix in _SYSTEM_RUNTIME_PREFIXES:
+        if norm_file == prefix or norm_file.startswith(prefix + os.sep):
+            return True
+    return False
+
+
+def _is_bytecode_path(path: Path) -> bool:
+    if path.suffix.lower() in _BYTECODE_SUFFIXES:
+        return True
+    return "__pycache__" in path.parts
+
+
+def _is_write_only_open(mode: object, flags: object) -> bool:
+    if isinstance(mode, str) and mode:
+        if "r" not in mode and "+" not in mode and any(ch in mode for ch in "wax"):
+            return True
+    if isinstance(flags, int):
+        access_mask = os.O_WRONLY | os.O_RDWR
+        if (flags & access_mask) == os.O_WRONLY:
+            return True
+    return False
+
+
+def _provenance_audit_hook(event: str, args: tuple[Any, ...]) -> None:
+    if event != "open" and event != "import":
+        return
+    recorder = _live_hooks._provenance_recorder.get()
+    if recorder is None or recorder._audit_busy:
+        return
+    if event == "open":
+        recorder.observe_open_event(args)
+    else:
+        recorder.observe_import_event(args)
+
+
+def _ensure_dependency_audit_hook() -> None:
+    global _AUDIT_HOOK_INSTALLED
+    if _AUDIT_HOOK_INSTALLED:
+        return
+    sys.addaudithook(_provenance_audit_hook)
+    _AUDIT_HOOK_INSTALLED = True
+
+
 def _collect_loop_lines(source_path: Path, source_text: str | None) -> frozenset[int]:
     """Precompute 1-based line numbers inside loops or comprehensions via stdlib ast."""
     text = source_text
     if text is None:
         try:
             if source_path.is_file():
-                text = source_path.read_text(encoding="utf-8")
+                text = source_path.read_text(encoding="utf-8-sig")
         except OSError:
             return frozenset()
     if not text:
         return frozenset()
+    text = text.removeprefix("\ufeff")
     try:
         tree = ast.parse(text, filename=str(source_path))
     except SyntaxError:
@@ -245,6 +341,7 @@ class ProvenanceRecorder:
         source_path: str | Path,
         *,
         source_text: str | None = None,
+        excluded_paths: Iterable[str | Path] = (),
     ) -> None:
         self.source_path = Path(source_path).resolve()
         self._raw_source_str = str(source_path)
@@ -253,7 +350,21 @@ class ProvenanceRecorder:
         self._norm_raw_source = os.path.normcase(self._raw_source_str)
         self._loop_lines = _collect_loop_lines(self.source_path, source_text)
 
+        excluded_norm: set[str] = {self._norm_source_path, self._norm_raw_source}
+        for raw_excluded in excluded_paths:
+            if not raw_excluded:
+                continue
+            excluded_norm.add(os.path.normcase(str(raw_excluded)))
+            excluded_norm.add(_norm_path(raw_excluded))
+        self._excluded_norm_paths: frozenset[str] = frozenset(excluded_norm)
+
         self.records: list[CallSiteRecord] = []
+        self.runtime_dependencies: list[str] = []
+        self._observed_dependency_paths: set[str] = set()
+        self._observed_import_names: set[str] = set()
+        self._initial_modules: frozenset[str] = frozenset(sys.modules.keys())
+        self._audit_busy: bool = False
+
         self._scope_stack: list[str] = ["base"]
         self._line_ordinals: dict[tuple[str, int], int] = {}
         self._recording_depth: int = 0
@@ -266,6 +377,93 @@ class ProvenanceRecorder:
         # Cleared deterministically in capture_provenance's finally block.
         self._object_origins: dict[int, list[CallSiteRecord]] = {}
         self._object_refs: dict[int, object] = {}
+
+    def _record_dependency_path(self, raw_path: object) -> None:
+        if not isinstance(raw_path, (str, bytes, os.PathLike)):
+            return
+        try:
+            decoded = os.fsdecode(raw_path)
+        except Exception:
+            return
+        if not decoded or decoded.startswith("<"):
+            return
+        try:
+            resolved = Path(decoded).resolve()
+        except OSError:
+            return
+        if _is_bytecode_path(resolved):
+            return
+        norm = os.path.normcase(str(resolved))
+        if (
+            norm in self._excluded_norm_paths
+            or _is_fullmag_internal_path(norm)
+            or _is_stdlib_or_site_path(norm)
+            or _is_system_non_user_path(norm)
+        ):
+            return
+        try:
+            if not resolved.is_file():
+                return
+        except OSError:
+            return
+        self._observed_dependency_paths.add(str(resolved))
+
+    def observe_open_event(self, args: tuple[Any, ...]) -> None:
+        if len(args) < 3:
+            return
+        resource, mode, flags = args[0], args[1], args[2]
+        if not isinstance(resource, (str, bytes, os.PathLike)):
+            return
+        if _is_write_only_open(mode, flags):
+            return
+        self._audit_busy = True
+        try:
+            self._record_dependency_path(resource)
+        except Exception:
+            pass
+        finally:
+            self._audit_busy = False
+
+    def observe_import_event(self, args: tuple[Any, ...]) -> None:
+        if not args:
+            return
+        self._audit_busy = True
+        try:
+            mod_name = args[0]
+            if isinstance(mod_name, str) and mod_name:
+                self._observed_import_names.add(mod_name)
+                if "." in mod_name:
+                    parts = mod_name.split(".")
+                    for idx in range(1, len(parts)):
+                        self._observed_import_names.add(".".join(parts[:idx]))
+            if len(args) > 1 and args[1]:
+                self._record_dependency_path(args[1])
+        except Exception:
+            pass
+        finally:
+            self._audit_busy = False
+
+    def finalize_runtime_dependencies(self) -> list[str]:
+        """Return sorted, deduplicated absolute resolved paths of local runtime dependencies."""
+        prev_busy = self._audit_busy
+        self._audit_busy = True
+        try:
+            candidate_modules = (set(sys.modules.keys()) - self._initial_modules) | self._observed_import_names
+            for mod_name in candidate_modules:
+                mod = sys.modules.get(mod_name)
+                if mod is None:
+                    continue
+                mod_file = getattr(mod, "__file__", None)
+                if mod_file:
+                    self._record_dependency_path(mod_file)
+                spec = getattr(mod, "__spec__", None)
+                origin = getattr(spec, "origin", None) if spec is not None else None
+                if isinstance(origin, str) and origin not in {"built-in", "frozen"}:
+                    self._record_dependency_path(origin)
+            self.runtime_dependencies = sorted(self._observed_dependency_paths)
+            return list(self.runtime_dependencies)
+        finally:
+            self._audit_busy = prev_busy
 
     @property
     def current_scope(self) -> str:
@@ -512,13 +710,20 @@ def capture_provenance(
     source_path: str | Path,
     *,
     source_text: str | None = None,
+    excluded_paths: Iterable[str | Path] = (),
 ) -> Iterator[ProvenanceRecorder]:
     """Activate a ContextVar-scoped ``ProvenanceRecorder`` for the given script path."""
-    recorder = ProvenanceRecorder(source_path, source_text=source_text)
+    _ensure_dependency_audit_hook()
+    recorder = ProvenanceRecorder(
+        source_path,
+        source_text=source_text,
+        excluded_paths=excluded_paths,
+    )
     token = _live_hooks._provenance_recorder.set(recorder)
     try:
         yield recorder
     finally:
+        recorder.finalize_runtime_dependencies()
         recorder.clear_object_table()
         _live_hooks._provenance_recorder.reset(token)
 

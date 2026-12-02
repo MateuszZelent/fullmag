@@ -620,6 +620,7 @@ class ProvenanceStdlibUnitTests(unittest.TestCase):
             helper = _import_runtime_helper()
 
         captured_flags: list[bool] = []
+        captured_excluded: list[tuple[str, ...]] = []
         sample_rec = prov.CallSiteRecord(
             scope="base",
             entity_id="film",
@@ -636,6 +637,7 @@ class ProvenanceStdlibUnitTests(unittest.TestCase):
         class _FakeLoaded:
             def __init__(self, with_prov: bool) -> None:
                 self.provenance_trace = [sample_rec] if with_prov else []
+                self.runtime_dependencies = ["/tmp/params.json"] if with_prov else []
 
         orig_load = helper.load_problem_from_script
         orig_draft = helper.export_builder_draft
@@ -644,6 +646,7 @@ class ProvenanceStdlibUnitTests(unittest.TestCase):
             def _fake_load(path, **kwargs):
                 with_prov = bool(kwargs.get("capture_provenance", False))
                 captured_flags.append(with_prov)
+                captured_excluded.append(tuple(str(p) for p in kwargs.get("excluded_dependency_paths", ())))
                 return _FakeLoaded(with_prov)
 
             helper.load_problem_from_script = _fake_load
@@ -653,15 +656,16 @@ class ProvenanceStdlibUnitTests(unittest.TestCase):
                 "objects": [],
             }
 
-            # 1. Without --with-provenance: unchanged payload, no provenance_trace key
+            # 1. Without --with-provenance: unchanged payload, no provenance_trace / runtime_dependencies keys
             out1 = io.StringIO()
             with contextlib.redirect_stdout(out1):
                 rc1 = helper.main(["export-scene-document", "--script", "/tmp/demo.py"])
             self.assertEqual(rc1, 0)
             payload1 = json.loads(out1.getvalue())
             self.assertNotIn("provenance_trace", payload1)
+            self.assertNotIn("runtime_dependencies", payload1)
 
-            # 2. With --with-provenance: includes provenance_trace list matching Rust wire format
+            # 2. With --with-provenance: includes provenance_trace & runtime_dependencies matching Rust wire format
             out2 = io.StringIO()
             with contextlib.redirect_stdout(out2):
                 rc2 = helper.main(
@@ -671,7 +675,9 @@ class ProvenanceStdlibUnitTests(unittest.TestCase):
             payload2 = json.loads(out2.getvalue())
             self.assertIn("provenance_trace", payload2)
             self.assertEqual(payload2["provenance_trace"], [sample_rec.to_dict()])
+            self.assertEqual(payload2["runtime_dependencies"], ["/tmp/params.json"])
             self.assertEqual(captured_flags, [False, True])
+            self.assertEqual(captured_excluded, [(), ()])
         finally:
             helper.load_problem_from_script = orig_load
             helper.export_builder_draft = orig_draft
@@ -803,6 +809,178 @@ class ProvenanceRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(mat_recs[0].f_lineno, 4)
         self.assertEqual(mat_recs[0].stack_class, "direct_build")
         self.assertEqual(mat_recs[0].entity_id, "film")
+
+    def test_audit2_important6a_utf8_bom_script_loads_and_tracks_provenance(self) -> None:
+        import os
+        import subprocess
+        from fullmag.runtime.loader import load_problem_from_script
+
+        source = (
+            "import fullmag as fm\n"
+            "study = fm.study('bom_study')\n"
+            "study.engine('fdm')\n"
+            "study.cell(5e-9, 5e-9, 5e-9)\n"
+            "film = study.geometry(fm.Box(100e-9, 50e-9, 5e-9), name='film')\n"
+            "film.Ms = 850e3\n"
+            "film.Aex = 13e-12\n"
+            "film.alpha = 0.01\n"
+            "film.m = fm.texture.uniform(1, 0, 0)\n"
+        )
+        bom_bytes = b"\xef\xbb\xbf" + source.encode("utf-8")
+
+        with tempfile.TemporaryDirectory(prefix="fullmag-bom-") as tmp:
+            root = Path(tmp).resolve()
+            script = root / "bom_model.py"
+            snapshot = root / "bom_snapshot.py"
+            script.write_bytes(bom_bytes)
+            snapshot.write_bytes(bom_bytes)
+
+            # 1. Direct loader with source_bytes (snapshot path)
+            loaded_bytes = load_problem_from_script(
+                script,
+                lightweight_assets=True,
+                source_bytes=bom_bytes,
+                capture_provenance=True,
+            )
+            self.assertEqual(loaded_bytes.problem.magnets[0].material.Ms, 850e3)
+            ms_recs = [r for r in loaded_bytes.provenance_trace if r.field_path == "Ms"]
+            self.assertEqual(len(ms_recs), 1)
+            self.assertEqual(ms_recs[0].f_lineno, 6)
+            self.assertEqual(ms_recs[0].entity_id, "film")
+
+            # 2. Direct loader from disk (source_bytes=None)
+            loaded_disk = load_problem_from_script(
+                script,
+                lightweight_assets=True,
+                capture_provenance=True,
+            )
+            self.assertEqual(loaded_disk.problem.magnets[0].material.Ms, 850e3)
+            disk_ms_recs = [r for r in loaded_disk.provenance_trace if r.field_path == "Ms"]
+            self.assertEqual(len(disk_ms_recs), 1)
+            self.assertEqual(disk_ms_recs[0].f_lineno, 6)
+
+            # 3. Subprocess helper: check-syntax + export-scene-document --source-snapshot --with-provenance
+            env = dict(os.environ)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            syntax_proc = subprocess.run(
+                [sys.executable, "-B", "-m", "fullmag.runtime.helper", "check-syntax", "--script", str(script)],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(syntax_proc.returncode, 0, syntax_proc.stderr)
+            self.assertEqual(json.loads(syntax_proc.stdout)["status"], "ok")
+
+            export_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "fullmag.runtime.helper",
+                    "export-scene-document",
+                    "--script",
+                    str(script),
+                    "--source-snapshot",
+                    str(snapshot),
+                    "--with-provenance",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(export_proc.returncode, 0, export_proc.stderr)
+            payload = json.loads(export_proc.stdout)
+            trace_ms = [r for r in payload["provenance_trace"] if r["field_path"] == "Ms"]
+            self.assertEqual(len(trace_ms), 1)
+            self.assertEqual(trace_ms[0]["f_lineno"], 6)
+            self.assertEqual(payload["runtime_dependencies"], [])
+
+    def test_audit2_critical2a_runtime_dependencies_captures_actual_reads_and_imports(self) -> None:
+        import os
+        import subprocess
+
+        with tempfile.TemporaryDirectory(prefix="fullmag-rt-deps-") as tmp:
+            root = Path(tmp).resolve()
+            params_path = root / "params.json"
+            params_path.write_text(json.dumps({"Ms": 825000.0}), encoding="utf-8")
+
+            dep_b_path = root / "dep_b_mod.py"
+            dep_b_path.write_text("AEX = 14e-12\n", encoding="utf-8")
+
+            dep_a_path = root / "dep_a_mod.py"
+            dep_a_path.write_text(
+                "import dep_b_mod\n"
+                "def get_aex():\n"
+                "    return dep_b_mod.AEX\n",
+                encoding="utf-8",
+            )
+
+            unused_path = root / "never_used_mod.py"
+            unused_path.write_text("UNUSED = 1\n", encoding="utf-8")
+
+            model_source = (
+                "import json\n"
+                "from pathlib import Path\n"
+                "import fullmag as fm\n"
+                "import dep_a_mod\n"
+                "if False:\n"
+                "    import never_used_mod\n"
+                "cfg = json.loads((Path(__file__).parent / 'params.json').read_text(encoding='utf-8'))\n"
+                "study = fm.study('rt_deps_study')\n"
+                "study.engine('fdm')\n"
+                "study.cell(5e-9, 5e-9, 5e-9)\n"
+                "film = study.geometry(fm.Box(100e-9, 50e-9, 5e-9), name='film')\n"
+                "film.Ms = float(cfg['Ms'])\n"
+                "film.Aex = dep_a_mod.get_aex()\n"
+                "film.alpha = 0.01\n"
+                "film.m = fm.texture.uniform(1, 0, 0)\n"
+            )
+            script_path = root / "model.py"
+            script_path.write_text(model_source, encoding="utf-8")
+
+            snapshot_path = root / "source_snapshot_tmp.py"
+            snapshot_path.write_text(model_source, encoding="utf-8")
+
+            env = dict(os.environ)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            existing_py_path = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{root}{os.pathsep}{existing_py_path}" if existing_py_path else str(root)
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "fullmag.runtime.helper",
+                    "export-scene-document",
+                    "--script",
+                    str(script_path),
+                    "--source-snapshot",
+                    str(snapshot_path),
+                    "--with-provenance",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            deps = payload.get("runtime_dependencies")
+            self.assertIsInstance(deps, list)
+            expected = sorted(
+                [
+                    str(params_path.resolve()),
+                    str(dep_a_path.resolve()),
+                    str(dep_b_path.resolve()),
+                ]
+            )
+            self.assertEqual(deps, expected)
+            self.assertNotIn(str(unused_path.resolve()), deps)
+            self.assertNotIn(str(script_path.resolve()), deps)
+            self.assertNotIn(str(snapshot_path.resolve()), deps)
 
 
 if __name__ == "__main__":

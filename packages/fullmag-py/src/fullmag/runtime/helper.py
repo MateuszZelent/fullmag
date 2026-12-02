@@ -440,8 +440,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.material_catalog_unavailable = args.material_catalog is None
 
     if args.command == "check-syntax":
+        import importlib.util
+
         script_path = Path(args.script)
-        source = script_path.read_text(encoding="utf-8")
+        source = importlib.util.decode_source(script_path.read_bytes())
         compile(source, str(script_path), "exec")
         print(json.dumps({"status": "ok", "script": str(script_path.resolve())}))
         return 0
@@ -694,8 +696,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "export-scene-document":
         emit_progress(f"Loading Python script {Path(args.script).name}")
-        source_bytes = _read_source_snapshot(getattr(args, "source_snapshot", None))
+        source_snapshot = getattr(args, "source_snapshot", None)
+        source_bytes = _read_source_snapshot(source_snapshot)
         with_provenance = bool(getattr(args, "with_provenance", False))
+        excluded_dependency_paths = (source_snapshot,) if source_snapshot else ()
         try:
             loaded = load_problem_from_script(
                 Path(args.script),
@@ -704,6 +708,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 material_catalog=getattr(args, "material_catalog", None),
                 material_catalog_unavailable=getattr(args, "material_catalog_unavailable", False),
                 capture_provenance=with_provenance,
+                excluded_dependency_paths=excluded_dependency_paths,
             )
         except Exception as error:
             # The script itself failed for these exact bytes; the caller has
@@ -720,6 +725,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             scene_payload["provenance_trace"] = [
                 record.to_dict() for record in getattr(loaded, "provenance_trace", ())
             ]
+            scene_payload["runtime_dependencies"] = list(
+                getattr(loaded, "runtime_dependencies", ())
+            )
         print(json.dumps(scene_payload))
         emit_progress("Scene document exported")
         return 0

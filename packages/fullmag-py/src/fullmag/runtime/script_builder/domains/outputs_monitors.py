@@ -991,6 +991,12 @@ def _render_frozen_spins_expr(
             args=(str(selector["object_id"]), str(selector["region_id"])),
             meta=meta,
         )
+    elif sel_kind == "all_magnetic":
+        sel_expr = CallStmt(
+            callee="fm.select.all_magnetic",
+            args=(),
+            meta=meta,
+        )
     else:
         sel_expr = CallStmt(
             callee="fm.Selection.from_ir",
@@ -1027,8 +1033,10 @@ def _render_region_freeze_spins_lines(
     *,
     region_vars: Mapping[tuple[str, str], str],
     surface: SurfaceKind = "study",
+    study_constraints: Sequence[Mapping[str, object]] = (),
+    selections_by_id: Mapping[str, Mapping[str, object]] | None = None,
 ) -> list[str]:
-    """Render region-scoped ``{region_var}.freeze_spins(...)`` statements for full script export."""
+    """Render region-scoped ``{region_var}.freeze_spins(...)`` and study-level ``study.add(fm.FrozenSpins(...))`` statements."""
     from fullmag.runtime.script_builder.render import render_statement
 
     lines: list[str] = []
@@ -1078,9 +1086,53 @@ def _render_region_freeze_spins_lines(
             ),
         )
         lines.extend(render_statement(stmt, style=DEFAULT_STYLE))
+    for entry in study_constraints:
+        if str(entry.get("kind") or "frozen_spins").strip().lower() != "frozen_spins":
+            continue
+        if surface != "study":
+            raise ValueError(
+                "frozen_spins on whole-object or spatial selectors requires the study API surface "
+                "or a declared ObjectRegion"
+            )
+        c_meta = StatementMeta(
+            domain="outputs_monitors",
+            entity_id=str(entry.get("id") or "") or None,
+            field_path="outputs.magnetization_constraints",
+            surface=surface,
+        )
+        act_stage_ids = _unwrap_frozen_spins_stage_ids(entry)
+        frozen_expr = _render_frozen_spins_expr(
+            entry,
+            meta=c_meta,
+            include_stage_ids=act_stage_ids is not None,
+            selections_by_id=selections_by_id,
+        )
+        stmt = CallStmt(callee="study.add", args=(frozen_expr,), meta=c_meta)
+        lines.extend(render_statement(stmt, style=DEFAULT_STYLE))
     if lines:
         return ["# Magnetization constraints", *lines]
     return []
+
+
+_CONSTRAINT_CAPABLE_STAGE_KINDS = frozenset(
+    {"relax", "relaxation", "run", "time_evolution", "minimize"}
+)
+
+
+def _constraint_capable_stage_ids(stages: Sequence[object]) -> set[str]:
+    result: set[str] = set()
+    for st in stages:
+        if not isinstance(st, Mapping):
+            continue
+        if st.get("enabled", True) is False:
+            continue
+        kind = str(st.get("kind") or "").strip().lower()
+        if kind not in _CONSTRAINT_CAPABLE_STAGE_KINDS:
+            continue
+        sid = str(st.get("stage_id") or st.get("id") or "").strip()
+        if sid:
+            result.add(sid)
+    return result
 
 
 def emit_outputs_monitors(
@@ -1090,10 +1142,10 @@ def emit_outputs_monitors(
     """Emit typed StatementIR nodes for output storage, save outputs, table autosave, planar monitors, and frozen spins."""
     object_vars_by_id: dict[str, str] = {}
     region_vars: dict[tuple[str, str], str] = {}
-    has_stages = False
+    constraint_stage_ids: set[str] = set()
     if isinstance(doc_or_payload, AuthoringDoc):
         out = _normalize_mapping(doc_or_payload.outputs)
-        has_stages = bool(doc_or_payload.stages)
+        constraint_stage_ids = _constraint_capable_stage_ids(doc_or_payload.stages)
         used_vars: set[str] = set()
         for obj in doc_or_payload.objects:
             obj_name = str(obj.get("name") or obj.get("id") or "body")
@@ -1223,6 +1275,16 @@ def emit_outputs_monitors(
 
     raw_constraints = out.get("magnetization_constraints")
     if isinstance(raw_constraints, Sequence) and not isinstance(raw_constraints, (str, bytes)):
+        selections_by_id: dict[str, dict[str, object]] = {}
+        raw_sels = out.get("selections")
+        if isinstance(raw_sels, Sequence) and not isinstance(raw_sels, (str, bytes)):
+            for sel in raw_sels:
+                if (
+                    isinstance(sel, Mapping)
+                    and isinstance(sel.get("id"), str)
+                    and isinstance(sel.get("expression"), Mapping)
+                ):
+                    selections_by_id[str(sel["id"])] = dict(sel["expression"])  # type: ignore[arg-type]
         constraints = [dict(c) for c in raw_constraints if isinstance(c, Mapping)]
         frozen_stmts: list[StatementNode] = []
         for entry in constraints:
@@ -1243,15 +1305,41 @@ def emit_outputs_monitors(
                         (str(entry["object_id"]), str(entry["region_id"]))
                     )
             if target_reg_var is None:
-                # MagnetHandle has NO `.freeze_spins(...)` method: whole-object or
-                # arbitrary selectors must attach via stage `constraints=[fm.FrozenSpins(...)]`.
-                if has_stages:
+                if surface != "study":
+                    raise ValueError(
+                        "frozen_spins on whole-object or spatial selectors requires the study API surface "
+                        "or a declared ObjectRegion"
+                    )
+                stage_ids = _unwrap_frozen_spins_stage_ids(entry)
+                if (
+                    stage_ids is not None
+                    and bool(stage_ids)
+                    and all(sid in constraint_stage_ids for sid in stage_ids)
+                ):
+                    # Stage-scoped non-region FrozenSpins targeting emitted relax/run/minimize
+                    # stages attach via stage constraints=[...].
                     continue
-                raise ValueError(
-                    "frozen_spins on whole-object or unresolved selectors cannot be emitted as "
-                    "MagnetHandle.freeze_spins(); attach fm.FrozenSpins(...) via stage constraints=[...] "
-                    "or target a declared ObjectRegion"
+                c_meta = StatementMeta(
+                    domain="outputs_monitors",
+                    entity_id=str(entry.get("id") or "") or None,
+                    field_path="outputs.magnetization_constraints",
+                    surface=surface,
                 )
+                frozen_stmts.append(
+                    CallStmt(
+                        callee="study.add",
+                        args=(
+                            _render_frozen_spins_expr(
+                                entry,
+                                meta=c_meta,
+                                include_stage_ids=stage_ids is not None,
+                                selections_by_id=selections_by_id,
+                            ),
+                        ),
+                        meta=c_meta,
+                    )
+                )
+                continue
             f_kwargs: list[tuple[str, object]] = []
             if entry.get("id"):
                 f_kwargs.append(("id", str(entry["id"])))

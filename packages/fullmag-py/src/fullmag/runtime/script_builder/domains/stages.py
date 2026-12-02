@@ -2448,7 +2448,7 @@ def _stage_constraints_for(
         if cid and cid in seen_ids:
             continue
         act_stage_ids = _unwrap_frozen_spins_stage_ids(entry)
-        if act_stage_ids is not None and stage_id is not None and stage_id in act_stage_ids:
+        if act_stage_ids is None or (stage_id is not None and stage_id in act_stage_ids):
             if cid:
                 seen_ids.add(cid)
             matched.append(
@@ -2527,6 +2527,9 @@ def emit_stages(
                         region_vars[(obj_id, rid)] = rvar
         raw_constraints = doc_or_payload.outputs.get("magnetization_constraints")
         if isinstance(raw_constraints, Sequence) and not isinstance(raw_constraints, (str, bytes)):
+            from .outputs_monitors import _constraint_capable_stage_ids, _unwrap_frozen_spins_stage_ids
+
+            emitted_stage_ids = _constraint_capable_stage_ids(stages)
             for entry in raw_constraints:
                 if not isinstance(entry, Mapping):
                     continue
@@ -2546,6 +2549,15 @@ def emit_stages(
                     and entry.get("region_id")
                     and (str(entry["object_id"]), str(entry["region_id"])) in region_vars
                 ):
+                    continue
+                act_stage_ids = _unwrap_frozen_spins_stage_ids(entry)
+                if (
+                    act_stage_ids is None
+                    or not act_stage_ids
+                    or not all(sid in emitted_stage_ids for sid in act_stage_ids)
+                ):
+                    # Handled by emit_outputs_monitors via study.add(fm.FrozenSpins(...))
+                    # so all_stages and non-constraint-stage constraints are preserved verbatim.
                     continue
                 stage_level_constraints.append(dict(entry))
     else:
@@ -2602,6 +2614,36 @@ def emit_stages(
     statements: list[StatementNode] = [
         CommentBanner(text="Stages" if is_study else "Run", blank_before=True, meta=header_meta)
     ]
+
+    if not isinstance(doc_or_payload, AuthoringDoc) and is_study and stage_level_constraints:
+        from .outputs_monitors import _render_frozen_spins_expr, _unwrap_frozen_spins_stage_ids
+
+        remaining_stage_constraints: list[dict[str, object]] = []
+        for entry in stage_level_constraints:
+            if _unwrap_frozen_spins_stage_ids(entry) is None:
+                c_meta = StatementMeta(
+                    domain="stages",
+                    entity_id=str(entry.get("id") or "") or None,
+                    field_path="outputs.magnetization_constraints",
+                    surface=surface,
+                )
+                statements.append(
+                    CallStmt(
+                        callee="study.add",
+                        args=(
+                            _render_frozen_spins_expr(
+                                entry,
+                                meta=c_meta,
+                                include_stage_ids=False,
+                                selections_by_id=selections_by_id,
+                            ),
+                        ),
+                        meta=c_meta,
+                    )
+                )
+            else:
+                remaining_stage_constraints.append(entry)
+        stage_level_constraints = remaining_stage_constraints
 
     defer_base_field = any(
         isinstance(st, Mapping) and "external_field" in st and st["external_field"] is None

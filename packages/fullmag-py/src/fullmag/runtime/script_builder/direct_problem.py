@@ -285,19 +285,38 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
             transform = entry.get("transform")
             if isinstance(transform, Mapping):
                 trans = transform.get("translation")
-                if isinstance(trans, (list, tuple)) and len(trans) == 3 and any(
-                    abs(float(v)) > 0.0 for v in trans
-                ):
-                    g_params.setdefault("translation", [float(v) for v in trans])
                 rot = transform.get("rotation_quat")
-                if isinstance(rot, (list, tuple)) and len(rot) == 4:
-                    g_params.setdefault("rotation_quat", [float(v) for v in rot])
                 scale_tf = transform.get("scale")
-                if isinstance(scale_tf, (list, tuple)) and len(scale_tf) == 3:
-                    g_params.setdefault("scale", [float(v) for v in scale_tf])
                 pivot_tf = transform.get("pivot")
-                if isinstance(pivot_tf, (list, tuple)) and len(pivot_tf) == 3:
-                    g_params.setdefault("pivot", [float(v) for v in pivot_tf])
+                has_trans = isinstance(trans, (list, tuple)) and len(trans) == 3 and any(
+                    abs(float(v)) > 0.0 for v in trans
+                )
+                has_rot = isinstance(rot, (list, tuple)) and len(rot) == 4 and any(
+                    abs(float(a) - b) > 1e-12 for a, b in zip(rot, (0.0, 0.0, 0.0, 1.0))
+                )
+                has_scale = isinstance(scale_tf, (list, tuple)) and len(scale_tf) == 3 and any(
+                    abs(float(v) - 1.0) > 1e-12 for v in scale_tf
+                )
+                has_pivot = isinstance(pivot_tf, (list, tuple)) and len(pivot_tf) == 3 and any(
+                    abs(float(v)) > 0.0 for v in pivot_tf
+                )
+                if has_rot or has_scale or has_pivot:
+                    owner_tf = (
+                        dict(g_params["transform"])
+                        if isinstance(g_params.get("transform"), Mapping)
+                        else {}
+                    )
+                    if has_trans:
+                        owner_tf.setdefault("translation", [float(v) for v in trans])
+                    if has_rot:
+                        owner_tf.setdefault("rotation_quat", [float(v) for v in rot])
+                    if has_scale:
+                        owner_tf.setdefault("scale", [float(v) for v in scale_tf])
+                    if has_pivot:
+                        owner_tf.setdefault("pivot", [float(v) for v in pivot_tf])
+                    g_params["transform"] = owner_tf
+                elif has_trans:
+                    g_params.setdefault("translation", [float(v) for v in trans])
             entry["geometry_params"] = g_params
         # Resolve material_ref when material is not inline
         if entry.get("role") == "magnet" and not isinstance(entry.get("material"), Mapping):
@@ -596,7 +615,7 @@ def _build_shape(raw_object: Mapping[str, object], *, source_root: Path) -> obje
                 z0=float(spec_params.get("z0", 0.0)),
                 **name_kw,
             )
-        elif k_lower in {"importedgeometry", "imported", "stl", "step", "brep"}:
+        elif k_lower in {"importedgeometry", "imported_geometry", "imported", "stl", "step", "brep"}:
             raw_src = spec_params.get("source") or spec_params.get("path")
             if not isinstance(raw_src, str) or not raw_src.strip():
                 raise ValueError("ImportedGeometry requires source path.")
@@ -808,11 +827,20 @@ def _build_shape(raw_object: Mapping[str, object], *, source_root: Path) -> obje
                 if isinstance(spec_params.get("transform"), Mapping)
                 else {}
             )
+            is_imported_geom = k_lower in {
+                "importedgeometry",
+                "imported_geometry",
+                "imported",
+                "stl",
+                "step",
+                "brep",
+            }
             rot_q = _resolve_rot_quat(owner_tf, spec_params)
+            # ImportedGeometry.scale is an intrinsic shape parameter, not an owner Transform scale.
             scale_v = _vec3(
                 owner_tf.get("scale")
                 if owner_tf.get("scale") is not None
-                else spec_params.get("scale")
+                else (None if is_imported_geom else spec_params.get("scale"))
             )
             pivot_v = _vec3(
                 owner_tf.get("pivot")
@@ -4264,6 +4292,17 @@ def materialize_loaded_problem(
             sel.selection_id: sel.expression.to_ir() for sel in typed_selections
         }
 
+        raw_stages = builder.get("stages") or []
+        authored_stages: list[dict[str, object]] = []
+        if include_authored_stages:
+            if not isinstance(raw_stages, list):
+                raise ValueError("SceneDocument stages must be a list")
+            authored_stages = _scene_antenna_stage_sequence(builder)
+        enabled_stages = cast(list[dict[str, object]], _enabled_scene_stages(authored_stages))
+        from .domains.outputs_monitors import _constraint_capable_stage_ids
+
+        emitted_constraint_stage_ids = _constraint_capable_stage_ids(enabled_stages)
+
         raw_constraints = builder.get("magnetization_constraints")
         if raw_constraints is not None and not isinstance(raw_constraints, list):
             raise ValueError("SceneDocument.magnetization_constraints must be a list")
@@ -4273,7 +4312,11 @@ def materialize_loaded_problem(
             if not isinstance(raw_constraint, Mapping):
                 raise ValueError("SceneDocument.magnetization_constraints entries must be objects")
             c_stage_ids = _constraint_stage_ids(raw_constraint)
-            if c_stage_ids is None:
+            if (
+                c_stage_ids is None
+                or not c_stage_ids
+                or not all(sid in emitted_constraint_stage_ids for sid in c_stage_ids)
+            ):
                 c_obj = cast(
                     FrozenSpins,
                     _build_stage_frozen_spins(
@@ -4286,14 +4329,6 @@ def materialize_loaded_problem(
                 materialized_constraint_ids.add(c_obj.id)
             else:
                 stage_scoped_constraints.append((raw_constraint, set(c_stage_ids)))
-
-        raw_stages = builder.get("stages") or []
-        authored_stages: list[dict[str, object]] = []
-        if include_authored_stages:
-            if not isinstance(raw_stages, list):
-                raise ValueError("SceneDocument stages must be a list")
-            authored_stages = _scene_antenna_stage_sequence(builder)
-        enabled_stages = cast(list[dict[str, object]], _enabled_scene_stages(authored_stages))
 
         external_field = builder.get("external_field")
         base_field = list(_vec3(external_field)) if _vec3(external_field) is not None else None

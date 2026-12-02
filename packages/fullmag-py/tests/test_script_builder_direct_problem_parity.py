@@ -1773,6 +1773,216 @@ study.stages.add_run(stage_id="reactivate_ab", until=1e-12, constraints=[left, r
         )
         self.assertEqual(_script_api_surface(legacy_prob), "study")
 
+    def test_audit2_critical6_imported_geometry_scale_not_double_applied(self) -> None:
+        from fullmag.runtime.loader import load_problem_from_script
+        from fullmag.runtime.scene_document import build_scene_document_from_builder
+        from fullmag.runtime.script_builder import (
+            export_builder_draft,
+            materialize_loaded_problem,
+            render_loaded_problem_as_script,
+            render_scene_document_as_script,
+        )
+
+        # Minimal valid ASCII STL (1 triangle)
+        minimal_stl = (
+            "solid unit\n"
+            "  facet normal 0 0 1\n"
+            "    outer loop\n"
+            "      vertex 0 0 0\n"
+            "      vertex 1e-8 0 0\n"
+            "      vertex 0 1e-8 0\n"
+            "    endloop\n"
+            "  endfacet\n"
+            "endsolid unit\n"
+        )
+        script_src = (
+            "import fullmag as fm\n"
+            "study = fm.study('imported_scale_rt')\n"
+            "study.engine('fdm')\n"
+            "study.cell(5e-9, 5e-9, 5e-9)\n"
+            "part = study.geometry(\n"
+            "    fm.ImportedGeometry(source='part.stl', scale=(2.0, 1.0, 1.0)),\n"
+            "    name='part',\n"
+            ")\n"
+            "part.Ms = 800e3\n"
+            "part.Aex = 13e-12\n"
+            "part.alpha = 0.01\n"
+            "part.m = fm.texture.uniform(1, 0, 0)\n"
+            "moved = study.geometry(\n"
+            "    fm.ImportedGeometry(source='part.stl', scale=(2.0, 1.0, 1.0)).translate((10e-9, 0.0, 0.0)),\n"
+            "    name='moved',\n"
+            ")\n"
+            "moved.Ms = 800e3\n"
+            "moved.Aex = 13e-12\n"
+            "moved.alpha = 0.01\n"
+            "moved.m = fm.texture.uniform(1, 0, 0)\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="fullmag-imported-scale-") as tmp:
+            root = Path(tmp).resolve()
+            (root / "part.stl").write_text(minimal_stl, encoding="utf-8")
+            src_path = root / "model.py"
+            src_path.write_text(script_src, encoding="utf-8")
+
+            def _norm_geom_ir(node: object) -> object:
+                if isinstance(node, dict):
+                    out: dict[str, object] = {}
+                    for k, v in node.items():
+                        if k == "source" and isinstance(v, str):
+                            p = Path(v)
+                            out[k] = str((p if p.is_absolute() else (root / p)).resolve())
+                        else:
+                            out[k] = _norm_geom_ir(v)
+                    return out
+                if isinstance(node, list):
+                    return [_norm_geom_ir(item) for item in node]
+                return node
+
+            orig = load_problem_from_script(src_path, lightweight_assets=True)
+            orig_part_ir = _norm_geom_ir(orig.problem.magnets[0].geometry.to_ir())
+            orig_moved_ir = _norm_geom_ir(orig.problem.magnets[1].geometry.to_ir())
+            self.assertEqual(orig_part_ir["kind"], "imported_geometry")  # type: ignore[index]
+            self.assertEqual(orig_part_ir["scale"], [2.0, 1.0, 1.0])  # type: ignore[index]
+            self.assertEqual(orig_moved_ir["kind"], "translate")  # type: ignore[index]
+            self.assertEqual(orig_moved_ir["by"], [10e-9, 0.0, 0.0])  # type: ignore[index]
+            self.assertEqual(orig_moved_ir["base"]["kind"], "imported_geometry")  # type: ignore[index]
+            self.assertEqual(orig_moved_ir["base"]["scale"], [2.0, 1.0, 1.0])  # type: ignore[index]
+
+            # 1. SceneDocument -> materialize_loaded_problem (direct ProblemIR)
+            scene = build_scene_document_from_builder(export_builder_draft(orig))
+            direct = materialize_loaded_problem(scene, source_root=root, lightweight_assets=True)
+            self.assertEqual(_norm_geom_ir(direct.problem.magnets[0].geometry.to_ir()), orig_part_ir)
+            self.assertEqual(_norm_geom_ir(direct.problem.magnets[1].geometry.to_ir()), orig_moved_ir)
+
+            # 2. SceneDocument -> render_scene_document_as_script -> reload
+            rendered_scene = render_scene_document_as_script(scene, _source_root=root)
+            p_scene = root / "from_scene.py"
+            p_scene.write_text(rendered_scene, encoding="utf-8")
+            reloaded_scene = load_problem_from_script(p_scene, lightweight_assets=True)
+            self.assertEqual(_norm_geom_ir(reloaded_scene.problem.magnets[0].geometry.to_ir()), orig_part_ir)
+            self.assertEqual(_norm_geom_ir(reloaded_scene.problem.magnets[1].geometry.to_ir()), orig_moved_ir)
+
+            # 3. LoadedProblem -> render_loaded_problem_as_script -> reload
+            rendered_loaded = render_loaded_problem_as_script(orig)
+            p_loaded = root / "from_loaded.py"
+            p_loaded.write_text(rendered_loaded, encoding="utf-8")
+            reloaded_loaded = load_problem_from_script(p_loaded, lightweight_assets=True)
+            self.assertEqual(_norm_geom_ir(reloaded_loaded.problem.magnets[0].geometry.to_ir()), orig_part_ir)
+            self.assertEqual(_norm_geom_ir(reloaded_loaded.problem.magnets[1].geometry.to_ir()), orig_moved_ir)
+
+    def test_audit2_critical6_spatial_frozen_spins_all_stages_preserved(self) -> None:
+        from fullmag.model import BackendTarget, ExecutionMode, ExecutionPrecision
+        from fullmag.runtime.loader import load_problem_from_script
+        from fullmag.runtime.scene_document import build_scene_document_from_builder
+        from fullmag.runtime.script_builder import (
+            export_builder_draft,
+            materialize_loaded_problem,
+            render_loaded_problem_as_script,
+            render_scene_document_as_script,
+        )
+
+        def _constraints_ir(loaded) -> list[dict[str, object]]:
+            ir = loaded.to_ir(
+                requested_backend=BackendTarget.FDM,
+                execution_mode=ExecutionMode.STRICT,
+                execution_precision=ExecutionPrecision.DOUBLE,
+                include_geometry_assets=False,
+            )
+            return list(ir.get("magnetization_constraints") or [])
+
+        # Case A: Multi-stage study with spatial all_stages FrozenSpins + stage-scoped FrozenSpins
+        multi_stage_src = (
+            "import fullmag as fm\n"
+            "study = fm.study('frozen_all_stages_multi')\n"
+            "study.engine('fdm')\n"
+            "study.cell(5e-9, 5e-9, 5e-9)\n"
+            "film = study.geometry(fm.Box(100e-9, 50e-9, 10e-9), name='film')\n"
+            "film.Ms = 800e3\n"
+            "film.Aex = 13e-12\n"
+            "film.alpha = 0.01\n"
+            "film.m = fm.texture.uniform(1, 0, 0)\n"
+            "study.add(fm.FrozenSpins(id='pin_left', selector=fm.select.coordinate('x') < 0.0))\n"
+            "study.solver(fix_dt=1e-13)\n"
+            "study.stages.add_relax(stage_id='relax_1', max_steps=10, dt=1e-13)\n"
+            "study.stages.add_run(\n"
+            "    stage_id='run_1',\n"
+            "    until=1e-12,\n"
+            "    constraints=[fm.FrozenSpins(id='pin_run_only', selector=fm.select.coordinate('x') > 20e-9)],\n"
+            ")\n"
+        )
+        # Case B: Zero-stage study with spatial all_stages FrozenSpins (inside box selector)
+        zero_stage_src = (
+            "import fullmag as fm\n"
+            "study = fm.study('frozen_all_stages_zero')\n"
+            "study.engine('fdm')\n"
+            "study.cell(5e-9, 5e-9, 5e-9)\n"
+            "film = study.geometry(fm.Box(100e-9, 50e-9, 10e-9), name='film')\n"
+            "film.Ms = 800e3\n"
+            "film.Aex = 13e-12\n"
+            "film.alpha = 0.01\n"
+            "film.m = fm.texture.uniform(1, 0, 0)\n"
+            "study.add(fm.FrozenSpins(id='pin_left', selector=fm.select.inside(fm.Box(20e-9, 50e-9, 10e-9))))\n"
+        )
+
+        # Case C: Non-constraint-capable stage (eigenmodes) targeted by stage-scoped FrozenSpins
+        eigen_stage_src = (
+            "import fullmag as fm\n"
+            "study = fm.study('frozen_non_constraint_stage')\n"
+            "study.engine('fdm')\n"
+            "study.cell(5e-9, 5e-9, 5e-9)\n"
+            "film = study.geometry(fm.Box(100e-9, 50e-9, 10e-9), name='film')\n"
+            "film.Ms = 800e3\n"
+            "film.Aex = 13e-12\n"
+            "film.alpha = 0.01\n"
+            "film.m = fm.texture.uniform(1, 0, 0)\n"
+            "study.add(fm.FrozenSpins(id='pin_eig_only', selector=fm.select.coordinate('x') < 0.0, stage_ids=['eig_1']))\n"
+            "study.add(fm.FrozenSpins(id='pin_relax_and_eig', selector=fm.select.coordinate('x') > 20e-9, stage_ids=['relax_1', 'eig_1']))\n"
+            "study.solver(fix_dt=1e-13)\n"
+            "study.stages.add_relax(stage_id='relax_1', max_steps=10, dt=1e-13)\n"
+            "study.stages.add_eigenmodes(stage_id='eig_1', count=2, include_demag=False)\n"
+        )
+
+        with tempfile.TemporaryDirectory(prefix="fullmag-frozen-all-stages-") as tmp:
+            root = Path(tmp).resolve()
+            for label, src, expected_ids in (
+                ("multi", multi_stage_src, [("pin_left", {"kind": "all_stages"}), ("pin_run_only", {"kind": "stage_ids", "stage_ids": ["run_1"]})]),
+                ("zero", zero_stage_src, [("pin_left", {"kind": "all_stages"})]),
+                (
+                    "eigen",
+                    eigen_stage_src,
+                    [
+                        ("pin_eig_only", {"kind": "stage_ids", "stage_ids": ["eig_1"]}),
+                        ("pin_relax_and_eig", {"kind": "stage_ids", "stage_ids": ["relax_1", "eig_1"]}),
+                    ],
+                ),
+            ):
+                p0 = root / f"{label}_orig.py"
+                p0.write_text(src, encoding="utf-8")
+                orig = load_problem_from_script(p0, lightweight_assets=True)
+                orig_constraints = _constraints_ir(orig)
+                self.assertEqual(
+                    [(c["id"], c["activation"]) for c in orig_constraints],
+                    expected_ids,
+                )
+
+                # 1. SceneDocument -> materialize_loaded_problem
+                scene = build_scene_document_from_builder(export_builder_draft(orig))
+                direct = materialize_loaded_problem(scene, source_root=root, lightweight_assets=True)
+                self.assertEqual(_constraints_ir(direct), orig_constraints)
+
+                # 2. SceneDocument -> render_scene_document_as_script -> reload
+                rendered_scene = render_scene_document_as_script(scene, _source_root=root)
+                p1 = root / f"{label}_from_scene.py"
+                p1.write_text(rendered_scene, encoding="utf-8")
+                reloaded_scene = load_problem_from_script(p1, lightweight_assets=True)
+                self.assertEqual(_constraints_ir(reloaded_scene), orig_constraints)
+
+                # 3. LoadedProblem -> render_loaded_problem_as_script -> reload
+                rendered_loaded = render_loaded_problem_as_script(orig)
+                p2 = root / f"{label}_from_loaded.py"
+                p2.write_text(rendered_loaded, encoding="utf-8")
+                reloaded_loaded = load_problem_from_script(p2, lightweight_assets=True)
+                self.assertEqual(_constraints_ir(reloaded_loaded), orig_constraints)
+
 
 if __name__ == "__main__":
     unittest.main()
