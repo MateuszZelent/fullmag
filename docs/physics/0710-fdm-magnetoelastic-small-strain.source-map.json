@@ -212,6 +212,18 @@
       "responsibility": "Pure AVX-512 8-column vectorized vertical Thomas and Sherman-Morrison cyclic-Thomas solvers for viscous IMEX-z HEVI PC2 (FDM CPU HPC)."
     },
     {
+      "id": "source-fdm-magnetic-overlap",
+      "path": "backends/fdm/core/magnetic_overlap.hpp",
+      "symbol": "evaluate_magnetic_cell",
+      "responsibility": "Intersection-weighted symmetric and rotational energy and stress, and the per-sample magnetic derivative used by the native CPU and CUDA lanes."
+    },
+    {
+      "id": "source-fdm-magnetic-overlap-contract",
+      "path": "backends/fdm/tests/magnetic_overlap_quadrature.cpp",
+      "symbol": "main",
+      "responsibility": "Antiparallel spins, partial fill, local Ms, rotation and central-difference field check."
+    },
+    {
       "id": "source-fdm-cpu-hpc-workspace",
       "path": "backends/fdm/cpu/elastodynamics/cpu_hpc_workspace.cpp",
       "symbol": "cpu_hpc_advance_hermite_corrector",

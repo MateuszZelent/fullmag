@@ -4,6 +4,8 @@ pub(crate) mod exchange_operator;
 pub(crate) mod gpu;
 pub(crate) mod live_layout;
 pub(crate) mod multilayer;
+#[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+pub(crate) mod magnetic_quadrature;
 pub(crate) mod schedules;
 pub(crate) mod spectral;
 

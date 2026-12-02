@@ -648,7 +648,7 @@ bool elasto_hht_substep_fp64(
         /* Ensure ws->d_cell_m_mech holds d_m_end for K_rot(m) inside matvec */
         if (d_m_end != nullptr && d_m_end != ws->d_cell_m_mech && ws->include_rotation) {
             fullmag_fdm_receipt_cuda_memcpy_async(
-                ctx, ws->d_cell_m_mech, d_m_end, 3u * ws->n_cells * sizeof(double),
+                ctx, ws->d_cell_m_mech, d_m_end, 3u * ws->magnetic_sample_count * sizeof(double),
                 cudaMemcpyDeviceToDevice, stream);
         }
 

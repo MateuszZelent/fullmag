@@ -5385,6 +5385,26 @@ int validate_mech_checkpoint_v1(
 
 } // namespace
 
+static bool valid_magnetic_quadrature(
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *ext, uint64_t cells)
+{
+    const auto *q = fullmag::fdm::mel::magnetic_extension(ext);
+    if (!q) return true;
+    if (!q->cell_offsets || (q->sample_count && !q->samples) || q->sample_count > UINT32_MAX ||
+        q->cell_offsets[0] != 0 || q->cell_offsets[cells] != q->sample_count) return false;
+    for (uint64_t c = 0; c < cells; ++c)
+        if (q->cell_offsets[c] > q->cell_offsets[c+1]) return false;
+    for (uint64_t k = 0; k < q->sample_count; ++k) {
+        const auto &s = q->samples[k];
+        if (!std::isfinite(s.ms) || s.ms < 0 || !std::isfinite(s.cell_weight) ||
+            s.cell_weight <= 0 || !std::isfinite(s.ku1) || !std::isfinite(s.kc1)) return false;
+        for (int j = 0; j < 3; ++j)
+            if (!std::isfinite(s.u_axis[j]) || !std::isfinite(s.c1[j]) ||
+                !std::isfinite(s.c2[j]) || !std::isfinite(s.c3[j])) return false;
+    }
+    return true;
+}
+
 int fullmag_fdm_context_bind_elastodynamics_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_elastodynamics_desc_v1 *desc)
@@ -5411,8 +5431,10 @@ int fullmag_fdm_context_bind_elastodynamics_ext_v1(
         return desc_status;
     }
     if (ext != nullptr) {
+        if (!valid_magnetic_quadrature(ext, desc->cell_count)) return FULLMAG_FDM_ERR_INVALID;
         if (ext->abi_version != FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 ||
-            ext->struct_size != sizeof(fullmag_fdm_elastodynamics_ext_desc_v1)) {
+            (ext->struct_size != sizeof(fullmag_fdm_elastodynamics_ext_desc_v1) &&
+             ext->struct_size != sizeof(fullmag_fdm_elastodynamics_magnetic_ext_v2))) {
 #if FULLMAG_HAS_CUDA
             auto *ctx = reinterpret_cast<Context *>(handle);
             ctx->last_error = "fullmag_fdm_context_bind_elastodynamics_ext_v1 ABI version/size mismatch";
@@ -5759,8 +5781,10 @@ int fullmag_fdm_cpu_hpc_backend_create_ext_v1(
         return desc_status;
     }
     if (ext != nullptr) {
+        if (!valid_magnetic_quadrature(ext, desc->cell_count)) return FULLMAG_FDM_ERR_INVALID;
         if (ext->abi_version != FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 ||
-            ext->struct_size != sizeof(fullmag_fdm_elastodynamics_ext_desc_v1)) {
+            (ext->struct_size != sizeof(fullmag_fdm_elastodynamics_ext_desc_v1) &&
+             ext->struct_size != sizeof(fullmag_fdm_elastodynamics_magnetic_ext_v2))) {
             return FULLMAG_FDM_ERR_ABI;
         }
     }
@@ -5798,6 +5822,10 @@ int fullmag_fdm_cpu_hpc_solve_quasistatic_v1(
     }
     auto &ws = handle->ws;
     const uint64_t nc = ws.n_cells;
+    if (ws.magnetic_sample_count != nc) return FULLMAG_FDM_ERR_INVALID;
+    if (!ws.magnetic_offsets.empty())
+        for (uint64_t c = 0; c < nc; ++c)
+            if (ws.magnetic_offsets[c] != c) return FULLMAG_FDM_ERR_INVALID;
     ws.m_mech_work.resize(3u * nc);
     for (uint64_t c = 0; c < nc; ++c) {
         ws.m_mech_work[3u * c + 0u] = m_soa[0u * nc + c];
@@ -5843,6 +5871,10 @@ int fullmag_fdm_cpu_hpc_step_elastodynamics_v1(
     }
     auto &ws = handle->ws;
     const uint64_t nc = ws.n_cells;
+    if (ws.magnetic_sample_count != nc) return FULLMAG_FDM_ERR_INVALID;
+    if (!ws.magnetic_offsets.empty())
+        for (uint64_t c = 0; c < nc; ++c)
+            if (ws.magnetic_offsets[c] != c) return FULLMAG_FDM_ERR_INVALID;
     auto &m0 = ws.c_api_m0;
     auto &m1 = ws.c_api_m1;
     auto &h_dm0 = ws.c_api_h_dm0;
@@ -6010,7 +6042,7 @@ int fullmag_fdm_cpu_hpc_eval_h_mel_and_energies_v1(
     }
     if (out_h_mel_aos != nullptr) {
         std::memcpy(out_h_mel_aos, ws.cell_h_mel_mech.data(),
-                    static_cast<size_t>(3u * ws.n_cells) * sizeof(double));
+                    ws.cell_h_mel_mech.size() * sizeof(double));
     }
     if (out_e_el != nullptr) *out_e_el = ws.last_e_el;
     if (out_e_kin_el != nullptr) *out_e_kin_el = ws.last_e_kin_el;
@@ -6075,7 +6107,7 @@ int fullmag_fdm_cpu_hpc_run_mpi_parity_check_v1(
         return FULLMAG_FDM_ERR_INVALID;
     }
     const auto &ws = handle->ws;
-    std::vector<double> m_vec(m_mech_aos, m_mech_aos + static_cast<size_t>(3u * ws.n_cells));
+    std::vector<double> m_vec(m_mech_aos, m_mech_aos + static_cast<size_t>(3u * ws.magnetic_sample_count));
     fullmag::fdm::cpu::MpiHaloParityMetrics pm{};
     std::string err;
     const double dt = (dt_sub_s > 0.0) ? dt_sub_s : (0.5 * ws.dt_mech_s);

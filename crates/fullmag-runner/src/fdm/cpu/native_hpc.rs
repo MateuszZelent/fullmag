@@ -1023,8 +1023,13 @@ mod native_impl {
             with_elastodynamics_ffi_descs_impl(elasto, single_plan, ml_plan, |desc, ext, engine| {
                 let n_cells = engine.grid.cell_count();
                 let mut raw: *mut ffi::fullmag_fdm_cpu_hpc_backend = std::ptr::null_mut();
+                let map = crate::fdm::magnetic_quadrature::MagneticQuadrature::mapping(&engine.grid, ml_plan)?;
+                let quadrature = crate::fdm::magnetic_quadrature::MagneticQuadrature::new(
+                    &engine.grid, elasto.mag_subgrid_offset, single_plan, map.as_ref(),
+                )?;
+                let extended = quadrature.descriptor(*ext);
                 let rc = unsafe {
-                    ffi::fullmag_fdm_cpu_hpc_backend_create_ext_v1(desc, ext, &mut raw)
+                    ffi::fullmag_fdm_cpu_hpc_backend_create_ext_v1(desc, &extended.base, &mut raw)
                 };
                 if rc != ffi::FULLMAG_FDM_OK || raw.is_null() {
                     return Err(RunError {
@@ -1200,7 +1205,7 @@ mod native_impl {
             time_s: f64,
         ) -> Result<(Vec<[f64; 3]>, MechanicalEnergySummary), RunError> {
             let flat_m = flatten_vec3_slice(m_mech);
-            let mut h_flat = vec![0.0_f64; 3 * self.n_cells];
+            let mut h_flat = vec![0.0_f64; 3 * m_mech.len()];
             let mut e_el = 0.0_f64;
             let mut e_kin = 0.0_f64;
             let mut e_mel = 0.0_f64;
@@ -1226,10 +1231,7 @@ mod native_impl {
                     message: format!("fdm_cpu_native_hpc eval_h_mel_and_energies failed: rc={rc}"),
                 });
             }
-            let mut h_vec = Vec::with_capacity(self.n_cells);
-            for c in 0..self.n_cells {
-                h_vec.push([h_flat[3 * c], h_flat[3 * c + 1], h_flat[3 * c + 2]]);
-            }
+            let h_vec = h_flat.chunks_exact(3).map(|h| [h[0], h[1], h[2]]).collect();
             Ok((
                 h_vec,
                 MechanicalEnergySummary {
@@ -1402,51 +1404,27 @@ mod native_impl {
         h_mag
     }
 
-    fn map_ml_layers_to_mech(
+    fn gather_magnetic_samples(
         mapping: &MultilayerMagneticMapping,
-        n_mech_cells: usize,
-        layer_ms: &[&[[f64; 3]]],
+        layers: &[&[[f64; 3]]],
     ) -> Vec<[f64; 3]> {
-        let mut m_mech = vec![[0.0_f64; 3]; n_mech_cells];
-        for (c, overlaps) in mapping.table.cell_overlaps.iter().enumerate() {
-            if overlaps.is_empty() {
-                continue;
-            }
-            let mut sum = [0.0_f64; 3];
-            let mut vol_sum = 0.0_f64;
-            for ov in overlaps {
-                let m = layer_ms[ov.layer][ov.native_idx];
-                sum[0] += ov.overlap_vol * m[0];
-                sum[1] += ov.overlap_vol * m[1];
-                sum[2] += ov.overlap_vol * m[2];
-                vol_sum += ov.overlap_vol;
-            }
-            if vol_sum > 1.0e-30 {
-                let inv = 1.0 / vol_sum;
-                m_mech[c] = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
-            }
-        }
-        m_mech
+        mapping.table.cell_overlaps.iter().flatten()
+            .map(|ov| layers[ov.layer][ov.native_idx])
+            .collect()
     }
 
     fn pull_ml_h_mel_to_layers(
         mapping: &MultilayerMagneticMapping,
-        h_mel_mech: &[[f64; 3]],
+        fields: &[[f64; 3]],
     ) -> Vec<Vec<[f64; 3]>> {
-        let mut out: Vec<Vec<[f64; 3]>> = mapping
-            .layer_cells
-            .iter()
-            .map(|&[nx, ny, nz]| vec![[0.0_f64; 3]; nx * ny * nz])
+        let mut out: Vec<_> = mapping.layer_cells.iter()
+            .map(|&[nx, ny, nz]| vec![[0.0; 3]; nx * ny * nz])
             .collect();
-        for (c, overlaps) in mapping.table.cell_overlaps.iter().enumerate() {
-            let h = h_mel_mech[c];
-            for ov in overlaps {
-                let v_nat = mapping.table.layer_native_volumes[ov.layer];
-                let w = ov.overlap_vol / v_nat;
-                let dst = &mut out[ov.layer][ov.native_idx];
-                dst[0] += w * h[0];
-                dst[1] += w * h[1];
-                dst[2] += w * h[2];
+        for (ov, h) in mapping.table.cell_overlaps.iter().flatten().zip(fields) {
+            let weight = ov.overlap_vol / mapping.table.layer_native_volumes[ov.layer];
+            let dst = &mut out[ov.layer][ov.native_idx];
+            for j in 0..3 {
+                dst[j] += weight * h[j];
             }
         }
         out
@@ -3396,10 +3374,9 @@ mod native_impl {
         let mut step_count = 0u64;
         let mut last_dt = 0.0_f64;
 
-        let n_mech_cells = setup_engine.grid.cell_count();
         if elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
             let refs: Vec<&[[f64; 3]]> = layer_ms.iter().map(|v| v.as_slice()).collect();
-            let m_mech = map_ml_layers_to_mech(&mapping, n_mech_cells, &refs);
+            let m_mech = gather_magnetic_samples(&mapping, &refs);
             handle.solve_quasistatic(&m_mech, cur_time)?;
         }
 
@@ -3423,7 +3400,7 @@ mod native_impl {
             RunError,
         > {
             let refs: Vec<&[[f64; 3]]> = ms.iter().map(|v| v.as_slice()).collect();
-            let m_mech = map_ml_layers_to_mech(&mapping, n_mech_cells, &refs);
+            let m_mech = gather_magnetic_samples(&mapping, &refs);
             let (h_mel_mech, mech_sum) = hnd.eval_h_mel_and_energies(&m_mech, t_s)?;
             let h_mel_layers = pull_ml_h_mel_to_layers(&mapping, &h_mel_mech);
 
@@ -3646,8 +3623,8 @@ mod native_impl {
          -> Result<(), RunError> {
             let r0: Vec<&[[f64; 3]]> = ms0.iter().map(|v| v.as_slice()).collect();
             let r1: Vec<&[[f64; 3]]> = ms1.iter().map(|v| v.as_slice()).collect();
-            let mm0 = map_ml_layers_to_mech(&mapping, n_mech_cells, &r0);
-            let mm1 = map_ml_layers_to_mech(&mapping, n_mech_cells, &r1);
+            let mm0 = gather_magnetic_samples(&mapping, &r0);
+            let mm1 = gather_magnetic_samples(&mapping, &r1);
             if is_quasistatic {
                 hnd.solve_quasistatic(&mm1, t0 + dt_s)?;
             } else {
@@ -3756,7 +3733,7 @@ mod native_impl {
                     }
                     if is_quasistatic {
                         let r: Vec<&[[f64; 3]]> = m_next.iter().map(|v| v.as_slice()).collect();
-                        let mm = map_ml_layers_to_mech(&mapping, n_mech_cells, &r);
+                        let mm = gather_magnetic_samples(&mapping, &r);
                         handle.solve_quasistatic(&mm, t0 + h)?;
                     } else {
                         // Mandatory Cubic Hermite corrector replay to m_next matching multilayer_reference.rs!
@@ -3772,10 +3749,10 @@ mod native_impl {
                         let rd0: Vec<&[[f64; 3]]> = h_dm0.iter().map(|v| v.as_slice()).collect();
                         let r1: Vec<&[[f64; 3]]> = m_next.iter().map(|v| v.as_slice()).collect();
                         let rd1: Vec<&[[f64; 3]]> = h_dm1.iter().map(|v| v.as_slice()).collect();
-                        let mm0 = map_ml_layers_to_mech(&mapping, n_mech_cells, &r0);
-                        let md0 = map_ml_layers_to_mech(&mapping, n_mech_cells, &rd0);
-                        let mm1 = map_ml_layers_to_mech(&mapping, n_mech_cells, &r1);
-                        let md1 = map_ml_layers_to_mech(&mapping, n_mech_cells, &rd1);
+                        let mm0 = gather_magnetic_samples(&mapping, &r0);
+                        let md0 = gather_magnetic_samples(&mapping, &rd0);
+                        let mm1 = gather_magnetic_samples(&mapping, &r1);
+                        let md1 = gather_magnetic_samples(&mapping, &rd1);
                         let _ = handle.advance_hermite(
                             t0, h, &mm0, &md0, &mm1, &md1, 1.0e-18, 1.0e-6,
                         )?;
@@ -3837,7 +3814,7 @@ mod native_impl {
                     }
                     if is_quasistatic {
                         let r: Vec<&[[f64; 3]]> = m3.iter().map(|v| v.as_slice()).collect();
-                        let mm = map_ml_layers_to_mech(&mapping, n_mech_cells, &r);
+                        let mm = gather_magnetic_samples(&mapping, &r);
                         handle.solve_quasistatic(&mm, t0 + 0.5 * h)?;
                     }
                     let (he3, _, _, _, _, _, _, _, _, _) =
@@ -3902,7 +3879,7 @@ mod native_impl {
                     }
                     if is_quasistatic {
                         let r: Vec<&[[f64; 3]]> = m_next.iter().map(|v| v.as_slice()).collect();
-                        let mm = map_ml_layers_to_mech(&mapping, n_mech_cells, &r);
+                        let mm = gather_magnetic_samples(&mapping, &r);
                         handle.solve_quasistatic(&mm, t0 + h)?;
                     } else {
                         // Mandatory Cubic Hermite corrector replay to m_next matching multilayer_reference.rs!
@@ -3918,10 +3895,10 @@ mod native_impl {
                         let rd0: Vec<&[[f64; 3]]> = h_dm0.iter().map(|v| v.as_slice()).collect();
                         let r1: Vec<&[[f64; 3]]> = m_next.iter().map(|v| v.as_slice()).collect();
                         let rd1: Vec<&[[f64; 3]]> = h_dm1.iter().map(|v| v.as_slice()).collect();
-                        let mm0 = map_ml_layers_to_mech(&mapping, n_mech_cells, &r0);
-                        let md0 = map_ml_layers_to_mech(&mapping, n_mech_cells, &rd0);
-                        let mm1 = map_ml_layers_to_mech(&mapping, n_mech_cells, &r1);
-                        let md1 = map_ml_layers_to_mech(&mapping, n_mech_cells, &rd1);
+                        let mm0 = gather_magnetic_samples(&mapping, &r0);
+                        let md0 = gather_magnetic_samples(&mapping, &rd0);
+                        let mm1 = gather_magnetic_samples(&mapping, &r1);
+                        let md1 = gather_magnetic_samples(&mapping, &rd1);
                         let _ = handle.advance_hermite(
                             t0, h, &mm0, &md0, &mm1, &md1, 1.0e-18, 1.0e-6,
                         )?;
@@ -3944,7 +3921,7 @@ mod native_impl {
                         let refs: Vec<&[[f64; 3]]> = (0..layer_ms.len())
                             .map(|l| &flat[layer_offsets[l]..layer_offsets[l + 1]])
                             .collect();
-                        *out = map_ml_layers_to_mech(&mapping, n_mech_cells, &refs);
+                        *out = gather_magnetic_samples(&mapping, &refs);
                     };
                     let rhs_fn = |hnd: &mut NativeCpuHpcHandle,
                                   flat: &[[f64; 3]],

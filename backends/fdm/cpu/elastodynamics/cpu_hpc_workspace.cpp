@@ -1028,8 +1028,7 @@ void compute_cell_stresses_cpu(
         double p_src[6]{};
         if (!viscous_only && !linear_homogeneous_only) {
             if (m_mech != nullptr) {
-                const double ml[3] = {m_mech[3u * c + 0u], m_mech[3u * c + 1u], m_mech[3u * c + 2u]};
-                eval_symmetric_mel_stress_only_cpu(mat, ml, p_src);
+                magnetic_cell_stress(mat, ws.magnetic_quadrature(), c, m_mech, p_src);
             }
             if (cell_drive_stress != nullptr) {
                 for (int k = 0; k < 6; ++k) p_src[k] += cell_drive_stress[6u * c + k];
@@ -1042,14 +1041,13 @@ void compute_cell_stresses_cpu(
         if (out_cell_mel_rot != nullptr) {
             double sr_out[3] = {0.0, 0.0, 0.0};
             if (!viscous_only && mat.include_rotation && m_mech != nullptr && cell_omega != nullptr) {
-                const double ml[3] = {m_mech[3u * c + 0u], m_mech[3u * c + 1u], m_mech[3u * c + 2u]};
                 const double om[3] = {cell_omega[3u * c + 0u], cell_omega[3u * c + 1u], cell_omega[3u * c + 2u]};
-                double er = 0.0, sr[3]{}, dm[3]{};
-                eval_rotational_mel_cpu(mat, ml, om, er, sr, dm);
+                double sr[3]{};
+                magnetic_cell_rotation(mat, ws.magnetic_quadrature(), c, m_mech, om, sr);
                 if (linear_homogeneous_only) {
                     const double om0[3] = {0.0, 0.0, 0.0};
-                    double er0 = 0.0, sr0[3]{}, dm0[3]{};
-                    eval_rotational_mel_cpu(mat, ml, om0, er0, sr0, dm0);
+                    double sr0[3]{};
+                    magnetic_cell_rotation(mat, ws.magnetic_quadrature(), c, m_mech, om0, sr0);
                     for (int k = 0; k < 3; ++k) sr_out[k] = sr[k] - sr0[k];
                 } else {
                     for (int k = 0; k < 3; ++k) sr_out[k] = sr[k];
@@ -1335,8 +1333,7 @@ bool solve_boundary_ghost_closure_cpu(
                 const auto &mat = ws.materials[mid];
                 double p_src[6]{};
                 if (m_mech != nullptr) {
-                    const double ml[3] = {m_mech[3u * c + 0u], m_mech[3u * c + 1u], m_mech[3u * c + 2u]};
-                    eval_symmetric_mel_stress_only_cpu(mat, ml, p_src);
+                    magnetic_cell_stress(mat, ws.magnetic_quadrature(), c, m_mech, p_src);
                 }
                 if (cell_drv_ptr != nullptr) {
                     for (int j = 0; j < 6; ++j) p_src[j] += cell_drv_ptr[6u * c + j];
@@ -1984,6 +1981,12 @@ bool cpu_hpc_workspace_init(
     ws.inv_dz = 1.0 / ws.dz;
     ws.vc = ws.dx * ws.dy * ws.dz;
     ws.n_cells = static_cast<uint64_t>(ws.nx) * ws.ny * ws.nz;
+    ws.magnetic_sample_count = ws.n_cells;
+    if (const auto *q = mel::magnetic_extension(ext)) {
+        ws.magnetic_sample_count = q->sample_count;
+        ws.magnetic_offsets.assign(q->cell_offsets, q->cell_offsets + ws.n_cells + 1);
+        if (q->sample_count) ws.magnetic_samples.assign(q->samples, q->samples + q->sample_count);
+    }
 
     for (int a = 0; a < 3; ++a) {
         ws.origin[a] = (ext != nullptr) ? ext->mech_origin_m[a] : 0.0;
@@ -2924,7 +2927,8 @@ bool cpu_hpc_workspace_init(
     ws.cell_drive_stress.assign(6u * ws.n_cells, 0.0);
     ws.cell_sigma_norm.assign(3u * ws.n_cells, 0.0);
     ws.cell_sigma_voigt.assign(6u * ws.n_cells, 0.0);
-    ws.cell_h_mel_mech.assign(3u * ws.n_cells, 0.0);
+    ws.cell_h_mel_mech.assign(3u * ws.magnetic_sample_count, 0.0);
+    ws.scratch_mpi_magnetic_field.assign(3u * ws.magnetic_sample_count, 0.0);
     ws.cell_eden_el.assign(ws.n_cells, 0.0);
     ws.cell_eden_mel.assign(ws.n_cells, 0.0);
     ws.cell_eden_kin.assign(ws.n_cells, 0.0);
@@ -2936,9 +2940,9 @@ bool cpu_hpc_workspace_init(
         ws.edge_sigma_rot[f].assign(ws.n_edges[f], 0.0);
     }
     ws.dyn_ghost_traction.assign(2u * ws.n_ghost, 0.0);
-    ws.m_mech_work.assign(3u * ws.n_cells, 0.0);
-    ws.m_mech_stage_a.assign(3u * ws.n_cells, 0.0);
-    ws.m_mech_stage_b.assign(3u * ws.n_cells, 0.0);
+    ws.m_mech_work.assign(3u * ws.magnetic_sample_count, 0.0);
+    ws.m_mech_stage_a.assign(3u * ws.magnetic_sample_count, 0.0);
+    ws.m_mech_stage_b.assign(3u * ws.magnetic_sample_count, 0.0);
 
     /* Pre-allocate ALL hot-loop scratch buffers once (zero per-step aligned_alloc / madvise / std::vector!) */
     if (!ws.scratch_zero_x.allocate_uninitialized(ws.u.x.count) ||
@@ -4394,12 +4398,12 @@ bool cpu_hpc_advance_stage_subcycled(
     const double dt_sub = dt_stage / static_cast<double>(n_sub);
 
     auto lerp_m = [&](double alpha, std::vector<double> &out) {
-        if (out.size() != 3u * ws.n_cells) out.resize(3u * ws.n_cells);
+        if (out.size() != 3u * ws.magnetic_sample_count) out.resize(3u * ws.magnetic_sample_count);
         const double w0 = 1.0 - alpha;
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
         #pragma omp parallel for schedule(static)
 #endif
-        for (uint64_t c = 0; c < ws.n_cells; ++c) {
+        for (uint64_t c = 0; c < ws.magnetic_sample_count; ++c) {
             double x = w0 * m_start[3u * c + 0u] + alpha * m_end[3u * c + 0u];
             double y = w0 * m_start[3u * c + 1u] + alpha * m_end[3u * c + 1u];
             double z = w0 * m_start[3u * c + 2u] + alpha * m_end[3u * c + 2u];
@@ -4457,7 +4461,7 @@ bool cpu_hpc_advance_hermite_corrector_on_stages(
     cpu_hpc_gather_u_to_dof(ws, u_ref_dof);
 
     auto eval_hermite = [&](double theta, std::vector<double> &out) {
-        if (out.size() != 3u * ws.n_cells) out.resize(3u * ws.n_cells);
+        if (out.size() != 3u * ws.magnetic_sample_count) out.resize(3u * ws.magnetic_sample_count);
         const double t = std::min(std::max(theta, 0.0), 1.0);
         const double t2 = t * t, t3 = t2 * t;
         const double h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
@@ -4467,7 +4471,7 @@ bool cpu_hpc_advance_hermite_corrector_on_stages(
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
         #pragma omp parallel for schedule(static)
 #endif
-        for (uint64_t c = 0; c < ws.n_cells; ++c) {
+        for (uint64_t c = 0; c < ws.magnetic_sample_count; ++c) {
             double x = h00 * m0[3u * c + 0u] + h10 * h_dm0[3u * c + 0u] + h01 * m1[3u * c + 0u] + h11 * h_dm1[3u * c + 0u];
             double y = h00 * m0[3u * c + 1u] + h10 * h_dm0[3u * c + 1u] + h01 * m1[3u * c + 1u] + h11 * h_dm1[3u * c + 1u];
             double z = h00 * m0[3u * c + 2u] + h10 * h_dm0[3u * c + 2u] + h01 * m1[3u * c + 2u] + h11 * h_dm1[3u * c + 2u];
@@ -4638,9 +4642,9 @@ bool cpu_hpc_eval_h_mel_and_energies(
                 ws.cell_eps_voigt[6u * c + k] = 0.0;
                 ws.cell_sigma_voigt[6u * c + k] = 0.0;
             }
-            ws.cell_h_mel_mech[3u * c + 0u] = 0.0;
-            ws.cell_h_mel_mech[3u * c + 1u] = 0.0;
-            ws.cell_h_mel_mech[3u * c + 2u] = 0.0;
+            const auto q = ws.magnetic_quadrature();
+            for (uint64_t k = q.begin(c); k < q.end(c); ++k)
+                for (int j = 0; j < 3; ++j) ws.cell_h_mel_mech[3*k+j] = 0.0;
             ws.cell_mel_rot[3u * c + 0u] = 0.0;
             ws.cell_mel_rot[3u * c + 1u] = 0.0;
             ws.cell_mel_rot[3u * c + 2u] = 0.0;
@@ -4701,15 +4705,9 @@ bool cpu_hpc_eval_h_mel_and_energies(
         }
 
         double e_v[6] = {exx, eyy, ezz, 2.0 * eps_yz, 2.0 * eps_xz, 2.0 * eps_xy};
-        const double m_lab[3] = {
-            m_mech ? m_mech[3u * c + 0u] : 0.0,
-            m_mech ? m_mech[3u * c + 1u] : 0.0,
-            m_mech ? m_mech[3u * c + 2u] : 0.0,
-        };
-
         if (ws.plane_stress_2d) {
             double sig_mel_tmp[6]{};
-            eval_symmetric_mel_stress_only_cpu(mat, m_lab, sig_mel_tmp);
+            magnetic_cell_stress(mat, ws.magnetic_quadrature(), c, m_mech, sig_mel_tmp);
             const double e_in[3] = {e_v[0], e_v[1], e_v[5]};
             static constexpr int oo_idx[3] = {2, 3, 4};
             double rhs[3]{};
@@ -4729,40 +4727,11 @@ bool cpu_hpc_eval_h_mel_and_energies(
 
         for (int k = 0; k < 6; ++k) ws.cell_eps_voigt[6u * c + k] = e_v[k];
 
-        double e_mel_sym = 0.0, sig_mel[6]{}, de_dm[3]{};
-        eval_symmetric_mel_cpu(mat, m_lab, e_v, e_mel_sym, sig_mel, de_dm);
-
-        const double om_v[3] = {om_yz, om_xz, om_xy};
-        double e_rot = 0.0, sig_rot[3]{}, de_rot_dm[3]{};
-        eval_rotational_mel_cpu(mat, m_lab, om_v, e_rot, sig_rot, de_rot_dm);
-        ws.cell_mel_rot[3u * c + 0u] = sig_rot[0];
-        ws.cell_mel_rot[3u * c + 1u] = sig_rot[1];
-        ws.cell_mel_rot[3u * c + 2u] = sig_rot[2];
-
-        double de_ref_dm[3]{}, e_ref_offset = 0.0;
-        if (mat.anisotropy_reference_stress_free && std::fabs(mat.delta_kc1_ms) > 0.0) {
-            const double m1 = mat.crystal_rot[0][0]*m_lab[0] + mat.crystal_rot[1][0]*m_lab[1] + mat.crystal_rot[2][0]*m_lab[2];
-            const double m2 = mat.crystal_rot[0][1]*m_lab[0] + mat.crystal_rot[1][1]*m_lab[1] + mat.crystal_rot[2][1]*m_lab[2];
-            const double m3 = mat.crystal_rot[0][2]*m_lab[0] + mat.crystal_rot[1][2]*m_lab[1] + mat.crystal_rot[2][2]*m_lab[2];
-            const double a1 = m1*m1, a2 = m2*m2, a3 = m3*m3;
-            const double dkc1 = mat.delta_kc1_ms;
-            e_ref_offset = dkc1 * (a1*a2 + a2*a3 + a3*a1);
-            const double dc[3] = {2.0*dkc1*m1*(a2+a3), 2.0*dkc1*m2*(a1+a3), 2.0*dkc1*m3*(a1+a2)};
-            for (int i = 0; i < 3; ++i) {
-                de_ref_dm[i] = mat.crystal_rot[i][0]*dc[0] + mat.crystal_rot[i][1]*dc[1] + mat.crystal_rot[i][2]*dc[2];
-            }
-        }
-
-        if (mat.is_magnetic && mat.ms > 0.0) {
-            const double inv = -1.0 / (kMu0 * mat.ms);
-            ws.cell_h_mel_mech[3u * c + 0u] = inv * (de_dm[0] + de_rot_dm[0] + de_ref_dm[0]);
-            ws.cell_h_mel_mech[3u * c + 1u] = inv * (de_dm[1] + de_rot_dm[1] + de_ref_dm[1]);
-            ws.cell_h_mel_mech[3u * c + 2u] = inv * (de_dm[2] + de_rot_dm[2] + de_ref_dm[2]);
-        } else {
-            ws.cell_h_mel_mech[3u * c + 0u] = 0.0;
-            ws.cell_h_mel_mech[3u * c + 1u] = 0.0;
-            ws.cell_h_mel_mech[3u * c + 2u] = 0.0;
-        }
+        const double omega[3] = {om_yz, om_xz, om_xy};
+        const auto magnetic = evaluate_magnetic_cell(mat, ws.magnetic_quadrature(), c,
+            m_mech, e_v, omega, ws.cell_h_mel_mech.data());
+        const auto &sig_mel = magnetic.stress;
+        for (int j = 0; j < 3; ++j) ws.cell_mel_rot[3*c + j] = magnetic.rotation_stress[j];
 
         const double th = ws.theta_cell[c];
         for (int i = 0; i < 6; ++i) {
@@ -4817,7 +4786,7 @@ bool cpu_hpc_eval_h_mel_and_energies(
         const double eden_kin = 0.25 * mat.rho * (vxm*vxm + vxp*vxp + vym*vym + vyp*vyp + vzm*vzm + vzp*vzp);
 
         ws.cell_eden_el[c] = e_el_norm;
-        ws.cell_eden_mel[c] = e_mel_sym + e_rot + e_ref_offset;
+        ws.cell_eden_mel[c] = magnetic.energy;
         ws.cell_eden_kin[c] = eden_kin;
 
         const double ux_c = 0.5 * (uxm + uxp), uy_c = 0.5 * (uym + uyp), uz_c = ws.plane_stress_2d ? 0.0 : 0.5 * (uzm + uzp);
@@ -4844,13 +4813,13 @@ bool cpu_hpc_eval_h_mel_and_energies(
             ws.last_error = "cpu_hpc_eval_h_mel_and_energies: MPI global reduction failed";
             return false;
         }
-        /* Gather global H_mel from each rank's owned subdomain cells using pre-allocated scratch */
-        if (ws.scratch_mpi_cell_3.size() != 3u * nc) ws.scratch_mpi_cell_3.assign(3u * nc, 0.0);
-        if (!ws.mpi_halo->allgather_owned_cells_f64(ws, 3u, ws.cell_h_mel_mech.data(), ws.scratch_mpi_cell_3.data())) {
+        auto &scratch_h = ws.scratch_mpi_magnetic_field;
+        if (!ws.mpi_halo->allgather_owned_cells_f64(ws, 3u, ws.cell_h_mel_mech.data(),
+                scratch_h.data(), ws.magnetic_quadrature().offsets)) {
             ws.last_error = "cpu_hpc_eval_h_mel_and_energies: MPI allgather H_mel failed";
             return false;
         }
-        ws.cell_h_mel_mech.swap(ws.scratch_mpi_cell_3);
+        ws.cell_h_mel_mech.swap(scratch_h);
         /* Gather global cell_mel_rot when rotational coupling is active so edge_sigma_rot matches 1-rank identically! */
         if (ws.include_rotation) {
             if (ws.scratch_mpi_cell_3.size() != 3u * nc) ws.scratch_mpi_cell_3.assign(3u * nc, 0.0);
@@ -4902,10 +4871,10 @@ bool cpu_hpc_eval_h_mel_and_energies(
     }
 
     if (out_h_mel_soa != nullptr) {
-        for (uint64_t c = 0; c < nc; ++c) {
-            out_h_mel_soa[0u * nc + c] = ws.cell_h_mel_mech[3u * c + 0u];
-            out_h_mel_soa[1u * nc + c] = ws.cell_h_mel_mech[3u * c + 1u];
-            out_h_mel_soa[2u * nc + c] = ws.cell_h_mel_mech[3u * c + 2u];
+        for (uint64_t c = 0; c < ws.magnetic_sample_count; ++c) {
+            out_h_mel_soa[0u * ws.magnetic_sample_count + c] = ws.cell_h_mel_mech[3u * c + 0u];
+            out_h_mel_soa[1u * ws.magnetic_sample_count + c] = ws.cell_h_mel_mech[3u * c + 1u];
+            out_h_mel_soa[2u * ws.magnetic_sample_count + c] = ws.cell_h_mel_mech[3u * c + 2u];
         }
     }
     return true;
@@ -4984,9 +4953,12 @@ bool cpu_hpc_reconstruct_and_copy_field_f64(
         } else if (field_id == FULLMAG_FDM_MECH_FIELD_EDEN_KIN_EL) {
             dst[c] = ws.cell_eden_kin[c];
         } else if (field_id == FULLMAG_FDM_MECH_FIELD_H_MEL) {
-            dst[3u*c+0u] = ws.cell_h_mel_mech[3u*c+0u];
-            dst[3u*c+1u] = ws.cell_h_mel_mech[3u*c+1u];
-            dst[3u*c+2u] = ws.cell_h_mel_mech[3u*c+2u];
+            const auto q = ws.magnetic_quadrature();
+            for (int j = 0; j < 3; ++j) dst[3*c+j] = 0.0;
+            for (uint64_t k = q.begin(c); k < q.end(c); ++k) {
+                const double w = q.samples ? q.samples[k].cell_weight : 1.0;
+                for (int j = 0; j < 3; ++j) dst[3*c+j] += w * ws.cell_h_mel_mech[3*k+j];
+            }
         } else if (field_id == FULLMAG_FDM_MECH_FIELD_OMEGA_ROT) {
             if (mid == 0u) { dst[3u*c] = dst[3u*c+1u] = dst[3u*c+2u] = 0.0; continue; }
             auto e_yz = [&](uint32_t y_, uint32_t z_) -> uint64_t { return (static_cast<uint64_t>(z_) * ey_yz + y_) * nx + ix; };

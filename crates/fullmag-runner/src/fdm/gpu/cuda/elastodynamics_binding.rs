@@ -13,7 +13,7 @@ use fullmag_engine::fdm::cpu::elastodynamics::absorbers_and_drives::{
     CompiledAcousticDrive, CompiledTimeEnvelope,
 };
 use fullmag_engine::fdm::cpu::elastodynamics::staggered_grid::CellMagneticAnisotropy;
-use fullmag_engine::{FdmCpuElastodynamicsEngine, MultilayerMagneticMapping};
+use fullmag_engine::FdmCpuElastodynamicsEngine;
 use fullmag_fdm_sys as ffi;
 use fullmag_ir::{
     parse_mechanical_surface_spec, AnisotropyReferenceIR, FdmElastodynamicsPlanIR,
@@ -483,12 +483,12 @@ pub(crate) fn bind_elastodynamics_to_handle(
     let mut pull_weights_vecs = Vec::<Vec<f64>>::new();
     let mut pull_layer_cell_counts = Vec::<u64>::new();
 
-    if let Some(mp) = ml_plan {
-        let ml_map = MultilayerMagneticMapping::from_multilayer_plan(mp, &engine.grid)
-            .map_err(|e| RunError {
-                message: format!("FDM GPU multilayer overlap table build failed: {e}"),
-            })?;
-        let n_layers = mp.layers.len();
+    let ml_map = crate::fdm::magnetic_quadrature::MagneticQuadrature::mapping(&engine.grid, ml_plan)?;
+    let quadrature = crate::fdm::magnetic_quadrature::MagneticQuadrature::new(
+        &engine.grid, elasto.mag_subgrid_offset, single_plan, ml_map.as_ref(),
+    )?;
+    if let Some(ml_map) = &ml_map {
+        let n_layers = ml_map.layer_cells.len();
         let vc = engine.grid.vc;
 
         // Push CSR (mech_cell -> (layer, mag_cell, overlap_vol / V_mech))
@@ -1030,7 +1030,8 @@ pub(crate) fn bind_elastodynamics_to_handle(
         },
     };
 
-    let rc = unsafe { ffi::fullmag_fdm_context_bind_elastodynamics_ext_v1(handle, &desc, &ext) };
+    let extended = quadrature.descriptor(ext);
+    let rc = unsafe { ffi::fullmag_fdm_context_bind_elastodynamics_ext_v1(handle, &desc, &extended.base) };
     if rc != ffi::FULLMAG_FDM_OK {
         let msg = unsafe {
             let err = ffi::fullmag_fdm_backend_last_error(handle);

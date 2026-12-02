@@ -3272,6 +3272,29 @@ pub struct fullmag_fdm_elastodynamics_ext_desc_v1 {
     pub drive_cell_entries: *const fullmag_fdm_drive_cell_entry_v1,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_magnetic_sample_v1 {
+    pub cell_weight: f64,
+    pub ms: f64,
+    pub ku1: f64,
+    pub u_axis: [f64; 3],
+    pub kc1: f64,
+    pub c1: [f64; 3],
+    pub c2: [f64; 3],
+    pub c3: [f64; 3],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_elastodynamics_magnetic_ext_v2 {
+    pub base: fullmag_fdm_elastodynamics_ext_desc_v1,
+    pub sample_count: u64,
+    pub cell_offsets: *const u32,
+    pub samples: *const fullmag_fdm_magnetic_sample_v1,
+}
+
+
 extern "C" {
     pub fn fullmag_fdm_context_bind_elastodynamics_ext_v1(
         handle: *mut fullmag_fdm_backend,

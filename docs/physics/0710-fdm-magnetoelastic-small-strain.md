@@ -327,6 +327,20 @@ with per-cell stabilizer $\theta_c$, Kelvin–Mandel CFL bounds (`cfl_safety`, `
 
 ---
 
+For a mechanical cell $c$ of volume $V_c$ and native magnetic cells $i$ with
+intersection volumes $V_{ci}$, let $e_{ci}=e_{\rm sym}(m_i,\epsilon_c)+
+e_{\rm rot}(m_i,\omega_c)$ in J/m³. The discrete coupling energy is
+$E=\sum_{c,i}V_{ci}e_{ci}$. The stress in Pa uses
+$\sum_i (V_{ci}/V_c)\partial e_{ci}/\partial\epsilon_c$. The field on
+native cell $i$ in A/m uses
+$H_i=-\sum_c V_{ci}\partial e_{ci}/\partial m_i /(\mu_0 M_{s,i} V_i)$.
+Evaluate the constitutive law with each individual spin, the elastic material of
+$c$, and the magnetic anisotropy of $i$. Empty intersections contribute zero.
+The native CPU and CUDA kernels evaluate the same second-order Melcher polynomial.
+The partial-fill test uses two antiparallel spins occupying one quarter of a
+mechanical cell each and differentiates the energy with respect to the six
+native spin components.
+
 (fdm-mel-implementation-mapping)=
 ## 9. Implementation mapping
 

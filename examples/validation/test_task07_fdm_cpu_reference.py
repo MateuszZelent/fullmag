@@ -1039,7 +1039,37 @@ def test_group_3_melcher_verlet_dp45_pml_drives_fdt() -> None:
     print("  Group 3 PASSED.")
 
 
+def test_free_bilayer_rejects_net_quasistatic_traction() -> None:
+    fm.reset()
+    study = fm.study("free_bilayer_net_traction")
+    study.engine("fdm")
+    study.device("cpu", precision="double")
+    study.cell(10e-9, 10e-9, 10e-9)
+    for name, z in (("bottom", -10e-9), ("top", 10e-9)):
+        body = study.geometry(
+            fm.Box(20e-9, 20e-9, 20e-9).translate((0, 0, z)), name=name, object_id=name
+        )
+        body.Ms = 140e3
+        body.Aex = 3.7e-12
+        body.alpha = 0.1
+        body.m = fm.texture.uniform(1, 0, 0)
+        body.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5000)
+        body.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=1e5, B2=1e5, include_rotation=False, anisotropy_reference="clamped"
+        )
+        if name == "top":
+            body.mechanical_bc.prescribed_traction(faces=("z+",), t=(0, 0, 1e6))
+    study.exchange()
+    study.disable_demag()
+    study.stages.add_relax(algorithm="llg_overdamped", dt=1e-13, mechanics="quasistatic")
+    ir = study.to_ir(stage_index=0, include_geometry_assets=False)
+    rc, _, _, diagnostic = run_problem_direct(ir, until=1e-13)
+    # 1 MPa on the 20 nm square free surface supplies 4e-10 N along z.
+    assert rc != 0 and "quasistatic_unbalanced_external_load_on_free_component" in diagnostic, diagnostic
+
+
 def main() -> int:
+    test_free_bilayer_rejects_net_quasistatic_traction()
     test_group_1_free_cube_rbm_hydrostatic_impulse_multilayer()
     test_group_2_theta_c_imex_z_bdf2_plane_stress_hht()
     test_group_3_melcher_verlet_dp45_pml_drives_fdt()

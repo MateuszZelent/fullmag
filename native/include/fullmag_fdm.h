@@ -3163,6 +3163,29 @@ typedef struct fullmag_fdm_elastodynamics_ext_desc_v1 {
     const fullmag_fdm_drive_cell_entry_v1 *drive_cell_entries;
 } fullmag_fdm_elastodynamics_ext_desc_v1;
 
+/* Each entry describes one magnetic native cell intersecting a mechanical cell.
+ * cell_weight = intersection volume / mechanical volume. AoS spin/field arrays
+ * on a CPU handle created with this extension have sample_count triples in CSR order.
+ * Layer field assembly uses the separate transpose weights intersection/native volume. */
+typedef struct fullmag_fdm_magnetic_sample_v1 {
+    double cell_weight;
+    double ms;
+    double ku1;
+    double u_axis[3];
+    double kc1;
+    double c1[3];
+    double c2[3];
+    double c3[3];
+} fullmag_fdm_magnetic_sample_v1;
+
+typedef struct fullmag_fdm_elastodynamics_magnetic_ext_v2 {
+    fullmag_fdm_elastodynamics_ext_desc_v1 base;
+    uint64_t sample_count;
+    const uint32_t *cell_offsets; /* n_mechanical_cells + 1 */
+    const fullmag_fdm_magnetic_sample_v1 *samples; /* sample_count */
+} fullmag_fdm_elastodynamics_magnetic_ext_v2;
+
+
 int fullmag_fdm_context_bind_elastodynamics_ext_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_elastodynamics_desc_v1 *desc,
