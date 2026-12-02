@@ -46,6 +46,7 @@
         "source-fem-cpu-policy",
         "source-fem-cpu-operators",
         "source-fem-tet-snapshot-moments",
+        "source-fem-relax-field-cadence",
         "source-fem-cpu-absorbers-fdt",
         "source-fem-ade-layer-quadrature",
         "source-fem-cpu-quasistatic",
@@ -154,6 +155,12 @@
       "path": "backends/fem/cpu/mfem/mechanics/elastic_operators.cpp",
       "symbol": "compute_prism6_mitc6_eas1_element_stiffness",
       "responsibility": "MITC6/ANS + EAS-1 anti-locking Prism6 stiffness (rank 12, torsion 1/36), Tet10/Hex8 B-bar (P2/P0), split 12-pt magnetoelastic RHS quadrature, and exact discrete variational adjoint H_mel."
+    },
+    {
+      "id": "source-fem-relax-field-cadence",
+      "path": "crates/fullmag-runner/src/fem/relax/snapshots.rs",
+      "symbol": "field_sample_targets",
+      "responsibility": "Assigns each requested field on an accepted FEM relaxation state to its active output schedules."
     },
     {
       "id": "source-fem-tet-snapshot-moments",

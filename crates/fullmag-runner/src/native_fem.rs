@@ -8913,21 +8913,81 @@ mod task5_energy_density_tests {
     }
 }
 
+#[cfg(any(test, feature = "fem-native"))]
+fn checked_fem_snapshot_value_count(
+    data: *const std::ffi::c_void,
+    nodes: u64,
+    components: u32,
+    scalar_bytes: u32,
+    len_bytes: u64,
+) -> Result<usize, &'static str> {
+    if !matches!(components, 1 | 3) || scalar_bytes != std::mem::size_of::<f64>() as u32 {
+        return Err("unsupported FP64 layout");
+    }
+    let expected = nodes
+        .checked_mul(u64::from(components))
+        .and_then(|count| count.checked_mul(u64::from(scalar_bytes)));
+    if expected != Some(len_bytes) || isize::try_from(len_bytes).is_err() {
+        return Err("invalid FP64 byte count");
+    }
+    let bytes = len_bytes as usize; // bounded by isize::MAX above
+    if bytes != 0
+        && (data.is_null()
+            || !data.cast::<f64>().is_aligned()
+            || data.addr().checked_add(bytes).is_none())
+    {
+        return Err("invalid FP64 buffer address");
+    }
+    Ok(bytes / std::mem::size_of::<f64>())
+}
+
+#[cfg(test)]
+mod fem_snapshot_buffer_tests {
+    use super::checked_fem_snapshot_value_count as check;
+    use std::{ffi::c_void, mem::align_of, ptr};
+
+    #[test]
+    fn fp64_snapshot_slices_require_matching_lengths_and_an_addressable_buffer() {
+        let values = [0.0_f64; 6];
+        let p = values.as_ptr().cast::<c_void>();
+        assert_eq!(check(p, 2, 3, 8, 48), Ok(6));
+        assert_eq!(check(p, 6, 1, 8, 48), Ok(6));
+        assert_eq!(check(ptr::null(), 0, 3, 8, 0), Ok(0));
+        assert!(check(ptr::null(), 1, 1, 8, 8).is_err());
+        assert!(check(p.cast::<u8>().wrapping_add(1).cast(), 1, 1, 8, 8).is_err());
+        let high = ptr::without_provenance(usize::MAX & !(align_of::<f64>() - 1));
+        assert!(check(high, 1, 1, 8, 8).is_err());
+        assert!(check(p, 2, 3, 8, 40).is_err());
+        assert!(check(p, 2, 2, 8, 32).is_err());
+        assert!(check(p, 2, 1, 4, 8).is_err());
+        assert!(check(p, u64::MAX, 3, 8, u64::MAX).is_err());
+        assert!(check(p, u64::MAX / 8 + 1, 1, 8, 0).is_err());
+        let largest = isize::MAX as u64 / 8;
+        let aligned = ptr::without_provenance(align_of::<f64>());
+        assert_eq!(
+            check(aligned, largest, 1, 8, largest * 8),
+            Ok(largest as usize)
+        );
+        let too_many = largest + 1;
+        assert!(check(p, too_many, 1, 8, too_many * 8).is_err());
+    }
+}
+
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 impl NativeFemFieldSnapshot {
     fn wait_payload(
         &mut self,
-    ) -> Result<(*const std::ffi::c_void, u64, NativeFemFieldSnapshotInfo), RunError> {
+    ) -> Result<(*const f64, usize, NativeFemFieldSnapshotInfo), RunError> {
         let mut data: *const std::ffi::c_void = ptr::null();
         let mut len_bytes = 0u64;
-        let mut desc = ffi::fullmag_fem_snapshot_desc {
-            node_count: 0,
-            component_count: 0,
-            scalar_bytes: 0,
-            scalar_type: ffi::fullmag_fem_snapshot_scalar_type::FULLMAG_FEM_SNAPSHOT_SCALAR_F64,
-        };
+        let mut desc = std::mem::MaybeUninit::<ffi::fullmag_fem_snapshot_desc>::zeroed();
         let rc = unsafe {
-            ffi::fullmag_fem_field_snapshot_wait(self.handle, &mut data, &mut len_bytes, &mut desc)
+            ffi::fullmag_fem_field_snapshot_wait(
+                self.handle,
+                &mut data,
+                &mut len_bytes,
+                desc.as_mut_ptr(),
+            )
         };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(RunError {
@@ -8937,31 +8997,54 @@ impl NativeFemFieldSnapshot {
                 ),
             });
         }
-        if !matches!(desc.component_count, 1 | 3)
-            || desc.scalar_bytes as usize != std::mem::size_of::<f64>()
-        {
-            return Err(RunError {
-                message: format!(
-                    "native FEM field snapshot '{}' returned unsupported layout",
-                    self.name
-                ),
-            });
-        }
-        let info = NativeFemFieldSnapshotInfo {
-            node_count: desc.node_count as usize,
-            component_count: desc.component_count as usize,
-            scalar_bytes: desc.scalar_bytes as usize,
+        // Check the raw C enum tag before creating a Rust enum value from foreign output.
+        const _: () = assert!(
+            std::mem::size_of::<ffi::fullmag_fem_snapshot_scalar_type>()
+                == std::mem::size_of::<u32>()
+        );
+        let tag = unsafe {
+            std::ptr::addr_of!((*desc.as_ptr()).scalar_type)
+                .cast::<u32>()
+                .read_unaligned()
         };
-        let expected_len = info.node_count.saturating_mul(info.component_count);
-        if len_bytes as usize != expected_len.saturating_mul(info.scalar_bytes) {
+        if tag != ffi::fullmag_fem_snapshot_scalar_type::FULLMAG_FEM_SNAPSHOT_SCALAR_F64 as u32 {
             return Err(RunError {
                 message: format!(
-                    "native FEM field snapshot '{}' returned mismatched payload length",
+                    "native FEM field snapshot '{}' has scalar type {tag}, expected FP64",
                     self.name
                 ),
             });
         }
-        Ok((data, len_bytes, info))
+        // All integer fields were initialized and the scalar tag has its sole valid discriminant.
+        let desc = unsafe { desc.assume_init() };
+        let count = checked_fem_snapshot_value_count(
+            data,
+            desc.node_count,
+            desc.component_count,
+            desc.scalar_bytes,
+            len_bytes,
+        )
+        .map_err(|why| RunError {
+            message: format!("native FEM field snapshot '{}': {why}", self.name),
+        })?;
+        let components = desc.component_count as usize;
+        let info = NativeFemFieldSnapshotInfo {
+            node_count: count / components,
+            component_count: components,
+            scalar_bytes: std::mem::size_of::<f64>(),
+        };
+        Ok((data.cast(), count, info))
+    }
+
+    /// Borrow the completed host payload while the snapshot handle owns it.
+    pub(crate) fn flat_values(&mut self) -> Result<(&[f64], NativeFemFieldSnapshotInfo), RunError> {
+        let (data, count, info) = self.wait_payload()?;
+        if count == 0 {
+            return Ok((&[], info));
+        }
+        // The ABI owns one initialized buffer until handle destruction. wait_payload checked
+        // its address, alignment, byte extent and component count; the borrow retains the handle.
+        Ok((unsafe { std::slice::from_raw_parts(data, count) }, info))
     }
 
     pub(crate) fn info(&mut self) -> Result<NativeFemFieldSnapshotInfo, RunError> {
@@ -8973,57 +9056,20 @@ impl NativeFemFieldSnapshot {
         &mut self,
         writer: &mut impl Write,
     ) -> Result<NativeFemFieldSnapshotInfo, RunError> {
-        let (data, len_bytes, info) = self.wait_payload()?;
-        let scalar_count = info.node_count.saturating_mul(info.component_count);
-        if !matches!(info.component_count, 1 | 3) || info.scalar_bytes != std::mem::size_of::<f64>()
-        {
-            return Err(RunError {
-                message: format!(
-                    "native FEM field snapshot '{}' returned unsupported payload layout",
-                    self.name
-                ),
-            });
-        }
-        if len_bytes as usize != scalar_count.saturating_mul(std::mem::size_of::<f64>()) {
-            return Err(RunError {
-                message: format!(
-                    "native FEM field snapshot '{}' returned mismatched payload length",
-                    self.name
-                ),
-            });
-        }
-        let values = unsafe { std::slice::from_raw_parts(data.cast::<f64>(), scalar_count) };
-        if info.component_count == 3 {
-            // Native FEM vector snapshots are AoS triples, while the shared
-            // Zarr field series is declared as [sample, component, cell].
-            // Transpose at the writer boundary so the bytes match metadata.
-            write_fem_aos_f64_as_component_major(values, info.node_count, writer).map_err(
-                |error| RunError {
-                    message: format!(
-                        "failed to write native FEM field snapshot payload for '{}': {}",
-                        self.name, error
-                    ),
-                },
-            )?;
+        let (values, info) = self.flat_values()?;
+        let written = if info.component_count == 3 {
+            write_fem_aos_f64_as_component_major(values, info.node_count, writer)
         } else {
-            for value in values {
-                writer
-                    .write_all(&value.to_le_bytes())
-                    .map_err(|error| RunError {
-                        message: format!(
-                            "failed to write native FEM scalar snapshot payload for '{}': {}",
-                            self.name, error
-                        ),
-                    })?;
-            }
-        }
+            values.iter().try_for_each(|value| writer.write_all(&value.to_le_bytes()))
+        };
+        written.map_err(|error| RunError {
+            message: format!("failed to write native FEM field snapshot payload for '{}': {}", self.name, error),
+        })?;
         Ok(info)
     }
 
     pub fn into_vector_field(mut self) -> Result<Vec<[f64; 3]>, RunError> {
-        let (data, _, info) = self.wait_payload()?;
-        let expected_len = info.node_count.saturating_mul(info.component_count);
-        let values = unsafe { std::slice::from_raw_parts(data.cast::<f64>(), expected_len) };
+        let (values, info) = self.flat_values()?;
         match info.component_count {
             3 => Ok(values.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()),
             1 => Ok(values.iter().map(|value| [*value, 0.0, 0.0]).collect()),
@@ -9043,10 +9089,8 @@ fn write_fem_aos_f64_as_component_major(
     node_count: usize,
     writer: &mut impl Write,
 ) -> std::io::Result<()> {
-    for component in 0..3usize {
-        for node in 0..node_count {
-            writer.write_all(&values[node * 3usize + component].to_le_bytes())?;
-        }
+    for value in crate::types::FieldSnapshot::component_major_values(&values[..node_count * 3], 3) {
+        writer.write_all(&value.to_le_bytes())?;
     }
     Ok(())
 }

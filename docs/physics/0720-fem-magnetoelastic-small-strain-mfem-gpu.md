@@ -429,6 +429,12 @@ flags (`ncon = 3`).
 (fem-mel-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
+During overdamped LLG relaxation, `SaveField` samples a field at its requested
+physical times in seconds. A stage field autosave with `every_steps=k` samples
+at accepted steps divisible by $k$ (including step zero of a fresh run) and at termination. For
+example, an autosave interval of two steps ending at step five records
+$0,2,4,5$. Both streams use the same compact mechanical node map for displacement.
+
 - **Requested intent and resolved execution:** Explicit `mechanical_solver = "direct"` fails closed
   when `cuDSS` VRAM preflight exceeds $B = \min(M_{\text{free}} - \max(512\,\text{MiB}, M_{\text{total}}/20), B_{\text{cap}})$,
   whereas `mechanical_solver = "auto"` resolves either `cudss_direct` or `ceed_hypre_pcg_amg` and
@@ -558,6 +564,7 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
 | `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp` | `compute_magnetoelastic_field` | Mode 1 FEM CPU prescribed-strain evaluator with Voigt engineering-shear conversion. | `implemented` |
 | `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu` | `fullmag_cuda_magnetoelastic_field_energy_blocks` | Mode 1 FEM GPU prescribed-strain CUDA kernel launcher. | `implemented` |
 | `backends/fem/core/fem_mesh.cpp` | `validate_supported_physics_topology` | Distinguishes elastic material markers from magnetic body ownership when the magnetic subdomain is empty. | `implemented` |
+| `crates/fullmag-runner/src/fem/relax/snapshots.rs` | `field_sample_targets` | Selects each relaxation field for the time-based output, the accepted-step autosave, or both. | `implemented` |
 | `backends/fem/core/fem_mechanical_mesh.cpp` | `build_from_parent` | Vacuum-free `mfem::SubMesh` extraction (zero `Pyramid5`), `FaceKey` boundary reconstruction, non-conforming touching-interface rejection, and multi-component RBM / 3-2-1 isostatic pin builder. | `implemented` |
 | `backends/fem/core/fem_elastic_material_bond.cpp` | `compute_bond_m_sigma` | Lab-frame Bond $M_\sigma(\mathbf{R})$ congruence rotation, traceless v2 magnetoelastic stress/energy, and Melcher $\mathcal{O}(\omega^2)$ rotational stress & stiffness $\mathbf{K}_{\text{rot}}(\mathbf{m})$. | `implemented` |
 | `backends/fem/core/fem_mechanical_solver_policy.cpp` | `resolve_fem_mechanical_cpu_solver_policy` | FEM CPU linear solver selection policy (`oneMKL PARDISO` In-Core/OOC, distributed `MUMPS` BLR, `HyprePCG + HypreBoomerAMG`, explicit lumped mass, dense direct fallback) with fail-closed `TangentPlaneImex` & GPU-on-CPU guards. | `implemented` |

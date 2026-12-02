@@ -5315,6 +5315,11 @@ pub(crate) struct FieldSnapshot {
 }
 
 impl FieldSnapshot {
+    pub(crate) fn component_major_values(values: &[f64], components: usize) -> impl Iterator<Item = f64> + '_ {
+        let values = &values[..values.len() / components * components];
+        (0..components).flat_map(move |axis| values.iter().skip(axis).step_by(components).copied())
+    }
+
     pub(crate) fn flatten_vec3(values: Vec<[f64; 3]>) -> Vec<f64> {
         values.into_iter().flatten().collect()
     }

@@ -11469,14 +11469,26 @@ mod tests {
             "/src/fem/relax/finalize.rs"
         ))
         .expect("read fem/relax/finalize.rs");
-        assert!(
-            finalize.contains("if artifacts.is_streaming()"),
-            "native FEM finalization must branch streaming field snapshots away from in-memory materialization"
-        );
-        assert!(
-            finalize.contains(".record_native_fem_field_snapshot(snapshot)?"),
-            "streaming native FEM field snapshots must enqueue pending snapshot handles to the writer"
-        );
+        let samples = include_str!("fem/relax/snapshots.rs");
+        for (producer, handoff) in [
+            (finalize.as_str(), "record_native_fem_field_sample(snapshot, targets)"),
+            (samples, "record_native_fem_field_sample(native, targets)"),
+        ] {
+            let streaming = producer.split_once("if artifacts.is_streaming()")
+                .expect("streaming must branch before in-memory materialization").1;
+            let pending = streaming.split_once(handoff)
+                .expect("terminal and scheduled FEM fields must hand their native handle and destinations to the recorder").0;
+            assert!(pending.contains("backend.begin_field_snapshot("));
+            assert!(!pending.contains(".flat_values(") && !pending.contains(".into_vector_field("));
+        }
+        let pipeline = include_str!("artifact_pipeline.rs");
+        let enqueue = pipeline.split_once("pub(crate) fn record_native_fem_field_sample(").unwrap().1
+            .split_once("pub(crate) fn finish(self)").unwrap().0;
+        assert!(enqueue.contains("pipeline.push(ArtifactJob::NativeFemFieldSnapshot"));
+        assert!(!enqueue.contains(".flat_values(") && !enqueue.contains(".write_payload("));
+        let writer = pipeline.split_once("fn writer_loop(").unwrap().1;
+        assert!(writer.contains("writer.append_fem_snapshot(&mut snapshot)"));
+        assert!(writer.contains("runtime.append_native_fem_field(&mut snapshot)"));
         assert!(
             finalize
                 .contains("copy_native_fem_field_snapshot(backend, &schedule.name, node_count)?"),

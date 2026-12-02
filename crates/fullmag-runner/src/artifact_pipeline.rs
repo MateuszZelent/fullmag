@@ -299,6 +299,26 @@ fn adaptive_attempt_reason_name(reason: AdaptiveAttemptReason) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldSampleTargets {
+    RegularAndStage,
+    RegularOnly,
+    StageOnly,
+}
+
+impl FieldSampleTargets {
+    fn includes_regular(self) -> bool { self != Self::StageOnly }
+    fn includes_stage(self) -> bool { self != Self::RegularOnly }
+}
+
+fn stage_component_major_values(values: &[f64], components: usize) -> std::borrow::Cow<'_, [f64]> {
+    if components == 1 || values.len() <= components {
+        std::borrow::Cow::Borrowed(values)
+    } else {
+        std::borrow::Cow::Owned(FieldSnapshot::component_major_values(values, components).collect())
+    }
+}
+
 enum ArtifactJob {
     FieldScheduleStart { origin_s: f64, clock: FieldScheduleClock },
     TerminalHistory(serde_json::Value),
@@ -309,6 +329,7 @@ enum ArtifactJob {
     )]
     StageAutosaveScalarRow(StepStats),
     FieldSnapshot {
+        targets: FieldSampleTargets,
         schedule_time_s: f64,
         snapshot: FieldSnapshot,
         provenance: ExecutionProvenance,
@@ -325,9 +346,12 @@ enum ArtifactJob {
     },
     #[cfg(feature = "fem-native")]
     NativeFemFieldSnapshot {
+        targets: FieldSampleTargets,
         snapshot: NativeFemFieldSnapshot,
         provenance: ExecutionProvenance,
     },
+    #[cfg(feature = "fem-native")]
+    StageAutosaveLastFemField { name: String, step: u64, time: f64, solver_dt: f64 },
     UpdateProvenance {
         provenance: ExecutionProvenance,
         acknowledgement: mpsc::Sender<Result<(), String>>,
@@ -368,7 +392,7 @@ impl ArtifactJob {
             #[cfg(feature = "cuda")]
             ArtifactJob::NativeFieldSnapshotBarrier { .. } => 0,
             #[cfg(feature = "fem-native")]
-            ArtifactJob::NativeFemFieldSnapshot { .. } => 0,
+            ArtifactJob::NativeFemFieldSnapshot { .. } | ArtifactJob::StageAutosaveLastFemField { .. } => 0,
             #[cfg(any(feature = "cuda", test))]
             ArtifactJob::FailedRunProvenance { .. } => 0,
             ArtifactJob::TerminalCpuAdaptiveAttempts { batch, .. } => batch
@@ -403,6 +427,11 @@ pub(crate) struct ArtifactPipelineSender {
 }
 
 impl ArtifactPipelineSender {
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn has_accepted_step_fields(&self) -> bool {
+        !self.accepted_step_fields.is_empty()
+    }
+
     #[cfg_attr(
         not(any(feature = "cuda", feature = "fem-native", test)),
         expect(dead_code, reason = "CUDA and native FEM consumers inspect accepted-step autosave schedules")
@@ -1243,6 +1272,25 @@ impl StageAutosaveRuntime {
         )
     }
 
+    fn append_host_field(
+        &mut self, snapshot: &FieldSnapshot, schedule_time_s: f64, field_storage: FieldArtifactStorage,
+    ) -> Result<(), String> {
+        if !self.fields.contains_key(&snapshot.name) { return Ok(()); }
+        if field_storage == FieldArtifactStorage::Json {
+            return self.append_field(snapshot, schedule_time_s);
+        }
+        let values = stage_component_major_values(&snapshot.values, usize::from(snapshot.component_count));
+        self.append_field_values(&snapshot.name, snapshot.step, snapshot.time, snapshot.solver_dt, schedule_time_s, &values)
+    }
+
+    #[cfg(feature = "fem-native")]
+    fn append_native_fem_field(&mut self, snapshot: &mut NativeFemFieldSnapshot) -> Result<(), String> {
+        if !self.fields.contains_key(&snapshot.name) { return Ok(()); }
+        let (name, step, time, dt) = (snapshot.name.clone(), snapshot.step, snapshot.time, snapshot.solver_dt);
+        let (values, info) = snapshot.flat_values().map_err(|error| error.message)?;
+        self.append_field_values(&name, step, time, dt, time, &stage_component_major_values(values, info.component_count))
+    }
+
     fn flush_due(&mut self, now: Instant) -> Result<(), String> {
         self.writer.flush_due(now)
     }
@@ -1429,6 +1477,11 @@ impl ArtifactRecorder {
             #[cfg(feature = "fem-gpu")]
             accepted_step_table_every,
         }
+    }
+
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn separates_fem_llg_field_schedules(&self, plan: &fullmag_ir::FemPlanIR) -> bool {
+        !self.accepted_step_fields.is_empty() && crate::fem::relax::llg_overdamped::uses_pure_damping(plan)
     }
 
     #[cfg(any(feature = "cuda", feature = "fem-native"))]
@@ -1685,6 +1738,28 @@ impl ArtifactRecorder {
         schedule_time_s: f64,
         snapshot: FieldSnapshot,
     ) -> Result<ArtifactEnqueueMetrics, RunError> {
+        self.record_field_sample_at(
+            schedule_time_s,
+            snapshot,
+            FieldSampleTargets::RegularAndStage,
+        )
+    }
+
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn record_field_sample(
+        &mut self,
+        snapshot: FieldSnapshot,
+        targets: FieldSampleTargets,
+    ) -> Result<ArtifactEnqueueMetrics, RunError> {
+        self.record_field_sample_at(snapshot.time, snapshot, targets)
+    }
+
+    fn record_field_sample_at(
+        &mut self,
+        schedule_time_s: f64,
+        snapshot: FieldSnapshot,
+        targets: FieldSampleTargets,
+    ) -> Result<ArtifactEnqueueMetrics, RunError> {
         #[cfg(feature = "fem-native")]
         let stamp = self.last_field_samples
             .get_mut(snapshot.name.as_str())
@@ -1692,18 +1767,23 @@ impl ArtifactRecorder {
         let mut metrics = ArtifactEnqueueMetrics::default();
         if let Some(pipeline) = self.pipeline.as_ref() {
             metrics = pipeline.push(ArtifactJob::FieldSnapshot {
+                targets,
                 schedule_time_s,
                 snapshot,
                 provenance: self.provenance.clone(),
             })?;
-        } else {
+        } else if targets.includes_regular() {
             self.field_snapshots.push(snapshot);
+        } else {
+            return Err(RunError { message: "field autosave requires the streaming artifact pipeline".into() });
         }
-        #[cfg(feature = "fem-native")]
-        if let Some((slot, point)) = stamp {
-            *slot = Some(point);
+        if targets.includes_regular() {
+            #[cfg(feature = "fem-native")]
+            if let Some((slot, point)) = stamp {
+                *slot = Some(point);
+            }
+            self.field_snapshot_count += 1;
         }
-        self.field_snapshot_count += 1;
         Ok(metrics)
     }
 
@@ -1738,9 +1818,29 @@ impl ArtifactRecorder {
     }
 
     #[cfg(feature = "fem-native")]
+    pub(crate) fn autosave_last_regular_fem_field(&self, name: &str, stats: &StepStats) -> Result<(), RunError> {
+        let pipeline = self.pipeline.as_ref().ok_or_else(|| RunError {
+            message: "field autosave requires the streaming artifact pipeline".into(),
+        })?;
+        pipeline.push(ArtifactJob::StageAutosaveLastFemField {
+            name: name.to_owned(), step: stats.step, time: stats.time, solver_dt: stats.dt,
+        })?;
+        Ok(())
+    }
+
+    #[cfg(feature = "fem-native")]
     pub(crate) fn record_native_fem_field_snapshot(
         &mut self,
         snapshot: NativeFemFieldSnapshot,
+    ) -> Result<ArtifactEnqueueMetrics, RunError> {
+        self.record_native_fem_field_sample(snapshot, FieldSampleTargets::RegularAndStage)
+    }
+
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn record_native_fem_field_sample(
+        &mut self,
+        snapshot: NativeFemFieldSnapshot,
+        targets: FieldSampleTargets,
     ) -> Result<ArtifactEnqueueMetrics, RunError> {
         let Some(pipeline) = self.pipeline.as_ref() else {
             return Err(RunError {
@@ -1752,13 +1852,16 @@ impl ArtifactRecorder {
             .get_mut(snapshot.name.as_str())
             .map(|slot| (slot, (snapshot.step, snapshot.time)));
         let metrics = pipeline.push(ArtifactJob::NativeFemFieldSnapshot {
+            targets,
             snapshot,
             provenance: self.provenance.clone(),
         })?;
-        if let Some((slot, point)) = stamp {
-            *slot = Some(point);
+        if targets.includes_regular() {
+            if let Some((slot, point)) = stamp {
+                *slot = Some(point);
+            }
+            self.field_snapshot_count += 1;
         }
-        self.field_snapshot_count += 1;
         Ok(metrics)
     }
 
@@ -2030,14 +2133,8 @@ impl ZarrFieldSeriesWriter {
             snapshot.solver_dt,
             info,
             |writer| {
-                for component in 0..component_count {
-                    for cell in 0..cell_count {
-                        writer
-                            .write_all(
-                                &snapshot.values[cell * component_count + component].to_le_bytes(),
-                            )
-                            .map_err(|error| error.to_string())?;
-                    }
+                for value in FieldSnapshot::component_major_values(&snapshot.values, component_count) {
+                    writer.write_all(&value.to_le_bytes()).map_err(|error| error.to_string())?;
                 }
                 Ok(())
             },
@@ -2488,7 +2585,39 @@ fn writer_loop(
                     job_start.elapsed(),
                 );
             }
+            #[cfg(feature = "fem-native")]
+            ArtifactJob::StageAutosaveLastFemField { name, step, time, solver_dt } => {
+                let start = Instant::now();
+                // The same-stage recorder has already enqueued the regular field at this stamp.
+                // FIFO delivery makes its payload available without another device transfer.
+                let values = if let Some(writer) = zarr_writers.get(&name) {
+                    writer.last_chunk_values_f64()?
+                } else {
+                    #[derive(serde::Deserialize)]
+                    struct StoredField<T> { values: Vec<T> }
+                    let path = output_dir.join(crate::frames_index::snapshot_relative_path(&name, step, true));
+                    let reader = std::io::BufReader::new(File::open(&path).map_err(|e| format!("read regular FEM field {}: {e}", path.display()))?);
+                    // The CPU antenna carrier uses JSON sample triples. Native mechanics writes
+                    // interleaved scalar/xyz/Voigt components on its compact mechanical node map.
+                    if crate::fem::relax::snapshots::is_antenna_field_snapshot(&name) {
+                        serde_json::from_reader::<_, StoredField<[f64; 3]>>(reader).map_err(|e| e.to_string())?.values.into_flattened()
+                    } else {
+                        serde_json::from_reader::<_, StoredField<f64>>(reader).map_err(|e| e.to_string())?.values
+                    }
+                };
+                stage_autosave.as_mut().ok_or("FEM field autosave received without an active stage")?
+                    .append_field_values(&name, step, time, solver_dt, time, &values)?;
+                record_writer_job_time(&mut summary, &diagnostics, ArtifactWriterJobKind::FieldSnapshot, start.elapsed());
+            }
+            #[cfg(feature = "fem-native")]
+            ArtifactJob::FieldSnapshot { targets: FieldSampleTargets::StageOnly, snapshot, schedule_time_s, .. } => {
+                let start = Instant::now();
+                let runtime = stage_autosave.as_mut().ok_or("field autosave received without an active stage")?;
+                runtime.append_host_field(&snapshot, schedule_time_s, field_storage)?;
+                record_writer_job_time(&mut summary, &diagnostics, ArtifactWriterJobKind::FieldSnapshot, start.elapsed());
+            }
             ArtifactJob::FieldSnapshot {
+                targets,
                 schedule_time_s,
                 snapshot,
                 provenance,
@@ -2580,24 +2709,8 @@ fn writer_loop(
                         }
                     }
                 }
-                if let Some(runtime) = stage_autosave.as_mut() {
-                    match field_storage {
-                        FieldArtifactStorage::Json => runtime.append_field(&snapshot, schedule_time_s)?,
-                        FieldArtifactStorage::Zarr => {
-                            #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
-                            if let Some(writer) = zarr_writers.get(&snapshot.name) {
-                                let values = writer.last_chunk_values_f64()?;
-                                runtime.append_field_values(
-                                    &snapshot.name,
-                                    snapshot.step,
-                                    snapshot.time,
-                                    snapshot.solver_dt,
-                                    schedule_time_s,
-                                    &values,
-                                )?;
-                            }
-                        }
-                    }
+                if let Some(runtime) = stage_autosave.as_mut().filter(|_| targets.includes_stage()) {
+                    runtime.append_host_field(&snapshot, schedule_time_s, field_storage)?;
                 }
                 summary.field_snapshots_written += 1;
                 record_writer_job_time(
@@ -2685,7 +2798,15 @@ fn writer_loop(
                 }
             }
             #[cfg(feature = "fem-native")]
+            ArtifactJob::NativeFemFieldSnapshot { targets: FieldSampleTargets::StageOnly, mut snapshot, .. } => {
+                let start = Instant::now();
+                let runtime = stage_autosave.as_mut().ok_or("FEM field autosave received without an active stage")?;
+                runtime.append_native_fem_field(&mut snapshot)?;
+                record_writer_job_time(&mut summary, &diagnostics, ArtifactWriterJobKind::NativeFieldSnapshot, start.elapsed());
+            }
+            #[cfg(feature = "fem-native")]
             ArtifactJob::NativeFemFieldSnapshot {
+                targets,
                 mut snapshot,
                 provenance,
             } => {
@@ -2716,16 +2837,8 @@ fn writer_loop(
                     None,
                 )?;
                 zarr_field_metadata.record_sample();
-                if let Some(runtime) = stage_autosave.as_mut() {
-                    let values = writer.last_chunk_values_f64()?;
-                    runtime.append_field_values(
-                        &snapshot.name,
-                        snapshot.step,
-                        snapshot.time,
-                        snapshot.solver_dt,
-                        snapshot.time,
-                        &values,
-                    )?;
+                if let Some(runtime) = stage_autosave.as_mut().filter(|_| targets.includes_stage()) {
+                    runtime.append_native_fem_field(&mut snapshot)?;
                 }
                 summary.field_snapshots_written += 1;
                 record_writer_job_time(
@@ -3144,6 +3257,7 @@ mod tests {
     #[test]
     fn flat_field_snapshot_estimate_counts_each_stored_scalar_once() {
         let job = ArtifactJob::FieldSnapshot {
+            targets: FieldSampleTargets::RegularAndStage,
             schedule_time_s: 0.0,
             snapshot: FieldSnapshot::new(
                 "spin_current_tensor",
@@ -3358,6 +3472,141 @@ mod tests {
             vec!["H_rotated_dmi".to_string()]
         );
         assert!(recorder.due_accepted_step_fields(2, true).is_empty());
+    }
+
+    #[cfg(feature = "fem-native")]
+    #[test]
+    fn compact_fem_scalar_and_tensor_autosave_preserve_the_native_layout() {
+        let values = [0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.];
+        let scalar = stage_component_major_values(&values, 1);
+        assert_eq!(scalar.as_ptr(), values.as_ptr());
+        assert_eq!(stage_component_major_values(&values, 6).as_ref(),
+                   [0., 6., 1., 7., 2., 8., 3., 9., 4., 10., 5., 11.]);
+    }
+
+    #[cfg(feature = "fem-native")]
+    #[test]
+    fn fem_llg_regular_and_accepted_step_displacements_have_independent_samples() {
+        use crate::fem::relax::snapshots::field_sample_targets;
+        for storage in [FieldArtifactStorage::Json, FieldArtifactStorage::Zarr] {
+            for regular_period in [None, Some(1), Some(3)] {
+                let output = tempfile::tempdir().unwrap();
+                let recording = tempfile::tempdir().unwrap();
+                let mut config = physical_field_autosave_config(1.0);
+                config.policy.fields[0].quantity = "u".into();
+                config.policy.fields[0].every_seconds = None;
+                config.policy.fields[0].every_steps = Some(2);
+                let context = FieldArtifactContext {
+                    snapshot_owner: None,
+                    problem_name: "fem-llg".into(),
+                    ir_version: "v0".into(),
+                    source_hash: None,
+                    execution_mode: fullmag_ir::ExecutionMode::Strict,
+                    layout: serde_json::json!({"kind": "fem"}),
+                    magnetization_field_semantics: Ok(None),
+                    execution_resolution: None,
+                };
+                let mut pipeline = ArtifactPipeline::start_with_stage_autosave_roots_and_identity_and_field_storage(
+                    output.path().into(), recording.path().into(), context, 2,
+                    Some(config), None, Some("relax".into()), storage,
+                ).unwrap();
+                let provenance = ExecutionProvenance {
+                    fem_mech_submesh_node_indices: Some(vec![6, 2]),
+                    ..ExecutionProvenance::default()
+                };
+                let mut recorder = ArtifactRecorder::streaming(provenance, pipeline.sender());
+                recorder.track_fem_field_samples(["u"]);
+                // The explicit terminal flush revisits the same accepted state at k=5.
+                for (step, terminal) in (0..=5).map(|k| (k, false)).chain([(5, true)]) {
+                    let time = step as f64 * 0.125;
+                    let regular = regular_period.is_some_and(|n| {
+                        if terminal {
+                            recorder.last_field_sample("u") != Some((step, time))
+                        } else {
+                            step % n == 0
+                        }
+                    });
+                    let accepted = recorder.due_accepted_step_fields(step, terminal);
+                    if terminal && !regular && recorder.last_field_sample("u") == Some((step, time)) {
+                        assert_eq!(accepted, ["u"]);
+                        recorder.autosave_last_regular_fem_field("u", &StepStats { step, time, dt: 0.125, ..StepStats::default() }).unwrap();
+                        continue;
+                    }
+                    for (name, targets) in
+                        field_sample_targets(regular.then_some("u"), accepted, true)
+                    {
+                        let snap = FieldSnapshot::new(
+                            name,
+                            step,
+                            time,
+                            0.125,
+                            3,
+                            "xyz",
+                            "node",
+                            "mech_submesh",
+                            step + 1,
+                            (0..6).map(|i| (step * 10 + i) as f64).collect(),
+                        )
+                        .unwrap();
+                        recorder.record_field_sample(snap, targets).unwrap();
+                    }
+                }
+                drop(recorder);
+                let summary = pipeline.finish().unwrap();
+                let expected_regular = match regular_period {
+                    None => vec![],
+                    Some(1) => vec![0, 1, 2, 3, 4, 5],
+                    _ => vec![0, 3, 5],
+                };
+                assert_eq!(
+                    summary.field_snapshots_written,
+                    expected_regular.len()
+                );
+                if !expected_regular.is_empty() {
+                    let frames: crate::frames_index::FramesIndexDocument = serde_json::from_slice(
+                        &fs::read(output.path().join("frames.json")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        frames
+                            .frames
+                            .iter()
+                            .map(|frame| frame.step)
+                            .collect::<Vec<_>>(),
+                        expected_regular
+                    );
+                }
+                if regular_period.is_some() {
+                    let (file, key) = match storage {
+                        FieldArtifactStorage::Json => ("fields/u/step_000005.json", "/layout/explicit_node_indices"),
+                        FieldArtifactStorage::Zarr => ("fields/u.zarr/.zattrs", "/mech_node_indices"),
+                    };
+                    let meta: serde_json::Value = serde_json::from_slice(&fs::read(output.path().join(file)).unwrap()).unwrap();
+                    assert_eq!(meta.pointer(key), Some(&serde_json::json!([6, 2])));
+                }
+                let root = recording.path().join("state.zarr");
+                let index = crate::autosave_zarr::read_logical_index(&root).unwrap();
+                let mut steps = vec![];
+                for row in index {
+                    let StageSampleCoordinate::AcceptedStep { accepted_step: k } = row.coordinate
+                    else {
+                        panic!("expected accepted step")
+                    };
+                    steps.push(k);
+                    let bytes = fs::read(root.join(format!("{}.0", row.payload_ref))).unwrap();
+                    let values: Vec<_> = bytes
+                        .chunks_exact(8)
+                        .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
+                        .collect();
+                    let order = match storage {
+                        FieldArtifactStorage::Json => [0, 1, 2, 3, 4, 5],
+                        FieldArtifactStorage::Zarr => [0, 3, 1, 4, 2, 5],
+                    };
+                    assert_eq!(values, order.map(|i| (10 * k + i) as f64));
+                }
+                assert_eq!(steps, [0, 2, 4, 5]);
+            }
+        }
     }
 
     #[test]
@@ -3900,6 +4149,7 @@ mod tests {
                     )
                     .expect("valid snapshot");
                     tx.send(ArtifactJob::FieldSnapshot {
+                        targets: FieldSampleTargets::RegularAndStage,
                         schedule_time_s: snapshot.time,
                         snapshot,
                         provenance: ExecutionProvenance::default(),

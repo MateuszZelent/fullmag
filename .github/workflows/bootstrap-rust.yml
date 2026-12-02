@@ -441,6 +441,8 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib fdm::cpu::reference::tests::coupled_total_density_counts_each_dmi_face_and_mapped_mel_once -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib fdm::cpu::reference::tests::default_final_scalar_trace_uses_last_step_report_without_reobserving_state -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-native --lib fem::relax::finalize::tests::terminal_fields_follow_the_accepted_state_when_physical_time_does_not_advance -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-native --lib artifact_pipeline::tests::fem_llg_regular_and_accepted_step_displacements_have_independent_samples -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-native --lib artifact_pipeline::tests::compact_fem_scalar_and_tensor_autosave_preserve_the_native_layout -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-cli --bin fullmag orchestrator::tests::previous_mechanical_relax_preserves_the_requested_pin -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-cli --bin fullmag orchestrator::tests::adaptive_quasistatic_handoff_uses_last_pass_directory_step_and_completion -- --exact
 
