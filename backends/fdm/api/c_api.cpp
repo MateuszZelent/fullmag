@@ -95,6 +95,7 @@ extern bool elasto_reconstruct_and_copy_field_f64(
     uint32_t field_id,
     double *host_out,
     uint64_t host_len);
+#if FULLMAG_HAS_CUDA
 extern bool elasto_solve_quasistatic(
     Context &ctx,
     double time_s,
@@ -112,6 +113,7 @@ extern bool elasto_compute_h_mel_and_energies(
     double time_s,
     bool write_mag_h_mel,
     cudaStream_t stream);
+#endif
 extern bool elasto_run_gpu_mechanics_probe(
     const char *case_name,
     std::string &out_json,
