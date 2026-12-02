@@ -341,6 +341,11 @@ operator and artifact are available.
 (mp-fd-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
+The native study runner exports the coupled response from the mechanical and magnetic
+degrees of freedom. The accepted FEM worker uses a magnetic FMR publication schema.
+Its preflight reports `accepted_coupled_driven_artifacts_unsupported` before a
+coupled solve can consume a solver allocation or publish fields.
+
 - **Requested intent and resolved execution:** Preserves requested product split (`modal_eigen` vs.
   `driven_response`), `include_mechanics`, damping policy, and frequency window separately from
   resolved solver path (`EPS_GNHEP` vs. `EPS_GHIEP`, `MUMPS` inertia vs. contour quadrature,

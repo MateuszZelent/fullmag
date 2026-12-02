@@ -793,6 +793,7 @@ fn validate_plan_contract(
     plan: &FemFrequencyResponsePlanIR,
     limits: AcceptedFrequencyResponseArtifactLimits,
 ) -> Result<(), RunError> {
+    super::validate_accepted_frequency_response_physics(plan)?;
     if plan.fe_order != 1 {
         return Err(invalid("accepted frequency-response artifacts require first-order FEM"));
     }
@@ -2342,6 +2343,21 @@ mod output_publication_tests {
 
     fn default_limits() -> AcceptedFrequencyResponseArtifactLimits {
         AcceptedFrequencyResponseArtifactLimits::default()
+    }
+
+    #[test]
+    fn coupled_native_response_is_rejected_only_for_accepted_artifact_ownership() {
+        let mut plan = fixture_plan();
+        super::super::validate_accepted_frequency_response_physics(&plan).unwrap();
+        plan.include_mechanics = true;
+        super::super::validate_frequency_response_artifact_identity(&plan, None).unwrap();
+        let identity = fixture_identity();
+        for error in [
+            preflight_frequency_response_artifact_resources(&plan, default_limits()).unwrap_err(),
+            super::super::validate_frequency_response_artifact_identity(&plan, Some(&identity)).unwrap_err(),
+        ] {
+            assert!(error.message.contains("accepted_coupled_driven_artifacts_unsupported"));
+        }
     }
 
     fn write_json(root: &Path, relative: &str, value: &Value) {

@@ -170,6 +170,7 @@ mod frequency_response;
 pub use frequency_response::{frequency_response_input_descriptor, FrequencyResponseInputDescriptor};
 pub use frequency_response::{
     collect_publish_accepted_frequency_response_artifacts,
+    validate_accepted_frequency_response_physics,
     preflight_frequency_response_artifact_resources, AcceptedFrequencyResponseArtifactLimits,
     AcceptedFrequencyResponseArtifacts, AcceptedFrequencyResponsePoint,
     AcceptedFrequencyResponseResourceEstimate, AcceptedFrequencyResponseArtifactRole, ArtifactFileBytes,

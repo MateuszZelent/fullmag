@@ -351,6 +351,19 @@ pub(crate) fn execute_fem_frequency_response_validation_with_context(
     )
 }
 
+/// The accepted FMR publisher requires the magnetic matrix-free solver and its
+/// Cartesian field layout. Coupled native sweeps publish a different bundle.
+pub fn validate_accepted_frequency_response_physics(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Result<(), RunError> {
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        return Err(RunError {
+            message: "accepted_coupled_driven_artifacts_unsupported: the accepted FEM worker publishes magnetic FMR artifacts; execute the coupled frequency response with the native study runner".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_frequency_response_artifact_identity(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     identity: Option<&FrequencyDomainArtifactIdentity>,
@@ -361,6 +374,7 @@ pub(crate) fn validate_frequency_response_artifact_identity(
     identity.validate().map_err(|error| RunError {
         message: format!("invalid frequency-domain artifact identity: {error}"),
     })?;
+    validate_accepted_frequency_response_physics(plan)?;
     #[cfg(not(feature = "fem-gpu"))]
     if plan.solver_policy.as_ref().and_then(|policy| policy.method)
         != Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference)
@@ -369,8 +383,6 @@ pub(crate) fn validate_frequency_response_artifact_identity(
             message: "exact FMR artifact identity for production requires native FEM; dense fallback is disabled".into(),
         });
     }
-    #[cfg(feature = "fem-gpu")]
-    let _ = plan;
     Ok(())
 }
 
@@ -425,6 +437,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     interrupt_requested: Option<&AtomicBool>,
     on_step: Option<&mut dyn FnMut(StepUpdate) -> StepAction>,
 ) -> Result<ExecutedRun, RunError> {
+    validate_frequency_response_artifact_identity(plan, artifact_identity)?;
     crate::validate_fem_frequency_response_mechanics_execution_support(plan)?;
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
         validate_coupled_driven_outputs(outputs, plan.is_elastic_only())?;
@@ -435,7 +448,6 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
             output_dir,
         );
     }
-    validate_frequency_response_artifact_identity(plan, artifact_identity)?;
     let fem_mesh_generation_id = stage_context.generation_id();
     let mut on_step = on_step;
     #[cfg(not(feature = "fem-gpu"))]
