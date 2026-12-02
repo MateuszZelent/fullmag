@@ -167,7 +167,7 @@
     {
       "id": "source-fdm-gpu-subcycle-regression",
       "path": "backends/fdm/tests/p0_audit_regression_cuda_runtime.cpp",
-      "symbol": "test_mechanical_subcycles_preserve_rk_endpoints",
+      "symbol": "main",
       "responsibility": "Check the final cubic magnetostress using orthogonal magnetic stage endpoints over two CUDA Verlet substeps and verify that displacement readback preserves the stage inputs."
     },
     {
