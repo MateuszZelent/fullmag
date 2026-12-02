@@ -437,6 +437,14 @@ wired into `demag_fp64.cu`, `demag_fp32.cu`, `single_layer_bb.cu`, `multilayer_b
 (fdm-mel-limitations)=
 ## 11. Limitations
 
+The quasistatic CUDA `auto` policy keeps the requested intent through native setup.
+It uses the layered spectral solver on eligible laterally periodic grids, and can
+use geometric multigrid on the same GPU when a small-body direct factor exceeds
+its budget. A forced direct solve reports the failure. The post-analysis device
+headroom is compared with the library peak estimate. The explicit solver cap
+also includes the resident CSR, permutations and work vectors. An unsuccessful
+factorization or an unreadable diagnostic terminates the solve.
+
 - Staircased curved geometries on regular Cartesian grids incur $\mathcal{O}(h)$ geometric
   approximation unless subcell Backus–Schoenberg–Muir homogenization or FEM (`0720`) is selected.
 - Strong anisotropic interface contrast with $\min_c \theta_c < 0.5$ incurs local interface

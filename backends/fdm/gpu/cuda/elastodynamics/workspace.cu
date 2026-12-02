@@ -1894,31 +1894,24 @@ bool elasto_bind_workspace(
     if (ok && ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
         const bool pbc_xy_no_void =
             (ws->periodic[0] != 0u && ws->periodic[1] != 0u && !ws->has_omega_air && !ws->plane_stress_2d);
-        if (ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_DIRECT) {
-            ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_DIRECT;
-            ok = elasto_cudss_init(ctx);
-        } else if (ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_SPECTRAL_Z_THOMAS_PCG ||
-                   (ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_ITERATIVE && pbc_xy_no_void)) {
+        const bool automatic = ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_AUTO;
+        const bool spectral = ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_SPECTRAL_Z_THOMAS_PCG ||
+            ((automatic || ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_ITERATIVE) && pbc_xy_no_void);
+        const bool try_direct = ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_DIRECT ||
+            (automatic && !spectral && ws->n_dof <= 300000u);
+        if (spectral) {
             ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_SPECTRAL_Z_THOMAS_PCG;
             ok = elasto_spectral_pcg_init(ctx);
-        } else if (ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_GEOMETRIC_MG ||
-                   ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_ITERATIVE) {
-            ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_GEOMETRIC_MG;
-            ok = elasto_gmg_init(ctx);
         } else {
-            /* AUTO: prefer cuDSS when within VRAM budget, otherwise SpectralZThomasPCG (PBC, no void) or GeometricMG */
-            if (ws->n_dof <= 300000u && elasto_cudss_init(ctx)) {
+            bool resource_limited = false;
+            if (try_direct) {
                 ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_DIRECT;
-            } else {
+                ok = elasto_cudss_init(ctx, resource_limited);
+            }
+            if (!try_direct || (!ok && automatic && resource_limited)) {
                 ctx.last_error.clear();
-                elasto_cudss_free(ctx);
-                if (pbc_xy_no_void) {
-                    ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_SPECTRAL_Z_THOMAS_PCG;
-                    ok = elasto_spectral_pcg_init(ctx);
-                } else {
-                    ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_GEOMETRIC_MG;
-                    ok = elasto_gmg_init(ctx);
-                }
+                ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_GEOMETRIC_MG;
+                ok = elasto_gmg_init(ctx);
             }
         }
     } else if (ok && (ws->mode == FULLMAG_FDM_MECH_MODE_VERLET_SUBCYC ||

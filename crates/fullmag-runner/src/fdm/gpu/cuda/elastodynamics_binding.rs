@@ -774,20 +774,7 @@ pub(crate) fn bind_elastodynamics_to_handle(
             ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_GEOMETRIC_MG
         }
         FdmMechanicalSolverKindIR::Auto | FdmMechanicalSolverKindIR::ExplicitOnly => {
-            match elasto.resolved_linear_solver {
-                FdmMechanicalSolverKindIR::DirectCudssMkl => {
-                    ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_DIRECT_CUDSS_MKL
-                }
-                FdmMechanicalSolverKindIR::SpectralZThomasPcg => {
-                    ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_SPECTRAL_Z_PCG
-                }
-                FdmMechanicalSolverKindIR::GeometricMg => {
-                    ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_GEOMETRIC_MG
-                }
-                FdmMechanicalSolverKindIR::Auto | FdmMechanicalSolverKindIR::ExplicitOnly => {
-                    ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_AUTO
-                }
-            }
+            ffi::fullmag_fdm_mech_linear_solver::FULLMAG_FDM_LINEAR_SOLVER_AUTO
         }
     };
 

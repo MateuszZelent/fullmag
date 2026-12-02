@@ -1104,7 +1104,7 @@ bool elasto_rbm_project_dof_vector(
     Context &ctx,
     double *d_vec,
     cudaStream_t stream);
-bool elasto_cudss_init(Context &ctx);
+bool elasto_cudss_init(Context &ctx, bool &resource_limited);
 void elasto_cudss_free(Context &ctx);
 bool elasto_cudss_solve(
     Context &ctx,

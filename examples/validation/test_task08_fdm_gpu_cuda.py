@@ -939,6 +939,14 @@ def test_group3_quasistatic_solvers_vram_oom_and_fp32() -> None:
         or "cudss" in out_oom.lower()
     ), f"Expected explicit VRAM/budget/cuDSS error message, got:\n{out_oom}"
 
+    ir_auto = _build_free_cube_relax_ir(device="gpu", m0=(1.0, 0.0, 0.0), mech_solver="auto")
+    _, out_auto = expect_run_ok("auto_budget_gmg", ir_auto, until=1.0e-11,
+                                extra_env={"FULLMAG_FDM_MECH_CUDSS_MAX_VRAM_BYTES": "1024"})
+    receipt = assert_strict_gpu_residency("auto_budget_gmg", out_auto, required_bit=BIT_MECH_ITERATIVE)
+    assert int(receipt["executed_device_operator_mask"]) & BIT_MECH_DIRECT == 0
+    eps_auto = field_array(load_latest_field(out_auto, "eps"))
+    assert abs(float(np.mean(eps_auto[:, 0])) - 2.0e-5) < 1.0e-11
+
     # 3F: FP32 (`precision="single"`) `verlet_3p5d_fp32.cu` parity vs FP64
     ir_fp64 = _build_coupled_dp45_ir(device="gpu", precision="double")
     ir_fp32 = _build_coupled_dp45_ir(device="gpu", precision="single")

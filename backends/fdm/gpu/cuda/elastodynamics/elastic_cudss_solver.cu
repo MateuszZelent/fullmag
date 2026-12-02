@@ -20,6 +20,7 @@
 #include "elastodynamics_gpu.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -949,16 +950,23 @@ struct CudssPinnedExtra {
 };
 } // namespace
 
-bool elasto_cudss_init(Context &ctx) {
+bool elasto_cudss_init(Context &ctx, bool &resource_limited) {
+    resource_limited = false;
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr || ws->n_dof == 0u) return true;
 #if !defined(FULLMAG_FDM_CUDSS_ENABLED) || !FULLMAG_FDM_CUDSS_ENABLED
+    resource_limited = true;
     ctx.last_error = "fdm_mech_cudss_unavailable: libfullmag_fdm was built without cuDSS support";
     return false;
 #else
     elasto_cudss_free(ctx);
     auto &cs = ws->cudss;
     cs.n_dof = ws->n_dof;
+    if (ws->n_dof > INT32_MAX) {
+        resource_limited = true;
+        ctx.last_error = "fdm_mech_cudss: row count exceeds the 32-bit CSR index range";
+        return false;
+    }
 
     /* 1. Assemble exact host stiffness matrix K_h */
     HostSymMatrix k_host = assemble_host_stiffness_matrix(*ws);
@@ -1024,6 +1032,11 @@ bool elasto_cudss_init(Context &ctx) {
         }
         std::sort(row_entries.begin(), row_entries.end(),
                   [](const auto &a, const auto &b) { return a.first < b.first; });
+        if (row_entries.size() > static_cast<size_t>(INT32_MAX) - h_col_idx.size()) {
+            resource_limited = true;
+            ctx.last_error = "fdm_mech_cudss: lower matrix exceeds the 32-bit CSR index range";
+            return false;
+        }
         h_row_ptr[pr] = static_cast<int32_t>(h_col_idx.size());
         for (const auto &e : row_entries) {
             h_col_idx.push_back(e.first);
@@ -1036,18 +1049,26 @@ bool elasto_cudss_init(Context &ctx) {
     /* 5. Allocate device CSR & scratch arrays via setup workspace allocator */
     auto alloc_i32 = [&](int32_t *&p, size_t cnt, const char *lbl) -> bool {
         const cudaError_t e = context_gpu_workspace_cuda_malloc(ctx, reinterpret_cast<void **>(&p), std::max<size_t>(cnt, 1u) * sizeof(int32_t));
-        if (e != cudaSuccess) { set_cudss_cuda_error(ctx, lbl, e); return false; }
+        if (e != cudaSuccess) {
+            resource_limited = e == cudaErrorMemoryAllocation;
+            set_cudss_cuda_error(ctx, lbl, e);
+            return false;
+        }
         return true;
     };
     auto alloc_f64 = [&](double *&p, size_t cnt, const char *lbl) -> bool {
         const cudaError_t e = context_gpu_workspace_cuda_malloc(ctx, reinterpret_cast<void **>(&p), std::max<size_t>(cnt, 1u) * sizeof(double));
-        if (e != cudaSuccess) { set_cudss_cuda_error(ctx, lbl, e); return false; }
+        if (e != cudaSuccess) {
+            resource_limited = e == cudaErrorMemoryAllocation;
+            set_cudss_cuda_error(ctx, lbl, e);
+            return false;
+        }
         return true;
     };
 
     /* Pack pinned flags right after d_inv_perm (size 2 * n_dof) so no extra struct field needed! */
     if (!alloc_i32(cs.d_perm, ws->n_dof, "perm") ||
-        !alloc_i32(cs.d_inv_perm, 2u * ws->n_dof, "inv_perm_and_pins") ||
+        !alloc_i32(cs.d_inv_perm, size_t{2} * ws->n_dof, "inv_perm_and_pins") ||
         !alloc_i32(cs.d_row_ptr, ws->n_dof + 1u, "row_ptr") ||
         !alloc_i32(cs.d_col_idx, cs.nnz_lower, "col_idx") ||
         !alloc_f64(cs.d_values, cs.nnz_lower, "values") ||
@@ -1055,7 +1076,7 @@ bool elasto_cudss_init(Context &ctx) {
         !alloc_f64(cs.d_x_perm, ws->n_dof, "x_perm") ||
         !alloc_f64(cs.d_rhs, ws->n_dof, "rhs") ||
         !alloc_f64(cs.d_sol, ws->n_dof, "sol") ||
-        !alloc_f64(cs.d_res_scratch, 4u * ws->n_dof + 8u, "res_scratch")) {
+        !alloc_f64(cs.d_res_scratch, size_t{4} * ws->n_dof + 8u, "res_scratch")) {
         elasto_cudss_free(ctx);
         return false;
     }
@@ -1075,36 +1096,51 @@ bool elasto_cudss_init(Context &ctx) {
         elasto_cudss_free(ctx);
         return false;
     }
-    cudaMemset(cs.d_b_perm, 0, ws->n_dof * sizeof(double));
-    cudaMemset(cs.d_x_perm, 0, ws->n_dof * sizeof(double));
+    auto clear_status = cudaMemset(cs.d_b_perm, 0, ws->n_dof * sizeof(double));
+    if (clear_status == cudaSuccess) clear_status = cudaMemset(cs.d_x_perm, 0, ws->n_dof * sizeof(double));
+    if (clear_status != cudaSuccess) {
+        set_cudss_cuda_error(ctx, "initialize_rhs", clear_status);
+        elasto_cudss_free(ctx);
+        return false;
+    }
+
+    auto setup_status = [&](const char *name, cudssStatus_t status) {
+        if (status == CUDSS_STATUS_ALLOC_FAILED) resource_limited = true;
+        return check_cudss(ctx, name, status);
+    };
 
     /* 6. Create cuDSS handle, config, data, SPD lower-triangular CSR matrix, and dense vectors */
     const int64_t n64 = static_cast<int64_t>(ws->n_dof);
     const int64_t nnz64 = static_cast<int64_t>(cs.nnz_lower);
-    if (!check_cudss(ctx, "create", cudssCreate(&cs.handle)) ||
-        !check_cudss(ctx, "config_create", cudssConfigCreate(&cs.config)) ||
-        !check_cudss(ctx, "data_create", cudssDataCreate(cs.handle, &cs.data)) ||
-        !check_cudss(ctx, "mat_a", cudssMatrixCreateCsr(
+    if (!setup_status("create", cudssCreate(&cs.handle)) ||
+        !setup_status("config_create", cudssConfigCreate(&cs.config)) ||
+        !setup_status("data_create", cudssDataCreate(cs.handle, &cs.data)) ||
+        !setup_status("mat_a", cudssMatrixCreateCsr(
                          &cs.mat_a, n64, n64, nnz64,
                          cs.d_row_ptr, nullptr, cs.d_col_idx, cs.d_values,
                          CUDSS_R_32I, CUDSS_R_32I, CUDSS_R_64F,
                          CUDSS_MTYPE_SPD, CUDSS_MVIEW_LOWER, CUDSS_BASE_ZERO)) ||
-        !check_cudss(ctx, "vec_b", cudssMatrixCreateDn(
+        !setup_status("vec_b", cudssMatrixCreateDn(
                          &cs.vec_b, n64, 1, n64, cs.d_b_perm, CUDSS_R_64F, CUDSS_LAYOUT_COL_MAJOR)) ||
-        !check_cudss(ctx, "vec_x", cudssMatrixCreateDn(
+        !setup_status("vec_x", cudssMatrixCreateDn(
                          &cs.vec_x, n64, 1, n64, cs.d_x_perm, CUDSS_R_64F, CUDSS_LAYOUT_COL_MAJOR))) {
         elasto_cudss_free(ctx);
         return false;
     }
 
     /* 7. Symbolic Analysis & Strict Fail-Closed VRAM Budget Check */
-    if (!check_cudss(ctx, "analysis", cudssExecute(cs.handle, CUDSS_PHASE_ANALYSIS,
+    if (!setup_status("analysis", cudssExecute(cs.handle, CUDSS_PHASE_ANALYSIS,
                                                    cs.config, cs.data,
                                                    cs.mat_a, cs.vec_x, cs.vec_b))) {
         elasto_cudss_free(ctx);
         return false;
     }
-    cudaDeviceSynchronize();
+    const auto analysis_status = cudaStreamSynchronize(nullptr);
+    if (analysis_status != cudaSuccess) {
+        set_cudss_cuda_error(ctx, "analysis_synchronize", analysis_status);
+        elasto_cudss_free(ctx);
+        return false;
+    }
 
     int64_t mem_est[16]{};
     size_t written = 0;
@@ -1114,53 +1150,68 @@ bool elasto_cudss_init(Context &ctx) {
         elasto_cudss_free(ctx);
         return false;
     }
-    const uint64_t stable_bytes = mem_est[0] > 0 ? static_cast<uint64_t>(mem_est[0]) : 0u;
-    const uint64_t peak_bytes = mem_est[1] > 0 ? static_cast<uint64_t>(mem_est[1]) : stable_bytes;
-    const uint64_t csr_bytes = (ws->n_dof + 1u) * sizeof(int32_t) +
-                               cs.nnz_lower * (sizeof(int32_t) + sizeof(double));
-    const uint64_t required_vram = std::max(stable_bytes, peak_bytes) + csr_bytes;
-    cs.estimated_vram_bytes = required_vram;
+    if (written < 2 * sizeof(mem_est[0]) || mem_est[0] < 0 || mem_est[1] < mem_est[0]) {
+        ctx.last_error = "fdm_mech_cudss: incomplete or invalid device memory estimates";
+        elasto_cudss_free(ctx);
+        return false;
+    }
+    const uint64_t peak = static_cast<uint64_t>(mem_est[1]);
+    const uint64_t n = ws->n_dof;
+    const uint64_t csr_bytes = (n + 1) * sizeof(int32_t) + cs.nnz_lower * (sizeof(int32_t) + sizeof(double));
+    const uint64_t resident = csr_bytes + 3 * n * sizeof(int32_t) + (8 * n + 8) * sizeof(double);
+    cs.estimated_vram_bytes = resident + peak;
 
     size_t free_vram = 0, total_vram = 0;
-    cudaMemGetInfo(&free_vram, &total_vram);
-    constexpr uint64_t kMarginBytes = UINT64_C(256) * 1024 * 1024;
-    uint64_t budget_bytes = (free_vram > kMarginBytes) ? (static_cast<uint64_t>(free_vram) - kMarginBytes) : 0u;
-    if (const char *env_cap = std::getenv("FULLMAG_FDM_MECH_CUDSS_MAX_VRAM_BYTES")) {
-        if (env_cap[0] != '\0') {
-            char *endp = nullptr;
-            const unsigned long long parsed = std::strtoull(env_cap, &endp, 10);
-            if (endp != env_cap && *endp == '\0') {
-                budget_bytes = std::min<uint64_t>(budget_bytes, static_cast<uint64_t>(parsed));
-            }
+    const auto memory_status = cudaMemGetInfo(&free_vram, &total_vram);
+    if (memory_status != cudaSuccess) {
+        set_cudss_cuda_error(ctx, "free_vram_after_analysis", memory_status);
+        elasto_cudss_free(ctx);
+        return false;
+    }
+    constexpr uint64_t margin = UINT64_C(256) * 1024 * 1024;
+    const uint64_t free_for_factor = free_vram > margin ? free_vram - margin : 0;
+    uint64_t cap = UINT64_MAX;
+    if (const char *env = std::getenv("FULLMAG_FDM_MECH_CUDSS_MAX_VRAM_BYTES"); env && *env) {
+        const char *end = env + std::strlen(env);
+        const auto parsed = std::from_chars(env, end, cap);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) {
+            ctx.last_error = "fdm_mech_cudss: invalid FULLMAG_FDM_MECH_CUDSS_MAX_VRAM_BYTES";
+            elasto_cudss_free(ctx);
+            return false;
         }
     }
-    if (required_vram > budget_bytes) {
-        char msg[320];
-        std::snprintf(msg, sizeof(msg),
-                      "fdm_mech_cudss_vram_budget_exceeded: direct SPD factorization requires %llu bytes "
-                      "(peak_est=%llu, csr=%llu) > budget %llu bytes; use mechanical_solver='iterative' or 'auto'",
-                      static_cast<unsigned long long>(required_vram),
-                      static_cast<unsigned long long>(peak_bytes),
-                      static_cast<unsigned long long>(csr_bytes),
-                      static_cast<unsigned long long>(budget_bytes));
-        ctx.last_error = msg;
+    // Existing CSR, permutations and work vectors are already absent from free_vram.
+    if (peak > free_for_factor || cs.estimated_vram_bytes > cap) {
+        resource_limited = true;
+        ctx.last_error = "fdm_mech_cudss_vram_budget_exceeded: library_peak=" + std::to_string(peak) +
+            " resident_direct_arrays=" + std::to_string(resident) +
+            " available_after_analysis_and_margin=" + std::to_string(free_for_factor) +
+            " solver_cap=" + std::to_string(cap);
         elasto_cudss_free(ctx);
         return false;
     }
 
     /* 8. Numerical Cholesky Factorization (ONCE during setup!) */
-    if (!check_cudss(ctx, "factorization", cudssExecute(cs.handle, CUDSS_PHASE_FACTORIZATION,
+    if (!setup_status("factorization", cudssExecute(cs.handle, CUDSS_PHASE_FACTORIZATION,
                                                         cs.config, cs.data,
                                                         cs.mat_a, cs.vec_x, cs.vec_b))) {
         elasto_cudss_free(ctx);
         return false;
     }
-    cudaDeviceSynchronize();
-
+    const auto factor_status = cudaStreamSynchronize(nullptr);
+    if (factor_status != cudaSuccess) {
+        set_cudss_cuda_error(ctx, "factorization_synchronize", factor_status);
+        elasto_cudss_free(ctx);
+        return false;
+    }
     int info = -1;
-    if (cudssDataGet(cs.handle, cs.data, CUDSS_DATA_INFO, &info, sizeof(info), &written) == CUDSS_STATUS_SUCCESS &&
-        info != 0) {
-        ctx.last_error = "fdm_gpu_cuda.elastic_cudss.factorization: matrix not SPD (info=" + std::to_string(info) + ")";
+    written = 0;
+    if (!check_cudss(ctx, "factorization_info", cudssDataGet(cs.handle, cs.data, CUDSS_DATA_INFO, &info, sizeof(info), &written))) {
+        elasto_cudss_free(ctx);
+        return false;
+    }
+    if (written != sizeof(info) || info != 0) {
+        ctx.last_error = "fdm_gpu_cuda.elastic_cudss.factorization: missing or unsuccessful SPD factorization status (info=" + std::to_string(info) + ")";
         elasto_cudss_free(ctx);
         return false;
     }

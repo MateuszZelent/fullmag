@@ -680,10 +680,9 @@ bool GpuElasticCudssSolver::initialize(
         return false;
     }
     const uint64_t margin = std::max<uint64_t>(512ull << 20, static_cast<uint64_t>(total_bytes) / 20ull);
-    if (config_.vram_budget_override_bytes > 0ull) {
-        vram_budget_bytes_ = config_.vram_budget_override_bytes;
-    } else {
-        vram_budget_bytes_ = (free_bytes > margin) ? (static_cast<uint64_t>(free_bytes) - margin) : 0ull;
+    vram_budget_bytes_ = free_bytes > margin ? free_bytes - margin : 0;
+    if (config_.vram_budget_override_bytes > 0) {
+        vram_budget_bytes_ = std::min(vram_budget_bytes_, config_.vram_budget_override_bytes);
     }
     const uint64_t heuristic_bytes = static_cast<uint64_t>(25.0 * static_cast<double>(lower_nnz) * 16.0);
     if (heuristic_bytes > vram_budget_bytes_) {
@@ -903,8 +902,19 @@ bool GpuElasticCudssSolver::initialize(
         release();
         return false;
     }
-    const uint64_t peak_bytes = static_cast<uint64_t>(std::max<int64_t>(mem_est[0], mem_est[1]));
-    estimated_peak_bytes_ = std::max(peak_bytes, heuristic_bytes);
+    if (written < 2 * sizeof(mem_est[0]) || mem_est[0] < 0 || mem_est[1] < mem_est[0]) {
+        error = "GpuElasticCudssSolver received incomplete or invalid device memory estimates";
+        release();
+        return false;
+    }
+    const uint64_t peak_bytes = static_cast<uint64_t>(mem_est[1]);
+    estimated_peak_bytes_ = peak_bytes;
+    if (!check_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "post-analysis VRAM info query", error)) {
+        release();
+        return false;
+    }
+    const uint64_t available_after_analysis = free_bytes > margin ? free_bytes - margin : 0;
+    vram_budget_bytes_ = std::min(vram_budget_bytes_, available_after_analysis);
     if (peak_bytes > vram_budget_bytes_) {
         if (!config_.force_direct_policy) {
             out_vram_fallback_recommended = true;
@@ -934,7 +944,7 @@ bool GpuElasticCudssSolver::initialize(
         release();
         return false;
     }
-    if (info != 0) {
+    if (written != sizeof(info) || info != 0) {
         error = "GpuElasticCudssSolver initial factorization failed with cuDSS info=" +
                 std::to_string(info) + " (matrix not SPD)";
         release();
@@ -1059,7 +1069,7 @@ bool GpuElasticCudssSolver::refactorize(
                      "query refactor info", error)) {
         return false;
     }
-    if (info != 0) {
+    if (written != sizeof(info) || info != 0) {
         error = "GpuElasticCudssSolver refactorization failed with cuDSS info=" + std::to_string(info);
         return false;
     }
