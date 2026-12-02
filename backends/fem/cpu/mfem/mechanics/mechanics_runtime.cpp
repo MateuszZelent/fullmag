@@ -1081,6 +1081,58 @@ bool probe_prism6_mitc6_eas1_quadrature_and_cantilever(std::string &out_json, st
     return true;
 }
 
+bool probe_pml_face_quadrature_coverage(const ElasticRegionMaterial &material, std::string &error)
+{
+    constexpr uint32_t x_minus = 1u, z_minus = 1u << 4, z_plus = 1u << 5, owner = 1u << 16;
+    auto box = build_hex8_box_state(1, 1, 1, 0, 0, 0, 100, 1, 1);
+    MechanicalSubMeshSpace space;
+    FemElasticOperators ops;
+    if (!space.build_from_parent(box, {1u}, {}, 1, error) ||
+        !ops.initialize(space, {material}, {}, false, false, error)) return false;
+    auto bc = [](uint32_t faces, double width) {
+        fullmag_fem_mech_bc_desc_v1 value{};
+        value.bc_kind = kFemMechBcAdeCfsPml;
+        value.facet_marker = faces;
+        value.pml_width_m = width;
+        value.pml_target_reflection = 0.1;
+        return value;
+    };
+    auto check = [&](const std::vector<fullmag_fem_mech_bc_desc_v1> &bcs, const char *missing) {
+        AdeCfsPmlConfig config;
+        AdeCfsPmlState pml;
+        if (!resolve_ade_cfs_pml(space, {material}, bcs, config, error)) return false;
+        const bool ok = pml.initialize(space, ops, config, error);
+        if (missing == nullptr) return ok;
+        if (ok || error.find("fem_ade_cfs_pml_unresolved_width") == std::string::npos ||
+            error.find(missing) == std::string::npos) {
+            error = std::string("PML probe expected an unresolved ") + missing + ", got: " + error;
+            return false;
+        }
+        error.clear();
+        return true;
+    };
+    const auto thin = bc(owner | z_minus, 0.01), wide = bc(owner | z_plus, 0.45);
+    if (!check({wide}, nullptr) || !check({thin, wide}, "z- (owner 1)") ||
+        !check({wide, thin}, "z- (owner 1)") || !check({thin}, "z- (owner 1)") ||
+        !check({bc(owner | z_minus | z_plus, 0.45)}, nullptr) ||
+        !check({bc(x_minus | z_plus, 0.45)}, "x- (owner 0)") ||
+        !check({wide, bc(z_plus, 0.45)}, nullptr)) return false;
+
+    // A global x- layer extends 0.01 m into material 2; only material 1 contains a sample.
+    auto pair = build_hex8_box_state(2, 1, 1, 0, 0, 0, 2, 1, 1);
+    pair.cell_markers[1] = 2u;
+    auto second = material;
+    second.element_marker = 2u;
+    MechanicalSubMeshSpace pair_space;
+    FemElasticOperators pair_ops;
+    AdeCfsPmlConfig pair_config;
+    AdeCfsPmlState pair_pml;
+    return pair_space.build_from_parent(pair, {1u, 2u}, {}, 1, error) &&
+        pair_ops.initialize(pair_space, {material, second}, {}, false, false, error) &&
+        resolve_ade_cfs_pml(pair_space, {material, second}, {bc(x_minus, 1.01)}, pair_config, error) &&
+        pair_pml.initialize(pair_space, pair_ops, pair_config, error);
+}
+
 // ---------------------------------------------------------------------------
 // Production Probe 4: Central Difference O(dt^2), Lossless Gen-alpha <= 1e-13,
 //                     Coupled RK4+Newmark O(dt^2), Consistent-Mass FDT, ADE-CFS-PML & Drives
@@ -1468,6 +1520,8 @@ bool probe_elastodynamics_fdt_pml_drives(std::string &out_json, std::string &err
         compute_effective_isotropic_params(
             m.c_lab, m.density_kg_m3,
             m.lambda_eff_pa, m.mu_eff_pa, m.nu_eff, m.c_l_m_s, m.c_t_m_s);
+
+        if (!probe_pml_face_quadrature_coverage(m, error)) return false;
 
         // 1D waveguide along x: nx = 120 elements (80 interior + 40 PML), dx = 1 nm, L = 120 nm.
         const int nx_int = 80;

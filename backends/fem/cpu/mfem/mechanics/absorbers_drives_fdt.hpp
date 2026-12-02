@@ -15,6 +15,7 @@
 #include "fullmag_fem.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -114,9 +115,16 @@ struct AdeCfsPmlLayer {
     double plane_m = 0.0;
 };
 
+struct AdeCfsPmlSurface {
+    uint32_t owner_marker;
+    int face;
+    std::vector<std::size_t> profile_indices;
+};
+
 struct AdeCfsPmlConfig : AdeCfsPmlLayer {
     bool enabled = false;
     std::vector<AdeCfsPmlLayer> layers;
+    std::vector<AdeCfsPmlSurface> surfaces;
 };
 
 #if FULLMAG_HAS_MFEM_STACK
@@ -226,7 +234,8 @@ public:
     const std::vector<PmlElemRecord> &elements() const noexcept { return pml_elems_; }
 
 private:
-    bool eval_profile(uint32_t marker, const Vec3 &x, PmlProfilePoint &profile, std::string &error) const;
+    bool eval_profile(uint32_t marker, const Vec3 &x, PmlProfilePoint &profile,
+                      std::vector<uint8_t> &sampled, std::string &error) const;
 
     const MechanicalSubMeshSpace *mesh_space_ = nullptr;
     const FemElasticOperators *ops_ = nullptr;

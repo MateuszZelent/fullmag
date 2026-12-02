@@ -134,7 +134,12 @@ memory $p$ in m, with $\dot p+\alpha p=v_h(q)$ and inertia restoration
 $+\int \rho d\alpha N_a p\,dV$. CPU and CUDA integrate the same weak load for
 both displacement orders. An overlap of distinct active profiles requires a
 multi-pole inertia model and produces an explicit error. The Cartesian
-realization requires planar cardinal facets for an exterior selector.
+realization requires planar cardinal facets for an exterior selector. Every selected
+Cartesian face must contain an interior displacement-quadrature sample in its slab
+on the selected object. For a global face, support is the union across mechanical
+materials. An unresolved face raises `fem_ade_cfs_pml_unresolved_width` before time
+integration, with its face and owner marker. Coverage is tested independently for
+each face even when one boundary condition selects several.
 
 ### 2.2 Anti-locking elements (`MITC6/ANS + EAS-1`), split `Prism6` quadrature, and `Tet` incompressibility policy
 

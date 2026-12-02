@@ -114,7 +114,7 @@
       "id": "source-fem-ade-layer-quadrature",
       "path": "backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp",
       "symbol": "resolve_ade_cfs_pml",
-      "responsibility": "Per-material Cartesian stretch and local inertia-memory quadrature for both FEM lanes."
+      "responsibility": "Per-material Cartesian stretches, quadrature support for each requested face and owner, and local inertia-memory quadrature for both FEM lanes."
     },
     {
       "id": "source-fem-cpu-absorbers-fdt",

@@ -678,6 +678,7 @@ bool resolve_ade_cfs_pml(const MechanicalSubMeshSpace &space,
                 return false;
             }
             const double plane = f % 2 ? hi[axis] : lo[axis];
+            config.surfaces.push_back({owner, f, {}});
             for (const auto &mat : materials) {
                 if (owner && owner != mat.element_marker) continue;
                 const auto lower = space.region_bbox_min.find(mat.element_marker);
@@ -700,44 +701,39 @@ bool resolve_ade_cfs_pml(const MechanicalSubMeshSpace &space,
                         b.plane_m == plane && b.thickness_m == layer.thickness_m &&
                         b.d_max_per_s == layer.d_max_per_s && b.alpha_cfs_max_per_s == layer.alpha_cfs_max_per_s;
                 };
-                if (std::none_of(config.layers.begin(), config.layers.end(), same_profile))
-                    config.layers.push_back(layer);
+                const auto existing = std::find_if(config.layers.begin(), config.layers.end(), same_profile);
+                const auto index = static_cast<std::size_t>(existing - config.layers.begin());
+                if (existing == config.layers.end()) config.layers.push_back(layer);
+                config.surfaces.back().profile_indices.push_back(index);
             }
         }
     }
-    config.enabled = !config.layers.empty();
+    config.enabled = !config.surfaces.empty();
     return true;
 }
 
 bool AdeCfsPmlState::eval_profile(uint32_t marker, const Vec3 &x, PmlProfilePoint &p,
-                                  std::string &error) const
+                                  std::vector<uint8_t> &sampled, std::string &error) const
 {
-    auto apply = [&](const AdeCfsPmlLayer &layer, int f, double plane) {
-        const int axis = f / 2;
-        const double dist = f % 2 ? plane - x[axis] : x[axis] - plane;
-        if (dist >= layer.thickness_m) return true;
-        if (p.active) {
-            error = "fem_ade_cfs_pml_overlapping_stretches: the uniaxial CFS inertia supports one profile per material point";
-            return false;
-        }
-        const double xi = std::clamp(1.0 - dist / layer.thickness_m, 0.0, 1.0);
-        const double power = std::pow(xi, layer.polynomial_order);
-        p.d[axis] = layer.d_max_per_s * power;
-        p.kappa[axis] = 1.0 + (layer.kappa_max - 1.0) * power;
-        p.alpha[axis] = layer.alpha_cfs_max_per_s * (1.0 - xi);
-        p.active = true;
-        return true;
-    };
-    if (config_.layers.empty()) {
-        for (int f = 0; f < 6; ++f) if (config_.face_mask & (1u << f)) {
-            const double plane = f % 2 ? mesh_space_->mech_bbox_max[f/2] : mesh_space_->mech_bbox_min[f/2];
-            if (!apply(config_, f, plane)) return false;
-        }
-    } else {
-        for (const auto &layer : config_.layers) {
-            if (layer.region_marker != marker) continue;
-            for (int f = 0; f < 6; ++f) if (layer.face_mask & (1u << f))
-                if (!apply(layer, f, layer.plane_m)) return false;
+    for (std::size_t i = 0; i < config_.layers.size(); ++i) {
+        const auto &layer = config_.layers[i];
+        if (layer.region_marker && layer.region_marker != marker) continue;
+        for (int face = 0; face < 6; ++face) {
+            if (!(layer.face_mask & (1u << face))) continue;
+            const int axis = face / 2;
+            const double dist = face % 2 ? layer.plane_m - x[axis] : x[axis] - layer.plane_m;
+            if (dist >= layer.thickness_m) continue;
+            if (p.active) {
+                error = "fem_ade_cfs_pml_overlapping_stretches: the uniaxial CFS inertia supports one profile per material point";
+                return false;
+            }
+            const double xi = std::clamp(1.0 - dist / layer.thickness_m, 0.0, 1.0);
+            const double power = std::pow(xi, layer.polynomial_order);
+            p.d[axis] = layer.d_max_per_s * power;
+            p.kappa[axis] = 1.0 + (layer.kappa_max - 1.0) * power;
+            p.alpha[axis] = layer.alpha_cfs_max_per_s * (1.0 - xi);
+            p.active = true;
+            sampled[i] = 1u;
         }
     }
     return true;
@@ -758,10 +754,23 @@ bool AdeCfsPmlState::initialize(
 
     p_v_.SetSize(0);
     if (!config.enabled) return true;
-    if (config.layers.empty() && (!(config.thickness_m > 0) || !config.face_mask)) {
-        error = "fem_ade_cfs_pml_invalid_layer: missing width or faces";
-        return false;
+    if (config_.layers.empty() && config_.surfaces.empty()) {
+        if (!(config.thickness_m > 0) || !config.face_mask) {
+            error = "fem_ade_cfs_pml_invalid_layer: missing width or faces";
+            return false;
+        }
+        // A homogeneous native profile uses the global bounds for every selected face.
+        for (int face = 0; face < 6; ++face) {
+            if (!(config.face_mask & (1u << face))) continue;
+            AdeCfsPmlLayer layer = config;
+            layer.region_marker = 0u;
+            layer.face_mask = 1u << face;
+            layer.plane_m = face % 2 ? mesh_space.mech_bbox_max[face/2] : mesh_space.mech_bbox_min[face/2];
+            config_.surfaces.push_back({0u, face, {config_.layers.size()}});
+            config_.layers.push_back(layer);
+        }
     }
+    std::vector<uint8_t> sampled(config_.layers.size(), 0u);
 
     mfem::Mesh &sub = *mesh_space.submesh;
     const mfem::FiniteElementSpace &fespace = ops.u_fespace();
@@ -780,12 +789,18 @@ bool AdeCfsPmlState::initialize(
             tr.SetIntPoint(&ip);
             tr.Transform(ip, x_phys);
             if (!eval_profile(sub.GetAttribute(e), {x_phys(0), x_phys(1), x_phys(2)},
-                              q_profs[static_cast<size_t>(q)], error)) return false;
+                              q_profs[static_cast<size_t>(q)], sampled, error)) return false;
             if (q_profs[static_cast<size_t>(q)].active) {
                 elem_active = true;
             }
         }
         if (elem_active) {
+            // MFEM stores the three memory-velocity components in one int-sized Vector.
+            if (ir.GetNPoints() > std::numeric_limits<int>::max() / 3 - total_q) {
+                error = "fem_ade_cfs_pml_index_overflow: quadrature state exceeds the MFEM vector size";
+                pml_elems_.clear();
+                return false;
+            }
             PmlElemRecord rec{};
             rec.elem_idx = e;
             rec.q_offset = total_q;
@@ -793,6 +808,16 @@ bool AdeCfsPmlState::initialize(
             rec.q_profiles = std::move(q_profs);
             total_q += ir.GetNPoints();
             pml_elems_.push_back(std::move(rec));
+        }
+    }
+    constexpr const char *face_names[] = {"x-", "x+", "y-", "y+", "z-", "z+"};
+    for (const auto &surface : config_.surfaces) {
+        const auto &indices = surface.profile_indices;
+        if (std::none_of(indices.begin(), indices.end(), [&](std::size_t i) { return sampled[i]; })) {
+            error = std::string("fem_ade_cfs_pml_unresolved_width: no quadrature point on ") +
+                    face_names[surface.face] + " (owner " + std::to_string(surface.owner_marker) + ")";
+            pml_elems_.clear();
+            return false;
         }
     }
     psi_q_.assign(static_cast<size_t>(total_q), {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
