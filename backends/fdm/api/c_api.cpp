@@ -6017,14 +6017,30 @@ int fullmag_fdm_cpu_hpc_solve_quasistatic_at_v1(
     double time_s,
     double *out_rel_residual)
 {
+    return fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2(
+        handle, m_mech_aos, time_s, out_rel_residual, nullptr);
+}
+
+int fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_mech_aos,
+    double time_s,
+    double *out_rel_residual,
+    const char **out_error)
+{
+    if (out_error != nullptr) *out_error = nullptr;
     if (handle == nullptr || m_mech_aos == nullptr || !std::isfinite(time_s)) {
         return FULLMAG_FDM_ERR_INVALID;
     }
+    handle->ws.last_error.clear();
     double rel_res = 0.0;
     std::string err;
     if (!handle->ws.mkl_solver ||
         !handle->ws.mkl_solver->solve_elastic(handle->ws, m_mech_aos, time_s, rel_res, err)) {
-        handle->ws.last_error = err;
+        handle->ws.last_error = handle->ws.mkl_solver ? err : "MKL PARDISO solver is unavailable";
+        if (out_error != nullptr && !handle->ws.last_error.empty()) {
+            *out_error = handle->ws.last_error.c_str();
+        }
         return FULLMAG_FDM_ERR_INVALID;
     }
     if (out_rel_residual != nullptr) *out_rel_residual = rel_res;

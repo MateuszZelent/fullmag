@@ -1071,17 +1071,25 @@ mod native_impl {
         fn solve_quasistatic(&mut self, m_mech: &[[f64; 3]], time_s: f64) -> Result<f64, RunError> {
             let flat = flatten_vec3_slice(m_mech);
             let mut rel_res = 0.0_f64;
+            let mut error = std::ptr::null();
             let rc = unsafe {
-                ffi::fullmag_fdm_cpu_hpc_solve_quasistatic_at_v1(
+                ffi::fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2(
                     self.raw,
                     flat.as_ptr(),
                     time_s,
                     &mut rel_res,
+                    &mut error,
                 )
             };
             if rc != ffi::FULLMAG_FDM_OK {
+                let detail = if error.is_null() {
+                    String::new()
+                } else {
+                    // The workspace owns this string until the handle is reused.
+                    format!(": {}", unsafe { CStr::from_ptr(error) }.to_string_lossy())
+                };
                 return Err(RunError {
-                    message: format!("fdm_cpu_native_hpc quasistatic MKL PARDISO solve failed: rc={rc}"),
+                    message: format!("fdm_cpu_native_hpc quasistatic MKL PARDISO solve failed: rc={rc}{detail}"),
                 });
             }
             Ok(rel_res)

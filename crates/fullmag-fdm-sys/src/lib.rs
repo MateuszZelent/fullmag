@@ -3357,6 +3357,13 @@ extern "C" {
         time_s: f64,
         out_rel_residual: *mut f64,
     ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2(
+        handle: *mut fullmag_fdm_cpu_hpc_backend,
+        m_mech_aos: *const f64,
+        time_s: f64,
+        out_rel_residual: *mut f64,
+        out_error: *mut *const c_char,
+    ) -> i32;
     pub fn fullmag_fdm_cpu_hpc_advance_stage_v1(
         handle: *mut fullmag_fdm_cpu_hpc_backend,
         t_start_s: f64,

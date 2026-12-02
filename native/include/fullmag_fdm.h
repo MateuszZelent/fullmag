@@ -3252,6 +3252,14 @@ int fullmag_fdm_cpu_hpc_solve_quasistatic_at_v1(
     const double *m_mech_aos,
     double time_s,
     double *out_rel_residual);
+/* On a solver failure, out_error receives the workspace diagnostic when available.
+ * The caller may pass NULL. Copy the borrowed string before reusing or destroying the handle. */
+int fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_mech_aos,
+    double time_s,
+    double *out_rel_residual,
+    const char **out_error);
 int fullmag_fdm_cpu_hpc_advance_stage_v1(
     fullmag_fdm_cpu_hpc_backend *handle,
     double t_start_s,
