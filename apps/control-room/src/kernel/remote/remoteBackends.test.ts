@@ -5,6 +5,7 @@ import {
   canonicalizeSessionResourcePath,
   joinControlRoomApiUrl,
   normalizeControlRoomApiBase,
+  parseRemoteBackendUrl,
   resolveControlRoomWebSocketUrl,
   rewriteSessionScopedApiPath,
   sessionEventsWsPath,
@@ -171,5 +172,129 @@ describe("remoteBackends store", () => {
       useCredentials: false,
     });
     expect(localConn.baseUrl).toBe("http://127.0.0.1:8081/prefix");
+  });
+
+  it("enforces HTTPS outside loopback when useCredentials is true even without a Bearer token", async () => {
+    const rejected = parseRemoteBackendUrl("http://hpc.example.org/backend_1", {
+      hasAuthToken: false,
+      useCredentials: true,
+    });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) {
+      expect(rejected.error).toMatch(/https:\/\//i);
+    }
+
+    const testResult = await testRemoteBackendConnection({
+      baseUrl: "http://hpc.example.org/backend_1",
+      useCredentials: true,
+    });
+    expect(testResult.ok).toBe(false);
+    expect(testResult.error).toMatch(/https:\/\//i);
+
+    expect(() =>
+      remoteBackends.connect({
+        kind: "microlab",
+        baseUrl: "http://hpc.example.org/backend_1",
+        useCredentials: true,
+      }),
+    ).toThrow(/https:\/\//i);
+
+    // Loopback HTTP with useCredentials: true is explicitly allowed.
+    for (const loopbackUrl of [
+      "http://127.0.0.1:3387",
+      "http://localhost:3387",
+      "http://[::1]:3387",
+    ]) {
+      const parsedLoopback = parseRemoteBackendUrl(loopbackUrl, {
+        hasAuthToken: false,
+        useCredentials: true,
+      });
+      expect(parsedLoopback).toEqual({ ok: true, normalizedBaseUrl: loopbackUrl });
+    }
+
+    const localCredConn = remoteBackends.connect({
+      kind: "microlab",
+      baseUrl: "http://127.0.0.1:3387",
+      useCredentials: true,
+    });
+    expect(localCredConn.baseUrl).toBe("http://127.0.0.1:3387");
+    expect(localCredConn.useCredentials).toBe(true);
+  });
+
+  it("re-validates stored connections on sessionStorage hydration and drops tampered entries", () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: {
+        sessionStorage: {
+          getItem: (key: string) => store.get(key) ?? null,
+          setItem: (key: string, value: string) => {
+            store.set(key, value);
+          },
+          removeItem: (key: string) => {
+            store.delete(key);
+          },
+        },
+      },
+    });
+    try {
+      remoteBackends.resetForTests();
+      store.set(
+        "fullmag.remoteBackends.v1",
+        JSON.stringify([
+          {
+            id: "tampered-relative",
+            kind: "direct",
+            label: "Relative",
+            baseUrl: "/relative/evil",
+            useCredentials: false,
+          },
+          {
+            id: "tampered-http-cookies",
+            kind: "microlab",
+            label: "Insecure Cookies",
+            baseUrl: "http://hpc.example.org/backend_1",
+            useCredentials: true,
+          },
+          {
+            id: "tampered-http-token",
+            kind: "direct",
+            label: "Insecure Token",
+            baseUrl: "http://hpc.example.org/backend_2",
+            authToken: "leaked-token",
+            useCredentials: false,
+          },
+          {
+            id: "valid-https",
+            kind: "microlab",
+            label: "Valid HPC",
+            baseUrl: "https://hpc.example.org/backend_1/",
+            useCredentials: true,
+          },
+          {
+            id: "valid-loopback",
+            kind: "microlab",
+            label: "Local Tunnel",
+            baseUrl: "http://127.0.0.1:3387/",
+            useCredentials: true,
+          },
+        ]),
+      );
+
+      const hydrated = remoteBackends.getSnapshot().connections;
+      expect(hydrated.map((conn) => ({ id: conn.id, baseUrl: conn.baseUrl }))).toEqual([
+        { id: "valid-https", baseUrl: "https://hpc.example.org/backend_1" },
+        { id: "valid-loopback", baseUrl: "http://127.0.0.1:3387" },
+      ]);
+    } finally {
+      remoteBackends.resetForTests();
+      if (previousWindow) {
+        Object.defineProperty(globalThis, "window", previousWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, "window");
+      }
+    }
   });
 });

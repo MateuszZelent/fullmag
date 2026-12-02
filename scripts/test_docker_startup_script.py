@@ -1348,5 +1348,118 @@ class ActivationReceiptTests(unittest.TestCase):
         activate.assert_not_called()
 
 
+class ApiBearerAuthHeaderTests(unittest.TestCase):
+    def _mock_response(self, payload: dict):
+        body = json.dumps(payload).encode("utf-8")
+
+        class FakeResponse:
+            status = 200
+
+            def read(self, _limit=None):
+                return body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        return FakeResponse()
+
+    def test_health_and_startup_attach_bearer_token_when_env_set(self) -> None:
+        captured: list = []
+
+        def fake_open(request, timeout=None):
+            captured.append(request)
+            if request.full_url.endswith("/v2/platform/health"):
+                return self._mock_response({"status": "ok", "active_session": False})
+            return self._mock_response({
+                "schema": startup.RESPONSE_SCHEMA,
+                "authorization": startup.AUTHORIZATION_KIND,
+                "request_id": "auth-test-req",
+                "source_sha256": "a" * 64,
+                "status": "waiting_for_solve",
+                "execution": {
+                    "mode": "canonical_live_v2",
+                    "auto_study": True,
+                    "interactive": "script_metadata",
+                    "wait_for_solve": "script_metadata",
+                    "legacy_cli": False,
+                },
+                "session_id": "session-auth-1",
+                "run_id": "run-auth-1",
+                "step_ids": ["step-1"],
+                "scene_revision": 0,
+                "runtime_metadata": {"interactive": True, "wait_for_solve": True},
+            })
+
+        opener = mock.Mock()
+        opener.open.side_effect = fake_open
+        auth = {
+            "schema": startup.AUTHORIZATION_SCHEMA,
+            "authorization": startup.AUTHORIZATION_KIND,
+            "request_id": "auth-test-req",
+            "source_sha256": "a" * 64,
+            "source_relative": "models/scene.py",
+            "source_size_bytes": 12,
+            "container_script_path": "/opt/fullmag/source/models/scene.py",
+            "container_source_root": "/opt/fullmag/source",
+        }
+        with mock.patch.dict(
+            os.environ, {"FULLMAG_API_AUTH_TOKEN": "  docker-api-secret  "}, clear=False
+        ), mock.patch.object(startup.urllib.request, "build_opener", return_value=opener):
+            startup._assert_no_active_session("http://127.0.0.1:8081")
+            startup.activate(auth, api_base="http://127.0.0.1:8081")
+
+        self.assertEqual(len(captured), 2)
+        for request in captured:
+            self.assertEqual(
+                request.get_header("Authorization"),
+                "Bearer docker-api-secret",
+            )
+
+    def test_health_omits_authorization_header_when_env_unset_or_blank(self) -> None:
+        captured: list = []
+
+        def fake_open(request, timeout=None):
+            captured.append(request)
+            return self._mock_response({"status": "ok", "active_session": False})
+
+        opener = mock.Mock()
+        opener.open.side_effect = fake_open
+        with mock.patch.dict(os.environ, {"FULLMAG_API_AUTH_TOKEN": "   "}, clear=False), mock.patch.object(
+            startup.urllib.request, "build_opener", return_value=opener
+        ):
+            startup._assert_no_active_session("http://127.0.0.1:8081")
+
+        self.assertEqual(len(captured), 1)
+        self.assertIsNone(captured[0].get_header("Authorization"))
+
+    def test_retirement_coexists_with_api_bearer_auth_using_operator_header(self) -> None:
+        captured: list = []
+
+        def fake_open(request, timeout=None):
+            captured.append(request)
+            return self._mock_response({
+                "schema": "fullmag.live-workspace-retirement-context.v1",
+                "api_instance_id": "api-1",
+                "request_scope_epoch": "api-1:1",
+                "session_id": None,
+                "run_id": None,
+            })
+
+        opener = mock.Mock()
+        opener.open.side_effect = fake_open
+        op_token = "0123456789abcdef0123456789abcdef"
+        with mock.patch.dict(
+            os.environ, {"FULLMAG_API_AUTH_TOKEN": "remote-api-secret"}, clear=False
+        ), mock.patch.object(startup.urllib.request, "build_opener", return_value=opener):
+            startup._retirement_context("http://127.0.0.1:8081", op_token, timeout=5.0)
+
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].get_header("Authorization"), "Bearer remote-api-secret")
+        self.assertEqual(captured[0].get_header("X-fullmag-operator-token"), op_token)
+
+
 if __name__ == "__main__":
     unittest.main()

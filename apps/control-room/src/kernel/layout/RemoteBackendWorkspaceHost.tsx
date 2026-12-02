@@ -1,15 +1,17 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, ArrowRight, Globe, Layers, Loader2, Plus, RefreshCw, Unplug, X } from "lucide-react";
 
 import { SESSIONS_PATH } from "@/kernel/api/apiPaths";
+import type { PlatformCapabilitiesResource } from "@/kernel/api/apiTypes";
 import { KernelProvider, type KernelConnectionConfig } from "@/kernel/KernelProvider";
 import { useKernel } from "@/kernel/KernelContext";
 import {
   remoteBackends,
   type RemoteBackendConnection,
 } from "@/kernel/remote/remoteBackends";
+import { usePlatformCapabilitiesResource } from "@/kernel/resources/runtimeExplorerResources";
 import { useSessionCollection } from "@/kernel/resources/useSessionCollection";
 import { useSessionBootstrapStatus } from "@/kernel/resources/useSessionStatus";
 import { Button } from "@/shared/ui/Button";
@@ -20,6 +22,160 @@ import { ActiveWorkspaceShell } from "./WorkspaceShellClient";
 
 export interface RemoteBackendWorkspaceHostProps {
   readonly connection: RemoteBackendConnection;
+}
+
+export interface RemoteLobbyExecutionOptions {
+  readonly availableDevices: { readonly cpu: boolean; readonly gpu: boolean };
+  readonly availablePrecisions: { readonly double: boolean; readonly single: boolean };
+  readonly defaultDevice: "cpu" | "gpu";
+  readonly effectiveDevice: "cpu" | "gpu";
+  readonly effectivePrecision: "double" | "single";
+  readonly gpuUnavailableReason: string | null;
+  readonly precisionUnavailableReason: string | null;
+  readonly canCreate: boolean;
+}
+
+function engineMatchesDevice(
+  engineDevice: string,
+  device: "cpu" | "gpu",
+): boolean {
+  const normalized = engineDevice.toLowerCase();
+  return device === "gpu"
+    ? normalized === "gpu" || normalized.startsWith("cuda")
+    : normalized === "cpu";
+}
+
+export function resolveRemoteLobbyExecutionOptions({
+  backend,
+  requestedDevice,
+  requestedPrecision,
+  capabilities,
+  capabilitiesStatus,
+}: {
+  readonly backend: "fdm" | "fem";
+  readonly requestedDevice: "cpu" | "gpu" | null;
+  readonly requestedPrecision: "double" | "single";
+  readonly capabilities: PlatformCapabilitiesResource | null | undefined;
+  readonly capabilitiesStatus?: "idle" | "loading" | "ready" | "stale" | "error";
+}): RemoteLobbyExecutionOptions {
+  const engines = capabilities?.engines;
+  const hasEngineMatrix = Array.isArray(engines) && engines.length > 0;
+
+  if (!hasEngineMatrix) {
+    const gpuUnavailableReason =
+      capabilitiesStatus === "loading"
+        ? "Checking remote GPU solver availability…"
+        : `GPU solver availability is not confirmed for ${backend.toUpperCase()} on this remote backend.`;
+    const precisionUnavailableReason =
+      backend === "fem"
+        ? "FEM solvers require Double (f64)."
+        : "CPU solver supports Double (f64) only.";
+    return {
+      availableDevices: { cpu: true, gpu: false },
+      availablePrecisions: { double: true, single: false },
+      defaultDevice: "cpu",
+      effectiveDevice: "cpu",
+      effectivePrecision: "double",
+      gpuUnavailableReason,
+      precisionUnavailableReason,
+      canCreate: true,
+    };
+  }
+
+  const matchesBackend = (engine: PlatformCapabilitiesResource["engines"][number]) =>
+    engine.backend.toLowerCase() === backend;
+  const isAvailable = (engine: PlatformCapabilitiesResource["engines"][number]) =>
+    engine.status.toLowerCase() === "available";
+
+  const gpuAvailable = engines.some(
+    (engine) =>
+      matchesBackend(engine) &&
+      engineMatchesDevice(engine.device, "gpu") &&
+      isAvailable(engine),
+  );
+  const cpuAvailable = engines.some(
+    (engine) =>
+      matchesBackend(engine) &&
+      engineMatchesDevice(engine.device, "cpu") &&
+      isAvailable(engine),
+  );
+  const defaultDevice: "cpu" | "gpu" = gpuAvailable ? "gpu" : "cpu";
+
+  let effectiveDevice: "cpu" | "gpu";
+  if (requestedDevice === null) {
+    effectiveDevice = defaultDevice;
+  } else if (requestedDevice === "gpu") {
+    effectiveDevice = gpuAvailable ? "gpu" : "cpu";
+  } else {
+    effectiveDevice = cpuAvailable ? "cpu" : defaultDevice;
+  }
+
+  const doubleAvailable = engines.some(
+    (engine) =>
+      matchesBackend(engine) &&
+      engineMatchesDevice(engine.device, effectiveDevice) &&
+      engine.precision.toLowerCase() === "double" &&
+      isAvailable(engine),
+  );
+  const singleAvailable = engines.some(
+    (engine) =>
+      matchesBackend(engine) &&
+      engineMatchesDevice(engine.device, effectiveDevice) &&
+      engine.precision.toLowerCase() === "single" &&
+      isAvailable(engine),
+  );
+
+  const effectivePrecision: "double" | "single" =
+    requestedPrecision === "single" && singleAvailable
+      ? "single"
+      : doubleAvailable
+        ? "double"
+        : singleAvailable
+          ? "single"
+          : "double";
+
+  const unavailableGpuEntry = engines.find(
+    (engine) =>
+      matchesBackend(engine) &&
+      engineMatchesDevice(engine.device, "gpu") &&
+      !isAvailable(engine),
+  );
+  const gpuUnavailableReason = gpuAvailable
+    ? null
+    : unavailableGpuEntry?.status_reason?.trim() ||
+      `${backend.toUpperCase()} GPU solver is unavailable on this remote backend.`;
+
+  const unavailableSingleEntry = engines.find(
+    (engine) =>
+      matchesBackend(engine) &&
+      engineMatchesDevice(engine.device, effectiveDevice) &&
+      engine.precision.toLowerCase() === "single" &&
+      !isAvailable(engine),
+  );
+  const precisionUnavailableReason = singleAvailable
+    ? null
+    : unavailableSingleEntry?.status_reason?.trim() ||
+      (backend === "fem"
+        ? "FEM solvers require Double (f64)."
+        : effectiveDevice === "cpu"
+          ? "CPU solver supports Double (f64) only."
+          : `Single (f32) is unavailable for ${backend.toUpperCase()} on ${effectiveDevice.toUpperCase()}.`);
+
+  const deviceSelectedAvailable =
+    effectiveDevice === "gpu" ? gpuAvailable : cpuAvailable;
+  const precisionSelectedAvailable =
+    effectivePrecision === "double" ? doubleAvailable : singleAvailable;
+
+  return {
+    availableDevices: { cpu: cpuAvailable, gpu: gpuAvailable },
+    availablePrecisions: { double: doubleAvailable, single: singleAvailable },
+    defaultDevice,
+    effectiveDevice,
+    effectivePrecision,
+    gpuUnavailableReason,
+    precisionUnavailableReason,
+    canCreate: deviceSelectedAvailable && precisionSelectedAvailable,
+  };
 }
 
 /**
@@ -103,12 +259,32 @@ export function RemoteBackendWorkspaceHost({
         </div>
       </header>
       <div className="relative flex min-h-0 flex-1 flex-col">
-        <KernelProvider connection={kernelConnection} key={connection.id}>
+        <KernelProvider
+          connection={kernelConnection}
+          key={connection.id}
+          sessionRuntimeEnabled={Boolean(connection.activeSessionId)}
+        >
+          <RemoteActiveSessionSync connectionId={connection.id} />
           <RemoteBackendBody connection={connection} />
         </KernelProvider>
       </div>
     </div>
   );
+}
+
+function RemoteActiveSessionSync({
+  connectionId,
+}: {
+  readonly connectionId: string;
+}) {
+  const kernel = useKernel();
+  useEffect(() => {
+    if (typeof kernel.api.subscribeActiveSessionId !== "function") return;
+    return kernel.api.subscribeActiveSessionId((nextSessionId) => {
+      remoteBackends.setActiveSessionId(connectionId, nextSessionId);
+    });
+  }, [connectionId, kernel.api]);
+  return null;
 }
 
 function RemoteBackendBody({
@@ -191,13 +367,26 @@ function RemoteBackendLobby({
 }) {
   const kernel = useKernel();
   const sessions = useSessionCollection();
+  const platformCapabilities = usePlatformCapabilitiesResource();
   const [name, setName] = useState("Remote Simulation");
   const [backend, setBackend] = useState<"fdm" | "fem">("fdm");
-  const [device, setDevice] = useState<"cpu" | "gpu">("gpu");
+  const [requestedDevice, setRequestedDevice] = useState<"cpu" | "gpu" | null>(null);
   const [precision, setPrecision] = useState<"double" | "single">("double");
   const [creating, setCreating] = useState(false);
   const [closingId, setClosingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const execution = useMemo(
+    () =>
+      resolveRemoteLobbyExecutionOptions({
+        backend,
+        capabilities: platformCapabilities.data,
+        capabilitiesStatus: platformCapabilities.status,
+        requestedDevice,
+        requestedPrecision: precision,
+      }),
+    [backend, platformCapabilities.data, platformCapabilities.status, precision, requestedDevice],
+  );
 
   const liveSessions =
     sessions.resource.data?.sessions.filter((entry) => entry.status !== "preview") ?? [];
@@ -221,16 +410,15 @@ function RemoteBackendLobby({
   };
 
   const handleCreateSession = async () => {
-    if (!name.trim() || creating) return;
+    if (!name.trim() || creating || !execution.canCreate) return;
     setCreating(true);
     setError(null);
     try {
-      const effectivePrecision = backend === "fem" ? "double" : precision;
       const created = await kernel.api.sessions.create({
         backend,
-        device,
+        device: execution.effectiveDevice,
         name: name.trim(),
-        precision: effectivePrecision,
+        precision: execution.effectivePrecision,
         create_new_slot: true,
         replace_current: false,
       });
@@ -372,6 +560,7 @@ function RemoteBackendLobby({
               onValueChange={(value) => {
                 const nextBackend = value as "fdm" | "fem";
                 setBackend(nextBackend);
+                setRequestedDevice(null);
                 if (nextBackend === "fem") {
                   setPrecision("double");
                 }
@@ -385,12 +574,23 @@ function RemoteBackendLobby({
               aria-label="Remote simulation device"
               disabled={creating}
               options={[
-                { label: "GPU", value: "gpu" },
-                { label: "CPU", value: "cpu" },
+                { label: "GPU", value: "gpu", disabled: !execution.availableDevices.gpu },
+                { label: "CPU", value: "cpu", disabled: !execution.availableDevices.cpu },
               ]}
-              value={device}
-              onValueChange={(value) => setDevice(value as "cpu" | "gpu")}
+              value={execution.effectiveDevice}
+              onValueChange={(value) => {
+                const nextDevice = value as "cpu" | "gpu";
+                setRequestedDevice(nextDevice);
+                if (nextDevice === "cpu") {
+                  setPrecision("double");
+                }
+              }}
             />
+            {execution.gpuUnavailableReason ? (
+              <span className="text-[11px] text-fm-muted">
+                {execution.gpuUnavailableReason}
+              </span>
+            ) : null}
           </div>
 
           <div className="flex flex-col gap-1">
@@ -399,16 +599,29 @@ function RemoteBackendLobby({
               aria-label="Remote simulation precision"
               disabled={creating}
               options={[
-                { label: "Double (f64)", value: "double" },
-                { label: "Single (f32)", value: "single", disabled: backend === "fem" },
+                {
+                  label: "Double (f64)",
+                  value: "double",
+                  disabled: !execution.availablePrecisions.double,
+                },
+                {
+                  label: "Single (f32)",
+                  value: "single",
+                  disabled: !execution.availablePrecisions.single,
+                },
               ]}
-              value={backend === "fem" ? "double" : precision}
+              value={execution.effectivePrecision}
               onValueChange={(value) => setPrecision(value as "double" | "single")}
             />
+            {execution.precisionUnavailableReason ? (
+              <span className="text-[11px] text-fm-muted">
+                {execution.precisionUnavailableReason}
+              </span>
+            ) : null}
           </div>
 
           <div className="flex items-end justify-end sm:col-span-2">
-            <Button disabled={!name.trim() || creating} size="sm" type="submit">
+            <Button disabled={!name.trim() || creating || !execution.canCreate} size="sm" type="submit">
               {creating ? (
                 <>
                   <Loader2 aria-hidden="true" className="animate-spin" size={14} />

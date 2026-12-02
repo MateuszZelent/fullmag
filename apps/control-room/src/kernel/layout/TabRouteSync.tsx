@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { DiscoveredInstance } from "../api/apiTypes";
 import { useKernel } from "../KernelContext";
@@ -15,6 +15,7 @@ import { sessionPreviewSelection, useSessionPreviewSelection } from "./sessionPr
 import { instanceTabs, isEmbeddedInstanceTab, useInstanceTabs } from "./instanceTabs";
 import {
   activeTabRoute,
+  bindShownTabRouteSessionId,
   parseTabRoute,
   resolveTabRoute,
   tabRouteChangePushes,
@@ -88,6 +89,10 @@ export function TabRouteSync() {
     typeof window === "undefined" ? null : locationRoute(),
   );
   const handled = useRef<TabRoute | null>(null);
+  const lastShownLocalSessionRef = useRef<{
+    readonly href: string;
+    readonly sessionId: string;
+  } | null>(null);
 
   useEffect(() => {
     const onPopState = () => setRequested(locationRoute());
@@ -96,7 +101,10 @@ export function TabRouteSync() {
   }, []);
 
   const collection = sessions.resource.data;
-  const liveSessions = collection?.sessions.filter((entry) => entry.status !== "preview") ?? [];
+  const liveSessions = useMemo(
+    () => collection?.sessions.filter((entry) => entry.status !== "preview") ?? [],
+    [collection],
+  );
   const activeSession =
     (activeSessionId
       ? liveSessions.find((entry) => entry.session_id === activeSessionId)
@@ -145,14 +153,22 @@ export function TabRouteSync() {
     const { activePort, openPorts } = instanceTabs.getSnapshot();
     const { activeTabId: activeAnalyzeTabId } = analyzeSessionTabs.getSnapshot();
     const byPort = instances ? new Map(instances.map((instance) => [instance.port, instance])) : null;
-    const effectiveActiveSessionId = api.getActiveSessionId() ?? activeSession?.session_id ?? null;
+    const apiSessionId = api.getActiveSessionId();
+    const resolvedActiveSession = apiSessionId
+      ? liveSessions.find((entry) => entry.session_id === apiSessionId) ?? null
+      : null;
+    const effectiveActiveSessionId =
+      resolvedActiveSession?.session_id ?? activeSession?.session_id ?? null;
+    const effectiveSessionName = resolvedActiveSession
+      ? resolvedActiveSession.name
+      : currentSessionName;
     const route = activeTabRoute({
       homeOpen: homeView.isOpen(),
       activePort,
       activeAnalyzeTabId,
       activeSessionId: effectiveActiveSessionId,
       localSessionCount: liveSessions.length,
-      currentSessionName,
+      currentSessionName: effectiveSessionName,
       instances: byPort,
       previewId: sessionPreviewSelection.getSnapshot(),
     });
@@ -165,10 +181,16 @@ export function TabRouteSync() {
             ? analyzeSessionTabs.getTab(route.id)?.title || "Analyze Studio"
             : route.kind === "preview"
               ? collection.sessions.find((entry) => entry.session_id === route.id)?.name || "Model preview"
-              : currentSessionName || "Untitled simulation"
+              : effectiveSessionName || "Untitled simulation"
     } | ${APP_TITLE}`;
 
-    const shown = locationRoute();
+    const currentHref = `${window.location.pathname}${window.location.search}`;
+    const shown = bindShownTabRouteSessionId(locationRoute(), {
+      currentHref,
+      lastShownHref: lastShownLocalSessionRef.current?.href ?? null,
+      lastActiveSessionId: lastShownLocalSessionRef.current?.sessionId ?? null,
+      liveSessions,
+    });
     const closedPreview = sessionPreviewSelection.takeClosed();
     const closedAnalyzeTab = analyzeSessionTabs.takeClosed();
     // Until discovery names an instance's session, keep the address that
@@ -177,12 +199,20 @@ export function TabRouteSync() {
       return;
     }
     const href = tabRouteHref(route, window.location.search);
-    if (href === `${window.location.pathname}${window.location.search}`) return;
+    const nextLocalSessionRecord =
+      route.kind === "session" && route.port === null && route.sessionId
+        ? { href, sessionId: route.sessionId }
+        : null;
+    if (href === currentHref) {
+      lastShownLocalSessionRef.current = nextLocalSessionRecord;
+      return;
+    }
     if (!correction && tabRouteChangePushes(shown, route, openPorts, closedPreview, closedAnalyzeTab)) {
       window.history.pushState(null, "", href);
     } else {
       window.history.replaceState(null, "", href);
     }
+    lastShownLocalSessionRef.current = nextLocalSessionRecord;
     notifyTabRouteAddressChanged();
   }, [
     activeSession?.session_id,

@@ -50,6 +50,7 @@ impl LivePublisherScope {
     pub(crate) fn send(&self, session_id: &str, mut request: reqwest::blocking::RequestBuilder) -> Result<()> {
         let mut binding = self.binding.lock().map_err(|_| anyhow!("publisher scope lock poisoned"))?;
         let previous = binding.as_ref().map_err(|error| anyhow!(error.clone()))?.clone();
+        request = super::with_api_auth(request);
         if let Some(scope) = previous.as_ref() {
             scope.validate(session_id)?;
             request = request.header(HEADER_NAME, scope.header());

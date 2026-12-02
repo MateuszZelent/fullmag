@@ -1450,6 +1450,88 @@ mod control_room_guard_tests {
     }
 
     #[test]
+    fn api_auth_token_attaches_bearer_header_to_backend_probes_and_requests() {
+        // Pure request formatting tests (no global env mutation needed).
+        let unauth_bridge = super::build_api_bridge_probe_request(None);
+        assert!(
+            !unauth_bridge.to_ascii_lowercase().contains("authorization:"),
+            "unauthenticated bridge probe must omit Authorization: {unauth_bridge}"
+        );
+        let unauth_openapi = super::build_api_openapi_probe_request(Some("   "));
+        assert!(
+            !unauth_openapi.to_ascii_lowercase().contains("authorization:"),
+            "whitespace-only token must omit Authorization: {unauth_openapi}"
+        );
+        let invalid_crlf = super::build_api_openapi_probe_request(Some("bad\r\nX-Injected: 1"));
+        assert!(
+            !invalid_crlf.to_ascii_lowercase().contains("authorization:"),
+            "CR/LF token must be rejected: {invalid_crlf}"
+        );
+
+        let auth_bridge = super::build_api_bridge_probe_request(Some("  cli-secret-token  "));
+        assert!(
+            auth_bridge.contains("Authorization: Bearer cli-secret-token\r\n"),
+            "bridge probe must include trimmed Bearer token: {auth_bridge}"
+        );
+        let auth_openapi = super::build_api_openapi_probe_request(Some("cli-secret-token"));
+        assert!(
+            auth_openapi.contains("Authorization: Bearer cli-secret-token\r\n"),
+            "OpenAPI probe must include Bearer token: {auth_openapi}"
+        );
+
+        // End-to-end loopback verification with FULLMAG_API_AUTH_TOKEN set.
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os(super::API_AUTH_TOKEN_ENV);
+        std::env::set_var(super::API_AUTH_TOKEN_ENV, "  loopback-cli-token  ");
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::from(super::LOOPBACK_V4_OCTETS), 0))
+            .expect("auth probe listener should bind");
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_server = Arc::clone(&captured);
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0_u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    captured_server
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                }
+            }
+        });
+
+        let _ = super::api_openapi_is_compatible_with_identity(port, true);
+        let resp = super::with_api_auth(
+            super::current_live_api_client().get(format!("http://127.0.0.1:{port}/v2/sessions/current/status")),
+        )
+        .send()
+        .expect("reqwest with_api_auth request should succeed");
+        assert!(resp.status().is_success());
+        let _ = server.join();
+
+        match previous {
+            Some(val) => std::env::set_var(super::API_AUTH_TOKEN_ENV, val),
+            None => std::env::remove_var(super::API_AUTH_TOKEN_ENV),
+        }
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for req in requests.iter() {
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer loopback-cli-token"),
+                "backend request missing expected Bearer header: {req}"
+            );
+        }
+    }
+
+    #[test]
     fn packaged_install_root_is_derived_from_bin_executable() {
         let root =
             std::env::temp_dir().join(format!("fullmag-packaged-root-{}", std::process::id()));
@@ -2297,6 +2379,48 @@ fn api_bridge_is_ready_for_startup(port: u16) -> bool {
     api_bridge_is_ready_with_identity(port, true)
 }
 
+pub(crate) const API_AUTH_TOKEN_ENV: &str = "FULLMAG_API_AUTH_TOKEN";
+
+pub(crate) fn api_auth_token_from_env() -> Option<String> {
+    std::env::var(API_AUTH_TOKEN_ENV)
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|trimmed| !trimmed.is_empty() && !trimmed.contains(['\r', '\n']))
+}
+
+fn format_api_auth_header_line(token: Option<&str>) -> String {
+    match token
+        .map(str::trim)
+        .filter(|trimmed| !trimmed.is_empty() && !trimmed.contains(['\r', '\n']))
+    {
+        Some(token) => format!("Authorization: Bearer {token}\r\n"),
+        None => String::new(),
+    }
+}
+
+fn build_api_bridge_probe_request(token: Option<&str>) -> String {
+    format!(
+        "POST /v1/internal/live/current/snapshot HTTP/1.1\r\nHost: localhost\r\n{}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        format_api_auth_header_line(token),
+    )
+}
+
+fn build_api_openapi_probe_request(token: Option<&str>) -> String {
+    format!(
+        "GET /v2/platform/openapi.json HTTP/1.1\r\nHost: localhost\r\n{}Connection: close\r\n\r\n",
+        format_api_auth_header_line(token),
+    )
+}
+
+pub(crate) fn with_api_auth(
+    request: reqwest::blocking::RequestBuilder,
+) -> reqwest::blocking::RequestBuilder {
+    match api_auth_token_from_env() {
+        Some(token) => request.bearer_auth(token),
+        None => request,
+    }
+}
+
 fn api_bridge_is_ready_with_identity(port: u16, allow_unknown_snapshot: bool) -> bool {
     if !api_is_ready(port) {
         return false;
@@ -2317,15 +2441,8 @@ fn api_bridge_is_ready_with_identity(port: u16, allow_unknown_snapshot: bool) ->
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
-    let request = concat!(
-        "POST /v1/internal/live/current/snapshot HTTP/1.1\r\n",
-        "Host: localhost\r\n",
-        "Content-Type: application/json\r\n",
-        "Content-Length: 2\r\n",
-        "Connection: close\r\n",
-        "\r\n",
-        "{}",
-    );
+    let token = api_auth_token_from_env();
+    let request = build_api_bridge_probe_request(token.as_deref());
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
@@ -2357,10 +2474,9 @@ fn api_openapi_is_compatible_with_identity(port: u16, allow_unknown_snapshot: bo
     // healthy API as incompatible.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
-    if stream
-        .write_all(b"GET /v2/platform/openapi.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
+    let token = api_auth_token_from_env();
+    let request = build_api_openapi_probe_request(token.as_deref());
+    if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
     let mut response = String::new();
@@ -2497,8 +2613,11 @@ pub(crate) struct TerminalSnapshotOwner {
 }
 
 pub(crate) fn capture_terminal_snapshot_owner(session_id: &str, run_id: &str) -> Result<Option<TerminalSnapshotOwner>> {
-    let response = current_live_api_client().get(format!("{}/v2/sessions/current/status", api_base_url()))
-        .send().context("terminal owner status request failed")?;
+    let response = with_api_auth(
+        current_live_api_client().get(format!("{}/v2/sessions/current/status", api_base_url())),
+    )
+    .send()
+    .context("terminal owner status request failed")?;
     if response.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
     let status: serde_json::Value = response.error_for_status()
         .context("terminal owner status unavailable")?.json().context("terminal owner status malformed")?;
@@ -2936,16 +3055,15 @@ mod live_delta_routing_tests {
 /// `overrides`, `quantity`, `clip`, `vector_style`, `layers`, etc.).
 /// Errors are non-fatal — the control room opens with defaults if the PATCH fails.
 pub(crate) fn sync_initial_visualization_state(patch: serde_json::Value) -> Result<()> {
-    current_live_api_client()
-        .patch(format!(
-            "{}/v2/sessions/current/visualization/state",
-            api_base_url()
-        ))
-        .json(&patch)
-        .send()
-        .context("failed to apply initial visualization state")?
-        .error_for_status()
-        .context("visualization state patch endpoint returned error")?;
+    with_api_auth(current_live_api_client().patch(format!(
+        "{}/v2/sessions/current/visualization/state",
+        api_base_url()
+    )))
+    .json(&patch)
+    .send()
+    .context("failed to apply initial visualization state")?
+    .error_for_status()
+    .context("visualization state patch endpoint returned error")?;
     Ok(())
 }
 
@@ -3495,13 +3613,12 @@ fn verify_owned_restart_consumer(
         .build()?;
     let url = format!("http://127.0.0.1:{}", api_port());
     let before_scene = if scene_case {
-        client.post(format!("{url}/v2/sessions"))
+        with_api_auth(client.post(format!("{url}/v2/sessions")))
             .header("x-fullmag-api-instance", old_instance)
             .json(&serde_json::json!({"name":"Native consumer model", "backend":"fdm", "device":"cpu", "precision":"double"}))
             .send()?.error_for_status()?;
         Some(
-            client
-                .get(format!("{url}/v2/sessions/current/model/scene"))
+            with_api_auth(client.get(format!("{url}/v2/sessions/current/model/scene")))
                 .header("x-fullmag-api-instance", old_instance)
                 .send()?
                 .error_for_status()?
@@ -3775,8 +3892,7 @@ pub(crate) fn verify_development_api_owner() -> Result<()> {
         .timeout(Duration::from_secs(5))
         .build()?;
     let url = format!("http://127.0.0.1:{}", api_port());
-    let response = client
-        .get(format!("{url}/v2/platform/development-backend"))
+    let response = with_api_auth(client.get(format!("{url}/v2/platform/development-backend")))
         .send()?
         .error_for_status()?;
     let instance = response

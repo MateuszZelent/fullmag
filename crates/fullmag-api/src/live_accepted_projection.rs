@@ -320,11 +320,16 @@ struct DurableProjection {
 /// Spawn a per-session read-model projector that runs independently for `state`'s
 /// bound `LiveSessionContext` and exits cleanly when cancelled on session close.
 pub(crate) fn spawn_for_session(state: Arc<AppState>, session_id: String) {
-    if !crate::live_accepted_execution::docker_api_only_runtime() {
+    #[cfg(test)]
+    let enabled =
+        crate::live_accepted_execution::docker_api_only_runtime() || state.force_session_projector_for_test;
+    #[cfg(not(test))]
+    let enabled = crate::live_accepted_execution::docker_api_only_runtime();
+    if !enabled {
         return;
     }
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    state.register_session_projector(session_id, cancel_tx);
+    state.register_session_projector(session_id, state.bound_session.context_id, cancel_tx);
     tokio::spawn(run_projector_loop(state, Some(cancel_rx)));
 }
 

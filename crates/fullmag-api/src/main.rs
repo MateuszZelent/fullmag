@@ -1787,6 +1787,8 @@ mod scratch_session_lifecycle_tests {
 
     #[tokio::test]
     async fn stale_runner_snapshot_cannot_reinstall_a_replaced_session() {
+        use tower::ServiceExt;
+
         let state = crate::router_v2::tests::test_app_state();
         let (_, Json(first)) = crate::router_v2::handlers::sessions::create(
             State(state.clone()),
@@ -1804,6 +1806,15 @@ mod scratch_session_lifecycle_tests {
         )
         .await
         .expect("first session must be created");
+        let first_snapshot = state
+            .get_live_session(&first.session_id)
+            .expect("first session registered")
+            .current_live_state
+            .read()
+            .await
+            .clone()
+            .expect("first session snapshot");
+
         let (_, Json(replacement)) = crate::router_v2::handlers::sessions::create(
             State(state.clone()),
             Json(crate::schemas::sessions::CreateSessionRequest {
@@ -1820,41 +1831,72 @@ mod scratch_session_lifecycle_tests {
         )
         .await
         .expect("replacement session must be created");
-        state.current_display_selection.write().await.revision = 7;
+        let replacement_ctx = state
+            .get_live_session(&replacement.session_id)
+            .expect("replacement session registered");
+        replacement_ctx.current_display_selection.write().await.revision = 7;
+
+        // Send a FULL delayed runner snapshot (with `session: Some(...)`, `run`, `metadata`)
+        // for replaced session A against the root unpinned v1 snapshot path where
+        // `bound_session` is empty. It MUST be rejected and must NOT reinstall A.
+        let full_stale_request = CurrentLiveSnapshotRequest {
+            frozen_spins_runtime_status: None,
+            session_id: first.session_id.clone(),
+            session: Some(first_snapshot.session.clone()),
+            session_status: Some("running".to_string()),
+            metadata: Some(json!({ "source": "delayed-runner" })),
+            mesh_workspace: None,
+            stage_execution: None,
+            simulation_preparation: None,
+            run: Some(RunManifest {
+                run_id: first_snapshot.session.run_id.clone(),
+                session_id: first.session_id.clone(),
+                status: "running".to_string(),
+                total_steps: 10,
+                final_time: None,
+                final_e_ex: None,
+                final_e_demag: None,
+                final_e_ext: None,
+                final_e_ani: None,
+                final_e_dmi: None,
+                final_e_rotated_dmi: None,
+                final_e_total: None,
+                artifact_dir: ".".to_string(),
+            }),
+            live_state: None,
+            coupled_checkpoint: None,
+            latest_scalar_row: None,
+            latest_fields: None,
+            replace_latest_fields: false,
+            field_generation: None,
+            preview_fields: None,
+            clear_preview_cache: false,
+            engine_log: None,
+            solver_profile: None,
+            fem_mesh: None,
+        };
 
         let stale = sync_current_live_snapshot(
             State(state.clone()),
-            Json(CurrentLiveSnapshotRequest {
-                frozen_spins_runtime_status: None,
-                session_id: first.session_id,
-                session: None,
-                session_status: None,
-                metadata: None,
-                mesh_workspace: None,
-                stage_execution: None,
-                simulation_preparation: None,
-                run: None,
-                live_state: None,
-                coupled_checkpoint: None,
-                latest_scalar_row: None,
-                latest_fields: None,
-                replace_latest_fields: false,
-                field_generation: None,
-                preview_fields: None,
-                clear_preview_cache: false,
-                engine_log: None,
-                solver_profile: None,
-                fem_mesh: None,
-            }),
+            Json(full_stale_request),
         )
         .await;
 
         assert_eq!(
-            stale.expect_err("stale session must be rejected").status,
+            stale.expect_err("full stale session snapshot must be rejected").status,
             StatusCode::CONFLICT
+        );
+        assert!(
+            state.get_live_session(&first.session_id).is_none(),
+            "replaced session A must remain absent from live_sessions"
+        );
+        assert!(
+            state.bound_session.current_live_state.read().await.is_none(),
+            "bound_session must not be populated with replaced session A"
         );
         assert_eq!(
             state
+                .current_live_session()
                 .current_live_state
                 .read()
                 .await
@@ -1862,7 +1904,39 @@ mod scratch_session_lifecycle_tests {
                 .map(|snapshot| snapshot.session.session_id.as_str()),
             Some(replacement.session_id.as_str())
         );
-        assert_eq!(state.current_display_selection.read().await.revision, 7);
+        assert_eq!(
+            replacement_ctx.current_display_selection.read().await.revision,
+            7
+        );
+
+        let app = crate::router_v2::build_v2_app(state.clone());
+        let list_resp = app
+            .oneshot(
+                axum::http::Request::get("/v2/sessions")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
+        let listed_ids: Vec<&str> = list_json["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["session_id"].as_str())
+            .collect();
+        assert!(
+            !listed_ids.contains(&first.session_id.as_str()),
+            "GET /v2/sessions must not contain replaced session A: {listed_ids:?}"
+        );
+        assert!(
+            listed_ids.contains(&replacement.session_id.as_str()),
+            "GET /v2/sessions must contain replacement session B: {listed_ids:?}"
+        );
     }
 
     #[tokio::test]
@@ -1884,18 +1958,25 @@ mod scratch_session_lifecycle_tests {
         )
         .await
         .expect("first session must be created");
+        let first_ctx = state
+            .get_live_session(&first.session_id)
+            .expect("first session registered");
+        let first_state = state.with_live_session(first_ctx.clone());
         let hook = crate::types::CurrentLiveRealtimeBeforeSendHook {
             admitted: Arc::new(tokio::sync::Notify::new()),
             resume: Arc::new(tokio::sync::Notify::new()),
         };
         *state.current_live_realtime_before_send_hook.lock().await = Some(hook.clone());
-        let mut events = state.current_live_realtime_events.subscribe();
+        let mut first_events = first_ctx.current_live_realtime_events.subscribe();
 
         let scope_header = {
-            let current = state.current_live_state.read().await;
-            current_live_publisher_scope_header(&state, current.as_ref().expect("current session"))
+            let current = first_ctx.current_live_state.read().await;
+            current_live_publisher_scope_header(
+                &first_state,
+                current.as_ref().expect("current session"),
+            )
         };
-        let runner_state = state.clone();
+        let runner_state = first_state.clone();
         let runner_session_id = first.session_id.clone();
         let runner = tokio::spawn(async move {
             use tower::ServiceExt;
@@ -1907,6 +1988,31 @@ mod scratch_session_lifecycle_tests {
                 .with_state(runner_state);
             let body = json!({
                 "session_id": runner_session_id,
+                "live_state": {
+                    "status": "completed",
+                    "updated_at_unix_ms": 1234,
+                    "latest_step": {
+                        "kind": "physical_observation",
+                        "step": 1,
+                        "time": 1.0e-12,
+                        "dt": 1.0e-15,
+                        "e_ex": 0.0,
+                        "e_demag": 0.0,
+                        "e_ext": 0.0,
+                        "e_ani": 0.0,
+                        "e_dmi": 0.0,
+                        "e_total": 0.0,
+                        "max_dm_dt": 0.0,
+                        "max_h_eff": 0.0,
+                        "max_h_demag": 0.0,
+                        "max_torque_Apm": 0.0,
+                        "max_torque_T": 0.0,
+                        "wall_time_ns": 0,
+                        "grid": [1, 1, 1],
+                        "magnetization": [0.0, 0.0, 1.0],
+                        "finished": true
+                    }
+                },
                 "latest_fields": {
                     "H_eff": {
                         "values": [[0.0, 1.0, 0.0]],
@@ -1967,7 +2073,7 @@ mod scratch_session_lifecycle_tests {
             .expect("replacement must be created");
 
         let runner_event =
-            tokio::time::timeout(std::time::Duration::from_millis(100), events.recv())
+            tokio::time::timeout(std::time::Duration::from_millis(100), first_events.recv())
                 .await
                 .expect("runner must publish before replacement")
                 .expect("realtime channel must remain open");
@@ -1978,20 +2084,14 @@ mod scratch_session_lifecycle_tests {
             LiveRealtimeServerEvent::ResourceBatchChanged { ref session_id, .. }
                 if session_id == &first.session_id
         ));
-        let replacement_event =
-            tokio::time::timeout(std::time::Duration::from_millis(100), events.recv())
-                .await
-                .expect("replacement must publish after runner")
-                .expect("realtime channel must remain open");
-        let replacement_event: LiveRealtimeServerEvent =
-            serde_json::from_str(&replacement_event.json)
-                .expect("replacement event must serialize");
-        assert!(matches!(
-            replacement_event,
-            LiveRealtimeServerEvent::ResourceBatchChanged { ref session_id, .. }
-                if session_id == &replacement.session_id
-        ));
-        let replay = state.current_live_realtime_replay.lock().await;
+        let replacement_ctx = state
+            .get_live_session(&replacement.session_id)
+            .expect("replacement session registered");
+        let replay = replacement_ctx.current_live_realtime_replay.lock().await;
+        assert!(
+            !replay.is_empty(),
+            "replacement must publish its initial realtime invalidation"
+        );
         assert!(replay.iter().all(|record| {
             matches!(
                 serde_json::from_str::<LiveRealtimeServerEvent>(&record.json),
@@ -2655,6 +2755,16 @@ async fn run_api_server() {
         "[fullmag-api] bootstrap phase=app_state state=start elapsed_ms={}",
         bootstrap_started.elapsed().as_millis()
     );
+    #[cfg(test)]
+    let shared_realtime_hook = Arc::new(tokio::sync::Mutex::new(None));
+    #[cfg(test)]
+    let bound_session = Arc::new(crate::types::LiveSessionContext::new_with_shared_hook(
+        256,
+        0,
+        shared_realtime_hook.clone(),
+    ));
+    #[cfg(not(test))]
+    let bound_session = Arc::new(crate::types::LiveSessionContext::new(256, 0));
     let state = Arc::new(AppState {
         api_started_at: bootstrap_started,
         development_admission: Default::default(),
@@ -2679,11 +2789,16 @@ async fn run_api_server() {
         feature_flags,
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
+        has_hosted_live_session: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
         current_session_id: Arc::new(std::sync::RwLock::new(None)),
         live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
         session_router_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
-        bound_session: Arc::new(crate::types::LiveSessionContext::new(256, 0)),
+        #[cfg(test)]
+        current_live_realtime_before_send_hook: shared_realtime_hook,
+        #[cfg(test)]
+        force_session_projector_for_test: false,
+        bound_session,
     });
 
     // Observe the supervisor-owned fence before any startup path can restore or
@@ -4634,9 +4749,18 @@ where
             }
             Some(_) => return Err(ApiError::conflict("current_live_session_mismatch")),
             _ => {
+                let has_hosted = state.has_hosted_live_session.load(Ordering::Acquire);
+                let registry_non_empty = !state.all_live_sessions().is_empty();
                 if !matches!(kind, CurrentLiveSyncKind::Snapshot)
-                    || router_v2::middleware::session_scope::current_expected_session_scope().is_some()
-                { return Err(ApiError::conflict("current_live_publisher_bootstrap_scope_invalid")); }
+                    || router_v2::middleware::session_scope::current_expected_session_scope()
+                        .is_some()
+                    || has_hosted
+                    || registry_non_empty
+                {
+                    return Err(ApiError::conflict(
+                        "current_live_publisher_bootstrap_scope_invalid",
+                    ));
+                }
                 (
                 default_current_live_state(&CurrentLiveSnapshotRequest {
                     frozen_spins_runtime_status: None,
@@ -4844,7 +4968,18 @@ where
         .then(|| next.session.session_id.clone());
     {
         let mut current = state.current_live_state.write().await;
+        if let Some(ref bootstrap_id) = registered_bootstrap_session_id {
+            if !state.try_claim_initial_bootstrap_session(
+                bootstrap_id.clone(),
+                state.bound_session.clone(),
+            ) {
+                return Err(ApiError::conflict(
+                    "current_live_publisher_bootstrap_scope_invalid",
+                ));
+            }
+        }
         if let Some(epoch) = first_session_epoch {
+            let _ = state.bound_session.closed_tx.send(false);
             state
                 .current_live_session_epoch
                 .store(epoch, Ordering::Release);
@@ -4853,12 +4988,6 @@ where
         *current = Some(next);
     }
     if let Some(bootstrap_id) = registered_bootstrap_session_id {
-        state.register_or_rekey_live_session(
-            None,
-            bootstrap_id.clone(),
-            state.bound_session.clone(),
-            state.current_session_id().is_none(),
-        );
         state.ensure_session_projector(bootstrap_id, state.bound_session.clone());
     }
     if !matches!(kind, CurrentLiveSyncKind::AuthoringGridSnapshot) {
@@ -5117,7 +5246,8 @@ pub(crate) async fn handle_current_live_realtime_ws(
     context: CurrentLiveRequestContext,
     after_seq: u64,
 ) {
-    if !current_live_realtime_ws_scope_active(&state, &context).await {
+    let mut closed_rx = state.closed_tx.subscribe();
+    if *closed_rx.borrow() || !current_live_realtime_ws_scope_active(&state, &context).await {
         return;
     }
     let mut rx = state.current_live_realtime_events.subscribe();
@@ -5202,8 +5332,30 @@ pub(crate) async fn handle_current_live_realtime_ws(
     let mut heartbeat_deadline =
         Instant::now() + current_live_realtime_heartbeat_duration(&state).await;
 
+    if *closed_rx.borrow() || !current_live_realtime_ws_scope_active(&state, &context).await {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            socket.send(Message::Close(None)),
+        )
+        .await;
+        return;
+    }
+
     loop {
         tokio::select! {
+            changed = closed_rx.changed() => {
+                if changed.is_err()
+                    || *closed_rx.borrow()
+                    || !current_live_realtime_ws_scope_active(&state, &context).await
+                {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(200),
+                        socket.send(Message::Close(None)),
+                    )
+                    .await;
+                    break;
+                }
+            }
             result = rx.recv() => {
                 if !current_live_realtime_ws_scope_active(&state, &context).await {
                     break;

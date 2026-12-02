@@ -1709,6 +1709,7 @@ async fn get_current_session(State(state): State<Arc<AppState>>) -> Result<Json<
         .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
     let script = crate::script::session_script_summary(
         state.current_workspace_root.as_path(),
+        &snapshot.session.session_id,
         &snapshot.session.script_path,
         true,
     );

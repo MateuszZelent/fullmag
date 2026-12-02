@@ -58,7 +58,10 @@ import {
 import { recordDiagnosticBrowserSnapshot } from "./performance/diagnostic-recorder/diagnosticBrowserSnapshot";
 import { installDiagnosticConsoleCapture } from "./performance/diagnostic-recorder/diagnosticConsoleCapture";
 import { resolveDiagnosticRecorderConfig } from "./performance/diagnostic-recorder/diagnosticRecorderConfig";
-import { sessionErrorStore } from "./diagnostics/sessionErrorStore";
+import {
+  buildSessionErrorScopeKey,
+  sessionErrorStore,
+} from "./diagnostics/sessionErrorStore";
 import { KernelContext } from "./KernelContext";
 import { LayoutController } from "./layout/LayoutController";
 import { SHELL_COMMANDS } from "./layout/shellCommands";
@@ -133,9 +136,10 @@ export interface KernelConnectionConfig {
   readonly sessionId?: string | null;
 }
 
-interface KernelProviderProps {
+export interface KernelProviderProps {
   children: ReactNode;
   connection?: KernelConnectionConfig;
+  sessionRuntimeEnabled?: boolean;
 }
 
 function createKernel(connection?: KernelConnectionConfig): KernelApi {
@@ -613,14 +617,25 @@ function SessionRuntimeConnectors({
   kernel: KernelApi;
   suspended?: boolean;
 }) {
+  if (suspended) return null;
+  return <ActiveSessionRuntimeConnectors kernel={kernel} />;
+}
+
+function ActiveSessionRuntimeConnectors({ kernel }: { kernel: KernelApi }) {
   const sessions = useSessionCollection();
   const savedRun = useSavedRunSelection();
-  if (suspended) return null;
-  if (savedRun) return <ProjectWorkspaceShortcutConnector kernel={kernel} canCreateSession={false} />;
-  if (sessions.state !== "ready") {
-    return <ProjectWorkspaceShortcutConnector kernel={kernel} canCreateSession={sessions.state === "no-session"} />;
-  }
-  return <AvailableSessionRuntimeConnectors kernel={kernel} collection={sessions.resource.data} />;
+  return (
+    <>
+      <SessionErrorConnector kernel={kernel} />
+      {savedRun ? (
+        <ProjectWorkspaceShortcutConnector kernel={kernel} canCreateSession={false} />
+      ) : sessions.state !== "ready" ? (
+        <ProjectWorkspaceShortcutConnector kernel={kernel} canCreateSession={sessions.state === "no-session"} />
+      ) : (
+        <AvailableSessionRuntimeConnectors kernel={kernel} collection={sessions.resource.data} />
+      )}
+    </>
+  );
 }
 
 function AvailableSessionRuntimeConnectors({ kernel, collection }: {
@@ -1009,15 +1024,19 @@ function InstanceTabVisibilityConnector() {
 function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
   const sessionIdentity = useSessionResourceIdentity();
   const sessionScopeKey = sessionRequestScopeKey(sessionIdentity);
+  const errorScopeKey = buildSessionErrorScopeKey(
+    kernel.api.getBaseUrl(),
+    sessionScopeKey,
+  );
   const seenCommandIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    sessionErrorStore.setSessionScope(sessionIdentity?.sessionId ?? null, sessionScopeKey);
-  }, [sessionIdentity?.sessionId, sessionScopeKey]);
+    sessionErrorStore.setSessionScope(sessionIdentity?.sessionId ?? null, errorScopeKey);
+  }, [sessionIdentity?.sessionId, errorScopeKey]);
 
   useEffect(() => {
     const sessionId = sessionIdentity?.sessionId;
-    if (!sessionId || !sessionScopeKey) return;
+    if (!sessionId || !sessionScopeKey || !errorScopeKey) return;
     const abortController = new AbortController();
     const requestOptions = { sessionScopeKey, signal: abortController.signal };
     let active = true;
@@ -1034,45 +1053,49 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
       }
       const refresh = refreshRequested;
       refreshRequested = false;
-      if (!refresh && !sessionErrorStore.hasPendingClear() && !sessionErrorStore.getAppendBatch()) return;
+      if (
+        !refresh &&
+        !sessionErrorStore.hasPendingClear(errorScopeKey) &&
+        !sessionErrorStore.getAppendBatch(errorScopeKey)
+      ) return;
       running = true;
       try {
         if (navigator.onLine === false) throw new Error("Browser is offline");
-        sessionErrorStore.markSyncing(sessionScopeKey);
+        sessionErrorStore.markSyncing(errorScopeKey);
         if (refresh) {
           const history = await kernel.api.diagnostics.sessionErrors(requestOptions);
           if (!active) return;
-          sessionErrorStore.applyResource(sessionScopeKey, history);
+          sessionErrorStore.applyResource(errorScopeKey, history);
         }
 
-        if (sessionErrorStore.hasPendingClear()) {
+        if (sessionErrorStore.hasPendingClear(errorScopeKey)) {
           try {
             const cleared = await kernel.api.diagnostics.clearSessionErrors(requestOptions);
             if (!active) return;
-            sessionErrorStore.acknowledgeClear(sessionScopeKey, cleared);
+            sessionErrorStore.acknowledgeClear(errorScopeKey, cleared);
           } catch {
             if (!active) return;
             // A clear may have committed even if its response was lost. Read the
             // authoritative generation before deciding whether to retry it.
             const history = await kernel.api.diagnostics.sessionErrors(requestOptions);
             if (!active) return;
-            sessionErrorStore.applyResource(sessionScopeKey, history);
-            if (sessionErrorStore.hasPendingClear()) {
-              sessionErrorStore.markSyncFailed(sessionScopeKey);
+            sessionErrorStore.applyResource(errorScopeKey, history);
+            if (sessionErrorStore.hasPendingClear(errorScopeKey)) {
+              sessionErrorStore.markSyncFailed(errorScopeKey);
               return;
             }
           }
         }
 
         let recoveredClearGenerationConflict = false;
-        while (active && !sessionErrorStore.hasPendingClear()) {
-          const batch = sessionErrorStore.getAppendBatch();
+        while (active && !sessionErrorStore.hasPendingClear(errorScopeKey)) {
+          const batch = sessionErrorStore.getAppendBatch(errorScopeKey);
           if (!batch) break;
           try {
             const resource = await kernel.api.diagnostics.appendSessionErrors(batch, requestOptions);
             if (!active) return;
             sessionErrorStore.acknowledgeAppend(
-              sessionScopeKey,
+              errorScopeKey,
               batch.events.map((event) => event.eventId),
               resource,
             );
@@ -1080,15 +1103,15 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
             if (active && error instanceof ControlRoomApiError &&
               error.code === "session_error_history_cleared" && !recoveredClearGenerationConflict) {
               recoveredClearGenerationConflict = true;
-              sessionErrorStore.markGenerationUnknown(sessionScopeKey);
+              sessionErrorStore.markGenerationUnknown(errorScopeKey);
               const history = await kernel.api.diagnostics.sessionErrors(requestOptions);
               if (!active) return;
-              sessionErrorStore.applyResource(sessionScopeKey, history);
-              const nextBatch = sessionErrorStore.getAppendBatch();
+              sessionErrorStore.applyResource(errorScopeKey, history);
+              const nextBatch = sessionErrorStore.getAppendBatch(errorScopeKey);
               const stillSameBatch = nextBatch?.clearGeneration === batch.clearGeneration &&
                 batch.events.some((event) => nextBatch.events.some((next) => next.eventId === event.eventId));
               if (stillSameBatch) {
-                sessionErrorStore.markSyncFailed(sessionScopeKey);
+                sessionErrorStore.markSyncFailed(errorScopeKey);
                 return;
               }
               continue;
@@ -1096,9 +1119,9 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
             throw error;
           }
         }
-        if (active) sessionErrorStore.markSyncReady(sessionScopeKey);
+        if (active) sessionErrorStore.markSyncReady(errorScopeKey);
       } catch {
-        if (active) sessionErrorStore.markSyncFailed(sessionScopeKey);
+        if (active) sessionErrorStore.markSyncFailed(errorScopeKey);
       } finally {
         running = false;
         if (active && rerun) {
@@ -1149,9 +1172,10 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [kernel, sessionIdentity?.sessionId, sessionScopeKey]);
+  }, [kernel, sessionIdentity?.sessionId, sessionScopeKey, errorScopeKey]);
 
   useEffect(() => {
+    const apiBaseUrl = kernel.api.getBaseUrl();
     const unsubscribeRequests = kernel.diagnostics.subscribeRecords((entry) => {
       const diagnosticPath = entry.path.split("?", 1)[0];
       if (diagnosticPath === DIAGNOSTICS_SESSION_ERRORS_PATH) return;
@@ -1159,34 +1183,37 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
       if ((entry.sessionScopeKey ?? null) !== (kernel.commands.getSessionScopeKey() ?? null)) return;
       const statusLabel =
         entry.status !== null ? `HTTP ${entry.status}` : entry.outcome;
-      sessionErrorStore.recordForScope(entry.sessionScopeKey ?? null, {
-        category: "api",
-        code:
-          entry.status !== null
-            ? `HTTP_${entry.status}`
-            : entry.channel === "websocket"
-              ? "WS_ERROR"
-              : "NETWORK_ERROR",
-        detail: [
-          `Channel: ${entry.channel}`,
-          `Method: ${entry.method}`,
-          `Path: ${entry.path}`,
-          entry.status !== null ? `Status: ${entry.status}` : null,
-          entry.durationMs !== null ? `Duration: ${Math.round(entry.durationMs)} ms` : null,
-          entry.detail ? `Detail: ${entry.detail}` : null,
-        ]
-          .filter(Boolean)
-          .join("\n"),
-        message:
-          entry.detail ??
-          `${entry.method} ${entry.path} failed (${statusLabel}).`,
-        path: `${entry.method} ${entry.path}`,
-        requestId: entry.requestId,
-        severity: "error",
-        source: entry.channel === "websocket" ? "websocket" : "http",
-        timestampMs: entry.timestampMs,
-        title: `${entry.channel === "websocket" ? "WebSocket" : "API"} ${statusLabel}`,
-      });
+      sessionErrorStore.recordForScope(
+        buildSessionErrorScopeKey(apiBaseUrl, entry.sessionScopeKey ?? null),
+        {
+          category: "api",
+          code:
+            entry.status !== null
+              ? `HTTP_${entry.status}`
+              : entry.channel === "websocket"
+                ? "WS_ERROR"
+                : "NETWORK_ERROR",
+          detail: [
+            `Channel: ${entry.channel}`,
+            `Method: ${entry.method}`,
+            `Path: ${entry.path}`,
+            entry.status !== null ? `Status: ${entry.status}` : null,
+            entry.durationMs !== null ? `Duration: ${Math.round(entry.durationMs)} ms` : null,
+            entry.detail ? `Detail: ${entry.detail}` : null,
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          message:
+            entry.detail ??
+            `${entry.method} ${entry.path} failed (${statusLabel}).`,
+          path: `${entry.method} ${entry.path}`,
+          requestId: entry.requestId,
+          severity: "error",
+          source: entry.channel === "websocket" ? "websocket" : "http",
+          timestampMs: entry.timestampMs,
+          title: `${entry.channel === "websocket" ? "WebSocket" : "API"} ${statusLabel}`,
+        },
+      );
     });
 
     const unsubscribeResourceFailures = kernel.bus.on(
@@ -1195,30 +1222,33 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
         const activeScopeKey = kernel.commands.getSessionScopeKey() ?? null;
         const originScopeKey = sessionScopeKeyFromResourceKey(payload.resourceKey) ?? activeScopeKey;
         if (originScopeKey !== activeScopeKey) return;
-        sessionErrorStore.recordForScope(originScopeKey, {
-          category: "api",
-          code:
-            payload.status !== null && payload.status !== undefined
-              ? `HTTP_${payload.status}`
-              : payload.errorName || "RESOURCE_LOAD_FAILED",
-          detail: [
-            `Resource: ${payload.resourceKey}`,
-            payload.situation ? `Situation: ${payload.situation}` : null,
-            payload.revision !== null ? `Revision: ${String(payload.revision)}` : null,
-            payload.cause ? `Cause: ${payload.cause}` : null,
-          ]
-            .filter(Boolean)
-            .join("\n"),
-          message:
-            payload.cause ||
-            payload.situation ||
-            `Failed to load ${payload.resourceKey}.`,
-          path: payload.resourceKey,
-          requestId: null,
-          severity: "error",
-          source: payload.source,
-          title: `Resource load failed (${payload.resourceKey})`,
-        });
+        sessionErrorStore.recordForScope(
+          buildSessionErrorScopeKey(apiBaseUrl, originScopeKey),
+          {
+            category: "api",
+            code:
+              payload.status !== null && payload.status !== undefined
+                ? `HTTP_${payload.status}`
+                : payload.errorName || "RESOURCE_LOAD_FAILED",
+            detail: [
+              `Resource: ${payload.resourceKey}`,
+              payload.situation ? `Situation: ${payload.situation}` : null,
+              payload.revision !== null ? `Revision: ${String(payload.revision)}` : null,
+              payload.cause ? `Cause: ${payload.cause}` : null,
+            ]
+              .filter(Boolean)
+              .join("\n"),
+            message:
+              payload.cause ||
+              payload.situation ||
+              `Failed to load ${payload.resourceKey}.`,
+            path: payload.resourceKey,
+            requestId: null,
+            severity: "error",
+            source: payload.source,
+            title: `Resource load failed (${payload.resourceKey})`,
+          },
+        );
       },
     );
 
@@ -1229,25 +1259,28 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
         if (entry.status !== "failed" || originScopeKey !== (kernel.commands.getSessionScopeKey() ?? null)) continue;
         if (seen.has(entry.id)) continue;
         seen.add(entry.id);
-        sessionErrorStore.recordForScope(originScopeKey, {
-          category: "backend",
-          code: "COMMAND_FAILED",
-          detail: [
-            `Command: ${entry.commandId}`,
-            entry.backendCommandId ? `Backend ID: ${entry.backendCommandId}` : null,
-            `Source: ${entry.source}${entry.sourceDetail ? ` (${entry.sourceDetail})` : ""}`,
-            entry.message ? `Message: ${entry.message}` : null,
-          ]
-            .filter(Boolean)
-            .join("\n"),
-          message: entry.message ?? `Command ${entry.commandId} failed.`,
-          path: entry.backendCommandId ?? entry.commandId,
-          requestId: entry.backendCommandId ?? null,
-          severity: "error",
-          source: `command:${entry.source}`,
-          timestampMs: entry.timestampMs,
-          title: `Command failed: ${entry.commandId}`,
-        });
+        sessionErrorStore.recordForScope(
+          buildSessionErrorScopeKey(apiBaseUrl, originScopeKey),
+          {
+            category: "backend",
+            code: "COMMAND_FAILED",
+            detail: [
+              `Command: ${entry.commandId}`,
+              entry.backendCommandId ? `Backend ID: ${entry.backendCommandId}` : null,
+              `Source: ${entry.source}${entry.sourceDetail ? ` (${entry.sourceDetail})` : ""}`,
+              entry.message ? `Message: ${entry.message}` : null,
+            ]
+              .filter(Boolean)
+              .join("\n"),
+            message: entry.message ?? `Command ${entry.commandId} failed.`,
+            path: entry.backendCommandId ?? entry.commandId,
+            requestId: entry.backendCommandId ?? null,
+            severity: "error",
+            source: `command:${entry.source}`,
+            timestampMs: entry.timestampMs,
+            title: `Command failed: ${entry.commandId}`,
+          },
+        );
       }
     };
     recordFailedCommands();
@@ -1269,7 +1302,11 @@ export function useSetLocalActivitySuspended(): ((suspended: boolean) => void) |
   return useContext(KernelActivityControlContext);
 }
 
-export function KernelProvider({ children, connection }: KernelProviderProps) {
+export function KernelProvider({
+  children,
+  connection,
+  sessionRuntimeEnabled = true,
+}: KernelProviderProps) {
   const [kernel] = useState(() => createKernel(connection));
   const [localActivitySuspended, setLocalActivitySuspended] = useState(false);
 
@@ -1279,13 +1316,14 @@ export function KernelProvider({ children, connection }: KernelProviderProps) {
     }
   }, [connection?.sessionId, kernel]);
 
+  const connectorsSuspended = localActivitySuspended || !sessionRuntimeEnabled;
+
   return (
     <KernelActivityControlContext.Provider value={setLocalActivitySuspended}>
       <KernelContext.Provider value={kernel}>
-        <SessionRuntimeConnectors kernel={kernel} suspended={localActivitySuspended} />
-        <BrowserAuditConnector kernel={kernel} />
-        <DiagnosticRecorderConnector kernel={kernel} />
-        <SessionErrorConnector kernel={kernel} />
+        <SessionRuntimeConnectors kernel={kernel} suspended={connectorsSuspended} />
+        {connectorsSuspended ? null : <BrowserAuditConnector kernel={kernel} />}
+        {localActivitySuspended ? null : <DiagnosticRecorderConnector kernel={kernel} />}
         <PerformanceDiagnosticsConnector kernel={kernel} />
         <Viewport3DResourceLifecycleConnector kernel={kernel} />
         <InstanceTabVisibilityConnector />

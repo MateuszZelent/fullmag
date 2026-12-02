@@ -5963,10 +5963,10 @@ fn owner_session_lost(session_id: &str, enabled: bool) -> bool {
     if !enabled || !api_is_ready(api_port()) {
         return false;
     }
-    let Ok(response) = current_live_api_client()
-        .get(format!("{}/v2/sessions/current/status", api_base_url()))
-        .send()
-    else {
+    let Ok(response) = crate::control_room::with_api_auth(
+        current_live_api_client().get(format!("{}/v2/sessions/current/status", api_base_url())),
+    )
+    .send() else {
         return false;
     };
     // A publisher can legitimately reach the API before its first snapshot

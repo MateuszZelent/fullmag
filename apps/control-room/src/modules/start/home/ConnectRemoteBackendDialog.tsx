@@ -3,7 +3,10 @@
 import { useState } from "react";
 import { CheckCircle2, Eye, EyeOff, Globe, Loader2, Server, ShieldAlert } from "lucide-react";
 
-import { previewRemoteSessionStatusUrl } from "@/kernel/api/apiRuntimeTarget";
+import {
+  parseRemoteBackendUrl,
+  previewRemoteSessionStatusUrl,
+} from "@/kernel/api/apiRuntimeTarget";
 import { homeView } from "@/kernel/layout/homeView";
 import { instanceTabs } from "@/kernel/layout/instanceTabs";
 import { sessionPreviewSelection } from "@/kernel/layout/sessionPreviewSelection";
@@ -98,8 +101,13 @@ export function ConnectRemoteBackendDialog({
     kind === "microlab"
       ? "https://www.amucontainers.zfns.eu.org/@user/fullmag/backend_1"
       : "http://127.0.0.1:8081";
+  const hasAuthToken = authToken.trim().length > 0;
+  const parsedUrl = baseUrl.trim()
+    ? parseRemoteBackendUrl(baseUrl, { hasAuthToken, useCredentials })
+    : null;
+  const urlValidationError = parsedUrl && !parsedUrl.ok ? parsedUrl.error : null;
   const suggestedLabel = baseUrl.trim() ? deriveRemoteBackendLabel(baseUrl, kind) : "";
-  const canSubmit = baseUrl.trim().length > 0 && !testing;
+  const canSubmit = baseUrl.trim().length > 0 && !testing && urlValidationError === null;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -149,8 +157,13 @@ export function ConnectRemoteBackendDialog({
               }}
             />
             <span className="break-all font-mono text-[11px] text-fm-muted">
-              REST preview: {previewRemoteSessionStatusUrl(baseUrl)}
+              REST preview: {previewRemoteSessionStatusUrl(baseUrl, { hasAuthToken, useCredentials })}
             </span>
+            {urlValidationError ? (
+              <span className="text-fm-xs text-red-400" role="alert">
+                {urlValidationError}
+              </span>
+            ) : null}
           </label>
 
           <label className="flex flex-col gap-1.5" htmlFor="fm-remote-backend-token">

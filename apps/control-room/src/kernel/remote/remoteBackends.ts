@@ -72,19 +72,32 @@ function readSessionStorage(): RemoteBackendConnection[] {
       const rec = item as Record<string, unknown>;
       if (
         typeof rec.id !== "string" ||
+        !rec.id.trim() ||
         typeof rec.baseUrl !== "string" ||
         typeof rec.label !== "string"
       ) {
         continue;
       }
+      const authToken =
+        typeof rec.authToken === "string" && rec.authToken.trim()
+          ? rec.authToken.trim()
+          : undefined;
+      const useCredentials = rec.useCredentials === true;
+      const validatedUrl = parseRemoteBackendUrl(rec.baseUrl, {
+        hasAuthToken: Boolean(authToken),
+        useCredentials,
+      });
+      if (!validatedUrl.ok) {
+        continue;
+      }
       const kind: RemoteBackendKind = rec.kind === "microlab" ? "microlab" : "direct";
       valid.push({
-        id: rec.id,
+        id: rec.id.trim(),
         kind,
         label: rec.label,
-        baseUrl: rec.baseUrl,
-        authToken: typeof rec.authToken === "string" && rec.authToken.trim() ? rec.authToken.trim() : undefined,
-        useCredentials: rec.useCredentials === true,
+        baseUrl: validatedUrl.normalizedBaseUrl,
+        authToken,
+        useCredentials,
         activeSessionId:
           typeof rec.activeSessionId === "string" && rec.activeSessionId.trim()
             ? rec.activeSessionId.trim()
@@ -188,6 +201,7 @@ export const remoteBackends = {
     const authToken = input.authToken?.trim() || undefined;
     const parsedUrl = parseRemoteBackendUrl(input.baseUrl, {
       hasAuthToken: Boolean(authToken),
+      useCredentials: input.useCredentials,
     });
     if (!parsedUrl.ok) {
       throw new Error(parsedUrl.error);
@@ -286,6 +300,7 @@ export async function testRemoteBackendConnection(config: {
   const trimmedToken = config.authToken?.trim() || null;
   const parsedUrl = parseRemoteBackendUrl(config.baseUrl, {
     hasAuthToken: Boolean(trimmedToken),
+    useCredentials: config.useCredentials,
   });
   if (!parsedUrl.ok) {
     return {

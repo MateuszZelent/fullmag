@@ -1925,9 +1925,10 @@ fn wait_for_current_live_control(
         session_id,
         grid_refresh_command_id,
     );
-    let request = current_live_api_client()
-        .get(internal_live_api_url("control/wait"))
-        .query(&query);
+    let request = crate::control_room::with_api_auth(
+        current_live_api_client().get(internal_live_api_url("control/wait")),
+    )
+    .query(&query);
     let response = match request.send() {
         Ok(response) => response,
         Err(_) => {
@@ -1976,12 +1977,13 @@ fn current_live_control_wait_query_parameters(
 }
 
 fn current_live_session_matches(owner_session_id: &str) -> Option<bool> {
-    let response = current_live_api_client()
-        .get(format!("{}/v2/sessions/current/status", api_base_url()))
-        .send()
-        .ok()?
-        .error_for_status()
-        .ok()?;
+    let response = crate::control_room::with_api_auth(
+        current_live_api_client().get(format!("{}/v2/sessions/current/status", api_base_url())),
+    )
+    .send()
+    .ok()?
+    .error_for_status()
+    .ok()?;
     let body = response.json::<Value>().ok()?;
     let current_session_id = body
         .get("session")
@@ -1991,14 +1993,15 @@ fn current_live_session_matches(owner_session_id: &str) -> Option<bool> {
 }
 
 fn current_live_display_selection() -> Result<CurrentDisplaySelection> {
-    current_live_api_client()
-        .get(internal_live_api_url("display-selection"))
-        .send()
-        .context("failed to fetch current live status for display selection")?
-        .error_for_status()
-        .context("current live status endpoint returned error")?
-        .json::<CurrentDisplaySelection>()
-        .context("failed to decode canonical live display selection")
+    crate::control_room::with_api_auth(
+        current_live_api_client().get(internal_live_api_url("display-selection")),
+    )
+    .send()
+    .context("failed to fetch current live status for display selection")?
+    .error_for_status()
+    .context("current live status endpoint returned error")?
+    .json::<CurrentDisplaySelection>()
+    .context("failed to decode canonical live display selection")
 }
 
 fn upsert_runtime_engine_metadata(metadata: &mut Option<Value>, runtime_engine: Value) {

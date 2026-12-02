@@ -124,8 +124,8 @@ pub fn cors_layer() -> CorsLayer {
             .expose_headers(exposed_headers),
         Err(std::env::VarError::NotPresent) => CorsLayer::new()
             .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any)
+            .allow_methods(explicit_methods)
+            .allow_headers(explicit_headers)
             .expose_headers(exposed_headers),
         Err(error) => panic!("reading FULLMAG_API_CORS_ALLOWED_ORIGIN failed: {error}"),
     }
@@ -175,6 +175,57 @@ mod tests {
             assert!(
                 exposed_set.contains(required),
                 "CORS Access-Control-Expose-Headers missing {required}: {exposed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn default_cors_preflight_explicitly_allows_authorization_and_operator_token_headers() {
+        let response = Router::new()
+            .route("/v2/sessions", get(|| async { "ok" }))
+            .layer(super::cors_layer())
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/v2/sessions")
+                    .header(header::ORIGIN, "http://localhost:3197")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "authorization, x-fullmag-operator-token, content-type",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let allow_headers = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .expect("CORS preflight must return Access-Control-Allow-Headers")
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert_ne!(
+            allow_headers.trim(),
+            "*",
+            "Access-Control-Allow-Headers must list explicit headers (not wildcard '*') so Fetch permits Authorization"
+        );
+        let allowed_set: std::collections::HashSet<&str> =
+            allow_headers.split(',').map(str::trim).collect();
+        for required in [
+            "authorization",
+            "x-fullmag-operator-token",
+            "x-fullmag-session-scope",
+            "x-request-id",
+            "x-fullmag-api-instance",
+            "content-type",
+        ] {
+            assert!(
+                allowed_set.contains(required),
+                "CORS Access-Control-Allow-Headers missing {required}: {allow_headers}"
             );
         }
     }

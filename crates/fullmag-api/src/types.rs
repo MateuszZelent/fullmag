@@ -28,10 +28,12 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use utoipa::ToSchema;
+
+static NEXT_LIVE_SESSION_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) type CurrentPreviewConfig = LivePreviewRequest;
 pub(crate) type CurrentDisplaySelection = DisplaySelectionState;
@@ -111,6 +113,12 @@ pub(crate) enum MeshCommandTarget {
 /// same `fullmag-api` process.
 #[derive(Debug, Clone)]
 pub(crate) struct LiveSessionContext {
+    /// Process-unique monotonic identifier distinguishing live session contexts
+    /// even if a `session_id` is reused or an allocation address is recycled.
+    pub context_id: u64,
+    /// Immediate close notification channel set to `true` when this context is
+    /// deleted or replaced, waking idle WebSocket subscribers immediately.
+    pub closed_tx: watch::Sender<bool>,
     /// Monotonic revision of the durable current-workspace command journal.
     pub current_command_journal_revision: Arc<AtomicU64>,
     /// Live workspace snapshot for this session slot.
@@ -195,14 +203,42 @@ pub(crate) struct LiveSessionContext {
 
 impl LiveSessionContext {
     pub(crate) fn new(realtime_capacity: usize, initial_last_seen_unix_ms: u64) -> Self {
+        #[cfg(test)]
+        let hook = Arc::new(Mutex::new(None));
+        Self::new_inner(
+            realtime_capacity,
+            initial_last_seen_unix_ms,
+            #[cfg(test)]
+            hook,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_shared_hook(
+        realtime_capacity: usize,
+        initial_last_seen_unix_ms: u64,
+        hook: Arc<Mutex<Option<CurrentLiveRealtimeBeforeSendHook>>>,
+    ) -> Self {
+        Self::new_inner(realtime_capacity, initial_last_seen_unix_ms, hook)
+    }
+
+    fn new_inner(
+        realtime_capacity: usize,
+        initial_last_seen_unix_ms: u64,
+        #[cfg(test)] current_live_realtime_before_send_hook: Arc<
+            Mutex<Option<CurrentLiveRealtimeBeforeSendHook>>,
+        >,
+    ) -> Self {
         Self {
+            context_id: NEXT_LIVE_SESSION_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
+            closed_tx: watch::channel(false).0,
             current_command_journal_revision: Arc::new(AtomicU64::new(0)),
             current_live_state: Arc::new(RwLock::new(None)),
             accepted_run_reattach_identity: Arc::new(RwLock::new(None)),
             current_live_session_transition: Arc::new(Mutex::new(())),
             current_live_session_epoch: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
-            current_live_realtime_before_send_hook: Arc::new(Mutex::new(None)),
+            current_live_realtime_before_send_hook,
             current_live_connectivity: Arc::new(RwLock::new(
                 crate::schemas::status::SessionConnectivity::Connected,
             )),
@@ -286,15 +322,28 @@ pub(crate) struct AppState {
     /// Concurrent live session registry keyed by `session_id`.
     /// Only locked synchronously to clone an `Arc<LiveSessionContext>` or insert/remove; never held across `.await`.
     pub live_sessions: Arc<std::sync::RwLock<HashMap<String, Arc<LiveSessionContext>>>>,
+    /// Set to `true` once any live session has been created, imported, restored,
+    /// started, or bootstrapped in this API process. Prevents delayed unpinned v1
+    /// runner snapshots from reinstalling a replaced or deleted session.
+    pub has_hosted_live_session: Arc<AtomicBool>,
     /// Process-level transition lock serializing session creation, replacement, rekeying, and deletion.
-    /// Lock order: `session_registry_transition` precedes per-session `current_live_session_transition`.
+    /// Lock order: `session_registry_transition` precedes per-session `current_live_session_transition`,
+    /// which precedes sync locks `live_sessions` -> `current_session_id` -> `session_router_cache` -> `live_session_projectors`.
     pub session_registry_transition: Arc<Mutex<()>>,
     /// Default/current `session_id` targeted by `/v2/sessions/current/...` aliases.
     pub current_session_id: Arc<std::sync::RwLock<Option<String>>>,
-    /// Per-session accepted-run projector cancellation senders keyed by `session_id`.
-    pub live_session_projectors: Arc<std::sync::Mutex<HashMap<String, watch::Sender<bool>>>>,
-    /// Per-session cached Axum routers keyed by `session_id` + `LiveSessionContext` pointer identity.
-    pub session_router_cache: Arc<std::sync::RwLock<HashMap<String, (usize, axum::Router)>>>,
+    /// Per-session accepted-run projector `(context_id, cancel_tx)` keyed by `session_id`.
+    pub live_session_projectors: Arc<std::sync::Mutex<HashMap<String, (u64, watch::Sender<bool>)>>>,
+    /// Per-session cached Axum routers keyed by `session_id` + `LiveSessionContext.context_id`.
+    pub session_router_cache: Arc<std::sync::RwLock<HashMap<String, (u64, axum::Router)>>>,
+    /// Shared test hook inherited by every `LiveSessionContext` created through `AppState`.
+    #[cfg(test)]
+    pub current_live_realtime_before_send_hook:
+        Arc<Mutex<Option<CurrentLiveRealtimeBeforeSendHook>>>,
+    /// Test-only opt-in to exercise per-session projector registration without
+    /// mutating the process-wide `FULLMAG_RUNTIME_SERVICE_CONFIG` environment variable.
+    #[cfg(test)]
+    pub force_session_projector_for_test: bool,
     /// Active `LiveSessionContext` bound to this `AppState` handle (dereferenced by handlers).
     pub bound_session: Arc<LiveSessionContext>,
 }
@@ -308,6 +357,29 @@ impl std::ops::Deref for AppState {
 }
 
 impl AppState {
+    /// Allocate a fresh `LiveSessionContext` inheriting any process-wide test hooks.
+    pub(crate) fn new_live_session_context(
+        &self,
+        realtime_capacity: usize,
+        initial_last_seen_unix_ms: u64,
+    ) -> Arc<LiveSessionContext> {
+        #[cfg(test)]
+        {
+            Arc::new(LiveSessionContext::new_with_shared_hook(
+                realtime_capacity,
+                initial_last_seen_unix_ms,
+                self.current_live_realtime_before_send_hook.clone(),
+            ))
+        }
+        #[cfg(not(test))]
+        {
+            Arc::new(LiveSessionContext::new(
+                realtime_capacity,
+                initial_last_seen_unix_ms,
+            ))
+        }
+    }
+
     /// Return a cheap clone of `AppState` whose dereferenced session context is `session`.
     pub(crate) fn with_live_session(&self, session: Arc<LiveSessionContext>) -> Arc<Self> {
         let mut cloned = self.clone();
@@ -332,12 +404,26 @@ impl AppState {
             .clone()
     }
 
+    /// Atomically snapshot the current default `(session_id, LiveSessionContext)` pair
+    /// by acquiring `live_sessions` and `current_session_id` coherently in canonical lock order.
+    pub(crate) fn current_live_session_entry(&self) -> Option<(String, Arc<LiveSessionContext>)> {
+        let map = self
+            .live_sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = self
+            .current_session_id
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = current.as_ref()?;
+        let ctx = map.get(id)?.clone();
+        Some((id.clone(), ctx))
+    }
+
     /// Resolve the `LiveSessionContext` for `/v2/sessions/current/...` requests.
     pub(crate) fn current_live_session(&self) -> Arc<LiveSessionContext> {
-        if let Some(id) = self.current_session_id() {
-            if let Some(ctx) = self.get_live_session(&id) {
-                return ctx;
-            }
+        if let Some((_, ctx)) = self.current_live_session_entry() {
+            return ctx;
         }
         self.bound_session.clone()
     }
@@ -351,7 +437,7 @@ impl AppState {
     }
 
     /// Central helper to register a new live session or rekey an existing one,
-    /// keeping `live_sessions`, `current_session_id`, projectors, and router cache in sync.
+    /// keeping `live_sessions`, `current_session_id`, router cache, and projectors in sync.
     pub(crate) fn register_or_rekey_live_session(
         &self,
         old_id: Option<&str>,
@@ -359,32 +445,84 @@ impl AppState {
         ctx: Arc<LiveSessionContext>,
         make_current: bool,
     ) {
+        self.has_hosted_live_session.store(true, Ordering::Release);
+        let new_ctx_id = ctx.context_id;
+        let mut map = self
+            .live_sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut current = self
+            .current_session_id
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache = self
+            .session_router_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut projectors = self
+            .live_session_projectors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
         if let Some(old) = old_id {
             if old != new_id {
-                self.cancel_session_projector(old);
-                self.evict_session_router(old);
-                self.live_sessions
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(old);
+                map.remove(old);
+                cache.remove(old);
+                if let Some((_, cancel_tx)) = projectors.remove(old) {
+                    let _ = cancel_tx.send(true);
+                }
             }
         }
-        self.evict_session_router(&new_id);
+        cache.remove(&new_id);
+        if let Some(previous_ctx) = map.insert(new_id.clone(), ctx) {
+            if previous_ctx.context_id != new_ctx_id {
+                if let Some((_, cancel_tx)) = projectors.remove(&new_id) {
+                    let _ = cancel_tx.send(true);
+                }
+            }
+        }
+        let old_was_current = old_id.is_some() && current.as_deref() == old_id;
+        if make_current || old_was_current || current.is_none() {
+            *current = Some(new_id);
+        }
+    }
+
+    /// Atomically claim the initial empty-API bootstrap slot for a legacy v1
+    /// runner publisher. Succeeds only when no live session has ever been hosted
+    /// and the registry is empty.
+    pub(crate) fn try_claim_initial_bootstrap_session(
+        &self,
+        session_id: String,
+        ctx: Arc<LiveSessionContext>,
+    ) -> bool {
+        let mut map = self
+            .live_sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !map.is_empty() {
+            return false;
+        }
+        if self
+            .has_hosted_live_session
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
-            let mut map = self
-                .live_sessions
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.insert(new_id.clone(), ctx);
+            return false;
         }
         let mut current = self
             .current_session_id
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let old_was_current = old_id.is_some() && current.as_deref() == old_id;
-        if make_current || old_was_current || current.is_none() {
-            *current = Some(new_id);
+        let mut cache = self
+            .session_router_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.remove(&session_id);
+        map.insert(session_id.clone(), ctx);
+        if current.is_none() {
+            *current = Some(session_id);
         }
+        true
     }
 
     /// Insert or replace a live session context in the registry.
@@ -401,31 +539,31 @@ impl AppState {
     /// Remove a live session from the registry, cancel its projector, evict its
     /// cached router, and update `current_session_id` if it pointed to the removed session.
     pub(crate) fn remove_live_session(&self, session_id: &str) -> Option<Arc<LiveSessionContext>> {
-        self.cancel_session_projector(session_id);
-        self.evict_session_router(session_id);
-        let removed = {
-            let mut map = self
-                .live_sessions
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.remove(session_id)
-        };
-        if removed.is_some() {
-            let mut current = self
-                .current_session_id
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if current.as_deref() == Some(session_id) {
-                // Fall back to another remaining session or None.
-                let next_id = self
-                    .live_sessions
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .keys()
-                    .next()
-                    .cloned();
-                *current = next_id;
-            }
+        let mut map = self
+            .live_sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut current = self
+            .current_session_id
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache = self
+            .session_router_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut projectors = self
+            .live_session_projectors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        cache.remove(session_id);
+        if let Some((_, cancel_tx)) = projectors.remove(session_id) {
+            let _ = cancel_tx.send(true);
+        }
+        let removed = map.remove(session_id);
+        if removed.is_some() && current.as_deref() == Some(session_id) {
+            // Fall back to another remaining session or None.
+            *current = map.keys().next().cloned();
         }
         removed
     }
@@ -440,20 +578,33 @@ impl AppState {
             .collect()
     }
 
-    /// Ensure at most one background accepted-run projector is running for `session_id`.
+    /// Ensure at most one background accepted-run projector is running for `session_id`
+    /// bound to `ctx.context_id`. If an existing projector is bound to a different
+    /// context, cancel it first before spawning a replacement bound to `ctx`.
     pub(crate) fn ensure_session_projector(
         &self,
         session_id: String,
         ctx: Arc<LiveSessionContext>,
     ) {
         let already_running = {
-            let projectors = self
+            let mut projectors = self
                 .live_session_projectors
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            projectors
-                .get(&session_id)
-                .is_some_and(|tx| !*tx.borrow())
+            match projectors.get(&session_id) {
+                Some((existing_ctx_id, tx))
+                    if *existing_ctx_id == ctx.context_id && !*tx.borrow() =>
+                {
+                    true
+                }
+                Some(_) => {
+                    if let Some((_, previous)) = projectors.remove(&session_id) {
+                        let _ = previous.send(true);
+                    }
+                    false
+                }
+                None => false,
+            }
         };
         if !already_running {
             let session_state = self.with_live_session(ctx);
@@ -465,13 +616,14 @@ impl AppState {
     pub(crate) fn register_session_projector(
         &self,
         session_id: String,
+        context_id: u64,
         cancel_tx: watch::Sender<bool>,
     ) {
         let mut projectors = self
             .live_session_projectors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(previous) = projectors.insert(session_id, cancel_tx) {
+        if let Some((_, previous)) = projectors.insert(session_id, (context_id, cancel_tx)) {
             let _ = previous.send(true);
         }
     }
@@ -482,7 +634,7 @@ impl AppState {
             .live_session_projectors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cancel_tx) = projectors.remove(session_id) {
+        if let Some((_, cancel_tx)) = projectors.remove(session_id) {
             let _ = cancel_tx.send(true);
         }
     }

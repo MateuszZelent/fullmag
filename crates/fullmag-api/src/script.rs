@@ -120,9 +120,7 @@ pub(crate) fn script_origin(workspace_root: &Path, script_path: &str) -> &'stati
     }
 }
 
-/// Per-session canonical script path for scratch sessions that have no input script.
-/// Isolates concurrent scratch sessions so syncing one never overwrites another.
-pub(crate) fn scratch_scene_script_path(workspace_root: &Path, session_id: &str) -> PathBuf {
+fn sanitize_session_folder(session_id: &str) -> String {
     let sanitized: String = session_id
         .trim()
         .chars()
@@ -134,31 +132,44 @@ pub(crate) fn scratch_scene_script_path(workspace_root: &Path, session_id: &str)
             }
         })
         .collect();
-    let folder = if sanitized.is_empty() {
-        "default"
+    if sanitized.is_empty() {
+        "default".to_string()
     } else {
-        sanitized.as_str()
-    };
+        sanitized
+    }
+}
+
+/// Per-session canonical script path for scratch sessions that have no input script.
+/// Isolates concurrent scratch sessions so syncing one never overwrites another.
+pub(crate) fn scratch_scene_script_path(workspace_root: &Path, session_id: &str) -> PathBuf {
     workspace_root
         .join("sessions")
-        .join(folder)
+        .join(sanitize_session_folder(session_id))
         .join("scene_document.py")
 }
 
-/// Managed export copy for a user script: `<workspace_root>/exports/<stem>.canonical.py`.
-pub(crate) fn managed_export_copy_path(workspace_root: &Path, script_path: &Path) -> PathBuf {
+/// Managed export copy for a user script scoped per session:
+/// `<workspace_root>/sessions/<sanitized_session_id>/exports/<stem>.canonical.py`.
+pub(crate) fn managed_export_copy_path(
+    workspace_root: &Path,
+    session_id: &str,
+    script_path: &Path,
+) -> PathBuf {
     let stem = script_path
         .file_stem()
         .and_then(|stem| stem.to_str())
         .filter(|stem| !stem.is_empty())
         .unwrap_or("script");
     workspace_root
+        .join("sessions")
+        .join(sanitize_session_folder(session_id))
         .join("exports")
         .join(format!("{stem}.canonical.py"))
 }
 
 pub(crate) fn session_script_summary(
     workspace_root: &Path,
+    session_id: &str,
     script_path: &str,
     include_hash: bool,
 ) -> Option<SessionScriptSummary> {
@@ -184,7 +195,7 @@ pub(crate) fn session_script_summary(
         path: script_path.to_string(),
         writable: !user_file,
         managed_copy_path: user_file.then(|| {
-            managed_export_copy_path(workspace_root, Path::new(script_path))
+            managed_export_copy_path(workspace_root, session_id, Path::new(script_path))
                 .display()
                 .to_string()
         }),
@@ -192,24 +203,46 @@ pub(crate) fn session_script_summary(
     })
 }
 
+struct TempFileCleanup(Option<PathBuf>);
+
+impl TempFileCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 pub(crate) async fn sync_current_live_script_with_request(
     state: &Arc<AppState>,
     req: ScriptSyncRequest,
 ) -> Result<ScriptSyncResponse, ApiError> {
     let workspace_root = state.current_workspace_root.clone();
-    let (script_path, scene_document, has_input_script, origin) = {
+    let (session_id, script_path, scene_document, has_input_script, origin) = {
         let current = state.current_live_state.read().await;
         let snapshot = current
             .as_ref()
             .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        let session_id = snapshot.session.session_id.clone();
         let authored_script_path = snapshot.session.script_path.trim();
         let has_input_script = !authored_script_path.is_empty();
         let script_path = if has_input_script {
             PathBuf::from(authored_script_path)
         } else {
-            scratch_scene_script_path(&workspace_root, &snapshot.session.session_id)
+            scratch_scene_script_path(&workspace_root, &session_id)
         };
         (
+            session_id,
             script_path,
             snapshot.scene_document.clone(),
             has_input_script,
@@ -224,12 +257,30 @@ pub(crate) async fn sync_current_live_script_with_request(
     let scene_revision = scene_document.as_ref().map(|document| document.revision);
     ensure_expected_scene_revision(req.expected_scene_revision, scene_revision)?;
     let user_file = origin == SCRIPT_ORIGIN_USER_FILE;
-    let managed_copy = user_file.then(|| managed_export_copy_path(&workspace_root, &script_path));
+    let managed_copy =
+        user_file.then(|| managed_export_copy_path(&workspace_root, &session_id, &script_path));
     if !has_input_script && req.overrides.is_some() {
         return Err(ApiError::bad_request(
             "explicit script overrides require an existing input script",
         ));
     }
+    let final_target_path = managed_copy
+        .clone()
+        .unwrap_or_else(|| script_path.clone());
+    let target_dir = final_target_path
+        .parent()
+        .ok_or_else(|| ApiError::internal("canonical script target path has no parent directory"))?
+        .to_path_buf();
+    let temp_target_path = target_dir.join(format!(
+        ".{}.fullmag-stage-{}.tmp",
+        final_target_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("script.py"),
+        uuid_v4_hex()
+    ));
+    let mut temp_cleanup = TempFileCleanup::new(temp_target_path.clone());
+
     let render_scene = scene_document.is_some()
         && matches!(origin, SCRIPT_ORIGIN_GENERATED | SCRIPT_ORIGIN_NONE)
         && req.overrides.is_none();
@@ -250,14 +301,22 @@ pub(crate) async fn sync_current_live_script_with_request(
         let repo_root = state.repo_root.clone();
         let workspace_root = workspace_root.clone();
         let script_path_for_helper = script_path.clone();
-        let managed_copy_for_helper = managed_copy.clone();
+        let target_dir_for_helper = target_dir.clone();
+        let temp_path_for_helper = temp_target_path.clone();
         run_blocking_script_operation(move || {
+            fs::create_dir_all(&target_dir_for_helper).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to create canonical script directory '{}': {}",
+                    target_dir_for_helper.display(),
+                    error
+                ))
+            })?;
             rewrite_script_via_python_helper_with_policy(
                 &repo_root,
                 &workspace_root,
                 &script_path_for_helper,
                 overrides.as_ref(),
-                managed_copy_for_helper.as_deref(),
+                Some(temp_path_for_helper.as_path()),
                 PythonHelperOutputPolicy::Bounded {
                     workspace_root: &workspace_root,
                 },
@@ -272,80 +331,97 @@ pub(crate) async fn sync_current_live_script_with_request(
         })?;
         let repo_root = state.repo_root.clone();
         let workspace_root = workspace_root.clone();
-        let script_path_for_helper = script_path.clone();
+        let target_dir_for_helper = target_dir.clone();
+        let temp_path_for_helper = temp_target_path.clone();
         let scene_document = scene_document.clone();
         run_blocking_script_operation(move || {
-            if let Some(parent) = script_path_for_helper.parent() {
-                fs::create_dir_all(parent).map_err(|error| {
-                    ApiError::internal(format!(
-                        "failed to create scratch script directory '{}': {}",
-                        parent.display(),
-                        error
-                    ))
-                })?;
-            }
+            fs::create_dir_all(&target_dir_for_helper).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to create scratch script directory '{}': {}",
+                    target_dir_for_helper.display(),
+                    error
+                ))
+            })?;
             render_scene_document_via_python_helper_bounded(
                 &repo_root,
                 &workspace_root,
-                &script_path_for_helper,
+                &temp_path_for_helper,
                 &scene_document,
             )
         })
         .await?
     };
-    if let Some(copy) = managed_copy.as_ref() {
-        // The helper wrote the canonical copy; the user's script was only read.
-        response.script_path = copy.display().to_string();
-        response.written_to = "export_copy".to_string();
-        response.source_script_modified = false;
-        response.managed_copy_path = Some(copy.display().to_string());
-    } else {
-        response.written_to = "script".to_string();
-        response.source_script_modified = has_input_script;
-    }
-    // Bind the returned source to the scene revision it was rendered from:
-    // a concurrent scene commit during rendering invalidates this export.
-    let revision_after = state
-        .current_live_state
-        .read()
-        .await
-        .as_ref()
-        .and_then(|snapshot| snapshot.scene_document.as_ref().map(|document| document.revision));
-    if revision_after != scene_revision {
-        return Err(ApiError::conflict_with_code(
-            "scene_revision_mismatch",
-            format!(
-                "scene changed while the canonical script was rendered (revision {:?} -> {:?}); export again",
-                scene_revision, revision_after
-            ),
-        ));
-    }
-    let written_path = PathBuf::from(&response.script_path);
+
+    let staged_path = temp_target_path.clone();
     let source = match response.source.take() {
         Some(source) => source,
         None => run_blocking_script_operation(move || {
-            std::fs::read_to_string(&written_path).map_err(|error| {
+            std::fs::read_to_string(&staged_path).map_err(|error| {
                 ApiError::internal(format!(
-                    "failed to read canonical script '{}': {}",
-                    written_path.display(),
+                    "failed to read staged canonical script '{}': {}",
+                    staged_path.display(),
                     error
                 ))
             })
         })
         .await?,
     };
+
+    // Bind the published canonical file and returned source to the exact
+    // `(session_id, scene_revision)` it was rendered from: hold the session
+    // state lock across validation and atomic rename so a 409 mismatch never
+    // corrupts the canonical file.
+    {
+        let mut current = state.current_live_state.write().await;
+        let snapshot = current.as_mut().ok_or_else(|| {
+            ApiError::conflict_with_code(
+                "scene_revision_mismatch",
+                "live session disappeared while the canonical script was rendered; export again",
+            )
+        })?;
+        let session_id_after = snapshot.session.session_id.as_str();
+        let revision_after = snapshot
+            .scene_document
+            .as_ref()
+            .map(|document| document.revision);
+        if session_id_after != session_id || revision_after != scene_revision {
+            return Err(ApiError::conflict_with_code(
+                "scene_revision_mismatch",
+                format!(
+                    "scene changed while the canonical script was rendered (session {} -> {}, revision {:?} -> {:?}); export again",
+                    session_id, session_id_after, scene_revision, revision_after
+                ),
+            ));
+        }
+        fs::rename(&temp_target_path, &final_target_path).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to publish canonical script '{}': {}",
+                final_target_path.display(),
+                error
+            ))
+        })?;
+        temp_cleanup.disarm();
+        if !has_input_script && snapshot.session.script_path.trim().is_empty() {
+            snapshot.session.script_path = final_target_path.display().to_string();
+        }
+    }
+
+    if let Some(copy) = managed_copy.as_ref() {
+        // The helper rendered the staged canonical copy and we atomically published it;
+        // the user's script was only read.
+        response.script_path = copy.display().to_string();
+        response.written_to = "export_copy".to_string();
+        response.source_script_modified = false;
+        response.managed_copy_path = Some(copy.display().to_string());
+    } else {
+        response.script_path = final_target_path.display().to_string();
+        response.written_to = "script".to_string();
+        response.source_script_modified = has_input_script;
+    }
     response.source = Some(source);
     response.scene_revision = scene_revision;
     // No round-trip comparison runs on this path; never claim one.
     response.fidelity = SCRIPT_SYNC_FIDELITY_NOT_CHECKED.to_string();
-    if !has_input_script {
-        let mut current = state.current_live_state.write().await;
-        if let Some(snapshot) = current.as_mut() {
-            if snapshot.session.script_path.trim().is_empty() {
-                snapshot.session.script_path = response.script_path.clone();
-            }
-        }
-    }
     eprintln!(
         "[fullmag-api] TX -> frontend script sync ok {}",
         response.script_path
@@ -374,7 +450,7 @@ fn ensure_expected_scene_revision(
 pub(crate) async fn get_current_live_script_source(
     state: &Arc<AppState>,
 ) -> Result<ScriptSourceResponse, ApiError> {
-    let script_path = {
+    let (session_id, script_path) = {
         let current = state.current_live_state.read().await;
         let snapshot = current
             .as_ref()
@@ -385,7 +461,7 @@ pub(crate) async fn get_current_live_script_source(
                 "active local live workspace does not expose a script path",
             ));
         }
-        PathBuf::from(script_path)
+        (snapshot.session.session_id.clone(), PathBuf::from(script_path))
     };
     let origin = script_origin(
         &state.current_workspace_root,
@@ -397,7 +473,7 @@ pub(crate) async fn get_current_live_script_source(
     // non-canonical and without a managed copy path, so callers cannot
     // mistake it for a Fullmag rendering.
     let (script_path, canonical) = if origin == SCRIPT_ORIGIN_USER_FILE {
-        let copy = managed_export_copy_path(&state.current_workspace_root, &script_path);
+        let copy = managed_export_copy_path(&state.current_workspace_root, &session_id, &script_path);
         if copy.is_file() {
             managed_copy_path = Some(copy.display().to_string());
             (copy, true)

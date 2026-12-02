@@ -260,6 +260,42 @@ export function resolveTabRoute(route: TabRoute, context: TabRouteContext): TabR
 }
 
 /**
+ * Attaches the stable local `sessionId` to a parsed URL route so that
+ * `tabRouteKey` stays keyed solely by `session:${sessionId}` when the active
+ * local session is renamed in place (its old slug no longer appears in
+ * `liveSessions`, so `lastActiveSessionId` identifies the shown URL).
+ */
+export function bindShownTabRouteSessionId(
+  shown: TabRoute,
+  options: {
+    readonly currentHref: string;
+    readonly lastShownHref: string | null;
+    readonly lastActiveSessionId: string | null;
+    readonly liveSessions?: readonly LocalSessionSummaryLike[];
+  },
+): TabRoute {
+  if (shown.kind !== "session" || shown.port !== null || shown.sessionId) {
+    return shown;
+  }
+  if (options.lastActiveSessionId && options.lastShownHref === options.currentHref) {
+    return { ...shown, sessionId: options.lastActiveSessionId };
+  }
+  if (options.liveSessions) {
+    const matched = options.liveSessions.find(
+      (entry) =>
+        entry.status !== "preview" &&
+        (entry.session_id === shown.slug ||
+          sessionSlug(entry.session_id) === shown.slug ||
+          sessionSlug(entry.name) === shown.slug),
+    );
+    if (matched) {
+      return { ...shown, sessionId: matched.session_id };
+    }
+  }
+  return shown;
+}
+
+/**
  * Whether moving from the address in the bar to `next` adds a history entry.
  * Switching tabs does; resolving an alias, a session renamed in place, or
  * leaving a tab that was closed only corrects the address.

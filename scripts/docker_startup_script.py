@@ -797,6 +797,15 @@ def build_activation_request(authorization: Mapping[str, Any]) -> dict[str, Any]
     return request
 
 
+def _api_auth_token() -> str | None:
+    token = os.environ.get("FULLMAG_API_AUTH_TOKEN", "").strip()
+    if not token:
+        return None
+    if "\r" in token or "\n" in token:
+        raise StartupScriptError("FULLMAG_API_AUTH_TOKEN contains invalid header characters")
+    return token
+
+
 def _assert_no_active_session(
     api_base: str, *, timeout: float = 5.0
 ) -> dict[str, Any]:
@@ -805,9 +814,13 @@ def _assert_no_active_session(
     parsed = urllib.parse.urlparse(api_base)
     if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}:
         raise StartupScriptError("startup health API must be the local backend")
+    headers = {"Accept": "application/json"}
+    api_auth_token = _api_auth_token()
+    if api_auth_token:
+        headers["Authorization"] = f"Bearer {api_auth_token}"
     request = urllib.request.Request(
         api_base.rstrip("/") + "/v2/platform/health",
-        headers={"Accept": "application/json"},
+        headers=headers,
         method="GET",
     )
     try:
@@ -894,9 +907,16 @@ def _retirement_scope(value: Any) -> str:
 
 def _retirement_context(api_base: str, token: str, *, timeout: float) -> dict[str, Any]:
     """Observe the API-owned scope before any mutating request is sent."""
+    headers = {"Accept": "application/json"}
+    api_auth_token = _api_auth_token()
+    if api_auth_token:
+        headers["Authorization"] = f"Bearer {api_auth_token}"
+        headers["x-fullmag-operator-token"] = token
+    else:
+        headers["Authorization"] = "Bearer " + token
     request = urllib.request.Request(
         _retirement_api_base(api_base) + RETIREMENT_ENDPOINT,
-        headers={"Accept": "application/json", "Authorization": "Bearer " + token},
+        headers=headers,
         method="GET",
     )
     try:
@@ -1371,8 +1391,13 @@ def _retire_current_workspace_transport(
             }
     headers = {
         "Content-Type": "application/json", "Accept": "application/json",
-        "Authorization": "Bearer " + token,
     }
+    api_auth_token = _api_auth_token()
+    if api_auth_token:
+        headers["Authorization"] = f"Bearer {api_auth_token}"
+        headers["x-fullmag-operator-token"] = token
+    else:
+        headers["Authorization"] = "Bearer " + token
     request = urllib.request.Request(
         _retirement_api_base(api_base) + RETIREMENT_ENDPOINT,
         data=json.dumps(body, separators=(",", ":")).encode("utf-8"),
@@ -1559,10 +1584,14 @@ def activate(
     parsed = urllib.parse.urlparse(api_base)
     if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}:
         raise StartupScriptError("startup activation API must be the local backend")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    api_auth_token = _api_auth_token()
+    if api_auth_token:
+        headers["Authorization"] = f"Bearer {api_auth_token}"
     request = urllib.request.Request(
         api_base.rstrip("/") + STARTUP_ENDPOINT,
         data=json.dumps(build_activation_request(authorization), separators=(",", ":")).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:

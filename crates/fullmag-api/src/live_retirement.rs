@@ -1249,6 +1249,7 @@ fn clear_current_workspace_pointer(
     }
     *current = None;
     *reattach = None;
+    state.remove_live_session(&expected.session_id);
     Ok(())
 }
 

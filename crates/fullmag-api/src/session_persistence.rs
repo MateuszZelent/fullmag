@@ -3872,6 +3872,17 @@ pub(crate) async fn import_session_commit_with_context(
     if let Some(context) = request_context {
         crate::validate_current_live_request_context(&state, context).await?;
     }
+    let imported_session_id = restored.session.session_id.as_str();
+    if let Some(existing_ctx) = state.get_live_session(imported_session_id) {
+        if !Arc::ptr_eq(&existing_ctx, &state.bound_session) {
+            return Err(ApiError::conflict_with_code(
+                "session_id_conflict",
+                format!(
+                    "Cannot import archive session '{imported_session_id}' because another active session already uses that ID"
+                ),
+            ));
+        }
+    }
     publish_imported_session(&state, &preflight, &persisted, &import_id)?;
 
     // Drop queues, replay, and other session-owned side channels before the
@@ -3886,6 +3897,7 @@ pub(crate) async fn import_session_commit_with_context(
     crate::reset_current_live_session_resources(&state).await;
     {
         let mut current = state.current_live_state.write().await;
+        let _ = state.bound_session.closed_tx.send(false);
         state
             .current_live_session_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);

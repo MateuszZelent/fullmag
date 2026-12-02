@@ -2,7 +2,17 @@
 
 import { useCallback, useContext, useSyncExternalStore } from "react";
 
+import { SESSIONS_PATH } from "../api/apiPaths";
+import type { LiveStatusResource, SessionListResource } from "../api/apiTypes";
 import { KernelContext } from "../KernelContext";
+import type { KernelApi } from "../types";
+import { sharedResourceRuntimeStore } from "../resources/ResourceRuntimeStore";
+import { resourceRuntimeKeyForClientScope } from "../resources/resourceClientScope";
+import {
+  confirmedSessionResourceIdentity,
+  sessionResourceIdentityFromStatus,
+} from "../resources/sessionResourceIdentity";
+import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
 import {
   ANALYSIS_VIEW_PREFERENCES_STORAGE_KEY,
   createDefaultAnalysisViewPreferences,
@@ -22,10 +32,12 @@ interface ScopeStore {
   hydrated: boolean;
   readonly listeners: Set<() => void>;
   readonly storageKey: string;
+  readonly persistSelectedDatasetRef: boolean;
 }
 
 const SERVER: Snapshot = { isHydrated: false, preferences: createDefaultAnalysisViewPreferences() };
 const DEFAULT_SCOPE_KEY = "__default__";
+const UNSCOPED_SESSION_SUFFIX = "::__unscoped__";
 const scopeStores = new Map<string, ScopeStore>();
 const subscribeNoop = () => () => undefined;
 
@@ -36,6 +48,7 @@ function storage(): Storage | null {
 function getScopeStore(scopeKey: string): ScopeStore {
   let store = scopeStores.get(scopeKey);
   if (!store) {
+    const persistSelectedDatasetRef = !scopeKey.endsWith(UNSCOPED_SESSION_SUFFIX);
     store = {
       snapshot: SERVER,
       hydrated: false,
@@ -44,6 +57,7 @@ function getScopeStore(scopeKey: string): ScopeStore {
         scopeKey === DEFAULT_SCOPE_KEY
           ? ANALYSIS_VIEW_PREFERENCES_STORAGE_KEY
           : `${ANALYSIS_VIEW_PREFERENCES_STORAGE_KEY}:${scopeKey}`,
+      persistSelectedDatasetRef,
     };
     scopeStores.set(scopeKey, store);
   }
@@ -54,9 +68,12 @@ function hydrateScope(store: ScopeStore): void {
   if (store.hydrated || typeof window === "undefined") return;
   store.hydrated = true;
   const raw = storage()?.getItem(store.storageKey) ?? null;
+  const parsed = parseStoredAnalysisViewPreferences(raw);
   store.snapshot = {
     isHydrated: true,
-    preferences: parseStoredAnalysisViewPreferences(raw),
+    preferences: store.persistSelectedDatasetRef
+      ? parsed
+      : { ...parsed, selectedDatasetRef: null },
   };
 }
 
@@ -82,27 +99,97 @@ function updateScope(
   hydrateScope(store);
   const preferences = parseAnalysisViewPreferences(mutator(store.snapshot.preferences));
   store.snapshot = { isHydrated: store.hydrated, preferences };
-  const serialized = serializeAnalysisViewPreferences(preferences);
+  const serialized = serializeAnalysisViewPreferences(
+    store.persistSelectedDatasetRef
+      ? preferences
+      : { ...preferences, selectedDatasetRef: null },
+  );
   try { if (serialized) storage()?.setItem(store.storageKey, serialized); } catch { /* browser persistence is best effort */ }
   store.listeners.forEach((listener) => listener());
+}
+
+function normalizeExplicitSessionId(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed && trimmed !== "current" ? trimmed : null;
+}
+
+function readConfirmedOrExplicitSessionId(
+  api: KernelApi["api"] | null,
+): string | null {
+  if (!api) return null;
+  const explicitSessionId =
+    typeof api.getActiveSessionId === "function"
+      ? normalizeExplicitSessionId(api.getActiveSessionId())
+      : null;
+  const resourceCacheScope =
+    typeof api.resourceCacheScope === "string" && api.resourceCacheScope.trim()
+      ? api.resourceCacheScope.trim()
+      : null;
+  if (resourceCacheScope) {
+    const collection = sharedResourceRuntimeStore.getSnapshot<SessionListResource>(
+      resourceRuntimeKeyForClientScope(SESSIONS_PATH, resourceCacheScope),
+    ).data;
+    const status = sharedResourceRuntimeStore.getSnapshot<LiveStatusResource>(
+      resourceRuntimeKeyForClientScope(SESSION_STATUS_RESOURCE_KEY, resourceCacheScope),
+    ).data;
+    const confirmed = confirmedSessionResourceIdentity(
+      sessionResourceIdentityFromStatus(status),
+      collection,
+      explicitSessionId,
+    );
+    if (confirmed?.sessionId) {
+      return confirmed.sessionId;
+    }
+  }
+  return explicitSessionId;
 }
 
 export function useAnalysisViewPreferencesHydration() {
   const kernel = useContext(KernelContext);
   const api = kernel?.api ?? null;
-  const activeSessionId = useSyncExternalStore(
+  const resolvedSessionId = useSyncExternalStore(
     useCallback(
-      (listener) =>
-        api && typeof api.subscribeActiveSessionId === "function"
-          ? api.subscribeActiveSessionId(listener)
-          : subscribeNoop(),
+      (listener: () => void) => {
+        const unsubscribes: Array<() => void> = [];
+        if (api && typeof api.subscribeActiveSessionId === "function") {
+          unsubscribes.push(api.subscribeActiveSessionId(listener));
+        }
+        const resourceCacheScope =
+          api && typeof api.resourceCacheScope === "string" && api.resourceCacheScope.trim()
+            ? api.resourceCacheScope.trim()
+            : null;
+        if (resourceCacheScope) {
+          unsubscribes.push(
+            sharedResourceRuntimeStore.subscribe(
+              resourceRuntimeKeyForClientScope(SESSIONS_PATH, resourceCacheScope),
+              listener,
+            ),
+          );
+          unsubscribes.push(
+            sharedResourceRuntimeStore.subscribe(
+              resourceRuntimeKeyForClientScope(SESSION_STATUS_RESOURCE_KEY, resourceCacheScope),
+              listener,
+            ),
+          );
+        }
+        if (unsubscribes.length === 0) return subscribeNoop();
+        return () => {
+          for (const unsubscribe of unsubscribes) {
+            unsubscribe();
+          }
+        };
+      },
       [api],
     ),
-    () => (api && typeof api.getActiveSessionId === "function" ? api.getActiveSessionId() : null),
+    () => readConfirmedOrExplicitSessionId(api),
     () => null,
   );
   const apiBaseUrl = api && typeof api.getBaseUrl === "function" ? api.getBaseUrl() : null;
-  const scopeKey = apiBaseUrl ? `${apiBaseUrl}::${activeSessionId ?? "current"}` : DEFAULT_SCOPE_KEY;
+  const scopeKey = apiBaseUrl
+    ? resolvedSessionId
+      ? `${apiBaseUrl}::${resolvedSessionId}`
+      : `${apiBaseUrl}${UNSCOPED_SESSION_SUFFIX}`
+    : DEFAULT_SCOPE_KEY;
 
   const subscribe = useCallback(
     (listener: () => void) => subscribeScope(scopeKey, listener),

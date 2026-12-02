@@ -4,7 +4,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { installSimulationPreparationTestDom } from "@/kernel/layout/simulationPreparationTestDom.test-support";
+import { SESSIONS_PATH } from "@/kernel/api/apiPaths";
+import type { LiveStatusResource, SessionListResource } from "@/kernel/api/apiTypes";
 import { KernelContext } from "@/kernel/KernelContext";
+import { resourceRuntimeKeyForClientScope } from "@/kernel/resources/resourceClientScope";
+import { sharedResourceRuntimeStore } from "@/kernel/resources/ResourceRuntimeStore";
+import { SESSION_STATUS_RESOURCE_KEY } from "@/kernel/resources/useSessionStatus";
 import type { KernelApi } from "@/kernel/types";
 
 import { ANALYSIS_VIEW_PREFERENCES_STORAGE_KEY, serializeAnalysisViewPreferences } from "./analysisViewPreferences";
@@ -157,6 +162,106 @@ describe("analysis preference hydration", () => {
         listenersA.forEach((listener) => listener());
       });
       expect(container.textContent).toBe("dataset://session-a/run-1");
+    } finally {
+      mountedPreferences = null;
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("does not share selectedDatasetRef between successive /workspace sessions when api.getActiveSessionId() is null", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const values = new Map<string, string>();
+    Object.defineProperty(globalThis.window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => values.set(key, value),
+      },
+    });
+
+    const clientScope = "workspace-regression-scope";
+    const sessionsKey = resourceRuntimeKeyForClientScope(SESSIONS_PATH, clientScope);
+    const statusKey = resourceRuntimeKeyForClientScope(SESSION_STATUS_RESOURCE_KEY, clientScope);
+
+    const publishSession = (sessionId: string, epoch: string) => {
+      sharedResourceRuntimeStore.updateData<SessionListResource>(
+        sessionsKey,
+        {
+          schema_version: "2.0",
+          sessions: [
+            {
+              current: true,
+              name: `Sim ${sessionId}`,
+              session_id: sessionId,
+              status: "awaiting_command",
+            },
+          ],
+        } as SessionListResource,
+        `list:${sessionId}`,
+      );
+      sharedResourceRuntimeStore.updateData<LiveStatusResource>(
+        statusKey,
+        {
+          session: {
+            session_id: sessionId,
+            session_epoch: epoch,
+            request_scope_epoch: `req:${epoch}`,
+          },
+          resources: {},
+          solver: { state: "idle" },
+        } as unknown as LiveStatusResource,
+        `status:${sessionId}`,
+      );
+    };
+
+    const kernel = {
+      api: {
+        resourceCacheScope: clientScope,
+        getBaseUrl: () => "http://localhost:8081",
+        getActiveSessionId: () => null,
+        subscribeActiveSessionId: () => () => undefined,
+      },
+    } as unknown as KernelApi;
+
+    function DatasetProbe() {
+      const prefs = useAnalysisViewPreferencesHydration();
+      useEffect(() => {
+        mountedPreferences = prefs;
+      }, [prefs]);
+      return <span>{prefs.preferences.selectedDatasetRef ?? "none"}</span>;
+    }
+
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    try {
+      publishSession("workspace-session-a", "epoch-a");
+      await act(async () =>
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <DatasetProbe />
+          </KernelContext.Provider>,
+        ),
+      );
+      expect(container.textContent).toBe("none");
+
+      await act(async () => {
+        mountedPreferences?.setSelectedDatasetRef("dataset://workspace-a/run-1");
+      });
+      expect(container.textContent).toBe("dataset://workspace-a/run-1");
+      expect(Array.from(values.keys()).some((key) => key.endsWith("::current"))).toBe(false);
+
+      // Load a distinct session B on /workspace (api.getActiveSessionId() stays null).
+      await act(async () => {
+        publishSession("workspace-session-b", "epoch-b");
+      });
+      expect(container.textContent).toBe("none");
+
+      // Returning to session A restores only session A's selection.
+      await act(async () => {
+        publishSession("workspace-session-a", "epoch-a");
+      });
+      expect(container.textContent).toBe("dataset://workspace-a/run-1");
     } finally {
       mountedPreferences = null;
       await act(async () => root.unmount());

@@ -23276,6 +23276,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     persistence_post_persistence_imports_inspections: {
@@ -23302,6 +23309,13 @@ export interface operations {
             };
             /** @description Invalid .fms payload */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -23338,6 +23352,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     persistence_post_persistence_projects_authoring: {
@@ -23364,6 +23385,13 @@ export interface operations {
             };
             /** @description Invalid project archive or scene document */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -23414,6 +23442,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Script text exceeds 1 MiB */
             413: {
                 headers: {
@@ -23459,6 +23494,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     persistence_get_persistence_projects_project_id_batches: {
@@ -23489,6 +23531,13 @@ export interface operations {
             };
             /** @description Invalid page size or cursor */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -23537,6 +23586,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Project identity, batch identity or idempotency conflict */
             409: {
                 headers: {
@@ -23576,6 +23632,13 @@ export interface operations {
             };
             /** @description Invalid page size or cursor */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -23647,6 +23710,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Accepted batch is missing */
             404: {
                 headers: {
@@ -23702,6 +23772,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Project identity or revision conflict; read-only archive */
             409: {
                 headers: {
@@ -23739,6 +23816,13 @@ export interface operations {
             };
             /** @description Invalid page size or cursor */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -23787,6 +23871,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Project identity or idempotency conflict */
             409: {
                 headers: {
@@ -23825,6 +23916,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ProjectRunResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Accepted run intent is missing */
             404: {
@@ -23877,6 +23975,13 @@ export interface operations {
             };
             /** @description Invalid identity */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -23949,6 +24054,13 @@ export interface operations {
             };
             /** @description Invalid identity or query */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -24039,6 +24151,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Selected step has no published inspection */
             404: {
                 headers: {
@@ -24099,6 +24218,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Accepted run intent is missing */
             404: {
                 headers: {
@@ -24142,6 +24268,13 @@ export interface operations {
             };
             /** @description Invalid, foreign, or unknown cursor */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -24194,6 +24327,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Missing run or solution revision */
             404: {
                 headers: {
@@ -24239,6 +24379,13 @@ export interface operations {
             };
             /** @description Invalid page boundary */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -24295,6 +24442,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Missing revision or member */
             404: {
                 headers: {
@@ -24339,6 +24493,13 @@ export interface operations {
             };
             /** @description Invalid identity or revision */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -24413,6 +24574,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Missing accepted run, revision, member or artifact */
             404: {
                 headers: {
@@ -24475,6 +24643,13 @@ export interface operations {
             };
             /** @description Invalid identity or revision */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -24557,6 +24732,13 @@ export interface operations {
             };
             /** @description Invalid identity, hash, or byte budget */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -24651,6 +24833,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Pinned geometry or dataset manifest is missing */
             404: {
                 headers: {
@@ -24730,6 +24919,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Missing pinned source */
             404: {
                 headers: {
@@ -24797,6 +24993,13 @@ export interface operations {
             };
             /** @description Invalid bounded query */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -24877,6 +25080,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Missing pinned source */
             404: {
                 headers: {
@@ -24944,6 +25154,13 @@ export interface operations {
             };
             /** @description Invalid bounded query */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -25021,6 +25238,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Missing pinned source */
             404: {
                 headers: {
@@ -25072,6 +25296,13 @@ export interface operations {
             };
             /** @description Invalid identity or revision */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -25137,6 +25368,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Unknown run */
             404: {
                 headers: {
@@ -25174,6 +25412,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["StudyResultStateResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown result */
             404: {
@@ -25235,6 +25480,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Unknown result */
             404: {
                 headers: {
@@ -25272,6 +25524,13 @@ export interface operations {
             };
             /** @description Invalid row limit */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -25335,6 +25594,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     persistence_get_persistence_projects_project_id_runs_run_id_study_results_artifact_id_topology: {
@@ -25374,6 +25640,13 @@ export interface operations {
             };
             /** @description Unchanged immutable topology */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -25428,6 +25701,13 @@ export interface operations {
             };
             /** @description Invalid task identity or cancellation reason */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -25494,6 +25774,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Accepted run intent is missing */
             404: {
                 headers: {
@@ -25528,6 +25815,13 @@ export interface operations {
                     "application/json": unknown;
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     platform_get_platform_capabilities: {
@@ -25547,6 +25841,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["RuntimeCapabilityMatrix"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Invalid runtime package root configuration */
             500: {
@@ -25580,6 +25881,13 @@ export interface operations {
             };
             /** @description The allocation is unchanged for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -25626,6 +25934,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Configured host inventory could not be safely observed */
             503: {
                 headers: {
@@ -25658,6 +25973,13 @@ export interface operations {
             };
             /** @description Compute-node snapshot is unchanged for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -25700,6 +26022,13 @@ export interface operations {
                     "application/json": components["schemas"]["ComputeNodePolicyResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description The requested compute node is not configured */
             404: {
                 headers: {
@@ -25722,8 +26051,8 @@ export interface operations {
             header: {
                 /** @description ETag returned by GET for the policy revision being edited */
                 "If-Match": string;
-                /** @description Bearer capability issued by the local Fullmag desktop application */
-                Authorization: string;
+                /** @description Local compute operator capability issued by the Fullmag desktop application (distinct from API Bearer auth) */
+                "x-fullmag-operator-token": string;
             };
             path: {
                 /** @description Stable compute-node identity */
@@ -25748,6 +26077,13 @@ export interface operations {
             };
             /** @description Policy values are invalid for the configured host */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -25826,6 +26162,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Profile revision or immutable reference conflict */
             409: {
                 headers: {
@@ -25881,6 +26224,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Catalogue revision changed while paging */
             409: {
                 headers: {
@@ -25901,8 +26251,8 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description Bearer capability issued by the local Fullmag desktop application */
-                Authorization: string;
+                /** @description Local compute operator capability issued by the Fullmag desktop application (distinct from API Bearer auth) */
+                "x-fullmag-operator-token": string;
             };
             path?: never;
             cookie?: never;
@@ -25933,6 +26283,13 @@ export interface operations {
             };
             /** @description Invalid profile or publication identity */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -25998,6 +26355,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description The queue changed while paging; refresh from the first page */
             409: {
                 headers: {
@@ -26030,6 +26394,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     platform_get_platform_health: {
@@ -26050,6 +26421,13 @@ export interface operations {
                     "application/json": components["schemas"]["HealthResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     platform_get_platform_instances: {
@@ -26069,6 +26447,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["InstanceDiscoveryResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description The discovery port window is misconfigured */
             500: {
@@ -26095,6 +26480,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     platform_get_platform_output_storage: {
@@ -26114,6 +26506,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["OutputStorageDefaultsResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Storage defaults could not be read */
             500: {
@@ -26153,6 +26552,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Output storage defaults could not be saved */
             500: {
                 headers: {
@@ -26187,6 +26593,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     sessions_get_sessions: {
@@ -26206,6 +26619,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SessionListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -26233,6 +26653,13 @@ export interface operations {
             };
             /** @description Invalid scratch session request */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -26266,6 +26693,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     sessions_patch_sessions_current: {
@@ -26291,6 +26725,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_eigen_branches_v2: {
@@ -26307,6 +26748,13 @@ export interface operations {
         responses: {
             /** @description Tracked eigen branches v2 */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -26335,6 +26783,13 @@ export interface operations {
         responses: {
             /** @description Eigen dispersion CSV v2 */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -26373,6 +26828,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Mode not found */
             404: {
                 headers: {
@@ -26396,6 +26858,13 @@ export interface operations {
         responses: {
             /** @description Eigen spectrum artifact v2 */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -26429,6 +26898,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No branches data */
             404: {
                 headers: {
@@ -26452,6 +26928,13 @@ export interface operations {
         responses: {
             /** @description Eigen dispersion data */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -26490,6 +26973,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Mode not found */
             404: {
                 headers: {
@@ -26513,6 +27003,13 @@ export interface operations {
         responses: {
             /** @description Eigen spectrum */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -26558,6 +27055,13 @@ export interface operations {
                     "application/json": components["schemas"]["TopologicalChargeResourceV2"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_frequency_domain_eigen_branches_v2: {
@@ -26580,6 +27084,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -26604,6 +27115,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_frequency_domain_eigen_dispersion: {
@@ -26627,6 +27145,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainTextArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_frequency_domain_eigen_field_sweep: {
@@ -26649,6 +27174,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -26678,6 +27210,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainFieldResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_frequency_domain_eigen_modes_sample_index_mode_index: {
@@ -26706,6 +27245,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_frequency_domain_eigen_spectrum_v2: {
@@ -26728,6 +27274,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -26752,6 +27305,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_frequency_domain_fmr_kittel_fit: {
@@ -26774,6 +27334,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -26798,6 +27365,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_frequency_domain_fmr_resonance_fits: {
@@ -26820,6 +27394,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -26844,6 +27425,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainManifestResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_frequency_domain_response_cancel_requested_v1: {
@@ -26866,6 +27454,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainSweepProgressResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -26890,6 +27485,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_frequency_domain_response_diagnostics_solver_v1: {
@@ -26912,6 +27514,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -26939,6 +27548,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainFieldResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_frequency_domain_response_frequency_points_frequency_index: {
@@ -26965,6 +27581,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_frequency_domain_response_magnetic_sweep: {
@@ -26987,6 +27610,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -27011,6 +27641,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainSweepProgressResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_frequency_response_magnetic_sweep_v1: {
@@ -27027,6 +27664,13 @@ export interface operations {
         responses: {
             /** @description Driven magnetic response sweep artifact v1 */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -27065,6 +27709,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisAngularFamilyResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Angular hysteresis family not found */
             404: {
                 headers: {
@@ -27100,6 +27751,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisPointSchema"][];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Angular hysteresis family variant not found */
             404: {
                 headers: {
@@ -27133,6 +27791,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisAdaptiveRefinementResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Hysteresis adaptive refinement artifact not found */
             404: {
                 headers: {
@@ -27165,6 +27830,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisBookmarksResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Hysteresis stage not found */
             404: {
@@ -27203,6 +27875,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisBookmarksResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Hysteresis stage or point not found */
             404: {
                 headers: {
@@ -27235,6 +27914,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisBranchesResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Hysteresis points not found */
             404: {
@@ -27269,6 +27955,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisMetricsResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Hysteresis metrics not found */
             404: {
                 headers: {
@@ -27302,6 +27995,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisMinorLoopsResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_hysteresis_stage_id_points: {
@@ -27327,6 +28027,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisPointsResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Hysteresis points not found */
             404: {
@@ -27361,6 +28068,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisReversalFieldsResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_hysteresis_stage_id_saturation: {
@@ -27386,6 +28100,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisSaturationResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Hysteresis saturation probe result not found */
             404: {
@@ -27419,6 +28140,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisSettleTraceResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Settle trace not found */
             404: {
@@ -27455,6 +28183,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisPointSchema"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Hysteresis point not found */
             404: {
                 headers: {
@@ -27490,6 +28225,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisSettleTraceEntrySchema"][];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_postprocessing_definitions: {
@@ -27511,6 +28253,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["PostprocessingDefinitionCollectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -27540,6 +28289,13 @@ export interface operations {
             };
             /** @description Invalid definition */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -27576,6 +28332,13 @@ export interface operations {
                     "application/json": components["schemas"]["PostprocessingDefinitionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Definition missing */
             404: {
                 headers: {
@@ -27610,6 +28373,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["PostprocessingDefinitionCollectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Definition missing */
             404: {
@@ -27660,6 +28430,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Definition missing */
             404: {
                 headers: {
@@ -27695,6 +28472,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AnalyticReferenceModelCollectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -27741,6 +28525,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultDatasetCatalogResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_results_runs_run_id_datasets_dataset_id: {
@@ -27766,6 +28557,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AnalysisResultDatasetManifestResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -27814,6 +28612,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultAxisValuesResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_results_runs_run_id_datasets_dataset_id_branches: {
@@ -27860,6 +28665,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultBranchPageResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_results_runs_run_id_datasets_dataset_id_branches_branch_id: {
@@ -27886,6 +28698,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AnalysisResultBranchResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -27934,6 +28753,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultBranchPointPageResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_results_runs_run_id_datasets_dataset_id_items: {
@@ -27980,6 +28806,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultItemPageResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_results_runs_run_id_datasets_dataset_id_items_item_id: {
@@ -28007,6 +28840,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultSpectralItemSummary"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_results_runs_run_id_datasets_dataset_id_projections_projection_id: {
@@ -28033,6 +28873,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AnalysisResultProjectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -28080,6 +28927,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultRelationPageResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_results_runs_run_id_datasets_dataset_id_relations_relation_id: {
@@ -28106,6 +28960,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AnalysisResultRelationResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -28153,6 +29014,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultSamplePageResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_current_analysis_spin_wave_dynamic_structure_factor_v1: {
@@ -28175,6 +29043,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["DynamicStructureFactorResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No finite-k spin-wave artifact */
             404: {
@@ -28206,6 +29081,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinWaveGammaResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No Γ spin-wave response artifact */
             404: {
                 headers: {
@@ -28235,6 +29117,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SessionClientsResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -28273,6 +29162,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     sessions_delete_sessions_current_clients_client_id: {
@@ -28292,6 +29188,13 @@ export interface operations {
         responses: {
             /** @description Client removed or already absent */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -28325,6 +29228,13 @@ export interface operations {
             };
             /** @description Field solution metadata not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -28406,6 +29316,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field solution or payload not found; missing payload uses code missing_payload */
             404: {
                 headers: {
@@ -28459,6 +29376,13 @@ export interface operations {
             };
             /** @description Source spectrum metadata not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -28539,6 +29463,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Source-spectrum payload not found; code missing_payload */
             404: {
                 headers: {
@@ -28603,6 +29534,13 @@ export interface operations {
             };
             /** @description Unchanged inspection resource after family validation */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -28690,6 +29628,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No registered inspection */
             404: {
@@ -28787,6 +29732,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No registered result */
             404: {
                 headers: {
@@ -28865,6 +29817,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Antenna stage output catalog not found */
             404: {
                 headers: {
@@ -28909,6 +29868,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -28935,6 +29901,13 @@ export interface operations {
         responses: {
             /** @description Artifact content */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -28994,6 +29967,13 @@ export interface operations {
             };
             /** @description FMBM payload not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -29072,6 +30052,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Layer or native region membership is not materialized */
             404: {
                 headers: {
@@ -29119,6 +30106,13 @@ export interface operations {
                     "application/json": components["schemas"]["FdmNativeLayerRegionMembershipResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Layer or native membership was not materialized */
             404: {
                 headers: {
@@ -29156,6 +30150,13 @@ export interface operations {
                     "application/json": components["schemas"]["FdmMultilayerLayoutResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -29192,6 +30193,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["DomainMeta"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -29236,6 +30244,13 @@ export interface operations {
             };
             /** @description Mesh overlay not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -29304,6 +30319,13 @@ export interface operations {
             };
             /** @description Domain topology not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -29380,6 +30402,13 @@ export interface operations {
             };
             /** @description FMRM payload not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -29467,6 +30496,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No realized FDM membership or unknown region ID */
             404: {
                 headers: {
@@ -29518,6 +30554,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -29556,6 +30599,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FieldCatalog"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -29612,6 +30662,13 @@ export interface operations {
             };
             /** @description Invalid target or scope */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -29678,6 +30735,13 @@ export interface operations {
             };
             /** @description Invalid snapshot or component parameter */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -29775,6 +30839,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or domain missing */
             404: {
@@ -29889,6 +30960,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or domain missing */
             404: {
                 headers: {
@@ -29996,6 +31074,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or domain missing */
             404: {
                 headers: {
@@ -30095,6 +31180,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or domain missing */
             404: {
@@ -30198,6 +31290,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or domain missing */
             404: {
                 headers: {
@@ -30296,6 +31395,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or domain missing */
             404: {
@@ -30403,6 +31509,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or domain missing */
             404: {
                 headers: {
@@ -30508,6 +31621,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or domain missing */
             404: {
@@ -30616,6 +31736,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or monitor missing */
             404: {
                 headers: {
@@ -30722,6 +31849,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or monitor missing */
             404: {
@@ -30831,6 +31965,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or monitor missing */
             404: {
                 headers: {
@@ -30931,6 +32072,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or monitor missing */
             404: {
@@ -31035,6 +32183,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or monitor missing */
             404: {
                 headers: {
@@ -31134,6 +32289,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or monitor missing */
             404: {
@@ -31242,6 +32404,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or monitor missing */
             404: {
                 headers: {
@@ -31349,6 +32518,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or monitor missing */
             404: {
                 headers: {
@@ -31444,6 +32620,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field not found */
             404: {
                 headers: {
@@ -31502,6 +32685,13 @@ export interface operations {
             };
             /** @description Invalid query parameters */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -31582,6 +32772,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field not found */
             404: {
                 headers: {
@@ -31631,6 +32828,13 @@ export interface operations {
             };
             /** @description Invalid query parameters */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -31715,6 +32919,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field not found */
             404: {
                 headers: {
@@ -31790,6 +33001,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field not found */
             404: {
                 headers: {
@@ -31860,6 +33078,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field not found */
             404: {
                 headers: {
@@ -31923,6 +33148,13 @@ export interface operations {
             };
             /** @description Invalid query parameters */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -32000,6 +33232,13 @@ export interface operations {
             };
             /** @description Invalid query parameters */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -32084,6 +33323,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field not found */
             404: {
                 headers: {
@@ -32156,6 +33402,13 @@ export interface operations {
             };
             /** @description Invalid query parameters */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -32372,6 +33625,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Unknown quantity or scope, or a requested field source is missing or invalid for the current domain */
             404: {
                 headers: {
@@ -32460,6 +33720,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Resolved mask missing */
             404: {
                 headers: {
@@ -32512,6 +33779,13 @@ export interface operations {
                     "application/json": components["schemas"]["MaterialParameterFieldDataListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -32544,6 +33818,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MaterialParameterFieldDataResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No material-parameter field with this assignment id */
             404: {
@@ -32583,6 +33864,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshRegionMembershipResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active mesh or membership for the region */
             404: {
@@ -32629,6 +33917,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshRegionMembershipListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active mesh or scene document */
             404: {
@@ -32685,6 +33980,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active durable run or run storage */
             404: {
                 headers: {
@@ -32725,6 +34027,13 @@ export interface operations {
                     "application/json": components["schemas"]["ObservationFrameResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Observation frame was not found */
             404: {
                 headers: {
@@ -32760,6 +34069,13 @@ export interface operations {
             };
             /** @description Magnetization payload is unchanged */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -32804,6 +34120,13 @@ export interface operations {
                     "application/json": components["schemas"]["QuantityCatalogResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     data_get_sessions_current_data_scalars: {
@@ -32836,6 +34159,13 @@ export interface operations {
                     "application/json": components["schemas"]["ScalarWindow"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     data_get_sessions_current_data_tables: {
@@ -32858,6 +34188,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TableListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -32884,6 +34221,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TableResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown table id */
             404: {
@@ -32917,6 +34261,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TableColumnMeta"][];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown table id */
             404: {
@@ -32971,6 +34322,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TableRowsResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown table id */
             404: {
@@ -33028,6 +34386,13 @@ export interface operations {
                     "application/vnd.fullmag.table-rows.v1+octet-stream": components["schemas"]["TableRowsBinaryDescriptor"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Unknown table id */
             404: {
                 headers: {
@@ -33055,6 +34420,13 @@ export interface operations {
                     "application/json": components["schemas"]["CpuTelemetryResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     diagnostics_get_sessions_current_diagnostics_engine_log: {
@@ -33080,6 +34452,13 @@ export interface operations {
             };
             /** @description Engine log not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -33112,6 +34491,13 @@ export interface operations {
                     "application/json": components["schemas"]["GpuTelemetryResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     diagnostics_get_sessions_current_diagnostics_performance: {
@@ -33137,6 +34523,13 @@ export interface operations {
             };
             /** @description Performance snapshot not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -33183,6 +34576,13 @@ export interface operations {
             };
             /** @description Missing or malformed session scope */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -33238,6 +34638,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active session */
             404: {
                 headers: {
@@ -33279,6 +34686,13 @@ export interface operations {
             };
             /** @description Missing or malformed session scope */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -33328,6 +34742,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -33357,6 +34778,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["RealtimeCommunicationPolicyResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -33392,6 +34820,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     platform_get_sessions_current_events_ws: {
@@ -33415,6 +34850,13 @@ export interface operations {
             };
             /** @description Missing or unsupported websocket subprotocol */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -33457,6 +34899,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or mesh summary */
             404: {
                 headers: {
@@ -33489,6 +34938,13 @@ export interface operations {
             };
             /** @description Active mesh build projection not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -33531,6 +34987,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or mesh summary */
             404: {
                 headers: {
@@ -33560,6 +35023,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshCapabilitiesResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or mesh summary */
             404: {
@@ -33600,6 +35070,13 @@ export interface operations {
             };
             /** @description Periodic mesh-pair diagnostics not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -33662,6 +35139,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -33702,6 +35186,13 @@ export interface operations {
                     "application/json": components["schemas"]["MeshInterfaceQualityResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -33734,6 +35225,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshInterfaceReportResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -33768,6 +35266,13 @@ export interface operations {
                     "application/json": components["schemas"]["MeshObjectQualityResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or object */
             404: {
                 headers: {
@@ -33801,6 +35306,13 @@ export interface operations {
                     "application/json": components["schemas"]["MeshObjectReportResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or object */
             404: {
                 headers: {
@@ -33833,6 +35345,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshObjectSizeFieldResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or object */
             404: {
@@ -33889,6 +35408,13 @@ export interface operations {
             };
             /** @description Per-object topology not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -33968,6 +35494,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or mesh part */
             404: {
                 headers: {
@@ -34014,6 +35547,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshRegionQualityResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace, mesh, scene, or region membership */
             404: {
@@ -34068,6 +35608,13 @@ export interface operations {
             };
             /** @description Cross-section geometry not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -34146,6 +35693,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -34198,6 +35752,13 @@ export interface operations {
             };
             /** @description Cross-section quality not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -34256,6 +35817,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -34286,6 +35854,13 @@ export interface operations {
                     "application/json": components["schemas"]["MeshSharedDomainQualityResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -34315,6 +35890,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshQualityGatesResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -34362,6 +35944,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -34392,6 +35981,13 @@ export interface operations {
                     "application/json": components["schemas"]["MeshRealizedSizeFieldsResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -34421,6 +36017,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshSharedDomainReportResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -34479,6 +36082,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -34523,6 +36133,13 @@ export interface operations {
                     "application/json": components["schemas"]["MeshUniverseQualityResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -34552,6 +36169,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshUniverseReportResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -34606,6 +36230,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace, mesh, or mesh part */
             404: {
                 headers: {
@@ -34647,6 +36278,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshInterfaceConfigResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -34692,6 +36330,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -34724,6 +36369,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshObjectConfigResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -34769,6 +36421,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or object */
             404: {
                 headers: {
@@ -34798,6 +36457,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshSharedDomainConfigResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -34840,6 +36506,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -34869,6 +36542,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshUniverseConfigResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -34911,6 +36591,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -34947,6 +36634,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshSemanticsResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -34985,6 +36679,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or mesh summary */
             404: {
                 headers: {
@@ -35014,6 +36715,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CouplingListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -35056,6 +36764,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Revision conflict or duplicate coupling */
             409: {
                 headers: {
@@ -35092,6 +36807,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AuthoringTransactionResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Coupling not found */
             404: {
@@ -35144,6 +36866,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Coupling not found */
             404: {
                 headers: {
@@ -35180,6 +36909,13 @@ export interface operations {
                     "application/json": components["schemas"]["CurrentTransportListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_post_sessions_current_model_current_transports: {
@@ -35205,6 +36941,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CurrentTransportCommitResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             409: {
                 headers: {
@@ -35235,6 +36978,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SceneCurrentTransport"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             404: {
                 headers: {
@@ -35270,6 +37020,13 @@ export interface operations {
                     "application/json": components["schemas"]["CurrentTransportCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -35304,6 +37061,13 @@ export interface operations {
                     "application/json": components["schemas"]["CurrentTransportCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -35332,6 +37096,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FieldDriveListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -35369,6 +37140,13 @@ export interface operations {
             };
             /** @description Invalid field drive */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -35418,6 +37196,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field drive not found */
             404: {
                 headers: {
@@ -35462,6 +37247,13 @@ export interface operations {
                     "application/json": components["schemas"]["AuthoringTransactionResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field drive not found */
             404: {
                 headers: {
@@ -35498,6 +37290,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrozenSpinsCollectionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_post_sessions_current_model_frozen_spins: {
@@ -35523,6 +37322,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrozenSpinsDefinitionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Revision or identity conflict */
             409: {
@@ -35568,6 +37374,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrozenSpinsPreviewResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Stale source-state or topology revision */
             409: {
                 headers: {
@@ -35609,6 +37422,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrozenSpinsPreviewResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Preview missing */
             404: {
@@ -35655,6 +37475,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrozenSpinsPreviewActivationResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Preview or definition missing */
             404: {
@@ -35707,6 +37534,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrozenSpinsDefinitionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Definition missing */
             404: {
                 headers: {
@@ -35743,6 +37577,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrozenSpinsCollectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Definition missing */
             404: {
@@ -35799,6 +37640,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrozenSpinsDefinitionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Definition missing */
             404: {
                 headers: {
@@ -35849,6 +37697,13 @@ export interface operations {
                     "application/json": components["schemas"]["GeometryCapabilitiesResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -35878,6 +37733,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["GeometryDiagnosticsResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -35911,6 +37773,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["GeometryDiagnostic"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace, scene document, or diagnostic */
             404: {
@@ -35953,6 +37822,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -35983,6 +37859,13 @@ export interface operations {
                     "application/json": components["schemas"]["GeometryRealizationSnapshot"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -36012,6 +37895,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["GeometryValidationResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -36045,6 +37935,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MagnetizationAssetResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or magnetization asset not found */
             404: {
@@ -36090,6 +37987,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or magnetization asset not found */
             404: {
                 headers: {
@@ -36127,6 +38031,13 @@ export interface operations {
                     "application/json": components["schemas"]["MaskFieldDriveListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -36163,6 +38074,13 @@ export interface operations {
             };
             /** @description Invalid mask antenna */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -36212,6 +38130,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Mask antenna not found */
             404: {
                 headers: {
@@ -36256,6 +38181,13 @@ export interface operations {
                     "application/json": components["schemas"]["AuthoringTransactionResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Mask antenna not found */
             404: {
                 headers: {
@@ -36293,6 +38225,13 @@ export interface operations {
                     "application/json": components["schemas"]["MaterialParameterFieldListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -36325,6 +38264,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MaterialResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or material not found */
             404: {
@@ -36362,6 +38308,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MaterialResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or material not found */
             404: {
@@ -36404,6 +38357,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -36436,6 +38396,13 @@ export interface operations {
                 content: {
                     "application/json": unknown;
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -36473,6 +38440,13 @@ export interface operations {
                 content: {
                     "application/json": unknown;
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -36513,6 +38487,13 @@ export interface operations {
             };
             /** @description Invalid geometry patch payload */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -36560,6 +38541,13 @@ export interface operations {
                     "application/json": components["schemas"]["ObjectInteractionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace, object not found, or optional interaction missing */
             404: {
                 headers: {
@@ -36601,6 +38589,13 @@ export interface operations {
             };
             /** @description Invalid interaction patch payload */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -36657,6 +38652,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace, scene document, or object */
             404: {
                 headers: {
@@ -36701,6 +38703,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace, scene document, object, or region */
             404: {
                 headers: {
@@ -36735,6 +38744,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SceneResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace, scene document, object, or region */
             404: {
@@ -36777,6 +38793,13 @@ export interface operations {
             };
             /** @description Invalid object region patch */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -36828,6 +38851,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace, scene document, object, or region */
             404: {
                 headers: {
@@ -36858,6 +38888,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ImportedSourceSurfaceResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Source or object unavailable */
             404: {
@@ -36915,6 +38952,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Stale scene or source */
             409: {
                 headers: {
@@ -36944,6 +38988,13 @@ export interface operations {
                     "application/json": components["schemas"]["OerstedFieldListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_post_sessions_current_model_oersted_fields: {
@@ -36969,6 +39020,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["OerstedFieldCommitResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             409: {
                 headers: {
@@ -36999,6 +39057,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SceneOerstedField"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             404: {
                 headers: {
@@ -37034,6 +39099,13 @@ export interface operations {
                     "application/json": components["schemas"]["OerstedFieldCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -37068,6 +39140,13 @@ export interface operations {
                     "application/json": components["schemas"]["OerstedFieldCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -37096,6 +39175,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["PhysicsGraphResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -37133,6 +39219,13 @@ export interface operations {
                     "application/json": components["schemas"]["PlanarMonitorCollectionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_post_sessions_current_model_planar_monitors: {
@@ -37161,6 +39254,13 @@ export interface operations {
             };
             /** @description Invalid monitor */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -37197,6 +39297,13 @@ export interface operations {
                     "application/json": components["schemas"]["PlanarMonitorResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Monitor missing */
             404: {
                 headers: {
@@ -37231,6 +39338,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["PlanarMonitorCollectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Monitor missing */
             404: {
@@ -37274,6 +39388,13 @@ export interface operations {
                     "application/json": components["schemas"]["PlanarMonitorResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Monitor missing */
             404: {
                 headers: {
@@ -37316,6 +39437,13 @@ export interface operations {
                     "application/json": components["schemas"]["PlanarMonitorResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Monitor missing */
             404: {
                 headers: {
@@ -37353,6 +39481,13 @@ export interface operations {
                     "application/json": components["schemas"]["ModelReadinessResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -37382,6 +39517,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ReadyAntennaListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -37417,6 +39559,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_get_sessions_current_model_realized_regions: {
@@ -37439,6 +39588,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["RegionListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -37470,6 +39626,13 @@ export interface operations {
                     "application/json": components["schemas"]["RegionDiagnosticsResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -37499,6 +39662,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["RegionListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -37537,6 +39707,13 @@ export interface operations {
                     "application/json": unknown;
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace, scene document, or region */
             404: {
                 headers: {
@@ -37574,6 +39751,13 @@ export interface operations {
                     "application/json": components["schemas"]["SceneResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -37610,6 +39794,13 @@ export interface operations {
             };
             /** @description Invalid scene document payload */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -37663,6 +39854,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -37700,6 +39898,13 @@ export interface operations {
                     "application/json": components["schemas"]["ScriptSourceResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -37729,6 +39934,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinInterfaceListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_get_sessions_current_model_spin_torques: {
@@ -37750,6 +39962,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SpinTorqueListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -37776,6 +39995,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SpinTorqueCommitResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             409: {
                 headers: {
@@ -37806,6 +40032,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SceneSpinTorque"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             404: {
                 headers: {
@@ -37841,6 +40074,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinTorqueCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -37875,6 +40115,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinTorqueCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -37903,6 +40150,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinTransportListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_post_sessions_current_model_spin_transports: {
@@ -37928,6 +40182,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SpinTransportCommitResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             409: {
                 headers: {
@@ -37958,6 +40219,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SceneSpinTransport"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             404: {
                 headers: {
@@ -37993,6 +40261,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinTransportCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -38027,6 +40302,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinTransportCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -38055,6 +40337,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["StudyRuntimeResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -38089,6 +40378,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["StudyRuntimeResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -38126,6 +40422,13 @@ export interface operations {
             };
             /** @description Scene physics is incomplete; no canonical source was written */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -38174,6 +40477,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -38214,6 +40524,13 @@ export interface operations {
                     "application/json": components["schemas"]["TransportValidationResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -38242,6 +40559,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["UniverseResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -38279,6 +40603,13 @@ export interface operations {
             };
             /** @description Invalid Universe payload */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -38332,6 +40663,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -38373,6 +40711,13 @@ export interface operations {
                     "application/json": components["schemas"]["SessionAssetImportResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -38402,6 +40747,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CheckpointListResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -38444,6 +40796,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -38477,6 +40836,13 @@ export interface operations {
                     "application/json": components["schemas"]["CheckpointEntry"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or checkpoint not found */
             404: {
                 headers: {
@@ -38503,6 +40869,13 @@ export interface operations {
         responses: {
             /** @description Checkpoint deleted */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -38559,6 +40932,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or checkpoint not found */
             404: {
                 headers: {
@@ -38592,6 +40972,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SessionExportResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -38629,6 +41016,13 @@ export interface operations {
             };
             /** @description Unsupported field state target or format */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -38675,6 +41069,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or artifact not found */
             404: {
                 headers: {
@@ -38711,6 +41112,13 @@ export interface operations {
             };
             /** @description Invalid field state artifact */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -38757,6 +41165,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     persistence_get_sessions_current_persistence_recovery: {
@@ -38779,6 +41194,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["RecoveryListResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -38803,6 +41225,13 @@ export interface operations {
                     "application/json": components["schemas"]["RecoveryClearResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     simulation_get_sessions_current_simulation_commands: {
@@ -38825,6 +41254,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CommandQueueStatusResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -38860,6 +41296,13 @@ export interface operations {
                     "application/json": components["schemas"]["CommandResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -38892,6 +41335,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CommandDetailResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Command not found */
             404: {
@@ -38930,6 +41380,13 @@ export interface operations {
                     "application/json": components["schemas"]["CommandDetailResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Command or workspace not found */
             404: {
                 headers: {
@@ -38963,6 +41420,13 @@ export interface operations {
                     "application/json": components["schemas"]["ObjectMetricsResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Object or workspace not found */
             404: {
                 headers: {
@@ -38992,6 +41456,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SimulationPreparationResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Simulation preparation is not available */
             404: {
@@ -39028,6 +41499,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["LivePreparationMaterializationResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Current Live preparation or scene is not available */
             404: {
@@ -39070,6 +41548,13 @@ export interface operations {
                     "application/json": components["schemas"]["CurrentRunResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active run */
             404: {
                 headers: {
@@ -39102,6 +41587,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CurrentRunResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Run not found */
             404: {
@@ -39140,6 +41632,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -39173,6 +41672,13 @@ export interface operations {
                     "application/json": components["schemas"]["SolverEnergyHistoryResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -39202,6 +41708,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SolverStatusResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -39235,6 +41748,13 @@ export interface operations {
             };
             /** @description Stage execution read-model is not available yet */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -39281,6 +41801,13 @@ export interface operations {
             };
             /** @description Invalid filter, page size or cursor */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -39340,6 +41867,13 @@ export interface operations {
                     "application/json": components["schemas"]["HistoricalScalarWindow"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Qualified scalar history unavailable */
             404: {
                 headers: {
@@ -39380,6 +41914,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisExecutionTreeResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No matching hysteresis stage execution tree */
             404: {
                 headers: {
@@ -39412,6 +41953,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisOrientationSchema"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No matching hysteresis stage orientation */
             404: {
@@ -39446,6 +41994,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisStagePlanSchema"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No matching hysteresis stage plan */
             404: {
                 headers: {
@@ -39478,6 +42033,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisProgressSchema"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No matching hysteresis stage progress */
             404: {
@@ -39512,6 +42074,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisProtocolSchema"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No matching hysteresis stage protocol */
             404: {
                 headers: {
@@ -39544,6 +42113,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisStageSaturationSchema"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No matching hysteresis stage saturation resource */
             404: {
@@ -39578,6 +42154,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisSettlePipelineSchema"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No matching hysteresis stage settle pipeline */
             404: {
                 headers: {
@@ -39608,6 +42191,13 @@ export interface operations {
                     "application/json": components["schemas"]["LiveStatus"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -39637,6 +42227,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["VisualizationClientAckResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -39672,6 +42269,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     visualization_get_sessions_current_visualization_display: {
@@ -39694,6 +42298,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["DisplaySelection"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -39729,6 +42340,13 @@ export interface operations {
                     "application/json": components["schemas"]["DisplaySelection"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -39763,6 +42381,13 @@ export interface operations {
                     "application/json": components["schemas"]["DisplaySelection"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -39792,6 +42417,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ModeCompositionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -39827,6 +42459,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Composition revision or dataset conflict */
             409: {
                 headers: {
@@ -39856,6 +42495,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["VisualizationStateResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -39891,6 +42537,13 @@ export interface operations {
                     "application/json": components["schemas"]["VisualizationStateResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -39925,6 +42578,13 @@ export interface operations {
                     "application/json": components["schemas"]["VisualizationStateResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -39954,6 +42614,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceLayoutResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -39989,6 +42656,13 @@ export interface operations {
                     "application/json": components["schemas"]["WorkspaceLayoutResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -40018,6 +42692,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceRibbonResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -40053,6 +42734,13 @@ export interface operations {
                     "application/json": components["schemas"]["WorkspaceRibbonResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -40082,6 +42770,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceSelectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -40117,6 +42812,13 @@ export interface operations {
                     "application/json": components["schemas"]["WorkspaceSelectionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -40146,6 +42848,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceActiveNodeResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -40181,6 +42890,13 @@ export interface operations {
                     "application/json": components["schemas"]["WorkspaceActiveNodeResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -40214,6 +42930,13 @@ export interface operations {
             };
             /** @description Invalid authored scene */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -40264,6 +42987,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Script or preview scene exceeds its size bound */
             413: {
                 headers: {
@@ -40308,6 +43038,13 @@ export interface operations {
                     "application/json": components["schemas"]["SceneResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Preview session not found */
             404: {
                 headers: {
@@ -40331,6 +43068,13 @@ export interface operations {
         responses: {
             /** @description Preview session closed */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -40367,6 +43111,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     sessions_delete_sessions_session_id: {
@@ -40383,6 +43134,13 @@ export interface operations {
         responses: {
             /** @description Live session closed and removed */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -40423,6 +43181,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_eigen_branches_v2: {
@@ -40442,6 +43207,13 @@ export interface operations {
         responses: {
             /** @description Tracked eigen branches v2 */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -40473,6 +43245,13 @@ export interface operations {
         responses: {
             /** @description Eigen dispersion CSV v2 */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -40513,6 +43292,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Mode not found */
             404: {
                 headers: {
@@ -40539,6 +43325,13 @@ export interface operations {
         responses: {
             /** @description Eigen spectrum artifact v2 */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -40575,6 +43368,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No branches data */
             404: {
                 headers: {
@@ -40601,6 +43401,13 @@ export interface operations {
         responses: {
             /** @description Eigen dispersion data */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -40642,6 +43449,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Mode not found */
             404: {
                 headers: {
@@ -40668,6 +43482,13 @@ export interface operations {
         responses: {
             /** @description Eigen spectrum */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -40715,6 +43536,13 @@ export interface operations {
                     "application/json": components["schemas"]["TopologicalChargeResourceV2"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_frequency_domain_eigen_branches_v2: {
@@ -40740,6 +43568,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -40767,6 +43602,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_frequency_domain_eigen_dispersion: {
@@ -40793,6 +43635,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainTextArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_frequency_domain_eigen_field_sweep: {
@@ -40818,6 +43667,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -40849,6 +43705,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainFieldResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_frequency_domain_eigen_modes_sample_index_mode_index: {
@@ -40879,6 +43742,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_frequency_domain_eigen_spectrum_v2: {
@@ -40904,6 +43774,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -40931,6 +43808,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_frequency_domain_fmr_kittel_fit: {
@@ -40956,6 +43840,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -40983,6 +43874,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_frequency_domain_fmr_resonance_fits: {
@@ -41008,6 +43906,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -41035,6 +43940,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainManifestResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_frequency_domain_response_cancel_requested_v1: {
@@ -41060,6 +43972,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainSweepProgressResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -41087,6 +44006,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_frequency_domain_response_diagnostics_solver_v1: {
@@ -41112,6 +44038,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -41141,6 +44074,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainFieldResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_frequency_domain_response_frequency_points_frequency_index: {
@@ -41169,6 +44109,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_frequency_domain_response_magnetic_sweep: {
@@ -41194,6 +44141,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -41221,6 +44175,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrequencyDomainSweepProgressResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_frequency_response_magnetic_sweep_v1: {
@@ -41240,6 +44201,13 @@ export interface operations {
         responses: {
             /** @description Driven magnetic response sweep artifact v1 */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -41280,6 +44248,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisAngularFamilyResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Angular hysteresis family not found */
             404: {
                 headers: {
@@ -41317,6 +44292,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisPointSchema"][];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Angular hysteresis family variant not found */
             404: {
                 headers: {
@@ -41352,6 +44334,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisAdaptiveRefinementResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Hysteresis adaptive refinement artifact not found */
             404: {
                 headers: {
@@ -41386,6 +44375,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisBookmarksResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Hysteresis stage not found */
             404: {
@@ -41426,6 +44422,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisBookmarksResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Hysteresis stage or point not found */
             404: {
                 headers: {
@@ -41460,6 +44463,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisBranchesResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Hysteresis points not found */
             404: {
@@ -41496,6 +44506,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisMetricsResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Hysteresis metrics not found */
             404: {
                 headers: {
@@ -41531,6 +44548,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisMinorLoopsResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_hysteresis_stage_id_points: {
@@ -41558,6 +44582,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisPointsResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Hysteresis points not found */
             404: {
@@ -41594,6 +44625,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisReversalFieldsResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_hysteresis_stage_id_saturation: {
@@ -41621,6 +44659,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisSaturationResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Hysteresis saturation probe result not found */
             404: {
@@ -41656,6 +44701,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisSettleTraceResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Settle trace not found */
             404: {
@@ -41694,6 +44746,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisPointSchema"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Hysteresis point not found */
             404: {
                 headers: {
@@ -41731,6 +44790,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisSettleTraceEntrySchema"][];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_postprocessing_definitions: {
@@ -41755,6 +44821,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["PostprocessingDefinitionCollectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -41787,6 +44860,13 @@ export interface operations {
             };
             /** @description Invalid definition */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -41825,6 +44905,13 @@ export interface operations {
                     "application/json": components["schemas"]["PostprocessingDefinitionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Definition missing */
             404: {
                 headers: {
@@ -41861,6 +44948,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["PostprocessingDefinitionCollectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Definition missing */
             404: {
@@ -41913,6 +45007,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Definition missing */
             404: {
                 headers: {
@@ -41951,6 +45052,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AnalyticReferenceModelCollectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -41999,6 +45107,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultDatasetCatalogResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_results_runs_run_id_datasets_dataset_id: {
@@ -42026,6 +45141,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AnalysisResultDatasetManifestResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -42076,6 +45198,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultAxisValuesResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_results_runs_run_id_datasets_dataset_id_branches: {
@@ -42124,6 +45253,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultBranchPageResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_results_runs_run_id_datasets_dataset_id_branches_branch_id: {
@@ -42152,6 +45288,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AnalysisResultBranchResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -42202,6 +45345,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultBranchPointPageResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_results_runs_run_id_datasets_dataset_id_items: {
@@ -42250,6 +45400,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultItemPageResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_results_runs_run_id_datasets_dataset_id_items_item_id: {
@@ -42279,6 +45436,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultSpectralItemSummary"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_results_runs_run_id_datasets_dataset_id_projections_projection_id: {
@@ -42307,6 +45471,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AnalysisResultProjectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -42356,6 +45527,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultRelationPageResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_results_runs_run_id_datasets_dataset_id_relations_relation_id: {
@@ -42384,6 +45562,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AnalysisResultRelationResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -42433,6 +45618,13 @@ export interface operations {
                     "application/json": components["schemas"]["AnalysisResultSamplePageResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     analysis_get_sessions_session_id_analysis_spin_wave_dynamic_structure_factor_v1: {
@@ -42458,6 +45650,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["DynamicStructureFactorResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No finite-k spin-wave artifact */
             404: {
@@ -42492,6 +45691,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinWaveGammaResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No Γ spin-wave response artifact */
             404: {
                 headers: {
@@ -42524,6 +45730,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SessionClientsResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -42564,6 +45777,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     sessions_delete_sessions_session_id_clients_client_id: {
@@ -42585,6 +45805,13 @@ export interface operations {
         responses: {
             /** @description Client removed or already absent */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -42620,6 +45847,13 @@ export interface operations {
             };
             /** @description Field solution metadata not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -42703,6 +45937,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field solution or payload not found; missing payload uses code missing_payload */
             404: {
                 headers: {
@@ -42758,6 +45999,13 @@ export interface operations {
             };
             /** @description Source spectrum metadata not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -42840,6 +46088,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Source-spectrum payload not found; code missing_payload */
             404: {
                 headers: {
@@ -42906,6 +46161,13 @@ export interface operations {
             };
             /** @description Unchanged inspection resource after family validation */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -42995,6 +46257,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No registered inspection */
             404: {
@@ -43094,6 +46363,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No registered result */
             404: {
                 headers: {
@@ -43174,6 +46450,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Antenna stage output catalog not found */
             404: {
                 headers: {
@@ -43221,6 +46504,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -43249,6 +46539,13 @@ export interface operations {
         responses: {
             /** @description Artifact content */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -43310,6 +46607,13 @@ export interface operations {
             };
             /** @description FMBM payload not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -43390,6 +46694,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Layer or native region membership is not materialized */
             404: {
                 headers: {
@@ -43439,6 +46750,13 @@ export interface operations {
                     "application/json": components["schemas"]["FdmNativeLayerRegionMembershipResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Layer or native membership was not materialized */
             404: {
                 headers: {
@@ -43479,6 +46797,13 @@ export interface operations {
                     "application/json": components["schemas"]["FdmMultilayerLayoutResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -43518,6 +46843,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["DomainMeta"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -43565,6 +46897,13 @@ export interface operations {
             };
             /** @description Mesh overlay not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -43636,6 +46975,13 @@ export interface operations {
             };
             /** @description Domain topology not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -43715,6 +47061,13 @@ export interface operations {
             };
             /** @description FMRM payload not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -43804,6 +47157,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No realized FDM membership or unknown region ID */
             404: {
                 headers: {
@@ -43858,6 +47218,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -43899,6 +47266,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FieldCatalog"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -43957,6 +47331,13 @@ export interface operations {
             };
             /** @description Invalid target or scope */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -44025,6 +47406,13 @@ export interface operations {
             };
             /** @description Invalid snapshot or component parameter */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -44124,6 +47512,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or domain missing */
             404: {
@@ -44240,6 +47635,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or domain missing */
             404: {
                 headers: {
@@ -44349,6 +47751,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or domain missing */
             404: {
                 headers: {
@@ -44450,6 +47859,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or domain missing */
             404: {
@@ -44555,6 +47971,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or domain missing */
             404: {
                 headers: {
@@ -44655,6 +48078,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or domain missing */
             404: {
@@ -44764,6 +48194,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or domain missing */
             404: {
                 headers: {
@@ -44871,6 +48308,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or domain missing */
             404: {
@@ -44981,6 +48425,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or monitor missing */
             404: {
                 headers: {
@@ -45089,6 +48540,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or monitor missing */
             404: {
@@ -45200,6 +48658,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or monitor missing */
             404: {
                 headers: {
@@ -45302,6 +48767,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or monitor missing */
             404: {
@@ -45408,6 +48880,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or monitor missing */
             404: {
                 headers: {
@@ -45509,6 +48988,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Field or monitor missing */
             404: {
@@ -45619,6 +49105,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or monitor missing */
             404: {
                 headers: {
@@ -45728,6 +49221,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field or monitor missing */
             404: {
                 headers: {
@@ -45825,6 +49325,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field not found */
             404: {
                 headers: {
@@ -45885,6 +49392,13 @@ export interface operations {
             };
             /** @description Invalid query parameters */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -45967,6 +49481,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field not found */
             404: {
                 headers: {
@@ -46018,6 +49539,13 @@ export interface operations {
             };
             /** @description Invalid query parameters */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -46104,6 +49632,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field not found */
             404: {
                 headers: {
@@ -46181,6 +49716,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field not found */
             404: {
                 headers: {
@@ -46253,6 +49795,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field not found */
             404: {
                 headers: {
@@ -46318,6 +49867,13 @@ export interface operations {
             };
             /** @description Invalid query parameters */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -46397,6 +49953,13 @@ export interface operations {
             };
             /** @description Invalid query parameters */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -46483,6 +50046,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field not found */
             404: {
                 headers: {
@@ -46557,6 +50127,13 @@ export interface operations {
             };
             /** @description Invalid query parameters */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -46775,6 +50352,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Unknown quantity or scope, or a requested field source is missing or invalid for the current domain */
             404: {
                 headers: {
@@ -46865,6 +50449,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Resolved mask missing */
             404: {
                 headers: {
@@ -46920,6 +50511,13 @@ export interface operations {
                     "application/json": components["schemas"]["MaterialParameterFieldDataListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -46954,6 +50552,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MaterialParameterFieldDataResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No material-parameter field with this assignment id */
             404: {
@@ -46995,6 +50600,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshRegionMembershipResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active mesh or membership for the region */
             404: {
@@ -47044,6 +50656,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshRegionMembershipListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active mesh or scene document */
             404: {
@@ -47103,6 +50722,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active durable run or run storage */
             404: {
                 headers: {
@@ -47145,6 +50771,13 @@ export interface operations {
                     "application/json": components["schemas"]["ObservationFrameResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Observation frame was not found */
             404: {
                 headers: {
@@ -47182,6 +50815,13 @@ export interface operations {
             };
             /** @description Magnetization payload is unchanged */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -47229,6 +50869,13 @@ export interface operations {
                     "application/json": components["schemas"]["QuantityCatalogResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     data_get_sessions_session_id_data_scalars: {
@@ -47264,6 +50911,13 @@ export interface operations {
                     "application/json": components["schemas"]["ScalarWindow"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     data_get_sessions_session_id_data_tables: {
@@ -47289,6 +50943,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TableListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -47317,6 +50978,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TableResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown table id */
             404: {
@@ -47352,6 +51020,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TableColumnMeta"][];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown table id */
             404: {
@@ -47408,6 +51083,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TableRowsResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown table id */
             404: {
@@ -47467,6 +51149,13 @@ export interface operations {
                     "application/vnd.fullmag.table-rows.v1+octet-stream": components["schemas"]["TableRowsBinaryDescriptor"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Unknown table id */
             404: {
                 headers: {
@@ -47497,6 +51186,13 @@ export interface operations {
                     "application/json": components["schemas"]["CpuTelemetryResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     diagnostics_get_sessions_session_id_diagnostics_engine_log: {
@@ -47525,6 +51221,13 @@ export interface operations {
             };
             /** @description Engine log not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -47560,6 +51263,13 @@ export interface operations {
                     "application/json": components["schemas"]["GpuTelemetryResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     diagnostics_get_sessions_session_id_diagnostics_performance: {
@@ -47588,6 +51298,13 @@ export interface operations {
             };
             /** @description Performance snapshot not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -47637,6 +51354,13 @@ export interface operations {
             };
             /** @description Missing or malformed session scope */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -47695,6 +51419,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active session */
             404: {
                 headers: {
@@ -47739,6 +51470,13 @@ export interface operations {
             };
             /** @description Missing or malformed session scope */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -47791,6 +51529,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -47823,6 +51568,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["RealtimeCommunicationPolicyResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -47861,6 +51613,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     platform_get_sessions_session_id_events_ws: {
@@ -47887,6 +51646,13 @@ export interface operations {
             };
             /** @description Missing or unsupported websocket subprotocol */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -47932,6 +51698,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or mesh summary */
             404: {
                 headers: {
@@ -47967,6 +51740,13 @@ export interface operations {
             };
             /** @description Active mesh build projection not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -48012,6 +51792,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or mesh summary */
             404: {
                 headers: {
@@ -48044,6 +51831,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshCapabilitiesResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or mesh summary */
             404: {
@@ -48087,6 +51881,13 @@ export interface operations {
             };
             /** @description Periodic mesh-pair diagnostics not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -48152,6 +51953,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -48194,6 +52002,13 @@ export interface operations {
                     "application/json": components["schemas"]["MeshInterfaceQualityResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -48228,6 +52043,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshInterfaceReportResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -48264,6 +52086,13 @@ export interface operations {
                     "application/json": components["schemas"]["MeshObjectQualityResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or object */
             404: {
                 headers: {
@@ -48299,6 +52128,13 @@ export interface operations {
                     "application/json": components["schemas"]["MeshObjectReportResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or object */
             404: {
                 headers: {
@@ -48333,6 +52169,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshObjectSizeFieldResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or object */
             404: {
@@ -48391,6 +52234,13 @@ export interface operations {
             };
             /** @description Per-object topology not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -48472,6 +52322,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or mesh part */
             404: {
                 headers: {
@@ -48520,6 +52377,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshRegionQualityResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace, mesh, scene, or region membership */
             404: {
@@ -48577,6 +52441,13 @@ export interface operations {
             };
             /** @description Cross-section geometry not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -48658,6 +52529,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -48713,6 +52591,13 @@ export interface operations {
             };
             /** @description Cross-section quality not modified for the supplied ETag */
             304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -48774,6 +52659,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -48807,6 +52699,13 @@ export interface operations {
                     "application/json": components["schemas"]["MeshSharedDomainQualityResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -48839,6 +52738,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshQualityGatesResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -48889,6 +52795,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -48922,6 +52835,13 @@ export interface operations {
                     "application/json": components["schemas"]["MeshRealizedSizeFieldsResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -48954,6 +52874,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshSharedDomainReportResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -49015,6 +52942,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -49062,6 +52996,13 @@ export interface operations {
                     "application/json": components["schemas"]["MeshUniverseQualityResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -49094,6 +53035,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshUniverseReportResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -49150,6 +53098,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace, mesh, or mesh part */
             404: {
                 headers: {
@@ -49193,6 +53148,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshInterfaceConfigResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -49240,6 +53202,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -49274,6 +53243,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshObjectConfigResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -49321,6 +53297,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or object */
             404: {
                 headers: {
@@ -49353,6 +53336,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshSharedDomainConfigResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -49398,6 +53388,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -49430,6 +53427,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshUniverseConfigResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -49475,6 +53479,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -49514,6 +53525,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MeshSemanticsResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -49555,6 +53573,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or mesh summary */
             404: {
                 headers: {
@@ -49587,6 +53612,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CouplingListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -49632,6 +53664,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Revision conflict or duplicate coupling */
             409: {
                 headers: {
@@ -49670,6 +53709,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AuthoringTransactionResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Coupling not found */
             404: {
@@ -49724,6 +53770,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Coupling not found */
             404: {
                 headers: {
@@ -49763,6 +53816,13 @@ export interface operations {
                     "application/json": components["schemas"]["CurrentTransportListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_post_sessions_session_id_model_current_transports: {
@@ -49791,6 +53851,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CurrentTransportCommitResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             409: {
                 headers: {
@@ -49823,6 +53890,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SceneCurrentTransport"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             404: {
                 headers: {
@@ -49860,6 +53934,13 @@ export interface operations {
                     "application/json": components["schemas"]["CurrentTransportCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -49896,6 +53977,13 @@ export interface operations {
                     "application/json": components["schemas"]["CurrentTransportCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -49927,6 +54015,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FieldDriveListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -49967,6 +54062,13 @@ export interface operations {
             };
             /** @description Invalid field drive */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -50018,6 +54120,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field drive not found */
             404: {
                 headers: {
@@ -50064,6 +54173,13 @@ export interface operations {
                     "application/json": components["schemas"]["AuthoringTransactionResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Field drive not found */
             404: {
                 headers: {
@@ -50103,6 +54219,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrozenSpinsCollectionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_post_sessions_session_id_model_frozen_spins: {
@@ -50131,6 +54254,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrozenSpinsDefinitionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Revision or identity conflict */
             409: {
@@ -50179,6 +54309,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrozenSpinsPreviewResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Stale source-state or topology revision */
             409: {
                 headers: {
@@ -50222,6 +54359,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrozenSpinsPreviewResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Preview missing */
             404: {
@@ -50270,6 +54414,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrozenSpinsPreviewActivationResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Preview or definition missing */
             404: {
@@ -50324,6 +54475,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrozenSpinsDefinitionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Definition missing */
             404: {
                 headers: {
@@ -50362,6 +54520,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["FrozenSpinsCollectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Definition missing */
             404: {
@@ -50420,6 +54585,13 @@ export interface operations {
                     "application/json": components["schemas"]["FrozenSpinsDefinitionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Definition missing */
             404: {
                 headers: {
@@ -50473,6 +54645,13 @@ export interface operations {
                     "application/json": components["schemas"]["GeometryCapabilitiesResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -50505,6 +54684,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["GeometryDiagnosticsResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -50540,6 +54726,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["GeometryDiagnostic"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace, scene document, or diagnostic */
             404: {
@@ -50585,6 +54778,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -50618,6 +54818,13 @@ export interface operations {
                     "application/json": components["schemas"]["GeometryRealizationSnapshot"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -50650,6 +54857,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["GeometryValidationResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -50685,6 +54899,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MagnetizationAssetResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or magnetization asset not found */
             404: {
@@ -50732,6 +54953,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or magnetization asset not found */
             404: {
                 headers: {
@@ -50772,6 +55000,13 @@ export interface operations {
                     "application/json": components["schemas"]["MaskFieldDriveListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -50811,6 +55046,13 @@ export interface operations {
             };
             /** @description Invalid mask antenna */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -50862,6 +55104,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Mask antenna not found */
             404: {
                 headers: {
@@ -50908,6 +55157,13 @@ export interface operations {
                     "application/json": components["schemas"]["AuthoringTransactionResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Mask antenna not found */
             404: {
                 headers: {
@@ -50948,6 +55204,13 @@ export interface operations {
                     "application/json": components["schemas"]["MaterialParameterFieldListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -50982,6 +55245,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MaterialResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or material not found */
             404: {
@@ -51021,6 +55291,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MaterialResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or material not found */
             404: {
@@ -51066,6 +55343,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -51100,6 +55384,13 @@ export interface operations {
                 content: {
                     "application/json": unknown;
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -51139,6 +55430,13 @@ export interface operations {
                 content: {
                     "application/json": unknown;
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -51181,6 +55479,13 @@ export interface operations {
             };
             /** @description Invalid geometry patch payload */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -51230,6 +55535,13 @@ export interface operations {
                     "application/json": components["schemas"]["ObjectInteractionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace, object not found, or optional interaction missing */
             404: {
                 headers: {
@@ -51273,6 +55585,13 @@ export interface operations {
             };
             /** @description Invalid interaction patch payload */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -51331,6 +55650,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace, scene document, or object */
             404: {
                 headers: {
@@ -51377,6 +55703,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace, scene document, object, or region */
             404: {
                 headers: {
@@ -51413,6 +55746,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SceneResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace, scene document, object, or region */
             404: {
@@ -51457,6 +55797,13 @@ export interface operations {
             };
             /** @description Invalid object region patch */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -51510,6 +55857,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace, scene document, object, or region */
             404: {
                 headers: {
@@ -51542,6 +55896,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ImportedSourceSurfaceResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Source or object unavailable */
             404: {
@@ -51601,6 +55962,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Stale scene or source */
             409: {
                 headers: {
@@ -51633,6 +56001,13 @@ export interface operations {
                     "application/json": components["schemas"]["OerstedFieldListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_post_sessions_session_id_model_oersted_fields: {
@@ -51661,6 +56036,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["OerstedFieldCommitResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             409: {
                 headers: {
@@ -51693,6 +56075,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SceneOerstedField"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             404: {
                 headers: {
@@ -51730,6 +56119,13 @@ export interface operations {
                     "application/json": components["schemas"]["OerstedFieldCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51766,6 +56162,13 @@ export interface operations {
                     "application/json": components["schemas"]["OerstedFieldCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51797,6 +56200,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["PhysicsGraphResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -51837,6 +56247,13 @@ export interface operations {
                     "application/json": components["schemas"]["PlanarMonitorCollectionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_post_sessions_session_id_model_planar_monitors: {
@@ -51868,6 +56285,13 @@ export interface operations {
             };
             /** @description Invalid monitor */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -51906,6 +56330,13 @@ export interface operations {
                     "application/json": components["schemas"]["PlanarMonitorResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Monitor missing */
             404: {
                 headers: {
@@ -51942,6 +56373,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["PlanarMonitorCollectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Monitor missing */
             404: {
@@ -51987,6 +56425,13 @@ export interface operations {
                     "application/json": components["schemas"]["PlanarMonitorResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Monitor missing */
             404: {
                 headers: {
@@ -52031,6 +56476,13 @@ export interface operations {
                     "application/json": components["schemas"]["PlanarMonitorResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Monitor missing */
             404: {
                 headers: {
@@ -52071,6 +56523,13 @@ export interface operations {
                     "application/json": components["schemas"]["ModelReadinessResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -52103,6 +56562,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ReadyAntennaListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -52141,6 +56607,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_get_sessions_session_id_model_realized_regions: {
@@ -52166,6 +56639,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["RegionListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -52200,6 +56680,13 @@ export interface operations {
                     "application/json": components["schemas"]["RegionDiagnosticsResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -52232,6 +56719,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["RegionListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -52271,6 +56765,13 @@ export interface operations {
                 content: {
                     "application/json": unknown;
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace, scene document, or region */
             404: {
@@ -52312,6 +56813,13 @@ export interface operations {
                     "application/json": components["schemas"]["SceneResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or scene document */
             404: {
                 headers: {
@@ -52351,6 +56859,13 @@ export interface operations {
             };
             /** @description Invalid scene document payload */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -52407,6 +56922,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -52447,6 +56969,13 @@ export interface operations {
                     "application/json": components["schemas"]["ScriptSourceResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -52479,6 +57008,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinInterfaceListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_get_sessions_session_id_model_spin_torques: {
@@ -52503,6 +57039,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SpinTorqueListResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -52532,6 +57075,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SpinTorqueCommitResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             409: {
                 headers: {
@@ -52564,6 +57114,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SceneSpinTorque"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             404: {
                 headers: {
@@ -52601,6 +57158,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinTorqueCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -52637,6 +57201,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinTorqueCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -52668,6 +57239,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinTransportListResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     model_post_sessions_session_id_model_spin_transports: {
@@ -52696,6 +57274,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SpinTransportCommitResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             409: {
                 headers: {
@@ -52728,6 +57313,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SceneSpinTransport"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             404: {
                 headers: {
@@ -52765,6 +57357,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinTransportCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -52801,6 +57400,13 @@ export interface operations {
                     "application/json": components["schemas"]["SpinTransportCommitResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -52832,6 +57438,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["StudyRuntimeResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -52869,6 +57482,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["StudyRuntimeResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -52909,6 +57529,13 @@ export interface operations {
             };
             /** @description Scene physics is incomplete; no canonical source was written */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -52960,6 +57587,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -53003,6 +57637,13 @@ export interface operations {
                     "application/json": components["schemas"]["TransportValidationResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -53034,6 +57675,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["UniverseResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace or scene document */
             404: {
@@ -53074,6 +57722,13 @@ export interface operations {
             };
             /** @description Invalid Universe payload */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53130,6 +57785,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -53174,6 +57836,13 @@ export interface operations {
                     "application/json": components["schemas"]["SessionAssetImportResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -53206,6 +57875,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CheckpointListResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -53251,6 +57927,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -53286,6 +57969,13 @@ export interface operations {
                     "application/json": components["schemas"]["CheckpointEntry"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or checkpoint not found */
             404: {
                 headers: {
@@ -53314,6 +58004,13 @@ export interface operations {
         responses: {
             /** @description Checkpoint deleted */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53372,6 +58069,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or checkpoint not found */
             404: {
                 headers: {
@@ -53408,6 +58112,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SessionExportResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -53448,6 +58159,13 @@ export interface operations {
             };
             /** @description Unsupported field state target or format */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53497,6 +58215,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace or artifact not found */
             404: {
                 headers: {
@@ -53536,6 +58261,13 @@ export interface operations {
             };
             /** @description Invalid field state artifact */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53585,6 +58317,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     persistence_get_sessions_session_id_persistence_recovery: {
@@ -53610,6 +58349,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["RecoveryListResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -53637,6 +58383,13 @@ export interface operations {
                     "application/json": components["schemas"]["RecoveryClearResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     simulation_get_sessions_session_id_simulation_commands: {
@@ -53662,6 +58415,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CommandQueueStatusResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -53700,6 +58460,13 @@ export interface operations {
                     "application/json": components["schemas"]["CommandResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -53734,6 +58501,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CommandDetailResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Command not found */
             404: {
@@ -53774,6 +58548,13 @@ export interface operations {
                     "application/json": components["schemas"]["CommandDetailResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Command or workspace not found */
             404: {
                 headers: {
@@ -53809,6 +58590,13 @@ export interface operations {
                     "application/json": components["schemas"]["ObjectMetricsResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Object or workspace not found */
             404: {
                 headers: {
@@ -53841,6 +58629,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SimulationPreparationResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Simulation preparation is not available */
             404: {
@@ -53880,6 +58675,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["LivePreparationMaterializationResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Current Live preparation or scene is not available */
             404: {
@@ -53925,6 +58727,13 @@ export interface operations {
                     "application/json": components["schemas"]["CurrentRunResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active run */
             404: {
                 headers: {
@@ -53959,6 +58768,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CurrentRunResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Run not found */
             404: {
@@ -54000,6 +58816,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -54036,6 +58859,13 @@ export interface operations {
                     "application/json": components["schemas"]["SolverEnergyHistoryResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -54068,6 +58898,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SolverStatusResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -54104,6 +58941,13 @@ export interface operations {
             };
             /** @description Stage execution read-model is not available yet */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -54153,6 +58997,13 @@ export interface operations {
             };
             /** @description Invalid filter, page size or cursor */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -54215,6 +59066,13 @@ export interface operations {
                     "application/json": components["schemas"]["HistoricalScalarWindow"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Qualified scalar history unavailable */
             404: {
                 headers: {
@@ -54257,6 +59115,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisExecutionTreeResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No matching hysteresis stage execution tree */
             404: {
                 headers: {
@@ -54291,6 +59156,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisOrientationSchema"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No matching hysteresis stage orientation */
             404: {
@@ -54327,6 +59199,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisStagePlanSchema"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No matching hysteresis stage plan */
             404: {
                 headers: {
@@ -54361,6 +59240,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisProgressSchema"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No matching hysteresis stage progress */
             404: {
@@ -54397,6 +59283,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisProtocolSchema"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No matching hysteresis stage protocol */
             404: {
                 headers: {
@@ -54431,6 +59324,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HysteresisStageSaturationSchema"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No matching hysteresis stage saturation resource */
             404: {
@@ -54467,6 +59367,13 @@ export interface operations {
                     "application/json": components["schemas"]["HysteresisSettlePipelineSchema"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No matching hysteresis stage settle pipeline */
             404: {
                 headers: {
@@ -54500,6 +59407,13 @@ export interface operations {
                     "application/json": components["schemas"]["LiveStatus"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -54532,6 +59446,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["VisualizationClientAckResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -54570,6 +59491,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     visualization_get_sessions_session_id_visualization_display: {
@@ -54595,6 +59523,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["DisplaySelection"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -54633,6 +59568,13 @@ export interface operations {
                     "application/json": components["schemas"]["DisplaySelection"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -54670,6 +59612,13 @@ export interface operations {
                     "application/json": components["schemas"]["DisplaySelection"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -54702,6 +59651,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ModeCompositionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -54740,6 +59696,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Composition revision or dataset conflict */
             409: {
                 headers: {
@@ -54772,6 +59735,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["VisualizationStateResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -54810,6 +59780,13 @@ export interface operations {
                     "application/json": components["schemas"]["VisualizationStateResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -54847,6 +59824,13 @@ export interface operations {
                     "application/json": components["schemas"]["VisualizationStateResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -54879,6 +59863,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceLayoutResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -54917,6 +59908,13 @@ export interface operations {
                     "application/json": components["schemas"]["WorkspaceLayoutResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -54949,6 +59947,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceRibbonResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -54987,6 +59992,13 @@ export interface operations {
                     "application/json": components["schemas"]["WorkspaceRibbonResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -55019,6 +60031,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceSelectionResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -55057,6 +60076,13 @@ export interface operations {
                     "application/json": components["schemas"]["WorkspaceSelectionResource"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description No active workspace */
             404: {
                 headers: {
@@ -55089,6 +60115,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceActiveNodeResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -55126,6 +60159,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceActiveNodeResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No active workspace */
             404: {
@@ -55172,6 +60212,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description The workspace database could not be opened */
             500: {
                 headers: {
@@ -55210,6 +60257,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description The database is read-only (newer schema) */
             409: {
                 headers: {
@@ -55239,6 +60293,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceItemDetail"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown or forgotten item */
             404: {
@@ -55272,6 +60333,13 @@ export interface operations {
             };
             /** @description The item is not a result folder */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -55320,6 +60388,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceForgetResult"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown item */
             404: {
@@ -55370,6 +60445,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Unknown, forgotten or missing item */
             404: {
                 headers: {
@@ -55402,6 +60484,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceHistory"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown item */
             404: {
@@ -55436,6 +60525,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceItem"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown item */
             404: {
@@ -55476,6 +60572,13 @@ export interface operations {
             };
             /** @description The workspace item is not a result folder */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -55539,6 +60642,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description The item, selected stage, frame, or chunk is missing */
             404: {
                 headers: {
@@ -55595,6 +60705,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description The item or geometry file is missing */
             404: {
                 headers: {
@@ -55646,6 +60763,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description The item has no preview */
             404: {
                 headers: {
@@ -55672,6 +60796,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MaterialLibraryResource"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Material catalog storage is unavailable */
             500: {
@@ -55714,6 +60845,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Material identity already exists or is read-only */
             409: {
@@ -55765,6 +60903,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Source material does not exist */
             404: {
@@ -55831,6 +60976,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Published version does not exist */
             404: {
                 headers: {
@@ -55893,6 +61045,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Material does not exist */
             404: {
@@ -55957,6 +61116,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Material does not exist */
             404: {
                 headers: {
@@ -56004,6 +61170,13 @@ export interface operations {
                     "application/json": components["schemas"]["WorkspaceRoots"];
                 };
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     workspace_items_put_workspace_roots: {
@@ -56030,6 +61203,13 @@ export interface operations {
             };
             /** @description A root is not an absolute existing folder */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -56074,6 +61254,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description A scan is already running, or the database is read-only */
             409: {
                 headers: {
@@ -56103,6 +61290,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkspaceSetting"];
                 };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description The key is not an allow-listed setting */
             404: {
@@ -56140,6 +61334,13 @@ export interface operations {
             };
             /** @description The value has the wrong type, or the key is not writable through the API */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };

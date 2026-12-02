@@ -238,7 +238,7 @@ export type RemoteBackendUrlParseResult =
 
 export function parseRemoteBackendUrl(
   raw: string,
-  options: { readonly hasAuthToken?: boolean } = {},
+  options: { readonly hasAuthToken?: boolean; readonly useCredentials?: boolean } = {},
 ): RemoteBackendUrlParseResult {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -288,10 +288,14 @@ export function parseRemoteBackendUrl(
 
   const hostname = parsed.hostname.toLowerCase();
   const isLoopback = localHostnames.has(hostname);
-  if (options.hasAuthToken && parsed.protocol !== "https:" && !isLoopback) {
+  if ((options.hasAuthToken || options.useCredentials) && parsed.protocol !== "https:" && !isLoopback) {
     return {
       ok: false,
-      error: "Bearer auth tokens require https:// for non-localhost remote backends.",
+      error: options.hasAuthToken && options.useCredentials
+        ? "Bearer auth tokens and OAuth cookies require https:// for non-localhost remote backends."
+        : options.useCredentials
+          ? "OAuth cookies (credentials: include) require https:// for non-localhost remote backends."
+          : "Bearer auth tokens require https:// for non-localhost remote backends.",
     };
   }
 
@@ -303,8 +307,11 @@ export function parseRemoteBackendUrl(
   return { ok: true, normalizedBaseUrl };
 }
 
-export function previewRemoteSessionStatusUrl(apiBaseUrl: string): string {
-  const parsed = parseRemoteBackendUrl(apiBaseUrl);
+export function previewRemoteSessionStatusUrl(
+  apiBaseUrl: string,
+  options: { readonly hasAuthToken?: boolean; readonly useCredentials?: boolean } = {},
+): string {
+  const parsed = parseRemoteBackendUrl(apiBaseUrl, options);
   if (!parsed.ok) {
     return "<baseUrl>/v2/sessions/{session_id}/status";
   }

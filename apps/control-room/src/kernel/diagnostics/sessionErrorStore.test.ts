@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
+  buildSessionErrorScopeKey,
   createSessionErrorStore,
   formatSessionErrorsForAiReport,
   mergeErrorLists,
@@ -423,6 +424,59 @@ describe("sessionErrorStore", () => {
     secondLoad.setSessionScope("session-legacy", "scope-legacy");
     expect(secondLoad.getAppendBatch()?.events[0]?.eventId).toBe(eventId);
     expect(secondLoad.getAppendBatch()?.events[0]?.count).toBe(3);
+  });
+
+  it("isolates pending clear and append batches by composite (backend, sessionId, epoch) scopeKey", () => {
+    const storage = createMemoryStorage();
+    const store = createSessionErrorStore({
+      createEventId: (_t, seq) => `scoped-${seq}`,
+      storage,
+    });
+    const localScope = buildSessionErrorScopeKey(
+      "http://localhost:8081",
+      "session=shared-id&epoch=e1&request_scope_epoch=r1",
+    )!;
+    const remoteScope = buildSessionErrorScopeKey(
+      "https://hpc.example.org/backend_1",
+      "session=shared-id&epoch=e1&request_scope_epoch=r1",
+    )!;
+
+    // Open local session and record an error.
+    store.setSessionScope("shared-id", localScope);
+    store.applyResource(localScope, emptyHistory("shared-id"));
+    store.record({
+      category: "frontend",
+      message: "Local viewport error",
+      source: "window.error",
+      title: "Local error",
+    });
+    expect(store.getAppendBatch(localScope)?.events).toHaveLength(1);
+    expect(store.getAppendBatch(remoteScope)).toBeNull();
+    expect(store.hasPendingClear(localScope)).toBe(false);
+
+    // Switch to remote backend (even with identical sessionId/epoch) and clear it.
+    store.setSessionScope("shared-id", remoteScope);
+    store.applyResource(remoteScope, emptyHistory("shared-id"));
+    store.record({
+      category: "api",
+      message: "Remote backend error",
+      source: "http",
+      title: "Remote error",
+    });
+    store.clear();
+
+    // Only remoteScope has a pending clear; localScope MUST NOT see it.
+    expect(store.hasPendingClear(remoteScope)).toBe(true);
+    expect(store.hasPendingClear(localScope)).toBe(false);
+    expect(store.getAppendBatch(localScope)).toBeNull();
+
+    // Switching back to local preserves local's state untouched and has NO pending clear.
+    store.setSessionScope("shared-id", localScope);
+    expect(store.hasPendingClear(localScope)).toBe(false);
+    expect(store.hasPendingClear(remoteScope)).toBe(false);
+    expect(store.getAppendBatch(localScope)?.events.map((event) => event.message)).toEqual([
+      "Local viewport error",
+    ]);
   });
 });
 

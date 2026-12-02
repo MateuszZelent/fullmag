@@ -39,10 +39,10 @@ pub async fn create(
     let snapshot = scratch_snapshot(&session_id, name, &execution, scene_document.clone());
 
     let _registry_transition = state.session_registry_transition.lock().await;
-    let new_ctx = Arc::new(crate::types::LiveSessionContext::new(
+    let new_ctx = state.new_live_session_context(
         256,
         u64::try_from(unix_time_millis_now()).unwrap_or(u64::MAX),
-    ));
+    );
     {
         let mut current = new_ctx.current_live_state.write().await;
         new_ctx
@@ -117,6 +117,7 @@ pub async fn create(
             old_ctx
                 .current_live_session_epoch
                 .fetch_add(1, Ordering::AcqRel);
+            let _ = old_ctx.closed_tx.send(true);
             state.cancel_session_projector(&old_id);
             state.evict_session_router(&old_id);
             replaced_old_id = Some(old_id);
@@ -275,6 +276,7 @@ pub async fn delete_session(
     *ctx.current_live_state.write().await = None;
     ctx.current_live_session_epoch
         .fetch_add(1, Ordering::AcqRel);
+    let _ = ctx.closed_tx.send(true);
     state.remove_live_session(&session_id);
     Ok(StatusCode::NO_CONTENT)
 }

@@ -1328,6 +1328,31 @@ fn add_bearer_security_scheme(doc: &mut Value) {
         }
     }
     doc["security"] = json!([{}, {"bearerAuth": []}]);
+    if let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) {
+        for (path, path_item) in paths.iter_mut() {
+            if path == "/healthz" {
+                continue;
+            }
+            let Some(item_obj) = path_item.as_object_mut() else {
+                continue;
+            };
+            for method in ["get", "post", "put", "patch", "delete", "head"] {
+                let Some(operation) = item_obj.get_mut(method).and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                let responses = operation
+                    .entry("responses")
+                    .or_insert_with(|| json!({}));
+                if let Some(responses_obj) = responses.as_object_mut() {
+                    responses_obj.entry("401".to_string()).or_insert_with(|| {
+                        json!({
+                            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured"
+                        })
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn add_platform_document_paths(doc: &mut Value) {

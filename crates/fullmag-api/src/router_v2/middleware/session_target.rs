@@ -78,35 +78,46 @@ impl SessionTargetDispatcher {
         if Arc::ptr_eq(ctx, &self.root_state.bound_session) {
             return self.root_router.clone();
         }
-        let ptr_id = Arc::as_ptr(ctx) as usize;
+        let ctx_id = ctx.context_id;
         if let Some(id) = session_id {
-            if let Some((cached_ptr, router)) = self
+            if let Some((cached_ctx_id, router)) = self
                 .root_state
                 .session_router_cache
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(id)
             {
-                if *cached_ptr == ptr_id {
+                if *cached_ctx_id == ctx_id {
                     return router.clone();
                 }
             }
             let session_state = self.root_state.with_live_session(ctx.clone());
             let built = self.router_template.clone().with_state(session_state);
-            let mut cache = self
-                .root_state
-                .session_router_cache
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Prune entries for sessions that were deleted from `live_sessions`.
+            // Canonical lock order: `live_sessions` -> `session_router_cache`.
+            // Re-verify under lock that `live_sessions.get(id)` STILL points to
+            // the exact same `context_id` before caching, preventing a racing
+            // `DELETE` or replacement from having a deleted `Arc` re-inserted.
             let active = self
                 .root_state
                 .live_sessions
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.retain(|cached_id, _| active.contains_key(cached_id));
-            drop(active);
-            cache.insert(id.to_string(), (ptr_id, built.clone()));
+            let mut cache = self
+                .root_state
+                .session_router_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.retain(|cached_id, (cached_ctx_id, _)| {
+                active
+                    .get(cached_id)
+                    .is_some_and(|live_ctx| live_ctx.context_id == *cached_ctx_id)
+            });
+            if active
+                .get(id)
+                .is_some_and(|live_ctx| live_ctx.context_id == ctx_id)
+            {
+                cache.insert(id.to_string(), (ctx_id, built.clone()));
+            }
             return built;
         }
         let session_state = self.root_state.with_live_session(ctx.clone());
@@ -144,8 +155,10 @@ async fn dispatch_session_target(
         }
 
         if raw_segment == "current" {
-            let current_id = dispatcher.root_state.current_session_id();
-            let ctx = dispatcher.root_state.current_live_session();
+            let (current_id, ctx) = match dispatcher.root_state.current_live_session_entry() {
+                Some((id, ctx)) => (Some(id), ctx),
+                None => (None, dispatcher.root_state.bound_session.clone()),
+            };
             let router = dispatcher.router_for_context(current_id.as_deref(), &ctx);
             return REQUESTED_SESSION_TARGET
                 .scope(RequestedSessionTarget::Current, forward(router, req))

@@ -685,6 +685,12 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
     )
     .unwrap_or(u64::MAX);
 
+    let shared_realtime_hook = Arc::new(tokio::sync::Mutex::new(None));
+    let bound_session = Arc::new(crate::types::LiveSessionContext::new_with_shared_hook(
+        16,
+        now_ms,
+        shared_realtime_hook.clone(),
+    ));
     Arc::new(AppState {
         api_started_at: std::time::Instant::now(),
         development_admission: Default::default(),
@@ -707,11 +713,14 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
+        has_hosted_live_session: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
         current_session_id: Arc::new(std::sync::RwLock::new(None)),
         live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
         session_router_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
-        bound_session: Arc::new(crate::types::LiveSessionContext::new(16, now_ms)),
+        current_live_realtime_before_send_hook: shared_realtime_hook,
+        force_session_projector_for_test: false,
+        bound_session,
     })
 }
 
@@ -1800,7 +1809,7 @@ async fn create_scratch_session_accepts_explicit_fdm_and_fem_cpu_double_requests
 #[tokio::test]
 async fn scratch_session_status_and_domain_meta_follow_resolved_lane_before_mesh_materializes() {
     let state = test_app_state();
-    let app = build_v2_router().with_state(state.clone());
+    let app = super::build_v2_app(state.clone());
 
     let created = app
         .clone()
@@ -1818,7 +1827,8 @@ async fn scratch_session_status_and_domain_meta_follow_resolved_lane_before_mesh
         .unwrap();
     assert_eq!(created.status(), StatusCode::CREATED);
     {
-        let guard = state.current_live_state.read().await;
+        let active_ctx = state.current_live_session();
+        let guard = active_ctx.current_live_state.read().await;
         let snapshot = guard.as_ref().expect("scratch session is active");
         let capabilities = snapshot
             .capabilities
@@ -1901,7 +1911,8 @@ async fn scratch_session_status_and_domain_meta_follow_resolved_lane_before_mesh
         .unwrap();
     assert_eq!(replaced.status(), StatusCode::CREATED);
     {
-        let guard = state.current_live_state.read().await;
+        let active_ctx = state.current_live_session();
+        let guard = active_ctx.current_live_state.read().await;
         let snapshot = guard.as_ref().expect("replacement scratch session is active");
         let capabilities = snapshot
             .capabilities
@@ -2116,7 +2127,6 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
         resume: Arc::new(tokio::sync::Notify::new()),
     };
     *state.current_live_realtime_before_send_hook.lock().await = Some(hook.clone());
-    let mut events = state.current_live_realtime_events.subscribe();
 
     let first_state = state.clone();
     let first = tokio::spawn(async move {
@@ -2139,6 +2149,8 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
     tokio::time::timeout(std::time::Duration::from_secs(1), hook.admitted.notified())
         .await
         .expect("first session must pause after publication admission");
+    let first_ctx = state.current_live_session();
+    let mut first_events = first_ctx.current_live_realtime_events.subscribe();
 
     let replacement_state = state.clone();
     let replacement = tokio::spawn(async move {
@@ -2174,7 +2186,7 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
         .expect("replacement task must complete")
         .expect("replacement must be created");
 
-    let first_event = tokio::time::timeout(std::time::Duration::from_millis(100), events.recv())
+    let first_event = tokio::time::timeout(std::time::Duration::from_millis(100), first_events.recv())
         .await
         .expect("first session must publish realtime invalidation")
         .expect("realtime channel must remain open");
@@ -2184,25 +2196,20 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
         panic!("first session must publish a resource invalidation");
     };
     assert_eq!(session_id, first.session_id);
-
-    let event = tokio::time::timeout(std::time::Duration::from_millis(100), events.recv())
-        .await
-        .expect("replacement must publish realtime invalidation")
-        .expect("realtime channel must remain open");
-    let event: LiveRealtimeServerEvent =
-        serde_json::from_str(&event.json).expect("realtime event must serialize");
-    let LiveRealtimeServerEvent::ResourceBatchChanged { session_id, .. } = event else {
-        panic!("replacement must publish a resource invalidation");
-    };
-    assert_eq!(session_id, replacement.session_id);
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), events.recv())
+        tokio::time::timeout(std::time::Duration::from_millis(100), first_events.recv())
             .await
             .is_err(),
-        "the delayed first-session invalidation must not enter the replacement stream"
+        "the replacement session must not emit into the replaced session's stream"
     );
 
-    let replay = state.current_live_realtime_replay.lock().await;
+    let replacement_ctx = state.current_live_session();
+    assert!(!Arc::ptr_eq(&first_ctx, &replacement_ctx));
+    let replay = replacement_ctx.current_live_realtime_replay.lock().await;
+    assert!(
+        !replay.is_empty(),
+        "replacement must publish its initial realtime invalidation"
+    );
     assert!(replay.iter().all(|record| {
         matches!(
             serde_json::from_str::<LiveRealtimeServerEvent>(&record.json),
@@ -3467,6 +3474,12 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
     )
     .unwrap_or(u64::MAX);
 
+    let shared_realtime_hook = Arc::new(tokio::sync::Mutex::new(None));
+    let bound_session = Arc::new(crate::types::LiveSessionContext::new_with_shared_hook(
+        16,
+        now_ms,
+        shared_realtime_hook.clone(),
+    ));
     let state = Arc::new(AppState {
         api_started_at: std::time::Instant::now(),
         development_admission: Default::default(),
@@ -3489,11 +3502,14 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
+        has_hosted_live_session: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
         current_session_id: Arc::new(std::sync::RwLock::new(None)),
         live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
         session_router_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
-        bound_session: Arc::new(crate::types::LiveSessionContext::new(16, now_ms)),
+        current_live_realtime_before_send_hook: shared_realtime_hook,
+        force_session_projector_for_test: false,
+        bound_session,
     });
 
     let session = SessionManifest {
@@ -18467,8 +18483,12 @@ fn script_origin_classifies_managed_and_user_scripts() {
         "generated"
     );
     assert_eq!(
-        crate::script::managed_export_copy_path(&workspace, &user),
-        workspace.join("exports").join("model.canonical.py")
+        crate::script::managed_export_copy_path(&workspace, "session-a", &user),
+        workspace
+            .join("sessions")
+            .join("session-a")
+            .join("exports")
+            .join("model.canonical.py")
     );
     let _ = fs::remove_dir_all(&root);
 }
@@ -18533,7 +18553,11 @@ study.run(1e-12)
     let status = response.status();
     let json = body_json(response).await;
     assert_eq!(status, StatusCode::OK, "user file sync response: {json:?}");
-    let copy_path = workspace_dir.join("exports").join("my model.canonical.py");
+    let copy_path = workspace_dir
+        .join("sessions")
+        .join("test-session")
+        .join("exports")
+        .join("my model.canonical.py");
     assert_eq!(json["written"], true);
     assert_eq!(json["written_to"], "export_copy");
     assert_eq!(json["source_script_modified"], false);
@@ -38625,7 +38649,7 @@ async fn test_router_with_live_magnetization() -> axum::Router {
             },
         });
     }
-    build_v2_router().with_state(state)
+    super::build_v2_app(state)
 }
 
 /// Same as `test_router_with_mock_field`, but marks runtime as FEM without
@@ -57658,13 +57682,14 @@ async fn readiness_routes_missing_object_assignments_to_the_object() {
 async fn created_model_method_survives_partial_runtime_readback_for_both_methods() {
     for method in ["fem", "fdm"] {
         let state = test_app_state();
-        let app = build_v2_router().with_state(state.clone());
+        let app = super::build_v2_app(state.clone());
         let created = app.clone().oneshot(Request::builder().method("POST").uri("/v2/sessions")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(serde_json::json!({"name": "First model", "backend": method, "device": "cpu", "precision": "double"}).to_string())).unwrap()
         ).await.unwrap();
         assert_eq!(created.status(), StatusCode::CREATED);
-        if let Some(snapshot) = state.current_live_state.write().await.as_mut() {
+        let active_ctx = state.current_live_session();
+        if let Some(snapshot) = active_ctx.current_live_state.write().await.as_mut() {
             snapshot.capabilities = None;
             snapshot.session.resolved_device = None;
         }
@@ -58382,8 +58407,8 @@ async fn multi_session_targeted_replace_delete_invalidation_scripts_and_restart_
             Err(err) => err,
         };
     assert!(
-        restart_err.message.contains(&id_a) && restart_err.message.contains(&id_b),
-        "restart guard error should list active sessions, got: {}",
+        restart_err.message.contains(&id_b) && !restart_err.message.contains(&id_a),
+        "restart guard error should list only the additional active session ({id_b}), not primary ({id_a}), got: {}",
         restart_err.message
     );
 
@@ -58579,4 +58604,807 @@ fn openapi_v2_exposes_explicit_session_id_paths_and_delete() {
         .unwrap()
         .iter()
         .any(|entry| entry.get("bearerAuth").is_some()));
+
+    // Protected operations expose a 401 Unauthorized response alongside bearerAuth.
+    assert!(
+        paths["/v2/sessions/{session_id}/status"]["get"]["responses"]["401"]["description"]
+            .as_str()
+            .is_some_and(|desc| !desc.is_empty()),
+        "protected operations must document a 401 Unauthorized response"
+    );
+
+    // Local compute operator endpoints document `x-fullmag-operator-token`, not `Authorization`.
+    for (path, method) in [
+        ("/v2/platform/compute/nodes/{node_id}/policy", "put"),
+        ("/v2/platform/compute/profiles", "post"),
+    ] {
+        let operation = &paths[path][method];
+        assert!(
+            operation["responses"]["401"]["description"]
+                .as_str()
+                .is_some_and(|desc| !desc.is_empty()),
+            "{method} {path} must document 401 response"
+        );
+        let op_params = operation["parameters"]
+            .as_array()
+            .expect("operator endpoint parameters array");
+        assert!(
+            op_params.iter().any(|p| p["name"] == "x-fullmag-operator-token" && p["in"] == "header"),
+            "{method} {path} must document x-fullmag-operator-token header: {op_params:?}"
+        );
+        assert!(
+            !op_params.iter().any(|p| p["name"] == "Authorization" && p["in"] == "header"),
+            "{method} {path} must not overload Authorization header for operator token: {op_params:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multi_session_archive_import_conflict_preserves_both_sessions_and_projectors() {
+    let mut state = test_app_state();
+    let workspace_dir = std::env::temp_dir().join(format!(
+        "fullmag-multi-session-import-conflict-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&workspace_dir).unwrap();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test state");
+        state_mut.repo_root = crate::script::repo_root();
+        state_mut.current_workspace_root = workspace_dir.clone();
+        state_mut.current_command_journal_store_root = Some(workspace_dir.join("session-store"));
+        state_mut.force_session_projector_for_test = true;
+    }
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    // Open concurrent sessions A and B.
+    let resp_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Session A Original",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), StatusCode::CREATED);
+    let id_a = body_json(resp_a).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Session B Original",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), StatusCode::CREATED);
+    let id_b = body_json(resp_b).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ctx_a = state.get_live_session(&id_a).unwrap();
+    let ctx_b = state.get_live_session(&id_b).unwrap();
+    assert_ne!(ctx_a.context_id, ctx_b.context_id);
+
+    // Verify both sessions have live projectors registered with their own context_id.
+    let (proj_a_rx, proj_b_rx) = {
+        let projectors = state.live_session_projectors.lock().unwrap();
+        let (cid_a, tx_a) = projectors.get(&id_a).expect("projector for A");
+        let (cid_b, tx_b) = projectors.get(&id_b).expect("projector for B");
+        assert_eq!(*cid_a, ctx_a.context_id);
+        assert_eq!(*cid_b, ctx_b.context_id);
+        assert!(!*tx_a.borrow());
+        assert!(!*tx_b.borrow());
+        (tx_a.subscribe(), tx_b.subscribe())
+    };
+
+    // Materialize a valid canonical script for session B so `.fms` export succeeds.
+    {
+        let mut scene_b = sample_scene_document();
+        scene_b.scene.id = id_b.clone();
+        scene_b.scene.name = "Session B Original".to_string();
+        ctx_b
+            .current_live_state
+            .write()
+            .await
+            .as_mut()
+            .unwrap()
+            .scene_document = Some(scene_b);
+    }
+    let sync_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{id_b}/model/syncs"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_b.status(), StatusCode::OK);
+
+    // Export session B to an `.fms` archive.
+    let export_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{id_b}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile": "compact"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let export_status = export_b.status();
+    let export_json = body_json(export_b).await;
+    assert_eq!(export_status, StatusCode::OK, "export B failed: {export_json:?}");
+    let fms_base64 = export_json["fms_base64"]
+        .as_str()
+        .expect("exported fms_base64")
+        .to_string();
+
+    // Attempt to import archive B (which carries B's session_id) into open session A.
+    // Must return 409 Conflict (`session_id_conflict`) and leave BOTH A and B untouched!
+    let import_into_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{id_a}/persistence/imports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "fms_base64": fms_base64,
+                        "restore_mode": "visualization_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let import_status = import_into_a.status();
+    let import_json = body_json(import_into_a).await;
+    assert_eq!(
+        import_status,
+        StatusCode::CONFLICT,
+        "importing B into A must fail with 409 Conflict: {import_json:?}"
+    );
+    assert_eq!(import_json["code"], "session_id_conflict");
+    assert!(
+        import_json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&id_b),
+        "conflict message should name conflicting session_id {id_b}: {import_json:?}"
+    );
+
+    // Both A and B still point to their original contexts and snapshots.
+    assert!(Arc::ptr_eq(&state.get_live_session(&id_a).unwrap(), &ctx_a));
+    assert!(Arc::ptr_eq(&state.get_live_session(&id_b).unwrap(), &ctx_b));
+    assert_eq!(
+        ctx_a
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .session
+            .problem_name,
+        "Session A Original"
+    );
+    assert_eq!(
+        ctx_b
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .session
+            .problem_name,
+        "Session B Original"
+    );
+    // Neither projector was cancelled or rebound.
+    assert!(!*proj_a_rx.borrow());
+    assert!(!*proj_b_rx.borrow());
+    {
+        let projectors = state.live_session_projectors.lock().unwrap();
+        assert_eq!(projectors.get(&id_a).unwrap().0, ctx_a.context_id);
+        assert_eq!(projectors.get(&id_b).unwrap().0, ctx_b.context_id);
+    }
+
+    // Verify projector generation rebinding: if `ensure_session_projector` is called
+    // for the same `session_id` with a DIFFERENT `context_id`, the old projector
+    // is cancelled and a new one bound to the replacement context is registered.
+    let replacement_ctx = state.new_live_session_context(16, 0);
+    assert_ne!(replacement_ctx.context_id, ctx_a.context_id);
+    state.ensure_session_projector(id_a.clone(), replacement_ctx.clone());
+    assert!(
+        *proj_a_rx.borrow(),
+        "old projector for A must be cancelled when rebinding to a new context_id"
+    );
+    {
+        let projectors = state.live_session_projectors.lock().unwrap();
+        let (rebound_cid, rebound_tx) = projectors.get(&id_a).unwrap();
+        assert_eq!(*rebound_cid, replacement_ctx.context_id);
+        assert!(!*rebound_tx.borrow());
+    }
+
+    state.cancel_session_projector(&id_a);
+    state.cancel_session_projector(&id_b);
+    let _ = fs::remove_dir_all(&workspace_dir);
+}
+
+#[tokio::test]
+async fn multi_session_health_and_restart_guard_handle_single_and_multiple_scratch_sessions() {
+    let state = test_app_state();
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    // Initially empty -> /v2/platform/health reports active_session: false.
+    let empty_health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/platform/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_health.status(), StatusCode::OK);
+    let empty_health_json = body_json(empty_health).await;
+    assert_eq!(empty_health_json["status"], "ok");
+    assert_eq!(empty_health_json["active_session"], false);
+
+    // (a) Create single idle scratch session A -> /v2/platform/health reports active_session: true.
+    let resp_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Solo Scratch",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), StatusCode::CREATED);
+    let id_a = body_json(resp_a).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let active_health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/platform/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(active_health.status(), StatusCode::OK);
+    let active_health_json = body_json(active_health).await;
+    assert_eq!(active_health_json["status"], "ok");
+    assert_eq!(active_health_json["active_session"], true);
+
+    // (b) Single idle scratch session is NOT blocked by the multi-session restart guard.
+    {
+        let acquisition =
+            crate::router_v2::handlers::platform::development_restart::acquire_workspace_for_restart(
+                state.as_ref(),
+            )
+            .await
+            .expect("single idle scratch session must be restartable");
+        match &acquisition.workspace {
+            crate::router_v2::handlers::platform::development_restart::RestartableWorkspace::Session {
+                identity,
+                ..
+            } => {
+                assert_eq!(identity.session_id, id_a);
+            }
+            _ => panic!("expected RestartableWorkspace::Session for idle scratch session"),
+        }
+    }
+
+    // (c) Creating a second concurrent live session B DOES block restart, listing B.
+    let resp_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Second Scratch",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), StatusCode::CREATED);
+    let id_b = body_json(resp_b).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let err = match crate::router_v2::handlers::platform::development_restart::acquire_workspace_for_restart(
+        state.as_ref(),
+    )
+    .await
+    {
+        Ok(_) => panic!("managed restart must refuse when two live sessions are open"),
+        Err(err) => err,
+    };
+    assert_eq!(err.status, StatusCode::CONFLICT);
+    assert!(
+        err.message.contains(&id_b),
+        "restart guard must list second session {id_b}, got: {}",
+        err.message
+    );
+    assert!(
+        !err.message.contains(&id_a),
+        "restart guard should not treat primary session {id_a} as additional, got: {}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn multi_session_delete_closes_idle_websocket_immediately() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let state = test_app_state();
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "WS Close Test",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let id_a = body_json(create_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Configure an idle heartbeat > 10s so the test proves DELETE wakes the WS
+    // immediately via `closed_tx` rather than waiting for the next heartbeat tick.
+    let ctx_a = state.get_live_session(&id_a).unwrap();
+    ctx_a
+        .current_live_realtime_policy
+        .write()
+        .await
+        .effective
+        .ws_heartbeat_ms = 30_000;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let upgrade_req = format!(
+        "GET /v2/sessions/{id_a}/events/ws HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: fullmag.live.v1\r\n\r\n"
+    );
+    stream.write_all(upgrade_req.as_bytes()).await.unwrap();
+
+    // Read HTTP 101 Switching Protocols response headers and initial WS `hello` frame.
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "socket closed before HTTP 101 upgrade response");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for HTTP 101 upgrade");
+    let headers = std::str::from_utf8(&buf[..header_end]).unwrap();
+    assert!(
+        headers.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got: {headers}"
+    );
+
+    // Consume at least the first WebSocket frame (`hello`) so the handler is now
+    // parked inside the idle `select!` loop with a 30s heartbeat timer.
+    let mut ws_bytes = buf[header_end..].to_vec();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Some((opcode, consumed)) = parse_ws_frame_header_and_len(&ws_bytes) {
+                assert_eq!(opcode, 0x1, "first WS frame must be text hello");
+                let payload_start = consumed.0;
+                let frame_end = consumed.1;
+                if ws_bytes.len() >= frame_end {
+                    let text = std::str::from_utf8(&ws_bytes[payload_start..frame_end]).unwrap();
+                    assert!(
+                        text.contains("\"hello\"") && text.contains(&id_a),
+                        "expected hello for {id_a}, got: {text}"
+                    );
+                    ws_bytes.drain(..frame_end);
+                    break;
+                }
+            }
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "socket closed before hello frame");
+            ws_bytes.extend_from_slice(&tmp[..n]);
+        }
+    })
+    .await
+    .expect("timed out waiting for WS hello frame");
+
+    // Issue DELETE /v2/sessions/{id_a} over loopback and assert WS closes in < 1s.
+    let delete_start = std::time::Instant::now();
+    let mut delete_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let delete_req = format!(
+        "DELETE /v2/sessions/{id_a} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    );
+    delete_stream
+        .write_all(delete_req.as_bytes())
+        .await
+        .unwrap();
+    let mut delete_resp = String::new();
+    delete_stream.read_to_string(&mut delete_resp).await.unwrap();
+    assert!(
+        delete_resp.starts_with("HTTP/1.1 204"),
+        "expected 204 No Content from DELETE, got: {delete_resp}"
+    );
+
+    let closed_cleanly = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            if let Some((opcode, (_payload_start, frame_end))) =
+                parse_ws_frame_header_and_len(&ws_bytes)
+            {
+                if ws_bytes.len() >= frame_end {
+                    ws_bytes.drain(..frame_end);
+                    if opcode == 0x8 {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                return true;
+            }
+            ws_bytes.extend_from_slice(&tmp[..n]);
+        }
+    })
+    .await
+    .expect("idle WebSocket MUST close within 1 second after DELETE");
+    assert!(closed_cleanly);
+    assert!(
+        delete_start.elapsed() < std::time::Duration::from_secs(1),
+        "WS close took {:?}",
+        delete_start.elapsed()
+    );
+    assert!(
+        !state
+            .session_router_cache
+            .read()
+            .unwrap()
+            .contains_key(&id_a),
+        "deleted session must not remain in session_router_cache"
+    );
+
+    server.abort();
+}
+
+/// Minimal RFC 6455 unmasked server->client frame parser returning `(opcode, (payload_start, frame_end))`.
+fn parse_ws_frame_header_and_len(buf: &[u8]) -> Option<(u8, (usize, usize))> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let opcode = buf[0] & 0x0f;
+    let masked = (buf[1] & 0x80) != 0;
+    let len7 = (buf[1] & 0x7f) as usize;
+    let (payload_len, mut offset) = match len7 {
+        0..=125 => (len7, 2),
+        126 => {
+            if buf.len() < 4 {
+                return None;
+            }
+            (u16::from_be_bytes([buf[2], buf[3]]) as usize, 4)
+        }
+        127 => {
+            if buf.len() < 10 {
+                return None;
+            }
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&buf[2..10]);
+            (u64::from_be_bytes(arr) as usize, 10)
+        }
+        _ => unreachable!(),
+    };
+    if masked {
+        offset += 4;
+    }
+    Some((opcode, (offset, offset + payload_len)))
+}
+
+#[tokio::test]
+async fn multi_session_concurrent_user_script_sync_isolates_exports_and_protects_409() {
+    use sha2::{Digest, Sha256};
+
+    let mut state = test_app_state();
+    let root = std::env::temp_dir().join(format!(
+        "fullmag-concurrent-user-script-sync-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let user_dir = root.join("user");
+    let workspace_dir = root.join("local-live").join("current");
+    fs::create_dir_all(&user_dir).unwrap();
+    fs::create_dir_all(&workspace_dir).unwrap();
+    let user_script = user_dir.join("model.py");
+    let original = r#"
+# user-owned script shared by two concurrent sessions
+import fullmag as fm
+
+study = fm.study("shared_model")
+study.engine("fem")
+
+body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name="body")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.1
+body.m = fm.texture.uniform(1, 0, 0)
+
+study.run(1e-12)
+"#;
+    fs::write(&user_script, original).unwrap();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test state");
+        state_mut.repo_root = crate::script::repo_root();
+        state_mut.current_workspace_root = workspace_dir.clone();
+    }
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    let resp_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "User Script A",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), StatusCode::CREATED);
+    let id_a = body_json(resp_a).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "User Script B",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), StatusCode::CREATED);
+    let id_b = body_json(resp_b).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Point BOTH sessions A and B to the same user script `model.py`, with distinct
+    // authoring overrides (`Ms` / scene parameters) so canonical outputs differ.
+    let ctx_a = state.get_live_session(&id_a).unwrap();
+    let ctx_b = state.get_live_session(&id_b).unwrap();
+    {
+        let mut scene_a = sample_scene_document();
+        scene_a.scene.id = id_a.clone();
+        scene_a.scene.name = "Concurrent Model Alpha".to_string();
+        if let Some(material) = scene_a.materials.first_mut() {
+            material.properties.ms = Some(810e3);
+            material.properties.alpha = 0.05;
+        }
+        let mut guard_a = ctx_a.current_live_state.write().await;
+        let snap_a = guard_a.as_mut().unwrap();
+        snap_a.session.script_path = user_script.display().to_string();
+        snap_a.scene_document = Some(scene_a);
+
+        let mut scene_b = sample_scene_document();
+        scene_b.scene.id = id_b.clone();
+        scene_b.scene.name = "Concurrent Model Beta".to_string();
+        if let Some(material) = scene_b.materials.first_mut() {
+            material.properties.ms = Some(420e3);
+            material.properties.alpha = 0.25;
+        }
+        let mut guard_b = ctx_b.current_live_state.write().await;
+        let snap_b = guard_b.as_mut().unwrap();
+        snap_b.session.script_path = user_script.display().to_string();
+        snap_b.scene_document = Some(scene_b);
+    }
+
+    // Run TWO CONCURRENT syncs via `tokio::join!` for sessions A and B both referencing `model.py`.
+    let req_a = Request::builder()
+        .method("POST")
+        .uri(format!("/v2/sessions/{id_a}/model/syncs"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let req_b = Request::builder()
+        .method("POST")
+        .uri(format!("/v2/sessions/{id_b}/model/syncs"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let (sync_a_res, sync_b_res) = tokio::join!(app.clone().oneshot(req_a), app.clone().oneshot(req_b));
+    let sync_a = sync_a_res.unwrap();
+    let sync_b = sync_b_res.unwrap();
+    let status_a = sync_a.status();
+    let status_b = sync_b.status();
+    let json_a = body_json(sync_a).await;
+    let json_b = body_json(sync_b).await;
+    assert_eq!(status_a, StatusCode::OK, "concurrent sync A failed: {json_a:?}");
+    assert_eq!(status_b, StatusCode::OK, "concurrent sync B failed: {json_b:?}");
+
+    let path_a = PathBuf::from(json_a["script_path"].as_str().unwrap());
+    let path_b = PathBuf::from(json_b["script_path"].as_str().unwrap());
+    assert_eq!(
+        path_a,
+        crate::script::managed_export_copy_path(&workspace_dir, &id_a, &user_script)
+    );
+    assert_eq!(
+        path_b,
+        crate::script::managed_export_copy_path(&workspace_dir, &id_b, &user_script)
+    );
+    assert_ne!(path_a, path_b);
+
+    let bytes_a = fs::read(&path_a).expect("canonical export A exists");
+    let bytes_b = fs::read(&path_b).expect("canonical export B exists");
+    assert_ne!(bytes_a, bytes_b, "concurrent exports for A and B must have distinct contents");
+    assert_ne!(
+        Sha256::digest(&bytes_a),
+        Sha256::digest(&bytes_b),
+        "concurrent exports for A and B must have distinct SHA-256 hashes"
+    );
+    assert_eq!(
+        fs::read_to_string(&user_script).unwrap(),
+        original,
+        "shared user script must remain untouched"
+    );
+
+    // Verify a 409 revision mismatch does not corrupt the published canonical file
+    // and leaves no staging temp files behind.
+    let stale_rev = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{id_a}/model/syncs"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "expected_scene_revision": 999 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_rev.status(), StatusCode::CONFLICT);
+    assert_eq!(fs::read(&path_a).unwrap(), bytes_a);
+    let temp_leftovers: Vec<_> = fs::read_dir(path_a.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".fullmag-stage-"))
+        .collect();
+    assert!(
+        temp_leftovers.is_empty(),
+        "no staging temp files should remain: {temp_leftovers:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

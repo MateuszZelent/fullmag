@@ -239,6 +239,7 @@ pub(crate) fn build_live_status(
         workspace_root: workspace_root.display().to_string(),
         script: crate::script::session_script_summary(
             workspace_root,
+            &snapshot.session.session_id,
             &snapshot.session.script_path,
             false,
         ),
