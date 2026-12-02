@@ -2,6 +2,7 @@ import { openApiV2Path } from "./generated/openapi-v2-paths";
 
 export const API_CONTRACT_VERSION_HEADER = "x-api-contract-version";
 export const EXPECTED_API_CONTRACT_VERSION = "1.0.0";
+export const SCRIPT_AUTHORING_PIN_HEADER = "x-fullmag-authoring-pin";
 
 export const PLATFORM_INDEX_PATH = openApiV2Path(
   "/v2/",
@@ -17,6 +18,10 @@ export const PLATFORM_ASYNCAPI_DOCS_PATH = openApiV2Path(
 
 export const PLATFORM_CAPABILITIES_PATH = openApiV2Path(
   "/v2/platform/capabilities",
+);
+
+export const PLATFORM_DSL_SCHEMA_PATH = openApiV2Path(
+  "/v2/platform/dsl-schema",
 );
 
 export const PLATFORM_HEALTH_PATH = openApiV2Path(
@@ -804,6 +809,26 @@ export const MODEL_STUDY_PATH = openApiV2Path(
 
 export const MODEL_SCRIPT_PATH = openApiV2Path(
   "/v2/sessions/current/model/script",
+);
+
+export const MODEL_SCRIPT_ANALYZE_PATH = openApiV2Path(
+  "/v2/sessions/current/model/script/analyze",
+);
+
+export const MODEL_SCRIPT_APPLY_PATH = openApiV2Path(
+  "/v2/sessions/current/model/script/apply",
+);
+
+export const MODEL_SCRIPT_PATCH_PATH = openApiV2Path(
+  "/v2/sessions/current/model/script/patch",
+);
+
+export const MODEL_SCRIPT_RESTORE_PATH = openApiV2Path(
+  "/v2/sessions/current/model/script/restore",
+);
+
+export const MODEL_SCRIPT_SAVE_PATH = openApiV2Path(
+  "/v2/sessions/current/model/script/save",
 );
 
 export const MODEL_PLANAR_MONITORS_PATH = openApiV2Path(

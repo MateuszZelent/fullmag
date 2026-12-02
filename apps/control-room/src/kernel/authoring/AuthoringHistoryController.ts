@@ -52,6 +52,25 @@ export type AuthoringHistoryScriptRestoredListener = (
   event: AuthoringHistoryRestoredScriptEvent,
 ) => void;
 
+export interface AuthoringHistoryScriptSnapshot {
+  readonly appliedSource: string;
+  readonly appliedSourceSha256: string;
+  readonly sceneRevision: number | null;
+  readonly scriptRevision: number;
+  readonly unpatchedSceneDrift: boolean;
+}
+
+export type AuthoringHistoryScriptSnapshotProvider = () =>
+  | AuthoringHistoryScriptSnapshot
+  | null;
+
+export interface AuthoringHistoryCommittedScriptPatch {
+  readonly sceneRevision: number;
+  readonly scriptAfter: string;
+  readonly scriptAfterSha256: string;
+  readonly scriptRevision: number;
+}
+
 export interface AuthoringHistoryApi {
   /** Production clients scope cache writes; omitted by lightweight compatibility adapters. */
   resourceCacheScope?: string;
@@ -61,8 +80,8 @@ export interface AuthoringHistoryApi {
       transaction: AuthoringTransactionRequest,
       options?: RequestOptions,
     ): Promise<AuthoringTransactionResponse>;
-    /** Optional paired SceneDocument + S2_applied restore endpoint (ADR 0090). */
-    restoreScript?: AuthoringHistoryPairedRestorer;
+    /** Optional paired SceneDocument + S2_applied restore adapter (ADR 0090). */
+    restorePairedScript?: AuthoringHistoryPairedRestorer;
   };
 }
 
@@ -166,6 +185,11 @@ export class AuthoringHistoryController {
   private pending = false;
   private pairedSnapshotRestorer: AuthoringHistoryPairedRestorer | null = null;
   private scriptRestoredListener: AuthoringHistoryScriptRestoredListener | null = null;
+  private scriptSnapshotProvider: AuthoringHistoryScriptSnapshotProvider | null = null;
+  private readonly committedScriptsBySceneRevision = new Map<
+    number,
+    AuthoringHistoryCommittedScriptPatch
+  >();
 
   constructor(
     private readonly api: AuthoringHistoryApi,
@@ -184,6 +208,58 @@ export class AuthoringHistoryController {
     if (onScriptRestored !== undefined) {
       this.scriptRestoredListener = onScriptRestored;
     }
+  }
+
+  /**
+   * Injects a lightweight read-only snapshot provider for the live synced
+   * `S2_applied` script state so global UI Inspector mutations record paired
+   * `{ scene, script }` snapshots and `Ctrl+Z` invokes `/model/script/restore`.
+   */
+  setScriptSnapshotProvider(
+    provider: AuthoringHistoryScriptSnapshotProvider | null,
+  ): void {
+    this.scriptSnapshotProvider = provider;
+  }
+
+  captureCurrentScriptSnapshot(): AuthoringHistoryScriptSnapshot | null {
+    return this.scriptSnapshotProvider?.() ?? null;
+  }
+
+  /**
+   * Attaches the post-patch `S2_applied` snapshot for a UI Inspector mutation
+   * whose surgical `/model/script/patch` completed asynchronously after
+   * `history.record(...)` (or caches it briefly if `/patch` completed first).
+   */
+  attachCommittedScriptForSceneRevision(
+    patch: AuthoringHistoryCommittedScriptPatch,
+  ): boolean {
+    if (!Number.isFinite(patch.sceneRevision)) return false;
+    this.committedScriptsBySceneRevision.set(patch.sceneRevision, patch);
+    if (this.committedScriptsBySceneRevision.size > 16) {
+      const oldestKey = this.committedScriptsBySceneRevision.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.committedScriptsBySceneRevision.delete(oldestKey);
+      }
+    }
+    this.syncScriptRevision(patch.scriptRevision);
+
+    let attached = false;
+    for (let i = this.undoStack.length - 1; i >= 0; i -= 1) {
+      const entry = this.undoStack[i]!;
+      if (entry.sceneRevisionAfter === patch.sceneRevision) {
+        entry.scriptAfter = patch.scriptAfter;
+        entry.scriptAfterSha256 = patch.scriptAfterSha256;
+        if (
+          entry.currentScriptRevision === null ||
+          patch.scriptRevision > entry.currentScriptRevision
+        ) {
+          entry.currentScriptRevision = patch.scriptRevision;
+        }
+        attached = true;
+        break;
+      }
+    }
+    return attached;
   }
 
   getStackDepth(): { readonly undo: number; readonly redo: number } {
@@ -229,24 +305,57 @@ export class AuthoringHistoryController {
       );
     }
 
+    const committedPatch = this.committedScriptsBySceneRevision.get(revision);
+    const resolvedScriptAfter =
+      record.scriptAfter ?? committedPatch?.scriptAfter ?? null;
+    const resolvedScriptAfterSha256 =
+      record.scriptAfterSha256 ?? committedPatch?.scriptAfterSha256 ?? null;
+    const resolvedScriptRevisionAfter =
+      record.scriptRevisionAfter ?? committedPatch?.scriptRevision ?? null;
+
     this.undoStack.push({
       after: sceneDocumentPayload(record.after),
       afterWorkspaceState: cloneWorkspaceState(record.afterWorkspaceState),
       before: sceneDocumentPayload(record.before),
       beforeWorkspaceState: cloneWorkspaceState(record.beforeWorkspaceState),
       currentRevision: revision,
-      currentScriptRevision: record.scriptRevisionAfter ?? null,
+      currentScriptRevision: resolvedScriptRevisionAfter,
       id: `authoring-history-${++this.sequence}`,
       label: record.label,
       sceneRevisionBefore: record.sceneRevisionBefore ?? sceneRevision(record.before),
       sceneRevisionAfter: record.sceneRevisionAfter ?? revision,
       scriptBefore: record.scriptBefore ?? null,
-      scriptAfter: record.scriptAfter ?? null,
+      scriptAfter: resolvedScriptAfter,
       scriptBeforeSha256: record.scriptBeforeSha256 ?? null,
-      scriptAfterSha256: record.scriptAfterSha256 ?? null,
+      scriptAfterSha256: resolvedScriptAfterSha256,
     });
     this.redoStack.length = 0;
     this.notify();
+  }
+
+  /**
+   * Advances the tracked `currentScriptRevision` on active undo/redo fence
+   * tips after a non-scene script mutation (e.g. `POST /model/script/save` or
+   * surgical `/patch`) bumps `script_revision` without advancing `scene_revision`.
+   */
+  syncScriptRevision(nextScriptRevision: number): void {
+    if (!Number.isFinite(nextScriptRevision)) return;
+    const topUndo = this.undoStack.at(-1);
+    if (
+      topUndo &&
+      (topUndo.currentScriptRevision === null ||
+        nextScriptRevision > topUndo.currentScriptRevision)
+    ) {
+      topUndo.currentScriptRevision = nextScriptRevision;
+    }
+    const topRedo = this.redoStack.at(-1);
+    if (
+      topRedo &&
+      (topRedo.currentScriptRevision === null ||
+        nextScriptRevision > topRedo.currentScriptRevision)
+    ) {
+      topRedo.currentScriptRevision = nextScriptRevision;
+    }
   }
 
   clear(): void {
@@ -254,6 +363,7 @@ export class AuthoringHistoryController {
     this.historyGeneration += 1;
     this.undoStack.length = 0;
     this.redoStack.length = 0;
+    this.committedScriptsBySceneRevision.clear();
     this.notify();
   }
 
@@ -438,7 +548,8 @@ export class AuthoringHistoryController {
       direction === "undo" ? entry.scriptBeforeSha256 : entry.scriptAfterSha256;
     const targetSceneRevision =
       direction === "undo" ? entry.sceneRevisionBefore : entry.sceneRevisionAfter;
-    const pairedRestorer = this.pairedSnapshotRestorer ?? this.api.model.restoreScript;
+    const pairedRestorer =
+      this.pairedSnapshotRestorer ?? this.api.model.restorePairedScript;
     const options = sessionScopeKey ? { sessionScopeKey } : undefined;
 
     if (

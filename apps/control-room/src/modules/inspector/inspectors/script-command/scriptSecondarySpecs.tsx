@@ -140,14 +140,25 @@ export function buildIncompleteCallSpec(
                     type="button"
                     variant={param.required ? "primary" : "secondary"}
                     onClick={() => {
+                      const snap = scriptEditorStore.getSnapshot();
+                      if (
+                        snap.analyzedBufferRevision === null ||
+                        snap.analyzedBufferRevision !== snap.bufferRevision
+                      ) {
+                        return;
+                      }
                       const edit = buildInsertKwargEdit(
-                        scriptEditorStore.getSnapshot().bufferSource,
+                        snap.bufferSource,
                         activeSpan,
                         param.name,
                         defaultSnippetForParam(param),
                       );
                       if (edit) {
-                        scriptEditorStore.applyInspectorTextPatch({ edits: [edit] });
+                        scriptEditorStore.applyInspectorTextPatch({
+                          edits: [edit],
+                          expectedBufferRevision: snap.analyzedBufferRevision,
+                          requireFreshAnalysis: true,
+                        });
                       }
                     }}
                   >
@@ -476,7 +487,10 @@ export function buildDocumentSpec(
                         item.kind,
                         snapshot.analysis?.style,
                       );
-                      scriptEditorStore.applyInspectorTextPatch({ edits: [edit] });
+                      scriptEditorStore.applyInspectorTextPatch({
+                        edits: [edit],
+                        expectedBufferRevision: snapshot.bufferRevision,
+                      });
                     }}
                   >
                     <Plus aria-hidden="true" size={12} />

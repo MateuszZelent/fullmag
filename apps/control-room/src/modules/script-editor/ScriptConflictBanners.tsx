@@ -366,6 +366,7 @@ export interface ScriptUnpatchedComputeDialogProps {
   readonly open: boolean;
   readonly unpatchedItems: readonly UnpatchableItem[];
   readonly busyAction?: "sync" | "fallback" | null;
+  readonly errorMessage?: string | null;
   readonly onSyncScript: () => void | Promise<void>;
   readonly onComputeCanonicalFallback: () => void | Promise<void>;
   readonly onCancel: () => void;
@@ -382,6 +383,7 @@ export function ScriptUnpatchedComputeDialog({
   open,
   unpatchedItems,
   busyAction = null,
+  errorMessage = null,
   onSyncScript,
   onComputeCanonicalFallback,
   onCancel,
@@ -454,6 +456,24 @@ export function ScriptUnpatchedComputeDialog({
               </li>
             ))}
           </ul>
+        ) : null}
+
+        {errorMessage ? (
+          <div
+            role="alert"
+            data-slot="unpatched-compute-error"
+            style={{
+              margin: "var(--fm-space-2) 0",
+              padding: "var(--fm-space-2) var(--fm-space-3)",
+              borderRadius: "var(--fm-radius-sm)",
+              border: "1px solid var(--fm-danger)",
+              background: "var(--fm-danger-soft)",
+              color: "var(--fm-danger)",
+              fontSize: "var(--fm-font-size-xs)",
+            }}
+          >
+            {errorMessage}
+          </div>
         ) : null}
 
         <AlertDialogFooter

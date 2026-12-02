@@ -8,6 +8,7 @@ import {
   buildScriptConsentKey,
   deriveScriptSyncState,
   INITIAL_SCRIPT_EDITOR_STATE,
+  resolveSyncedAppliedScriptSource,
   ScriptEditRevisionMismatchError,
   scriptEditorStore,
   useScriptEditorState,
@@ -526,5 +527,204 @@ describe("scriptEditorStore 4-state sync machine, R3 consent, EditorState & SSR"
         unpatchedSceneDrift: false,
       }),
     ).toBe("DIVERGED");
+  });
+
+  it("rejects stale Inspector byte ranges after a raw buffer edit before fresh /analyze lands (Important #4)", () => {
+    const initial = "import fullmag as fm\nm.Ms = 800e3\n";
+    scriptEditorStore.hydrateFromServer(makeHydrationPayload({ source: initial }));
+    const revAtAnalyze = scriptEditorStore.getSnapshot().bufferRevision;
+    scriptEditorStore.setAnalysis(
+      {
+        surface: "study_builder",
+        style: {
+          line_ending: "lf",
+          quote_style: "double",
+          indent_width: 4,
+          uses_tabs: false,
+          trailing_comma: false,
+          fm_alias: "fm",
+          study_var: "study",
+          has_bom: false,
+        },
+        cells: [],
+        constants: [],
+        commands: [],
+        diagnostics: [],
+        bindings: [],
+        cursor_context: {
+          kind: "document",
+          cursor_byte: 0,
+          position: { line: 1, column: 1 },
+          span: { start: 0, end: initial.length },
+        },
+        has_syntax_errors: false,
+        line_count: 2,
+      },
+      { bufferRevision: revAtAnalyze },
+    );
+    expect(scriptEditorStore.getSnapshot().analyzedBufferRevision).toBe(revAtAnalyze);
+
+    const staleMsStart = utf16OffsetToUtf8ByteOffset(initial, initial.indexOf("800e3"));
+
+    // User types a comment above line 1 while /analyze is still debouncing -> bufferRevision advances
+    const edited = `# inserted comment\n${initial}`;
+    scriptEditorStore.dispatchBufferEdit(edited);
+    expect(scriptEditorStore.getSnapshot().bufferRevision).toBe(revAtAnalyze + 1);
+    expect(scriptEditorStore.getSnapshot().analyzedBufferRevision).toBe(revAtAnalyze);
+
+    // Guarded Inspector patch MUST reject stale byte offsets instead of corrupting the wrong bytes
+    expect(() =>
+      scriptEditorStore.applyInspectorTextPatch({
+        edits: [
+          {
+            byte_start: staleMsStart,
+            byte_end: staleMsStart + 5,
+            replacement: "999e3",
+          },
+        ],
+        expectedBufferRevision: revAtAnalyze,
+        requireFreshAnalysis: true,
+      }),
+    ).toThrow(ScriptEditRevisionMismatchError);
+    expect(scriptEditorStore.getSnapshot().bufferSource).toBe(edited);
+  });
+
+  it("preserves CRLF line breaks on multi-line CM6 patches in savedEditorState (Important #6b)", () => {
+    const crlfScript = "import fullmag as fm\r\nfilm.Ms = 800e3\r\n";
+    scriptEditorStore.hydrateFromServer(makeHydrationPayload({ source: crlfScript }));
+
+    const saved = EditorState.create({
+      doc: crlfScript,
+      extensions: [EditorState.lineSeparator.of("\r\n")],
+    });
+    scriptEditorStore.saveEditorState(saved);
+
+    const endByte = utf16OffsetToUtf8ByteOffset(crlfScript, crlfScript.length);
+    scriptEditorStore.applyInspectorTextPatch({
+      edits: [
+        {
+          byte_start: endByte,
+          byte_end: endByte,
+          replacement: "film.Aex = 13e-12\r\nfilm.alpha = 0.01\r\n",
+        },
+      ],
+      expectedBufferRevision: scriptEditorStore.getSnapshot().bufferRevision,
+    });
+
+    const updated = scriptEditorStore.getSavedEditorState();
+    expect(updated).not.toBeNull();
+    expect(updated?.lineBreak).toBe("\r\n");
+    expect(updated?.doc.lines).toBe(5);
+    const sliced = updated!.sliceDoc();
+    expect(sliced).toBe(
+      "import fullmag as fm\r\nfilm.Ms = 800e3\r\nfilm.Aex = 13e-12\r\nfilm.alpha = 0.01\r\n",
+    );
+    expect(sliced.replace(/\r\n/g, "")).not.toContain("\n");
+  });
+
+  it("keeps appliedSceneRevision bound to appliedSource across Disjoint-Span Rebase (Critical #5b, Important #5, discardBufferEdits)", () => {
+    const rev1Source = "import fullmag as fm\nm.Ms = 800e3\n";
+    scriptEditorStore.hydrateFromServer(
+      makeHydrationPayload({
+        source: rev1Source,
+        scene_revision: 1,
+        live_scene_revision: 1,
+      }),
+    );
+
+    // User makes a dirty buffer edit while scene is at rev 1
+    const dirtySource = "import fullmag as fm\nm.Ms = 800e3\n# local note\n";
+    scriptEditorStore.dispatchBufferEdit(dirtySource);
+    expect(scriptEditorStore.getSnapshot().syncState).toBe("BUFFER_AHEAD");
+
+    // Approved Disjoint-Span Rebase incorporates rev-2 UI edit (800e3 -> 860e3) into bufferSource ONLY
+    const startByte = utf16OffsetToUtf8ByteOffset(dirtySource, dirtySource.indexOf("800e3"));
+    scriptEditorStore.applyRebasedBufferPatch({
+      expectedBufferRevision: scriptEditorStore.getSnapshot().bufferRevision,
+      edits: [{ byte_start: startByte, byte_end: startByte + 5, replacement: "860e3" }],
+      rebasedSceneRevision: 2,
+    });
+
+    const afterRebase = scriptEditorStore.getSnapshot();
+    expect(afterRebase.syncState).toBe("BUFFER_AHEAD");
+    expect(afterRebase.appliedSource).toBe(rev1Source);
+    expect(afterRebase.appliedSceneRevision).toBe(1);
+    expect(afterRebase.rebasedSceneRevision).toBe(2);
+    expect(afterRebase.liveSceneRevision).toBe(2);
+    expect(afterRebase.bufferSource).toBe("import fullmag as fm\nm.Ms = 860e3\n# local note\n");
+
+    // Invariant 1 (Critical #5b): Save Project at scene_revision=2 must NOT attach stale rev-1 appliedSource
+    expect(resolveSyncedAppliedScriptSource({ scene_revision: 2 })).toBeNull();
+    // Invariant 2 (Important #5): appliedSceneRevision stays 1 (cannot be paired with scene_revision=2)
+    expect(afterRebase.appliedSceneRevision).not.toBe(2);
+
+    // Subsequent typing in dirty buffer remains BUFFER_AHEAD, while a newer scene rev 3 transitions to DIVERGED
+    scriptEditorStore.dispatchBufferEdit(`${afterRebase.bufferSource}# second note\n`);
+    expect(scriptEditorStore.getSnapshot().syncState).toBe("BUFFER_AHEAD");
+    scriptEditorStore.noteLiveSceneRevision(3);
+    expect(scriptEditorStore.getSnapshot().syncState).toBe("DIVERGED");
+    scriptEditorStore.noteLiveSceneRevision(2);
+    expect(scriptEditorStore.getSnapshot().syncState).toBe("BUFFER_AHEAD");
+
+    // Invariant 3: discardBufferEdits() reverts to stale rev-1 appliedSource -> SCENE_AHEAD (NOT false IN_SYNC)
+    scriptEditorStore.discardBufferEdits();
+    const afterDiscard = scriptEditorStore.getSnapshot();
+    expect(afterDiscard.bufferSource).toBe(rev1Source);
+    expect(afterDiscard.rebasedSceneRevision).toBeNull();
+    expect(afterDiscard.appliedSceneRevision).toBe(1);
+    expect(afterDiscard.liveSceneRevision).toBe(2);
+    expect(afterDiscard.syncState).toBe("SCENE_AHEAD");
+
+    // Also verify markApplied clears rebasedSceneRevision and resets analyzedBufferRevision when buffer changes
+    scriptEditorStore.dispatchBufferEdit(dirtySource);
+    const revAtAnalyze = scriptEditorStore.getSnapshot().bufferRevision;
+    scriptEditorStore.setAnalysis(
+      {
+        surface: "study_builder",
+        style: {
+          line_ending: "lf",
+          quote_style: "double",
+          indent_width: 4,
+          uses_tabs: false,
+          trailing_comma: false,
+          fm_alias: "fm",
+          study_var: "study",
+          has_bom: false,
+        },
+        cells: [],
+        constants: [],
+        commands: [],
+        diagnostics: [],
+        bindings: [],
+        cursor_context: {
+          kind: "document",
+          cursor_byte: 0,
+          position: { line: 1, column: 1 },
+          span: { start: 0, end: dirtySource.length },
+        },
+        has_syntax_errors: false,
+        line_count: 3,
+      },
+      { bufferRevision: revAtAnalyze },
+    );
+    scriptEditorStore.applyRebasedBufferPatch({
+      expectedBufferRevision: scriptEditorStore.getSnapshot().bufferRevision,
+      edits: [{ byte_start: startByte, byte_end: startByte + 5, replacement: "860e3" }],
+      rebasedSceneRevision: 2,
+    });
+    expect(scriptEditorStore.getSnapshot().rebasedSceneRevision).toBe(2);
+
+    const appliedRev3 = "import fullmag as fm\nm.Ms = 900e3\n";
+    scriptEditorStore.markApplied({
+      source: appliedRev3,
+      source_sha256: "b".repeat(64),
+      script_revision: 3,
+      scene_revision: 3,
+    });
+    const afterApply = scriptEditorStore.getSnapshot();
+    expect(afterApply.rebasedSceneRevision).toBeNull();
+    expect(afterApply.appliedSceneRevision).toBe(3);
+    expect(afterApply.analyzedBufferRevision).toBeNull();
+    expect(afterApply.syncState).toBe("IN_SYNC");
   });
 });

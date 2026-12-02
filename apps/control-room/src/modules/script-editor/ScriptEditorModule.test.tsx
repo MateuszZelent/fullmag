@@ -12,10 +12,12 @@ import {
 } from "@/kernel/commands/commandShortcuts";
 import { EventBus } from "@/kernel/events/EventBus";
 import type { KernelEventMap } from "@/kernel/events/eventTypes";
+import { LayoutController } from "@/kernel/layout/LayoutController";
 import { SelectionController } from "@/kernel/selection/SelectionController";
 import type { CommandContext, KernelApi } from "@/kernel/types";
 
 import { lineWrapEnabledField } from "./cmTheme";
+import { scriptEditorManifest } from "./manifest";
 import { ScriptEditorModule } from "./ScriptEditorModule";
 import type { ScriptEditorHostActions } from "./scriptEditorHostActions";
 import { scriptEditorStore, utf16OffsetToUtf8ByteOffset } from "./scriptEditorStore";
@@ -654,5 +656,79 @@ describe("ScriptEditorModule", () => {
     expect(view2.state.sliceDoc()).toBe(crlfSource);
     expect(scriptEditorStore.getSnapshot().bufferSource).toBe(crlfSource);
     expect(scriptEditorStore.getSnapshot().syncState).toBe("IN_SYNC");
+  });
+
+  it("preserves exact CRLF lines on multi-line CM6 patches without inserting bare LF (Important #6b)", () => {
+    const crlfSource = "import fullmag as fm\r\nfilm.Ms = 800e3\r\n";
+    scriptEditorStore.hydrateFromServer({
+      sessionId: "sess-crlf-multiline",
+      script_path: "/state/sessions/sess-crlf-multiline/sim.py",
+      source: crlfSource,
+      origin: "user_file",
+      script_revision: 1,
+      scene_revision: 1,
+      live_scene_revision: 1,
+      script_binding_id: "bind-crlf-multi",
+      binding_revision: 1,
+      source_sha256: "b".repeat(64),
+      disk_sha256: "b".repeat(64),
+      disk_write_policy: "explicit_save_only",
+      unsaved_to_disk: false,
+      disk_drift: false,
+      bindings: [],
+      unpatched_scene_drift: false,
+    });
+
+    const { host } = mountModule();
+    const view = getEditorView(host);
+    expect(view.state.lineBreak).toBe("\r\n");
+
+    const endByte = utf16OffsetToUtf8ByteOffset(crlfSource, crlfSource.length);
+    const inserted = "film.Aex = 13e-12\r\nfilm.alpha = 0.01\r\n";
+    act(() => {
+      scriptEditorStore.applyInspectorTextPatch({
+        edits: [{ byte_start: endByte, byte_end: endByte, replacement: inserted }],
+        expectedBufferRevision: scriptEditorStore.getSnapshot().bufferRevision,
+      });
+    });
+
+    const expected = `${crlfSource}${inserted}`;
+    expect(view.state.lineBreak).toBe("\r\n");
+    expect(view.state.doc.lines).toBe(5);
+    expect(view.state.sliceDoc()).toBe(expected);
+    expect(view.state.sliceDoc().replace(/\r\n/g, "")).not.toContain("\n");
+    expect(scriptEditorStore.getSnapshot().bufferSource).toBe(expected);
+  });
+
+  it("focuses the visible companion script pane on Open Script / Review Script Diff without closing 3D Split-Screen (Important #5)", () => {
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    layout.setActiveViewportMainModule("viewport-3d");
+    layout.openCenterSplit("beside", "script-editor");
+    expect(layout.get().activeViewportMainModuleId).toBe("viewport-3d");
+    expect(layout.get().viewportCompanion?.moduleId).toBe("script-editor");
+
+    const diffCmd = scriptEditorManifest.contributes?.commands?.find(
+      (c) => c.id === "script-editor.toggle-diff",
+    );
+    const openCmd = scriptEditorManifest.contributes?.commands?.find(
+      (c) => c.id === "script-editor.open",
+    );
+    expect(diffCmd).toBeDefined();
+    expect(openCmd).toBeDefined();
+
+    const ctx = { layout } as never;
+    expect(openCmd!.isActive?.(ctx)).toBe(true);
+
+    diffCmd!.run(ctx);
+    expect(layout.get().activeViewportMainModuleId).toBe("viewport-3d");
+    expect(layout.get().viewportCompanion?.moduleId).toBe("script-editor");
+    expect(layout.get().focusedCenterPane).toBe("companion");
+    expect(scriptEditorStore.getSnapshot().diffMode).toBe("applied");
+
+    openCmd!.run(ctx);
+    expect(layout.get().activeViewportMainModuleId).toBe("viewport-3d");
+    expect(layout.get().viewportCompanion?.moduleId).toBe("script-editor");
+    expect(layout.get().focusedCenterPane).toBe("companion");
   });
 });

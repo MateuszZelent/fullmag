@@ -32,6 +32,7 @@ import { useLayoutSelector } from "./useLayout";
 import { useRealtimeConnection } from "../realtime/useRealtimeConnection";
 import { useSessionTabAddress } from "./useSessionTabAddress";
 import { DeleteObjectImpactDialogHost } from "@/modules/inspector/public";
+import { ScriptAuthoringSessionBridge } from "@/modules/script-editor/public";
 
 export function WorkspaceShellClient() {
   const savedPlayback = useSavedResultsPlaybackSelection();
@@ -349,6 +350,7 @@ function ActiveWorkspaceShell() {
         <SlotHost slotId="overlay" />
         <SimulationStartupOverlayView state={startupState} />
         <DeleteObjectImpactDialogHost />
+        <ScriptAuthoringSessionBridge />
       </div>
       <CommandFeedbackPresenter />
     </>

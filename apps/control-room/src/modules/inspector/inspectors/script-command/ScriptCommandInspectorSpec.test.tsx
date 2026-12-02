@@ -694,6 +694,87 @@ describe("5-Context Dynamic Command Inspector (ADR 0090)", () => {
     );
   });
 
+  it("formats tuple/vector/sequence literals without wrapping them into Python strings (Important #4)", () => {
+    const tupleParam = {
+      annotation: "tuple[float, float, float]",
+      control: "vector",
+    };
+
+    expect(
+      formatPythonValuePreservingStyle(
+        "(100e-9, 50e-9, 10e-9)",
+        "(200e-9, 50e-9, 10e-9)",
+        { kind: "literal" },
+        tupleParam,
+      ),
+    ).toBe("(200e-9, 50e-9, 10e-9)");
+
+    expect(
+      formatPythonValuePreservingStyle(
+        "(100e-9, 50e-9, 10e-9)",
+        "200e-9, 60e-9, 10e-9",
+        { kind: "literal" },
+        tupleParam,
+      ),
+    ).toBe("(200e-9, 60e-9, 10e-9)");
+
+    expect(
+      formatPythonValuePreservingStyle(
+        "[1, 0, 0]",
+        "0, 1, 0",
+        { kind: "literal" },
+        { annotation: "list[float]" },
+      ),
+    ).toBe("[0, 1, 0]");
+
+    expect(
+      formatPythonValuePreservingStyle(
+        "(100 * NM, 50 * NM, 10 * NM)",
+        "(200 * NM, 50 * NM, 10 * NM)",
+        { kind: "literal" },
+        tupleParam,
+      ),
+    ).toBe("(200 * NM, 50 * NM, 10 * NM)");
+
+    // Invalid non-tuple string refuses to corrupt tuple into a quoted string
+    expect(
+      formatPythonValuePreservingStyle(
+        "(100e-9, 50e-9, 10e-9)",
+        "invalid_not_a_tuple",
+        { kind: "literal" },
+        tupleParam,
+      ),
+    ).toBe("(100e-9, 50e-9, 10e-9)");
+
+    // Regular string params still format as quoted Python strings
+    expect(
+      formatPythonValuePreservingStyle(
+        '"film"',
+        "free_layer",
+        { kind: "literal" },
+        { annotation: "str" },
+      ),
+    ).toBe('"free_layer"');
+
+    // dsl_schema.v1 "vector3" and "vector2" controls match sequence formatting directly
+    expect(
+      formatPythonValuePreservingStyle(
+        "",
+        "100e-9, 50e-9, 10e-9",
+        { kind: "literal" },
+        { control: "vector3" },
+      ),
+    ).toBe("(100e-9, 50e-9, 10e-9)");
+    expect(
+      formatPythonValuePreservingStyle(
+        "",
+        "10, 20",
+        { kind: "literal" },
+        { control: "vector2" },
+      ),
+    ).toBe("(10, 20)");
+  });
+
   it("renders Context 2 (script.incomplete), Context 3 (script.constant), Context 4 (script.cell), and Context 5 (script.document) through InspectorTemplate", () => {
     const incSpan = byteSpanOf(SAMPLE_SCRIPT, "film.configure(");
     const incRef = makeScriptRef("script.incomplete", {

@@ -24,6 +24,7 @@ import {
   Prec,
   StateEffect,
   StateField,
+  Text,
   Transaction,
   type Range,
 } from "@codemirror/state";
@@ -69,13 +70,18 @@ import {
   lineWrapEnabledField,
   setFlashByteRangesEffect,
 } from "./cmTheme";
+import { ScriptEditorBannerStack } from "./ScriptEditorBannerStack";
 import {
   buildScriptCursorSelection,
   resolveEntityScriptSpan,
 } from "./scriptCursorBridge";
 import {
   invokeScriptApplyToScene,
+  invokeScriptKeepBuffer,
+  invokeScriptReloadFromDisk,
+  invokeScriptReviewUnpatched,
   invokeScriptSaveToDisk,
+  invokeScriptSyncUnpatched,
   type ScriptEditorActionResult,
   type ScriptEditorHostActions,
 } from "./scriptEditorHostActions";
@@ -339,6 +345,9 @@ export function ScriptEditorModule({
   const syncState = useScriptEditorState((state) => state.syncState);
   const diskWritePolicy = useScriptEditorState((state) => state.diskWritePolicy);
   const diskConflict = useScriptEditorState((state) => state.diskConflict);
+  const diskSha256 = useScriptEditorState((state) => state.diskSha256);
+  const appliedSourceSha256 = useScriptEditorState((state) => state.appliedSourceSha256);
+  const unpatchedItems = useScriptEditorState((state) => state.unpatchedItems);
   const runLocked = useScriptEditorState((state) => state.runLocked);
   const runLockedReason = useScriptEditorState((state) => state.runLockedReason);
   const unsavedToDisk = useScriptEditorState((state) => state.unsavedToDisk);
@@ -356,6 +365,8 @@ export function ScriptEditorModule({
 
   const [isApplying, setIsApplying] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isResolvingConflict, setIsResolvingConflict] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const publishCursorSelection = useCallback(
     (cursorByteOffset: number, immediate: boolean) => {
@@ -386,21 +397,83 @@ export function ScriptEditorModule({
 
   const handleApplyToScene = useCallback(async (): Promise<ScriptEditorActionResult> => {
     setIsApplying(true);
+    setActionError(null);
     try {
-      return await invokeScriptApplyToScene(hostActions?.applyToScene);
+      const result = await invokeScriptApplyToScene(hostActions?.applyToScene);
+      if (result.status === "failed" && result.message) {
+        setActionError(result.message);
+      }
+      return result;
     } finally {
       setIsApplying(false);
     }
   }, [hostActions?.applyToScene]);
 
-  const handleSaveToDisk = useCallback(async (): Promise<ScriptEditorActionResult> => {
-    setIsSaving(true);
+  const handleSaveToDisk = useCallback(
+    async (
+      target: "session_script" | "managed_copy" = "session_script",
+    ): Promise<ScriptEditorActionResult> => {
+      setIsSaving(true);
+      setActionError(null);
+      try {
+        const result = await invokeScriptSaveToDisk(target, hostActions?.saveToDisk);
+        if (result.status === "failed" && result.message) {
+          setActionError(result.message);
+        }
+        return result;
+      } finally {
+        setIsSaving(false);
+      }
+    },
+    [hostActions?.saveToDisk],
+  );
+
+  const handleCompareDiskDiff = useCallback(() => {
+    scriptEditorStore.setDiffMode("disk");
+  }, []);
+
+  const handleReloadFromDisk = useCallback(async () => {
+    setIsResolvingConflict(true);
+    setActionError(null);
     try {
-      return await invokeScriptSaveToDisk("session_script", hostActions?.saveToDisk);
+      const result = await invokeScriptReloadFromDisk(hostActions?.reloadFromDisk);
+      if (result.status === "failed" && result.message) {
+        setActionError(result.message);
+      }
     } finally {
-      setIsSaving(false);
+      setIsResolvingConflict(false);
     }
-  }, [hostActions?.saveToDisk]);
+  }, [hostActions?.reloadFromDisk]);
+
+  const handleKeepBuffer = useCallback(async () => {
+    setIsResolvingConflict(true);
+    setActionError(null);
+    try {
+      const result = await invokeScriptKeepBuffer(hostActions?.keepBuffer);
+      if (result.status === "failed" && result.message) {
+        setActionError(result.message);
+      }
+    } finally {
+      setIsResolvingConflict(false);
+    }
+  }, [hostActions?.keepBuffer]);
+
+  const handleReviewUnpatched = useCallback(() => {
+    invokeScriptReviewUnpatched(hostActions?.reviewUnpatchedInScript);
+  }, [hostActions?.reviewUnpatchedInScript]);
+
+  const handleSyncUnpatched = useCallback(async () => {
+    setIsApplying(true);
+    setActionError(null);
+    try {
+      const result = await invokeScriptSyncUnpatched(hostActions?.syncUnpatchedScript);
+      if (result.status === "failed" && result.message) {
+        setActionError(result.message);
+      }
+    } finally {
+      setIsApplying(false);
+    }
+  }, [hostActions?.syncUnpatchedScript]);
 
   const handleToggleWrap = useCallback(() => {
     const view = editorViewRef.current;
@@ -469,7 +542,7 @@ export function ScriptEditorModule({
     const state = canRestoreSaved
       ? savedState
       : EditorState.create({
-          doc: initial.bufferSource,
+          doc: Text.of(initial.bufferSource.split(/\r\n|\n/)),
           extensions: buildEditorExtensions(initialGutter, initialDiff, useCrlf),
         });
 
@@ -567,7 +640,7 @@ export function ScriptEditorModule({
         changes: {
           from: 0,
           to: view.state.doc.length,
-          insert: bufferSource,
+          insert: Text.of(bufferSource.split(/\r\n|\n/)),
         },
         annotations: [
           Transaction.addToHistory.of(false),
@@ -944,6 +1017,37 @@ export function ScriptEditorModule({
           </Button>
         </div>
       </header>
+
+      <ScriptEditorBannerStack
+        scriptPath={scriptPath}
+        syncState={syncState}
+        diskConflict={diskConflict}
+        diskSha256={diskSha256}
+        appliedSourceSha256={appliedSourceSha256}
+        diskWritePolicy={diskWritePolicy}
+        unsavedToDisk={unsavedToDisk}
+        runLocked={runLocked}
+        runLockedReason={runLockedReason}
+        unpatchedItems={unpatchedItems}
+        isSaving={isSaving}
+        isResolvingConflict={isResolvingConflict}
+        actionError={actionError}
+        onCompareDiskDiff={handleCompareDiskDiff}
+        onReloadFromDisk={() => {
+          void handleReloadFromDisk();
+        }}
+        onKeepBuffer={() => {
+          void handleKeepBuffer();
+        }}
+        onReviewUnpatched={handleReviewUnpatched}
+        onSyncUnpatched={() => {
+          void handleSyncUnpatched();
+        }}
+        onSaveForPolicy={(target) => {
+          void handleSaveToDisk(target);
+        }}
+        onDismissActionError={() => setActionError(null)}
+      />
 
       <div
         className="fm-script-editor__surface"

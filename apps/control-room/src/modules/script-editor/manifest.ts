@@ -1,4 +1,5 @@
 import type { CommandContext } from "@/kernel/commands/commandTypes";
+import type { LayoutController } from "@/kernel/layout/LayoutController";
 import type { ModuleManifest } from "@/kernel/types";
 
 import {
@@ -7,9 +8,38 @@ import {
 } from "./scriptEditorHostActions";
 import { scriptEditorStore } from "./scriptEditorStore";
 
+type ScriptLayoutFocusTarget = Pick<
+  LayoutController,
+  "get" | "setActiveViewportMainModule" | "setFocusedCenterPane" | "setFocusedSlot"
+>;
+
+/**
+ * Focuses `script-editor` without collapsing an active Split-Screen layout
+ * (e.g. `3D | Script`). When `script-editor` is already visible in the
+ * companion pane, focuses that companion pane so the primary 3D WebGL viewport
+ * stays mounted and visible.
+ */
+export function focusOrOpenScriptEditor(
+  layout: Partial<ScriptLayoutFocusTarget> | null | undefined,
+): void {
+  if (!layout) return;
+  const state = layout.get?.();
+  if (state?.viewportCompanion?.moduleId === "script-editor") {
+    layout.setFocusedCenterPane?.("companion");
+    layout.setFocusedSlot?.("viewport-main");
+    return;
+  }
+  if (state?.activeViewportMainModuleId === "script-editor") {
+    layout.setFocusedCenterPane?.("primary");
+    layout.setFocusedSlot?.("viewport-main");
+    return;
+  }
+  layout.setActiveViewportMainModule?.("script-editor");
+  layout.setFocusedSlot?.("viewport-main");
+}
+
 function openScriptEditor(context: CommandContext) {
-  context.layout?.setActiveViewportMainModule("script-editor");
-  context.layout?.setFocusedSlot("viewport-main");
+  focusOrOpenScriptEditor(context.layout);
   return { status: "completed" as const };
 }
 
@@ -27,8 +57,13 @@ export const scriptEditorManifest: ModuleManifest = {
         group: "script-editor",
         category: "Viewport",
         scope: "viewport",
-        isActive: (context) =>
-          context.layout?.get().activeViewportMainModuleId === "script-editor",
+        isActive: (context) => {
+          const layoutState = context.layout?.get();
+          return (
+            layoutState?.activeViewportMainModuleId === "script-editor" ||
+            layoutState?.viewportCompanion?.moduleId === "script-editor"
+          );
+        },
         run: openScriptEditor,
       },
       {
@@ -63,8 +98,7 @@ export const scriptEditorManifest: ModuleManifest = {
                 ? "disk"
                 : "applied";
           scriptEditorStore.setDiffMode(nextMode);
-          context.layout?.setActiveViewportMainModule("script-editor");
-          context.layout?.setFocusedSlot("viewport-main");
+          focusOrOpenScriptEditor(context.layout);
           return {
             status: "completed" as const,
             message:

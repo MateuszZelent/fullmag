@@ -1,4 +1,7 @@
-import type { RuntimeCommandPrecondition } from "../api/apiTypes";
+import type {
+  RuntimeCommandPrecondition,
+  StructuredCommandRequest,
+} from "../api/apiTypes";
 import type {
   CommandContext,
   CommandFeedbackOwner,
@@ -221,5 +224,16 @@ export interface KernelEventMap {
   "viewport:mesh-size-bin-hovered": {
     highlight: MeshSizeHistogramHighlight | null;
     source: ModuleId;
+  };
+  /** Thin notification emitted when WS reports `resource: "script", resource_id: "disk_changed"` (zero script body). */
+  "script:disk-changed": {
+    revision: string | number;
+    sessionId: string | null;
+  };
+  /** Emitted when Compute hits 409 `script_scene_unpatched_conflict` so the workspace can prompt explicit resolution. */
+  "script:unpatched-compute-conflict": {
+    command: StructuredCommandRequest;
+    errorMessage: string;
+    sessionScopeKey: string | null;
   };
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import type { EditorState } from "@codemirror/state";
+import { Text, type EditorState } from "@codemirror/state";
 import { useCallback, useRef, useSyncExternalStore } from "react";
 
 // ============================================================================
@@ -604,15 +604,28 @@ export function utf8ByteRangeToCm6Range(
   };
 }
 
+export interface Cm6TextEdit {
+  readonly from: number;
+  readonly to: number;
+  readonly insert: Text;
+}
+
 export function rawUtf16EditsToCm6Edits(
   rawSource: string,
   edits: readonly Utf16TextEdit[],
-): readonly Utf16TextEdit[] {
+): readonly Cm6TextEdit[] {
   return edits.map((edit) => ({
-    from: rawUtf16OffsetToCm6Pos(rawSource, edit.from),
-    to: rawUtf16OffsetToCm6Pos(rawSource, edit.to),
-    insert: edit.insert.replace(/\r\n/g, "\n"),
+    from: rawUtf16OffsetToUtf8SafeCm6Pos(rawSource, edit.from),
+    to: rawUtf16OffsetToUtf8SafeCm6Pos(rawSource, edit.to),
+    insert: Text.of(edit.insert.split(/\r\n|\n/)),
   }));
+}
+
+function rawUtf16OffsetToUtf8SafeCm6Pos(
+  rawSource: string,
+  utf16Offset: number,
+): number {
+  return rawUtf16OffsetToCm6Pos(rawSource, utf16Offset);
 }
 
 /**
@@ -659,6 +672,7 @@ export interface DeriveScriptSyncStateInput {
   readonly bufferSource: string;
   readonly appliedSource: string;
   readonly appliedSceneRevision: number | null;
+  readonly rebasedSceneRevision?: number | null;
   readonly liveSceneRevision: number | null;
   readonly unpatchedSceneDrift: boolean;
 }
@@ -667,10 +681,18 @@ export function deriveScriptSyncState(
   input: DeriveScriptSyncStateInput,
 ): ScriptSyncState {
   const bufferDirty = input.bufferSource !== input.appliedSource;
+  const effectiveAppliedSceneRevision =
+    bufferDirty &&
+    input.rebasedSceneRevision !== undefined &&
+    input.rebasedSceneRevision !== null
+      ? input.appliedSceneRevision !== null
+        ? Math.max(input.appliedSceneRevision, input.rebasedSceneRevision)
+        : input.rebasedSceneRevision
+      : input.appliedSceneRevision;
   const sceneAhead =
-    input.appliedSceneRevision !== null &&
+    effectiveAppliedSceneRevision !== null &&
     input.liveSceneRevision !== null &&
-    input.liveSceneRevision > input.appliedSceneRevision;
+    input.liveSceneRevision > effectiveAppliedSceneRevision;
 
   if (bufferDirty && (sceneAhead || input.unpatchedSceneDrift)) {
     return "DIVERGED";
@@ -741,6 +763,14 @@ export interface SurgicalPatchApplicationInput {
   readonly flashRanges?: readonly ByteRange[];
 }
 
+export interface RebasedBufferPatchInput {
+  readonly expectedBufferRevision: number;
+  readonly edits: readonly TextEdit[];
+  readonly rebasedSceneRevision: number;
+  readonly newScriptRevision?: number;
+  readonly flashRanges?: readonly ByteRange[];
+}
+
 export interface ScriptAppliedConfirmationInput {
   readonly source: string;
   readonly source_sha256: string;
@@ -763,6 +793,12 @@ export type DiskConflictResolution =
   | {
       readonly action: "reload";
       readonly payload: ScriptSourceHydrationPayload;
+    }
+  | {
+      readonly action: "reload_disk_into_buffer";
+      readonly diskSource: string;
+      readonly diskSha256?: string | null;
+      readonly appliedPayload?: ScriptSourceHydrationPayload;
     }
   | {
       readonly action: "keep_buffer";
@@ -803,6 +839,16 @@ export interface ScriptInspectorPatchInput {
   readonly timestampMs?: number;
   /** When true (e.g. Option-A Override locally), flips exact matched arg editability to `literal`. */
   readonly overrideArgEditability?: boolean;
+  /**
+   * Buffer revision the byte offsets in `edits` were derived against.
+   * Rejects stale offsets with `ScriptEditRevisionMismatchError`.
+   */
+  readonly expectedBufferRevision?: number;
+  /**
+   * When true, requires `state.analyzedBufferRevision === state.bufferRevision`
+   * so CST-derived byte spans from an earlier edit cannot corrupt a newer buffer.
+   */
+  readonly requireFreshAnalysis?: boolean;
 }
 
 export interface ScriptEditorState {
@@ -822,6 +868,12 @@ export interface ScriptEditorState {
   readonly appliedSourceSha256: string;
   readonly scriptRevision: number;
   readonly appliedSceneRevision: number | null;
+  /**
+   * Highest scene revision already incorporated into dirty `bufferSource` via an
+   * approved Disjoint-Span Rebase while `appliedSource` (`S2_applied`) remains at
+   * `appliedSceneRevision`. Cleared whenever buffer/applied resynchronize or discard.
+   */
+  readonly rebasedSceneRevision: number | null;
   readonly liveSceneRevision: number | null;
 
   /** Server-owned R3 file binding identity and monotonic rebind revision. */
@@ -850,6 +902,8 @@ export interface ScriptEditorState {
   /** Latest static CST analysis, bindings, and `dsl_schema.v1`. */
   readonly bindings: readonly ScriptEntityBinding[];
   readonly analysis: ScriptAnalysis | null;
+  /** Buffer revision that `analysis` byte spans were computed against (`null` when unanalyzed). */
+  readonly analyzedBufferRevision: number | null;
   readonly dslSchema: DslSchema | null;
   readonly cursorByteOffset: number;
 
@@ -885,6 +939,7 @@ export const INITIAL_SCRIPT_EDITOR_STATE: ScriptEditorState = Object.freeze({
   appliedSourceSha256: "",
   scriptRevision: 0,
   appliedSceneRevision: null,
+  rebasedSceneRevision: null,
   liveSceneRevision: null,
   scriptBindingId: "",
   bindingRevision: 0,
@@ -901,6 +956,7 @@ export const INITIAL_SCRIPT_EDITOR_STATE: ScriptEditorState = Object.freeze({
   consentedBindings: EMPTY_STRING_SET,
   bindings: EMPTY_BINDINGS,
   analysis: null,
+  analyzedBufferRevision: null,
   dslSchema: null,
   cursorByteOffset: 0,
   lineWrap: false,
@@ -1218,6 +1274,7 @@ export class ScriptEditorStore {
       bufferSource: nextBufferSource,
       appliedSource: payload.source,
       appliedSceneRevision,
+      rebasedSceneRevision: null,
       liveSceneRevision,
       unpatchedSceneDrift,
     });
@@ -1228,7 +1285,13 @@ export class ScriptEditorStore {
       sessionId: payload.sessionId ?? prev.sessionId,
       scriptPath: payload.script_path,
       origin: payload.origin,
-      managedCopyPath: payload.managed_copy_path ?? null,
+      managedCopyPath:
+        payload.managed_copy_path !== undefined &&
+        payload.managed_copy_path !== null
+          ? payload.managed_copy_path
+          : sessionChanged || bindingChanged
+            ? null
+            : prev.managedCopyPath,
       canonical: Boolean(payload.canonical),
       bufferSource: nextBufferSource,
       bufferRevision: nextBufferRevision,
@@ -1236,6 +1299,7 @@ export class ScriptEditorStore {
       appliedSourceSha256: payload.source_sha256,
       scriptRevision: payload.script_revision,
       appliedSceneRevision,
+      rebasedSceneRevision: null,
       liveSceneRevision,
       scriptBindingId: payload.script_binding_id,
       bindingRevision: payload.binding_revision,
@@ -1254,6 +1318,8 @@ export class ScriptEditorStore {
       diskConflict: Boolean(payload.disk_drift),
       consentedBindings: nextConsentedBindings,
       bindings: payload.bindings ? [...payload.bindings] : EMPTY_BINDINGS,
+      analyzedBufferRevision:
+        nextBufferSource === prev.bufferSource ? prev.analyzedBufferRevision : null,
       pendingInspectorPatches:
         nextBufferSource === prev.bufferSource
           ? prev.pendingInspectorPatches
@@ -1277,6 +1343,7 @@ export class ScriptEditorStore {
       bufferSource: nextSource,
       appliedSource: prev.appliedSource,
       appliedSceneRevision: prev.appliedSceneRevision,
+      rebasedSceneRevision: prev.rebasedSceneRevision,
       liveSceneRevision: prev.liveSceneRevision,
       unpatchedSceneDrift: prev.unpatchedSceneDrift,
     });
@@ -1303,6 +1370,7 @@ export class ScriptEditorStore {
       bufferSource: prev.bufferSource,
       appliedSource: prev.appliedSource,
       appliedSceneRevision: prev.appliedSceneRevision,
+      rebasedSceneRevision: prev.rebasedSceneRevision,
       liveSceneRevision,
       unpatchedSceneDrift: prev.unpatchedSceneDrift,
     });
@@ -1332,6 +1400,7 @@ export class ScriptEditorStore {
         bufferSource: prev.bufferSource,
         appliedSource: prev.appliedSource,
         appliedSceneRevision: prev.appliedSceneRevision,
+        rebasedSceneRevision: prev.rebasedSceneRevision,
         liveSceneRevision: nextLiveSceneRev,
         unpatchedSceneDrift: true,
       });
@@ -1375,6 +1444,7 @@ export class ScriptEditorStore {
       bufferSource: patchResult.text,
       appliedSource: patchResult.text,
       appliedSceneRevision: input.newSceneRevision,
+      rebasedSceneRevision: null,
       liveSceneRevision: nextLiveSceneRev,
       unpatchedSceneDrift: false,
     });
@@ -1387,8 +1457,10 @@ export class ScriptEditorStore {
       appliedSourceSha256: input.newAppliedSourceSha256,
       scriptRevision: input.newScriptRevision,
       appliedSceneRevision: input.newSceneRevision,
+      rebasedSceneRevision: null,
       liveSceneRevision: nextLiveSceneRev,
       bindings: input.bindings ? [...input.bindings] : prev.bindings,
+      analyzedBufferRevision: null,
       unsavedToDisk: input.unsavedToDisk ?? true,
       unpatchedSceneDrift: false,
       unpatchedItems: EMPTY_UNPATCHED,
@@ -1396,6 +1468,112 @@ export class ScriptEditorStore {
       flashSequence:
         nextFlashRanges.length > 0 ? prev.flashSequence + 1 : prev.flashSequence,
       pendingInspectorPatches: EMPTY_INSPECTOR_PATCHES,
+      hasSavedEditorState: this.savedEditorState !== null,
+      syncState: nextSyncState,
+    });
+
+    return patchResult;
+  }
+
+  /**
+   * Applies an approved Disjoint-Span Rebase patch directly into the dirty
+   * editor buffer (`S2`) and records `rebasedSceneRevision` so `syncState`
+   * reconciles to `BUFFER_AHEAD` (not `DIVERGED`) while keeping
+   * `appliedSceneRevision` strictly bound to `appliedSource` (`S2_applied`).
+   */
+  applyRebasedBufferPatch(
+    input: RebasedBufferPatchInput,
+  ): ApplyUtf8ByteTextEditsResult {
+    const prev = this.state;
+    const patchResult = applyUtf8ByteTextEdits(prev.bufferSource, input.edits, {
+      expectedSourceRevision: input.expectedBufferRevision,
+      currentSourceRevision: prev.bufferRevision,
+    });
+
+    const hasEdits = patchResult.utf16Edits.length > 0;
+    if (hasEdits && this.savedEditorState !== null) {
+      if (this.savedEditorState.sliceDoc() === prev.bufferSource) {
+        this.savedEditorState = this.savedEditorState.update({
+          changes: rawUtf16EditsToCm6Edits(
+            prev.bufferSource,
+            patchResult.utf16Edits,
+          ),
+          userEvent: "input.type.inspector.patch",
+        }).state;
+      } else {
+        this.savedEditorState = null;
+      }
+    }
+
+    const nextLiveSceneRev =
+      prev.liveSceneRevision !== null
+        ? Math.max(prev.liveSceneRevision, input.rebasedSceneRevision)
+        : input.rebasedSceneRevision;
+    const nextRebasedSceneRev =
+      prev.rebasedSceneRevision !== null
+        ? Math.max(prev.rebasedSceneRevision, input.rebasedSceneRevision)
+        : input.rebasedSceneRevision;
+    const nextSyncState = deriveScriptSyncState({
+      bufferSource: patchResult.text,
+      appliedSource: prev.appliedSource,
+      appliedSceneRevision: prev.appliedSceneRevision,
+      rebasedSceneRevision: nextRebasedSceneRev,
+      liveSceneRevision: nextLiveSceneRev,
+      unpatchedSceneDrift: false,
+    });
+
+    const nextFlashRanges =
+      input.flashRanges ?? computePostEditFlashRanges(input.edits);
+    const nextAnalysis = hasEdits
+      ? remapAnalysisForEdits(prev.analysis, input.edits, false)
+      : prev.analysis;
+    const nextBindings = hasEdits
+      ? remapBindingsForEdits(prev.bindings, input.edits)
+      : prev.bindings;
+
+    let nextLastPatch = prev.lastInspectorPatch;
+    let nextPendingPatches = prev.pendingInspectorPatches;
+    if (hasEdits) {
+      const nextPatchSeq = ++this.inspectorPatchSeq;
+      nextLastPatch = {
+        seq: nextPatchSeq,
+        utf16Edits: patchResult.utf16Edits,
+        coalesce: false,
+        coalesceKey: null,
+        timestampMs: Date.now(),
+      };
+      nextPendingPatches = [...prev.pendingInspectorPatches, nextLastPatch];
+    }
+
+    const nextBufferRevision = hasEdits
+      ? prev.bufferRevision + 1
+      : prev.bufferRevision;
+    const nextAnalyzedBufferRevision =
+      prev.analyzedBufferRevision === prev.bufferRevision
+        ? nextBufferRevision
+        : prev.analyzedBufferRevision;
+
+    this.commit({
+      ...prev,
+      bufferSource: patchResult.text,
+      bufferRevision: nextBufferRevision,
+      scriptRevision:
+        input.newScriptRevision !== undefined
+          ? Math.max(prev.scriptRevision, input.newScriptRevision)
+          : prev.scriptRevision,
+      rebasedSceneRevision: nextRebasedSceneRev,
+      liveSceneRevision: nextLiveSceneRev,
+      unsavedToDisk: hasEdits ? true : prev.unsavedToDisk,
+      unpatchedSceneDrift: false,
+      unpatchedItems: EMPTY_UNPATCHED,
+      analysis: nextAnalysis,
+      analyzedBufferRevision: nextAnalyzedBufferRevision,
+      bindings: nextBindings,
+      flashRanges: nextFlashRanges,
+      flashSequence:
+        nextFlashRanges.length > 0 ? prev.flashSequence + 1 : prev.flashSequence,
+      lastInspectorPatch: nextLastPatch,
+      pendingInspectorPatches: nextPendingPatches,
       hasSavedEditorState: this.savedEditorState !== null,
       syncState: nextSyncState,
     });
@@ -1432,6 +1610,7 @@ export class ScriptEditorStore {
       bufferSource: nextBufferSource,
       appliedSource: input.source,
       appliedSceneRevision: input.scene_revision,
+      rebasedSceneRevision: null,
       liveSceneRevision: nextLiveSceneRev,
       unpatchedSceneDrift: false,
     });
@@ -1445,10 +1624,13 @@ export class ScriptEditorStore {
       appliedSourceSha256: input.source_sha256,
       scriptRevision: input.script_revision,
       appliedSceneRevision: input.scene_revision,
+      rebasedSceneRevision: null,
       liveSceneRevision: nextLiveSceneRev,
       scriptBindingId: nextBindingId,
       bindingRevision: nextBindingRevision,
       bindings: input.bindings ? [...input.bindings] : prev.bindings,
+      analyzedBufferRevision:
+        nextBufferSource === prev.bufferSource ? prev.analyzedBufferRevision : null,
       diskSha256:
         input.disk_sha256 !== undefined ? input.disk_sha256 : prev.diskSha256,
       unsavedToDisk:
@@ -1472,6 +1654,7 @@ export class ScriptEditorStore {
       bufferSource: prev.bufferSource,
       appliedSource: prev.appliedSource,
       appliedSceneRevision: prev.appliedSceneRevision,
+      rebasedSceneRevision: prev.rebasedSceneRevision,
       liveSceneRevision: prev.liveSceneRevision,
       unpatchedSceneDrift: true,
     });
@@ -1520,6 +1703,52 @@ export class ScriptEditorStore {
       return;
     }
 
+    if (resolution.action === "reload_disk_into_buffer") {
+      if (resolution.appliedPayload) {
+        this.hydrateFromServer({
+          ...resolution.appliedPayload,
+          disk_drift: false,
+          forceReplaceBuffer: false,
+        });
+      }
+      const prev = this.state;
+      this.savedEditorState = null;
+      const nextBufferSource = resolution.diskSource;
+      const nextBufferRevision =
+        nextBufferSource === prev.bufferSource
+          ? prev.bufferRevision
+          : prev.bufferRevision + 1;
+      const nextSyncState = deriveScriptSyncState({
+        bufferSource: nextBufferSource,
+        appliedSource: prev.appliedSource,
+        appliedSceneRevision: prev.appliedSceneRevision,
+        rebasedSceneRevision: null,
+        liveSceneRevision: prev.liveSceneRevision,
+        unpatchedSceneDrift: prev.unpatchedSceneDrift,
+      });
+      this.commit({
+        ...prev,
+        bufferSource: nextBufferSource,
+        bufferRevision: nextBufferRevision,
+        rebasedSceneRevision: null,
+        analyzedBufferRevision:
+          nextBufferSource === prev.bufferSource
+            ? prev.analyzedBufferRevision
+            : null,
+        diskConflict: false,
+        diskSha256:
+          resolution.diskSha256 !== undefined
+            ? resolution.diskSha256
+            : prev.diskSha256,
+        diskSource: nextBufferSource,
+        unsavedToDisk: false,
+        pendingInspectorPatches: EMPTY_INSPECTOR_PATCHES,
+        hasSavedEditorState: false,
+        syncState: nextSyncState,
+      });
+      return;
+    }
+
     const prev = this.state;
     this.commit({
       ...prev,
@@ -1532,6 +1761,81 @@ export class ScriptEditorStore {
         resolution.diskSource !== undefined
           ? resolution.diskSource
           : prev.diskSource,
+    });
+  }
+
+  /** Reverts unapplied local buffer edits back to `appliedSource` (`S2_applied`). */
+  discardBufferEdits(): void {
+    const prev = this.state;
+    if (
+      prev.bufferSource === prev.appliedSource &&
+      prev.rebasedSceneRevision === null
+    ) {
+      return;
+    }
+    this.savedEditorState = null;
+    const nextSyncState = deriveScriptSyncState({
+      bufferSource: prev.appliedSource,
+      appliedSource: prev.appliedSource,
+      appliedSceneRevision: prev.appliedSceneRevision,
+      rebasedSceneRevision: null,
+      liveSceneRevision: prev.liveSceneRevision,
+      unpatchedSceneDrift: prev.unpatchedSceneDrift,
+    });
+    this.commit({
+      ...prev,
+      bufferSource: prev.appliedSource,
+      bufferRevision: prev.bufferRevision + 1,
+      rebasedSceneRevision: null,
+      analyzedBufferRevision: null,
+      pendingInspectorPatches: EMPTY_INSPECTOR_PATCHES,
+      hasSavedEditorState: false,
+      syncState: nextSyncState,
+    });
+  }
+
+  /** Records a confirmed disk write (`POST /v2/sessions/current/model/script/save`). */
+  markSavedToDisk(input: {
+    readonly target?: "session_script" | "managed_copy";
+    readonly savedPath?: string | null;
+    readonly diskSha256: string;
+    readonly diskSource?: string | null;
+    readonly scriptRevision?: number;
+    readonly unsavedToDisk?: boolean;
+    readonly diskDrift?: boolean;
+  }): void {
+    const prev = this.state;
+    if (input.target === "managed_copy") {
+      this.commit({
+        ...prev,
+        managedCopyPath:
+          input.savedPath !== undefined ? input.savedPath : prev.managedCopyPath,
+        scriptRevision:
+          input.scriptRevision !== undefined
+            ? input.scriptRevision
+            : prev.scriptRevision,
+        unsavedToDisk:
+          input.unsavedToDisk !== undefined
+            ? input.unsavedToDisk
+            : prev.unsavedToDisk,
+        diskConflict:
+          input.diskDrift !== undefined ? input.diskDrift : prev.diskConflict,
+      });
+      return;
+    }
+
+    this.commit({
+      ...prev,
+      diskSha256: input.diskSha256,
+      diskSource:
+        input.diskSource !== undefined ? input.diskSource : prev.diskSource,
+      scriptRevision:
+        input.scriptRevision !== undefined
+          ? input.scriptRevision
+          : prev.scriptRevision,
+      unsavedToDisk:
+        input.unsavedToDisk !== undefined ? input.unsavedToDisk : false,
+      diskConflict: input.diskDrift !== undefined ? input.diskDrift : false,
     });
   }
 
@@ -1629,14 +1933,23 @@ export class ScriptEditorStore {
     });
   }
 
-  setAnalysis(analysis: ScriptAnalysis | null): void {
+  setAnalysis(
+    analysis: ScriptAnalysis | null,
+    options?: { readonly bufferRevision?: number },
+  ): void {
     const prev = this.state;
-    if (prev.analysis === analysis) {
+    const nextAnalyzedRevision =
+      analysis === null ? null : (options?.bufferRevision ?? prev.bufferRevision);
+    if (
+      prev.analysis === analysis &&
+      prev.analyzedBufferRevision === nextAnalyzedRevision
+    ) {
       return;
     }
     this.commit({
       ...prev,
       analysis,
+      analyzedBufferRevision: nextAnalyzedRevision,
       bindings: analysis ? analysis.bindings : prev.bindings,
     });
   }
@@ -1807,8 +2120,24 @@ export class ScriptEditorStore {
     input: ScriptInspectorPatchInput,
   ): ApplyUtf8ByteTextEditsResult {
     const prev = this.state;
+    if (input.requireFreshAnalysis) {
+      if (
+        prev.analyzedBufferRevision === null ||
+        prev.analyzedBufferRevision !== prev.bufferRevision
+      ) {
+        throw new ScriptEditRevisionMismatchError(
+          prev.analyzedBufferRevision ?? -1,
+          prev.bufferRevision,
+        );
+      }
+    }
+    const expectedSourceRevision =
+      input.expectedBufferRevision ??
+      (input.requireFreshAnalysis
+        ? (prev.analyzedBufferRevision ?? -1)
+        : prev.bufferRevision);
     const patchResult = applyUtf8ByteTextEdits(prev.bufferSource, input.edits, {
-      expectedSourceRevision: prev.bufferRevision,
+      expectedSourceRevision,
       currentSourceRevision: prev.bufferRevision,
     });
 
@@ -1840,6 +2169,7 @@ export class ScriptEditorStore {
       bufferSource: patchResult.text,
       appliedSource: prev.appliedSource,
       appliedSceneRevision: prev.appliedSceneRevision,
+      rebasedSceneRevision: prev.rebasedSceneRevision,
       liveSceneRevision: prev.liveSceneRevision,
       unpatchedSceneDrift: prev.unpatchedSceneDrift,
     });
@@ -1859,13 +2189,19 @@ export class ScriptEditorStore {
       Boolean(input.overrideArgEditability),
     );
     const nextBindings = remapBindingsForEdits(prev.bindings, input.edits);
+    const nextBufferRevision = prev.bufferRevision + 1;
+    const nextAnalyzedBufferRevision =
+      prev.analyzedBufferRevision === prev.bufferRevision
+        ? nextBufferRevision
+        : prev.analyzedBufferRevision;
 
     this.commit({
       ...prev,
       bufferSource: patchResult.text,
-      bufferRevision: prev.bufferRevision + 1,
+      bufferRevision: nextBufferRevision,
       syncState: nextSyncState,
       analysis: nextAnalysis,
+      analyzedBufferRevision: nextAnalyzedBufferRevision,
       bindings: nextBindings,
       flashRanges: nextFlashRanges,
       flashSequence:
@@ -1908,6 +2244,34 @@ export class ScriptEditorStore {
 }
 
 export const scriptEditorStore = new ScriptEditorStore();
+
+/**
+ * Returns the exact synced `S2_applied` script text when the live script store
+ * matches the exact `scene_revision` of `sceneDocument` with zero unpatched
+ * scene drift, so `.fms` `authoring_update` preserves comments/loops/custom code
+ * instead of clobbering `project/source.py` with canonical regeneration.
+ */
+export function resolveSyncedAppliedScriptSource(
+  sceneDocument: Record<string, unknown> | null | undefined,
+): string | null {
+  if (!sceneDocument) return null;
+  const rawRev = sceneDocument.scene_revision ?? sceneDocument.revision;
+  const sceneRevision =
+    typeof rawRev === "number" && Number.isFinite(rawRev) ? rawRev : null;
+  if (sceneRevision === null) return null;
+
+  const snap = scriptEditorStore.getSnapshot();
+  if (
+    !snap.hydrated ||
+    snap.unpatchedSceneDrift ||
+    snap.appliedSceneRevision === null ||
+    snap.appliedSceneRevision !== sceneRevision ||
+    snap.appliedSource.length === 0
+  ) {
+    return null;
+  }
+  return snap.appliedSource;
+}
 
 /**
  * SSR-safe selector hook backed by `useSyncExternalStore`.

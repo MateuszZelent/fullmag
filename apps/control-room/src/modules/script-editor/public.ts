@@ -1,4 +1,5 @@
-export { scriptEditorManifest } from "./manifest";
+export { focusOrOpenScriptEditor, scriptEditorManifest } from "./manifest";
+export { ScriptAuthoringSessionBridge } from "./ScriptAuthoringSessionBridge";
 export {
   buildInsertKwargEdit,
   buildQuickInsertEdit,
@@ -24,6 +25,7 @@ export {
   buildScriptConsentKey,
   deriveScriptSyncState,
   INITIAL_SCRIPT_EDITOR_STATE,
+  resolveSyncedAppliedScriptSource,
   ScriptEditRevisionMismatchError,
   scriptEditorStore,
   useScriptEditorState,
@@ -35,6 +37,7 @@ export {
   type AttributeSpec,
   type ByteRange,
   type CellSection,
+  type Cm6TextEdit,
   type CommandSpec,
   type ConstDefinition,
   type CursorContext,

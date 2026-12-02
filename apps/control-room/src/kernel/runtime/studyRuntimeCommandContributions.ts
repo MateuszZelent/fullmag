@@ -29,7 +29,10 @@ import {
   SIMULATION_STAGES_EXECUTION_PATH,
   VISUALIZATION_STATE_PATH,
 } from "../api/apiPaths";
-import { ControlRoomApiError } from "../api/ControlRoomApi";
+import {
+  ControlRoomApiError,
+  isScriptSceneUnpatchedConflictError,
+} from "../api/ControlRoomApi";
 import type {
   CommandDetailResource,
   CommandResponse,
@@ -1641,6 +1644,18 @@ async function submitRuntimeCommand(
       context.bus?.emit("study:compute-observation", { ...submission, state: "rejected" });
     }
     if (obsoleteAfterSubmit) return obsoleteAfterSubmit;
+    if (isScriptSceneUnpatchedConflictError(error) && context.bus) {
+      context.bus.emit("script:unpatched-compute-conflict", {
+        command: refreshedCommand,
+        errorMessage: error.message,
+        sessionScopeKey: requestOptions?.sessionScopeKey ?? null,
+      });
+      return {
+        message:
+          "Compute paused: scene has unpatched script drift. Resolve in the confirmation dialog to proceed.",
+        status: "cancelled",
+      };
+    }
     if (!ambiguous) throw error;
 
     const reconciliation = await reconcileRuntimeCommandSubmission(

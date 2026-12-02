@@ -12,6 +12,7 @@ import {
   buildRemoveKwargEdit,
   formatPythonValuePreservingStyle,
   invokeScriptApplyToScene,
+  ScriptEditRevisionMismatchError,
   scriptEditorStore,
   useScriptEditorState,
   utf8ByteOffsetToUtf16Offset,
@@ -163,11 +164,34 @@ export function ScriptCommandInspectorPanel({
   const handleFieldPatch = useCallback(
     (fieldKey: string, value: unknown) => {
       const snapshot = scriptEditorStore.getSnapshot();
+      const analyzedRevision = snapshot.analyzedBufferRevision;
+      if (
+        analyzedRevision === null ||
+        analyzedRevision !== snapshot.bufferRevision
+      ) {
+        return;
+      }
+
+      const applyGuardedPatch = (
+        input: Parameters<typeof scriptEditorStore.applyInspectorTextPatch>[0],
+      ) => {
+        try {
+          scriptEditorStore.applyInspectorTextPatch({
+            ...input,
+            expectedBufferRevision: analyzedRevision,
+            requireFreshAnalysis: true,
+          });
+        } catch (error) {
+          if (!(error instanceof ScriptEditRevisionMismatchError)) {
+            throw error;
+          }
+        }
+      };
 
       if (contextKind === "script.command") {
         const entry = argMap.get(fieldKey);
         if (!entry) return;
-        const { arg } = entry;
+        const { arg, param } = entry;
         const overrideId = `${activeSpan.start}:${fieldKey}`;
         const overridden = localOverrideKeys.has(overrideId);
         if (!isDirectlyEditable(arg.editability) && !overridden) {
@@ -180,9 +204,10 @@ export function ScriptCommandInspectorPanel({
           arg.value_text,
           value,
           effectiveEditability,
+          param,
         );
         if (formatted === arg.value_text) return;
-        scriptEditorStore.applyInspectorTextPatch({
+        applyGuardedPatch({
           edits: [
             {
               byte_start: arg.value_span.start,
@@ -207,7 +232,7 @@ export function ScriptCommandInspectorPanel({
           activeConstant.value_editability,
         );
         if (formatted === activeConstant.value_text) return;
-        scriptEditorStore.applyInspectorTextPatch({
+        applyGuardedPatch({
           edits: [
             {
               byte_start: activeConstant.value_span.start,
@@ -234,7 +259,7 @@ export function ScriptCommandInspectorPanel({
           ),
         );
         if (currentHeader === replacement) return;
-        scriptEditorStore.applyInspectorTextPatch({
+        applyGuardedPatch({
           edits: [
             {
               byte_start: activeCell.header_span.start,
@@ -359,17 +384,25 @@ export function ScriptCommandInspectorPanel({
                           )
                         : null);
                     if (replacement) {
-                      scriptEditorStore.applyInspectorTextPatch({
-                        edits: [
-                          {
-                            byte_start: arg.value_span.start,
-                            byte_end: arg.value_span.end,
-                            replacement,
-                          },
-                        ],
-                        coalesceKey: `script.command:${activeSpan.start}:${paramName}:override`,
-                        overrideArgEditability: true,
-                      });
+                      const snap = scriptEditorStore.getSnapshot();
+                      if (
+                        snap.analyzedBufferRevision !== null &&
+                        snap.analyzedBufferRevision === snap.bufferRevision
+                      ) {
+                        scriptEditorStore.applyInspectorTextPatch({
+                          edits: [
+                            {
+                              byte_start: arg.value_span.start,
+                              byte_end: arg.value_span.end,
+                              replacement,
+                            },
+                          ],
+                          coalesceKey: `script.command:${activeSpan.start}:${paramName}:override`,
+                          overrideArgEditability: true,
+                          expectedBufferRevision: snap.analyzedBufferRevision,
+                          requireFreshAnalysis: true,
+                        });
+                      }
                     }
                   }}
                 >
@@ -527,8 +560,15 @@ export function ScriptCommandInspectorPanel({
                       type="button"
                       variant="secondary"
                       onClick={() => {
+                        const snap = scriptEditorStore.getSnapshot();
+                        if (
+                          snap.analyzedBufferRevision === null ||
+                          snap.analyzedBufferRevision !== snap.bufferRevision
+                        ) {
+                          return;
+                        }
                         const edit = buildInsertKwargEdit(
-                          scriptEditorStore.getSnapshot().bufferSource,
+                          snap.bufferSource,
                           activeSpan,
                           param.name,
                           defaultSnippetForParam(param),
@@ -536,6 +576,8 @@ export function ScriptCommandInspectorPanel({
                         if (edit) {
                           scriptEditorStore.applyInspectorTextPatch({
                             edits: [edit],
+                            expectedBufferRevision: snap.analyzedBufferRevision,
+                            requireFreshAnalysis: true,
                           });
                         }
                       }}
@@ -551,13 +593,22 @@ export function ScriptCommandInspectorPanel({
                       type="button"
                       variant="ghost"
                       onClick={() => {
+                        const snap = scriptEditorStore.getSnapshot();
+                        if (
+                          snap.analyzedBufferRevision === null ||
+                          snap.analyzedBufferRevision !== snap.bufferRevision
+                        ) {
+                          return;
+                        }
                         const edit = buildRemoveKwargEdit(
-                          scriptEditorStore.getSnapshot().bufferSource,
+                          snap.bufferSource,
                           arg.span,
                         );
                         if (edit) {
                           scriptEditorStore.applyInspectorTextPatch({
                             edits: [edit],
+                            expectedBufferRevision: snap.analyzedBufferRevision,
+                            requireFreshAnalysis: true,
                           });
                         }
                       }}

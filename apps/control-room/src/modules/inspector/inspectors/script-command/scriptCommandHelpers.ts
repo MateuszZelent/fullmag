@@ -163,6 +163,11 @@ export function parseLiteralDraftValue(
   param?: ParamSpec,
 ): unknown {
   if (arg.evaluated_value !== undefined && arg.evaluated_value !== null) {
+    // Preserve tuple/list literal syntax (e.g. `(100e-9, 50e-9, 10e-9)`) for
+    // expression text controls instead of flattening JS arrays into `1e-7,5e-8`.
+    if (Array.isArray(arg.evaluated_value)) {
+      return arg.value_text.trim() || `(${arg.evaluated_value.join(", ")})`;
+    }
     return arg.evaluated_value;
   }
   const trimmed = arg.value_text.trim();

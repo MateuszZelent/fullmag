@@ -53,13 +53,21 @@ export interface DeleteScriptImpactDialogProps {
 
 const SURFACE_CATEGORY_LABELS: Readonly<Record<string, string>> = {
   couplings: "Couplings",
+  drives: "Field drives",
   field_drives: "Field drives",
+  monitors: "Planar monitors",
   planar_monitors: "Planar monitors",
   frozen_spins: "Frozen spins",
+  transport_and_spin: "Transports & spin",
   transports: "Transports",
+  antennas_and_leads: "Antennas & leads",
   antennas: "Antennas",
+  per_magnet_mesh_or_fdm: "Per-magnet mesh / FDM",
   fdm_per_magnet: "FDM per_magnet",
+  boundaries_and_mechanics: "Boundaries & mechanics",
+  regions_and_handle_refs: "Regions & handle refs",
   stage_assignments: "Stage assignments",
+  loops_and_helpers: "Loops & helpers",
   loops: "For loop",
   handle_references: "Handle reference",
 };

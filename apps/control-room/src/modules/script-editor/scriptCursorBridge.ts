@@ -11,6 +11,7 @@ import {
   type ByteRange,
   type DetectedStyle,
   type EditabilityClass,
+  type ParamSpec,
   type ScriptEditorState,
   type TextEdit,
 } from "./scriptEditorStore";
@@ -33,38 +34,162 @@ function formatCleanNumeric(value: number, preferScientific: boolean): string {
   return String(rounded);
 }
 
+const SEQUENCE_CONTROL_KINDS = new Set([
+  "tuple",
+  "vector",
+  "vector2",
+  "vector3",
+  "vec2",
+  "vec3",
+  "sequence",
+  "list",
+]);
+
+const NUMERIC_TOKEN_RE = /^[+-]?(?:\d+(?:_\d+)*(?:\.\d*(?:_\d+)*)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?$/;
+const UNIT_SCALED_TOKEN_RE =
+  /^(?:[+-]?(?:\d+(?:_\d+)*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*\*\s*[A-Za-z_]\w*|[A-Za-z_]\w*\s*\*\s*[+-]?(?:\d+(?:_\d+)*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/;
+
+function isSequenceOrTupleField(
+  currentValueText: string,
+  paramSpec?: Pick<ParamSpec, "annotation" | "control" | "default" | "default_repr">,
+): boolean {
+  const trimmed = currentValueText.trim();
+  if (
+    (trimmed.startsWith("(") && trimmed.endsWith(")")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    return true;
+  }
+  const control = paramSpec?.control?.trim().toLowerCase() ?? "";
+  if (SEQUENCE_CONTROL_KINDS.has(control)) {
+    return true;
+  }
+  const annotation = paramSpec?.annotation?.toLowerCase() ?? "";
+  if (
+    /\b(?:tuple|sequence|list|vec2|vec3|vector)\b/.test(annotation)
+  ) {
+    return true;
+  }
+  if (Array.isArray(paramSpec?.default)) {
+    return true;
+  }
+  const defaultRepr = paramSpec?.default_repr?.trim() ?? "";
+  if (
+    (defaultRepr.startsWith("(") && defaultRepr.endsWith(")")) ||
+    (defaultRepr.startsWith("[") && defaultRepr.endsWith("]"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function formatTupleOrSequenceString(
+  currentValueText: string,
+  rawInput: string,
+): string | null {
+  const currentTrimmed = currentValueText.trim();
+  const useBrackets = currentTrimmed.startsWith("[");
+
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+
+  let inner = trimmed;
+  let hadExplicitParens = false;
+  if (
+    (trimmed.startsWith("(") && trimmed.endsWith(")")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    inner = trimmed.slice(1, -1).trim();
+    hadExplicitParens = true;
+  }
+
+  if (inner.length === 0) {
+    return hadExplicitParens ? (useBrackets ? "[]" : "()") : null;
+  }
+
+  const rawParts = inner.split(",");
+  // Allow optional trailing comma (e.g. `(10e-9,)` or `(1, 2, 3,)`).
+  const trailingComma = rawParts.length > 1 && rawParts[rawParts.length - 1]?.trim() === "";
+  const parts = (trailingComma ? rawParts.slice(0, -1) : rawParts).map((p) => p.trim());
+  if (parts.length === 0 || parts.some((p) => p.length === 0)) {
+    return null;
+  }
+  if (!hadExplicitParens && parts.length === 1 && !trailingComma) {
+    return null;
+  }
+
+  const formattedItems: string[] = [];
+  for (const part of parts) {
+    if (NUMERIC_TOKEN_RE.test(part)) {
+      const parsed = Number(part.replace(/_/g, ""));
+      if (!Number.isFinite(parsed)) return null;
+      // Preserve the author's exact numeric literal spelling (e.g. `200e-9`, `100_000`).
+      formattedItems.push(part);
+      continue;
+    }
+    if (UNIT_SCALED_TOKEN_RE.test(part)) {
+      formattedItems.push(part);
+      continue;
+    }
+    if (part === "True" || part === "False" || part === "None") {
+      formattedItems.push(part);
+      continue;
+    }
+    return null;
+  }
+
+  const body =
+    formattedItems.length === 1 && !useBrackets
+      ? `${formattedItems[0]},`
+      : formattedItems.join(", ");
+  return useBrackets ? `[${body}]` : `(${body})`;
+}
+
 /**
  * Formats an edited Inspector value while preserving the script author's
- * literal / unit-scaled notation (e.g. `20 * NM` -> `25 * NM`, `800e3` -> `900e3`).
+ * literal / unit-scaled notation (e.g. `20 * NM` -> `25 * NM`, `800e3` -> `900e3`)
+ * and keeping tuple/vector/sequence literals as Python tuples/lists (never
+ * quoting them into strings).
  */
 export function formatPythonValuePreservingStyle(
   currentValueText: string,
   nextValue: unknown,
   editability: EditabilityClass,
+  paramSpec?: Pick<ParamSpec, "annotation" | "control" | "default" | "default_repr">,
 ): string {
   const trimmed = currentValueText.trim();
+  const isSequence = isSequenceOrTupleField(currentValueText, paramSpec);
 
   if (typeof nextValue === "boolean") {
     return nextValue ? "True" : "False";
   }
 
+  if (Array.isArray(nextValue)) {
+    const useBrackets = trimmed.startsWith("[");
+    const preferSci = /[eE][+-]?\d/.test(trimmed);
+    const items = nextValue.map((item) =>
+      typeof item === "number"
+        ? formatCleanNumeric(item, preferSci)
+        : String(item),
+    );
+    const inner =
+      items.length === 1 && !useBrackets ? `${items[0]},` : items.join(", ");
+    return useBrackets ? `[${inner}]` : `(${inner})`;
+  }
+
   if (typeof nextValue === "string") {
+    if (isSequence) {
+      const formattedTuple = formatTupleOrSequenceString(
+        currentValueText,
+        nextValue,
+      );
+      return formattedTuple ?? currentValueText;
+    }
     const quote = trimmed.startsWith("'") ? "'" : '"';
     const escaped = nextValue
       .replace(/\\/g, "\\\\")
       .replace(new RegExp(quote, "g"), `\\${quote}`);
     return `${quote}${escaped}${quote}`;
-  }
-
-  if (Array.isArray(nextValue)) {
-    const inner = nextValue
-      .map((item) =>
-        typeof item === "number"
-          ? formatCleanNumeric(item, /e[+-]?\d/i.test(trimmed))
-          : String(item),
-      )
-      .join(", ");
-    return `(${inner})`;
   }
 
   if (typeof nextValue === "number") {
