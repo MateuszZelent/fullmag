@@ -3125,7 +3125,8 @@ assert.throws(() => inspectorAckRestoreDecision({...options, scene:{revision:9,o
 
     def test_lock_and_managed_check_registration_are_pinned(self):
         lock = (ROOT / "pnpm-lock.yaml").read_text(encoding="utf-8")
-        self.assertRegex(lock, r"playwright:\n\s+specifier: \^1\.60\.0\n\s+version: 1\.62\.1")
+        self.assertRegex(lock, r"playwright:\n\s+specifier: 1\.62\.1\n\s+version: 1\.62\.1(?:\n|$)")
+        self.assertRegex(lock, r"'@playwright/test':\n\s+specifier: 1\.62\.1\n\s+version: 1\.62\.1(?:\n|\()")
         self.assertIn("test_docker_dev_browser_qa", (ROOT / "scripts/docker_volume_checks.py").read_text(encoding="utf-8"))
 
 
