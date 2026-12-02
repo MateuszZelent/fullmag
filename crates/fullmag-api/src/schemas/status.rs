@@ -187,6 +187,8 @@ pub struct ResourceRevisionMap {
     pub simulation_preparation_revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scene_revision: Option<u64>,
+    #[serde(default)]
+    pub script_revision: u64,
     pub visualization_state_revision: u64,
     /// Independent revision of the lightweight per-object modal visualization composition.
     pub mode_composition_revision: u64,
@@ -216,6 +218,8 @@ pub struct CapabilityMap {
     pub active_lane: ActiveLaneCapabilitySnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport_authoring: Option<TransportAuthoringCapabilityMap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_authoring: Option<ScriptAuthoringCapabilityMap>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +319,18 @@ pub struct TransportAuthoringCapabilityMap {
     pub gpu: TransportAuthoringCapability,
     pub single_precision: TransportAuthoringCapability,
     pub hybrid: TransportAuthoringCapability,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ScriptAuthoringCapabilityMap {
+    pub contract_version: String,
+    pub dsl_schema_version: String,
+    pub dsl_schema_endpoint: String,
+    pub surgical_sync: bool,
+    pub cst_analysis: bool,
+    pub paired_restore: bool,
+    pub authoritative_s2_compute: bool,
+    pub scene_history_capacity: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

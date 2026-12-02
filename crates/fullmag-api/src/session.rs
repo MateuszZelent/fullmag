@@ -1793,6 +1793,12 @@ pub(crate) fn default_current_live_state(req: &CurrentLiveSnapshotRequest) -> Se
         stage_execution_revision: 0,
         simulation_preparation_revision,
         region_realization_revisions: fullmag_authoring::RegionRealizationRevisions::default(),
+        applied_script: None,
+        scene_history: std::collections::VecDeque::new(),
+        script_restore_history: std::collections::VecDeque::new(),
+        script_revision: 0,
+        script_binding_id: String::new(),
+        binding_revision: 0,
     }
 }
 

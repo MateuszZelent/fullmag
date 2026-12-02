@@ -77,6 +77,132 @@ pub(crate) const SCRIPT_ORIGIN_USER_FILE: &str = "user_file";
 pub(crate) const SCRIPT_ORIGIN_GENERATED: &str = "generated";
 pub(crate) const SCRIPT_ORIGIN_NONE: &str = "none";
 
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+}
+
+/// Derive a server-owned opaque binding identifier (`bind-<24-hex>`) from the
+/// active session ID and canonicalized script path key. Two distinct files with
+/// identical content always map to different binding identifiers, and renderer
+/// payloads never pass raw paths back to the server (R2/R3).
+pub(crate) fn compute_script_binding_id(
+    session_id: &str,
+    workspace_root: &Path,
+    script_path: &str,
+) -> String {
+    let trimmed = script_path.trim();
+    let canonical_key = if trimmed.is_empty() {
+        format!(
+            "scratch:{session_id}:{}",
+            comparable_path(workspace_root).to_string_lossy()
+        )
+    } else {
+        format!(
+            "file:{session_id}:{}",
+            comparable_path(Path::new(trimmed)).to_string_lossy()
+        )
+    };
+    let digest = sha256_hex(canonical_key.as_bytes());
+    format!("bind-{}", &digest[..24])
+}
+
+/// Resolve the server-owned disk save policy for the session's active script
+/// (ADR 0090 / R2 / R4).
+pub(crate) fn resolve_disk_write_policy(
+    workspace_root: &Path,
+    script_path: &Path,
+    origin: &str,
+) -> DiskWritePolicy {
+    if origin == SCRIPT_ORIGIN_NONE {
+        return DiskWritePolicy::HostDialogRequired;
+    }
+    if origin == SCRIPT_ORIGIN_GENERATED {
+        return DiskWritePolicy::Direct;
+    }
+
+    if let Some(output_root) = std::env::var_os("FULLMAG_SCRIPT_OUTPUT_ROOT").map(PathBuf::from) {
+        let source_root = std::env::var_os("FULLMAG_SCRIPT_OUTPUT_SOURCE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/opt/fullmag/source"));
+        let canonical_script = comparable_path(script_path);
+        let canonical_source_root = comparable_path(&source_root);
+        let canonical_output_root = comparable_path(&output_root);
+        if canonical_script.starts_with(&canonical_output_root)
+            || canonical_script.starts_with(&canonical_source_root)
+        {
+            return DiskWritePolicy::ExplicitSaveOnly;
+        }
+        return DiskWritePolicy::ExportCopyOnly;
+    }
+
+    let container_ro_source = Path::new("/opt/fullmag/source");
+    if container_ro_source.is_dir() {
+        let canonical_script = comparable_path(script_path);
+        if canonical_script.starts_with(comparable_path(container_ro_source))
+            && !canonical_script.starts_with(comparable_path(workspace_root))
+        {
+            return DiskWritePolicy::ExportCopyOnly;
+        }
+    }
+
+    if std::env::var_os("FULLMAG_DESKTOP_HOST_DIALOG_SAVE")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return DiskWritePolicy::HostDialogRequired;
+    }
+
+    DiskWritePolicy::ExplicitSaveOnly
+}
+
+/// Render a clean, valid StudyBuilder starter script for an empty scratch
+/// session (`origin: "none"`) when canonical `script_builder/` cannot render
+/// an empty/incomplete scene.
+pub(crate) fn render_starter_script_source(snapshot: &SessionStateResponse) -> String {
+    let raw_name = snapshot
+        .scene_document
+        .as_ref()
+        .map(|scene| scene.scene.name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| snapshot.session.problem_name.trim());
+    let name = if raw_name.is_empty() {
+        "untitled_study"
+    } else {
+        raw_name
+    };
+    let name_lit = serde_json::to_string(name).unwrap_or_else(|_| "\"untitled_study\"".to_string());
+
+    let (backend, device, precision) = snapshot
+        .scene_document
+        .as_ref()
+        .map(|scene| {
+            (
+                scene.study.requested_backend.as_str(),
+                scene.study.requested_device.as_str(),
+                scene.study.requested_precision.as_str(),
+            )
+        })
+        .unwrap_or((
+            snapshot.session.requested_backend.as_str(),
+            snapshot.session.requested_device.as_str(),
+            snapshot.session.requested_precision.as_str(),
+        ));
+    let backend_lit = serde_json::to_string(if backend.trim().is_empty() { "auto" } else { backend })
+        .unwrap_or_else(|_| "\"auto\"".to_string());
+    let device_lit = serde_json::to_string(if device.trim().is_empty() { "auto" } else { device })
+        .unwrap_or_else(|_| "\"auto\"".to_string());
+    let precision_lit =
+        serde_json::to_string(if precision.trim().is_empty() { "double" } else { precision })
+            .unwrap_or_else(|_| "\"double\"".to_string());
+
+    format!(
+        "import fullmag as fm\n\n# %% Study\nstudy = fm.study({name_lit})\nstudy.engine({backend_lit}, device={device_lit}, precision={precision_lit})\n\n# %% Geometry & Material\n# Add objects and material properties below, or author them in the Inspector.\n"
+    )
+}
+
 /// Canonicalize the longest existing ancestor and re-append the missing tail,
 /// so a path that does not exist yet still compares against canonical roots
 /// (Windows canonical paths carry a `\\?\` prefix).
@@ -309,6 +435,7 @@ pub(crate) async fn sync_current_live_script_with_request(
         if let Some(snapshot) = current.as_mut() {
             if snapshot.session.script_path.trim().is_empty() {
                 snapshot.session.script_path = response.script_path.clone();
+                snapshot.ensure_script_binding_identity(&workspace_root);
             }
         }
     }
@@ -340,68 +467,371 @@ fn ensure_expected_scene_revision(
 pub(crate) async fn get_current_live_script_source(
     state: &Arc<AppState>,
 ) -> Result<ScriptSourceResponse, ApiError> {
-    let script_path = {
-        let current = state.current_live_state.read().await;
-        let snapshot = current
-            .as_ref()
-            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
-        let script_path = snapshot.session.script_path.trim();
-        if script_path.is_empty() {
-            return Err(ApiError::bad_request(
-                "active local live workspace does not expose a script path",
-            ));
-        }
-        PathBuf::from(script_path)
-    };
-    let origin = script_origin(
-        &state.current_workspace_root,
-        &script_path.to_string_lossy(),
-    );
-    let mut managed_copy_path = None;
-    // For `user_file` sessions only the managed export copy is canonical.
-    // Without a copy the user's original is returned for viewing, flagged as
-    // non-canonical and without a managed copy path, so callers cannot
-    // mistake it for a Fullmag rendering.
-    let (script_path, canonical) = if origin == SCRIPT_ORIGIN_USER_FILE {
-        let copy = managed_export_copy_path(&state.current_workspace_root, &script_path);
-        if copy.is_file() {
-            managed_copy_path = Some(copy.display().to_string());
-            (copy, true)
-        } else {
-            (script_path, false)
-        }
-    } else {
-        (script_path, true)
-    };
+    let workspace_root = state.current_workspace_root.clone();
 
-    if !script_path.is_file() {
-        return Err(ApiError::bad_request(format!(
-            "script path does not exist: {}",
-            script_path.display()
-        )));
+    // Inspect active session snapshot (and ensure binding identity is initialized).
+    enum LoadPlan {
+        Applied {
+            applied: AppliedScriptSnapshot,
+            script_path: PathBuf,
+            script_revision: u64,
+            scene_revision: Option<u64>,
+            script_binding_id: String,
+            binding_revision: u64,
+            origin: &'static str,
+        },
+        LazyScratch {
+            session_id: String,
+            run_id: Option<String>,
+            scene_document: Option<SceneDocument>,
+            starter_fallback: String,
+        },
+        DiskFile {
+            script_path: PathBuf,
+            script_revision: u64,
+            scene_revision: Option<u64>,
+            script_binding_id: String,
+            binding_revision: u64,
+            origin: &'static str,
+        },
     }
 
-    let script_display = script_path.display().to_string();
-    let source_path = script_path.clone();
-    let source = run_blocking_script_operation(move || {
-        std::fs::read_to_string(&source_path).map_err(|error| {
-            ApiError::internal(format!(
-                "failed to read current live script '{}': {}",
-                source_path.display(),
-                error
-            ))
-        })
-    })
-    .await?;
+    let plan = {
+        let mut current = state.current_live_state.write().await;
+        let snapshot = current
+            .as_mut()
+            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        let trimmed_path = snapshot.session.script_path.trim().to_string();
+        let origin = script_origin(&workspace_root, &trimmed_path);
 
-    Ok(ScriptSourceResponse {
-        script_path: script_display,
-        bytes: source.len(),
-        source,
-        origin: origin.to_string(),
-        managed_copy_path,
-        canonical,
-    })
+        if let Some(applied) = snapshot.applied_script.clone() {
+            let (script_binding_id, binding_revision) =
+                snapshot.ensure_script_binding_identity(&workspace_root);
+            let scene_revision = if snapshot.scene_document.is_some() || applied.scene_revision > 0
+            {
+                Some(applied.scene_revision)
+            } else {
+                None
+            };
+            LoadPlan::Applied {
+                applied,
+                script_path: PathBuf::from(&trimmed_path),
+                script_revision: snapshot.script_revision,
+                scene_revision,
+                script_binding_id,
+                binding_revision,
+                origin,
+            }
+        } else if origin == SCRIPT_ORIGIN_NONE {
+            LoadPlan::LazyScratch {
+                session_id: snapshot.session.session_id.clone(),
+                run_id: snapshot.run.as_ref().map(|run| run.run_id.clone()),
+                scene_document: snapshot.scene_document.clone(),
+                starter_fallback: render_starter_script_source(snapshot),
+            }
+        } else {
+            let (script_binding_id, binding_revision) =
+                snapshot.ensure_script_binding_identity(&workspace_root);
+            LoadPlan::DiskFile {
+                script_path: PathBuf::from(&trimmed_path),
+                script_revision: snapshot.script_revision,
+                scene_revision: snapshot.scene_document.as_ref().map(|scene| scene.revision),
+                script_binding_id,
+                binding_revision,
+                origin,
+            }
+        }
+    };
+
+    let cached_schema =
+        crate::router_v2::handlers::model::script_authoring::cached_enriched_dsl_schema()?;
+
+    match plan {
+        LoadPlan::Applied {
+            applied,
+            script_path,
+            script_revision,
+            scene_revision,
+            script_binding_id,
+            binding_revision,
+            origin,
+        } => {
+            let managed_copy_path = if origin == SCRIPT_ORIGIN_USER_FILE {
+                let copy = managed_export_copy_path(&workspace_root, &script_path);
+                copy.is_file().then(|| copy.display().to_string())
+            } else {
+                None
+            };
+            let disk_path = script_path.clone();
+            let disk_sha256 = run_blocking_script_operation(move || {
+                if disk_path.as_os_str().is_empty() || !disk_path.is_file() {
+                    return Ok(None);
+                }
+                let bytes = std::fs::read(&disk_path).map_err(|error| {
+                    ApiError::internal(format!(
+                        "failed to hash current live script '{}': {error}",
+                        disk_path.display()
+                    ))
+                })?;
+                Ok(Some(sha256_hex(&bytes)))
+            })
+            .await?;
+
+            let disk_write_policy = resolve_disk_write_policy(&workspace_root, &script_path, origin);
+            let unsaved_to_disk = disk_sha256.as_deref() != Some(applied.source_sha256.as_str());
+            let disk_drift = match (&applied.disk_sha256_at_apply, &disk_sha256) {
+                (Some(at_apply), Some(now)) => at_apply != now,
+                (Some(_), None) => true,
+                _ => false,
+            };
+
+            Ok(ScriptSourceResponse {
+                script_path: script_path.display().to_string(),
+                bytes: applied.source.len(),
+                source: applied.source,
+                origin: origin.to_string(),
+                managed_copy_path,
+                canonical: origin != SCRIPT_ORIGIN_USER_FILE,
+                script_revision,
+                scene_revision,
+                script_binding_id,
+                binding_revision,
+                source_sha256: applied.source_sha256,
+                disk_sha256,
+                disk_write_policy,
+                unsaved_to_disk,
+                disk_drift,
+                bindings: applied.bindings,
+                unpatched_scene_drift: applied.unpatched_scene_drift,
+            })
+        }
+        LoadPlan::LazyScratch {
+            session_id,
+            run_id,
+            scene_document,
+            starter_fallback,
+        } => {
+            let starter_path = workspace_root.join("scene_document.py");
+            let repo_root = state.repo_root.clone();
+            let ws_for_render = workspace_root.clone();
+            let path_for_render = starter_path.clone();
+            let scene_for_render = scene_document.clone();
+            let (source, written_to_disk) = run_blocking_script_operation(move || {
+                // Attempt modular Python `script_builder/` rendering whenever the
+                // scratch scene already carries authored objects; fall back cleanly
+                // to the deterministic StudyBuilder starter template for empty/incomplete
+                // scratch sessions so GET /model/script never fails with 400.
+                if let Some(scene) = scene_for_render.as_ref().filter(|s| !s.objects.is_empty()) {
+                    if let Ok(Some(rendered)) = try_render_scene_document_for_persistence(
+                        &repo_root,
+                        &ws_for_render,
+                        &path_for_render,
+                        scene,
+                    ) {
+                        if let Some(rendered_src) = rendered
+                            .source
+                            .or_else(|| std::fs::read_to_string(&path_for_render).ok())
+                        {
+                            if !rendered_src.is_empty() {
+                                return Ok((rendered_src, path_for_render.is_file()));
+                            }
+                        }
+                    }
+                }
+                let wrote = std::fs::create_dir_all(&ws_for_render)
+                    .and_then(|()| std::fs::write(&path_for_render, starter_fallback.as_bytes()))
+                    .is_ok();
+                Ok((starter_fallback, wrote))
+            })
+            .await?;
+
+            let script_display = starter_path.display().to_string();
+            let source_sha256 = sha256_hex(source.as_bytes());
+            let disk_sha256 = written_to_disk.then(|| source_sha256.clone());
+            let analysis = fullmag_script_cst::analyze_script_with_path(
+                &source,
+                Some(&script_display),
+                None,
+                &cached_schema.schema,
+                None,
+            );
+            let bindings = analysis.bindings;
+            let scene_revision = scene_document.as_ref().map(|scene| scene.revision);
+
+            let (script_revision, script_binding_id, binding_revision, should_notify) = {
+                let mut current = state.current_live_state.write().await;
+                let snapshot = current
+                    .as_mut()
+                    .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+                if snapshot.session.session_id != session_id {
+                    return Err(ApiError::conflict(
+                        "session changed while generating starter script",
+                    ));
+                }
+                if snapshot.session.script_path.trim().is_empty() {
+                    snapshot.session.script_path = script_display.clone();
+                }
+                let (script_binding_id, binding_revision) =
+                    snapshot.ensure_script_binding_identity(&workspace_root);
+                let mut bumped = false;
+                if snapshot.applied_script.is_none() {
+                    snapshot.script_revision = snapshot.script_revision.saturating_add(1).max(1);
+                    let rev = snapshot.script_revision;
+                    let s_rev = snapshot
+                        .scene_document
+                        .as_ref()
+                        .map(|s| s.revision)
+                        .unwrap_or(0);
+                    snapshot.applied_script = Some(AppliedScriptSnapshot {
+                        source: source.clone(),
+                        source_sha256: source_sha256.clone(),
+                        disk_sha256_at_apply: disk_sha256.clone(),
+                        scene_revision: s_rev,
+                        bindings: bindings.clone(),
+                        unpatched_scene_drift: false,
+                        dependency_fingerprints: std::collections::BTreeMap::new(),
+                    });
+                    snapshot.record_script_restore_snapshot(PairedScriptRestoreSnapshot {
+                        scene_revision: s_rev,
+                        script_revision: rev,
+                        source: source.clone(),
+                        source_sha256: source_sha256.clone(),
+                        bindings: bindings.clone(),
+                    });
+                    bumped = true;
+                }
+                (
+                    snapshot.script_revision,
+                    script_binding_id,
+                    binding_revision,
+                    bumped,
+                )
+            };
+
+            if should_notify {
+                let _ = crate::publish_current_live_script_invalidation(
+                    state,
+                    session_id,
+                    run_id,
+                    script_revision,
+                )
+                .await;
+            }
+
+            let disk_write_policy = if written_to_disk {
+                DiskWritePolicy::Direct
+            } else {
+                DiskWritePolicy::HostDialogRequired
+            };
+
+            Ok(ScriptSourceResponse {
+                script_path: script_display,
+                bytes: source.len(),
+                source,
+                origin: SCRIPT_ORIGIN_GENERATED.to_string(),
+                managed_copy_path: None,
+                canonical: true,
+                script_revision,
+                scene_revision,
+                script_binding_id,
+                binding_revision,
+                source_sha256,
+                disk_sha256: disk_sha256.clone(),
+                disk_write_policy,
+                unsaved_to_disk: disk_sha256.is_none(),
+                disk_drift: false,
+                bindings,
+                unpatched_scene_drift: false,
+            })
+        }
+        LoadPlan::DiskFile {
+            script_path,
+            script_revision,
+            scene_revision,
+            script_binding_id,
+            binding_revision,
+            origin,
+        } => {
+            let original_script_path = script_path.clone();
+            let mut managed_copy_path = None;
+            // For `user_file` sessions only the managed export copy is canonical.
+            // Without a copy the user's original is returned for viewing, flagged as
+            // non-canonical and without a managed copy path, so callers cannot
+            // mistake it for a Fullmag rendering.
+            let (read_path, canonical) = if origin == SCRIPT_ORIGIN_USER_FILE {
+                let copy = managed_export_copy_path(&workspace_root, &script_path);
+                if copy.is_file() {
+                    managed_copy_path = Some(copy.display().to_string());
+                    (copy, true)
+                } else {
+                    (script_path, false)
+                }
+            } else {
+                (script_path, true)
+            };
+
+            if !read_path.is_file() {
+                return Err(ApiError::bad_request(format!(
+                    "script path does not exist: {}",
+                    read_path.display()
+                )));
+            }
+
+            let script_display = read_path.display().to_string();
+            let source_path = read_path.clone();
+            let disk_path = original_script_path.clone();
+            let (source, disk_sha256) = run_blocking_script_operation(move || {
+                let source = std::fs::read_to_string(&source_path).map_err(|error| {
+                    ApiError::internal(format!(
+                        "failed to read current live script '{}': {}",
+                        source_path.display(),
+                        error
+                    ))
+                })?;
+                let disk_sha256 = if disk_path == source_path {
+                    Some(sha256_hex(source.as_bytes()))
+                } else if disk_path.is_file() {
+                    std::fs::read(&disk_path).ok().map(|bytes| sha256_hex(&bytes))
+                } else {
+                    None
+                };
+                Ok((source, disk_sha256))
+            })
+            .await?;
+
+            let source_sha256 = sha256_hex(source.as_bytes());
+            let analysis = fullmag_script_cst::analyze_script_with_path(
+                &source,
+                Some(&script_display),
+                None,
+                &cached_schema.schema,
+                None,
+            );
+            let disk_write_policy =
+                resolve_disk_write_policy(&workspace_root, &original_script_path, origin);
+            let unsaved_to_disk = disk_sha256.as_deref() != Some(source_sha256.as_str());
+
+            Ok(ScriptSourceResponse {
+                script_path: script_display,
+                bytes: source.len(),
+                source,
+                origin: origin.to_string(),
+                managed_copy_path,
+                canonical,
+                script_revision,
+                scene_revision,
+                script_binding_id,
+                binding_revision,
+                source_sha256,
+                disk_sha256,
+                disk_write_policy,
+                unsaved_to_disk,
+                disk_drift: false,
+                bindings: analysis.bindings,
+                unpatched_scene_drift: false,
+            })
+        }
+    }
 }
 
 async fn run_blocking_script_operation<T, F>(operation: F) -> Result<T, ApiError>

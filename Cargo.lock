@@ -1161,6 +1161,7 @@ dependencies = [
  "fullmag-quantities",
  "fullmag-runner",
  "fullmag-runtime-control",
+ "fullmag-script-cst",
  "fullmag-session",
  "fullmag-workspace",
  "fullmag-workspace-inspect",

@@ -1002,6 +1002,139 @@ pub(crate) struct SessionStateResponse {
     /// Independent region-realization product revisions; scene revision is not a substitute.
     #[serde(skip)]
     pub region_realization_revisions: fullmag_authoring::RegionRealizationRevisions,
+    /// Server-owned applied script snapshot (`S2_applied`, ADR 0090).
+    #[serde(skip, default)]
+    pub applied_script: Option<AppliedScriptSnapshot>,
+    /// Bounded ring buffer of the latest 32 committed `SceneDocument` revisions
+    /// used for server-side `SCENE_AHEAD` diffing and paired undo/redo restore.
+    #[serde(skip, default)]
+    pub scene_history: VecDeque<SceneDocument>,
+    /// Bounded ring buffer of paired historical script snapshots (cap 32)
+    /// for atomic non-executing `POST /model/script/restore`.
+    #[serde(skip, default)]
+    pub script_restore_history: VecDeque<PairedScriptRestoreSnapshot>,
+    /// Monotonic authoring script revision owned by the active session (`S2_applied`
+    /// and disk-sync state, ADR 0090).
+    #[serde(skip, default)]
+    pub script_revision: u64,
+    /// Server-owned opaque active file binding identity (canonical path-key hash)
+    /// used for R3 consent pinning without exposing renderer-controlled paths.
+    #[serde(skip, default)]
+    pub script_binding_id: String,
+    /// Monotonic binding revision bumped whenever the active session's bound
+    /// script file identity changes.
+    #[serde(skip, default)]
+    pub binding_revision: u64,
+}
+
+/// Maximum number of recent `SceneDocument` / paired script snapshots kept in
+/// memory for surgical `SCENE_AHEAD` diffing and atomic paired undo/redo.
+pub(crate) const SCENE_HISTORY_CAPACITY: usize = 32;
+
+/// Server-owned disk write policy governing `POST /v2/sessions/current/model/script/save`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DiskWritePolicy {
+    Direct,
+    #[default]
+    ExplicitSaveOnly,
+    ExportCopyOnly,
+    HostDialogRequired,
+}
+
+/// Server-owned applied script snapshot (`S2_applied`, ADR 0090).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct AppliedScriptSnapshot {
+    pub source: String,
+    pub source_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_sha256_at_apply: Option<String>,
+    pub scene_revision: u64,
+    #[serde(default)]
+    pub bindings: Vec<fullmag_script_cst::ScriptEntityBinding>,
+    #[serde(default)]
+    pub unpatched_scene_drift: bool,
+    #[serde(default)]
+    pub dependency_fingerprints: BTreeMap<String, String>,
+}
+
+/// Paired historical snapshot for atomic non-executing `POST /model/script/restore`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct PairedScriptRestoreSnapshot {
+    pub scene_revision: u64,
+    pub script_revision: u64,
+    pub source: String,
+    pub source_sha256: String,
+    #[serde(default)]
+    pub bindings: Vec<fullmag_script_cst::ScriptEntityBinding>,
+}
+
+impl SessionStateResponse {
+    /// Push a committed `SceneDocument` into the bounded 32-revision ring buffer.
+    pub(crate) fn record_scene_history(&mut self, scene: SceneDocument) {
+        if let Some(last) = self.scene_history.back_mut() {
+            if last.revision == scene.revision {
+                *last = scene;
+                return;
+            }
+        }
+        self.scene_history.push_back(scene);
+        while self.scene_history.len() > SCENE_HISTORY_CAPACITY {
+            self.scene_history.pop_front();
+        }
+    }
+
+    /// Look up a `SceneDocument` by revision from the live scene or 32-rev ring buffer.
+    #[allow(dead_code)]
+    pub(crate) fn scene_revision_in_history(&self, revision: u64) -> Option<&SceneDocument> {
+        if let Some(current) = self.scene_document.as_ref() {
+            if current.revision == revision {
+                return Some(current);
+            }
+        }
+        self.scene_history
+            .iter()
+            .rev()
+            .find(|doc| doc.revision == revision)
+    }
+
+    /// Push a paired `(scene_revision, script_revision, source)` restore snapshot
+    /// into the bounded 32-entry history ring buffer.
+    pub(crate) fn record_script_restore_snapshot(&mut self, entry: PairedScriptRestoreSnapshot) {
+        if let Some(last) = self.script_restore_history.back_mut() {
+            if last.scene_revision == entry.scene_revision
+                && last.script_revision == entry.script_revision
+            {
+                *last = entry;
+                return;
+            }
+        }
+        self.script_restore_history.push_back(entry);
+        while self.script_restore_history.len() > SCENE_HISTORY_CAPACITY {
+            self.script_restore_history.pop_front();
+        }
+    }
+
+    /// Ensure server-owned `(script_binding_id, binding_revision)` matches the
+    /// active session's canonical `script_path` key. Bumps `binding_revision`
+    /// whenever the bound file identity changes.
+    pub(crate) fn ensure_script_binding_identity(
+        &mut self,
+        workspace_root: &std::path::Path,
+    ) -> (String, u64) {
+        let computed = crate::script::compute_script_binding_id(
+            &self.session.session_id,
+            workspace_root,
+            &self.session.script_path,
+        );
+        if self.script_binding_id != computed {
+            self.script_binding_id = computed;
+            self.binding_revision = self.binding_revision.saturating_add(1).max(1);
+        } else if self.binding_revision == 0 {
+            self.binding_revision = 1;
+        }
+        (self.script_binding_id.clone(), self.binding_revision)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1550,7 +1683,7 @@ pub(crate) struct ScriptSourceResponse {
     pub script_path: String,
     pub source: String,
     pub bytes: usize,
-    /// Script origin of the session: `user_file`, `generated` or `none`.
+    /// Script origin of the session: `user_file`, `generated`, `project` or `none`.
     #[serde(default)]
     pub origin: String,
     /// Managed export copy path for `user_file` sessions (the response
@@ -1562,6 +1695,42 @@ pub(crate) struct ScriptSourceResponse {
     /// export copy yet and `source` is the user's original, unmodified file.
     #[serde(default)]
     pub canonical: bool,
+    /// Monotonic authoring script revision owned by the active session (ADR 0090).
+    #[serde(default)]
+    pub script_revision: u64,
+    /// SceneDocument revision associated with the current applied script / session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_revision: Option<u64>,
+    /// Server-owned opaque active file binding identity (canonical `path_key` hash)
+    /// used for R3 consent pinning without exposing renderer-controlled paths.
+    #[serde(default)]
+    pub script_binding_id: String,
+    /// Monotonic binding revision incremented whenever the bound file identity changes.
+    #[serde(default)]
+    pub binding_revision: u64,
+    /// Lowercase hex SHA-256 of the returned `source` UTF-8 bytes.
+    #[serde(default)]
+    pub source_sha256: String,
+    /// Lowercase hex SHA-256 of the backing disk script file, when present on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_sha256: Option<String>,
+    /// Server-resolved save policy for this session script (`direct`,
+    /// `explicit_save_only`, `export_copy_only`, or `host_dialog_required`).
+    #[serde(default)]
+    pub disk_write_policy: DiskWritePolicy,
+    /// True when the returned `source` differs from the backing disk file.
+    #[serde(default)]
+    pub unsaved_to_disk: bool,
+    /// True when the backing disk file changed externally since last apply/load.
+    #[serde(default)]
+    pub disk_drift: bool,
+    /// Dual-provenance / CST entity bindings for the returned script source.
+    #[serde(default)]
+    pub bindings: Vec<fullmag_script_cst::ScriptEntityBinding>,
+    /// True when a UI mutation hit an Option-A-protected construct and could not
+    /// be surgically patched into `S2_applied` (`SCENE_AHEAD_UNPATCHED`).
+    #[serde(default)]
+    pub unpatched_scene_drift: bool,
 }
 
 /// Where the current session's Python script comes from and whether Fullmag
@@ -2524,6 +2693,12 @@ mod tests {
             stage_execution_revision: 0,
             simulation_preparation_revision: 0,
             region_realization_revisions: fullmag_authoring::RegionRealizationRevisions::default(),
+            applied_script: None,
+            scene_history: VecDeque::new(),
+            script_restore_history: VecDeque::new(),
+            script_revision: 0,
+            script_binding_id: String::new(),
+            binding_revision: 0,
         };
 
         let value = serde_json::to_value(SessionStateResponseView {

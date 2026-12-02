@@ -52,7 +52,7 @@ use fullmag_runner::{FemMeshObjectSegment, FemMeshPartPayload, FemMeshPayload, R
 use super::build_v2_router;
 // ─── helpers ────────────────────────────────────────────────────────────────
 
-fn sample_scene_document() -> fullmag_authoring::SceneDocument {
+pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
     let builder = fullmag_authoring::ScriptBuilderState {
         shared_domain_mesh_source: None,
         interactive_session_requested: None,
@@ -835,6 +835,12 @@ pub(crate) async fn test_app_state_with_live_session() -> Arc<AppState> {
         stage_execution_revision: 0,
         simulation_preparation_revision: 0,
         region_realization_revisions: fullmag_authoring::RegionRealizationRevisions::default(),
+        applied_script: None,
+        scene_history: std::collections::VecDeque::new(),
+        script_restore_history: std::collections::VecDeque::new(),
+        script_revision: 0,
+        script_binding_id: String::new(),
+        binding_revision: 0,
     };
 
     *state.current_live_state.write().await = Some(snapshot);
@@ -2904,7 +2910,7 @@ async fn physics_graph_resource_exposes_thin_normalized_graph_for_supported_scen
     }
 }
 
-async fn test_router_with_scene_document_and_script_file() -> (axum::Router, PathBuf) {
+pub(crate) async fn test_router_with_scene_document_and_script_file() -> (axum::Router, PathBuf) {
     let state = test_app_state_with_live_session().await;
     let script_dir = std::env::temp_dir().join(format!(
         "fullmag-api-router-v1-scene-script-{}-{}",
@@ -3433,6 +3439,12 @@ async fn test_router_with_session_state_and_artifact_dir() -> (axum::Router, Arc
         stage_execution_revision: 0,
         simulation_preparation_revision: 0,
         region_realization_revisions: fullmag_authoring::RegionRealizationRevisions::default(),
+        applied_script: None,
+        scene_history: std::collections::VecDeque::new(),
+        script_restore_history: std::collections::VecDeque::new(),
+        script_revision: 0,
+        script_binding_id: String::new(),
+        binding_revision: 0,
     };
 
     *state.current_live_state.write().await = Some(snapshot);
@@ -3652,6 +3664,12 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         stage_execution_revision: 0,
         simulation_preparation_revision: 0,
         region_realization_revisions: fullmag_authoring::RegionRealizationRevisions::default(),
+        applied_script: None,
+        scene_history: std::collections::VecDeque::new(),
+        script_restore_history: std::collections::VecDeque::new(),
+        script_revision: 0,
+        script_binding_id: String::new(),
+        binding_revision: 0,
     };
 
     *state.current_live_state.write().await = Some(snapshot);
@@ -3664,7 +3682,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
 }
 
 /// Read the response body into bytes.
-async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
+pub(crate) async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
     axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
         .expect("failed to read response body")
@@ -38100,6 +38118,7 @@ async fn asyncapi_document_matches_realtime_rust_schema_names() {
         stages_revision: 1,
         simulation_preparation_revision: 1,
         scene_revision: Some(1),
+        script_revision: 1,
         visualization_state_revision: 1,
     })
     .expect("revision map should serialize")
@@ -38137,6 +38156,10 @@ async fn asyncapi_document_matches_realtime_rust_schema_names() {
         RealtimeResourceName::Stages,
         RealtimeResourceName::Simulation,
         RealtimeResourceName::SceneDocument,
+        RealtimeResourceName::PlanarMonitors,
+        RealtimeResourceName::PlanarFields,
+        RealtimeResourceName::Events,
+        RealtimeResourceName::Script,
         RealtimeResourceName::VisualizationState,
         RealtimeResourceName::VisualizationClientAcks,
     ]

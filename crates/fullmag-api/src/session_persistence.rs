@@ -401,6 +401,12 @@ impl From<PersistedCurrentLiveSnapshot> for SessionStateResponse {
             stage_execution_revision: 0,
             simulation_preparation_revision: 0,
             region_realization_revisions: value.region_realization_revisions,
+            applied_script: None,
+            scene_history: std::collections::VecDeque::new(),
+            script_restore_history: std::collections::VecDeque::new(),
+            script_revision: 0,
+            script_binding_id: String::new(),
+            binding_revision: 0,
         }
     }
 }

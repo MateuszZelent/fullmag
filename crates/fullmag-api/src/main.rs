@@ -312,6 +312,7 @@ pub(crate) async fn current_live_realtime_state_from_snapshot(
             stages_revision: snapshot.stage_execution_revision,
             simulation_preparation_revision: snapshot.simulation_preparation_revision,
             scene_revision: snapshot.scene_document.as_ref().map(|scene| scene.revision),
+            script_revision: snapshot.script_revision,
         },
     }
 }
@@ -598,6 +599,17 @@ fn current_live_realtime_changes(
             recommended_fetch: None,
         });
     }
+    if realtime_state.revisions.script_revision > 0 {
+        changes.push(RealtimeResourceChange {
+            resource: RealtimeResourceName::Script,
+            revision: realtime_state.revisions.script_revision,
+            resource_id: None,
+            quantity_ids: Vec::new(),
+            broad: false,
+            domain_generation_id: None,
+            recommended_fetch: Some("/v2/sessions/current/model/script".to_string()),
+        });
+    }
     changes.push(RealtimeResourceChange {
         resource: RealtimeResourceName::PlanarFields,
         revision: realtime_state.revisions.field_revision,
@@ -651,7 +663,7 @@ fn current_live_diagnostic_changes(
     .collect()
 }
 
-fn current_live_realtime_changes_since(
+pub(crate) fn current_live_realtime_changes_since(
     realtime_state: &CurrentLiveRealtimeState,
     previous_revisions: Option<&RealtimeResourceRevisionMap>,
 ) -> Vec<RealtimeResourceChange> {
@@ -763,6 +775,7 @@ fn current_live_realtime_change_revision_changed(
             _ => previous.field_revision != change.revision || domain_generation_changed,
         },
         RealtimeResourceName::Events => true,
+        RealtimeResourceName::Script => previous.script_revision != change.revision,
         RealtimeResourceName::VisualizationClientAcks => true,
     }
 }
@@ -799,6 +812,7 @@ mod realtime_change_tests {
             stages_revision: 27,
             simulation_preparation_revision: 30,
             scene_revision: Some(28),
+            script_revision: 32,
             visualization_state_revision: 29,
         }
     }
@@ -2063,6 +2077,31 @@ async fn publish_current_live_realtime_event_with_parts(
     Ok(())
 }
 
+pub(crate) async fn publish_current_live_script_invalidation(
+    state: &AppState,
+    session_id: String,
+    run_id: Option<String>,
+    script_revision: u64,
+) -> Result<(), ApiError> {
+    publish_current_live_realtime_resource_changes(
+        state,
+        session_id,
+        run_id,
+        vec![RealtimeResourceChange {
+            resource: RealtimeResourceName::Script,
+            revision: script_revision,
+            resource_id: None,
+            quantity_ids: Vec::new(),
+            broad: false,
+            domain_generation_id: None,
+            recommended_fetch: Some("/v2/sessions/current/model/script".to_string()),
+        }],
+        false,
+        0,
+    )
+    .await
+}
+
 pub(crate) async fn publish_current_live_realtime_batch_changed(
     state: &AppState,
     realtime_state: &CurrentLiveRealtimeState,
@@ -2965,7 +3004,7 @@ fn attach_static_web_fallback(app: Router, static_root: Option<&Path>) -> Router
 /// Restrict a cold API to the same health/runtime observations used by its
 /// supervisor. All other methods and paths are rejected before route handlers,
 /// including the private live-retirement routes merged outside admission.
-async fn cold_runtime_diagnostic_only_middleware(
+pub(crate) async fn cold_runtime_diagnostic_only_middleware(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -2976,6 +3015,7 @@ async fn cold_runtime_diagnostic_only_middleware(
                 | "/v2/platform/health"
                 | "/v2/platform/runtime-service"
                 | "/v2/platform/openapi.json"
+                | "/v2/platform/dsl-schema"
         );
     if diagnostic_read {
         return next.run(request).await;
@@ -5896,6 +5936,12 @@ async fn commit_current_live_scene_document_with_context(
         }
         target.builder_adapter = builder_state;
         let domain_changed = previous_mesh_signature.as_ref() != Some(&scene_mesh_signature(&scene_document));
+        if target.scene_history.is_empty() {
+            if let Some(previous) = previous_scene.as_ref() {
+                target.record_scene_history(previous.clone());
+            }
+        }
+        target.record_scene_history(scene_document.clone());
         target.scene_document = Some(scene_document.clone());
         target.region_realization_revisions = next_region_revisions;
         let allow_live_magnetization_rebuild = magnetization_apply.is_none()
