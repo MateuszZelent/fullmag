@@ -102,18 +102,28 @@ struct AcousticDriveRuntimeSpec {
         std::string &error);
 };
 
-/// Displacement-form ADE-CFS-PML configuration for one or more Cartesian faces.
-struct AdeCfsPmlConfig {
-    bool enabled = false;
+/// A Cartesian stretch in one material; zero owner uses the global mechanical bounds.
+struct AdeCfsPmlLayer {
+    uint32_t region_marker = 0u;
     uint32_t face_mask = 0u; // bits 0..5 = x-, x+, y-, y+, z-, z+
     double thickness_m = 0.0;
     double d_max_per_s = 0.0;
     double kappa_max = 1.0;
     double alpha_cfs_max_per_s = 0.0;
     double polynomial_order = 3.0;
+    double plane_m = 0.0;
+};
+
+struct AdeCfsPmlConfig : AdeCfsPmlLayer {
+    bool enabled = false;
+    std::vector<AdeCfsPmlLayer> layers;
 };
 
 #if FULLMAG_HAS_MFEM_STACK
+
+bool resolve_ade_cfs_pml(const MechanicalSubMeshSpace &space,
+    const std::vector<ElasticRegionMaterial> &materials,
+    const std::vector<fullmag_fem_mech_bc_desc_v1> &bcs, AdeCfsPmlConfig &config, std::string &error);
 
 /// Evaluates all active acoustic drives (IDT, Harmonic traction, Thomsen laser)
 /// and adds their consistent weak-form nodal loads into out_f_ext.
@@ -181,7 +191,7 @@ public:
         const mfem::Vector &u_mech,
         mfem::Vector &in_out_rhs) const;
 
-    /// Advance auxiliary ADE memory variables (psi_ij at quadrature points and p_v at DOFs)
+    /// Advance auxiliary ADE memory variables (psi_ij and p_v at quadrature points)
     /// across step [t_n, t_n + dt] using exact exponential integrator.
     void advance_memory(
         const mfem::Vector &u_prev,
@@ -199,7 +209,6 @@ public:
     Backup save_state() const;
     void restore_state(const Backup &backup);
 
-private:
     struct PmlProfilePoint {
         std::array<double, 3> d{{0.0, 0.0, 0.0}};
         std::array<double, 3> kappa{{1.0, 1.0, 1.0}};
@@ -214,7 +223,10 @@ private:
         std::vector<PmlProfilePoint> q_profiles;
     };
 
-    PmlProfilePoint eval_profile(const Vec3 &x_phys) const noexcept;
+    const std::vector<PmlElemRecord> &elements() const noexcept { return pml_elems_; }
+
+private:
+    bool eval_profile(uint32_t marker, const Vec3 &x, PmlProfilePoint &profile, std::string &error) const;
 
     const MechanicalSubMeshSpace *mesh_space_ = nullptr;
     const FemElasticOperators *ops_ = nullptr;
@@ -222,10 +234,8 @@ private:
     std::vector<PmlElemRecord> pml_elems_;
     // Auxiliary memory psi_ij (3x3 row-major) at every quadrature point of PML elements.
     std::vector<std::array<double, 9>> psi_q_;
-    // Auxiliary inertia memory p_v at each mechanical DOF (for uniaxial CFS alpha > 0).
+    // Three inertia-memory components at each quadrature point, each in m.
     mfem::Vector p_v_;
-    std::vector<std::array<double, 3>> dof_d_;
-    std::vector<std::array<double, 3>> dof_alpha_;
 };
 
 /// Quadrature-point FDT Langevin thermal force generator reproducing exact

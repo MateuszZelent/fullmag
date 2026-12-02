@@ -409,9 +409,7 @@ void HypreElasticDeviceSolver::release() noexcept
         }
     };
     free_ptr(d_ess_mask_);
-    free_ptr(d_rbm_basis_);
-    free_ptr(d_m_rbm_basis_);
-    free_ptr(d_rbm_coeffs_);
+    rigid_bodies_.release();
     free_ptr(d_b_masked_);
     free_ptr(d_r_);
     free_ptr(d_r_proj_);
@@ -792,13 +790,15 @@ bool HypreElasticDeviceSolver::initialize(
     double cM_ref,
     double cD_ref,
     double cK_ref,
-    const CeedElasticOperator *optional_ceed_op,
+    CeedElasticOperator *optional_ceed_op,
     cudaStream_t stream,
     std::string &error)
 {
     release();
     config_ = config;
     ceed_op_ = optional_ceed_op;
+    has_assembled_damping_ = std::any_of(fine_csr.D_val.begin(), fine_csr.D_val.end(),
+        [](double value) { return value != 0.0; });
     n_fine_ = fine_csr.n_dofs;
     n_coarse_ = coarse_amg_matrix.Height();
     if (n_fine_ <= 0 || n_coarse_ <= 0) {
@@ -847,20 +847,9 @@ bool HypreElasticDeviceSolver::initialize(
     // RBM projection applies strictly in quasistatics (cM == 0); in elastodynamics (cM > 0),
     // K_tilde = cM*M + cD*D + cK*K is already strictly SPD and dynamic rigid-body motion must be preserved!
     num_rbm_ = (cM_ref > 0.0) ? 0 : num_rbm;
-    if (num_rbm_ > 0) {
-        const size_t expected = static_cast<size_t>(n_fine_) * static_cast<size_t>(num_rbm_);
-        if (rbm_basis_col_major.size() != expected || m_rbm_basis_col_major.size() != expected) {
-            error = "HypreElasticDeviceSolver::initialize fine RBM basis size mismatch";
-            release();
-            return false;
-        }
-        if (!upload_vec(rbm_basis_col_major, &d_rbm_basis_, "fine RBM basis") ||
-            !upload_vec(m_rbm_basis_col_major, &d_m_rbm_basis_, "fine M*RBM basis") ||
-            !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_rbm_coeffs_),
-                                   static_cast<size_t>(num_rbm_) * sizeof(double)), "RBM coeffs", error)) {
-            release();
-            return false;
-        }
+    if (!rigid_bodies_.initialize(fine_csr, rbm_basis_col_major, m_rbm_basis_col_major, num_rbm_, error)) {
+        release();
+        return false;
     }
 
     // 3. Pre-allocate ALL PCG & p-MG work buffers BEFORE hot loop!
@@ -961,9 +950,16 @@ bool HypreElasticDeviceSolver::update_fine_coefficients(
     double cK,
     bool use_krot,
     cudaStream_t stream,
-    std::string &error)
+    std::string &error, TransferAudit *audit)
 {
     const bool krot_avail = use_krot && fine_.d_Krot_val != nullptr;
+    fine_damping_factor_ = has_assembled_damping_ ? cD : 0.0;
+    fine_rotation_factor_ = krot_avail ? cK : 0.0;
+    if (ceed_op_ && !ceed_op_->update_coefficients(cM, cD, cK, stream, error, true)) return false;
+    // AMG interpolation retains the geometric near-nullspace; the physical
+    // projections and Fredholm check use only the kernel at the current m.
+    if (!rigid_bodies_.refresh_rotational_kernel(fine_.d_offsets, fine_.d_columns,
+            krot_avail ? fine_.d_Krot_val : nullptr, d_ess_mask_, nullptr, stream, audit, error)) return false;
     launch_assemble_effective_csr_kernel(
         fine_.nnz, fine_.d_M_val, fine_.d_D_val, fine_.d_K_val, fine_.d_Krot_val,
         cM, cD, cK, krot_avail, fine_.d_Ktilde_val, stream);
@@ -993,7 +989,11 @@ bool HypreElasticDeviceSolver::apply_fine_operator(
     std::string &error) const
 {
     if (ceed_op_ != nullptr && ceed_op_->is_initialized()) {
-        return ceed_op_->apply(d_in, d_out, stream, error);
+        if (!ceed_op_->apply(d_in, d_out, stream, error)) return false;
+        launch_add_constrained_damping_and_rotation(fine_.n_dofs, fine_.d_offsets, fine_.d_columns,
+            fine_.d_D_val, fine_.d_Krot_val, fine_damping_factor_, fine_rotation_factor_, d_ess_mask_,
+            d_in, d_out, stream);
+        return check_cuda(cudaPeekAtLastError(), "PA fine operator with assembled damping and rotation", error);
     }
     return check_cusparse(cusparseSetStream(cusparse_handle_, stream), "SpMV stream", error) &&
            check_cusparse(cusparseDnVecSetValues(cusparse_vec_x_, const_cast<double *>(d_in)), "SpMV x", error) &&
@@ -1005,21 +1005,9 @@ bool HypreElasticDeviceSolver::apply_fine_operator(
 }
 
 bool HypreElasticDeviceSolver::project_out_rbms(
-    double *d_x,
-    cudaStream_t stream,
-    std::string &error) const
+    double *d_x, cudaStream_t stream, std::string &error) const
 {
-    if (num_rbm_ <= 0) {
-        return true;
-    }
-    if (!check_cublas(cublasSetStream(cublas_handle_, stream), "RBM cublas stream", error) ||
-        !check_cublas(cublasDgemv(
-            cublas_handle_, CUBLAS_OP_T, n_fine_, num_rbm_,
-            d_one_, d_m_rbm_basis_, n_fine_, d_x, 1, d_zero_, d_rbm_coeffs_, 1), "RBM dot", error)) {
-        return false;
-    }
-    launch_rbm_project_kernel(n_fine_, num_rbm_, d_rbm_basis_, d_rbm_coeffs_, d_x, stream);
-    return check_cuda(cudaPeekAtLastError(), "RBM project kernel", error);
+    return rigid_bodies_.project(d_x, false, stream, error);
 }
 
 bool HypreElasticDeviceSolver::project_out_rbms_transpose(
@@ -1038,14 +1026,7 @@ bool HypreElasticDeviceSolver::project_out_rbms_transpose(
     if (num_rbm_ <= 0) {
         return true;
     }
-    // P_M^T r = r - (M * R) * (R^T * r)
-    if (!check_cublas(cublasSetStream(cublas_handle_, stream), "RBM^T cublas stream", error) ||
-        !check_cublas(cublasDgemv(
-            cublas_handle_, CUBLAS_OP_T, n_fine_, num_rbm_,
-            d_one_, d_rbm_basis_, n_fine_, d_out, 1, d_zero_, d_rbm_coeffs_, 1), "RBM^T dot", error)) {
-        return false;
-    }
-    launch_rbm_project_kernel(n_fine_, num_rbm_, d_m_rbm_basis_, d_rbm_coeffs_, d_out, stream);
+    if (!rigid_bodies_.project(d_out, true, stream, error)) return false;
     launch_mask_pinned_rhs_kernel(n_fine_, d_ess_mask_, d_out, d_out, stream);
     return check_cuda(cudaPeekAtLastError(), "RBM^T project kernel", error);
 }
@@ -1169,6 +1150,7 @@ bool HypreElasticDeviceSolver::solve(
 
     // 1. Mask essential DOFs on RHS and initial guess; project out RBMs on x0
     launch_mask_pinned_rhs_kernel(n, d_ess_mask_, d_b, d_b_masked_, stream);
+    if (!rigid_bodies_.check_load(d_b_masked_, stream, transfer_audit, error)) return false;
     if (!has_initial_guess) {
         if (!check_cuda(cudaMemsetAsync(d_x, 0, vec_bytes, stream), "zero x0", error)) {
             return false;

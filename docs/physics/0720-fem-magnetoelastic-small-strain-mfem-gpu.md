@@ -30,7 +30,7 @@ both direct GPU Cholesky (`GpuElasticCudssSolver` with Frozen-Factor PCG) and ma
 | Solver | Device | Status | Scope and evidence summary |
 |---|---|---|---|
 | FEM | CPU | `implemented` | Executable single-node & MPI `SubMesh` + `FaceKey`, 3-constraint `ParMETIS` (`ncon = 3`) + `ParSubMesh::CreateFromDomain`, `MITC6/ANS+EAS-1`, `Tet10` $\bar{\mathbf{B}}$, Intel `oneMKL PARDISO` (In-Core, NVMe OOC, Frozen-Factor PCG + `mkl_sparse_d_mv` Inspector-Executor), distributed `MUMPS` BLR & exact Sylvester inertia, distributed `HyprePCG+BoomerAMG(SetElasticityOptions)`, `Central Difference`, `Generalized-α`, `ADE-CFS-PML`, acoustic drives, and quadrature FDT implemented in `backends/fem/cpu/mfem/mechanics/*`. |
-| FEM | GPU | `implemented` | Executable GPU-resident `GpuElasticCudssSolver` (cuDSS Cholesky + `CudssDeviceGraph` + sync-free Frozen-Factor PCG with explicit Euclidean residual), `CeedElasticOperator` (`libCEED` PA + `Hex27` LOR + `Tet10`/`Prism15` $p$-MG), dual-path `Hypre 3.1.0` GPU `BoomerAMG` (`coarse_relax_type = 18`, 6-RBM `GM-2` migration), `DeviceCsrTriple` (without $w_a$), GPU `ADE-CFS-PML`/drives/Philox FDT/Defect-Correction `RK45`, and primal-dual `PGBB`/`NCG` implemented in `backends/fem/gpu/cuda/mechanics/*` with zero hot-loop compute H2D/D2H/host sync. |
+| FEM | GPU | `implemented` | Executable GPU-resident `GpuElasticCudssSolver` (cuDSS Cholesky + `CudssDeviceGraph` + sync-free Frozen-Factor PCG with explicit Euclidean residual), `CeedElasticOperator` (`libCEED` PA + `Hex27` LOR + `Tet10`/`Prism15` $p$-MG), dual-path `Hypre 3.1.0` GPU `BoomerAMG` (`coarse_relax_type = 18`, 6-RBM `GM-2` migration), `DeviceCsrTriple` (quadrature-point gradients and magnetic interpolation), GPU `ADE-CFS-PML`/drives/Philox FDT/Defect-Correction `RK45`, and primal-dual `PGBB`/`NCG` implemented in `backends/fem/gpu/cuda/mechanics/*` with zero hot-loop compute H2D/D2H/host sync. |
 | FDM | CPU | `not-applicable` | FDM small-strain magnetoelasticity is owned by `docs/physics/0710-fdm-magnetoelastic-small-strain.md`. |
 | FDM | GPU | `not-applicable` | FDM small-strain magnetoelasticity is owned by `docs/physics/0710-fdm-magnetoelastic-small-strain.md`. |
 
@@ -80,6 +80,41 @@ $\mathbf{g}_{\text{mel},a} = \partial E_{\text{mel},h} / \partial \mathbf{m}_a$,
 $\mathbf{H}_{\text{mel},a} = -(\mu_0 M_{s,a} w_a)^{-1}\mathbf{g}_{\text{mel},a}$ (Lumped-Adjoint)
 or consistent weighted mass $\mathbf{M}_{M_s}$ (Consistent-Mass Adjoint).
 
+At every integration point of element $K$, let $m_q=\sum_a\psi_a(q)m_a$ and
+$F_q=\sum_j u_j\otimes\nabla N_j(q)$, with linear magnetic shapes and displacement
+order one or two. CPU and CUDA evaluate the constitutive energy at these interpolated
+arguments. Summing $w_q e(m_q,F_q)$ gives the scalar energy in J. The force contracts
+the magnetic stress with $-w_q\nabla N_j$ and the field scatters
+$-w_q\psi_a(q)\partial_m e$ before magnetic mass normalization. First-order Melcher
+stress enters the force, and its displacement-dependent part enters the rotational
+stiffness. The energy density at a mechanical vertex is
+$\sum_{K,q} w_q\psi_a(q)e_q / \sum_{K,q} w_q\psi_a(q)$ in J/m³. Mechanical
+elements with zero coupling contribute to the denominator. For an affine tetrahedron
+of volume $V$, unit vertex moments $(e_x,e_y,e_y,e_y)$ and $u_x=\gamma y$ yield
+$E=B_2\gamma V\langle\lambda_0(1-\lambda_0)\rangle=3 B_2\gamma V/20$.
+The native CUDA regression checks this energy, force work, the field at all four
+vertices and the projected density for both displacement orders. Both FEM lanes
+project the total symmetric stress in Pa at the same quadrature points. Its
+viscous part is $(\eta_{\rm KV}^{\rm lab}+\beta_R C^{\rm lab}) B v$ with engineering
+shear rates in $Bv$. The elastic energy uses only the stored strain.
+Mass damping and boundary impedance contribute body and boundary forces.
+
+Tabulated acoustic envelopes use the exact sample value at each listed time,
+including the final point under previous-sample interpolation. Outside the table,
+each drive obeys its declared zero, hold, or error policy at trial and accepted
+times. An explicit laser envelope supplies the complete temporal amplitude.
+
+A time-domain ADE-CFS-PML profile is a Cartesian slab of its selected mechanical
+object or, for an unqualified face, the global mechanical domain. For each
+material and face normal $n$, $c_n$ is the fastest Christoffel speed along $n$.
+For inward distance $s<w$, $d=-2c_n\log(R)(1-s/w)^3/w$ and
+$\alpha=2\pi f_0 s/w$ in s⁻¹. Each quadrature point stores its own displacement
+memory $p$ in m, with $\dot p+\alpha p=v_h(q)$ and inertia restoration
+$+\int \rho d\alpha N_a p\,dV$. CPU and CUDA integrate the same weak load for
+both displacement orders. An overlap of distinct active profiles requires a
+multi-pole inertia model and produces an explicit error. The Cartesian
+realization requires planar cardinal facets for an exterior selector.
+
 ### 2.2 Anti-locking elements (`MITC6/ANS + EAS-1`), split `Prism6` quadrature, and `Tet` incompressibility policy
 
 1. **`Prism6` thin-film anti-locking (`MITC6/ANS + EAS-1`) and split quadrature:**
@@ -109,7 +144,29 @@ or consistent weighted mass $\mathbf{M}_{M_s}$ (Consistent-Mass Adjoint).
      on general tetrahedral meshes using continuous pressure $p_h \in H^1(\Omega_{\text{mech}}, P_1^{\text{cont}}) \cap L^2_0$
      and symmetric indefinite saddle-point solves.
 
+The CUDA partial-assembly fine operator applies $c_M M+c_K K$ through libCEED.
+Its sparse contribution $c_D D$ uses the assembled damping matrix from the
+generalized-$\alpha$ right-hand side. $D$ includes the mass, Rayleigh and Kelvin–Voigt
+terms, the spatial sponge and the Lysmer–Kuhlemeyer face impedance. The same
+essential rows and columns are eliminated in both terms. The multigrid smoother
+may use its volume approximation to the diagonal.
+
 ### 2.3 Multi-component RBM nullspace ($d_{\text{null}} \le 6 N_{\text{free\_comp}}$) and FDT quadrature noise
+
+A bond between distinct three-dimensional elastic bodies requires a shared face.
+When solids share only mesh vertices or an edge, displacement continuity permits
+additional relative rotations. Quasistatic setup diagnoses this topology before
+applying a six-mode rigid-body model. A face-bonded interface retains the common
+displacement field.
+
+For a quasistatic component, the admissible geometric rigid displacements form the
+mass-orthonormal columns $R$. At each magnetization the CUDA lane diagonalizes the
+symmetric matrix $R^T K_{\rm rot}(m)R$, of order at most six, in the solver's
+constraint frame. Negative curvature precludes a stable free equilibrium. Zero
+eigenvectors must also satisfy the unpinned stiffness equations on unconstrained
+rows. The surviving combinations define the load test, displacement gauge and
+independent direct-solver pins. Positive-curvature rotations remain physical
+unknowns. The mechanical inertia retains all admissible rigid motions in dynamics.
 
 - **Multi-component RBM:** Connected components $\Omega_{\text{mech}} = \bigsqcup_{s=1}^{N_{\text{comp}}} \Omega_{\text{mech}}^{(s)}$
   are detected via BFS on shared vertices. Each unconstrained component $s$ yields an
@@ -173,7 +230,11 @@ $K$ and $D$. A time-dependent $K_{\mathrm{rot}}(m)$ exchanges energy with the ma
 subsystem. Adaptive RK applies the limit to each trial and restores the accepted state and
 random-number counter before a retry. The fixed-step energy identity assumes constant $\Delta t$.
 
-The thermal-force covariance uses the consistent damping operator.
+The thermal impulse samples the consistent damping operator of the thermalized material.
+For B-bar elements CPU and GPU use the same projected divergence. For MITC6/EAS-1 the
+Kelvin–Voigt noise uses $B_{\rm eff}=B_u-B_\alpha K_{\alpha u}/K_{\alpha\alpha}$ at the
+quadrature points. This preserves $\mathrm{Cov}(\Delta p)=2k_BT D_{\mathrm{bath}}\Delta t$
+after static condensation of the internal degree of freedom.
 
 Within adaptive `RK45` (DP54) trials, the filtered kinematic predictor
 $\widehat{\mathbf{U}}(t^n+\tau) = \mathbf{U}^n + \tau\mathbf{V}^n + \frac{1}{2}\phi_{\text{stiff}}(\Delta t / \Delta t_{\text{CFL}})\tau^2\mathbf{A}^n$
@@ -410,6 +471,7 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
 | `backends/fem/core/fem_elastic_material_bond.cpp` | `compute_bond_m_sigma` | Lab-frame Bond $M_\sigma(\mathbf{R})$ congruence rotation, traceless v2 magnetoelastic stress/energy, and Melcher $\mathcal{O}(\omega^2)$ rotational stress & stiffness $\mathbf{K}_{\text{rot}}(\mathbf{m})$. | `implemented` |
 | `backends/fem/core/fem_mechanical_solver_policy.cpp` | `resolve_fem_mechanical_cpu_solver_policy` | FEM CPU linear solver selection policy (`oneMKL PARDISO` In-Core/OOC, distributed `MUMPS` BLR, `HyprePCG + HypreBoomerAMG`, explicit lumped mass, dense direct fallback) with fail-closed `TangentPlaneImex` & GPU-on-CPU guards. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `compute_prism6_mitc6_eas1_element_stiffness` | `MITC6/ANS + EAS-1` anti-locking `Prism6` stiffness (rank 12, torsion 1/36), `Tet10`/`Hex8` $\bar{\mathbf{B}}$ ($P_2/P_0$), split `12`-pt magnetoelastic RHS quadrature, and exact discrete variational adjoint $\mathbf{H}_{\text{mel}}$. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp` | `resolve_ade_cfs_pml` | Per-material Cartesian stretch and local inertia-memory quadrature for both FEM lanes. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp` | `sample_thermal_force` | Displacement-form `ADE-CFS-PML`, `SpongeAbl`, `LysmerKuhlemeyer`, IDT/Thomsen/Harmonic/Tabulated acoustic drives, and quadrature-sampled FDT Langevin noise matching $2k_B T \mathbf{D}_h \Delta t$. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/quasistatic_mechanics.cpp` | `solve_equilibrium` | Baseline CPU `HyprePCG + HypreBoomerAMG` (`SetElasticityOptions`) quasistatic elasticity solver with Fredholm check, RBM orthogonal projection, and primal-dual energy increment $\Delta\mathcal{E}_{\text{mech}}^*$ for `PGBB`/`NCG`. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/generalized_alpha_stepper.cpp` | `advance_step` | Explicit `Central Difference` with full damping, a diagonal-centered correction and operator-based time-step bounds and mass-scaled Chung–Hulbert `Generalized-α` with stiffness filter $\phi_{\text{stiff}}$ and cubic Hermite Defect Correction. | `implemented` |
@@ -422,7 +484,7 @@ Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `
 | `backends/fem/gpu/cuda/mechanics/cudss_elastic_solver.cpp` | `run_frozen_pcg_device` | GPU `cuDSS` SPD Cholesky solver (`GpuElasticCudssSolver`) with VRAM preflight, `CudssElasticDeviceGraph` capture, and sync-free `CUBLAS_POINTER_MODE_DEVICE` Frozen-Factor PCG with explicit Euclidean residual check. | `implemented` |
 | `backends/fem/gpu/cuda/mechanics/ceed_elastic_operator.cu` | `build_coarse_sparse_matrix` | `libCEED` partial-assembly elastic operator (`CeedElasticOperator`) with `Hex27` `LORDiscretization` and `Tet10`/`Prism15` $P_2 \to P_1$ $p$-MG coarse operator. | `implemented` |
 | `backends/fem/gpu/cuda/mechanics/hypre_elastic_device_solver.cpp` | `setup_amg_path2_host_gm2_and_migrate` | Dual-path `Hypre 3.1.0` GPU `BoomerAMG` (`HypreElasticDeviceSolver`: Path I GPU-native elastodynamics PMIS `NumFunctions=3`; Path II `GM-2` $6 N_{\text{free\_comp}}$-RBM migration) with mandatory `coarse_relax_type = 18` and zero hot-loop host transfers. | `implemented` |
-| `backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu` | `launch_device_csr_triple_f_mel_kernel` | `DeviceCsrTriple` variational force/adjoint kernels (strictly without $w_a$ in $\mathbf{f}_{\text{mel}}$), GPU `ADE-CFS-PML`, drives, Philox `cuRAND` FDT noise, `Central Difference`, `Generalized-α`, and nodal field reconstruction. | `implemented` |
+| `backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu` | `launch_device_csr_triple_f_mel_kernel` | `DeviceCsrTriple` quadrature-point force, adjoint and projected energy kernels, GPU `ADE-CFS-PML`, drives, Philox `cuRAND` FDT noise, `Central Difference`, `Generalized-α`, and nodal field reconstruction. | `implemented` |
 | `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-fem-submesh-solver-plan` | Planned v2 MPI HPC (`oneMKL PARDISO`, 3-weight `ParMETIS`) contract. | `planned_contract` |
 | `docs/specs/mechanical-bc-policy-v0.md` | `DOC-ANCHOR:mel-bc-free-surface-and-interface` | Planned v2 MPI natural free-surface and $\Gamma_{\text{FM/NM}}$ variational BC contract. | `planned_contract` |
 | `docs/specs/output-naming-policy-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-output-canonical-fields-and-scalars` | Planned v2 MPI mechanical observable export contract. | `planned_contract` |

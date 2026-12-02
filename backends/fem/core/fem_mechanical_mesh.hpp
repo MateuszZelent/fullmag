@@ -173,6 +173,10 @@ struct MechanicalSubMeshSpace {
     /// shared-face topological connectivity (Audit #2 §2 fail-closed guard).
     bool check_nonconforming_touching_interfaces(std::string &error) const;
 
+    /// Point/edge contact between otherwise independent solids needs an explicit joint model in statics.
+    int quasistatic_contact_parent_vertex = -1;
+    bool validate_quasistatic_topology(std::string &error) const;
+
     /// Resolve mechanical boundary conditions from frozen C ABI v1 descriptors onto SubMesh DOFs/faces.
 #if FULLMAG_HAS_MFEM_STACK
     bool resolve_boundary_conditions(

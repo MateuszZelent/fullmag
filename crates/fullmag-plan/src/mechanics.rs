@@ -1042,6 +1042,32 @@ mod magnetostriction_reference_tests {
     use super::*;
 
     #[test]
+    fn fem_pml_admission_preserves_owner_and_rejects_overlapping_planes() {
+        let face = |side: usize, vertex: i64| {
+            let mut mask = [false; 6];
+            mask[side] = true;
+            ExposedBoundaryFace { comp_idx: 0, mat_idx: 0, normal: CARDINAL_NORMALS[side],
+                area: 1.0, centroid: [if side == 1 { 1.0 } else { 0.0 }, 0.0, 0.0],
+                object_face_mask: mask, global_face_mask: mask, vertex_keys: vec![[vertex,0,0]] }
+        };
+        let facets = [face(0, 0), face(1, 1), face(2, 0)];
+        let owners = [BTreeSet::from(["alias".to_owned(), "canonical".to_owned()])];
+        let bc = |name: &str, width_m| MechanicalBoundaryConditionIR::AdeCfsPml {
+            faces: vec![format!("alias:{name}")], width_m, target_reflection: 0.1, f0_hz: 5.0,
+        };
+        let admitted = |bcs: &[MechanicalBoundaryConditionIR], selections: &[Vec<usize>]| {
+            resolve_fem_bc_surfaces(bcs, selections, &facets, &owners, &["canonical"])
+        };
+        let bcs = admitted(&[bc("x-", 0.2), bc("x+", 0.4)], &[vec![0], vec![1]]).unwrap();
+        assert!(matches!(&bcs[0], MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. }
+            if faces == &["canonical:x-".to_owned()]));
+        for (face_name, width, index) in [("x+", 0.9, 1), ("y-", 0.1, 2)] {
+            let error = admitted(&[bc("x-", 0.2), bc(face_name, width)], &[vec![0], vec![index]]).unwrap_err();
+            assert!(error.reasons[0].contains("fem_ade_cfs_pml_overlapping_stretches"));
+        }
+    }
+
+    #[test]
     fn isotropic_law_uses_one_voigt_modulus_for_the_cubic_reference_shift() {
         let c = stiffness_tensor_to_voigt_cryst(&StiffnessTensorIR::Cubic {
             c11_pa: 200e9,
@@ -1357,7 +1383,7 @@ fn compute_fdm_interface_thetas(
 
 /// Checks whether two right-handed orthonormal triads represent the exact same cubic
 /// anisotropy crystal frame modulo the 24 proper cubic signed-permutation symmetries.
-fn triads_equivalent_under_cubic_symmetry(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
+pub(super) fn triads_equivalent_under_cubic_symmetry(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
     let mut col_used = [false; 3];
     for i in 0..3 {
         let mut matched_col = None;
@@ -1381,6 +1407,14 @@ fn triads_equivalent_under_cubic_symmetry(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) ->
         col_used[col] = true;
     }
     true
+}
+
+pub(super) fn cubic_axis_triad(axes: [[f64; 3]; 2]) -> [[f64; 3]; 3] {
+    let a = normalize3(axes[0]);
+    let b = axes[1];
+    let proj = dot3(a, b);
+    let b = normalize3([b[0] - proj * a[0], b[1] - proj * a[1], b[2] - proj * a[2]]);
+    [a, b, normalize3(cross3(a, b))]
 }
 
 fn crystal_axes_from_rotation(r: &Mat3) -> [[f64; 3]; 3] {
@@ -2079,6 +2113,81 @@ struct ExposedBoundaryFace {
     global_face_mask: [bool; 6],
     /// Quantized vertex keys for shared-node Dirichlet conflict detection.
     vertex_keys: Vec<[i64; 3]>,
+}
+
+/// Admit the uniaxial CFS time-domain realization at concrete FEM boundary facets.
+fn resolve_fem_bc_surfaces(
+    boundary_conditions: &[MechanicalBoundaryConditionIR],
+    matched: &[Vec<usize>],
+    facets: &[ExposedBoundaryFace],
+    aliases: &[BTreeSet<String>],
+    material_ids: &[&str],
+) -> Result<Vec<MechanicalBoundaryConditionIR>, PlanError> {
+    let fail = |reason: &str| PlanError { reasons: vec![reason.to_owned()] };
+    let canonicalize = |raw: &mut String| -> Result<Option<usize>, PlanError> {
+        let Some((owner, selector)) = raw.split_once(':') else { return Ok(None) };
+        let mut owners = aliases.iter().enumerate().filter(|(_, names)| names.contains(owner.trim()));
+        let index = owners.next().map(|(i, _)| i)
+            .filter(|_| owners.next().is_none())
+            .ok_or_else(|| fail(&format!("unassigned_mechanical_bc_owner: '{owner}' has no unique material")))?;
+        *raw = format!("{}:{}", material_ids[index], selector.trim());
+        Ok(Some(index))
+    };
+    let mut bcs = boundary_conditions.to_vec();
+    let mut vertex_profiles = BTreeMap::new();
+    let mut planes: BTreeMap<(usize, usize), (f64, f64)> = BTreeMap::new();
+    for (bc_index, bc) in bcs.iter_mut().enumerate() {
+        let (faces, width, reflection, frequency) = match bc {
+            MechanicalBoundaryConditionIR::AdeCfsPml { faces, width_m, target_reflection, f0_hz } =>
+                (faces, *width_m, *target_reflection, *f0_hz),
+            MechanicalBoundaryConditionIR::TractionFree { surface }
+            | MechanicalBoundaryConditionIR::Clamped { surface }
+            | MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, .. }
+            | MechanicalBoundaryConditionIR::PrescribedTraction { surface, .. }
+            | MechanicalBoundaryConditionIR::RollerSymmetry { surface }
+            | MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
+                canonicalize(surface)?;
+                continue;
+            }
+            MechanicalBoundaryConditionIR::Periodic { .. } => continue,
+        };
+        for raw in faces {
+            let owner = canonicalize(raw)?;
+            let (_, selector) = parse_mechanical_surface_spec(raw).map_err(|why| fail(&why))?;
+            let mut found = [false; 6];
+            for &idx in &matched[bc_index] {
+                let facet = &facets[idx];
+                if owner.is_some_and(|index| index != facet.mat_idx) { continue; }
+                let mask = if owner.is_some() { facet.object_face_mask } else { facet.global_face_mask };
+                if selector.all_exterior && !mask.iter().any(|&v| v) {
+                    return Err(fail("fem_ade_cfs_pml_requires_cartesian_face: exterior includes a non-Cartesian facet"));
+                }
+                for side in 0..6 {
+                    if !(mask[side] && selector.faces[side]) { continue; }
+                    found[side] = true;
+                    for vertex in &facet.vertex_keys {
+                        let profile = (side, width, reflection, frequency);
+                        if vertex_profiles.insert((facet.mat_idx, *vertex), profile)
+                            .is_some_and(|other| other != profile) {
+                            return Err(fail("fem_ade_cfs_pml_overlapping_stretches: different profiles share a material boundary vertex"));
+                        }
+                    }
+                    let coordinate = facet.centroid[side / 2];
+                    if let Some(&(other, other_width)) = planes.get(&(facet.mat_idx, side ^ 1)) {
+                        let distance = (coordinate - other).abs();
+                        if width + other_width > distance * (1.0 + 16.0 * f64::EPSILON) {
+                            return Err(fail("fem_ade_cfs_pml_overlapping_stretches: opposite layer widths overlap"));
+                        }
+                    }
+                    planes.insert((facet.mat_idx, side), (coordinate, width));
+                }
+            }
+            if !selector.all_exterior && (0..6).any(|s| selector.faces[s] && !found[s]) {
+                return Err(fail("fem_ade_cfs_pml_invalid_layer: selected Cartesian face has no exposed facets"));
+            }
+        }
+    }
+    Ok(bcs)
 }
 
 struct FemMechanicalBoundaryFacet {
@@ -5375,6 +5484,12 @@ pub(crate) fn lower_fem_v2_mechanics(
         fem_periodic.periodic_axis_vecs,
     )?;
 
+    let material_ids: Vec<&str> = materials.iter().map(|m| m.object_id.as_str()).collect();
+    let boundary_conditions = resolve_fem_bc_surfaces(
+        &problem.mechanical_bcs, &resolved_bcs.matched_faces_by_bc, &exposed_faces, &mat_aliases,
+        &material_ids,
+    )?;
+
     // Collect shared-vertex contact hinges between distinct face-bonded components.
     // Single-point contact -> 3 translation constraints (12 - 3 = 9 RBMs);
     // Single-edge contact -> 5 constraints (12 - 5 = 7 RBMs).
@@ -5628,7 +5743,7 @@ pub(crate) fn lower_fem_v2_mechanics(
             elastic_material: primary_material,
             magnetostriction_law: primary_law,
             mech_object_ids,
-            boundary_conditions: problem.mechanical_bcs.clone(),
+            boundary_conditions,
             loads: problem.mechanical_loads.clone(),
             same_mesh_only: true,
             max_picard_iterations,

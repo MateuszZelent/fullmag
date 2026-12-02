@@ -13,7 +13,7 @@
       "solver": "FEM",
       "device": "GPU",
       "status": "implemented",
-      "reason": "Executable GPU-resident GpuElasticCudssSolver (cuDSS Cholesky + CudssDeviceGraph + sync-free Frozen-Factor PCG with explicit Euclidean residual), CeedElasticOperator (libCEED PA + Hex27 LOR + Tet10/Prism15 p-MG), dual-path Hypre 3.1.0 GPU BoomerAMG (coarse_relax_type = 18, 6-RBM GM-2 migration), DeviceCsrTriple (without w_a), GPU ADE-CFS-PML/drives/Philox FDT/Defect-Correction RK45, and primal-dual PGBB/NCG implemented in backends/fem/gpu/cuda/mechanics/* with zero hot-loop compute H2D/D2H/host sync."
+      "reason": "Executable GPU-resident GpuElasticCudssSolver (cuDSS Cholesky + CudssDeviceGraph + sync-free Frozen-Factor PCG with explicit Euclidean residual), CeedElasticOperator (libCEED PA + Hex27 LOR + Tet10/Prism15 p-MG), dual-path Hypre 3.1.0 GPU BoomerAMG (coarse_relax_type = 18, 6-RBM GM-2 migration), DeviceCsrTriple (MFEM quadrature-point gradients and magnetic interpolation), GPU ADE-CFS-PML/drives/Philox FDT/Defect-Correction RK45, and primal-dual PGBB/NCG implemented in backends/fem/gpu/cuda/mechanics/* with zero hot-loop compute H2D/D2H/host sync."
     },
     {
       "solver": "FDM",
@@ -40,6 +40,7 @@
         "source-fem-cpu-policy",
         "source-fem-cpu-operators",
         "source-fem-cpu-absorbers-fdt",
+        "source-fem-ade-layer-quadrature",
         "source-fem-cpu-quasistatic",
         "source-fem-cpu-genalpha",
         "source-fem-cpu-runtime",
@@ -108,6 +109,12 @@
       "path": "backends/fem/cpu/mfem/mechanics/elastic_operators.cpp",
       "symbol": "compute_prism6_mitc6_eas1_element_stiffness",
       "responsibility": "MITC6/ANS + EAS-1 anti-locking Prism6 stiffness (rank 12, torsion 1/36), Tet10/Hex8 B-bar (P2/P0), split 12-pt magnetoelastic RHS quadrature, and exact discrete variational adjoint H_mel."
+    },
+    {
+      "id": "source-fem-ade-layer-quadrature",
+      "path": "backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp",
+      "symbol": "resolve_ade_cfs_pml",
+      "responsibility": "Per-material Cartesian stretch and local inertia-memory quadrature for both FEM lanes."
     },
     {
       "id": "source-fem-cpu-absorbers-fdt",
@@ -185,7 +192,7 @@
       "id": "source-fem-gpu-kernels",
       "path": "backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu",
       "symbol": "launch_device_csr_triple_f_mel_kernel",
-      "responsibility": "DeviceCsrTriple variational force/adjoint kernels (strictly without w_a in f_mel), GPU ADE-CFS-PML, drives, Philox cuRAND FDT noise, Central Difference, Generalized-alpha, and nodal field reconstruction."
+      "responsibility": "Quadrature-point magnetoelastic energy, variational force and adjoint, and vertex-projected energy density, GPU ADE-CFS-PML, drives, Philox cuRAND FDT noise, Central Difference, Generalized-alpha, and nodal field reconstruction."
     },
     {
       "id": "source-ir-fem-plan",

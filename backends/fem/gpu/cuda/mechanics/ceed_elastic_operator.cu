@@ -964,7 +964,7 @@ bool CeedElasticOperator::update_coefficients(
     double cD,
     double cK,
     cudaStream_t stream,
-    std::string &error)
+    std::string &error, bool assembled_damping)
 {
     // Order stream 0 (libCEED's CUDA execution stream) after caller non-blocking stream via GPU event (zero host sync!)
     if (stream != nullptr && ev_in_ != nullptr) {
@@ -982,7 +982,7 @@ bool CeedElasticOperator::update_coefficients(
         update_ceed_qdata_kernel<<<blocks, kCeedBlockSize, 0, nullptr>>>(
             g.num_elem, g.nqpts,
             g.d_base_geom, g.d_base_C21, g.d_base_E21, g.d_base_rho, g.d_base_etam,
-            cM, cD, cK, g.d_qdata);
+            cM, assembled_damping ? 0.0 : cD, cK, g.d_qdata);
     }
     if (!check_cuda(cudaPeekAtLastError(), "update_ceed_qdata_kernel", error)) {
         return false;

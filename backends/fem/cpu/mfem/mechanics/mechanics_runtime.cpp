@@ -2774,27 +2774,7 @@ bool configure_cpu_mechanics_from_abi(
 
     // Configure displacement-form ADE-CFS-PML if any PML BC is present.
     AdeCfsPmlConfig pml_cfg{};
-    double max_c_l = 0.0;
-    for (const auto &m : rt->materials) {
-        max_c_l = std::max(max_c_l, m.c_l_m_s);
-    }
-    for (const auto &bc : bc_vec) {
-        if (bc.bc_kind == kFemMechBcAdeCfsPml) {
-            pml_cfg.enabled = true;
-            pml_cfg.face_mask |= (bc.facet_marker & 0x7fu);
-            const double w = (bc.pml_width_m > 0.0) ? bc.pml_width_m : 10e-9;
-            pml_cfg.thickness_m = std::max(pml_cfg.thickness_m, w);
-            const double r0 = (bc.pml_target_reflection > 0.0 && bc.pml_target_reflection < 1.0)
-                ? bc.pml_target_reflection
-                : 1e-6;
-            const double d_max = 4.0 * std::max(max_c_l, 1000.0) * (-std::log(r0)) / (2.0 * w);
-            pml_cfg.d_max_per_s = std::max(pml_cfg.d_max_per_s, d_max);
-            pml_cfg.kappa_max = 1.0;
-            pml_cfg.alpha_cfs_max_per_s = std::max(
-                pml_cfg.alpha_cfs_max_per_s,
-                (bc.pml_f0_hz > 0.0) ? (2.0 * kPi * bc.pml_f0_hz) : (0.05 * d_max));
-        }
-    }
+    if (!resolve_ade_cfs_pml(rt->mesh_space, rt->materials, bc_vec, pml_cfg, error)) return false;
     if (!rt->pml_state.initialize(rt->mesh_space, rt->operators, pml_cfg, error)) {
         return false;
     }

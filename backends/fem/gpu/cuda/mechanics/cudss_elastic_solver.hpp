@@ -27,6 +27,7 @@
 #include <cuda_runtime.h>
 #include <cusparse.h>
 #include <cudss.h>
+#include "gpu/cuda/mechanics/rigid_body_projector.hpp"
 #endif
 
 namespace fullmag::fem {
@@ -288,12 +289,15 @@ private:
     // Essential + 3-2-1 pinned DOF mask on device (1 = pinned/essential, 0 = free)
     uint8_t *d_pinned_mask_ = nullptr;
     int num_rbm_ = 0;
-    double *d_rbm_basis_ = nullptr;   // n_dofs * num_rbm (column-major)
-    double *d_m_rbm_basis_ = nullptr; // n_dofs * num_rbm (column-major)
-    double *d_rbm_coeffs_ = nullptr;  // num_rbm scratch
+    uint8_t *d_essential_mask_ = nullptr;
+    RigidBodyProjector rigid_bodies_;
+    bool certify_solution(const double *b, const double *x, double cM, double cD, double cK,
+                          bool use_krot, cudaStream_t stream, TransferAudit *audit,
+                          GpuElasticCudssSolveResult &result, std::string &error);
 
     // Reference factorization parameters
     double dt_ref_ = 0.0;
+    bool reference_has_krot_ = false;
     double cM_ref_ = 0.0;
     double cD_ref_ = 0.0;
     double cK_ref_ = 0.0;
@@ -377,6 +381,10 @@ void launch_assemble_effective_csr_kernel(
     bool use_krot,
     double *d_Ktilde,
     cudaStream_t stream);
+
+void launch_physical_residual(const UnionFullCsrDevice &matrix, const uint8_t *essential,
+    const double *b, const double *x, double cM, double cD, double cK, bool use_krot,
+    double *rhs_free, double *residual, cudaStream_t stream);
 
 void launch_apply_pinned_dirichlet_csr_kernel(
     int n_dofs,

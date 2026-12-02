@@ -613,9 +613,8 @@ void GpuElasticCudssSolver::release() noexcept
         }
     };
     free_ptr(d_pinned_mask_);
-    free_ptr(d_rbm_basis_);
-    free_ptr(d_m_rbm_basis_);
-    free_ptr(d_rbm_coeffs_);
+    free_ptr(d_essential_mask_);
+    rigid_bodies_.release();
     free_ptr(d_graph_b_);
     free_ptr(d_graph_x_);
     free_ptr(d_b_masked_);
@@ -638,6 +637,7 @@ void GpuElasticCudssSolver::release() noexcept
 
     lower_.release();
     full_.release();
+    reference_has_krot_ = false;
     num_rbm_ = 0;
     initialized_ = false;
 }
@@ -750,6 +750,10 @@ bool GpuElasticCudssSolver::initialize(
     if (essential_mask.size() == static_cast<size_t>(n)) {
         pinned_mask = essential_mask;
     }
+    if (!upload_vec(pinned_mask, &d_essential_mask_, "physical essential DOF mask")) {
+        release();
+        return false;
+    }
     if (allow_rbm_pinning) {
         for (int d : pin_dofs) {
             if (d >= 0 && d < n) {
@@ -762,20 +766,9 @@ bool GpuElasticCudssSolver::initialize(
         return false;
     }
     num_rbm_ = allow_rbm_pinning ? num_rbm : 0;
-    if (num_rbm_ > 0) {
-        const size_t expected = static_cast<size_t>(n) * static_cast<size_t>(num_rbm_);
-        if (rbm_basis_col_major.size() != expected || m_rbm_basis_col_major.size() != expected) {
-            error = "GpuElasticCudssSolver::initialize RBM basis size mismatch";
-            release();
-            return false;
-        }
-        if (!upload_vec(rbm_basis_col_major, &d_rbm_basis_, "RBM basis") ||
-            !upload_vec(m_rbm_basis_col_major, &d_m_rbm_basis_, "M*RBM basis") ||
-            !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_rbm_coeffs_),
-                                   static_cast<size_t>(num_rbm_) * sizeof(double)), "RBM coeffs", error)) {
-            release();
-            return false;
-        }
+    if (!rigid_bodies_.initialize(full_csr, rbm_basis_col_major, m_rbm_basis_col_major, num_rbm_, error)) {
+        release();
+        return false;
     }
 
     // 4. Pre-allocate ALL PCG & cuDSS work vectors BEFORE hot loop (ZERO hot-loop malloc!)
@@ -848,7 +841,9 @@ bool GpuElasticCudssSolver::initialize(
     }
 
     // 6. Assemble initial K_tilde at (cM_ref, cD_ref, cK_ref) with pinned/Dirichlet identity rows
-    if (!assemble_effective_matrix(cM_ref, cD_ref, cK_ref, has_krot_lower && has_krot_full, stream, error) ||
+    if (!rigid_bodies_.refresh_rotational_kernel(full_.d_offsets, full_.d_columns, full_.d_Krot_val,
+            d_essential_mask_, d_pinned_mask_, stream, nullptr, error) ||
+        !assemble_effective_matrix(cM_ref, cD_ref, cK_ref, has_krot_lower && has_krot_full, stream, error) ||
         !check_cuda(cudaStreamSynchronize(stream), "sync initial K_tilde", error)) {
         release();
         return false;
@@ -1123,24 +1118,33 @@ bool GpuElasticCudssSolver::apply_k_tilde(
 }
 
 bool GpuElasticCudssSolver::project_out_rbms(
-    double *d_x,
-    cudaStream_t stream,
-    std::string &error) const
+    double *d_x, cudaStream_t stream, std::string &error) const
 {
-    if (num_rbm_ <= 0) {
-        return true;
-    }
-    const int n = lower_.n_dofs;
-    // d_rbm_coeffs_ = (M * R)^T * d_x   [num_rbm]
-    if (!check_cublas(cublasSetStream(cublas_handle_, stream), "RBM cublas stream", error) ||
-        !check_cublas(cublasDgemv(
-            cublas_handle_, CUBLAS_OP_T, n, num_rbm_,
-            d_one_, d_m_rbm_basis_, n, d_x, 1, d_zero_, d_rbm_coeffs_, 1), "RBM dot", error)) {
-        return false;
-    }
-    // d_x <- d_x - R * d_rbm_coeffs_
-    launch_rbm_project_kernel(n, num_rbm_, d_rbm_basis_, d_rbm_coeffs_, d_x, stream);
-    return check_cuda(cudaPeekAtLastError(), "RBM project kernel", error);
+    return rigid_bodies_.project(d_x, false, stream, error);
+}
+
+bool GpuElasticCudssSolver::certify_solution(const double *b, const double *x,
+    double cM, double cD, double cK, bool use_krot, cudaStream_t stream, TransferAudit *audit,
+    GpuElasticCudssSolveResult &result, std::string &error)
+{
+    // b includes the Dirichlet lift. Factorization pins are physically free equations.
+    launch_physical_residual(full_, d_essential_mask_, b, x, cM, cD, cK, use_krot, d_b_masked_, d_r_true_, stream);
+    const int n = full_.n_dofs;
+    double norms[2];
+    if (!check_cuda(cudaPeekAtLastError(), "physical equilibrium residual", error) ||
+        !check_cublas(cublasSetStream(cublas_handle_, stream), "certificate stream", error) ||
+        !check_cublas(cublasDnrm2(cublas_handle_, n, d_r_true_, 1, d_scalars_), "residual norm", error) ||
+        !check_cublas(cublasDnrm2(cublas_handle_, n, d_b_masked_, 1, d_scalars_ + 1), "load norm", error) ||
+        !check_cuda(cudaMemcpyAsync(norms, d_scalars_, sizeof(norms), cudaMemcpyDeviceToHost, stream), "certificate readback", error) ||
+        !check_cuda(cudaStreamSynchronize(stream), "certificate sync", error)) return false;
+    if (audit) record_device_control_scalar_to_host(*audit, sizeof(norms));
+    result.true_abs_residual = norms[0];
+    result.true_rel_residual = norms[1] > 0.0 ? norms[0] / norms[1] : norms[0];
+    result.converged = std::isfinite(norms[0]) && std::isfinite(norms[1]) &&
+                       std::isfinite(result.true_rel_residual) && norms[0] <= config_.rel_tol * norms[1] + config_.abs_tol;
+    if (std::isfinite(result.true_rel_residual))
+        max_rel_residual_observed_ = std::max(max_rel_residual_observed_, result.true_rel_residual);
+    return true;
 }
 
 bool GpuElasticCudssSolver::apply_preconditioner_on_stream(
@@ -1365,25 +1369,19 @@ bool GpuElasticCudssSolver::solve(
         return false;
     }
 
-    // Check whether coefficients match the factorized reference matrix (pure direct solve!)
-    const bool coeffs_match =
-        !force_pcg &&
-        !use_krot &&
-        std::abs(cM - cM_ref_) <= 1.0e-12 * std::max(std::abs(cM_ref_), 1.0) &&
-        std::abs(cD - cD_ref_) <= 1.0e-12 * std::max(std::abs(cD_ref_), 1.0) &&
-        std::abs(cK - cK_ref_) <= 1.0e-12 * std::max(std::abs(cK_ref_), 1.0);
-
-    if (coeffs_match) {
-        if (!run_direct_solve_device(d_b, d_x, stream, error)) {
-            return false;
-        }
-        out_result.converged = true;
-        out_result.used_frozen_pcg = false;
-        out_result.triggered_refactor = false;
-        out_result.pcg_iters = 0u;
-        out_result.true_rel_residual = 0.0;
-        out_result.true_abs_residual = 0.0;
-        return true;
+    if (num_rbm_ > 0) {
+        if (!rigid_bodies_.refresh_rotational_kernel(full_.d_offsets, full_.d_columns,
+                use_krot ? full_.d_Krot_val : nullptr, d_essential_mask_, d_pinned_mask_,
+                stream, transfer_audit, error)) return false;
+        launch_mask_pinned_rhs_kernel(full_.n_dofs, d_essential_mask_, d_b, d_b_masked_, stream);
+        if (!rigid_bodies_.check_load(d_b_masked_, stream, transfer_audit, error)) return false;
+    }
+    // cK can be of order dt^2. An absolute tolerance here aliases distinct time steps.
+    if (!force_pcg && !use_krot && !reference_has_krot_ &&
+        cM == cM_ref_ && cD == cD_ref_ && cK == cK_ref_) {
+        if (!run_direct_solve_device(d_b, d_x, stream, error) ||
+            !certify_solution(d_b, d_x, cM, cD, cK, use_krot, stream, transfer_audit, out_result, error)) return false;
+        if (out_result.converged) return true;
     }
 
     // Assemble updated K_tilde on GPU (zero H2D!)
@@ -1404,60 +1402,16 @@ bool GpuElasticCudssSolver::solve(
         return false;
     }
 
+    if (out_result.converged && !certify_solution(
+            d_b, d_x, cM, cD, cK, use_krot, stream, transfer_audit, out_result, error)) return false;
+
     if (!out_result.converged) {
-        // Automatic refactorization upon budget exhaustion (04 §2.3)!
-        if (!refactorize(dt_s > 0.0 ? dt_s : dt_ref_, cM, cD, cK, stream, error, transfer_audit)) {
-            return false;
-        }
-        // Solve pinned system first, measure exact Euclidean residual in pinned space, THEN project RBMs!
-        launch_mask_pinned_rhs_kernel(lower_.n_dofs, d_pinned_mask_, d_b, d_b_masked_, stream);
-        if (!check_cuda(cudaPeekAtLastError(), "post-refactor mask RHS", error) ||
-            !apply_preconditioner_on_stream(d_b_masked_, d_x, stream, error)) {
-            return false;
-        }
-        // After the first post-refactor solve warms/verifies all workspace_pool_ slots,
-        // lock strictly into ReusedSolve so subsequent hot-loop solves perform zero allocations!
-        if (workspace_phase_ == WorkspacePhase::WarmSolve) {
-            workspace_phase_ = WorkspacePhase::ReusedSolve;
-        }
-        double *d_bnorm2 = d_scalars_ + 0;
-        double *d_true_rnorm2 = d_scalars_ + 5;
-        if (!apply_k_tilde(d_x, d_Ax_, stream, error)) {
-            return false;
-        }
-        launch_pcg_subtract_residual_kernel(lower_.n_dofs, d_b_masked_, d_Ax_, d_r_true_, stream);
-        if (!check_cublas(cublasDdot(cublas_handle_, lower_.n_dofs, d_b_masked_, 1, d_b_masked_, 1, d_bnorm2),
-                          "post-refactor bnorm2", error) ||
-            !check_cublas(cublasDdot(cublas_handle_, lower_.n_dofs, d_r_true_, 1, d_r_true_, 1, d_true_rnorm2),
-                          "post-refactor rnorm2", error)) {
-            return false;
-        }
-        if (!project_out_rbms(d_x, stream, error)) {
-            return false;
-        }
-        h_pcg_control_pinned_->final_rnorm2 = 0.0;
-        h_pcg_control_pinned_->bnorm2 = 0.0;
-        if (!check_cuda(cudaMemcpyAsync(&h_pcg_control_pinned_->final_rnorm2, d_true_rnorm2, sizeof(double),
-                                        cudaMemcpyDeviceToHost, stream), "post-refactor r", error) ||
-            !check_cuda(cudaMemcpyAsync(&h_pcg_control_pinned_->bnorm2, d_bnorm2, sizeof(double),
-                                        cudaMemcpyDeviceToHost, stream), "post-refactor b", error) ||
-            !check_cuda(cudaStreamSynchronize(stream), "post-refactor sync", error)) {
-            return false;
-        }
-        if (transfer_audit != nullptr) {
-            record_device_control_scalar_to_host(*transfer_audit, 2u * sizeof(double));
-        }
-        const double abs_r = std::sqrt(std::max(h_pcg_control_pinned_->final_rnorm2, 0.0));
-        const double bn = std::sqrt(std::max(h_pcg_control_pinned_->bnorm2, 0.0));
-        const double rel_r = (bn > 0.0) ? (abs_r / bn) : abs_r;
-        out_result.converged = std::isfinite(rel_r) &&
-                               (abs_r <= config_.rel_tol * bn + config_.abs_tol || rel_r <= 1.0e-10);
+        if (!refactorize(dt_s > 0.0 ? dt_s : dt_ref_, cM, cD, cK, stream, error, transfer_audit)) return false;
+        reference_has_krot_ = use_krot;
+        if (!run_direct_solve_device(d_b, d_x, stream, error) ||
+            !certify_solution(d_b, d_x, cM, cD, cK, use_krot, stream, transfer_audit, out_result, error)) return false;
+        if (workspace_phase_ == WorkspacePhase::WarmSolve) workspace_phase_ = WorkspacePhase::ReusedSolve;
         out_result.triggered_refactor = true;
-        out_result.true_abs_residual = abs_r;
-        out_result.true_rel_residual = rel_r;
-        if (std::isfinite(rel_r) && rel_r > max_rel_residual_observed_) {
-            max_rel_residual_observed_ = rel_r;
-        }
     }
 
     if (!out_result.converged && error.empty()) {

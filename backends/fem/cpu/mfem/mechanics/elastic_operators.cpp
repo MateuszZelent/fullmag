@@ -549,6 +549,30 @@ bool FemElasticOperators::has_spatial_anisotropy_fields() const noexcept {
             spatial_mag_.ea_z_node != nullptr && spatial_mag_.ea_node_len > 0u);
 }
 
+bool FemElasticOperators::rotation_active(const ElasticRegionMaterial &mat) const noexcept {
+    return mat.include_lattice_rotation && (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0 ||
+        mat.kc1_j_m3 != 0.0 || has_spatial_anisotropy_fields());
+}
+
+int FemElasticOperators::coupling_quadrature_order(const mfem::FiniteElement &fe,
+    const ElasticRegionMaterial &mat) const {
+    const bool fourth_order = mat.include_lattice_rotation && (mat.ku2_j_m3 != 0.0 ||
+        mat.kc1_j_m3 != 0.0 || (spatial_mag_.ku2_node && spatial_mag_.ku2_node_len > 0) ||
+        (spatial_mag_.kc1_node && spatial_mag_.kc1_node_len > 0));
+    return magnetoelastic_quadrature_order(fe.GetGeomType(), 1, fe.GetOrder(), fourth_order);
+}
+
+double FemElasticOperators::nodal_ms(int elem_idx, uint32_t pv, const ElasticRegionMaterial &mat) const noexcept {
+    if (spatial_mag_.ms_elem && static_cast<size_t>(elem_idx) < mesh_space_->mech_elem_to_parent.size()) {
+        const auto pe = mesh_space_->mech_elem_to_parent[elem_idx];
+        if (pe < spatial_mag_.ms_elem_len) return spatial_mag_.ms_elem[pe];
+    }
+    if (spatial_mag_.ms_node && spatial_mag_.ms_node_len == mesh_space_->n_parent_vertices) {
+        return spatial_mag_.ms_node[pv];
+    }
+    return mat.ms_a_m;
+}
+
 void FemElasticOperators::set_spatial_magnetic_fields(const SpatialMagneticFieldViews &views) {
     spatial_mag_ = views;
     if (!has_any_rotation_ && has_spatial_anisotropy_fields()) {
@@ -629,13 +653,15 @@ ElasticRegionMaterial FemElasticOperators::resolve_local_material_at_qp(
     return local;
 }
 
-bool FemElasticOperators::sample_element_kv_fdt_force(
-    int elem_idx,
-    const Mat6 &l_eta,
-    double sqrt_2kbt_over_dt,
-    const std::function<double()> &sample_standard_normal,
-    mfem::Array<int> &out_vdofs,
-    std::vector<double> &out_fe_loc) const
+bool FemElasticOperators::uses_projected_kv_noise(int elem) const {
+    const auto *mat = material_for_element(elem);
+    if (!mat || !mat->has_kelvin_voigt) return false;
+    const auto geom = u_fespace_->GetFE(elem)->GetGeomType();
+    return element_uses_mitc6_eas1(geom) || element_uses_b_bar(geom, *mat);
+}
+
+bool FemElasticOperators::visit_kv_noise_strains(
+    int elem_idx, const std::function<void(const mfem::DenseMatrix &, double)> &visit) const
 {
     if (!u_fespace_ || !mesh_space_ || !mesh_space_->submesh) {
         return false;
@@ -647,12 +673,10 @@ bool FemElasticOperators::sample_element_kv_fdt_force(
     mfem::Mesh &sub = *mesh_space_->submesh;
     const mfem::FiniteElement &fe = *u_fespace_->GetFE(elem_idx);
     mfem::ElementTransformation &tr = *sub.GetElementTransformation(elem_idx);
-    get_element_interleaved_vdofs(*u_fespace_, elem_idx, out_vdofs);
 
     const int nd = fe.GetDof();
     const int n_el_dofs = 3 * nd;
     const mfem::Geometry::Type geom = fe.GetGeomType();
-    out_fe_loc.assign(static_cast<size_t>(n_el_dofs), 0.0);
 
     const bool do_mitc6 = element_uses_mitc6_eas1(geom);
     const bool do_bbar = !do_mitc6 && element_uses_b_bar(geom, *mat);
@@ -687,34 +711,15 @@ bool FemElasticOperators::sample_element_kv_fdt_force(
                 }
             }
             if (std::isfinite(k_a_a) && k_a_a > 0.0) {
-                double g_aug[19] = {};
+                mfem::DenseMatrix effective(6, 18);
                 for (size_t q = 0; q < b_aug_pts.size(); ++q) {
-                    const mfem::DenseMatrix &b_aug = b_aug_pts[q];
-                    const double scale = sqrt_2kbt_over_dt * std::sqrt(weights[q]);
-                    double xi[6];
-                    for (int r = 0; r < 6; ++r) {
-                        xi[r] = sample_standard_normal();
-                    }
-                    double s_vec[6];
-                    for (int r = 0; r < 6; ++r) {
-                        double s = 0.0;
-                        for (int k = 0; k < 6; ++k) {
-                            s += l_eta[r][k] * xi[k];
+                    const auto &augmented = b_aug_pts[q];
+                    for (int i = 0; i < 18; ++i) {
+                        for (int row = 0; row < 6; ++row) {
+                            effective(row, i) = augmented(row, i) - augmented(row, 18) * (k_u_a[i] / k_a_a);
                         }
-                        s_vec[r] = scale * s;
                     }
-                    for (int col = 0; col < 19; ++col) {
-                        double dot = 0.0;
-                        for (int r = 0; r < 6; ++r) {
-                            dot += b_aug(r, col) * s_vec[r];
-                        }
-                        g_aug[col] -= dot;
-                    }
-                }
-                // Exact Schur noise projection: f_e = g_u - (g_alpha / K_aa) * k_ua.
-                const double proj = g_aug[18] / k_a_a;
-                for (int i = 0; i < 18; ++i) {
-                    out_fe_loc[static_cast<size_t>(i)] = g_aug[i] - proj * k_u_a[i];
+                    visit(effective, weights[q]);
                 }
                 return true;
             }
@@ -770,6 +775,23 @@ bool FemElasticOperators::sample_element_kv_fdt_force(
             }
         }
         const double w = ip.weight * tr.Weight();
+        visit(b_mat, w);
+    }
+    return true;
+}
+
+bool FemElasticOperators::sample_element_kv_fdt_force(
+    int elem_idx,
+    const Mat6 &l_eta,
+    double sqrt_2kbt_over_dt,
+    const std::function<double()> &sample_standard_normal,
+    mfem::Array<int> &out_vdofs,
+    std::vector<double> &out_fe_loc) const
+{
+    if (!u_fespace_) return false;
+    get_element_interleaved_vdofs(*u_fespace_, elem_idx, out_vdofs);
+    out_fe_loc.assign(static_cast<size_t>(out_vdofs.Size()), 0.0);
+    return visit_kv_noise_strains(elem_idx, [&](const mfem::DenseMatrix &b_mat, double w) {
         const double scale = sqrt_2kbt_over_dt * std::sqrt(w);
         double xi[6];
         for (int r = 0; r < 6; ++r) {
@@ -783,15 +805,14 @@ bool FemElasticOperators::sample_element_kv_fdt_force(
             }
             s_vec[r] = scale * s;
         }
-        for (int i = 0; i < n_el_dofs; ++i) {
+        for (int i = 0; i < b_mat.Width(); ++i) {
             double dot = 0.0;
             for (int r = 0; r < 6; ++r) {
                 dot += b_mat(r, i) * s_vec[r];
             }
             out_fe_loc[static_cast<size_t>(i)] -= dot;
         }
-    }
-    return true;
+    });
 }
 
 bool FemElasticOperators::initialize(
@@ -1224,11 +1245,7 @@ bool FemElasticOperators::assemble_rotational_stiffness(
         k_rot_e.SetSize(n_el_dofs, n_el_dofs);
         k_rot_e = 0.0;
 
-        const bool has_4th =
-            (mat->kc1_j_m3 != 0.0 || mat->ku2_j_m3 != 0.0 ||
-             (spatial_mag_.kc1_node != nullptr && spatial_mag_.kc1_node_len > 0u) ||
-             (spatial_mag_.ku2_node != nullptr && spatial_mag_.ku2_node_len > 0u));
-        const int q_order = magnetoelastic_quadrature_order(geom, 1, fe.GetOrder(), has_4th);
+        const int q_order = coupling_quadrature_order(fe, *mat);
         const mfem::IntegrationRule &ir = mfem::IntRules.Get(geom, q_order);
 
         for (int q = 0; q < ir.GetNPoints(); ++q) {
@@ -1315,8 +1332,7 @@ bool FemElasticOperators::assemble_magnetoelastic_rhs(
             continue;
         }
         const bool has_sym = (mat->mel_kind != MagnetostrictionKind::None);
-        const bool has_rot = mat->include_lattice_rotation &&
-            (spatial_ani || mat->ku1_j_m3 != 0.0 || mat->ku2_j_m3 != 0.0 || mat->kc1_j_m3 != 0.0);
+        const bool has_rot = rotation_active(*mat);
         if (!has_sym && !has_rot) {
             continue;
         }
@@ -1337,11 +1353,7 @@ bool FemElasticOperators::assemble_magnetoelastic_rhs(
 
         // Split quadrature: order 2*p_m + p_u on Prism/Hex (12 pts for Prism6!),
         // elevated to 4*p_m + p_u when 4th-order anisotropy (Kc1, Ku2) enters sigma_rot.
-        const bool has_4th = has_rot &&
-            (mat->kc1_j_m3 != 0.0 || mat->ku2_j_m3 != 0.0 ||
-             (spatial_mag_.kc1_node != nullptr && spatial_mag_.kc1_node_len > 0u) ||
-             (spatial_mag_.ku2_node != nullptr && spatial_mag_.ku2_node_len > 0u));
-        const int q_order = magnetoelastic_quadrature_order(geom, 1, fe.GetOrder(), has_4th);
+        const int q_order = coupling_quadrature_order(fe, *mat);
         const mfem::IntegrationRule &ir = mfem::IntRules.Get(geom, q_order);
 
         std::vector<double> fe_loc(static_cast<size_t>(n_el_dofs), 0.0);
@@ -1449,8 +1461,7 @@ bool FemElasticOperators::project_adjoint_h_mel(
             continue;
         }
         const bool has_sym = (mat->mel_kind != MagnetostrictionKind::None);
-        const bool has_rot = mat->include_lattice_rotation &&
-            (spatial_ani || mat->ku1_j_m3 != 0.0 || mat->ku2_j_m3 != 0.0 || mat->kc1_j_m3 != 0.0);
+        const bool has_rot = rotation_active(*mat);
         if (!has_sym && !has_rot) {
             continue;
         }
@@ -1477,19 +1488,8 @@ bool FemElasticOperators::project_adjoint_h_mel(
         }
 
         // MUST use the EXACT same quadrature rule as assemble_magnetoelastic_rhs for zero adjoint mismatch!
-        const bool has_4th = has_rot &&
-            (mat->kc1_j_m3 != 0.0 || mat->ku2_j_m3 != 0.0 ||
-             (spatial_mag_.kc1_node != nullptr && spatial_mag_.kc1_node_len > 0u) ||
-             (spatial_mag_.ku2_node != nullptr && spatial_mag_.ku2_node_len > 0u));
-        const int q_order = magnetoelastic_quadrature_order(geom, 1, fe.GetOrder(), has_4th);
+        const int q_order = coupling_quadrature_order(fe, *mat);
         const mfem::IntegrationRule &ir = mfem::IntRules.Get(geom, q_order);
-
-        const bool has_ms_elem = (spatial_mag_.ms_elem != nullptr &&
-            static_cast<size_t>(e) < mesh_space_->mech_elem_to_parent.size() &&
-            mesh_space_->mech_elem_to_parent[static_cast<size_t>(e)] < spatial_mag_.ms_elem_len);
-        const double elem_ms = has_ms_elem
-            ? spatial_mag_.ms_elem[mesh_space_->mech_elem_to_parent[static_cast<size_t>(e)]]
-            : mat->ms_a_m;
 
         for (int q = 0; q < ir.GetNPoints(); ++q) {
             const mfem::IntegrationPoint &ip = ir.IntPoint(q);
@@ -1561,11 +1561,7 @@ bool FemElasticOperators::project_adjoint_h_mel(
                 out_h_mel_soa[1u * n_parent_nodes + pv] += wa * neg_de_dm_q[1];
                 out_h_mel_soa[2u * n_parent_nodes + pv] += wa * neg_de_dm_q[2];
                 fallback_vol[pv] += wa;
-                double ms_local = elem_ms;
-                if (!has_ms_elem && spatial_mag_.ms_node != nullptr &&
-                    spatial_mag_.ms_node_len == n_parent_nodes) {
-                    ms_local = spatial_mag_.ms_node[pv];
-                }
+                const double ms_local = nodal_ms(e, pv, *mat);
                 if (ms_local > 0.0) {
                     node_mu0_ms_vol[pv] += wa * kMu0 * ms_local;
                 }
@@ -1711,11 +1707,7 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
             v_loc[static_cast<size_t>(i)] = si * v_mech(gi);
         }
 
-        const bool has_4th = mat->include_lattice_rotation &&
-            (mat->kc1_j_m3 != 0.0 || mat->ku2_j_m3 != 0.0 ||
-             (spatial_mag_.kc1_node != nullptr && spatial_mag_.kc1_node_len > 0u) ||
-             (spatial_mag_.ku2_node != nullptr && spatial_mag_.ku2_node_len > 0u));
-        const int q_order = magnetoelastic_quadrature_order(geom, 1, fe.GetOrder(), has_4th);
+        const int q_order = coupling_quadrature_order(fe, *mat);
         const mfem::IntegrationRule &ir = mfem::IntRules.Get(geom, q_order);
 
         for (int q = 0; q < ir.GetNPoints(); ++q) {
@@ -1730,13 +1722,14 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
 
             const double w = ip.weight * tr.Weight();
 
-            Vec6 eps_v{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            Vec6 eps_v{}, eps_rate{};
+            const bool viscous = mat->has_kelvin_voigt || mat->rayleigh_beta_s > 0.0;
             for (int r = 0; r < 6; ++r) {
-                double s = 0.0;
                 for (int i = 0; i < n_el_dofs; ++i) {
-                    s += b_mat(r, i) * u_loc[static_cast<size_t>(i)];
+                    const double b = b_mat(r, i);
+                    eps_v[r] += b * u_loc[i];
+                    if (viscous) eps_rate[r] += b * v_loc[i];
                 }
-                eps_v[static_cast<size_t>(r)] = s;
             }
             Vec3 theta_q{0.0, 0.0, 0.0};
             for (int r = 0; r < 3; ++r) {
@@ -1801,10 +1794,17 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
                 eps_v[0], eps_v[1], eps_v[2],
                 0.5 * eps_v[3], 0.5 * eps_v[4], 0.5 * eps_v[5],
             };
-            const Vec6 sig_tot{
-                sig_el[0] + sig_mel[0], sig_el[1] + sig_mel[1], sig_el[2] + sig_mel[2],
-                sig_el[3] + sig_mel[3], sig_el[4] + sig_mel[4], sig_el[5] + sig_mel[5],
-            };
+            Vec6 sig_tot{};
+            for (int r = 0; r < 6; ++r) {
+                sig_tot[r] = sig_el[r] + sig_mel[r];
+                if (viscous) {
+                    for (int k = 0; k < 6; ++k) {
+                        const double eta = (mat->has_kelvin_voigt ? mat->eta_lab[r][k] : 0.0) +
+                                           mat->rayleigh_beta_s * mat->c_lab[r][k];
+                        sig_tot[r] += eta * eps_rate[k];
+                    }
+                }
+            }
             const Mat3 omega = axial_theta_to_omega_tensor(theta_q);
             const Vec3 omega_3{omega[1][2], omega[0][2], omega[0][1]};
             const Vec3 sig_rot_3{rot.sigma_rot[1][2], rot.sigma_rot[0][2], rot.sigma_rot[0][1]};

@@ -128,6 +128,10 @@ public:
     /// (Ms_field, Ms_element_field, Ku_field, Ku2_field, Kc1_field, uniaxial_axis_*_field).
     void set_spatial_magnetic_fields(const SpatialMagneticFieldViews &views);
 
+    /// Visit the engineering strain operator (6 x vector DOFs) used to generate thermal stress.
+    bool visit_kv_noise_strains(int elem, const std::function<void(const mfem::DenseMatrix &, double)> &visit) const;
+    bool uses_projected_kv_noise(int elem) const;
+
     /// Sample exact discrete Kelvin-Voigt FDT thermal force on element elem_idx using the
     /// IDENTICAL element strain operator as assemble_base_matrices (MITC6/ANS+EAS-1 with exact
     /// Schur projection on Prism6, B-bar on Tet10/Hex8, or standard B).
@@ -226,16 +230,23 @@ public:
         return materials_by_marker_;
     }
 
-private:
-    bool element_uses_mitc6_eas1(mfem::Geometry::Type geom) const noexcept;
-    bool element_uses_b_bar(mfem::Geometry::Type geom, const ElasticRegionMaterial &mat) const noexcept;
-    double evaluate_sponge_abl_eta(int elem_idx, const Vec3 &x_phys, const ElasticRegionMaterial &mat) const noexcept;
+
+    // Shared with CUDA setup to keep quadrature, local anisotropy and magnetic mass identical.
+    int coupling_quadrature_order(const mfem::FiniteElement &fe, const ElasticRegionMaterial &mat) const;
+    bool rotation_active(const ElasticRegionMaterial &mat) const noexcept;
+    double nodal_ms(int elem_idx, uint32_t parent_vertex, const ElasticRegionMaterial &mat) const noexcept;
     bool has_spatial_anisotropy_fields() const noexcept;
     ElasticRegionMaterial resolve_local_material_at_qp(
         int elem_idx,
         const mfem::Array<int> &elem_verts,
         const mfem::Vector &m_shape,
         const ElasticRegionMaterial &base_mat) const noexcept;
+
+private:
+    bool element_uses_mitc6_eas1(mfem::Geometry::Type geom) const noexcept;
+    bool element_uses_b_bar(mfem::Geometry::Type geom, const ElasticRegionMaterial &mat) const noexcept;
+    double evaluate_sponge_abl_eta(int elem_idx, const Vec3 &x_phys, const ElasticRegionMaterial &mat) const noexcept;
+
 
     const MechanicalSubMeshSpace *mesh_space_ = nullptr;
     std::unordered_map<uint32_t, ElasticRegionMaterial> materials_by_marker_;

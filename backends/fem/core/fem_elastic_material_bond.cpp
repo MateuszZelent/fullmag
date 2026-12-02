@@ -74,9 +74,12 @@ inline double dot6(const Vec6 &a, const Vec6 &b) noexcept {
     return sum;
 }
 
-// Compute minimum eigenvalue of a symmetric 6x6 matrix via Jacobi rotations.
-void symmetric_eigen_6x6(const Mat6 &a_in, std::array<double, 6> &evals, Mat6 &evecs) {
+// Diagonalize A / scale and return the physical scale of the eigenvalues.
+double symmetric_eigen_6x6(const Mat6 &a_in, std::array<double, 6> &evals, Mat6 &evecs) {
+    double scale = 0.0;
+    for (const auto &row : a_in) for (double v : row) scale = std::max(scale, std::abs(v));
     Mat6 a = a_in;
+    if (scale > 0) for (auto &row : a) for (double &v : row) v /= scale;
     for (int i = 0; i < 6; ++i) {
         for (int j = 0; j < 6; ++j) {
             evecs[i][j] = (i == j) ? 1.0 : 0.0;
@@ -139,6 +142,7 @@ void symmetric_eigen_6x6(const Mat6 &a_in, std::array<double, 6> &evals, Mat6 &e
     for (int i = 0; i < 6; ++i) {
         evals[i] = a[i][i];
     }
+    return scale;
 }
 
 // Evaluate magnetocrystalline anisotropy energy density e_ani(m), gradient g = d(e_ani)/dm,
@@ -437,7 +441,7 @@ bool import_elastic_region_material(
         for (int i = 1; i < 6; ++i) {
             e_min = std::min(e_min, e_evals[i]);
         }
-        if (e_min < -1e-12 * max_eta) {
+        if (e_min < -1e-12) {
             error = "FEM elastic region Kelvin-Voigt viscosity must be positive semi-definite";
             return false;
         }
@@ -710,23 +714,17 @@ bool compute_stress_free_eigenstrain_lab(
 
 bool compute_psd_sqrt_6x6(const Mat6 &eta_lab, Mat6 &out_l) {
     out_l = {};
-    double max_abs = 0.0;
-    for (int i = 0; i < 6; ++i) {
-        for (int j = 0; j < 6; ++j) {
-            max_abs = std::max(max_abs, std::abs(eta_lab[i][j]));
-        }
-    }
-    if (max_abs == 0.0) {
-        return true;
-    }
+    for (const auto &row : eta_lab)
+        for (double value : row) if (!std::isfinite(value)) return false;
     std::array<double, 6> evals{};
     Mat6 evecs{};
-    symmetric_eigen_6x6(eta_lab, evals, evecs);
+    const double scale = symmetric_eigen_6x6(eta_lab, evals, evecs);
+    const double root_scale = std::sqrt(scale);
     for (int k = 0; k < 6; ++k) {
-        if (evals[k] < -1e-12 * max_abs) {
+        if (evals[k] < -1e-12) {
             return false;
         }
-        const double root = std::sqrt(std::max(0.0, evals[k]));
+        const double root = root_scale * std::sqrt(std::max(0.0, evals[k]));
         for (int i = 0; i < 6; ++i) {
             out_l[i][k] = evecs[i][k] * root;
         }

@@ -70,7 +70,7 @@ public:
         double cD,
         double cK,
         cudaStream_t stream,
-        std::string &error);
+        std::string &error, bool assembled_damping = false);
 
     /// Apply matrix-free PA operator on GPU: d_y = K_tilde_ess * d_x (zero H2D/D2H/sync!).
     bool apply(

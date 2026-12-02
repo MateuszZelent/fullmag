@@ -681,6 +681,33 @@ bool MechanicalSubMeshSpace::build_from_parent(
         }
     }
 
+    // A vertex-shared H1 component can contain several solids joined only at
+    // a point or along an edge. Record such joints before building its rigid basis.
+    std::vector<int> face_parent(submesh->GetNE());
+    std::iota(face_parent.begin(), face_parent.end(), 0);
+    auto face_root = [&](int e) {
+        while (face_parent[e] != e) {
+            face_parent[e] = face_parent[face_parent[e]];
+            e = face_parent[e];
+        }
+        return e;
+    };
+    for (int face = 0; face < submesh->GetNumFaces(); ++face) {
+        int left = -1, right = -1;
+        submesh->GetFaceElements(face, &left, &right);
+        if (left >= 0 && right >= 0) face_parent[face_root(right)] = face_root(left);
+    }
+    quasistatic_contact_parent_vertex = -1;
+    for (size_t v = 0; v < vert_to_elems.size(); ++v) {
+        const auto &adjacent = vert_to_elems[v];
+        if (adjacent.empty()) continue;
+        const int body = face_root(adjacent.front());
+        if (std::any_of(adjacent.begin(), adjacent.end(), [&](int e) { return face_root(e) != body; })) {
+            quasistatic_contact_parent_vertex = static_cast<int>(mech_vertex_to_parent[v]);
+            break;
+        }
+    }
+
     components.clear();
     elem_to_component.assign(n_mech_elements, std::numeric_limits<uint32_t>::max());
     uint32_t next_comp_id = 0u;
@@ -716,6 +743,14 @@ bool MechanicalSubMeshSpace::build_from_parent(
 
     return true;
 #endif
+}
+
+bool MechanicalSubMeshSpace::validate_quasistatic_topology(std::string &error) const {
+    if (quasistatic_contact_parent_vertex < 0) return true;
+    error = "quasistatic_lower_dimensional_contact: solids connected only by a vertex or edge at parent vertex "
+        + std::to_string(quasistatic_contact_parent_vertex)
+        + " require an explicit joint model or a conforming face bond";
+    return false;
 }
 
 bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string &error) const {
@@ -975,6 +1010,8 @@ bool MechanicalSubMeshSpace::compute_component_rbms_and_pins(
         error = "MechanicalSubMeshSpace is not initialized";
         return false;
     }
+
+    if (!validate_quasistatic_topology(error)) return false;
 
     const int n_scalar = u_fespace.GetNDofs();
     const int n_vdofs = u_fespace.GetVSize();

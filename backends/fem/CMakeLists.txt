@@ -402,6 +402,7 @@ if(FULLMAG_USE_MFEM_STACK)
             gpu/cuda/mechanics/ceed_elastic_operator.cu
             gpu/cuda/mechanics/hypre_elastic_device_solver.cpp
             gpu/cuda/mechanics/mechanics_kernels.cu
+            gpu/cuda/mechanics/rigid_body_projector.cu
         )
         if(FULLMAG_FEM_WITH_SLEPC)
             # The GPU modal lane calls PETSc/SLEPc directly.  Keep it out of

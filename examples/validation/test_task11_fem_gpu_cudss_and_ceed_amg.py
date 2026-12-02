@@ -633,6 +633,9 @@ def test_2_ceed_pa_and_hypre_gpu_dual_path() -> None:
     assert res["path1_dyn_hot_loop_host_sync_count"] == 0, res
     # Path II: Quasistatics GM-2 SetNodal(1) + 6*N_free_comp RBM vectors + GPU migration
     assert res["path2_qs_2body_rbm_count"] == 12, res
+    assert res["direct_rejects_unbalanced"] and res["amg_rejects_unbalanced"], res
+    assert 0.0 < res["direct_measured_residual"] < 1e-10, res
+    assert abs(res["direct_measured_residual"] - res["direct_independent_residual"]) < 2e-14, res
     assert res["path2_qs_2body_cpu_gpu_parity"] < 1e-10, res
     assert res["path2_qs_2body_rbm_orth"] < 1e-12, res
     assert res["path2_qs_1body_rbm_count"] == 6, res
@@ -661,6 +664,15 @@ def test_3_device_csr_triple_fd_and_gpu_primal_dual() -> None:
     assert res["primal_dual_exact_rel_err"] <= 1e-12, res
     assert res["primal_dual_inexact_rel_err"] <= 1e-12, res
     assert res["primal_dual_trial_mutation_err"] == 0.0, res
+    assert res["rigid_curvature_projection_error"] <= 1e-12, res
+    assert res["coupling_cpu_quadrature_rel_error"] <= 1e-12, res
+    for order in (1, 2):
+        energy, work, mean_density, density_cpu_error, field_error, stress_error = res[f"tet_p{order}_moments"]
+        for moment in (energy, work, mean_density):
+            assert abs(moment - 3.0 / 20.0) <= 5e-14, (order, res)
+        assert density_cpu_error <= 5e-14, (order, res)
+        assert field_error <= 5e-14, (order, res)
+        assert stress_error <= 5e-14, (order, res)
     print(
         f"  PASS: DeviceCsrTriple FD=(f_mel:{res['f_mel_fd_rel_err']:.2e}, H_mel:{res['h_mel_fd_rel_err']:.2e}, "
         f"multi-mat:{res['multimat_f_mel_fd_rel_err']:.2e}); GPU primal-dual err=({res['primal_dual_exact_rel_err']:.2e}, "
@@ -678,7 +690,11 @@ def test_4_gpu_kernels_pml_drives_fdt_cfl_defect_corr() -> None:
     assert res["lk_damped_energy_ratio"] < 0.9, res
     assert res["idt_cos_drive_rel_err"] < 1e-12, res
     assert res["laser_tau_cool_rel_err"] < 1e-12, res
+    assert res["tabulated_drive_error"] <= 1e-14, res
+    assert res["scoped_consistent_pml_error"] < 1e-12, res
     assert res["philox_fdt_rel_err"] < 0.12, res
+    assert res["philox_fdt_bbar_rel_err"] < 0.06, res
+    assert res["philox_fdt_mitc6_rel_err"] < 0.06, res
     assert res["central_diff_cfl_capped"] is True, res
     assert res["defect_corr_delta_norm"] > 0.0, res
     assert res["defect_corr_applied"] is True, res

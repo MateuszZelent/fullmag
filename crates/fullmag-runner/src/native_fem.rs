@@ -1435,6 +1435,20 @@ struct Dg0EnergyProjection {
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn pack_fem_pml_faces(
+    faces: &[String], width_m: f64, reflection: f64, f0_hz: f64,
+    mut encode: impl FnMut(&str) -> Result<u32, RunError>,
+) -> Result<Vec<ffi::fullmag_fem_mech_bc_desc_v1>, RunError> {
+    faces.iter().map(|face| {
+        Ok(ffi::fullmag_fem_mech_bc_desc_v1 {
+            facet_marker: encode(face)?, bc_kind: 5, value_xyz: [0.0; 3],
+            pml_width_m: width_m, pml_target_reflection: reflection, pml_f0_hz: f0_hz,
+            waveform_drive_index: 0, reserved_pad: 0,
+        })
+    }).collect()
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 fn resolved_drive_target_markers(
     plan: &fullmag_ir::FemPlanIR,
     target: &fullmag_ir::FieldTargetIR,
@@ -5019,11 +5033,15 @@ impl NativeFemBackend {
                 if sel.all_exterior {
                     mask |= 1u32 << 6;
                 }
-                let owner_marker = owner_opt
-                    .or(default_owner)
-                    .and_then(|owner| object_to_marker.get(owner).copied())
-                    .unwrap_or(0);
-                Ok((mask & 0x7f) | ((owner_marker & 0xffff) << 16))
+                let owner_marker = match owner_opt.or(default_owner) {
+                    Some(owner) => object_to_marker.get(owner).copied()
+                        .filter(|&marker| marker > 0 && marker <= u16::MAX as u32)
+                        .ok_or_else(|| RunError {
+                            message: format!("FEM surface owner '{owner}' has no encodable material marker"),
+                        })?,
+                    None => 0,
+                };
+                Ok(mask | (owner_marker << 16))
             };
 
         let mut bc_descs: Vec<ffi::fullmag_fem_mech_bc_desc_v1> = Vec::new();
@@ -5096,20 +5114,10 @@ impl NativeFemBackend {
                     target_reflection,
                     f0_hz,
                 } => {
-                    let mut combined_mask: u32 = 0;
-                    for face in faces {
-                        combined_mask |= encode_surface_marker(face, None)? & 0x7f;
-                    }
-                    bc_descs.push(ffi::fullmag_fem_mech_bc_desc_v1 {
-                        facet_marker: combined_mask,
-                        bc_kind: 5,
-                        value_xyz: [0.0; 3],
-                        pml_width_m: *width_m,
-                        pml_target_reflection: *target_reflection,
-                        pml_f0_hz: *f0_hz,
-                        waveform_drive_index: 0,
-                        reserved_pad: 0,
-                    });
+                    bc_descs.extend(pack_fem_pml_faces(
+                        faces, *width_m, *target_reflection, *f0_hz,
+                        |face| encode_surface_marker(face, None),
+                    )?);
                 }
                 fullmag_ir::MechanicalBoundaryConditionIR::Periodic { pair_id } => {
                     return Err(RunError {
@@ -5781,11 +5789,15 @@ impl NativeFemBackend {
                 if sel.all_exterior {
                     mask |= 1u32 << 6;
                 }
-                let owner_marker = owner_opt
-                    .or(default_owner)
-                    .and_then(|owner| object_to_marker.get(owner).copied())
-                    .unwrap_or(0);
-                Ok((mask & 0x7f) | ((owner_marker & 0xffff) << 16))
+                let owner_marker = match owner_opt.or(default_owner) {
+                    Some(owner) => object_to_marker.get(owner).copied()
+                        .filter(|&marker| marker > 0 && marker <= u16::MAX as u32)
+                        .ok_or_else(|| RunError {
+                            message: format!("FEM surface owner '{owner}' has no encodable material marker"),
+                        })?,
+                    None => 0,
+                };
+                Ok(mask | (owner_marker << 16))
             };
 
         let mut bc_descs: Vec<ffi::fullmag_fem_mech_bc_desc_v1> = Vec::new();
@@ -5858,20 +5870,10 @@ impl NativeFemBackend {
                     target_reflection,
                     f0_hz,
                 } => {
-                    let mut combined_mask: u32 = 0;
-                    for face in faces {
-                        combined_mask |= encode_surface_marker(face, None)? & 0x7f;
-                    }
-                    bc_descs.push(ffi::fullmag_fem_mech_bc_desc_v1 {
-                        facet_marker: combined_mask,
-                        bc_kind: 5,
-                        value_xyz: [0.0; 3],
-                        pml_width_m: *width_m,
-                        pml_target_reflection: *target_reflection,
-                        pml_f0_hz: *f0_hz,
-                        waveform_drive_index: 0,
-                        reserved_pad: 0,
-                    });
+                    bc_descs.extend(pack_fem_pml_faces(
+                        faces, *width_m, *target_reflection, *f0_hz,
+                        |face| encode_surface_marker(face, None),
+                    )?);
                 }
                 fullmag_ir::MechanicalBoundaryConditionIR::Periodic { .. } => {}
             }
@@ -9095,19 +9097,40 @@ struct NativeFemSessionKey {
     d_interfacial_bits: Option<u64>,
     d_rotated_bits: Option<u64>,
     d_bulk_bits: Option<u64>,
-    has_magnetoelastic: bool,
+    mechanical_context_digest: Option<[u8; 32]>,
     has_oersted: bool,
     has_spin_torque: bool,
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 impl NativeFemSessionKey {
+    fn mechanical_context_digest(plan: &fullmag_ir::FemPlanIR) -> Result<Option<[u8; 32]>, RunError> {
+        if plan.mechanics.is_none() && plan.magnetoelastic.is_none() {
+            return Ok(None);
+        }
+        let mut digest = Sha256::new();
+        {
+            let mut writer = std::io::BufWriter::new(&mut digest);
+            serde_json::to_writer(&mut writer, &(
+                &plan.mesh, &plan.mesh_parts, &plan.object_segments, &plan.material,
+                &plan.region_materials, &plan.anisotropy_axis_field, &plan.ms_element_field,
+                &plan.frozen_spins, &plan.magnetoelastic, &plan.mechanics,
+            )).map_err(|error| RunError {
+                message: format!("Cannot identify native FEM mechanical configuration: {error}"),
+            })?;
+            writer.flush().map_err(|error| RunError {
+                message: format!("Cannot finish native FEM mechanical configuration digest: {error}"),
+            })?;
+        }
+        Ok(Some(digest.finalize().into()))
+    }
+
     fn from_plan(
         engine: crate::dispatch::FemEngine,
         execution_mode: fullmag_ir::ExecutionMode,
         plan: &fullmag_ir::FemPlanIR,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, RunError> {
+        Ok(Self {
             engine,
             execution_mode,
             mfem_device_string: plan.mfem_device_string.clone(),
@@ -9137,7 +9160,7 @@ impl NativeFemSessionKey {
             d_interfacial_bits: plan.interfacial_dmi.map(f64::to_bits),
             d_rotated_bits: plan.rotated_interfacial_dmi.map(f64::to_bits),
             d_bulk_bits: plan.bulk_dmi.map(f64::to_bits),
-            has_magnetoelastic: plan.magnetoelastic.is_some(),
+            mechanical_context_digest: Self::mechanical_context_digest(plan)?,
             has_oersted: plan.has_oersted_cylinder
                 || plan
                     .oersted_field_xyz
@@ -9146,7 +9169,7 @@ impl NativeFemSessionKey {
             has_spin_torque: plan.spin_torque_contract.is_some()
                 || has_zhang_li_stt(plan)
                 || has_slonczewski_stt(plan),
-        }
+        })
     }
 }
 
@@ -9423,7 +9446,7 @@ impl PersistentNativeFemSession {
             });
         }
 
-        let key = NativeFemSessionKey::from_plan(engine, execution_mode, &runtime_plan);
+        let key = NativeFemSessionKey::from_plan(engine, execution_mode, &runtime_plan)?;
         let existing_backend = if self.key.as_ref() == Some(&key) {
             self.backend.take()
         } else {
@@ -9923,6 +9946,38 @@ mod cpu_fixed_coupling_tests {
 #[cfg(all(test, feature = "fem-gpu"))]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    #[test]
+    fn persistent_mechanical_context_changes_with_strain_and_equal_size_mesh() {
+        let mut plan = make_test_plan();
+        let key = |p: &fullmag_ir::FemPlanIR| NativeFemSessionKey::from_plan(
+            crate::dispatch::FemEngine::CpuNative, fullmag_ir::ExecutionMode::Strict, p,
+        ).unwrap();
+        plan.magnetoelastic = Some(fullmag_ir::FemMagnetoelasticPlanIR {
+            b1: 1e6, b2: -4e6, prescribed_strain: Some([0.0; 6]),
+        });
+        let original = key(&plan);
+        plan.external_field = Some([10.0, 0.0, 0.0]);
+        assert_eq!(key(&plan), original);
+        plan.magnetoelastic.as_mut().unwrap().prescribed_strain = Some([0.01; 6]);
+        let strained = key(&plan);
+        assert_ne!(strained, original);
+        plan.mesh.nodes[0][0] += 1e-9;
+        assert_ne!(key(&plan), strained);
+    }
+
+    #[test]
+    fn pml_descriptors_preserve_each_qualified_face() {
+        let faces = vec!["a:x-".to_string(), "b:y+".to_string()];
+        let descriptors = pack_fem_pml_faces(&faces, 0.25, 1e-6, 8e9, |face| {
+            Ok(if face == "a:x-" { (9 << 16) | 1 } else { (17 << 16) | 8 })
+        }).unwrap();
+        assert_eq!(descriptors.len(), 2);
+        assert_eq!(descriptors[0].facet_marker, (9 << 16) | 1);
+        assert_eq!(descriptors[1].facet_marker, (17 << 16) | 8);
+        assert_eq!(descriptors[1].pml_width_m, 0.25);
+    }
 
     #[test]
     fn frozen_spins_preview_is_a_binary_scalar_on_the_magnetic_fem_carrier() {
