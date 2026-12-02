@@ -702,6 +702,63 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "displacement metadata"):
                 final_displacement(out, summary, "node")
 
+    def test_t13_roller_box_static_handoff_against_assembled_tet4(self) -> None:
+        from examples.validation._mechanical_equilibrium_snapshot import check_fem_box_handoff
+
+        # Assemble the virtual work of six Tet4s. Only the normal component on each
+        # negative face is fixed. Internal nodes/edges use their parent mesh indices.
+        from itertools import product
+        nodes = (np.array(list(product((0., 1.), repeat=3))) - 0.5) * 20e-9
+        tets = ((0, 1, 3, 7), (0, 1, 7, 5), (0, 5, 7, 4),
+                (0, 2, 7, 3), (0, 2, 6, 7), (0, 4, 7, 6))
+        c11, c12, c44, b1 = 269e9, 107.7e9, 76.4e9, 0.348e6
+        stiffness = np.diag([c11-c12]*3 + [c44]*3)
+        stiffness[:3, :3] += c12
+        magnetic_stress = b1 * np.array([-1/3, -1/3, 2/3, 0, 0, 0])
+        K, force = np.zeros((24, 24)), np.zeros(24)
+        for tet in tets:
+            pos = nodes[list(tet)]
+            edges = pos[1:] - pos[0]
+            dN = np.linalg.inv(edges).T
+            dx, dy, dz = np.vstack((-dN.sum(axis=0), dN)).T
+            B = np.zeros((6, 12))  # epsilon_xx, yy, zz, gamma_yz, xz, xy
+            B[0, 0::3], B[1, 1::3], B[2, 2::3] = dx, dy, dz
+            B[3, 1::3], B[3, 2::3] = dz, dy
+            B[4, 0::3], B[4, 2::3] = dz, dx
+            B[5, 0::3], B[5, 1::3] = dy, dx
+            volume = abs(np.linalg.det(edges)) / 6
+            dofs = (3 * np.array(tet)[:, None] + np.arange(3)).ravel()
+            K[np.ix_(dofs, dofs)] += volume * B.T @ stiffness @ B
+            force[dofs] -= volume * B.T @ magnetic_stress
+        free = np.flatnonzero((nodes != nodes.min(axis=0)).ravel())
+        u = np.zeros(24)
+        u[free] = np.linalg.solve(K[np.ix_(free, free)], force[free])
+        u = u.reshape(-1, 3)
+        order = [4, 0, 7, 2, 1, 6, 5, 3]
+        mesh = dict(mesh_name="box", nodes=nodes.tolist())
+        layout = dict(backend="fem", mesh_name="box", fe_order=1, n_nodes=8,
+                      topology_fingerprint="sha256:" + "a" * 64)
+        m = dict(observable="m", unit="1", step=0, time=0.,
+                 values=[[0., 0., 1.] for _ in nodes],
+                 layout=dict(layout, field_semantics=dict(active_node_mask=[True]*8)))
+        field = dict(observable="u", location="node", scope="mech_submesh", unit="m",
+                     component_order="xyz", component_count=3, step=0, time=0.,
+                     layout=dict(layout, explicit_node_indices=order, mech_submesh_node_count=8),
+                     values=u[order].ravel().tolist())
+        slope = b1 / (3 * (c11 - c12))
+        check_fem_box_handoff(m, m, field, mesh, free_strain=slope)
+        for bad_m, bad_u, message in (
+            (dict(m, values=m["values"][:-1] + [[1.83e-6, 0., 1.]]), field, "magnetization"),
+            (m, dict(field, layout=dict(field["layout"], explicit_node_indices=order[::-1])), "displacement"),
+            (m, dict(field, layout=dict(field["layout"], explicit_node_indices=[0]*8)), "indices"),
+            (dict(m, step=1), field, "step/time"), (dict(m, time=1e-12), field, "step/time"),
+            (m, dict(field, layout=dict(field["layout"], topology_fingerprint="other")), "topology"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                check_fem_box_handoff(m, bad_m, bad_u, mesh, free_strain=slope)
+        with self.assertRaisesRegex(ValueError, "advance"):
+            check_fem_box_handoff(m, m, field, mesh, free_strain=None)
+
     def test_g8_supports_mpi_batch_import_hook(self) -> None:
         g8_source = (REPO_ROOT / G_SCRIPTS[7][1]).read_text(encoding="utf-8")
         self.assertIn(

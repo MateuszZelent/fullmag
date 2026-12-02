@@ -34,6 +34,7 @@
       "symbols": ["L_B_mp", "omega_lambda", "K_qu_uq", "nu_herm"],
       "sources": [
         "source-quasistatic-handoff",
+        "source-fem-uniform-spectral-equilibrium",
         "source-fem-cubic-crystal-derivatives",
         "source-fem-lowest-positive",
         "source-fem-lowest-full",
@@ -97,6 +98,12 @@
       "path": "native/include/fullmag_coupled_susceptibility.hpp",
       "symbol": "record_column",
       "responsibility": "Applies the conjugate weak unit-field load to a certified physical tangent response and normalizes by magnetic volume and vacuum permeability."
+    },
+    {
+      "id": "source-fem-uniform-spectral-equilibrium",
+      "path": "examples/validation/test_task13_fem_magnon_polaron_spectrum.py",
+      "symbol": "test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed",
+      "responsibility": "Checks the angular reference and the static affine displacement against the producer before solving for the driven and free modes."
     },
     {
       "id": "source-quasistatic-handoff",

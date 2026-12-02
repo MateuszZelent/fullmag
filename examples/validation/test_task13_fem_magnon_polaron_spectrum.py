@@ -37,9 +37,10 @@ Dual-mode validation script:
                    * Airbox height truncation law: qL > 3.8007 achieves < 0.1% DtN error,
                      whereas truncated qL = 1.0 exceeds 1% error
        - Test 5: Audit #1 P0.2 E2E regression (driven_response & eigenmodes on FEM CPU & FEM GPU):
-                   * Real coupled quasistatic FEM Relax -> certified EquilibriumMechanicalStateIR (u0.json)
+                   * Clamped-base coupled Relax publishes a measured displacement at its final positive step.
+                   * With three normal symmetry planes, coupled Relax yields the analytic affine u0 and m0=+z.
                    * Purely magnetic FrequencyResponse control at 4 & 5 GHz vs coupled magnetoelastic
-                     FrequencyResponse (elasticity, cubic magnetostriction, z- clamping, 0.1 MPa harmonic
+                     FrequencyResponse (elasticity, cubic magnetostriction, three normal symmetry planes, 0.1 MPa harmonic
                      tangential traction) on BOTH FEM CPU and FEM GPU -> genuinely shifted complex
                      magnetic response (NOT identical), P_abs >= 0, CPU<->GPU parity
                    * Coupled Eigenmodes E2E on BOTH FEM CPU and FEM GPU -> spectrum.v2.json & dispersion.csv
@@ -79,9 +80,9 @@ for _p in (
 
 import fullmag as fm  # noqa: E402
 if __package__:
-    from ._mechanical_equilibrium_snapshot import final_displacement
+    from ._mechanical_equilibrium_snapshot import check_fem_box_handoff, final_displacement
 else:
-    from _mechanical_equilibrium_snapshot import final_displacement
+    from _mechanical_equilibrium_snapshot import check_fem_box_handoff, final_displacement
 
 
 
@@ -668,7 +669,7 @@ def _build_audit_p02_fr_ir(
             include_rotation=True,
             anisotropy_reference="stress_free",
         )
-        body.mechanical_bc.clamped(faces=("z-",))
+        body.mechanical_bc.roller_symmetry(faces=("x-", "y-", "z-"))
         s.acoustic_drives.add_harmonic_traction(
             drive_id="harm-top",
             target=body,
@@ -695,7 +696,7 @@ def _build_audit_p02_fr_ir(
     return ir
 
 
-def _build_coupled_relax_ir(device: str) -> dict[str, Any]:
+def _build_coupled_relax_ir(device: str, *, clamped_base: bool) -> dict[str, Any]:
     fm.reset()
     s = fm.study(f"t13_relax_{device}")
     s.engine("fem")
@@ -717,7 +718,10 @@ def _build_coupled_relax_ir(device: str) -> dict[str, Any]:
         include_rotation=True,
         anisotropy_reference="stress_free",
     )
-    body.mechanical_bc.clamped(faces=("z-",))
+    if clamped_base:
+        body.mechanical_bc.clamped(faces=("z-",))
+    else:
+        body.mechanical_bc.roller_symmetry(faces=("x-", "y-", "z-"))
     s.exchange()
     s.disable_demag()
     s.b_ext(0.0, 0.0, 0.16)
@@ -765,7 +769,7 @@ def _build_coupled_eigen_ir(
         include_rotation=True,
         anisotropy_reference="stress_free",
     )
-    body.mechanical_bc.clamped(faces=("z-",))
+    body.mechanical_bc.roller_symmetry(faces=("x-", "y-", "z-"))
     s.exchange()
     s.disable_demag()
     s.b_ext(0.0, 0.0, 0.16)
@@ -834,24 +838,36 @@ def _check_planned_anisotropy(certified_eq: dict[str, Any]) -> None:
             assert result.returncode != 0 and "stress_free_crystal_orientation_mismatch" in result.stderr + result.stdout
 
 
+def _relax_box_and_check_handoff(*, clamped_base: bool) -> tuple[dict, bytes, Path, int]:
+    ir = _build_coupled_relax_ir("cpu", clamped_base=clamped_base)
+    _, summary, out, _ = run_problem_direct(ir, until_s=1.0e-9)
+    certificate, raw = final_displacement(out, summary, "node")
+    mesh = ir["geometry_assets"]["fem_mesh_assets"][0]["mesh"]
+    b1 = ir["magnetoelastic_modules"][0]["law"]["b1"]
+    stiffness = ir["elasticity_modules"][0]["stiffness"]
+    # C : eps + B1 (m m^T - I/3) = 0 for uniform +z and three normal rollers.
+    free_strain = b1 / (3 * (stiffness["c11_pa"] - stiffness["c12_pa"]))
+    check_fem_box_handoff(json.loads((out / "m_initial.json").read_bytes()),
+                          json.loads((out / "m_final.json").read_bytes()), json.loads(raw), mesh,
+                          free_strain=None if clamped_base else free_strain)
+    return certificate, raw, out, len(mesh["nodes"])
+
+
+def test_5a_clamped_quasistatic_relax_terminal_handoff() -> None:
+    print("[5a/6] Checking clamped-base relaxation publishes m and u at its final accepted step...")
+    _relax_box_and_check_handoff(clamped_base=True)
+
+
 def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     print(
         "[5/6] Testing Audit #1 P0.2 E2E (coupled vs magnetic FrequencyResponse at 4 & 5 GHz "
         "with 0.1 MPa traction on FEM CPU & FEM GPU), coupled Eigenmodes E2E, and strict "
         "EquilibriumMechanicalStateIR & FDM Task-14 fail-closed guards..."
     )
-    # 5a. Run real coupled quasistatic FEM relax to produce certified equilibrium displacement u0!
-    ir_relax = _build_coupled_relax_ir("cpu")
-    _, relax_summary, relax_out_dir, _ = run_problem_direct(ir_relax, until_s=1.0e-9)
-    n_nodes = len(ir_relax["geometry_assets"]["fem_mesh_assets"][0]["mesh"]["nodes"])
-    certified_eq, u0_bytes = final_displacement(relax_out_dir, relax_summary, "node")
+    certified_eq, u0_bytes, relax_out_dir, n_nodes = _relax_box_and_check_handoff(clamped_base=False)
     eq_u0_path = Path(certified_eq["u0_tensor_id"])
     residual = certified_eq["elastic_residual_norm"]
     u0_raw = json.loads(u0_bytes)
-    u0_vals = np.asarray(u0_raw["values"], dtype=np.float64).reshape(n_nodes, 3)
-    assert float(np.max(np.abs(u0_vals))) > 1.0e-18, (
-        "Coupled quasistatic relax produced identically zero displacement!"
-    )
     assert fm.EquilibriumMechanicalState.from_ir(certified_eq).to_ir() == certified_eq
     try:
         fm.EquilibriumMechanicalState(str(eq_u0_path))
@@ -1003,7 +1019,9 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
                 assert attrs["location"] == "parent_mesh_element" and attrs["unit"] == unit
                 actual = observed[..., 0] + 1j * observed[..., 1]
                 np.testing.assert_allclose(actual, reference, rtol=2e-8, atol=2e-12 * max(np.max(np.abs(reference)), 1e-25))
-            np.testing.assert_array_equal(displacement[nodes[:, 2] == nodes[:, 2].min()], 0.0)
+            for axis in range(3):
+                face = nodes[:, axis] == nodes[:, axis].min()
+                np.testing.assert_array_equal(displacement[face, axis], 0.0)
             expected_mean = np.asarray(pt["mean_delta_u_real_m"]) + 1j * np.asarray(pt["mean_delta_u_imag_m"])
             np.testing.assert_allclose(displacement.mean(axis=0), expected_mean, rtol=2e-12, atol=1e-27)
             np.testing.assert_allclose(np.linalg.norm(displacement, axis=1).max(), pt["displacement_amplitude_m"], rtol=2e-12, atol=0.)
@@ -1545,7 +1563,7 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
             include_rotation=True,
             anisotropy_reference="stress_free",
         )
-        body.mechanical_bc.clamped(faces=("z-",))
+        body.mechanical_bc.roller_symmetry(faces=("x-", "y-", "z-"))
         s.exchange()
         s.disable_demag()
         s.b_ext(0.0, 0.0, 0.16)
@@ -1654,6 +1672,7 @@ def main() -> int:
     test_2_hbar_sylvester_inertia_mpi_1_and_4_vs_dense()
     test_3_waveguide_2p5d_and_branch_tracking_metric()
     test_4_floquet_airbox_dynamic_magnetostatics_nzz_and_ql()
+    test_5a_clamped_quasistatic_relax_terminal_handoff()
     test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed()
     test_6_openmp_hygiene()
     print("\nALL TASK 13 FEM MAGNON-POLARON VALIDATION TESTS (6/6) PASSED.")

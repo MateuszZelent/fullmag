@@ -61,6 +61,17 @@ $C_{44} = 76.4\,\mathrm{GPa}$, $M_s = 140\,\mathrm{kA/m}$):
   \Delta H_{\text{mel},0}^{[111]} = \frac{B_2^2}{\mu_0 M_s C_{44}} = \mathbf{36.040\,\mathrm{A/m}}.
   $$
 
+A cubic FEM verification problem uses a uniform equilibrium along $+z$ and
+symmetry planes at $x_{\min}$, $y_{\min}$ and $z_{\min}$. Each plane sets the
+normal displacement to zero and allows sliding in the tangent directions.
+With no static body force, minimization of the cubic elastic and traceless
+magnetoelastic energies gives $a=B_1/[3(C_{11}-C_{12})]$ and
+$\mathbf u_0=(a(x-x_{\min}),a(y-y_{\min}),-2a(z-z_{\min}))$.
+The shear strain and magnetic torque both vanish. A Tet4 mesh reproduces this
+affine displacement exactly up to the static solve tolerance. The driven
+and eigenmode checks compare the producer's nodal magnetization with the
+spectral reference and use the parent vertex map when comparing displacement.
+
 For $s=m\cdot u$ along the magnetic easy axis, the uniaxial energy density is
 $e_u=-K_{u1}s^2-K_{u2}s^4$. Its derivatives along $s$ are
 $e'_u=-2K_{u1}s-4K_{u2}s^3$, $e''_u=-2K_{u1}-12K_{u2}s^2$, and
@@ -567,6 +578,7 @@ Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/wo
 
 | Path | Symbol | Responsibility | Evidence status |
 |---|---|---|---|
+| `examples/validation/test_task13_fem_magnon_polaron_spectrum.py` | `test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed` | Checks the magnetization and affine displacement used to linearize the manufactured cubic FEM problem. | `implemented` |
 | `crates/fullmag-runner/src/mechanical_equilibrium.rs` | `capture_quasistatic` | Connects a converged quasistatic displacement and its measured residual to the spectral linearization. | `implemented` |
 | `packages/fullmag-py/src/fullmag/world.py` | `frequency_response_stage` | Existing stage-first frequency-response lowering and Floquet metadata entrypoint. | `implemented` |
 | `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp` | `apply_Aomega` | Existing phase-aware magnetic linearized dynamic pencil operator. | `implemented` |
