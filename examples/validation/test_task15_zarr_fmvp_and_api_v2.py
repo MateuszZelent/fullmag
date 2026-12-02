@@ -126,6 +126,9 @@ class ManagedApiServer:
             "FULLMAG_PROJECT_STORAGE_ROOT": str(self.storage_root),
             "FULLMAG_DISABLE_STATIC_CONTROL_ROOM": "1",
         }
+        for name in ("CUDA_VISIBLE_DEVICES", "TMPDIR"):
+            if name in os.environ:
+                env[name] = os.environ[name]
         self.proc = subprocess.Popen(
             [FULLMAG_API_BIN],
             env=env,

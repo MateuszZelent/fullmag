@@ -73,6 +73,11 @@ def _find_cli_binary() -> str:
 
 
 def _find_fdm_library() -> str:
+    override = os.environ.get("FULLMAG_FDM_LIBRARY")
+    if override is not None:
+        if not Path(override).is_absolute() or not Path(override).is_file():
+            raise RuntimeError(f"Invalid FULLMAG_FDM_LIBRARY: {override}")
+        return override
     for candidate in (
         "/opt/fullmag/package/lib/libfullmag_fdm.so.0",
         "/opt/fullmag/package/lib/libfullmag_fdm.so",

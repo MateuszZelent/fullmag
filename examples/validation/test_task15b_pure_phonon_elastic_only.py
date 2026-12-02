@@ -753,7 +753,7 @@ class ManagedApiServer:
     def __enter__(self) -> "ManagedApiServer":
         env = {
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "LD_LIBRARY_PATH": "/opt/fullmag/package/lib:" + os.environ.get("LD_LIBRARY_PATH", ""),
+            "LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH") or "/opt/fullmag/package/lib",
             "PYTHONPATH": str(REPO_ROOT / "packages" / "fullmag-py" / "src"),
             "HOME": os.environ.get("HOME", "/tmp"),
             "FULLMAG_API_BIND_IP": "127.0.0.1",
@@ -761,6 +761,9 @@ class ManagedApiServer:
             "FULLMAG_PROJECT_STORAGE_ROOT": str(self.storage_root),
             "FULLMAG_DISABLE_STATIC_CONTROL_ROOM": "1",
         }
+        for name in ("CUDA_VISIBLE_DEVICES", "TMPDIR"):
+            if name in os.environ:
+                env[name] = os.environ[name]
         self.proc = subprocess.Popen(
             [FULLMAG_API_BIN],
             env=env,
