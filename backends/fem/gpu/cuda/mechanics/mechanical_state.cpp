@@ -533,48 +533,20 @@ bool build_component_rigid_basis(const mfem::Mesh &mesh, const mfem::FiniteEleme
             if (!(len>0.0) || !std::isfinite(len)) { error="Degenerate rigid coordinate on a volumetric component"; return false; }
             for (double &x : q) x/=len;
         }
-        std::array<std::array<double,6>,6> G{};
-        for (int i=0;i<n;++i) if (essential[rows[i]]) for (int a=0;a<6;++a) for (int b=0;b<6;++b)
-            G[a][b] += trial[a][i]*trial[b][i];
-        double scale_g=0.0;
-        for (int i=0;i<6;++i) scale_g+=G[i][i];
-        std::array<std::array<double, 6>, 6> V{};
-        for (int i = 0; i < 6; ++i) V[i][i] = 1.0;
-        for (int sweep = 0; sweep < 60; ++sweep) {
-            for (int p = 0; p < 6; ++p) {
-                for (int q = p + 1; q < 6; ++q) {
-                    const double apq = G[p][q];
-                    if (std::abs(apq) <= std::numeric_limits<double>::epsilon() * scale_g) continue;
-                    const double tau = (G[q][q] - G[p][p]) / (2.0 * apq);
-                    const double t = (tau >= 0.0)
-                                         ? (1.0 / (tau + std::hypot(1.0, tau)))
-                                         : (-1.0 / (-tau + std::hypot(1.0, tau)));
-                    const double c = 1.0 / std::sqrt(1.0 + t * t);
-                    const double sn = t * c;
-                    const double app = G[p][p] - t * apq;
-                    const double aqq = G[q][q] + t * apq;
-                    G[p][p] = app; G[q][q] = aqq; G[p][q] = G[q][p] = 0.0;
-                    for (int k = 0; k < 6; ++k) {
-                        if (k == p || k == q) continue;
-                        const double gkp = G[k][p], gkq = G[k][q];
-                        G[k][p] = G[p][k] = c * gkp - sn * gkq;
-                        G[k][q] = G[q][k] = sn * gkp + c * gkq;
-                    }
-                    for (int k = 0; k < 6; ++k) {
-                        const double vkp = V[k][p], vkq = V[k][q];
-                        V[k][p] = c * vkp - sn * vkq;
-                        V[k][q] = sn * vkp + c * vkq;
-                    }
-                }
-            }
+        std::vector<RigidModeCoefficients> constraint_rows;
+        for (int i=0; i<n; ++i) {
+            if (!essential[rows[i]]) continue;
+            RigidModeCoefficients row{};
+            for (int k=0; k<6; ++k) row[k] = trial[k][i];
+            constraint_rows.push_back(row);
         }
+        const auto kernel = rigid_constraint_kernel(6, constraint_rows);
         const size_t off=basis.r.size();
         int modes=0;
         std::vector<double> q(n), mq(n), lab(n), mlab(n);
-        for (int col=0;col<6;++col) {
-            if (G[col][col] > 256*std::numeric_limits<double>::epsilon()*scale_g) continue;
+        for (const auto &coeff : kernel) {
             std::fill(q.begin(),q.end(),0.0);
-            for (int k=0;k<6;++k) for (int i=0;i<n;++i) if (!essential[rows[i]]) q[i]+=V[k][col]*trial[k][i];
+            for (int k=0;k<6;++k) for (int i=0;i<n;++i) if (!essential[rows[i]]) q[i]+=coeff[k]*trial[k][i];
             for (int pass=0;pass<2;++pass) for (int k=0;k<modes;++k) {
                 const size_t previous=off+size_t(k)*n;
                 double d=0.0;
@@ -4102,10 +4074,79 @@ bool probe_frozen_pcg_dt_jumps_and_vram(std::string &out_json, std::string &erro
     return true;
 }
 
+static bool probe_nearly_parallel_roller_planes(double tilt, int &cpu_modes, int &gpu_modes, std::string &error)
+{
+    constexpr double side = 20e-9;
+    const double h = std::sqrt(0.5);
+    auto parent = make_probe_box_mesh(1,1,1,side,side,side,mfem::Element::HEXAHEDRON);
+    for (int v = 0; v < parent->GetNV(); ++v) {
+        double *p = parent->GetVertex(v);
+        const double x = p[0], y = p[1]*(1.0+tilt*x/side);
+        p[0] = h*(x+y);
+        p[1] = h*(-x+y);
+    }
+    MechanicalSubMeshSpace space;
+    if (!build_probe_submesh(*parent, {1u}, {}, 1, space, error)) return false;
+    MechanicalConstraintSet constraints;
+    int faces = 0;
+    for (const auto &f : space.boundary_facets) {
+        if (std::abs(h*(f.outward_normal[0]+f.outward_normal[1])) < 0.9) continue;
+        ++faces;
+        for (int v : f.submesh_vertices) constraints.general_roller_constraints.push_back({v, f.outward_normal});
+    }
+    if (faces != 2) { error = "Expected two opposite roller faces on the oblique Hex8"; return false; }
+    FemElasticOperators ops;
+    if (!ops.initialize(space, {make_probe_iso_material(1u, false)}, constraints, false, false, error) ||
+        !ops.assemble_base_matrices(error)) return false;
+    const auto &fes = ops.u_fespace();
+    if (!space.compute_component_rbms_and_pins(fes, ops.mass_matrix(), nullptr, constraints, error)) return false;
+    cpu_modes = static_cast<int>(space.components.at(0).rbm_basis_m_orthonormal.size());
+    std::vector<uint8_t> essential;
+    std::vector<double> dirichlet, frames;
+    bool oblique = false, inhomogeneous = false;
+    build_roller_transforms_and_essential_mask(space, fes, constraints, essential, dirichlet, frames,
+                                               oblique, inhomogeneous);
+    if (!oblique) { error = "Expected oblique roller frames"; return false; }
+    HostRigidBodyBasis basis;
+    std::vector<int> pins;
+    if (!build_component_rigid_basis(*space.submesh, fes, ops.mass_matrix(), essential, &frames, basis, pins, error))
+        return false;
+    gpu_modes = basis.num_modes;
+    const int expected = tilt == 0.0 ? 3 : 1;
+    if (cpu_modes != expected || gpu_modes != expected || static_cast<int>(pins.size()) != expected) {
+        error = "Incorrect rank of the two oblique roller planes: CPU " + std::to_string(cpu_modes)
+              + ", GPU " + std::to_string(gpu_modes) + ", expected " + std::to_string(expected);
+        return false;
+    }
+    // With nonparallel normals the only admissible motion is uniform translation along their intersection.
+    if (tilt != 0.0) {
+        const auto &cpu = space.components.front().rbm_basis_m_orthonormal.front();
+        double cpu_z = cpu[fes.DofToVDof(0,2)], gpu_z = 0.0;
+        std::vector<double> gpu(fes.GetVSize());
+        for (size_t j=0; j<basis.dofs.size(); ++j) gpu[basis.dofs[j]] = basis.r[j];
+        const double *q0 = frames.data();
+        for (int c=0;c<3;++c) gpu_z += q0[3*c+2]*gpu[fes.DofToVDof(0,c)];
+        if (!(std::abs(cpu_z)>0.0 && std::abs(gpu_z)>0.0)) { error="Missing roller intersection translation"; return false; }
+        for (int v=0;v<fes.GetNDofs();++v) for (int a=0;a<3;++a) {
+            double lab = 0.0;
+            for (int c=0;c<3;++c) lab += frames[9u*size_t(v)+3*c+a]*gpu[fes.DofToVDof(v,c)];
+            const double reference = a==2 ? 1.0 : 0.0;
+            if (std::abs(cpu[fes.DofToVDof(v,a)]/cpu_z-reference)>1e-7 || std::abs(lab/gpu_z-reference)>1e-7) {
+                error="Wrong physical motion preserved by two nonparallel roller planes";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /// Probe 3: libCEED PA (Hex27 LOR, Tet10/Prism15 p-MG) + Dual-Path Hypre 3.1.0 GPU BoomerAMG!
 // Cross-check the compact P2 basis against a separately assembled, rotated consistent mass.
 bool probe_component_basis_storage(std::string &json, std::string &error)
 {
+    int cpu[2]{}, gpu[2]{};
+    if (!probe_nearly_parallel_roller_planes(0.0, cpu[0], gpu[0], error) ||
+        !probe_nearly_parallel_roller_planes(1e-7, cpu[1], gpu[1], error)) return false;
     constexpr int body_count = 24;
     constexpr double side = 20e-9;
     std::vector<std::unique_ptr<mfem::Mesh>> bodies;
@@ -4216,6 +4257,8 @@ bool probe_component_basis_storage(std::string &json, std::string &error)
     result << std::setprecision(16) << "{\"components\":" << body_count << ",\"modes_per_group\":["
            << found[0] << ',' << found[1] << ',' << found[2] << "],\"modes\":" << basis.num_modes
            << ",\"anchors\":" << pins.size() << ",\"ndofs\":" << n << ",\"p1_ndofs\":" << nc
+           << ",\"roller_plane_cpu_modes\":[" << cpu[0] << ',' << cpu[1] << ']'
+           << ",\"roller_plane_gpu_modes\":[" << gpu[0] << ',' << gpu[1] << ']'
            << ",\"basis_entries\":" << basis.r.size()+basis.mr.size() << ",\"coarse_entries\":" << packed.size()
            << ",\"max_mass_gram_error\":" << gram_error << ",\"max_mass_action_error\":" << action_error
            << ",\"max_essential_leak\":" << leak << ",\"coarse_error\":" << coarse_error << '}';

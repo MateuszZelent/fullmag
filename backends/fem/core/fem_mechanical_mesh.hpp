@@ -29,6 +29,12 @@
 
 namespace fullmag::fem {
 
+using RigidModeCoefficients = std::array<double,6>;
+
+/// Orthonormal coefficient vectors spanning the kernel of the component's essential and roller rows.
+std::vector<RigidModeCoefficients> rigid_constraint_kernel(
+    int modes, const std::vector<RigidModeCoefficients> &rows);
+
 /// Canonical sorted parent vertex key for a triangular (arity=3) or quad (arity=4) facet.
 struct MechanicalFaceKey {
     uint8_t arity = 0u;

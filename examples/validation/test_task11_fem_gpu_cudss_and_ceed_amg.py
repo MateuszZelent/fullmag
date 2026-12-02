@@ -636,6 +636,8 @@ def test_2_ceed_pa_and_hypre_gpu_dual_path() -> None:
     # Disconnected P2 cubes with alternating free, fully fixed and oblique roller constraints.
     compact = res["component_basis_storage"]
     assert compact["components"] == 24 and compact["modes_per_group"] == [6, 0, 3], compact
+    assert compact["roller_plane_cpu_modes"] == [3, 1], compact
+    assert compact["roller_plane_gpu_modes"] == [3, 1], compact
     assert compact["modes"] == 72 and compact["anchors"] == 72, compact
     assert compact["max_mass_gram_error"] < 2e-12 and compact["max_mass_action_error"] < 2e-12, compact
     assert compact["max_essential_leak"] == 0 and compact["coarse_error"] < 1e-12, compact

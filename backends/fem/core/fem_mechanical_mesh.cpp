@@ -22,6 +22,48 @@
 #include <unordered_set>
 
 namespace fullmag::fem {
+std::vector<RigidModeCoefficients> rigid_constraint_kernel(
+    int modes, const std::vector<RigidModeCoefficients> &rows)
+{
+    // At most six normalized rigid coordinates. Work directly on C so the
+    // angular resolution of a roller is not lost by squaring a singular value.
+    std::array<RigidModeCoefficients,6> orthogonal{};
+    int rank = 0;
+    auto length = [modes](const RigidModeCoefficients &x) {
+        double n = 0.0;
+        for (int j=0; j<modes; ++j) n = std::hypot(n, x[j]);
+        return n;
+    };
+    auto append_pivot = [&](const std::vector<RigidModeCoefficients> &candidates, double tol) {
+        RigidModeCoefficients pivot{};
+        double best = 0.0;
+        for (auto v : candidates) {
+            for (int pass=0; pass<2; ++pass) for (int k=0; k<rank; ++k) {
+                const auto &q = orthogonal[k];
+                const double d = std::inner_product(v.begin(), v.begin()+modes, q.begin(), 0.0);
+                for (int j=0; j<modes; ++j) v[j] -= d*q[j];
+            }
+            const double n = length(v);
+            if (n > best) { best = n; pivot = v; }
+        }
+        if (!(best > tol)) return false;
+        for (int j=0; j<modes; ++j) orthogonal[rank][j] = pivot[j]/best;
+        ++rank;
+        return true;
+    };
+    double scale = 0.0;
+    for (const auto &row : rows) scale = std::max(scale, length(row));
+    const double eps = 128.0*std::numeric_limits<double>::epsilon();
+    while (rank < modes && append_pivot(rows, eps*scale)) {}
+    const int constrained = rank;
+
+    // Project the coordinate axes onto the complement, selecting the largest residual each time.
+    std::vector<RigidModeCoefficients> axes(modes);
+    for (int j=0; j<modes; ++j) axes[j][j] = 1.0;
+    while (rank < modes && append_pivot(axes, eps)) {}
+    return {orthogonal.begin()+constrained, orthogonal.begin()+rank};
+}
+
 namespace {
 
 inline double dot3(const Vec3 &a, const Vec3 &b) noexcept {
@@ -1214,91 +1256,34 @@ bool MechanicalSubMeshSpace::compute_component_rbms_and_pins(
             }
         }
 
-        // Build 6x6 positive semi-definite constraint + K_rot Gram matrix G_ab in the Q6 basis:
-        // Any linear combination c in R^6 is a true zero-energy RBM of component s iff:
-        //   (1) sum_dof_ess ( (Q6 c)_dof )^2 == 0  (essential Dirichlet / cardinal Roller BCs),
-        //   (2) sum_general_roller ( n . (Q6 c)(node) )^2 == 0,
-        //   (3) c^T (Q6^T K_rot Q6) c == 0  (if K_rot is present and PSD, e.g. easy-axis 6 -> 4!).
         const int nq = static_cast<int>(q6.size());
-        std::vector<double> g_bc(static_cast<size_t>(nq * nq), 0.0);
-        double bc_scale = 0.0;
+        std::vector<RigidModeCoefficients> constraint_rows;
         for (int dof : comp.vector_dof_indices) {
-            if (ess_mask[static_cast<size_t>(dof)] == 0u) {
-                continue;
-            }
-            for (int a = 0; a < nq; ++a) {
-                const double qa = q6[static_cast<size_t>(a)][static_cast<size_t>(dof)];
-                if (qa == 0.0) {
-                    continue;
-                }
-                for (int b = a; b < nq; ++b) {
-                    const double val = qa * q6[static_cast<size_t>(b)][static_cast<size_t>(dof)];
-                    g_bc[static_cast<size_t>(a * nq + b)] += val;
-                    if (a != b) {
-                        g_bc[static_cast<size_t>(b * nq + a)] += val;
-                    }
-                    bc_scale = std::max(bc_scale, std::abs(val));
-                }
-            }
+            if (!ess_mask[dof]) continue;
+            RigidModeCoefficients row{};
+            for (int a=0; a<nq; ++a) row[a] = q6[a][dof];
+            constraint_rows.push_back(row);
         }
         for (const auto &rc : constraints.general_roller_constraints) {
-            if (comp_scalar_set.find(rc.node_id) == comp_scalar_set.end()) {
-                continue;
+            if (comp_scalar_set.find(rc.node_id) == comp_scalar_set.end()) continue;
+            RigidModeCoefficients row{};
+            for (int c=0; c<3; ++c) {
+                const int dof = u_fespace.DofToVDof(rc.node_id, c);
+                for (int a=0; a<nq; ++a) row[a] += rc.unit_normal[c]*q6[a][dof];
             }
-            const int d0 = u_fespace.DofToVDof(rc.node_id, 0);
-            const int d1 = u_fespace.DofToVDof(rc.node_id, 1);
-            const int d2 = u_fespace.DofToVDof(rc.node_id, 2);
-            for (int a = 0; a < nq; ++a) {
-                const double na =
-                    rc.unit_normal[0] * q6[static_cast<size_t>(a)][static_cast<size_t>(d0)] +
-                    rc.unit_normal[1] * q6[static_cast<size_t>(a)][static_cast<size_t>(d1)] +
-                    rc.unit_normal[2] * q6[static_cast<size_t>(a)][static_cast<size_t>(d2)];
-                for (int b = a; b < nq; ++b) {
-                    const double nb =
-                        rc.unit_normal[0] * q6[static_cast<size_t>(b)][static_cast<size_t>(d0)] +
-                        rc.unit_normal[1] * q6[static_cast<size_t>(b)][static_cast<size_t>(d1)] +
-                        rc.unit_normal[2] * q6[static_cast<size_t>(b)][static_cast<size_t>(d2)];
-                    const double val = na * nb;
-                    g_bc[static_cast<size_t>(a * nq + b)] += val;
-                    if (a != b) {
-                        g_bc[static_cast<size_t>(b * nq + a)] += val;
-                    }
-                    bc_scale = std::max(bc_scale, std::abs(val));
-                }
-            }
+            constraint_rows.push_back(row);
         }
-
-        // First restrict to exact BC-compatible RBM subspace (kernel of g_bc).
         std::vector<std::vector<double>> q_bc;
-        if (bc_scale <= 0.0) {
-            q_bc = q6;
+        if (constraint_rows.empty()) {
+            q_bc = std::move(q6);
         } else {
-            std::vector<double> evals;
-            std::vector<double> evecs;
-            symmetric_eigen_small(nq, g_bc, evals, evecs);
-            double max_ev = 0.0;
-            for (double ev : evals) {
-                max_ev = std::max(max_ev, std::abs(ev));
-            }
-            const double tol = 1e-11 * std::max(max_ev, 1e-30);
-            for (int k = 0; k < nq; ++k) {
-                if (std::abs(evals[static_cast<size_t>(k)]) <= tol) {
-                    std::vector<double> mode(static_cast<size_t>(n_vdofs), 0.0);
-                    for (int a = 0; a < nq; ++a) {
-                        const double ca = evecs[static_cast<size_t>(k * nq + a)];
-                        for (int dof : comp.vector_dof_indices) {
-                            mode[static_cast<size_t>(dof)] +=
-                                ca * q6[static_cast<size_t>(a)][static_cast<size_t>(dof)];
-                        }
-                    }
-                    // Explicitly zero essential DOFs to kill rounding noise.
-                    for (int dof : comp.vector_dof_indices) {
-                        if (ess_mask[static_cast<size_t>(dof)] != 0u) {
-                            mode[static_cast<size_t>(dof)] = 0.0;
-                        }
-                    }
-                    q_bc.push_back(std::move(mode));
+            for (const auto &coeff : rigid_constraint_kernel(nq, constraint_rows)) {
+                std::vector<double> mode(n_vdofs, 0.0);
+                for (int dof : comp.vector_dof_indices) {
+                    if (ess_mask[dof]) continue;
+                    for (int a=0; a<nq; ++a) mode[dof] += coeff[a]*q6[a][dof];
                 }
+                q_bc.push_back(std::move(mode));
             }
         }
 

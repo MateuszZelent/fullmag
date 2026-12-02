@@ -46,6 +46,12 @@ touch only along an edge or point have zero intersection area.
 
 For disconnected mechanical components, let $n_c$ be the number of fine displacement DOFs on component $c$ and $r_c\leq 6$ the dimension of its geometrically admissible rigid motions. The GPU setup forms $R_c$ and $M_cR_c$ on component DOFs, with $R_c^T M_c R_c=I$. Essential constraints and roller rotations are applied in the solver coordinates. Local pivot rows give $r_c$ independent gauge constraints. The host stores $2\sum_c n_c r_c\leq12\sum_c n_c$ basis coefficients. Orthogonalization and pivot selection only compare modes on the same component. Hypre interpolation uses at most six coarse columns, obtained by combining the corresponding mode on each disconnected component after restriction to the coarse DOFs. The physical Fredholm test and the mass-orthogonal projection retain separate component coordinates.
 
+Essential constraints act directly on the six normalized rigid coordinates of each solid. The
+nullspace is computed from the constrained rows with pivoted, reorthogonalized Gram–Schmidt.
+For two parallel roller planes the kernel contains two tangent translations and rotation about
+the common normal. Tilting one plane by $10^{-7}$ rad leaves translation along their intersection.
+The CPU and GPU basis builders are tested on both physical Hex8 geometries.
+
 ## 2. Governing weak form and discrete operators
 
 ### 2.1 `SubMesh` / `ParSubMesh` extraction, `FaceKey` reconstruction, and Galerkin weak form
