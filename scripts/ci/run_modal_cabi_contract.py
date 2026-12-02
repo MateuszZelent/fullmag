@@ -27,6 +27,7 @@ def main() -> int:
         "fem_floquet_modal_solver_contract",
         "fem_modal_eigen_nodal_energy_hessian_contract",
         "fem_state_io_contract",
+        "fem_mesh_contract",
         "fem_element_quadrature_material_contract",
         "fem_element_dg0_workflow_contract",
     ]
@@ -34,7 +35,7 @@ def main() -> int:
         "schema": "fullmag.ci.native_contract.v1", "source_sha": None, "requested_sha": os.environ.get("GITHUB_SHA"),
         "target": target, "targets": targets, "cmake_flags": flags,
         "scope": (
-            "dependency-free ABI, DG0 material averages, algebraic nodal-energy and torque observable contracts; "
+            "dependency-free ABI, mechanical mesh admission, DG0 material averages, algebraic nodal-energy and torque observable contracts; "
             "no production FEM or scientific qualification"
         ),
         "started_at": time.time(), "steps": [], "status": "failed",
@@ -51,7 +52,7 @@ def main() -> int:
             ["ctest", "--test-dir", str(build / "backends" / "fem"),
              "-R",
              "^(fem_modal_eigen_contract|fem_modal_eigen_poisson_iteration_policy_contract|"
-             "fem_mode_kinematics_contract|fem_floquet_modal_solver_contract|"
+             "fem_mesh_contract|fem_mode_kinematics_contract|fem_floquet_modal_solver_contract|"
              "fem_modal_eigen_nodal_energy_hessian_contract|fem_torque_observable_contract|"
              "fem_element_quadrature_material_contract|fem_element_dg0_average_contract)$",
              "--output-on-failure", "--no-tests=error"],

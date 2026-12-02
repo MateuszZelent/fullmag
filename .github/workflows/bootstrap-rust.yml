@@ -436,6 +436,11 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib fdm::cpu::elastodynamics::probes::rigid_curvature_tests::weak_physical_rotation_and_true_nullspace_are_distinct -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib fdm::cpu::elastodynamics::probes::plane_stress_relaxation_tests::exact_dynamic_schur_detects_a_missing_plane_stress_state -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib fdm::cpu::elastodynamics::probes::plane_stress_relaxation_tests::memoryless_sources_are_tested_on_their_traction_directions -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::explicit_stage_mechanics_none_disables_v1_and_v2_then_the_next_stage_can_couple -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib fdm::cpu::reference::tests::mixed_prescribed_energy_fields_keep_each_initial_scheduled_and_terminal_state -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib fdm::cpu::reference::tests::coupled_total_density_counts_each_dmi_face_and_mapped_mel_once -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib fdm::cpu::reference::tests::default_final_scalar_trace_uses_last_step_report_without_reobserving_state -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-native --lib fem::relax::finalize::tests::terminal_fields_follow_the_accepted_state_when_physical_time_does_not_advance -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-cli --bin fullmag orchestrator::tests::previous_mechanical_relax_preserves_the_requested_pin -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-cli --bin fullmag orchestrator::tests::adaptive_quasistatic_handoff_uses_last_pass_directory_step_and_completion -- --exact
 
