@@ -121,6 +121,8 @@ export interface CommandActiveResource {
 export interface CommandContribution {
   id: CommandId;
   title: string;
+  /** Optional concise 1-2 word label for compact ribbon action tiles. */
+  shortTitle?: string;
   group: CommandGroupId;
   category?: CommandCategory;
   scope: "global" | "workspace" | "selection" | "viewport" | "runtime" | "debug";
