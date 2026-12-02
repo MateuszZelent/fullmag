@@ -31,7 +31,8 @@ from .ast_nodes import (
     StringLit,
     UnaryOp,
 )
-from .interpreter_ops import _InterpreterOpsMixin, _eval_csv_points
+from .interpreter_assets import eval_csv_points
+from .interpreter_ops import _InterpreterOpsMixin
 from .interpreter_state import (
     _COMPAT_MESH_VARS,
     _DEFERRED_CAPABLE_LVALUES,
@@ -178,7 +179,7 @@ class _Interpreter(_InterpreterOpsMixin):
     def _call_stdlib_concrete(self, name: str, args: tuple[Any, ...]) -> Any:
         if name in self.state.datafiles:
             meta = self.state.datafiles[name]
-            return _eval_csv_points(
+            return eval_csv_points(
                 meta.get("points", []),
                 str(meta.get("method", "linear")),
                 float(args[0]),
@@ -484,9 +485,9 @@ class _Interpreter(_InterpreterOpsMixin):
             self.state.unsupported.append(
                 UnsupportedItem(
                     line=stmt.line,
-                    text=f'source("{stmt.path}")',
+                    text=f"source({stmt.path!r})",
                     symbol="source",
-                    reason=f"included script '{stmt.path}' was not resolved",
+                    reason=f"included script {stmt.path!r} was not resolved",
                     status="unsupported",
                 )
             )
@@ -872,7 +873,7 @@ def interpret_mx3(
     source_path: Path | None = None,
     include_fork_symbols: bool = True,
     max_loop_iterations: int = 100_000,
-    max_statements: int = 10_000_000,
+    max_statements: int = 500_000,
 ) -> Mx3ModelState:
     """Interpret a parsed MuMax3 AST into a rich Mx3ModelState."""
     interp = _Interpreter(

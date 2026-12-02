@@ -377,6 +377,7 @@ class Mx3ModelState:
     one_shot_snapshots: list[tuple[str, str | None, int]] = field(default_factory=list)
     supported_statements: list[str] = field(default_factory=list)
     unsupported: list[UnsupportedItem] = field(default_factory=list)
+    blockers: list[str] = field(default_factory=list)
     harness: list[str] = field(default_factory=list)
     symbols_used: set[str] = field(default_factory=set)
     unknown_symbols: set[str] = field(default_factory=set)

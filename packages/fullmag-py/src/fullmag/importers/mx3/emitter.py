@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 import json
+import re
 from typing import Any
 
 from .emitter_drives import (
@@ -65,6 +66,13 @@ _SOLVER_STAGE_KINDS = frozenset(
     {"relax", "minimize", "run", "steps", "run_while", "run_without_precession"}
 )
 
+_COMMENT_CTRL_RE = re.compile(r"[\r\n\x00\x85\u2028\u2029]+")
+
+
+def _sanitize_comment_text(value: Any) -> str:
+    """Collapse newlines/control chars so emitted comments stay single-line comments."""
+    return _COMMENT_CTRL_RE.sub(" ", str(value)).strip()
+
 
 @dataclass
 class Mx3TranslationResult:
@@ -124,7 +132,7 @@ def emit_fullmag_script(
     unsupported: list[UnsupportedItem] = list(state.unsupported)
     warnings: list[str] = list(state.warnings)
     supported: list[str] = list(state.supported_statements)
-    blockers: list[str] = []
+    blockers: list[str] = list(state.blockers)
 
     g = state.globals_map
     grid = state.grid_size
@@ -400,15 +408,15 @@ def emit_fullmag_script(
                 if mapped not in table_quantities:
                     table_quantities.append(mapped)
             else:
-                unsupported.append(
-                    UnsupportedItem(
-                        qline,
-                        f"TableAdd({qname})",
-                        "TableAdd",
-                        f"Fullmag tableadd() only supports body.m[.x/.y/.z] and known global scalar quantities, not {qname!r}",
-                        "unsupported",
+                    unsupported.append(
+                        UnsupportedItem(
+                            qline,
+                            f"TableAdd({qname!r})",
+                            "TableAdd",
+                            f"Fullmag tableadd() only supports body.m[.x/.y/.z] and known global scalar quantities, not {qname!r}",
+                            "unsupported",
+                        )
                     )
-                )
 
         if state.table_autosave_period is not None and state.table_autosave_period > 0.0:
             q_lit = "[" + ", ".join(f'"{q}"' for q in table_quantities) + "]"
@@ -426,7 +434,7 @@ def emit_fullmag_script(
                 lines.append(f'study.save("{mapped_f}", every={fmt_float(period)})')
             else:
                 unsupported.append(
-                    UnsupportedItem(qline, f"AutoSave({qname}, {period})", "AutoSave", f"field quantity {qname!r} is not in Fullmag _KNOWN_FIELDS", "unsupported")
+                    UnsupportedItem(qline, f"AutoSave({qname!r}, {period})", "AutoSave", f"field quantity {qname!r} is not in Fullmag _KNOWN_FIELDS", "unsupported")
                 )
 
         for qname, period, qline in state.auto_snapshots:
@@ -435,7 +443,7 @@ def emit_fullmag_script(
                 lines.append(f'study.snapshot("{mapped_f}", every={fmt_float(period)})')
             else:
                 unsupported.append(
-                    UnsupportedItem(qline, f"AutoSnapshot({qname}, {period})", "AutoSnapshot", f"snapshot quantity {qname!r} is not supported", "unsupported")
+                    UnsupportedItem(qline, f"AutoSnapshot({qname!r}, {period})", "AutoSnapshot", f"snapshot quantity {qname!r} is not supported", "unsupported")
                 )
 
         # Stages & multi-stage B_ext updates (Rule 9 & 12)
@@ -485,9 +493,9 @@ def emit_fullmag_script(
                         unsupported.append(
                             UnsupportedItem(
                                 st.line,
-                                f"Save({st.save_target})",
+                                f"Save({st.save_target!r})",
                                 "Save",
-                                f"one-shot Save({st.save_target}) has no Fullmag stage equivalent (use study.save(..., every=...))",
+                                f"one-shot Save({st.save_target!r}) has no Fullmag stage equivalent (use study.save(..., every=...))",
                                 "partial",
                             )
                         )
@@ -606,14 +614,17 @@ def emit_fullmag_script(
     runnable = len(blockers) == 0
     if not runnable:
         blocker_msg = "; ".join(blockers)
+        full_msg = f"Translated .mx3 script is not runnable: {blocker_msg}"
         lines.append("")
-        lines.append(f'raise SystemExit("Translated .mx3 script is not runnable: {blocker_msg}")')
+        lines.append(f"raise SystemExit({full_msg!r})")
 
     header_notes: list[str] = []
     if unsupported:
         header_notes.append(f"# Unsupported/partial constructs ({len(unsupported)}):")
         for item in unsupported[:30]:
-            header_notes.append(f"#   L{item.line}: {item.text} -> {item.reason}")
+            safe_text = _sanitize_comment_text(item.text)
+            safe_reason = _sanitize_comment_text(item.reason)
+            header_notes.append(f"#   L{item.line}: {safe_text} -> {safe_reason}")
         if len(unsupported) > 30:
             header_notes.append(f"#   ... and {len(unsupported) - 30} more (see JSON report)")
         header_notes.append("")

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import keyword
 import math
+import re
 
 from .interpreter import (
     AbsorbingBoundaryDef,
@@ -375,12 +377,24 @@ def _emit_b_ext_add_terms(
             unsupported.append(
                 UnsupportedItem(
                     term.line,
-                    f'B_ext.Add(LoadFile("{term.mask.load_path}"), ...)',
+                    f"B_ext.Add(LoadFile({term.mask.load_path!r}), ...)",
                     "B_ext.Add",
                     "external OVF field mask must be loaded/converted to VectorMask externally",
                     "partial",
                 )
             )
+            continue
+        if getattr(term.mask, "_sparse_overflow", False):
+            unsupported.append(
+                UnsupportedItem(
+                    term.line,
+                    "B_ext.Add(mask, ...)",
+                    "B_ext.Add",
+                    "mask exceeded sparse entry capacity and dropped values; cannot emit faithfully",
+                    "unsupported",
+                )
+            )
+            state.blockers.append("B_ext.Add mask exceeded sparse capacity")
             continue
 
         time_fn_expr = "None"
@@ -392,7 +406,15 @@ def _emit_b_ext_add_terms(
                     vval = state.final_env.get(vname, state.globals_map.get(vname))
                     if isinstance(vval, (int, float)) and not isinstance(vval, bool):
                         live_vars[vname] = float(vval)
-                err = mult.mask_compatibility_error(frozenset(live_vars))
+                var_map: dict[str, str] = {}
+                used_py_names: set[str] = {"t", "math"}
+                for vname in sorted(live_vars):
+                    cand = vname if (vname.isidentifier() and not keyword.iskeyword(vname) and vname not in used_py_names) else f"_mx3_{re.sub(r'[^0-9A-Za-z_]', '_', vname)}"
+                    while cand in used_py_names or keyword.iskeyword(cand):
+                        cand = f"{cand}_v"
+                    var_map[vname] = cand
+                    used_py_names.add(cand)
+                err = mult.mask_compatibility_error(frozenset(live_vars), var_map=var_map)
                 if err is not None:
                     unsupported.append(
                         UnsupportedItem(
@@ -404,9 +426,14 @@ def _emit_b_ext_add_terms(
                         )
                     )
                     continue
-                py_body = mult.to_python_expr("t", for_mask_transpiler=True, allowed_vars=frozenset(live_vars))
-                sig_params = ", ".join(["t"] + [f"{k}={fmt_float(v)}" for k, v in live_vars.items()])
-                call_kwargs = "".join(f", {k}={fmt_float(v)}" for k, v in live_vars.items())
+                py_body = mult.to_python_expr(
+                    "t",
+                    for_mask_transpiler=True,
+                    allowed_vars=frozenset(live_vars),
+                    var_map=var_map,
+                )
+                sig_params = ", ".join(["t"] + [f"{var_map[k]}={fmt_float(v)}" for k, v in live_vars.items()])
+                call_kwargs = "".join(f", {var_map[k]}={fmt_float(v)}" for k, v in live_vars.items())
                 pending_lines.append(f"def _b_add_time_{idx}({sig_params}):")
                 pending_lines.append(f"    return {py_body}")
                 time_fn_expr = f"fm.time(_b_add_time_{idx}{call_kwargs})"
