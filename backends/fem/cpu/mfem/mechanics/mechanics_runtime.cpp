@@ -450,6 +450,31 @@ bool probe_submesh_airbox_and_nonconforming(std::string &out_json, std::string &
     std::string nc_err;
     const bool nc_accepted = bad_space.build_from_parent(nonconf, {1u, 2u}, {1u}, 1, nc_err);
 
+    // The opposing z faces have overlapping bounding boxes. Only offsets below 1/2
+    // have positive intersection area. Scaling the same pair to nm must preserve that result.
+    for (double side : {1.0, 1.0e-8}) {
+        for (double shift : {0.25, 0.5, 0.8}) {
+            FemMeshRuntimeState pair{};
+            pair.n_nodes = 8;
+            pair.n_elements = 2;
+            pair.nodes_xyz = {0,0,0, 1,0,0, 0,1,0, 0,0,-1,
+                              shift,shift,0, 1+shift,shift,0, shift,1+shift,0, shift,shift,1};
+            for (double &x : pair.nodes_xyz) x *= side;
+            pair.cell_types = {FULLMAG_FEM_CELL_TET4, FULLMAG_FEM_CELL_TET4};
+            pair.cell_nodes = {0,2,1,3, 4,5,6,7};
+            pair.cell_offsets = {0,4,8};
+            pair.cell_markers = {1,2};
+            pair.cell_global_ordinals = {0,1};
+            MechanicalSubMeshSpace pair_space;
+            std::string pair_error;
+            const bool accepted = pair_space.build_from_parent(pair, {1u,2u}, {1u}, 1, pair_error);
+            if (accepted != (shift >= 0.5) || (!accepted && pair_error.find("non-conforming") == std::string::npos)) {
+                error = "opposing triangle contact changed with scale or accepted a false overlap: " + pair_error;
+                return false;
+            }
+        }
+    }
+
     std::ostringstream oss;
     oss << std::setprecision(16)
         << "{"

@@ -37,6 +37,13 @@ both direct GPU Cholesky (`GpuElasticCudssSolver` with Frozen-Factor PCG) and ma
 ---
 
 (fem-mel-governing-equations)=
+
+The conforming-contact check indexes boundary face boxes in a median-split
+bounding-volume tree. Candidate faces undergo the same opposite-normal,
+coplanarity and projected polygon-area tests. The 2D orientation test scales
+its roundoff with the products of the projected coordinates (m²). Facets that
+touch only along an edge or point have zero intersection area.
+
 ## 2. Governing weak form and discrete operators
 
 ### 2.1 `SubMesh` / `ParSubMesh` extraction, `FaceKey` reconstruction, and Galerkin weak form

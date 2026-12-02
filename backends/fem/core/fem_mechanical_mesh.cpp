@@ -53,6 +53,89 @@ constexpr Vec3 kCardinalNormals[6] = {
     {0.0, 0.0, 1.0},
 };
 
+struct FacetBounds {
+    Vec3 bmin, bmax;
+
+    bool overlaps(const FacetBounds &other, double tol) const {
+        for (int d = 0; d < 3; ++d) {
+            if (bmax[d] + tol < other.bmin[d] || other.bmax[d] + tol < bmin[d]) return false;
+        }
+        return true;
+    }
+};
+
+struct FacetGeometry : FacetBounds {
+    std::vector<Vec3> pts;
+};
+
+// Each query retains the original facet IDs for the oriented polygon test.
+class FacetBoundsTree {
+    struct Node {
+        FacetBounds box;
+        size_t begin, end;
+        size_t left = 0, right = 0;
+    };
+
+    const std::vector<FacetGeometry> &facets_;
+    std::vector<size_t> order_;
+    std::vector<Node> nodes_;
+
+    size_t build(size_t begin, size_t end) {
+        FacetBounds box = facets_[order_[begin]];
+        for (size_t i = begin + 1; i < end; ++i) {
+            const auto &face = facets_[order_[i]];
+            for (int d = 0; d < 3; ++d) {
+                box.bmin[d] = std::min(box.bmin[d], face.bmin[d]);
+                box.bmax[d] = std::max(box.bmax[d], face.bmax[d]);
+            }
+        }
+        const size_t id = nodes_.size();
+        nodes_.push_back({box, begin, end});
+        if (end - begin <= 8) return id;
+        int axis = 0;
+        for (int d = 1; d < 3; ++d) {
+            if (box.bmax[d] - box.bmin[d] > box.bmax[axis] - box.bmin[axis]) axis = d;
+        }
+        const size_t mid = begin + (end - begin) / 2;
+        std::nth_element(order_.begin() + begin, order_.begin() + mid, order_.begin() + end,
+            [&](size_t i, size_t j) {
+                const auto &a = facets_[i], &b = facets_[j];
+                return 0.5 * a.bmin[axis] + 0.5 * a.bmax[axis] < 0.5 * b.bmin[axis] + 0.5 * b.bmax[axis];
+            });
+        const size_t left = build(begin, mid);
+        const size_t right = build(mid, end);
+        nodes_[id].left = left;
+        nodes_[id].right = right;
+        return id;
+    }
+
+    void collect(size_t node_id, size_t i, double tol, std::vector<size_t> &matches) const {
+        const Node &node = nodes_[node_id];
+        if (!node.box.overlaps(facets_[i], tol)) return;
+        if (node.left != 0) {
+            collect(node.left, i, tol, matches);
+            collect(node.right, i, tol, matches);
+            return;
+        }
+        for (size_t k = node.begin; k < node.end; ++k) {
+            const size_t j = order_[k];
+            if (j > i && facets_[j].overlaps(facets_[i], tol)) matches.push_back(j);
+        }
+    }
+
+public:
+    explicit FacetBoundsTree(const std::vector<FacetGeometry> &facets)
+        : facets_(facets), order_(facets.size()) {
+        std::iota(order_.begin(), order_.end(), size_t{0});
+        if (!order_.empty()) build(0, order_.size());
+    }
+
+    void candidates(size_t i, double tol, std::vector<size_t> &matches) const {
+        matches.clear();
+        collect(0, i, tol, matches);
+    }
+};
+
 // 2D Sutherland-Hodgman convex polygon clipping for Audit #2 §2 non-conforming overlap check.
 struct Pt2 {
     double x = 0.0;
@@ -88,14 +171,17 @@ std::vector<Pt2> clip_polygon_convex_2d(
     if (output.size() < 3u || clip.size() < 3u) {
         return {};
     }
-    constexpr double kEps = 1e-12;
     for (size_t e = 0; e < clip.size(); ++e) {
         const Pt2 &a = clip[e];
         const Pt2 &b = clip[(e + 1u) % clip.size()];
         const double ex = b.x - a.x;
         const double ey = b.y - a.y;
         const auto side = [&](const Pt2 &p) -> double {
-            return ex * (p.y - a.y) - ey * (p.x - a.x);
+            const double lhs = ex * (p.y - a.y);
+            const double rhs = ey * (p.x - a.x);
+            const double roundoff = 16.0 * std::numeric_limits<double>::epsilon() *
+                                    (std::abs(lhs) + std::abs(rhs));
+            return std::abs(lhs - rhs) <= roundoff ? 0.0 : lhs - rhs;
         };
         std::vector<Pt2> input = std::move(output);
         output.clear();
@@ -106,24 +192,13 @@ std::vector<Pt2> clip_polygon_convex_2d(
         double s_val = side(s);
         for (const Pt2 &p : input) {
             const double p_val = side(p);
-            const bool p_in = (p_val >= -kEps);
-            const bool s_in = (s_val >= -kEps);
-            if (p_in) {
-                if (!s_in) {
-                    const double denom = s_val - p_val;
-                    if (std::abs(denom) > 1e-30) {
-                        const double t = s_val / denom;
-                        output.push_back({s.x + t * (p.x - s.x), s.y + t * (p.y - s.y)});
-                    }
-                }
-                output.push_back(p);
-            } else if (s_in) {
-                const double denom = s_val - p_val;
-                if (std::abs(denom) > 1e-30) {
-                    const double t = s_val / denom;
-                    output.push_back({s.x + t * (p.x - s.x), s.y + t * (p.y - s.y)});
-                }
+            const bool p_in = p_val >= 0.0;
+            const bool s_in = s_val >= 0.0;
+            if (p_in != s_in) {
+                const double t = s_val / (s_val - p_val);
+                output.push_back({s.x + t * (p.x - s.x), s.y + t * (p.y - s.y)});
             }
+            if (p_in) output.push_back(p);
             s = p;
             s_val = p_val;
         }
@@ -772,15 +847,10 @@ bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string
     const double plane_tol = (std::isfinite(diag) && diag > 0.0) ? std::max(diag * 1e-7, 1e-16) : 1e-12;
 
     // Precompute AABB and vertex coordinates for every boundary facet of submesh.
-    struct FacetGeom {
-        Vec3 bmin{};
-        Vec3 bmax{};
-        std::vector<Vec3> pts;
-    };
     const size_t nf = boundary_facets.size();
-    std::vector<FacetGeom> geoms(nf);
+    std::vector<FacetGeometry> geoms(nf);
     for (size_t i = 0; i < nf; ++i) {
-        FacetGeom &g = geoms[i];
+        auto &g = geoms[i];
         g.bmin = {
             std::numeric_limits<double>::infinity(),
             std::numeric_limits<double>::infinity(),
@@ -803,6 +873,8 @@ bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string
         }
     }
 
+    FacetBoundsTree tree(geoms);
+    std::vector<size_t> candidates;
     for (size_t i = 0; i < nf; ++i) {
         const auto &fa = boundary_facets[i];
         const auto &ga = geoms[i];
@@ -820,7 +892,9 @@ bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string
         u_axis = {u_axis[0] / un, u_axis[1] / un, u_axis[2] / un};
         const Vec3 v_axis = cross3(na, u_axis);
 
-        for (size_t j = i + 1u; j < nf; ++j) {
+        tree.candidates(i, plane_tol, candidates);
+        std::vector<Pt2> poly_a;
+        for (size_t j : candidates) {
             const auto &fb = boundary_facets[j];
             const auto &gb = geoms[j];
             if (fb.area_m2 <= 0.0) {
@@ -828,17 +902,6 @@ bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string
             }
             // Must have nearly opposite outward normals (two exterior solid faces pressing against each other).
             if (dot3(na, fb.outward_normal) > -0.99) {
-                continue;
-            }
-            // Fast AABB rejection with tolerance.
-            bool box_overlap = true;
-            for (int a = 0; a < 3; ++a) {
-                if (ga.bmax[a] + plane_tol < gb.bmin[a] || gb.bmax[a] + plane_tol < ga.bmin[a]) {
-                    box_overlap = false;
-                    break;
-                }
-            }
-            if (!box_overlap) {
                 continue;
             }
             // Verify coplanarity of all vertices of facet B with facet A's plane.
@@ -854,11 +917,12 @@ bool MechanicalSubMeshSpace::check_nonconforming_touching_interfaces(std::string
             }
 
             // Project both polygons into 2D (u_axis, v_axis) and compute exact intersection area.
-            std::vector<Pt2> poly_a;
-            poly_a.reserve(ga.pts.size());
-            for (const Vec3 &pa : ga.pts) {
-                const Vec3 d = sub3(pa, fa.centroid);
-                poly_a.push_back({dot3(d, u_axis), dot3(d, v_axis)});
+            if (poly_a.empty()) {
+                poly_a.reserve(ga.pts.size());
+                for (const Vec3 &pa : ga.pts) {
+                    const Vec3 d = sub3(pa, fa.centroid);
+                    poly_a.push_back({dot3(d, u_axis), dot3(d, v_axis)});
+                }
             }
             std::vector<Pt2> poly_b;
             poly_b.reserve(gb.pts.size());
