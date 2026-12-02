@@ -12,14 +12,17 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
 import shutil
 import statistics
+import struct
 import subprocess
 import tempfile
 import time
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -762,23 +765,25 @@ def run_fem_sweep(cfg: RunnerConfig, device: str, payload: dict[str, Any]) -> li
     return records
 
 
+_PARITY_COL_ALIASES: dict[str, str] = {
+    "step": "step",
+    "t": "time",
+    "time": "time",
+    "mx": "mx",
+    "my": "my",
+    "mz": "mz",
+    "e_ex": "E_ex",
+    "e_demag": "E_demag",
+    "e_ext": "E_ext",
+    "e_drive": "E_drive",
+    "e_ani": "E_ani",
+    "e_dmi": "E_dmi",
+    "e_total": "E_total",
+}
+
+
 def parse_parity_table_txt(path: Path) -> list[dict[str, float]]:
     """Parse StageAutosave TXT output into standardized parity row dicts."""
-    alias_map = {
-        "step": "step",
-        "t": "time",
-        "time": "time",
-        "mx": "mx",
-        "my": "my",
-        "mz": "mz",
-        "e_ex": "E_ex",
-        "e_demag": "E_demag",
-        "e_ext": "E_ext",
-        "e_drive": "E_drive",
-        "e_ani": "E_ani",
-        "e_dmi": "E_dmi",
-        "e_total": "E_total",
-    }
     rows: list[dict[str, float]] = []
     with path.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
@@ -790,12 +795,66 @@ def parse_parity_table_txt(path: Path) -> list[dict[str, float]]:
                 if col is None or val is None or val == "":
                     continue
                 norm = col.split("[")[0].split(" (")[0].lstrip("# ").strip()
-                mapped = alias_map.get(norm) or alias_map.get(norm.lower())
+                mapped = _PARITY_COL_ALIASES.get(norm) or _PARITY_COL_ALIASES.get(norm.lower())
                 if mapped is None:
                     continue
                 item[mapped] = float(val)
             if "coordinate" in raw and "time" not in item and raw.get("clock_kind") == "physical_time":
                 item["time"] = float(raw["coordinate"])
+            if "time" in item:
+                rows.append(item)
+    return rows
+
+
+def parse_parity_table_zarr(table_dir: Path) -> list[dict[str, float]]:
+    """Parse uncompressed or zlib StageAutosave Zarr v2 float64 table into parity row dicts."""
+    zarray = json.loads((table_dir / ".zarray").read_text(encoding="utf-8"))
+    zattrs = json.loads((table_dir / ".zattrs").read_text(encoding="utf-8"))
+    shape = list(zarray.get("shape") or [])
+    chunks = list(zarray.get("chunks") or [])
+    dtype = str(zarray.get("dtype", "<f8"))
+    if len(shape) != 2 or len(chunks) != 2:
+        raise ValueError(f"Unsupported Zarr table shape/chunks in {table_dir}: {shape!r} / {chunks!r}")
+    n_rows, n_cols = int(shape[0]), int(shape[1])
+    chunk_rows, chunk_cols = int(chunks[0]), int(chunks[1])
+    if chunk_cols < n_cols:
+        raise ValueError(f"Unsupported split-column Zarr table chunks {chunks!r} for shape {shape!r}")
+    if dtype not in {"<f8", ">f8"}:
+        raise ValueError(f"Unsupported Zarr table dtype {dtype!r} in {table_dir}")
+    endian = "<" if dtype.startswith("<") else ">"
+    sep = str(zarray.get("dimension_separator", "."))
+    compressor = zarray.get("compressor")
+    quantities = [str(q) for q in (zattrs.get("quantities") or [])]
+    if len(quantities) != n_cols:
+        raise ValueError(f"Zarr quantities length {len(quantities)} != {n_cols} in {table_dir}")
+
+    mapped_cols = [
+        _PARITY_COL_ALIASES.get(q) or _PARITY_COL_ALIASES.get(q.lower())
+        for q in quantities
+    ]
+    rows: list[dict[str, float]] = []
+    n_row_chunks = math.ceil(n_rows / chunk_rows) if n_rows > 0 and chunk_rows > 0 else 0
+    for c_idx in range(n_row_chunks):
+        cpath = table_dir / f"{c_idx}{sep}0"
+        if not cpath.is_file():
+            continue
+        raw = cpath.read_bytes()
+        if compressor is not None:
+            comp_id = compressor.get("id") if isinstance(compressor, dict) else None
+            if comp_id != "zlib":
+                raise ValueError(f"Unsupported Zarr table compressor {compressor!r} in {table_dir}")
+            raw = zlib.decompress(raw)
+        if len(raw) % (8 * chunk_cols) != 0:
+            raise ValueError(f"Corrupt Zarr table chunk byte size {len(raw)} in {cpath}")
+        avail_rows = len(raw) // (8 * chunk_cols)
+        take_rows = min(avail_rows, n_rows - len(rows))
+        unpack_fmt = f"{endian}{n_cols}d"
+        row_stride = chunk_cols * 8
+        row_bytes = n_cols * 8
+        for r_idx in range(take_rows):
+            base = r_idx * row_stride
+            vals = struct.unpack(unpack_fmt, raw[base : base + row_bytes])
+            item = {col: float(val) for col, val in zip(mapped_cols, vals) if col is not None}
             if "time" in item:
                 rows.append(item)
     return rows
@@ -807,12 +866,23 @@ def load_aligned_parity_series(
     zarr_dir: Path,
 ) -> dict[str, Any]:
     """Load parity rows with genuine measured t=0 when present, or fail-closed t0_available=False."""
+    parity_zarr_stages = zarr_dir / "artifacts" / "parity_table.zarr" / "stages"
     parity_txt = zarr_dir / "artifacts" / "parity_table.txt"
     scalars_csv = zarr_dir / "artifacts" / "scalars.csv"
 
     rows: list[dict[str, float]] = []
     source = "scalars.csv"
-    if parity_txt.is_file():
+    if parity_zarr_stages.is_dir():
+        for stage_dir in sorted(p for p in parity_zarr_stages.iterdir() if p.is_dir()):
+            table_dir = stage_dir / "table"
+            if (table_dir / ".zarray").is_file() and (table_dir / ".zattrs").is_file():
+                z_rows = parse_parity_table_zarr(table_dir)
+                if z_rows:
+                    rows = z_rows
+                    source = "parity_table.zarr"
+                    break
+
+    if not rows and parity_txt.is_file():
         txt_rows = parse_parity_table_txt(parity_txt)
         if txt_rows:
             rows = txt_rows
@@ -824,7 +894,7 @@ def load_aligned_parity_series(
                 rows.append({k: float(v) for k, v in r.items()})
 
     if not rows:
-        raise RuntimeError(f"{name}: neither parity_table.txt nor scalars.csv produced rows in {zarr_dir}")
+        raise RuntimeError(f"{name}: neither parity_table.zarr, parity_table.txt, nor scalars.csv produced rows in {zarr_dir}")
 
     t0_candidate = min(rows, key=lambda r: abs(r["time"] - 0.0))
     t0_available = abs(t0_candidate["time"] - 0.0) <= 5e-15
@@ -1269,7 +1339,16 @@ def main(argv: list[str] | None = None) -> int:
         run_fem_sweep(cfg, "gpu", payload)
         run_fem_sweep(cfg, "cpu", payload)
     if "parity" in phases:
-        run_parity_suite(cfg, payload, shared_libs=shared_libs)
+        parity_res = run_parity_suite(cfg, payload, shared_libs=shared_libs)
+        bad_parity = [
+            f"{name}(status={(parity_res.get(name) or {}).get('status')!r}, t0={(parity_res.get(name) or {}).get('t0_available')!r})"
+            for name, _, _, _ in PARITY_CASES
+            if (parity_res.get(name) or {}).get("status") != "ok"
+            or not (parity_res.get(name) or {}).get("t0_available")
+        ]
+        if bad_parity:
+            print(f"ERROR: parity verification failed: {', '.join(bad_parity)}", file=sys.stderr, flush=True)
+            return 1
 
     print("\nPHASE 2 SUITE COMPLETED CLEANLY.", flush=True)
     return 0

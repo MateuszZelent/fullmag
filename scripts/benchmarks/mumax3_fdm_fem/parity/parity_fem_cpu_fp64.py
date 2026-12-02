@@ -58,7 +58,7 @@ study.stages.add_run(100e-12).autosave(
     fm.StageAutosave(
         target="parity_table",
         layout="continuous",
-        format="txt",
+        format="zarr",
         table=fm.TableAutosave(
             t_sampl=1e-12,
             quantities=["step", "t", "mx", "my", "mz", "e_ex", "e_demag", "e_ext", "e_total"],

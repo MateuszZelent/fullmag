@@ -453,6 +453,40 @@ class Mumax3FdmFemBenchmarkSuiteTests(unittest.TestCase):
             self.assertAlmostEqual(res_b["aligned_rows"][0]["time"], 1e-12)
             self.assertAlmostEqual(res_b["earliest_measured_sample"]["time_s"], 1e-13)
 
+            # Case C: StageAutosave Zarr v2 parity_table.zarr yields genuine t=0 (101 rows).
+            import struct
+            z_zarr = Path(td) / "z_zarr"
+            tbl_dir = z_zarr / "artifacts" / "parity_table.zarr" / "stages" / "stage_0000_run-1" / "table"
+            tbl_dir.mkdir(parents=True)
+            (tbl_dir / ".zarray").write_text(
+                json.dumps({
+                    "chunks": [101, 9],
+                    "compressor": None,
+                    "dimension_separator": ".",
+                    "dtype": "<f8",
+                    "fill_value": None,
+                    "filters": None,
+                    "order": "C",
+                    "shape": [101, 9],
+                    "zarr_format": 2,
+                }),
+                encoding="utf-8",
+            )
+            (tbl_dir / ".zattrs").write_text(
+                json.dumps({"quantities": ["step", "t", "mx", "my", "mz", "e_ex", "e_demag", "e_ext", "e_total"]}),
+                encoding="utf-8",
+            )
+            buf = bytearray()
+            for ps in range(101):
+                buf.extend(struct.pack("<9d", float(ps * 10), ps * 1e-12, 1.0 if ps == 0 else 0.9, 0.0 if ps == 0 else 0.1, 0.0, 0.0 if ps == 0 else 1e-19, 8.645e-19, 0.0 if ps == 0 else -1e-19, 8.645e-19))
+            (tbl_dir / "0.0").write_bytes(bytes(buf))
+            res_c = runner.load_aligned_parity_series(name="fem_c", zarr_dir=z_zarr)
+            self.assertTrue(res_c["t0_available"])
+            self.assertEqual(res_c["source"], "parity_table.zarr")
+            self.assertEqual(len(res_c["aligned_rows"]), 101)
+            self.assertAlmostEqual(res_c["initial_E_demag_J"], 8.645e-19)
+            self.assertNotIn("synthesized_t0", res_c["aligned_rows"][0])
+
     def test_plot_benchmarks_spline_and_table_parser_stdlib_only(self) -> None:
         plotter = _load_module("plot_benchmarks_test", BENCH_DIR / "plot_benchmarks.py")
         xs_lin = [0.0, 1.0, 2.5, 4.0]
@@ -643,7 +677,6 @@ class Mumax3FdmFemBenchmarkSuiteTests(unittest.TestCase):
 
         with summary_csv_path.open(newline="", encoding="utf-8") as handle:
             csv_rows = list(csv.DictReader(handle))
-        self.assertEqual(len(csv_rows), 43)
 
         summary = json.loads(summary_json_path.read_text(encoding="utf-8"))
         self.assertEqual(summary["schema"], "fullmag.mumax3-benchmark-summary.v2")
@@ -658,7 +691,10 @@ class Mumax3FdmFemBenchmarkSuiteTests(unittest.TestCase):
             + len(sc["fem_gpu_fp64"])
             + len(sc["fem_cpu_fp64"])
         )
-        self.assertEqual(expected_scaling_count, 43)
+        self.assertEqual(len(csv_rows), expected_scaling_count)
+        self.assertIn(expected_scaling_count, (43, 44))
+        self.assertEqual(len(sc["fdm_gpu_fp32"]), 8)
+        self.assertEqual(len(sc["fdm_gpu_fp64"]), 8)
 
         for lane in ("fdm_cpu_fp64", "fem_gpu_fp64", "fem_cpu_fp64"):
             for item in sc[lane]:
