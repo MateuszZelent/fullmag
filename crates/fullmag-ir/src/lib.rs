@@ -47,6 +47,8 @@ pub mod output_storage;
 pub mod object_binding;
 pub mod physics_object;
 pub mod plan;
+mod fdm_plane_stress;
+pub use fdm_plane_stress::{fdm_surface_face_code, FdmThomsenProfile};
 pub mod planar_monitor;
 pub mod project_output_policy;
 pub mod quantities;

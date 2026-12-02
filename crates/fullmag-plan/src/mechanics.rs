@@ -4791,6 +4791,7 @@ pub(crate) fn lower_fdm_mechanics(
             mag_subgrid_offset,
             material_id_mask,
             has_air_voids,
+            stationary_magnetic_materials: Vec::new(),
             materials_voigt_lab: materials_resolved,
             interface_cell_thetas,
             boundary_conditions,

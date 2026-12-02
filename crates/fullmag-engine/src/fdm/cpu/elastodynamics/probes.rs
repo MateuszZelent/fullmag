@@ -130,6 +130,7 @@ fn make_base_plan(
         mag_subgrid_offset: [0, 0, 0],
         material_id_mask: mask,
         has_air_voids: false,
+        stationary_magnetic_materials: Vec::new(),
         materials_voigt_lab: materials,
         interface_cell_thetas: Vec::new(),
         boundary_conditions: Vec::new(),
@@ -974,7 +975,7 @@ fn probe_plane_stress_2d_anisotropic() -> Result<String, EngineError> {
         [2, 2, 1],
         [10.0e-9, 10.0e-9, 2.0e-9],
         FdmMechanicalLayoutIR::PlaneStress2D,
-        FdmMechanicalModeIR::VerletSubcycled,
+        FdmMechanicalModeIR::Quasistatic,
         vec![mat_fm],
         vec![1; 4],
     );
@@ -1083,6 +1084,12 @@ fn probe_plane_stress_2d_anisotropic() -> Result<String, EngineError> {
     // 3. Condensed Kelvin–Voigt viscosity damping in PlaneStress2D (no drives, initial velocity -> energy decays!)
     let mut plan_visc = plan_fm.clone();
     plan_visc.acoustic_drives.clear();
+    plan_visc.mode = FdmMechanicalModeIR::VerletSubcycled;
+    let mut inplane_eta = [[0.0; 6]; 6];
+    for a in [0, 1, 5] { inplane_eta[a][a] = eta_ps[a][a]; }
+    plan_visc.materials_voigt_lab[0].damping = MechanicalDampingIR::KelvinVoigt {
+        viscosity_voigt_pa_s: mat6_to_upper21(&inplane_eta),
+    };
     let mut eng_visc = FdmCpuElastodynamicsEngine::new(&plan_visc, [false, false, false])?;
     let mut st_v = eng_visc.initial_state();
     for i in 0..eng_visc.grid.n_fx {
@@ -3034,4 +3041,94 @@ fn probe_lysmer_kuhlemeyer_and_tabulated_envelope() -> Result<String, EngineErro
         missing_artifact_failed_closed,
         extrapolation_error_failed_closed
     ))
+}
+
+#[cfg(test)]
+mod plane_stress_relaxation_tests {
+    use super::*;
+    use rustfft::num_complex::Complex64;
+
+    #[test]
+    fn exact_dynamic_schur_detects_a_missing_plane_stress_state() {
+        let w = Complex64::new(0.0, 1.0);
+        let full = 2.0 + w - 1.0 / (2.0 + w);
+        assert!((full - Complex64::new(1.6, 1.2)).norm() < 1e-14);
+        assert!(((-1.0 / (2.0 + w)) - Complex64::new(-0.4, 0.2)).norm() < 1e-14);
+        assert_eq!((2.0 + w) * -0.5 + 1.0, Complex64::new(0.0, -0.5));
+        assert!((full - Complex64::new(1.5, 1.25)).norm() > 0.1);
+
+        for scale in [1.0e-14, 1.0, 1.0e11] {
+            let mut c = [[0.0; 6]; 6];
+            let mut eta = [[0.0; 6]; 6];
+            for i in 0..6 { c[i][i] = 2.0 * scale; eta[i][i] = scale; }
+            c[0][2] = scale;
+            c[2][0] = scale;
+            let mat = make_material_plan(1, "film", false, 5000.0, &c,
+                MechanicalDampingIR::KelvinVoigt { viscosity_voigt_pa_s: mat6_to_upper21(&eta) },
+                None, false, false);
+            let mut plan = make_base_plan([2,2,1], [1e-9;3], FdmMechanicalLayoutIR::PlaneStress2D,
+                FdmMechanicalModeIR::VerletSubcycled, vec![mat], vec![1;4]);
+            for mode in [FdmMechanicalModeIR::VerletSubcycled, FdmMechanicalModeIR::ImexZHevi,
+                         FdmMechanicalModeIR::ImplicitHht] {
+                plan.mode = mode;
+                assert!(plan.validate_plane_stress_viscosity().unwrap_err().contains("in-plane strain rate"));
+            }
+            plan.mode = FdmMechanicalModeIR::Quasistatic;
+            assert!(plan.validate_plane_stress_viscosity().is_ok());
+            plan.mode = FdmMechanicalModeIR::VerletSubcycled;
+            plan.layout = FdmMechanicalLayoutIR::VirieuxSplitAnis;
+            assert!(plan.validate_plane_stress_viscosity().is_ok());
+        }
+    }
+
+    #[test]
+    fn memoryless_sources_are_tested_on_their_traction_directions() {
+        let c = cubic_mat6(2.0, 0.5, 1.0);
+        let b1_only = MagnetostrictionLawIR::Cubic { name: "c".into(), b1: 1.0, b2: 0.0 };
+        let row = make_material_plan(1, "film", true, 1.0, &c,
+            MechanicalDampingIR::Rayleigh { alpha_r_per_s: 0.0, beta_r_s: 1e-14 },
+            Some(b1_only), false, false);
+        let mut p = make_base_plan([2,2,1], [1e-9;3], FdmMechanicalLayoutIR::PlaneStress2D,
+            FdmMechanicalModeIR::VerletSubcycled, vec![row], vec![1;4]);
+        assert!(p.validate_plane_stress_viscosity().unwrap_err().contains("magnetostrictive"));
+        p.stationary_magnetic_materials.push(1);
+        p.loads.push(fullmag_ir::MechanicalLoadIR::PrescribedStress {stress:[0.,0.,1.,0.,0.,0.]});
+        assert!(p.validate_plane_stress_viscosity().is_ok());
+        p.acoustic_drives.push(ResolvedAcousticDrivePlanIR {
+            drive_id: "pump".into(), object_id:"film".into(), geometry_name:"film".into(),
+            drive: AcousticDriveIR::PicosecondLaserStrain { drive_id:"pump".into(), object_id:"film".into(),
+                surface:"x+".into(), sigma_peak_pa:1.0, absorption_depth_m:1e-8, spot_radius_m:None,
+                t0_s:0.0, tau_rise_s:1e-12, tau_cool_s:1e-9 },
+        });
+        assert!(p.validate_plane_stress_viscosity().unwrap_err().contains("laser"));
+
+        let AcousticDriveIR::PicosecondLaserStrain { absorption_depth_m, .. } = &mut p.acoustic_drives[0].drive else { unreachable!() };
+        *absorption_depth_m = 1e-20;
+        assert!(p.validate_plane_stress_viscosity().is_ok());
+        let AcousticDriveIR::PicosecondLaserStrain { absorption_depth_m, .. } = &mut p.acoustic_drives[0].drive else { unreachable!() };
+        *absorption_depth_m = 1e-8;
+
+        let mut opposite = p.acoustic_drives[0].clone();
+        let AcousticDriveIR::PicosecondLaserStrain { sigma_peak_pa, .. } = &mut opposite.drive else { unreachable!() };
+        *sigma_peak_pa = -1.0;
+        p.acoustic_drives.push(opposite);
+        assert!(p.validate_plane_stress_viscosity().is_ok());
+        p.acoustic_drives.pop();
+
+        // Only transverse yz is viscous. Both laser and axial B1-only sources lie
+        // in the kernel of eta_bb C_bb^-1 in this crystal orientation.
+        let mut eta = [[0.;6];6];
+        eta[3][3] = 1e-14;
+        p.materials_voigt_lab[0].damping = MechanicalDampingIR::Combined {
+            eta_m_per_s: 1.0, viscosity_voigt_pa_s: mat6_to_upper21(&eta) };
+        p.stationary_magnetic_materials.clear();
+        assert!(p.validate_plane_stress_viscosity().is_ok());
+        let h = 0.5_f64.sqrt();
+        p.materials_voigt_lab[0].crystal_rotation_so3 = [[1.,0.,0.],[0.,h,-h],[0.,h,h]];
+        assert!(p.validate_plane_stress_viscosity().unwrap_err().contains("magnetostrictive"));
+        p.acoustic_drives.clear();
+        p.materials_voigt_lab[0].damping = MechanicalDampingIR::MassProportional {eta_m_per_s:1.0};
+        assert!(p.validate_plane_stress_viscosity().is_ok());
+    }
+
 }

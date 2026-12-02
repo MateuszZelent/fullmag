@@ -1276,6 +1276,9 @@ pub struct FdmElastodynamicsPlanIR {
     /// Whether `mech_grid` contains any air/void cells (`material_id == 0`).
     pub has_air_voids: bool,
     pub materials_voigt_lab: Vec<ResolvedElasticMaterialPlanIR>,
+    /// Material IDs for which every active magnetic spin is frozen during this stage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stationary_magnetic_materials: Vec<u16>,
     /// Sparse per-cell localized interface stabilizers `theta_cell < 1.0` computed from exact
     /// 4-cell Virieux shear-edge harmonic averages; cells not listed retain exact `theta_cell = 1.0`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

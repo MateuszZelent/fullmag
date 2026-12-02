@@ -322,7 +322,10 @@ mod native_impl {
                 mat_b4.push(b4);
                 mat_iso_b.push(ed.iso_b_pa);
                 mat_include_rotation.push(if row.include_lattice_rotation { 1 } else { 0 });
-                mat_is_ferromagnet.push(if row.is_ferromagnet { 1 } else { 0 });
+                let stationary = elasto.stationary_magnetic_materials.contains(&row.material_id);
+                mat_is_ferromagnet.push(if !row.is_ferromagnet { 0 } else if stationary {
+                    1 | ffi::FULLMAG_FDM_MAGNETIC_MATERIAL_STATIONARY
+                } else { 1 });
                 mat_aniso_ref_stress_free.push(
                     if row.anisotropy_reference == AnisotropyReferenceIR::StressFree {
                         1

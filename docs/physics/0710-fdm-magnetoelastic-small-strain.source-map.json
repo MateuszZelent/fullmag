@@ -30,6 +30,11 @@
   ],
   "equations": [
     {
+      "id": "eq-fdm-transient-plane-stress",
+      "symbols": ["e_membrane", "p_membrane", "eta_membrane"],
+      "sources": ["source-fdm-membrane-admission", "source-fdm-membrane-native", "source-fdm-virieux-grid"]
+    },
+    {
       "id": "eq-fdm-virieux-adjoint",
       "symbols": ["u_f", "v_f", "m_c", "H_mel_c", "U_elim", "theta_c", "V_c"],
       "sources": [
@@ -70,6 +75,9 @@
     }
   ],
   "symbols": [
+    {"id": "e_membrane", "latex": "$e_a,e_b$", "meaning": "retained and eliminated engineering strains", "si_unit": "$1$"},
+    {"id": "p_membrane", "latex": "$p_b$", "meaning": "transverse eigenstress supplied by each cell source", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "eta_membrane", "latex": "$\\eta$", "meaning": "laboratory-frame Kelvin–Voigt viscosity tensor", "si_unit": "$\\mathrm{Pa\\,s}$"},
     {"id": "u_f", "latex": "$\\mathbf{u}_f$", "meaning": "face-staggered mechanical displacement", "si_unit": "$\\mathrm{m}$"},
     {"id": "v_f", "latex": "$\\mathbf{v}_f$", "meaning": "face-staggered mechanical velocity", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
     {"id": "m_c", "latex": "$\\mathbf{m}_c$", "meaning": "cell-centered reduced magnetization", "si_unit": "$1$"},
@@ -86,6 +94,18 @@
     {"id": "c_safety", "latex": "$c_{\\text{safety}}$", "meaning": "CFL safety factor", "si_unit": "$1$"}
   ],
   "sources": [
+    {
+      "id": "source-fdm-membrane-admission",
+      "path": "crates/fullmag-ir/src/fdm_plane_stress.rs",
+      "symbol": "validate_plane_stress_viscosity",
+      "responsibility": "Admission of instantaneous transverse strain recovery for transient FDM, including the spatial support and stress directions of time-dependent sources."
+    },
+    {
+      "id": "source-fdm-membrane-native",
+      "path": "backends/fdm/core/plane_stress_viscosity.hpp",
+      "symbol": "plane_stress_traction_error",
+      "responsibility": "CPU and CUDA descriptor admission based on the resolved transverse viscous traction, magnetic sample support and compiled laser loads."
+    },
     {
       "id": "source-fdm-hmel",
       "path": "crates/fullmag-engine/src/magnetoelastic.rs",

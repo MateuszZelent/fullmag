@@ -1331,20 +1331,6 @@ pub struct AcousticDriveEvaluator {
     pub has_face_forces: bool,
 }
 
-fn parse_surface_face_code(surface: &str) -> Option<(usize, i8)> {
-    let trimmed = surface.trim().to_ascii_lowercase();
-    let tok = trimmed.rsplit_once(':').map_or(trimmed.as_str(), |(_, f)| f);
-    match tok {
-        "x-" | "-x" | "xmin" | "left" => Some((0, -1)),
-        "x+" | "+x" | "xmax" | "right" => Some((0, 1)),
-        "y-" | "-y" | "ymin" | "front" => Some((1, -1)),
-        "y+" | "+y" | "ymax" | "back" => Some((1, 1)),
-        "z-" | "-z" | "zmin" | "bottom" => Some((2, -1)),
-        "z+" | "+z" | "zmax" | "top" => Some((2, 1)),
-        _ => None,
-    }
-}
-
 /// 4-point Gauss–Legendre nodes & weights on `[-0.5, +0.5]`.
 const GL4_NODES: [f64; 4] = [-0.430_568_155_797_026_3, -0.169_990_521_792_428_13, 0.169_990_521_792_428_13, 0.430_568_155_797_026_3];
 const GL4_WEIGHTS: [f64; 4] = [0.173_927_422_568_726_92, 0.326_072_577_431_273_1, 0.326_072_577_431_273_1, 0.173_927_422_568_726_92];
@@ -1450,7 +1436,7 @@ impl AcousticDriveEvaluator {
                     envelope,
                     ..
                 } => {
-                    let (norm_axis, sign) = parse_surface_face_code(surface).ok_or_else(|| {
+                    let (norm_axis, sign) = fullmag_ir::fdm_surface_face_code(surface).ok_or_else(|| {
                         EngineError::new(format!("unsupported IDT surface '{surface}'"))
                     })?;
                     let area_f = grid.vc / grid.cell_m[norm_axis];
@@ -1573,7 +1559,7 @@ impl AcousticDriveEvaluator {
                     tau_cool_s,
                     ..
                 } => {
-                    let (norm_axis, sign) = parse_surface_face_code(surface).ok_or_else(|| {
+                    let (norm_axis, sign) = fullmag_ir::fdm_surface_face_code(surface).ok_or_else(|| {
                         EngineError::new(format!("unsupported laser surface '{surface}'"))
                     })?;
                     let (bmin, bmax) = obj_bounds
@@ -1587,17 +1573,9 @@ impl AcousticDriveEvaluator {
                                 grid.origin[2] + grid.nz as f64 * grid.cell_m[2],
                             ],
                         ));
-                    let center = [
-                        0.5 * (bmin[0] + bmax[0]),
-                        0.5 * (bmin[1] + bmax[1]),
-                        0.5 * (bmin[2] + bmax[2]),
-                    ];
-                    let surface_coord = if sign > 0 {
-                        bmax[norm_axis]
-                    } else {
-                        bmin[norm_axis]
-                    };
-                    let zeta = absorption_depth_m.max(1.0e-30);
+                    let profile = fullmag_ir::FdmThomsenProfile::new(
+                        norm_axis, sign, bmin, bmax, *absorption_depth_m, *spot_radius_m,
+                    );
                     let mut cell_stresses = Vec::new();
                     for c in 0..grid.cell_count() {
                         if grid.material_id_mask[c] == 0 {
@@ -1608,22 +1586,7 @@ impl AcousticDriveEvaluator {
                                 continue;
                             }
                         }
-                        let pos = grid.cell_position(c);
-                        let depth = ((surface_coord - pos[norm_axis]) * sign as f64).max(0.0);
-                        let mut weight = (-depth / zeta).exp();
-                        if let Some(r0) = spot_radius_m {
-                            if *r0 > 0.0 {
-                                let mut r2 = 0.0;
-                                for a in 0..3 {
-                                    if a != norm_axis {
-                                        let da = pos[a] - center[a];
-                                        r2 += da * da;
-                                    }
-                                }
-                                weight *= (-r2 / (r0 * r0)).exp();
-                            }
-                        }
-                        if weight > 1.0e-12 {
+                        if let Some(weight) = profile.weight(grid.cell_position(c)) {
                             // Compressive thermoelastic eigenstress: sigma_laser = -sigma_peak * exp(-d/zeta) * I
                             cell_stresses.push((c, -sigma_peak_pa * weight));
                             has_cell_stresses = true;
@@ -1641,7 +1604,7 @@ impl AcousticDriveEvaluator {
                     traction_phasor_pa,
                     ..
                 } => {
-                    let (norm_axis, sign) = parse_surface_face_code(surface).ok_or_else(|| {
+                    let (norm_axis, sign) = fullmag_ir::fdm_surface_face_code(surface).ok_or_else(|| {
                         EngineError::new(format!("unsupported harmonic surface '{surface}'"))
                     })?;
                     let area_f = grid.vc / grid.cell_m[norm_axis];

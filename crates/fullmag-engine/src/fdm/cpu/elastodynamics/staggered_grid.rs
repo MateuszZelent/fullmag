@@ -1263,6 +1263,7 @@ impl StaggeredVirieuxGrid {
             }
         }
 
+        plan.validate_plane_stress_viscosity().map_err(EngineError::new)?;
         let is_plane_stress = plan.layout == FdmMechanicalLayoutIR::PlaneStress2D;
         let mut materials = Vec::with_capacity(plan.materials_voigt_lab.len());
         for row in &plan.materials_voigt_lab {

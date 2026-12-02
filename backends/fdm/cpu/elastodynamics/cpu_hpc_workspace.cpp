@@ -9,6 +9,7 @@
  * (`staggered_operators_avx512.cpp`, `imex_z_thomas_avx512.cpp`) on AVX-512 CPUs.
  */
 
+#include "../../core/plane_stress_viscosity.hpp"
 #include "elastodynamics_cpu.hpp"
 #include "../../core/viscous_stress.hpp"
 
@@ -2179,6 +2180,12 @@ bool cpu_hpc_workspace_init(
         if (ws.plane_stress_2d) build_plane_stress_condensation_cpu(mat);
         ws.materials[mid] = mat;
     }
+
+    if (ws.plane_stress_2d && (desc.mode == FULLMAG_FDM_MECH_MODE_VERLET_SUBCYC ||
+            desc.mode == FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI || desc.mode == FULLMAG_FDM_MECH_MODE_IMPLICIT_HHT) &&
+        !mel::validate_plane_stress_viscosity(ws.materials, ws.material_id_mask, mel::magnetic_extension(ext),
+            ext ? ext->mat_is_ferromagnet : nullptr, ext ? ext->drive_cell_entries : nullptr,
+            ext ? ext->drive_cell_count : 0u, ext ? ext->drive_meta : nullptr, ext ? ext->drive_meta_count : 0u, err_out)) return false;
 
     /* Fallback CFL dt_mech_s when caller binds via C ABI without ext->dt_mech_s */
     if (!(ws.dt_mech_s > 0.0)) {

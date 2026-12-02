@@ -3170,6 +3170,10 @@ typedef struct fullmag_fdm_elastodynamics_ext_desc_v1 {
  * cell_weight = intersection volume / mechanical volume. AoS spin/field arrays
  * on a CPU handle created with this extension have sample_count triples in CSR order.
  * Layer field assembly uses the separate transpose weights intersection/native volume. */
+/* Magnetic extension v2 only: bit on a nonzero mat_is_ferromagnet entry
+ * certifies that all magnetic samples of this material are fixed during the run. */
+#define FULLMAG_FDM_MAGNETIC_MATERIAL_STATIONARY 0x80u
+
 typedef struct fullmag_fdm_magnetic_sample_v1 {
     double cell_weight;
     double ms;

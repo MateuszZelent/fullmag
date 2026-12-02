@@ -60,10 +60,37 @@ via exact static Schur condensation of the out-of-plane engineering strains
 $\mathbf{e}_b = (\varepsilon_{zz}, 2\varepsilon_{yz}, 2\varepsilon_{xz})^{\mathsf{T}}$ onto the
 in-plane strains $\mathbf{e}_a = (\varepsilon_{xx}, \varepsilon_{yy}, 2\varepsilon_{xy})^{\mathsf{T}}$:
 $\mathbf{e}_b = -\mathbf{C}_{bb}^{-1}(\mathbf{C}_{ba}\mathbf{e}_a + \mathbf{p}_b)$
-with $\mathbf{p}_b = (\sigma_{zz}^{\text{mel}}, \sigma_{yz}^{\text{mel}}, \sigma_{xz}^{\text{mel}})^{\mathsf{T}}$
+with $\mathbf{p}_b=(p_{zz},p_{yz},p_{xz})^{\mathsf T}$ the sum of magnetic, imposed and drive eigenstresses
 and condensed in-plane stiffness $\widetilde{\mathbf{C}}_{aa} = \mathbf{C}_{aa} - \mathbf{C}_{ab}\mathbf{C}_{bb}^{-1}\mathbf{C}_{ba}$
 (which reduces in orthotropic/cubic symmetry where $\mathbf{C}_{ab}^{\text{shear}} = \mathbf{0}$ to
 the scalar closure $\varepsilon_{zz}^* = -(C_{13}\varepsilon_{xx} + C_{23}\varepsilon_{yy} + \sigma_{zz}^{\text{mel}})/C_{33}$).
+
+For dynamic Kelvin–Voigt response the out-of-plane equation and the residual
+traction from instantaneous reconstruction, with $S=C_{bb}^{-1}C_{ba}$, are
+
+```{math}
+:label: eq-fdm-transient-plane-stress
+\begin{aligned}
+ C_{bb} e_b + \eta_{bb} \dot e_b &= -C_{ba}e_a-\eta_{ba}\dot e_a-p_b(t),\\
+ r_b &= (\eta_{ba}-\eta_{bb}S)\dot e_a-\eta_{bb}C_{bb}^{-1}\dot p_b .
+\end{aligned}
+```
+
+A time-domain membrane without an internal strain state therefore requires
+$\eta_{ba}=\eta_{bb}S$ and $\eta_{bb}C_{bb}^{-1}\dot p_b=0$ on every variable
+source direction of each material. Constant eigenstress contributes only to the
+static recovery. Surface forces enter the in-plane balance; a Thomsen pulse produces
+isotropic cell stress and can excite $p_{zz}$. The check uses each discretized pulse profile and sums signed co-timed pulses of identical shape per cell. Magnetostriction is tested in the
+laboratory frame on the five independent variations of the unit-spin quadratic
+tensor. Frozen moments supply constant eigenstress. Static relaxation and a
+prescribed strain have no rate condition. A transient film that needs the omitted
+state is rejected at setup. A 3D calculation with resolved thickness retains that
+response. The 3D harmonic solver already requires a 3D layout.
+
+For harmonic excitation the eliminated stiffness is the Schur complement of
+$C+i\omega\eta$. For $C=\left(\begin{smallmatrix}2&1\\1&2\end{smallmatrix}\right)$ Pa,
+$\eta=I$ Pa s and $\omega=1$ rad/s it equals $1.6+1.2i$ Pa. The static
+projection gives $1.5+1.25i$ Pa and leaves traction $-0.5i$ Pa at unit in-plane strain.
 
 Cell-center shear reconstruction $\overline{\varepsilon}_{ab,c} = (\mathcal{I}_{c \leftarrow e_{ab}} \varepsilon_{ab})_c$
 and $\overline{\omega}_{ab,c} = (\mathcal{I}_{c \leftarrow e_{ab}} \omega_{ab})_c$ averages the 4
@@ -201,6 +228,9 @@ unconditionally stable stiff $\mathcal{O}(\Delta t)$ convergence when $\Delta t\
 
 | Token | Meaning | SI unit |
 |---|---|---|
+| $e_a,e_b$ | retained and eliminated engineering strains | $1$ |
+| $p_b$ | transverse eigenstress supplied by each cell source | $\mathrm{Pa}$ |
+| $\eta$ | laboratory-frame Kelvin–Voigt viscosity tensor | $\mathrm{Pa\,s}$ |
 | $\mathbf{u}_f$ | face-staggered mechanical displacement | $\mathrm{m}$ |
 | $\mathbf{v}_f$ | face-staggered mechanical velocity | $\mathrm{m\,s^{-1}}$ |
 | $\mathbf{m}_c$ | cell-centered reduced magnetization | $1$ |
@@ -476,6 +506,8 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 |---|---|---|---|
 | `crates/fullmag-engine/src/magnetoelastic.rs` | `h_mel_single_with_ms` | Mode 1 prescribed-strain single-cell effective field evaluator (FDM CPU). | `implemented` |
 | `crates/fullmag-engine/src/fdm/cpu/fields/magnetoelastic.rs` | `magnetoelastic_field_add_into_soa` | Mode 1 FDM CPU SoA hot-path field accumulator. | `implemented` |
+| `crates/fullmag-ir/src/fdm_plane_stress.rs` | `validate_plane_stress_viscosity` | Tests the transverse viscous traction and time-dependent eigenstress directions in each active membrane material. | `implemented` |
+| `backends/fdm/core/plane_stress_viscosity.hpp` | `plane_stress_traction_error` | Applies the dynamic membrane admission conditions to the native CPU and CUDA descriptors. | `implemented` |
 | `crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs` | `StaggeredVirieuxGrid` | Staggered 3D Virieux grid, localized interface $\theta_c$ stabilizer, `PlaneStress2D` 3-equation Schur condensation, and exact Theorem 1.1 Melcher $\mathcal{O}(\omega^2)$ adjoint operators (FDM CPU). | `implemented` |
 | `crates/fullmag-engine/src/fdm/cpu/elastodynamics/boundary_closure.rs` | `solve_boundary_ghost_closure` | Variational Schur ghost-cell elimination on 6 faces and 12 corner edges with L-stable viscoelastic `BDF2`/`BDF1` closure and Variant A $\to$ Variant B fallback (FDM CPU). | `implemented` |
 | `crates/fullmag-engine/src/fdm/cpu/elastodynamics/verlet_multirate.rs` | `step_verlet_substep` | Symplectic Velocity-Verlet substep, Kelvin–Mandel explicit CFL bound, and FSAL-preserving Hermite multirate coupling (FDM CPU). | `implemented` |

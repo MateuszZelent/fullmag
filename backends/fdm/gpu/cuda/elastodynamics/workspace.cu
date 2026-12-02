@@ -10,6 +10,7 @@
  * `fullmag_fdm_receipt_cuda_memcpy[_async]`.
  */
 
+#include "../../../core/plane_stress_viscosity.hpp"
 #include "elastodynamics_gpu.hpp"
 #include "../../../core/viscous_stress.hpp"
 
@@ -1636,6 +1637,15 @@ bool elasto_bind_workspace(
 
         if (ws->plane_stress_2d) build_plane_stress_condensation(mat);
         ws->h_materials[mid] = mat;
+    }
+
+    if (ws->plane_stress_2d && (desc.mode == FULLMAG_FDM_MECH_MODE_VERLET_SUBCYC ||
+            desc.mode == FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI || desc.mode == FULLMAG_FDM_MECH_MODE_IMPLICIT_HHT) &&
+        !mel::validate_plane_stress_viscosity(ws->h_materials, ws->h_material_id_mask, quadrature,
+            ext ? ext->mat_is_ferromagnet : nullptr, ext ? ext->drive_cell_entries : nullptr,
+            ext ? ext->drive_cell_count : 0u, ext ? ext->drive_meta : nullptr, ext ? ext->drive_meta_count : 0u, ctx.last_error)) {
+        elasto_free_workspace(ctx);
+        return false;
     }
 
     /* Fallback CFL dt_mech_s when caller binds via C ABI without ext->dt_mech_s */
