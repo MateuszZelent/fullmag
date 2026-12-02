@@ -662,6 +662,46 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                         g8._run_mpi_parity(Path(directory))
                 self.assertEqual(list(Path(directory).iterdir()), [])
 
+    def test_spectral_equilibrium_uses_the_indexed_final_field_and_its_native_residual(self) -> None:
+        import hashlib
+        from examples.validation._mechanical_equilibrium_snapshot import final_displacement
+
+        with TemporaryDirectory() as directory:
+            out = Path(directory)
+            field = out / "fields/u"
+            field.mkdir(parents=True)
+            index = out / "frames.json"
+            summary = dict(status="completed", output_dir=str(out), final_step=7, final_elastic_residual_norm=1.1e-15)
+            def save(step):
+                path = field / f"step_{step:06d}.json"
+                data = dict(observable="u", step=step, time=0.0, component_order="xyz", component_count=3,
+                            unit="m", scope="mech_submesh", location="node", values=[step*1e-12, 0.0, 0.0])
+                path.write_text(json.dumps(data))
+                return dict(step=step, time_s=0.0, quantity_ids=["u"], path=str(path.relative_to(out)))
+            first = save(0)
+            index.write_text(json.dumps(dict(frames=[first])))
+            with self.assertRaisesRegex(ValueError, "final step"):
+                final_displacement(out, summary, "node")
+            last = save(7)
+            index.write_text(json.dumps(dict(frames=[first, last])))
+            eq, raw = final_displacement(out, summary, "node")
+            self.assertEqual(eq["elastic_residual_norm"], summary["final_elastic_residual_norm"])
+            self.assertEqual(eq["u0_sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(json.loads(raw)["values"][0], 7e-12)
+            index.write_text(json.dumps(dict(frames=[dict(last, quantity_ids=["m", "u"], path="fields")])))
+            self.assertEqual(final_displacement(out, summary, "node"), (eq, raw))
+            for bad in (dict(summary, final_step=6), dict(summary, final_elastic_residual_norm=float("nan")),
+                        dict(summary, final_elastic_residual_norm=1e-4), dict(summary, output_dir=str(field))):
+                with self.assertRaises(ValueError):
+                    final_displacement(out, bad, "node")
+            index.write_text(json.dumps(dict(frames=[last, last])))
+            with self.assertRaisesRegex(ValueError, "final step"):
+                final_displacement(out, summary, "node")
+            last["path"] = first["path"]
+            index.write_text(json.dumps(dict(frames=[last])))
+            with self.assertRaisesRegex(ValueError, "displacement metadata"):
+                final_displacement(out, summary, "node")
+
     def test_g8_supports_mpi_batch_import_hook(self) -> None:
         g8_source = (REPO_ROOT / G_SCRIPTS[7][1]).read_text(encoding="utf-8")
         self.assertIn(

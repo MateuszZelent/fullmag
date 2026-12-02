@@ -1346,6 +1346,8 @@ impl Drop for ArtifactPipeline {
 pub(crate) struct ArtifactRecorder {
     field_snapshots: Vec<FieldSnapshot>,
     field_snapshot_count: usize,
+    #[cfg(feature = "fem-native")]
+    last_field_samples: std::collections::BTreeMap<String, Option<(u64, f64)>>,
     /// Every accepted time-domain solver step, independent of user-visible
     /// scalar/field output cadence.  The diagnostics writer consumes this
     /// trace after execution; it must not be confused with `RunResult.steps`,
@@ -1383,6 +1385,8 @@ impl ArtifactRecorder {
         Self {
             field_snapshots: Vec::new(),
             field_snapshot_count: 0,
+            #[cfg(feature = "fem-native")]
+            last_field_samples: Default::default(),
             solver_steps: Vec::new(),
             cpu_adaptive_attempts: Vec::new(),
             terminal_history_enabled: false,
@@ -1410,6 +1414,8 @@ impl ArtifactRecorder {
         Self {
             field_snapshots: Vec::new(),
             field_snapshot_count: 0,
+            #[cfg(feature = "fem-native")]
+            last_field_samples: Default::default(),
             solver_steps: Vec::new(),
             cpu_adaptive_attempts: Vec::new(),
             terminal_history_enabled: false,
@@ -1653,6 +1659,19 @@ impl ArtifactRecorder {
         Ok(())
     }
 
+    /// Only the native FEM finalizer needs to deduplicate scheduled terminal fields.
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn track_fem_field_samples<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        self.last_field_samples = names.into_iter()
+            .map(|name| (name.to_owned(), None))
+            .collect();
+    }
+
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn last_field_sample(&self, name: &str) -> Option<(u64, f64)> {
+        self.last_field_samples.get(name).copied().flatten()
+    }
+
     pub(crate) fn record_field_snapshot(
         &mut self,
         snapshot: FieldSnapshot,
@@ -1666,6 +1685,10 @@ impl ArtifactRecorder {
         schedule_time_s: f64,
         snapshot: FieldSnapshot,
     ) -> Result<ArtifactEnqueueMetrics, RunError> {
+        #[cfg(feature = "fem-native")]
+        let stamp = self.last_field_samples
+            .get_mut(snapshot.name.as_str())
+            .map(|slot| (slot, (snapshot.step, snapshot.time)));
         let mut metrics = ArtifactEnqueueMetrics::default();
         if let Some(pipeline) = self.pipeline.as_ref() {
             metrics = pipeline.push(ArtifactJob::FieldSnapshot {
@@ -1675,6 +1698,10 @@ impl ArtifactRecorder {
             })?;
         } else {
             self.field_snapshots.push(snapshot);
+        }
+        #[cfg(feature = "fem-native")]
+        if let Some((slot, point)) = stamp {
+            *slot = Some(point);
         }
         self.field_snapshot_count += 1;
         Ok(metrics)
@@ -1721,10 +1748,16 @@ impl ArtifactRecorder {
                     .to_string(),
             });
         };
+        let stamp = self.last_field_samples
+            .get_mut(snapshot.name.as_str())
+            .map(|slot| (slot, (snapshot.step, snapshot.time)));
         let metrics = pipeline.push(ArtifactJob::NativeFemFieldSnapshot {
             snapshot,
             provenance: self.provenance.clone(),
         })?;
+        if let Some((slot, point)) = stamp {
+            *slot = Some(point);
+        }
         self.field_snapshot_count += 1;
         Ok(metrics)
     }

@@ -56,6 +56,11 @@ for _p in (
         sys.path.insert(0, str(_p))
 
 import fullmag as fm  # noqa: E402
+if __package__:
+    from ._mechanical_equilibrium_snapshot import final_displacement
+else:
+    from _mechanical_equilibrium_snapshot import final_displacement
+
 
 
 def _find_cli_binary() -> str:
@@ -173,16 +178,6 @@ def _write_certified_u0_json(path: Path, values_xyz: list[list[float]]) -> dict[
         "u0_tensor_id": str(path),
         "elastic_residual_norm": 0.0,
     }
-
-
-def _find_latest_u_snapshot(out_dir: Path) -> Path:
-    candidates = sorted((out_dir / "fields" / "u").glob("step_*.json"))
-    if candidates:
-        return candidates[-1]
-    for p in sorted(out_dir.rglob("*.json")):
-        if "/u/" in p.as_posix() and p.name.startswith("step_"):
-            return p
-    raise AssertionError(f"Could not locate saved displacement snapshot 'u' in {out_dir}")
 
 
 def _load_field_series_json(out_dir: Path, field_name: str) -> tuple[np.ndarray, np.ndarray]:
@@ -459,9 +454,8 @@ def test_2_rayleigh_de_nonreciprocity_and_time_domain_2d_fft() -> None:
     ir_rel["study"]["sampling"]["outputs"].append(
         {"kind": "field", "name": "u", "every_seconds": 1.0e-9}
     )
-    _, _, rel_out, _ = run_problem_direct(ir_rel, until_s=1.0e-11, expect_ok=True)
-    u0_rde_path = _find_latest_u_snapshot(rel_out)
-    eq_rde = {"u0_tensor_id": str(u0_rde_path), "elastic_residual_norm": 1.0e-12}
+    _, summary, rel_out, _ = run_problem_direct(ir_rel, until_s=1.0e-11, expect_ok=True)
+    eq_rde, _ = final_displacement(rel_out, summary, "cell")
 
     floquet_by_dev: dict[str, dict[str, Any]] = {}
     for device in ("cpu", "gpu"):
@@ -812,9 +806,8 @@ def test_3_cross_lane_parity_vs_fem_and_yig_ggg_hbar_e2e() -> None:
     ir_hb_rel["study"]["sampling"]["outputs"].append(
         {"kind": "field", "name": "u", "every_seconds": 1.0e-9}
     )
-    _, _, hb_rel_out, _ = run_problem_direct(ir_hb_rel, until_s=1.0e-11, expect_ok=True)
-    u0_hb_path = _find_latest_u_snapshot(hb_rel_out)
-    eq_hb = {"u0_tensor_id": str(u0_hb_path), "elastic_residual_norm": 1.0e-12}
+    _, summary, hb_rel_out, _ = run_problem_direct(ir_hb_rel, until_s=1.0e-11, expect_ok=True)
+    eq_hb, _ = final_displacement(hb_rel_out, summary, "cell")
 
     hbar_specs: dict[str, dict[str, Any]] = {}
     for device in ("cpu", "gpu"):
@@ -1007,9 +1000,8 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
     ir_rel["study"]["sampling"]["outputs"].append(
         {"kind": "field", "name": "u", "every_seconds": 1.0e-9}
     )
-    _, _, rel_out, _ = run_problem_direct(ir_rel, until_s=1.0e-11, expect_ok=True)
-    u0_p02_path = _find_latest_u_snapshot(rel_out)
-    certified_eq = {"u0_tensor_id": str(u0_p02_path), "elastic_residual_norm": 1.0e-12}
+    _, summary, rel_out, _ = run_problem_direct(ir_rel, until_s=1.0e-11, expect_ok=True)
+    certified_eq, _ = final_displacement(rel_out, summary, "cell")
 
     freqs = [4.0e9, 5.0e9]
     sweeps: dict[tuple[str, bool], dict[str, Any]] = {}
@@ -1185,7 +1177,7 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
     for bad_label, bad_eq in (
         ("absent", {"u0_tensor_id": "absent", "elastic_residual_norm": 0.0}),
         ("nonexistent", {"u0_tensor_id": "/nonexistent/fdm_u0.json", "elastic_residual_norm": 0.0}),
-        ("unconverged", {"u0_tensor_id": str(u0_p02_path), "elastic_residual_norm": 1.0e-4}),
+        ("unconverged", {**certified_eq, "elastic_residual_norm": 1.0e-4}),
     ):
         for dev in ("cpu", "gpu"):
             ir_bad = _build_fdm_p02_fr_ir(

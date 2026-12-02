@@ -4298,6 +4298,7 @@ fn execute_native_fem(
     } else {
         ArtifactRecorder::in_memory(provenance.clone())
     };
+    artifacts.track_fem_field_samples(field_schedules.iter().map(|schedule| schedule.name.as_str()));
     if native_relaxation_step.is_some() && current_stats.step == 0 {
         artifacts.record_scalar(&current_stats)?;
     }

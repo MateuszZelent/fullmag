@@ -56,7 +56,6 @@ Dual-mode validation script:
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import math
 import os
@@ -79,6 +78,11 @@ for _p in (
         sys.path.insert(0, str(_p))
 
 import fullmag as fm  # noqa: E402
+if __package__:
+    from ._mechanical_equilibrium_snapshot import final_displacement
+else:
+    from _mechanical_equilibrium_snapshot import final_displacement
+
 
 
 def _find_cli_binary() -> str:
@@ -344,37 +348,6 @@ def run_problem_direct(
             f"run-problem-json-direct failed (rc={proc.returncode}):\n{combined}"
         )
     return proc.returncode, summary, out_dir, combined
-
-
-def _read_fmvp_field_vector(out_dir: Path, field_name: str) -> np.ndarray:
-    """Locate and read a saved FEM nodal field (u or m) from run output directory."""
-    # Check JSON/NPY exports or metadata-referenced FMVP snapshots
-    for pat in (f"**/{field_name}*.npy", f"**/*{field_name}*.npy"):
-        matches = sorted(out_dir.glob(pat))
-        if matches:
-            return np.load(matches[-1])
-    # Fallback: read from FMVP binary snapshot referenced in metadata.json
-    meta_path = out_dir / "metadata.json"
-    if meta_path.is_file():
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        # Try fullmag's built-in reader if available
-        try:
-            from fullmag.io import read_field_snapshot  # type: ignore
-            for snap in reversed(meta.get("field_snapshots", [])):
-                if snap.get("quantity") == field_name or snap.get("name") == field_name:
-                    p = out_dir / snap["path"]
-                    if p.is_file():
-                        return np.asarray(read_field_snapshot(p), dtype=np.float64)
-        except Exception:
-            pass
-    # Fallback: parse raw fmvp v5/v4 float64 payload if written under fields/
-    for p in sorted(out_dir.rglob(f"*{field_name}*.json")):
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            return np.asarray(data, dtype=np.float64)
-        if isinstance(data, dict) and "values" in data:
-            return np.asarray(data["values"], dtype=np.float64)
-    raise AssertionError(f"Could not find saved field '{field_name}' in {out_dir}")
 
 
 # =============================================================================
@@ -869,27 +842,16 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     )
     # 5a. Run real coupled quasistatic FEM relax to produce certified equilibrium displacement u0!
     ir_relax = _build_coupled_relax_ir("cpu")
-    _, relax_summary, relax_out_dir, relax_log = run_problem_direct(ir_relax, until_s=1.0e-9)
+    _, relax_summary, relax_out_dir, _ = run_problem_direct(ir_relax, until_s=1.0e-9)
     n_nodes = len(ir_relax["geometry_assets"]["fem_mesh_assets"][0]["mesh"]["nodes"])
-    assert relax_summary is not None, relax_log
-    step = relax_summary["final_step"]
-    residual = relax_summary["final_elastic_residual_norm"]
-    assert isinstance(step, int) and math.isfinite(residual) and 0.0 <= residual <= 1.0e-10
-    eq_u0_path = relax_out_dir / "fields" / "u" / f"step_{step:06d}.json"
-    u0_bytes = eq_u0_path.read_bytes()
+    certified_eq, u0_bytes = final_displacement(relax_out_dir, relax_summary, "node")
+    eq_u0_path = Path(certified_eq["u0_tensor_id"])
+    residual = certified_eq["elastic_residual_norm"]
     u0_raw = json.loads(u0_bytes)
-    assert u0_raw["step"] == step
     u0_vals = np.asarray(u0_raw["values"], dtype=np.float64).reshape(n_nodes, 3)
-    assert np.all(np.isfinite(u0_vals)), "Non-finite equilibrium u0"
     assert float(np.max(np.abs(u0_vals))) > 1.0e-18, (
         "Coupled quasistatic relax produced identically zero displacement!"
     )
-
-    certified_eq = {
-        "u0_tensor_id": str(eq_u0_path),
-        "u0_sha256": hashlib.sha256(u0_bytes).hexdigest(),
-        "elastic_residual_norm": residual,
-    }
     assert fm.EquilibriumMechanicalState.from_ir(certified_eq).to_ir() == certified_eq
     try:
         fm.EquilibriumMechanicalState(str(eq_u0_path))
