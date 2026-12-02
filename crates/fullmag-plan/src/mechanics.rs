@@ -995,11 +995,15 @@ pub(crate) fn compute_material_v_imex(c_lab: &Mat6, rho: f64, alpha_z: f64) -> f
     (max_lambda / rho).max(0.0).sqrt()
 }
 
+fn voigt_shear_modulus(c: &Mat6) -> f64 {
+    ((c[0][0] + c[1][1] + c[2][2]) - (c[0][1] + c[0][2] + c[1][2])
+        + 3.0 * (c[3][3] + c[4][4] + c[5][5]))
+        / 15.0
+}
+
 pub(crate) fn effective_voigt_poisson_ratio(c: &Mat6) -> f64 {
     let k_v = ((c[0][0] + c[1][1] + c[2][2]) + 2.0 * (c[0][1] + c[0][2] + c[1][2])) / 9.0;
-    let g_v = ((c[0][0] + c[1][1] + c[2][2]) - (c[0][1] + c[0][2] + c[1][2])
-        + 3.0 * (c[3][3] + c[4][4] + c[5][5]))
-        / 15.0;
+    let g_v = voigt_shear_modulus(c);
     let denom = 2.0 * (3.0 * k_v + g_v);
     if denom.abs() > 0.0 {
         (3.0 * k_v - 2.0 * g_v) / denom
@@ -1022,16 +1026,35 @@ pub(crate) fn compute_delta_kc1_ms(
     if c44 <= 0.0 || (c11 - c12).abs() <= 0.0 {
         return 0.0;
     }
-    match *law {
-        MagnetostrictionLawIR::Cubic { b1, b2, .. } => {
-            (b2 * b2) / (2.0 * c44) - (b1 * b1) / (c11 - c12)
-        }
+    let (b1, b2) = match *law {
+        MagnetostrictionLawIR::Cubic { b1, b2, .. } => (b1, b2),
         MagnetostrictionLawIR::Isotropic { lambda_s, .. } => {
-            let b1 = -1.5 * lambda_s * (c11 - c12);
-            let b2 = -3.0 * lambda_s * c44;
-            (b2 * b2) / (2.0 * c44) - (b1 * b1) / (c11 - c12)
+            let b = -3.0 * lambda_s * voigt_shear_modulus(stiffness_cryst);
+            (b, b)
         }
-        MagnetostrictionLawIR::Hexagonal { .. } => 0.0,
+        MagnetostrictionLawIR::Hexagonal { .. } => return 0.0,
+    };
+    (b2 * b2) / (2.0 * c44) - (b1 * b1) / (c11 - c12)
+}
+
+#[cfg(test)]
+mod magnetostriction_reference_tests {
+    use super::*;
+
+    #[test]
+    fn isotropic_law_uses_one_voigt_modulus_for_the_cubic_reference_shift() {
+        let c = stiffness_tensor_to_voigt_cryst(&StiffnessTensorIR::Cubic {
+            c11_pa: 200e9,
+            c12_pa: 100e9,
+            c44_pa: 80e9,
+        });
+        let law = MagnetostrictionLawIR::Isotropic {
+            name: "test".into(),
+            lambda_s: 20e-6,
+        };
+        let shift = compute_delta_kc1_ms(&c, &law, AnisotropyReferenceIR::StressFree);
+        assert!((shift + 62.424).abs() < 1e-12, "shift {shift} J/m³");
+        assert_eq!(compute_delta_kc1_ms(&c, &law, AnisotropyReferenceIR::Clamped), 0.0);
     }
 }
 

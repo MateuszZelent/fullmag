@@ -129,6 +129,13 @@ K_{c1}^{\text{clamped}} &= K_{c1}^{\text{free}} + \Delta K_{c1}^{\text{ms}}, \qq
 - **Isotropic limit** ($\lambda_{100} = \lambda_{111} = \lambda_s$, $C_{11} - C_{12} = 2 C_{44} = 2\mu$):
   $B_1 = B_2 = B_{\text{iso}} = -3\lambda_s \mu$, $\Delta K_{c1}^{\text{ms}} \equiv 0$, and
   $e_{\text{mel}}^{\text{sym,iso}} = B_{\text{iso}}(\mathbf{m}^{\mathsf{T}}\boldsymbol{\varepsilon}\mathbf{m} - \frac{1}{3}\operatorname{tr}\boldsymbol{\varepsilon})$.
+- **Isotropic coupling on a cubic elastic crystal.** For a scalar $\lambda_s$, both coupling
+  constants equal $B=-3\lambda_s\mu_V$, where $\mu_V=(C_{11}-C_{12}+3C_{44})/5$ is the
+  Voigt shear modulus. Eliminating the cubic elastic strain gives
+  $\Delta K_{c1}^{\rm ms}=B^2[1/(2C_{44})-1/(C_{11}-C_{12})]$ in $\mathrm{J/m^3}$.
+  With $(C_{11},C_{12},C_{44})=(200,100,80)\,\mathrm{GPa}$ and $\lambda_s=20\,\mathrm{ppm}$,
+  the values are $\mu_V=68\,\mathrm{GPa}$, $B=-4.08\,\mathrm{MPa}$ and
+  $\Delta K_{c1}^{\rm ms}=-62.424\,\mathrm{J/m^3}$.
 - **Hexagonal symmetry** ($c \parallel \hat{\mathbf{c}}_3$, four independent Fullmag constants
   $B_1^{\text{hex}}, B_2^{\text{hex}}, B_3^{\text{hex}}, B_4^{\text{hex}}$):
   $$
@@ -192,6 +199,10 @@ together with $e_{\text{rot},\text{cub}}^{(2)}$ enters $\mathbf{K}_{uu}^{\text{r
 The total (generally asymmetric) stress is $\sigma_{ij} = \sigma^{\text{el}}_{ij} + \sigma^{\text{mel}}_{ij} + \sigma^{\text{rot}}_{ij} + \sigma^{\text{visc}}_{ij} + \sigma^{\text{drive}}_{ij}$,
 where $\sigma^{\text{visc}}_{ij} = \eta^{\text{lab}}_{ijkl}\varepsilon_{kl}(\mathbf{v}) = \eta^{\text{lab}}_{ijkl}\dot{\varepsilon}_{kl}(\mathbf{u})$
 (equivalently $\boldsymbol{\sigma}^{\text{visc}} = \boldsymbol{\eta}^{\text{lab}}:\boldsymbol{\varepsilon}(\mathbf{v}) = \boldsymbol{\eta}^{\text{lab}}:\dot{\boldsymbol{\varepsilon}}(\mathbf{u})$, units $\mathrm{Pa}$).
+A passive Kelvin–Voigt material satisfies $\dot\varepsilon_V^T\eta\dot\varepsilon_V\ge0$
+for every engineering strain rate. The zero tensor and singular positive semidefinite tensors
+are admitted. The numerical eigenvalue tolerance is $10^{-12}\|\eta\|_F$. Scaling by the largest
+absolute entry before diagonalization preserves this test across viscosity magnitudes.
 Elastodynamics evolves $\partial_t\mathbf{u} = \mathbf{v}$ and
 $\rho\partial_t\mathbf{v} = \nabla\cdot\boldsymbol{\sigma} + \mathbf{f}_{\text{ext}} - \eta_M\rho\mathbf{v}$
 on $\Omega_{\text{mech}}$ coupled with LLG on $\Omega_{\text{FM}}$ using

@@ -156,14 +156,17 @@ def _validate_voigt21_psd(entries: Sequence[float], field_name: str) -> tuple[fl
     for diag_idx in VOIGT21_DIAGONAL_INDICES:
         if resolved[diag_idx] < 0.0:
             raise ValueError(f"{field_name} diagonal entry at index {diag_idx} must be >= 0")
-    mat = _matrix6_from_upper21(resolved, field_name)
-    frob = math.sqrt(sum(mat[i][j] * mat[i][j] for i in range(6) for j in range(6)))
+    scale = max(abs(value) for value in resolved)
+    if scale == 0.0:
+        return resolved
+    normalized = tuple(value / scale for value in resolved)
+    mat = _matrix6_from_upper21(normalized, field_name)
+    frob = math.sqrt(sum(value * value for row in mat for value in row))
     min_eig = _sym_min_eigenvalue_6x6(mat)
-    tol = 1.0e-12 * max(frob, 1.0)
-    if min_eig < -tol:
+    if min_eig < -1e-12 * frob:
         raise ValueError(
             f"{field_name}: 6x6 Voigt viscosity tensor is not positive semi-definite "
-            f"(lambda_min={min_eig:.6e} < -{tol:.3e})"
+            f"(lambda_min / Frobenius norm = {min_eig / frob:.6e})"
         )
     return resolved
 
@@ -1318,10 +1321,12 @@ class MagnetoelasticCoupling:
                 b1 * (e11 * m1 * m1 + e22 * m2 * m2 + e33 * m3 * m3 - (e11 + e22 + e33) / 3.0)
                 + b2 * (g12 * m1 * m2 + g23 * m2 * m3 + g13 * m1 * m3)
             )
-        # Isotropic: B1 = B2 = -3 * lambda_s * mu (canonical traceless v2 form)
-        if elasticity is None or elasticity.mu_pa is None:
-            raise ValueError("isotropic magnetoelastic energy_density requires isotropic elasticity (mu)")
-        b_iso = -3.0 * float(law["lambda_s"]) * float(elasticity.mu_pa)  # type: ignore[arg-type]
+        if elasticity is None:
+            raise ValueError("isotropic magnetoelastic energy_density requires an elasticity tensor")
+        c = elasticity.voigt_matrix_6x6()
+        mu_voigt = (c[0][0] + c[1][1] + c[2][2] - c[0][1] - c[0][2] - c[1][2]
+                    + 3.0 * (c[3][3] + c[4][4] + c[5][5])) / 15.0
+        b_iso = -3.0 * float(law["lambda_s"]) * mu_voigt  # type: ignore[arg-type]
         return b_iso * (
             e11 * m1 * m1
             + e22 * m2 * m2

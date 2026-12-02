@@ -4885,22 +4885,47 @@ fn validate_voigt21_psd(label: &str, viscosity_voigt_pa_s: &[f64; 21], errors: &
         ));
         return;
     }
+    let scale = viscosity_voigt_pa_s.iter().fold(0.0_f64, |max, v| max.max(v.abs()));
+    if scale == 0.0 {
+        return;
+    }
     let mut mat = [[0.0_f64; 6]; 6];
     let mut idx = 0usize;
     for r in 0..6 {
         for c in r..6 {
-            let v = viscosity_voigt_pa_s[idx];
+            let v = viscosity_voigt_pa_s[idx] / scale;
             mat[r][c] = v;
             mat[c][r] = v;
             idx += 1;
         }
     }
     let (min_eig, frob) = sym_min_eigenvalue_6x6(mat);
-    let tol = 1e-12 * frob.max(1.0);
-    if !min_eig.is_finite() || min_eig < -tol {
+    let relative_min = min_eig / frob;
+    if relative_min < -1e-12 {
         errors.push(format!(
-            "{label}.viscosity_voigt_pa_s 6x6 Voigt viscosity tensor must be positive semi-definite (lambda_min={min_eig:.6e} < -{tol:.3e})"
+            "{label}.viscosity_voigt_pa_s 6x6 Voigt viscosity tensor must be positive semi-definite (lambda_min / Frobenius norm = {relative_min:.6e})"
         ));
+    }
+}
+
+#[cfg(test)]
+mod viscosity_passivity_tests {
+    use super::validate_voigt21_psd;
+
+    #[test]
+    fn semidefinite_and_indefinite_tensors_at_each_scale() {
+        for scale in [1.0e-300, 1.0e-14, 1.0, 1.0e300] {
+            let mut eta = [0.0; 21];
+            eta[0] = scale;
+            eta[6] = scale;
+            eta[1] = scale;
+            let mut errors = Vec::new();
+            validate_voigt21_psd("eta", &eta, &mut errors);
+            assert!(errors.is_empty(), "singular PSD at {scale}: {errors:?}");
+            eta[1] = 2.0 * scale;
+            validate_voigt21_psd("eta", &eta, &mut errors);
+            assert_eq!(errors.len(), 1, "negative eigenvalue at {scale}");
+        }
     }
 }
 
