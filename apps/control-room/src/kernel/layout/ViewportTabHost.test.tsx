@@ -904,14 +904,16 @@ describe("ViewportTabHost", () => {
       });
       expect(kernel.layout.get().focusedCenterPane).toBe("primary");
 
-      // Focusing the companion pane header via click updates focusedCenterPane.
+      // Focusing the companion pane header via pointer interaction updates focusedCenterPane.
       const companionHeader = findElement(
         container,
         (el) => el.getAttribute("data-pane-header") === "companion",
         "companion pane header",
       );
       await act(async () => {
-        companionHeader.dispatchEvent(new TestEvent("click", { bubbles: true }));
+        companionHeader.dispatchEvent(
+          new TestEvent("pointerdown", { bubbles: true }),
+        );
       });
       expect(kernel.layout.get().focusedCenterPane).toBe("companion");
 

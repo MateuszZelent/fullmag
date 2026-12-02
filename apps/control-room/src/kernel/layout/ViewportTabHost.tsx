@@ -77,6 +77,9 @@ const SLOT_PANEL_IDS_SPLIT = [
 ] as const;
 
 const EMPTY_PORTAL_HOSTS: Readonly<Record<ModuleId, HTMLDivElement>> = {};
+const SUBSCRIBE_NOOP = () => () => {};
+const GET_IS_CLIENT = () => true;
+const GET_IS_SERVER = () => false;
 
 /**
  * Owns one persistent portal host DOM container per currently visible center
@@ -182,7 +185,6 @@ interface ViewportPaneHeaderProps {
   modules: ModuleManifest[];
   onClose: () => void;
   onFlipOrientation: () => void;
-  onFocusPane: () => void;
   onSelectModule: (moduleId: ModuleId) => void;
   pane: CenterPaneFocus;
   splitPlacement: ViewportCompanionPlacement;
@@ -195,7 +197,6 @@ function ViewportPaneHeader({
   modules,
   onClose,
   onFlipOrientation,
-  onFocusPane,
   onSelectModule,
   pane,
   splitPlacement,
@@ -212,7 +213,6 @@ function ViewportPaneHeader({
       className="fm-viewport-tabs__pane-header"
       data-pane-focused={focused ? "true" : undefined}
       data-pane-header={pane}
-      onClick={onFocusPane}
     >
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
@@ -293,6 +293,264 @@ function ViewportPaneHeader({
   );
 }
 
+interface ViewportSurfaceTabsListProps {
+  activeModuleId: ModuleId;
+  companionModuleId?: ModuleId;
+  defaultPlacement: ViewportCompanionPlacement;
+  isSplit: boolean;
+  modules: ModuleManifest[];
+  onCloseSplit: () => void;
+  onOpenSplit: (placement: ViewportCompanionPlacement, targetId: ModuleId) => void;
+  savedOnly: boolean;
+}
+
+function ViewportSurfaceTabsList({
+  activeModuleId,
+  companionModuleId,
+  defaultPlacement,
+  isSplit,
+  modules,
+  onCloseSplit,
+  onOpenSplit,
+  savedOnly,
+}: ViewportSurfaceTabsListProps) {
+  return (
+    <TabsList aria-label="Viewport surfaces" className="fm-viewport-tabs__list">
+      {modules.map((module) => {
+        const Icon = VIEWPORT_SURFACE_ICONS[module.id] ?? LayoutGrid;
+        const isActivePrimary = module.id === activeModuleId;
+        const trigger = (
+          <TabsTrigger
+            aria-label={module.title}
+            className="fm-viewport-tabs__trigger"
+            data-companion={module.id === companionModuleId || undefined}
+            onAuxClick={(event) => {
+              if (savedOnly || event.button !== 1) return;
+              event.preventDefault();
+              if (!isActivePrimary) {
+                onOpenSplit(defaultPlacement, module.id);
+              }
+            }}
+            onClick={(event) => {
+              if (savedOnly || !event.altKey) return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (!isActivePrimary) {
+                onOpenSplit(defaultPlacement, module.id);
+              }
+            }}
+            onMouseDown={(event) => {
+              if (savedOnly) return;
+              if (event.button === 1 || (event.altKey && event.button === 0)) {
+                event.preventDefault();
+              }
+            }}
+            value={module.id}
+          >
+            <Icon aria-hidden="true" data-icon size={18} strokeWidth={1.75} />
+            <span className="sr-only">{module.title}</span>
+          </TabsTrigger>
+        );
+
+        if (savedOnly) {
+          return (
+            <Tooltip key={module.id}>
+              <TooltipTrigger asChild>{trigger}</TooltipTrigger>
+              <TooltipContent side="bottom">{module.title}</TooltipContent>
+            </Tooltip>
+          );
+        }
+
+        return (
+          <ContextMenu key={module.id}>
+            <Tooltip>
+              <ContextMenuTrigger asChild>
+                <TooltipTrigger asChild>{trigger}</TooltipTrigger>
+              </ContextMenuTrigger>
+              <TooltipContent side="bottom">
+                {`${module.title} (Alt+Click to split)`}
+              </TooltipContent>
+            </Tooltip>
+            <ContextMenuContent>
+              <ContextMenuItem
+                disabled={isActivePrimary}
+                onSelect={() => onOpenSplit("beside", module.id)}
+              >
+                Open in split right
+              </ContextMenuItem>
+              <ContextMenuItem
+                disabled={isActivePrimary}
+                onSelect={() => onOpenSplit("below", module.id)}
+              >
+                Open in split down
+              </ContextMenuItem>
+              {isSplit ? (
+                <>
+                  <ContextMenuSeparator />
+                  <ContextMenuItem onSelect={onCloseSplit}>
+                    Close split
+                  </ContextMenuItem>
+                </>
+              ) : null}
+            </ContextMenuContent>
+          </ContextMenu>
+        );
+      })}
+    </TabsList>
+  );
+}
+
+interface ViewportSplitControlsProps {
+  companionCandidates: ModuleManifest[];
+  companionModule: ModuleManifest | null;
+  isReversed: boolean;
+  isSplit: boolean;
+  onCloseSplit: () => void;
+  onOpenSplit: (
+    placement: ViewportCompanionPlacement,
+    companionModuleId?: ModuleId,
+  ) => void;
+  onSwapSplit: () => void;
+  splitPlacement: ViewportCompanionPlacement;
+}
+
+function ViewportSplitControls({
+  companionCandidates,
+  companionModule,
+  isReversed,
+  isSplit,
+  onCloseSplit,
+  onOpenSplit,
+  onSwapSplit,
+  splitPlacement,
+}: ViewportSplitControlsProps) {
+  return (
+    <div
+      aria-label="Split view controls"
+      className="fm-viewport-tabs__split-controls"
+      role="group"
+    >
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            aria-label="Single view"
+            aria-pressed={!isSplit}
+            className="fm-viewport-tabs__split-btn"
+            data-active={!isSplit || undefined}
+            size="icon"
+            type="button"
+            variant="ghost"
+            onClick={onCloseSplit}
+          >
+            <Square aria-hidden="true" data-icon size={14} strokeWidth={1.75} />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="bottom">Single view</TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            aria-label="Split right"
+            aria-pressed={isSplit && splitPlacement === "beside"}
+            className="fm-viewport-tabs__split-btn"
+            data-active={(isSplit && splitPlacement === "beside") || undefined}
+            size="icon"
+            type="button"
+            variant="ghost"
+            onClick={() => onOpenSplit("beside")}
+          >
+            <Columns2 aria-hidden="true" data-icon size={14} strokeWidth={1.75} />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="bottom">Split right</TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            aria-label="Split down"
+            aria-pressed={isSplit && splitPlacement === "below"}
+            className="fm-viewport-tabs__split-btn"
+            data-active={(isSplit && splitPlacement === "below") || undefined}
+            size="icon"
+            type="button"
+            variant="ghost"
+            onClick={() => onOpenSplit("below")}
+          >
+            <Rows2 aria-hidden="true" data-icon size={14} strokeWidth={1.75} />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="bottom">Split down</TooltipContent>
+      </Tooltip>
+
+      {isSplit ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              aria-label="Swap split panes"
+              className="fm-viewport-tabs__split-btn"
+              data-active={isReversed || undefined}
+              size="icon"
+              type="button"
+              variant="ghost"
+              onClick={onSwapSplit}
+            >
+              <ArrowLeftRight aria-hidden="true" data-icon size={14} strokeWidth={1.75} />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">Swap split panes</TooltipContent>
+        </Tooltip>
+      ) : (
+        <Button
+          aria-label="Swap split panes"
+          className="fm-viewport-tabs__split-btn"
+          disabled
+          disabledReason="Open split view to swap panes."
+          size="icon"
+          type="button"
+          variant="ghost"
+        >
+          <ArrowLeftRight aria-hidden="true" data-icon size={14} strokeWidth={1.75} />
+        </Button>
+      )}
+
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            aria-label="Choose split companion"
+            className="fm-viewport-tabs__companion-picker"
+            size="sm"
+            type="button"
+            variant="ghost"
+          >
+            <span className="fm-viewport-tabs__companion-picker-label">
+              {companionModule ? companionModule.title : "Split with…"}
+            </span>
+            <ChevronDown aria-hidden="true" data-icon="inline-end" size={13} />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          {companionCandidates.map((candidate) => {
+            const CandidateIcon =
+              VIEWPORT_SURFACE_ICONS[candidate.id] ?? LayoutGrid;
+            return (
+              <DropdownMenuItem
+                key={candidate.id}
+                data-companion-option={candidate.id}
+                onSelect={() => onOpenSplit(splitPlacement, candidate.id)}
+              >
+                <CandidateIcon aria-hidden="true" size={14} strokeWidth={1.75} />
+                <span>{candidate.title}</span>
+              </DropdownMenuItem>
+            );
+          })}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  );
+}
+
 export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) {
   const kernel = useKernel();
   const modules = useMemo(
@@ -332,6 +590,11 @@ export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) 
     portalStore.subscribe,
     portalStore.getSnapshot,
     () => EMPTY_PORTAL_HOSTS,
+  );
+  const isClient = useSyncExternalStore(
+    SUBSCRIBE_NOOP,
+    GET_IS_CLIENT,
+    GET_IS_SERVER,
   );
   const slot0BodyRef = useRef<HTMLDivElement | null>(null);
   const slot1BodyRef = useRef<HTMLDivElement | null>(null);
@@ -395,14 +658,14 @@ export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) 
   }, [activeModule, activeModuleId, setActiveViewportMainModule]);
 
   useLayoutEffect(() => {
-    if (typeof document === "undefined") return;
+    if (!isClient) return;
     portalStore.sync(
       slot0ModuleId,
       slot0BodyRef.current,
       slot1ModuleId,
       slot1BodyRef.current,
     );
-  }, [portalStore, slot0ModuleId, slot1ModuleId, isSplit]);
+  }, [isClient, portalStore, slot0ModuleId, slot1ModuleId, isSplit]);
 
   useEffect(() => () => portalStore.dispose(), [portalStore]);
 
@@ -414,7 +677,13 @@ export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) 
     );
   }
 
-  const isClient = typeof document !== "undefined";
+  function handleOpenSplit(
+    placement: ViewportCompanionPlacement,
+    targetModuleId?: ModuleId,
+  ): void {
+    setUserSwitched(true);
+    openCenterSplit(placement, targetModuleId, moduleIds);
+  }
 
   function renderPaneHeader(assignment: VisualPaneAssignment) {
     if (!isSplit || !companionModule) return null;
@@ -440,7 +709,6 @@ export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) 
           }
         }}
         onFlipOrientation={() => toggleViewportSplitPlacement()}
-        onFocusPane={() => setFocusedCenterPane(assignment.pane)}
         onSelectModule={(targetId) => {
           setUserSwitched(true);
           setFocusedCenterPane(assignment.pane);
@@ -468,290 +736,27 @@ export function ViewportTabHost({ savedOnly = false }: { savedOnly?: boolean }) 
       >
         <PanelChrome className="fm-viewport-tabs__bar">
           <TooltipProvider delayDuration={300}>
-            <TabsList
-              aria-label="Viewport surfaces"
-              className="fm-viewport-tabs__list"
-            >
-              {modules.map((module) => {
-                const Icon = VIEWPORT_SURFACE_ICONS[module.id] ?? LayoutGrid;
-                const isActivePrimary = module.id === activeModule.id;
-                const trigger = (
-                  <TabsTrigger
-                    aria-label={module.title}
-                    className="fm-viewport-tabs__trigger"
-                    data-companion={
-                      module.id === companionModule?.id || undefined
-                    }
-                    onAuxClick={(event) => {
-                      if (savedOnly || event.button !== 1) return;
-                      event.preventDefault();
-                      if (!isActivePrimary) {
-                        setUserSwitched(true);
-                        openCenterSplit(
-                          companion?.placement ?? "beside",
-                          module.id,
-                          moduleIds,
-                        );
-                      }
-                    }}
-                    onClick={(event) => {
-                      if (savedOnly || !event.altKey) return;
-                      event.preventDefault();
-                      event.stopPropagation();
-                      if (!isActivePrimary) {
-                        setUserSwitched(true);
-                        openCenterSplit(
-                          companion?.placement ?? "beside",
-                          module.id,
-                          moduleIds,
-                        );
-                      }
-                    }}
-                    onMouseDown={(event) => {
-                      if (savedOnly) return;
-                      if (
-                        event.button === 1 ||
-                        (event.altKey && event.button === 0)
-                      ) {
-                        event.preventDefault();
-                      }
-                    }}
-                    value={module.id}
-                  >
-                    <Icon
-                      aria-hidden="true"
-                      data-icon
-                      size={18}
-                      strokeWidth={1.75}
-                    />
-                    <span className="sr-only">{module.title}</span>
-                  </TabsTrigger>
-                );
-
-                if (savedOnly) {
-                  return (
-                    <Tooltip key={module.id}>
-                      <TooltipTrigger asChild>{trigger}</TooltipTrigger>
-                      <TooltipContent side="bottom">{module.title}</TooltipContent>
-                    </Tooltip>
-                  );
-                }
-
-                return (
-                  <ContextMenu key={module.id}>
-                    <Tooltip>
-                      <ContextMenuTrigger asChild>
-                        <TooltipTrigger asChild>{trigger}</TooltipTrigger>
-                      </ContextMenuTrigger>
-                      <TooltipContent side="bottom">
-                        {`${module.title} (Alt+Click to split)`}
-                      </TooltipContent>
-                    </Tooltip>
-                    <ContextMenuContent>
-                      <ContextMenuItem
-                        disabled={isActivePrimary}
-                        onSelect={() => {
-                          setUserSwitched(true);
-                          openCenterSplit("beside", module.id, moduleIds);
-                        }}
-                      >
-                        Open in split right
-                      </ContextMenuItem>
-                      <ContextMenuItem
-                        disabled={isActivePrimary}
-                        onSelect={() => {
-                          setUserSwitched(true);
-                          openCenterSplit("below", module.id, moduleIds);
-                        }}
-                      >
-                        Open in split down
-                      </ContextMenuItem>
-                      {isSplit ? (
-                        <>
-                          <ContextMenuSeparator />
-                          <ContextMenuItem
-                            onSelect={() => setViewportCompanion(null)}
-                          >
-                            Close split
-                          </ContextMenuItem>
-                        </>
-                      ) : null}
-                    </ContextMenuContent>
-                  </ContextMenu>
-                );
-              })}
-            </TabsList>
-
+            <ViewportSurfaceTabsList
+              activeModuleId={activeModule.id}
+              companionModuleId={companionModule?.id}
+              defaultPlacement={splitPlacement}
+              isSplit={isSplit}
+              modules={modules}
+              savedOnly={savedOnly}
+              onCloseSplit={() => setViewportCompanion(null)}
+              onOpenSplit={handleOpenSplit}
+            />
             {!savedOnly && modules.length > 1 ? (
-              <div
-                aria-label="Split view controls"
-                className="fm-viewport-tabs__split-controls"
-                role="group"
-              >
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      aria-label="Single view"
-                      aria-pressed={!isSplit}
-                      className="fm-viewport-tabs__split-btn"
-                      data-active={!isSplit || undefined}
-                      size="icon"
-                      type="button"
-                      variant="ghost"
-                      onClick={() => setViewportCompanion(null)}
-                    >
-                      <Square
-                        aria-hidden="true"
-                        data-icon
-                        size={14}
-                        strokeWidth={1.75}
-                      />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">Single view</TooltipContent>
-                </Tooltip>
-
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      aria-label="Split right"
-                      aria-pressed={isSplit && splitPlacement === "beside"}
-                      className="fm-viewport-tabs__split-btn"
-                      data-active={
-                        (isSplit && splitPlacement === "beside") || undefined
-                      }
-                      size="icon"
-                      type="button"
-                      variant="ghost"
-                      onClick={() => {
-                        setUserSwitched(true);
-                        openCenterSplit("beside", undefined, moduleIds);
-                      }}
-                    >
-                      <Columns2
-                        aria-hidden="true"
-                        data-icon
-                        size={14}
-                        strokeWidth={1.75}
-                      />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">Split right</TooltipContent>
-                </Tooltip>
-
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      aria-label="Split down"
-                      aria-pressed={isSplit && splitPlacement === "below"}
-                      className="fm-viewport-tabs__split-btn"
-                      data-active={
-                        (isSplit && splitPlacement === "below") || undefined
-                      }
-                      size="icon"
-                      type="button"
-                      variant="ghost"
-                      onClick={() => {
-                        setUserSwitched(true);
-                        openCenterSplit("below", undefined, moduleIds);
-                      }}
-                    >
-                      <Rows2
-                        aria-hidden="true"
-                        data-icon
-                        size={14}
-                        strokeWidth={1.75}
-                      />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">Split down</TooltipContent>
-                </Tooltip>
-
-                {isSplit ? (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        aria-label="Swap split panes"
-                        className="fm-viewport-tabs__split-btn"
-                        data-active={isReversed || undefined}
-                        size="icon"
-                        type="button"
-                        variant="ghost"
-                        onClick={() => swapViewportSplit()}
-                      >
-                        <ArrowLeftRight
-                          aria-hidden="true"
-                          data-icon
-                          size={14}
-                          strokeWidth={1.75}
-                        />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent side="bottom">Swap split panes</TooltipContent>
-                  </Tooltip>
-                ) : (
-                  <Button
-                    aria-label="Swap split panes"
-                    className="fm-viewport-tabs__split-btn"
-                    disabled
-                    disabledReason="Open split view to swap panes."
-                    size="icon"
-                    type="button"
-                    variant="ghost"
-                  >
-                    <ArrowLeftRight
-                      aria-hidden="true"
-                      data-icon
-                      size={14}
-                      strokeWidth={1.75}
-                    />
-                  </Button>
-                )}
-
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button
-                      aria-label="Choose split companion"
-                      className="fm-viewport-tabs__companion-picker"
-                      size="sm"
-                      type="button"
-                      variant="ghost"
-                    >
-                      <span className="fm-viewport-tabs__companion-picker-label">
-                        {companionModule ? companionModule.title : "Split with…"}
-                      </span>
-                      <ChevronDown aria-hidden="true" data-icon="inline-end" size={13} />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end">
-                    {companionCandidates.map((candidate) => {
-                      const CandidateIcon =
-                        VIEWPORT_SURFACE_ICONS[candidate.id] ?? LayoutGrid;
-                      return (
-                        <DropdownMenuItem
-                          key={candidate.id}
-                          data-companion-option={candidate.id}
-                          onSelect={() => {
-                            setUserSwitched(true);
-                            openCenterSplit(
-                              companion?.placement ?? "beside",
-                              candidate.id,
-                              moduleIds,
-                            );
-                          }}
-                        >
-                          <CandidateIcon
-                            aria-hidden="true"
-                            size={14}
-                            strokeWidth={1.75}
-                          />
-                          <span>{candidate.title}</span>
-                        </DropdownMenuItem>
-                      );
-                    })}
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              </div>
+              <ViewportSplitControls
+                companionCandidates={companionCandidates}
+                companionModule={companionModule}
+                isReversed={isReversed}
+                isSplit={isSplit}
+                splitPlacement={splitPlacement}
+                onCloseSplit={() => setViewportCompanion(null)}
+                onOpenSplit={handleOpenSplit}
+                onSwapSplit={() => swapViewportSplit()}
+              />
             ) : null}
           </TooltipProvider>
         </PanelChrome>

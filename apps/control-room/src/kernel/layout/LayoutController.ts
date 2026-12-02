@@ -459,11 +459,12 @@ function resolveDefaultSplitPartner(
 ): ModuleId | null {
   const isActiveSpatial = spatialViewportModule(activeModuleId) !== null;
   if (availableModuleIds) {
+    const availableSet = new Set(availableModuleIds);
     const preferredOrder: readonly ModuleId[] = isActiveSpatial
       ? ["script-editor", "analysis-plots", "live-charts", ...availableModuleIds]
       : [lastSpatialModuleId, "viewport-3d", "field-map", ...availableModuleIds];
     for (const candidate of preferredOrder) {
-      if (candidate !== activeModuleId && availableModuleIds.includes(candidate)) {
+      if (candidate !== activeModuleId && availableSet.has(candidate)) {
         return candidate;
       }
     }
