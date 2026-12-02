@@ -21,10 +21,10 @@ from fullmag.runtime.loader import LoadedProblem
 from fullmag.runtime.run_config_export import RunConfigExportOptions, export_run_config
 from fullmag.runtime.execution_intent import validate_execution_intent_fields
 from fullmag.runtime.scene_document import build_builder_from_scene_document, validate_fem_domain_mesh_reference
-from fullmag.runtime.script_builder import (
+from fullmag.runtime.script_builder import materialize_loaded_problem
+from fullmag.runtime.script_builder.domains.stages import (
     _enabled_scene_stages,
     _scene_antenna_stage_sequence,
-    materialize_loaded_problem,
 )
 
 _SCENE_DOCUMENT_FIELDS = frozenset(
@@ -151,7 +151,9 @@ def _capture_scene_document(
     scene = copy.deepcopy(dict(scene_document))
     _reject_unlowered_scene_fields(scene)
     if source_preparation_assets:
-        from fullmag.runtime.script_builder import _source_preparation_from_capture
+        from fullmag.runtime.script_builder.domains.antennas_fields import (
+            _source_preparation_from_capture,
+        )
         roots = {_source_preparation_from_capture({"asset_id": key, "content_sha256": record["sha256"]}, source_preparation_assets)[1]
                  for key, record in source_preparation_assets.items()}
         if len(roots) != 1:

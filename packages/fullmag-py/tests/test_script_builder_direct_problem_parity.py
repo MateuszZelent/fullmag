@@ -643,19 +643,15 @@ class TestDirectProblemStaticAndStdlib(unittest.TestCase):
         self.assertGreater(checked, 150, "AST signature verifier must cover direct_problem model/world calls")
         self.assertEqual(errors, [], "\n".join(errors))
 
-    def test_script_builder_package_retains_all_42_compat_exports_without_legacy(self) -> None:
+    def test_script_builder_package_retires_compat_private_exports_without_legacy(self) -> None:
         sb = _load_script_builder_package()
 
         self.assertFalse(hasattr(sb, "_legacy"))
-        self.assertEqual(len(sb._COMPAT_PRIVATE_EXPORTS), 42)
-        for name, target in sb._COMPAT_PRIVATE_EXPORTS.items():
-            self.assertTrue(
-                hasattr(sb, name),
-                f"script_builder missing compat export {name}",
-            )
-            self.assertIs(getattr(sb, name), target)
-        # Verify _render_scene_stage_bootstrap still works directly on stdlib host
-        lines = sb._render_scene_stage_bootstrap(
+        self.assertFalse(hasattr(sb, "_COMPAT_PRIVATE_EXPORTS"))
+        leaked = [name for name in dir(sb) if name.startswith("_") and not name.startswith("__")]
+        self.assertEqual(leaked, [], f"Private symbols leaked on script_builder: {leaked}")
+        # Verify _render_scene_stage_bootstrap works via its canonical submodule on stdlib host
+        lines = sb.domains.stages._render_scene_stage_bootstrap(
             {
                 "kind": "eigenmodes",
                 "stage_id": "de",

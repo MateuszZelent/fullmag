@@ -13,27 +13,38 @@ import pytest
 
 
 PACKAGE_SRC = Path(__file__).resolve().parents[1] / "src"
+REPO_ROOT = Path(__file__).resolve().parents[3]
 RUNTIME_DIR = PACKAGE_SRC / "fullmag" / "runtime"
 SCRIPT_BUILDER_PACKAGE_DIR = RUNTIME_DIR / "script_builder"
 LEGACY_MONOLITH_FILE = RUNTIME_DIR / "script_builder.py"
 SCENE_DOCUMENT_FILE = RUNTIME_DIR / "scene_document.py"
 
 PUBLIC_EXPORTS = (
+    "AuthoringDoc",
+    "DEFAULT_ADAPTIVE_ATOL",
+    "DEFAULT_ADAPTIVE_DT_MIN",
+    "DOMAIN_EMITTERS",
     "PinnedFemMeshSourceOutsideRoot",
+    "ScriptPlan",
+    "StyleHints",
+    "authoring_doc_from_builder_draft",
+    "authoring_doc_from_loaded_problem",
+    "authoring_doc_from_scene_document",
+    "build_script_plan",
     "export_builder_draft",
     "export_study_pipeline_document",
+    "materialize_loaded_problem",
+    "render_domain_fragment",
+    "render_domain_fragment_payload",
+    "render_loaded_problem_as_flat_script",
     "render_loaded_problem_as_script",
     "render_scene_document_as_script",
+    "render_script_plan",
+    "resolve_pinned_fem_mesh_source",
     "rewrite_loaded_problem_script",
 )
 
-EXTRA_PUBLIC_EXPORTS = (
-    "DEFAULT_ADAPTIVE_ATOL",
-    "DEFAULT_ADAPTIVE_DT_MIN",
-    "render_loaded_problem_as_flat_script",
-)
-
-COMPAT_PRIVATE_EXPORTS = (
+RETIRED_PRIVATE_SHIMS = (
     "_MaskAntennaRenderer",
     "_canonical_function_ir",
     "_enabled_scene_stages",
@@ -162,28 +173,90 @@ def test_all_import_orders_succeed_in_fresh_subprocess(
     )
 
 
-def test_public_and_compat_private_exports_are_available() -> None:
+def test_public_exports_only_and_private_shims_are_retired() -> None:
     import fullmag.runtime.script_builder as sb
 
     for name in PUBLIC_EXPORTS:
         assert name in sb.__all__, f"{name} missing from script_builder.__all__"
         assert getattr(sb, name, None) is not None, f"{name} missing on script_builder"
 
-    for name in EXTRA_PUBLIC_EXPORTS:
-        assert hasattr(sb, name), f"{name} missing on script_builder"
+    # Zero private symbols in __all__, __dict__, or dir(sb), and no _COMPAT_PRIVATE_EXPORTS / __getattr__ shim
+    assert all(not name.startswith("_") for name in sb.__all__), (
+        f"Private entries leaked into script_builder.__all__: "
+        f"{[n for n in sb.__all__ if n.startswith('_')]}"
+    )
+    assert not hasattr(sb, "_COMPAT_PRIVATE_EXPORTS"), (
+        "_COMPAT_PRIVATE_EXPORTS must be retired from script_builder.__init__"
+    )
+    assert "__getattr__" not in sb.__dict__, (
+        "Legacy __getattr__ compatibility shim must be removed from script_builder.__init__"
+    )
+    leaked_attrs = sorted(
+        name for name in set(dir(sb)) | set(sb.__dict__)
+        if name.startswith("_") and not name.startswith("__")
+    )
+    assert not leaked_attrs, f"Private shim attributes leaked on script_builder: {leaked_attrs}"
 
-    compat_table = getattr(sb, "_COMPAT_PRIVATE_EXPORTS", None)
-    assert isinstance(compat_table, dict), "_COMPAT_PRIVATE_EXPORTS dict must be exposed"
-    assert len(COMPAT_PRIVATE_EXPORTS) == 42
-    missing_from_table = sorted(set(COMPAT_PRIVATE_EXPORTS) - set(compat_table))
-    assert not missing_from_table, f"Missing from _COMPAT_PRIVATE_EXPORTS: {missing_from_table}"
+    assert len(RETIRED_PRIVATE_SHIMS) == 42
+    for name in RETIRED_PRIVATE_SHIMS:
+        assert not hasattr(sb, name), f"Retired private shim {name} still exposed on script_builder"
+        with pytest.raises(AttributeError):
+            getattr(sb, name)
 
-    for name in COMPAT_PRIVATE_EXPORTS:
-        exported = getattr(sb, name, None)
-        assert exported is not None, f"Private compat symbol {name} missing on script_builder"
-        assert exported is compat_table[name], (
-            f"script_builder.{name} does not match _COMPAT_PRIVATE_EXPORTS[{name!r}]"
-        )
+
+def test_zero_callers_import_private_symbols_from_top_level_script_builder() -> None:
+    roots = [Path(__file__).resolve().parents[1]]
+    scripts_dir = REPO_ROOT / "scripts"
+    if scripts_dir.is_dir():
+        roots.append(scripts_dir)
+
+    offenders: list[str] = []
+    for root in roots:
+        for py_file in sorted(root.rglob("*.py")):
+            if "__pycache__" in py_file.parts:
+                continue
+            source = py_file.read_text(encoding="utf-8", errors="ignore")
+            if "script_builder" not in source:
+                continue
+            tree = ast.parse(source, filename=str(py_file))
+            aliases: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod == "fullmag.runtime.script_builder" or (
+                        mod == "script_builder" and node.level > 0
+                    ):
+                        priv = [
+                            alias.name
+                            for alias in node.names
+                            if alias.name.startswith("_")
+                        ]
+                        if priv:
+                            offenders.append(f"{py_file}:{node.lineno}: imports {priv}")
+                    elif mod == "fullmag.runtime":
+                        for alias in node.names:
+                            if alias.name == "script_builder":
+                                aliases.add(alias.asname or alias.name)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "fullmag.runtime.script_builder":
+                            aliases.add(alias.asname or alias.name)
+            if aliases:
+                for node in ast.walk(tree):
+                    if (
+                        isinstance(node, ast.Attribute)
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id in aliases
+                        and node.attr.startswith("_")
+                        and not node.attr.startswith("__")
+                    ):
+                        offenders.append(
+                            f"{py_file}:{node.lineno}: accesses {node.value.id}.{node.attr}"
+                        )
+    assert not offenders, (
+        "Private symbols must be imported from canonical script_builder submodules, not top-level "
+        f"script_builder:\n" + "\n".join(offenders)
+    )
 
 
 def test_scene_document_and_script_builder_have_acyclic_import_graph() -> None:

@@ -20,12 +20,14 @@ from fullmag.runtime.loader import load_problem_from_script
 from fullmag.runtime.scene_document import build_scene_document_from_builder
 from fullmag.runtime.scene_document_ir import scene_document_to_problem_ir
 from fullmag.runtime.script_builder import (
-    _render_output_storage,
-    _render_scene_stage_autosave_suffix,
-    _render_stage_autosave,
     export_builder_draft,
     render_scene_document_as_script,
 )
+from fullmag.runtime.script_builder.domains.outputs_monitors import (
+    _render_scene_stage_autosave_suffix,
+    _render_stage_autosave,
+)
+from fullmag.runtime.script_builder.domains.runtime_solver import _render_output_storage
 
 
 def require(condition: bool, message: str) -> None:

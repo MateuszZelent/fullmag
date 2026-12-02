@@ -42,11 +42,15 @@ from fullmag.runtime.loader import load_problem_from_script
 from fullmag.runtime.scene_document import build_scene_document_from_builder
 from fullmag.runtime.scene_document_ir import scene_document_to_problem_ir
 from fullmag.runtime.script_builder import (
-    _export_geometry_kind_params,
-    _render_geometry_expr_from_override,
-    _render_shape_expression,
     export_builder_draft,
     render_scene_document_as_script,
+)
+from fullmag.runtime.script_builder.domains.geometry_materials import (
+    _render_geometry_expr_from_override,
+    _render_shape_expression,
+)
+from fullmag.runtime.script_builder.extractors.extract_geometry import (
+    _export_geometry_kind_params,
 )
 
 

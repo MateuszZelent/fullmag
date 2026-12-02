@@ -20,7 +20,9 @@ class LeadMaterializationChecks(unittest.TestCase):
 
     def capture(self, *, antenna_expression="fm.Box(1e-6,1e-6,1e-6)", transport=None):
         from fullmag.runtime.loader import load_problem_from_script
-        from fullmag.runtime.script_builder import _render_current_transport_payload
+        from fullmag.runtime.script_builder.domains.transport_spin import (
+            _render_current_transport_payload,
+        )
 
         authoring = LeadAuthoringChecks()
         source = (

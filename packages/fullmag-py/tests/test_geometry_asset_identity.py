@@ -10,7 +10,12 @@ import fullmag.world as world
 from fullmag.runtime.scene_document import build_scene_document_from_builder, build_builder_from_scene_document
 from fullmag.runtime.script_builder import (
     export_builder_draft, render_scene_document_as_script,
-    _export_geometry_kind_params, _render_geometry_expr_from_override,
+)
+from fullmag.runtime.script_builder.domains.geometry_materials import (
+    _render_geometry_expr_from_override,
+)
+from fullmag.runtime.script_builder.extractors.extract_geometry import (
+    _export_geometry_kind_params,
 )
 
 
@@ -123,7 +128,7 @@ film.Aex = 13e-12
         self.assertEqual(restored.to_ir(), shape.to_ir())
 
     def test_unknown_geometry_is_rejected_in_canonical_and_override_export(self):
-        from fullmag.runtime.script_builder import _render_geometry_expr
+        from fullmag.runtime.script_builder.domains.geometry_materials import _render_geometry_expr
 
         class CustomGeometry:
             @property
@@ -188,7 +193,7 @@ study.objects.mesh.by_id("immutable-wire")(maximum_element_size=10e-9)
         problem = world._build_problem()
         recipe = problem.runtime_metadata["mesh_workflow"]["per_geometry"][0]
         self.assertEqual(recipe["geometry"], "film_key")
-        from fullmag.runtime.script_builder import _export_geometry_entry
+        from fullmag.runtime.script_builder.extractors.extract_geometry import _export_geometry_entry
         entry = _export_geometry_entry(problem.magnets[0], problem, source_root=Path("."))
         self.assertEqual(entry["mesh"]["hmax"], "1e-08")
 

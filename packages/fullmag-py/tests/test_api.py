@@ -556,7 +556,7 @@ class ProblemApiTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(third, first)
     def test_script_builder_preserves_frozen_magnetic_submesh_source_in_global_mesh_config(self) -> None:
-        from fullmag.runtime.script_builder import _study_global_mesh_config
+        from fullmag.runtime.script_builder.extractors.extract_geometry import _study_global_mesh_config
 
         source = {
             "mesh_source": "mesh/frozen_film.npz",
@@ -11585,10 +11585,12 @@ class ProblemApiTests(unittest.TestCase):
 
     def test_fem_linear_solver_policy_gpu_strategy_roundtrip_and_validation(self) -> None:
         from fullmag import world as flat_world
-        from fullmag.runtime.script_builder import (
+        from fullmag.runtime.script_builder.domains.runtime_solver import (
+            _render_fem_demag_solver_call,
+        )
+        from fullmag.runtime.script_builder.extractors.extract_physics import (
             _export_fem_demag_solver_policy,
             _fem_demag_solver_policy_from_value,
-            _render_fem_demag_solver_call,
         )
 
         default_policy = fm.FemLinearSolverPolicy()

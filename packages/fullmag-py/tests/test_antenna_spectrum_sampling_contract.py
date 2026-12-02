@@ -1,7 +1,7 @@
 import unittest
 
 import fullmag as fm
-from fullmag.runtime.script_builder import _render_antenna_spectrum_request_expr
+from fullmag.runtime.script_builder.domains.antennas_fields import _render_antenna_spectrum_request_expr
 
 
 class AntennaSpectrumSamplingContractTests(unittest.TestCase):

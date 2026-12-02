@@ -1,4 +1,4 @@
-"""Modular canonical Python script builder package and backward-compatible facade."""
+"""Modular canonical Python script builder package."""
 
 from __future__ import annotations
 
@@ -21,41 +21,6 @@ from .direct_problem import (
 from .domains import (
     DEFAULT_ADAPTIVE_ATOL,
     DEFAULT_ADAPTIVE_DT_MIN,
-    _MaskAntennaRenderer,
-    _canonical_function_ir,
-    _enabled_scene_stages,
-    _library_call_runs,
-    _mask_library_imports,
-    _omit_scene_mesh_editor_defaults,
-    _render_antenna_field_solve_definition_expr,
-    _render_antenna_layout_expr,
-    _render_antenna_port_mode_payload_line,
-    _render_antenna_spectrum_request_expr,
-    _render_current_modules,
-    _render_current_transport_payload,
-    _render_external_lead_preparation_payload,
-    _render_fem_demag_solver_call,
-    _render_field_drives,
-    _render_geometry_expr,
-    _render_geometry_expr_from_override,
-    _render_mask_function_def,
-    _render_object_id_mesh_workflow,
-    _render_oersted_terms,
-    _render_output_storage,
-    _render_preset_texture_expr,
-    _render_scene_stage_autosave_suffix,
-    _render_scene_stage_bootstrap,
-    _render_shape_expression,
-    _render_solved_antenna_drive_expr,
-    _render_spin_torques,
-    _render_spin_transports,
-    _render_stage_autosave,
-    _render_texture_factory_call,
-    _requested_sampling_period_from_ir,
-    _scene_antenna_stage_sequence,
-    _source_preparation_capture_records,
-    _source_preparation_from_capture,
-    _stage_signature,
     emit_antennas_fields,
     emit_couplings_boundaries,
     emit_geometry_materials,
@@ -67,13 +32,6 @@ from .domains import (
     emit_transport_spin,
 )
 from .extractors import (
-    _export_fem_demag_solver_policy,
-    _export_geometry_descriptor,
-    _export_geometry_entry,
-    _export_geometry_kind_params,
-    _export_spin_torque_entry,
-    _fem_demag_solver_policy_from_value,
-    _study_global_mesh_config,
     authoring_doc_from_loaded_problem,
     export_builder_draft,
     export_study_pipeline_document,
@@ -82,6 +40,7 @@ from .render import (
     DOMAIN_EMITTERS,
     build_script_plan,
     render_domain_fragment,
+    render_domain_fragment_payload,
     render_loaded_problem_as_flat_script,
     render_loaded_problem_as_script,
     render_scene_document_as_script,
@@ -89,54 +48,6 @@ from .render import (
     rewrite_loaded_problem_script,
 )
 from .statement_ir import ScriptPlan, StyleHints
-
-# Deprecation-tracked compatibility table for the 42 private symbols imported
-# externally by scene_document_ir.py (3), verification scripts/ (5), and unit
-# tests (34+). Removed in Plan D once all callers migrate to public domain APIs.
-_COMPAT_PRIVATE_EXPORTS: dict[str, object] = {
-    "_MaskAntennaRenderer": _MaskAntennaRenderer,
-    "_canonical_function_ir": _canonical_function_ir,
-    "_enabled_scene_stages": _enabled_scene_stages,
-    "_export_fem_demag_solver_policy": _export_fem_demag_solver_policy,
-    "_export_geometry_descriptor": _export_geometry_descriptor,
-    "_export_geometry_entry": _export_geometry_entry,
-    "_export_geometry_kind_params": _export_geometry_kind_params,
-    "_export_spin_torque_entry": _export_spin_torque_entry,
-    "_fem_demag_solver_policy_from_value": _fem_demag_solver_policy_from_value,
-    "_library_call_runs": _library_call_runs,
-    "_mask_library_imports": _mask_library_imports,
-    "_omit_scene_mesh_editor_defaults": _omit_scene_mesh_editor_defaults,
-    "_render_antenna_field_solve_definition_expr": _render_antenna_field_solve_definition_expr,
-    "_render_antenna_layout_expr": _render_antenna_layout_expr,
-    "_render_antenna_port_mode_payload_line": _render_antenna_port_mode_payload_line,
-    "_render_antenna_spectrum_request_expr": _render_antenna_spectrum_request_expr,
-    "_render_current_modules": _render_current_modules,
-    "_render_current_transport_payload": _render_current_transport_payload,
-    "_render_external_lead_preparation_payload": _render_external_lead_preparation_payload,
-    "_render_fem_demag_solver_call": _render_fem_demag_solver_call,
-    "_render_field_drives": _render_field_drives,
-    "_render_geometry_expr": _render_geometry_expr,
-    "_render_geometry_expr_from_override": _render_geometry_expr_from_override,
-    "_render_mask_function_def": _render_mask_function_def,
-    "_render_object_id_mesh_workflow": _render_object_id_mesh_workflow,
-    "_render_oersted_terms": _render_oersted_terms,
-    "_render_output_storage": _render_output_storage,
-    "_render_preset_texture_expr": _render_preset_texture_expr,
-    "_render_scene_stage_autosave_suffix": _render_scene_stage_autosave_suffix,
-    "_render_scene_stage_bootstrap": _render_scene_stage_bootstrap,
-    "_render_shape_expression": _render_shape_expression,
-    "_render_solved_antenna_drive_expr": _render_solved_antenna_drive_expr,
-    "_render_spin_torques": _render_spin_torques,
-    "_render_spin_transports": _render_spin_transports,
-    "_render_stage_autosave": _render_stage_autosave,
-    "_render_texture_factory_call": _render_texture_factory_call,
-    "_requested_sampling_period_from_ir": _requested_sampling_period_from_ir,
-    "_scene_antenna_stage_sequence": _scene_antenna_stage_sequence,
-    "_source_preparation_capture_records": _source_preparation_capture_records,
-    "_source_preparation_from_capture": _source_preparation_from_capture,
-    "_stage_signature": _stage_signature,
-    "_study_global_mesh_config": _study_global_mesh_config,
-}
 
 __all__ = [
     "AuthoringDoc",
@@ -171,6 +82,7 @@ __all__ = [
     "materialize_loaded_problem",
     "render",
     "render_domain_fragment",
+    "render_domain_fragment_payload",
     "render_loaded_problem_as_flat_script",
     "render_loaded_problem_as_script",
     "render_scene_document_as_script",
@@ -183,11 +95,5 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> object:
-    if name in _COMPAT_PRIVATE_EXPORTS:
-        return _COMPAT_PRIVATE_EXPORTS[name]
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 def __dir__() -> list[str]:
-    return sorted(set(__all__) | set(_COMPAT_PRIVATE_EXPORTS))
+    return sorted(__all__)

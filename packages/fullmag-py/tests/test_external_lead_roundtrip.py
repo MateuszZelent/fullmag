@@ -236,7 +236,7 @@ class ExternalLeadRoundTripTests(unittest.TestCase):
             conservative_current_view=_view(),
         )
         expected = module.to_ir()
-        rendered = script_builder._render_current_transport_payload(  # type: ignore[attr-defined]
+        rendered = script_builder.domains.transport_spin._render_current_transport_payload(  # type: ignore[attr-defined]
             expected, surface="flat"
         )
         fm.reset()

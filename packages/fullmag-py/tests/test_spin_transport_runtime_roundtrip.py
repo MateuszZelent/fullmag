@@ -16,7 +16,11 @@ from fullmag.runtime.scene_document import (
 from fullmag.runtime import script_builder
 from fullmag.runtime.loader import LoadedProblem, load_problem_from_script
 from fullmag.runtime.script_builder import export_builder_draft, rewrite_loaded_problem_script
-from fullmag.runtime.script_builder import _render_spin_torques, _render_spin_transports
+from fullmag.runtime.script_builder.domains.transport_spin import (
+    _render_oersted_terms,
+    _render_spin_torques,
+    _render_spin_transports,
+)
 
 
 def _problem(
@@ -526,7 +530,7 @@ class SpinTorqueRuntimeRoundTripTests(unittest.TestCase):
         rendered_spin = _render_spin_torques(
             _problem(), surface="flat", overrides=overrides
         )
-        rendered_oersted = script_builder._render_oersted_terms(  # type: ignore[attr-defined]
+        rendered_oersted = _render_oersted_terms(
             _problem(), overrides=overrides
         )
         self.assertEqual(_eval_rendered(rendered_spin).to_ir_module(), spin_torques[0])
@@ -833,7 +837,7 @@ class OerstedRuntimeRoundTripTests(unittest.TestCase):
             ),
             fm.OerstedField(source="transport"),
         )
-        rendered = script_builder._render_oersted_terms(  # type: ignore[attr-defined]
+        rendered = _render_oersted_terms(
             _problem(oersted_terms=terms), overrides={}
         )
         rebuilt = [_eval_rendered([line]) for line in rendered[1:]]
@@ -841,7 +845,7 @@ class OerstedRuntimeRoundTripTests(unittest.TestCase):
 
     def test_oersted_overrides_are_consumed_and_invalid_entries_fail_closed(self) -> None:
         term = fm.OerstedField(source="transport").to_ir()
-        rendered = script_builder._render_oersted_terms(  # type: ignore[attr-defined]
+        rendered = _render_oersted_terms(
             _problem(), overrides={"oersted_terms": [term]}
         )
         self.assertEqual(_eval_rendered(rendered).to_ir(), term)
@@ -859,7 +863,7 @@ class OerstedRuntimeRoundTripTests(unittest.TestCase):
             },
         ):
             with self.subTest(entry=entry), self.assertRaises(ValueError):
-                script_builder._render_oersted_terms(  # type: ignore[attr-defined]
+                _render_oersted_terms(
                     _problem(), overrides={"oersted_terms": [entry]}
                 )
 
@@ -875,7 +879,7 @@ class OerstedRuntimeRoundTripTests(unittest.TestCase):
         )
         for entry in malformed:
             with self.subTest(entry=entry), self.assertRaises(ValueError):
-                script_builder._render_oersted_terms(  # type: ignore[attr-defined]
+                _render_oersted_terms(
                     _problem(), overrides={"oersted_terms": [entry]}
                 )
 
