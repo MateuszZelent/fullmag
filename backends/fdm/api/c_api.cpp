@@ -9,6 +9,7 @@
 #include "fullmag_time_expression.h"
 #include "fullmag_adaptive_step_decision.hpp"
 #include "context.hpp"
+#include "cuda_wait_mode_policy.hpp"
 #include "plan_ingestion_v2.hpp"
 #include "../gpu/cuda/integrators/fsal_policy.hpp"
 #include "../gpu/cuda/runtime/step_transaction_controller.hpp"
@@ -319,6 +320,7 @@ private:
 };
 
 thread_local std::optional<int> g_thread_cuda_device_override = std::nullopt;
+thread_local std::string g_thread_last_create_error;
 
 std::optional<int> selected_cuda_device_from_env() {
     const char *specific = std::getenv("FULLMAG_FDM_GPU_INDEX");
@@ -336,11 +338,18 @@ std::optional<int> selected_cuda_device_from_env() {
 
 #if FULLMAG_HAS_CUDA
 bool select_cuda_device_if_requested(Context &ctx) {
+    int device = -1;
     auto selected = selected_cuda_device_from_env();
-    if (!selected.has_value()) {
-        return true;
+    if (selected.has_value()) {
+        device = *selected;
+    } else {
+        cudaError_t get_err = cudaGetDevice(&device);
+        if (get_err != cudaSuccess) {
+            set_cuda_error(ctx, "cudaGetDevice", get_err);
+            return false;
+        }
     }
-    cudaError_t err = cudaSetDevice(*selected);
+    cudaError_t err = cudaSetDevice(device);
     if (err != cudaSuccess) {
         set_cuda_error(ctx, "cudaSetDevice", err);
         return false;
@@ -352,89 +361,68 @@ bool select_cuda_device_if_requested(Context &ctx) {
 // applying it. CUDA's auto policy is a runtime heuristic, not a fixed wait mode.
 bool apply_cuda_wait_mode_if_requested(Context &ctx) {
     const char *raw = std::getenv("FULLMAG_CUDA_WAIT_MODE");
-    uint32_t requested = FULLMAG_CUDA_WAIT_MODE_REQUEST_DEFAULT;
-    uint32_t resolution = FULLMAG_CUDA_WAIT_MODE_RESOLUTION_CUDA_DEFAULT;
-    unsigned int schedule = 0;
-    if (raw == nullptr || *raw == '\0' || std::strcmp(raw, "default") == 0) {
-        // Preserve CUDA's current device policy and record it below.
-    } else if (std::strcmp(raw, "spin") == 0) {
-        requested = FULLMAG_CUDA_WAIT_MODE_REQUEST_SPIN;
-        resolution = FULLMAG_CUDA_WAIT_MODE_RESOLUTION_REQUESTED;
-        schedule = cudaDeviceScheduleSpin;
-    } else if (std::strcmp(raw, "yield") == 0) {
-        requested = FULLMAG_CUDA_WAIT_MODE_REQUEST_YIELD;
-        resolution = FULLMAG_CUDA_WAIT_MODE_RESOLUTION_REQUESTED;
-        schedule = cudaDeviceScheduleYield;
-    } else if (std::strcmp(raw, "blocking") == 0) {
-        requested = FULLMAG_CUDA_WAIT_MODE_REQUEST_BLOCKING;
-        resolution = FULLMAG_CUDA_WAIT_MODE_RESOLUTION_REQUESTED;
-        schedule = cudaDeviceScheduleBlockingSync;
-    } else {
-        ctx.last_error = std::string("FULLMAG_CUDA_WAIT_MODE must be default, spin, yield or blocking; got '") +
-                         raw + "'";
-        return false;
-    }
-    unsigned int flags = 0;
-    cudaError_t err = cudaGetDeviceFlags(&flags);
-    if (err != cudaSuccess) {
-        set_cuda_error(ctx, "cudaGetDeviceFlags", err);
-        return false;
-    }
-    if (resolution == FULLMAG_CUDA_WAIT_MODE_RESOLUTION_REQUESTED) {
-        err = cudaSetDeviceFlags(
-            (flags & ~static_cast<unsigned int>(cudaDeviceScheduleMask)) | schedule);
-        if (err != cudaSuccess) {
-            set_cuda_error(ctx, "cudaSetDeviceFlags", err);
-            return false;
-        }
-    }
-    unsigned int applied = 0;
-    err = cudaGetDeviceFlags(&applied);
-    if (err != cudaSuccess) {
-        set_cuda_error(ctx, "cudaGetDeviceFlags", err);
-        return false;
-    }
-    const unsigned int schedule_flags = applied & cudaDeviceScheduleMask;
-    if (resolution == FULLMAG_CUDA_WAIT_MODE_RESOLUTION_REQUESTED
-        && schedule_flags != schedule) {
-        ctx.last_error = std::string("FULLMAG_CUDA_WAIT_MODE=") + raw + " was not applied by CUDA";
-        return false;
-    }
-    uint32_t effective = FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_UNKNOWN;
-    switch (schedule_flags) {
-        case cudaDeviceScheduleAuto:
-            effective = FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_AUTO;
-            break;
-        case cudaDeviceScheduleSpin:
-            effective = FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_SPIN;
-            break;
-        case cudaDeviceScheduleYield:
-            effective = FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_YIELD;
-            break;
-        case cudaDeviceScheduleBlockingSync:
-            effective = FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_BLOCKING;
-            break;
-        default:
-            break;
-    }
-    ctx.cuda_wait_mode_provenance = {
+    constexpr unsigned int kWritableNonScheduleFlags =
+        static_cast<unsigned int>(cudaDeviceLmemResizeToMax)
+#ifdef cudaDeviceSyncMemops
+        | static_cast<unsigned int>(cudaDeviceSyncMemops)
+#endif
+        ;
+    const CudaWaitModeMaskConfig mask_cfg{
+        static_cast<unsigned int>(cudaDeviceScheduleMask),
+        static_cast<unsigned int>(cudaDeviceScheduleAuto),
+        static_cast<unsigned int>(cudaDeviceScheduleSpin),
+        static_cast<unsigned int>(cudaDeviceScheduleYield),
+        static_cast<unsigned int>(cudaDeviceScheduleBlockingSync),
+        kWritableNonScheduleFlags};
+    const CudaWaitModePolicyOps ops{
+        nullptr,
+        +[](void *, int *dev) -> int {
+            return static_cast<int>(cudaGetDevice(dev));
+        },
+        +[](void *, int dev) -> int {
+            return static_cast<int>(cudaSetDevice(dev));
+        },
+        +[](void *, unsigned int *flags) -> int {
+            return static_cast<int>(cudaGetDeviceFlags(flags));
+        },
+        +[](void *, unsigned int flags) -> int {
+            return static_cast<int>(cudaSetDeviceFlags(flags));
+        },
+        +[](void *, int code) -> const char * {
+            return cudaGetErrorString(static_cast<cudaError_t>(code));
+        }};
+    int device = -1;
+    fullmag_cuda_wait_mode_provenance_v1 provenance{
         FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1,
         static_cast<uint32_t>(sizeof(fullmag_cuda_wait_mode_provenance_v1)),
-        requested,
-        resolution,
-        effective,
-        schedule_flags};
+        FULLMAG_CUDA_WAIT_MODE_REQUEST_DEFAULT,
+        FULLMAG_CUDA_WAIT_MODE_RESOLUTION_CUDA_DEFAULT,
+        FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_UNKNOWN,
+        0};
+    std::string error;
+    if (!resolve_and_apply_cuda_wait_mode(
+            selected_cuda_device_from_env(),
+            raw,
+            mask_cfg,
+            ops,
+            device,
+            provenance,
+            error)) {
+        ctx.last_error = error;
+        return false;
+    }
+    ctx.cuda_wait_mode_provenance = provenance;
     ctx.cuda_wait_mode_provenance_valid = true;
     const char *requested_name = raw == nullptr || *raw == '\0' ? "default" : raw;
-    const char *resolution_name = resolution == FULLMAG_CUDA_WAIT_MODE_RESOLUTION_CUDA_DEFAULT
+    const char *resolution_name = provenance.resolution == FULLMAG_CUDA_WAIT_MODE_RESOLUTION_CUDA_DEFAULT
         ? "cuda_default" : "requested";
-    const char *effective_name = effective == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_AUTO ? "auto"
-        : effective == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_SPIN ? "spin"
-        : effective == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_YIELD ? "yield"
-        : effective == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_BLOCKING ? "blocking" : "unknown";
+    const char *effective_name = provenance.effective_mode == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_AUTO ? "auto"
+        : provenance.effective_mode == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_SPIN ? "spin"
+        : provenance.effective_mode == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_YIELD ? "yield"
+        : provenance.effective_mode == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_BLOCKING ? "blocking" : "unknown";
     std::fprintf(stderr,
                  "[fullmag] FDM CUDA wait mode: requested=%s resolution=%s effective=%s schedule_flags=0x%x\n",
-                 requested_name, resolution_name, effective_name, schedule_flags);
+                 requested_name, resolution_name, effective_name, provenance.effective_schedule_flags);
     return true;
 }
 
@@ -5321,7 +5309,11 @@ int fullmag_fdm_backend_set_slonczewski_time_expression_v1(
 /* ── Error ── */
 
 const char *fullmag_fdm_backend_last_error(fullmag_fdm_backend *handle) {
-    if (!handle) return "null handle";
+    if (!handle) {
+        return g_thread_last_create_error.empty()
+            ? "null handle"
+            : g_thread_last_create_error.c_str();
+    }
 #if FULLMAG_HAS_CUDA
     auto *ctx = reinterpret_cast<Context *>(handle);
     return ctx->last_error.empty() ? nullptr : ctx->last_error.c_str();
@@ -5609,25 +5601,35 @@ int fullmag_fdm_context_create_elastic_only_v1(
     uint32_t precision,
     fullmag_fdm_backend **out_handle)
 {
+    g_thread_last_create_error.clear();
     if (out_handle == nullptr) {
+        g_thread_last_create_error = "out_handle must not be null";
         return FULLMAG_FDM_ERR_INVALID;
     }
     *out_handle = nullptr;
     if (precision != FULLMAG_FDM_PRECISION_SINGLE &&
         precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+        g_thread_last_create_error = "invalid FDM precision";
         return FULLMAG_FDM_ERR_INVALID;
     }
 #if FULLMAG_HAS_CUDA
     auto *ctx = new (std::nothrow) Context();
     if (!ctx) {
+        g_thread_last_create_error = "failed to allocate FDM CUDA context";
         return FULLMAG_FDM_ERR_CUDA;
     }
     if (!select_cuda_device_if_requested(*ctx) || !apply_cuda_wait_mode_if_requested(*ctx)) {
+        g_thread_last_create_error = ctx->last_error.empty()
+            ? "failed to select CUDA device or apply wait mode"
+            : ctx->last_error;
         delete ctx;
         return FULLMAG_FDM_ERR_CUDA;
     }
     int device_ordinal = -1;
-    if (cudaGetDevice(&device_ordinal) != cudaSuccess) {
+    cudaError_t dev_err = cudaGetDevice(&device_ordinal);
+    if (dev_err != cudaSuccess) {
+        set_cuda_error(*ctx, "cudaGetDevice", dev_err);
+        g_thread_last_create_error = ctx->last_error;
         delete ctx;
         return FULLMAG_FDM_ERR_CUDA;
     }
@@ -5647,6 +5649,7 @@ int fullmag_fdm_context_create_elastic_only_v1(
     *out_handle = reinterpret_cast<fullmag_fdm_backend *>(ctx);
     return FULLMAG_FDM_OK;
 #else
+    g_thread_last_create_error = "CUDA backend not compiled";
     return FULLMAG_FDM_ERR_UNSUPPORTED;
 #endif
 }

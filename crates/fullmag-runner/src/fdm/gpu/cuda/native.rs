@@ -2933,9 +2933,27 @@ impl NativeFdmBackend {
             ffi::fullmag_fdm_context_create_elastic_only_v1(precision_u32, &mut handle)
         };
         if rc != ffi::FULLMAG_FDM_OK || handle.is_null() {
-            return Err(RunError {
-                message: format!("fullmag_fdm_context_create_elastic_only_v1 failed (rc={rc})"),
-            });
+            let err_ptr = if handle.is_null() {
+                unsafe { ffi::fullmag_fdm_backend_last_error(std::ptr::null_mut()) }
+            } else {
+                unsafe { ffi::fullmag_fdm_backend_last_error(handle) }
+            };
+            let detail = if err_ptr.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            if !handle.is_null() {
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+            }
+            let message = if detail.is_empty() || detail == "null handle" {
+                format!("fullmag_fdm_context_create_elastic_only_v1 failed (rc={rc})")
+            } else {
+                format!("fullmag_fdm_context_create_elastic_only_v1 failed (rc={rc}): {detail}")
+            };
+            return Err(RunError { message });
         }
         if let Err(err) = super::elastodynamics_binding::bind_elastodynamics_to_handle(
             handle,
