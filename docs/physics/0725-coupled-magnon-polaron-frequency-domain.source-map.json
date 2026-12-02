@@ -70,6 +70,7 @@
         "source-fdm-floquet-1d-cpu",
         "source-fdm-spectral-runner",
         "source-coupled-driven-output-contract",
+        "source-fdm-harmonic-stress",
         "source-py-fd-stage"
       ]
     }
@@ -106,6 +107,12 @@
       "path": "backends/fem/core/cubic_anisotropy_derivatives.hpp",
       "symbol": "cubic_crystal_derivatives",
       "responsibility": "Magnetic-frame gradient, Hessian and contracted third derivative of Kc1 sigma + Kc2 pi + Kc3 sigma squared for the FEM equilibrium and rotational linearization."
+    },
+    {
+      "id": "source-fdm-harmonic-stress",
+      "path": "backends/fdm/cpu/elastodynamics/harmonic_tensor_fields.hpp",
+      "symbol": "write_harmonic_cell_tensors",
+      "responsibility": "Uses the native face, edge and traction-ghost solution for complex engineering derivatives, symmetric stress and tensor-shear output."
     },
     {
       "id": "source-coupled-driven-output-contract",

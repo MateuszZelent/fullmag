@@ -3489,6 +3489,17 @@ int fullmag_fdm_solve_harmonic_balance_3d_fields_v1(
     char *err_buf,
     uint64_t err_cap);
 
+/* Optional engineering-operator tensor outputs, collocated to mechanical cells.
+ * Both arrays are [frequency,z,y,x,xx/yy/zz/yz/xz/xy,real/imag], with tensor
+ * shear (no factor two) for strain and symmetric physical stress in Pa.
+ * tensor_double_count is the capacity in doubles of EACH non-null tensor. */
+int fullmag_fdm_solve_harmonic_balance_3d_tensors_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    double *out_u_cell_re_im, uint64_t u_double_count,
+    double *out_strain, double *out_stress, uint64_t tensor_double_count,
+    char *err_buf, uint64_t err_cap);
+
 int fullmag_fdm_spectral_probe_v1(
     const char *case_name,
     char *out_json,

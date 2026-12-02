@@ -33,7 +33,8 @@ bool solve_floquet_1d_ext(
 bool solve_harmonic_balance_3d(
     const fullmag_fdm_harmonic_balance_3d_desc_v1 &desc,
     fullmag_fdm_harmonic_balance_3d_result_v1 &out,
-    std::string &err_out, double *out_u_cell_re_im = nullptr, uint64_t u_double_count = 0);
+    std::string &err_out, double *out_u_cell_re_im = nullptr, uint64_t u_double_count = 0,
+    double *out_strain = nullptr, double *out_stress = nullptr, uint64_t tensor_double_count = 0);
 
 bool run_fdm_spectral_probe(
     const char *case_name,

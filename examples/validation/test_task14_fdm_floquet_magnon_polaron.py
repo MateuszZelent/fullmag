@@ -911,6 +911,7 @@ def _build_fdm_p02_fr_ir(
     b1: float = 0.348e6,
     b2: float = 0.696e6,
     with_traction: bool = True,
+    viscosity_voigt_pa_s: tuple[float, ...] | None = None,
 ) -> dict[str, Any]:
     fm.reset()
     s = fm.study(name)
@@ -928,7 +929,8 @@ def _build_fdm_p02_fr_ir(
         C12=107.7e9,
         C44=76.4e9,
         rho=5170.0,
-        damping=fm.MassProportionalDamping(eta_m_per_s=eta_m) if eta_m > 0.0 else None,
+        damping=(fm.KelvinVoigtDamping(viscosity_voigt_pa_s) if viscosity_voigt_pa_s is not None
+                 else fm.MassProportionalDamping(eta_m_per_s=eta_m) if eta_m > 0.0 else None),
     )
     box.magnetoelastic = fm.MagnetoelasticCoupling(
         kind="cubic",
@@ -1011,7 +1013,7 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
                 equilibrium_mechanics=certified_eq,
             )
             if coupled and device == "cpu":
-                for unavailable in ("strain_complex", "stress_complex", "susceptibility_tensor", "mode_hybridization_index"):
+                for unavailable in ("susceptibility_tensor", "mode_hybridization_index"):
                     requested = json.loads(json.dumps(ir))
                     requested["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": unavailable})
                     rc, _, rejected_dir, log = run_problem_direct(requested, expect_ok=False)
@@ -1052,6 +1054,50 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
                 else:
                     assert "u_complex" not in pt
             sweeps[(device, coupled)] = sw
+
+        # Unequal Kelvin–Voigt shear viscosities expose component swaps and the time sign.
+        eta = np.array([0.11, 0.13, 0.17, 0.19, 0.23, 0.29])
+        eta_packed = tuple(np.diag(eta)[np.triu_indices(6)])
+        b2 = 0.696e6
+        tensor_ir = _build_fdm_p02_fr_ir(
+            name=f"t14_tensor_{device}", device=device, include_mechanics=True,
+            frequencies_hz=[freqs[0]], equilibrium_mechanics=certified_eq, b1=0.0, b2=b2,
+            viscosity_voigt_pa_s=eta_packed, mechanical_damping_policy="include",
+        )
+        for field in ("strain_complex", "stress_complex"):
+            tensor_ir["study"]["sampling"]["outputs"].append({"kind": "frequency_response_output", "observable": field})
+        _, _, tensor_dir, _ = run_problem_direct(tensor_ir, expect_ok=True)
+        point = json.loads((tensor_dir / "response/frequency_points/frequency_0000.json").read_text())
+        def read_tensor(field):
+            array = tensor_dir / point[field]["zarr_array_path"]
+            meta = json.loads((array / ".zarray").read_text())
+            attrs = json.loads((array / ".zattrs").read_text())
+            assert attrs["component_order"] == ["xx", "yy", "zz", "yz", "xz", "xy"], attrs
+            raw = np.fromfile(array / "0.0.0.0.0", dtype="<f8").reshape(meta["shape"])
+            return raw[..., 0] + 1j * raw[..., 1]
+        eps, sig = read_tensor("strain_complex"), read_tensor("stress_complex")
+        assert np.max(np.abs(eps[..., 4])) > 0.0
+        # Independently average the cubic B2 source from centers to shared edges and back.
+        # At a free or clamped exterior edge only the neighboring active cells contribute.
+        def center_edge_center(values, axis):
+            index = np.arange(values.shape[axis])
+            left = np.take(values, np.maximum(index - 1, 0), axis=axis)
+            right = np.take(values, np.minimum(index + 1, len(index) - 1), axis=axis)
+            return (left + 2.0 * values + right) / 4.0
+
+        raw_m = np.asarray(point["m_complex"]).reshape(2, 2, 2, 3, 2)
+        dm = raw_m[..., 0] + 1j * raw_m[..., 1]
+        tau_yz = b2 * center_edge_center(center_edge_center(dm[..., 1], 0), 1)
+        tau_xz = b2 * center_edge_center(center_edge_center(dm[..., 0], 0), 2)
+        assert np.max(np.abs(tau_xz)) > 1e-8
+        omega = 2.0 * math.pi * freqs[0]
+        expected_shear = 2.0 * (76.4e9 + 1j * omega * eta[3:]) * eps[..., 3:]
+        expected_shear[..., 0] += tau_yz
+        expected_shear[..., 1] += tau_xz
+        expected_normal = (269.0e9 - 107.7e9 + 1j * omega * eta[:3]) * eps[..., :3]
+        expected_normal += 107.7e9 * eps[..., :3].sum(axis=-1, keepdims=True)
+        np.testing.assert_allclose(sig[..., 3:], expected_shear, rtol=2e-8, atol=1e-8)
+        np.testing.assert_allclose(sig[..., :3], expected_normal, rtol=2e-8, atol=1e-8)
 
         # Coupled response MUST genuinely differ from purely magnetic control!
         ctrl_pts = sweeps[(device, False)]["points"]

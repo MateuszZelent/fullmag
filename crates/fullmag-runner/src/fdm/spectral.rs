@@ -1556,7 +1556,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
     outputs: &[fullmag_ir::OutputIR],
     output_dir: &Path,
 ) -> Result<ExecutedRun, RunError> {
-    crate::frequency_response::validate_coupled_driven_outputs(outputs, plan.is_elastic_only())?;
+    crate::frequency_response::validate_coupled_driven_outputs(outputs, plan.is_elastic_only(), true)?;
     validate_fdm_frequency_response_execution_support(plan)?;
     let elasto_orig = plan
         .elastodynamics
@@ -1819,6 +1819,16 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             message: "FDM frequency sweep field size exceeds the address space".into(),
         })?;
         let write_u = crate::frequency_response::requests_displacement_field(outputs, plan.is_elastic_only());
+        let requested = |target| outputs.iter().any(|output| matches!(output,
+            fullmag_ir::OutputIR::FrequencyResponseOutput { observable } if *observable == target));
+        let write_strain = requested(fullmag_ir::ResponseObservableIR::StrainComplex);
+        let write_stress = requested(fullmag_ir::ResponseObservableIR::StressComplex);
+        let tensor_len = if write_strain || write_stress {
+            field_len.checked_mul(2).filter(|n| *n <= isize::MAX as usize / std::mem::size_of::<f64>())
+                .ok_or_else(|| RunError { message: "FDM frequency sweep tensor fields exceed the address space".into() })?
+        } else { 0 };
+        let mut out_strain = write_strain.then(|| vec![0.0_f64; tensor_len]);
+        let mut out_stress = write_stress.then(|| vec![0.0_f64; tensor_len]);
         let mut out_u = (write_u || plan.is_elastic_only()).then(|| vec![0.0_f64; field_len]);
         let mut out_m_re_im = vec![0.0_f64; field_len];
         let mut out_mean_u = vec![0.0_f64; nf * 6];
@@ -1902,11 +1912,14 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
 
                     let mut err_buf = vec![0u8; 4096];
                     let rc = unsafe {
-                        ffi::fullmag_fdm_solve_harmonic_balance_3d_fields_v1(
+                        ffi::fullmag_fdm_solve_harmonic_balance_3d_tensors_v1(
                             &hb_desc,
                             &mut hb_res,
                             out_u.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
                             out_u.as_ref().map_or(0, |v| v.len() as u64),
+                            out_strain.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                            out_stress.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                            tensor_len as u64,
                             err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
                             err_buf.len() as u64,
                         )
@@ -1956,7 +1969,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         let rank0_write = !crate::artifacts::is_non_zero_mpi_rank();
         let response_dir = output_dir.join("response");
         let points_dir = response_dir.join("frequency_points");
-        if write_u && rank0_write {
+        if (write_u || write_strain || write_stress) && rank0_write {
             crate::mtj_sweeps::write_zarr_group(&response_dir.join("field_payloads.zarr"), None)?;
         }
         let pivot_count = (used_gpu_flag && cudss_npivots_total != u64::MAX).then_some(cudss_npivots_total);
@@ -2083,6 +2096,34 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 }
                 pt_json["u_complex"] = serde_json::json!({
                     "zarr_array_path": path, "shape": shape, "unit": "m", "location": "mechanical_cell_center",
+                });
+            }
+            for (name, quantity, unit, field) in [
+                ("strain_complex", "eps", "1", out_strain.as_ref()),
+                ("stress_complex", "sigma", "Pa", out_stress.as_ref()),
+            ] {
+                let Some(field) = field else { continue };
+                let group = format!("response/field_payloads.zarr/frequency_{fi:04}");
+                let path = format!("{group}/{name}");
+                let shape = [nz_m as usize, ny_m as usize, nx_m as usize, 6, 2];
+                let attrs = serde_json::json!({
+                    "quantity_id": quantity, "unit": unit, "location": "mechanical_cell_center",
+                    "axes": ["z","y","x","tensor_component","complex"],
+                    "component_order": ["xx","yy","zz","yz","xz","xy"], "complex_order": ["real","imag"],
+                    "component_basis": "global_xyz", "tensor_shear": true, "inactive_cells": "zero",
+                    "projection": "assembled_virieux_faces_edges_and_traction_ghosts",
+                    "time_convention": "exp_plus_i_omega_t", "frequency_hz": freq_hz,
+                    "origin_m": elasto_orig.mech_origin_m, "cell_size_m": elasto_orig.mech_cell_m,
+                    "backend_engine_id": engine_id, "solver_model": solver_model,
+                });
+                if rank0_write {
+                    crate::mtj_sweeps::write_zarr_group(&output_dir.join(&group), None)?;
+                    let stride = 2 * field_stride;
+                    crate::mtj_sweeps::write_zarr_f64_nd(&output_dir.join(&path), &shape,
+                        &field[fi * stride..(fi + 1) * stride], Some(&attrs))?;
+                }
+                pt_json[name] = serde_json::json!({
+                    "zarr_array_path": path, "shape": shape, "unit": unit, "location": "mechanical_cell_center",
                 });
             }
             if rank0_write {

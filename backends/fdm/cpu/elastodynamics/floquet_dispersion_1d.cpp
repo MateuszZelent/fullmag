@@ -15,6 +15,7 @@
  */
 
 #include "floquet_dispersion_1d.hpp"
+#include "harmonic_tensor_fields.hpp"
 #include "elastodynamics_cpu.hpp"
 
 #if defined(FULLMAG_WITH_MKL) && FULLMAG_WITH_MKL
@@ -3209,7 +3210,8 @@ bool solve_floquet_1d_ext(
 bool solve_harmonic_balance_3d(
     const fullmag_fdm_harmonic_balance_3d_desc_v1 &desc,
     fullmag_fdm_harmonic_balance_3d_result_v1 &out,
-    std::string &err_out, double *out_u_cell_re_im, uint64_t u_double_count)
+    std::string &err_out, double *out_u_cell_re_im, uint64_t u_double_count,
+    double *out_strain, double *out_stress, uint64_t tensor_double_count)
 {
     err_out.clear();
     if (desc.abi_version != FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1 ||
@@ -3243,6 +3245,14 @@ bool solve_harmonic_balance_3d(
     if ((out_u_cell_re_im == nullptr && u_double_count != 0u) ||
         (out_u_cell_re_im != nullptr && n_cells > u_double_count / (6ull * desc.freq_count))) {
         err_out = "solve_harmonic_balance_3d: displacement phasor buffer too short";
+        return false;
+    }
+    const bool output_tensors = out_strain || out_stress;
+    if ((output_tensors && (!desc.include_mechanics || !desc.freq_count ||
+            n_cells > tensor_double_count / (12ull * desc.freq_count) ||
+            n_cells > std::numeric_limits<size_t>::max() / sizeof(double) / (12ull * desc.freq_count))) ||
+        (!output_tensors && tensor_double_count)) {
+        err_out = "harmonic strain/stress requires active mechanics and a full six-component complex tensor buffer";
         return false;
     }
     if (n_cells > UINT32_MAX || out.n_cells != static_cast<uint32_t>(n_cells) || out.freq_count != desc.freq_count) {
@@ -3383,11 +3393,8 @@ bool solve_harmonic_balance_3d(
         sb_scaled.add_M2(r, c, v_si * (dof_scale[static_cast<size_t>(r)] * dof_scale[static_cast<size_t>(c)] * w_ref * w_ref * inv_e));
     };
 
-    struct LinTerm3D {
-        int dof; /* in [0, n_tot) */
-        double w;
-    };
-    using LinExpr3D = std::vector<LinTerm3D>;
+    using LinExpr3D = HarmonicStencil;
+    std::vector<HarmonicTensorCell> tensor_cells(output_tensors ? static_cast<size_t>(n_cells) : 0);
 
     auto add_bilinear_L = [&](double coeff, const LinExpr3D &a, const LinExpr3D &b) {
         if (coeff == 0.0) return;
@@ -3802,6 +3809,16 @@ bool solve_harmonic_balance_3d(
                         accum_avg(cell_rot[2], edge_omega[kEdgeXy][xy_ids[k]], 0.25);
                     }
 
+                    if (output_tensors) {
+                        auto &form = tensor_cells[c];
+                        form.engineering_strain = cell_eps;
+                        if (out_stress) {
+                            std::copy_n(yz_ids, 4, form.edge_ids[kEdgeYz].begin());
+                            std::copy_n(xz_ids, 4, form.edge_ids[kEdgeXz].begin());
+                            std::copy_n(xy_ids, 4, form.edge_ids[kEdgeXy].begin());
+                        }
+                    }
+
                     const double th = ws.theta_cell[c];
                     for (int I = 0; I < 6; ++I) {
                         for (int J = 0; J < 6; ++J) {
@@ -3873,6 +3890,10 @@ bool solve_harmonic_balance_3d(
                         mat.mel_law_kind, mat.b1, mat.b2, mat.b3, mat.b4, mat.iso_b_pa, rot9,
                         m0_cell[c].data(), e1_cell[c].data(), e2_cell[c].data(),
                         eps0_cell[static_cast<size_t>(c)].data(), kqq_mel0, G_qu);
+                    if (out_stress) {
+                        for (int a = 0; a < 2; ++a)
+                            std::copy_n(G_qu[a], 6, tensor_cells[c].magnetic_stress[a].begin());
+                    }
                     for (int a = 0; a < 2; ++a)
                         for (int b = 0; b < 2; ++b)
                             add_L_both(r0 + a, r0 + b, Complex(vc * kqq_mel0[a][b], 0.0));
@@ -4111,6 +4132,15 @@ bool solve_harmonic_balance_3d(
         }
         const double p_abs = 0.5 * omega * xhf.imag();
 
+        if (output_tensors) {
+            const size_t offset = 12 * static_cast<size_t>(n_cells) * fi;
+            if (!write_harmonic_cell_tensors(ws, tensor_cells, edge_gamma, q_pair_of_cell, x_si,
+                    omega, include_mech_damp, out_strain ? out_strain + offset : nullptr,
+                    out_stress ? out_stress + offset : nullptr)) {
+                err_out = "nonfinite harmonic strain/stress from assembled Virieux and ghost stencils";
+                return false;
+            }
+        }
         /* Pack full 3D magnetization phasor delta_m = q1*e1 + q2*e2 and q1, q2 */
         double *m_dst = out.out_m_complex_re_im + static_cast<size_t>(fi) * 6u * static_cast<size_t>(n_cells);
         double *q_dst = out.out_q_complex_re_im ? out.out_q_complex_re_im + static_cast<size_t>(fi) * 4u * n_cells : nullptr;

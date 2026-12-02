@@ -361,6 +361,16 @@ independent magnetic drives. The modal $\chi_{\rm ph}$ defined above belongs to
 an eigenpair. The coupled driven solvers reject output requests until their physical
 operator and artifact are available.
 
+In the 3D FDM harmonic balance, `strain_complex` reports the symmetric displacement
+gradient. Normal components use opposing staggered faces. Shear components use half
+the mean engineering shear of four incident edges, including each solved traction
+ghost. Normal stresses use the actual cell constitutive coefficients. For shear the
+solver forms $(C_e+i\omega\eta_e)\gamma_e$ on each edge and adds the adjacent-cell
+anisotropy and linearized magnetoelastic stress with the same weights as the force
+operator. The cell output averages those edge tractions. Both phasors use component
+order $xx,yy,zz,yz,xz,xy$. The symmetric stress in pascals excludes antisymmetric
+rotational stress. Air cells are zero outside the active mechanical domain.
+
 (mp-fd-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
