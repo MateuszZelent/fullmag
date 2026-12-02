@@ -31,6 +31,7 @@
 #endif
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -243,16 +244,33 @@ struct DeviceFieldReconData : MechanicalProjectionView {
     DeviceFieldReconData &operator=(const DeviceFieldReconData &) = delete;
 };
 
+struct KrotScatterOffset {
+    std::size_t full;
+    std::size_t lower;
+};
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr std::size_t krot_lower_pair(std::size_t row, std::size_t col) {
+    const auto hi = row < col ? col : row;
+    const auto lo = row < col ? row : col;
+    return hi * (hi + 1) / 2 + lo;
+}
+
 /// Rotational stiffness scatters into lab and roller-frame CSR matrices.
 struct DeviceKrotTable {
     bool enabled = false;
     int n_fm_elems = 0;
-    int max_elem_dofs = 0;
     int *d_rot_elems = nullptr;
-    // Exact CSR scatter indices for (e, local_i, local_j) -> CSR index (-1 if absent)
-    int *d_elem_lab_full_csr_idx = nullptr;     // [n_fm_elems * (3*max_elem_dofs)^2] -> lab base_csr
-    int *d_elem_solver_lower_csr_idx = nullptr; // [n_fm_elems * (3*max_elem_dofs)^2] -> solver lower CSR
-    int *d_elem_solver_full_csr_idx = nullptr;  // [n_fm_elems * (3*max_elem_dofs)^2] -> solver full CSR
+    KrotScatterOffset *d_scatter_offsets = nullptr;
+    int *d_elem_lab_full_csr_idx = nullptr;
+    int *d_elem_solver_lower_csr_idx = nullptr;
+    // Populated only when the two full CSR patterns differ.
+    int *d_distinct_solver_full_csr_idx = nullptr;
+    const int *solver_full_indices() const {
+        return d_distinct_solver_full_csr_idx ? d_distinct_solver_full_csr_idx : d_elem_lab_full_csr_idx;
+    }
     int lab_full_nnz = 0;
     int solver_lower_nnz = 0;
     int solver_full_nnz = 0;

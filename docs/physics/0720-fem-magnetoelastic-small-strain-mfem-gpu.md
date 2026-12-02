@@ -198,6 +198,14 @@ rows. The surviving combinations define the load test, displacement gauge and
 independent direct-solver pins. Positive-curvature rotations remain physical
 unknowns. The mechanical inertia retains all admissible rigid motions in dynamics.
 
+CUDA stores the rotational stiffness scatter once per active element. For an
+element with $n$ vector degrees of freedom the full CSR map uses $n^2$ integer
+indices and the symmetric lower map uses $n(n+1)/2$. The lower triangle follows
+global displacement numbering even if adjacent elements have different local
+orderings. The lab and constraint frames share the full index map whenever the
+CSR row pointers and columns agree. Their stiffness values are accumulated in
+the appropriate frame.
+
 - **Multi-component RBM:** Connected components $\Omega_{\text{mech}} = \bigsqcup_{s=1}^{N_{\text{comp}}} \Omega_{\text{mech}}^{(s)}$
   are detected via BFS on shared vertices. Each unconstrained component $s$ yields an
   $\mathbf{M}_s$-orthonormal basis $\mathbf{R}_{M,s}$ of dimension $d_{\text{null}}^{(s)} \le 6$

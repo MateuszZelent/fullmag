@@ -818,13 +818,10 @@ __global__ void sum_scalar_array_kernel(int n, const double *__restrict__ arr, d
 // 3. GPU K_rot(m) Assembly, Roller Transform & Acoustic Drives
 // ─────────────────────────────────────────────────────────────────────────────
 
-__host__ __device__ constexpr size_t rotation_scatter_offset(int element, int stride) {
-    return static_cast<size_t>(element) * stride * stride;
-}
-static_assert(rotation_scatter_offset(327311, 81) == 2147487471ULL);
+static_assert(krot_lower_pair(80, 80) + 1 == 3321);
 
 __global__ void assemble_krot_csr_kernel(
-    int n_fm_elems, int max_elem_dofs, const int *rot_elems, MelQuadratureView grid,
+    int n_fm_elems, const KrotScatterOffset *offsets, const int *rot_elems, MelQuadratureView grid,
     const double *__restrict__ roller_Q9_opt,
     const int *__restrict__ elem_lower_csr_idx,
     const int *__restrict__ elem_full_csr_idx,
@@ -841,9 +838,9 @@ __global__ void assemble_krot_csr_kernel(
     const int d0 = grid.d_elem_dof_offsets[element];
     const int nd = grid.d_elem_dof_offsets[element + 1] - d0;
     const int *sdofs = grid.d_scalar_dofs + d0;
-    const int stride3 = 3 * max_elem_dofs;
-    const int *lower_map = (elem_lower_csr_idx != nullptr) ? (elem_lower_csr_idx + rotation_scatter_offset(e, stride3)) : nullptr;
-    const int *full_map = (elem_full_csr_idx != nullptr) ? (elem_full_csr_idx + rotation_scatter_offset(e, stride3)) : nullptr;
+    const int stride3 = 3 * nd;
+    const int *lower_map = elem_lower_csr_idx ? elem_lower_csr_idx + offsets[e].lower : nullptr;
+    const int *full_map = elem_full_csr_idx ? elem_full_csr_idx + offsets[e].full : nullptr;
 
     const int end = grid.d_elem_coupling_end ? grid.d_elem_coupling_end[element] : grid.d_elem_q_offsets[element + 1];
     for (int q = grid.d_elem_q_offsets[element]; q < end; ++q) {
@@ -914,13 +911,15 @@ __global__ void assemble_krot_csr_kernel(
                 for (int ca = 0; ca < 3; ++ca) {
                     for (int cb = 0; cb < 3; ++cb) {
                         const double val = Cb[cb][0] * KCa[ca][0] + Cb[cb][1] * KCa[ca][1] + Cb[cb][2] * KCa[ca][2];
-                        const int li = (3 * b + cb) * stride3 + (3 * a + ca);
-                        if (d_lower_krot != nullptr && lower_map != nullptr) {
-                            const int lidx = lower_map[li];
+                        const int row = 3 * b + cb, col = 3 * a + ca;
+                        // Global H1 byVDIM numbers are interleaved by component.
+                        const bool global_lower = sdofs[b] > sdofs[a] || (sdofs[b] == sdofs[a] && cb >= ca);
+                        if (d_lower_krot != nullptr && lower_map != nullptr && global_lower) {
+                            const int lidx = lower_map[krot_lower_pair(row, col)];
                             if (lidx >= 0) atomicAdd(&d_lower_krot[lidx], val);
                         }
                         if (d_full_krot != nullptr && full_map != nullptr) {
-                            const int fidx = full_map[li];
+                            const int fidx = full_map[static_cast<size_t>(row) * stride3 + col];
                             if (fidx >= 0) atomicAdd(&d_full_krot[fidx], val);
                         }
                     }
@@ -1713,8 +1712,8 @@ void launch_assemble_krot_csr_kernel(
     if (d_full_krot != nullptr && full_nnz > 0) {
         cudaMemsetAsync(d_full_krot, 0, static_cast<size_t>(full_nnz) * sizeof(double), stream);
     }
-    assemble_krot_csr_kernel<<<(table.n_fm_elems + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
-        table.n_fm_elems, table.max_elem_dofs, table.d_rot_elems, quadrature,
+    assemble_krot_csr_kernel<<<1 + (table.n_fm_elems - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        table.n_fm_elems, table.d_scatter_offsets, table.d_rot_elems, quadrature,
         d_roller_Q9_opt, d_elem_lower_idx, d_elem_full_idx, d_mx, d_my, d_mz, d_lower_krot, d_full_krot);
 }
 

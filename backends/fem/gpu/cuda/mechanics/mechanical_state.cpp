@@ -1223,12 +1223,21 @@ bool build_device_krot_table(const FemElasticOperators &ops,
     out.release();
     const auto &fes = ops.u_fespace();
     std::vector<int> fm_elems;
-    int max_d = 0;
+    std::vector<KrotScatterOffset> offsets;
+    KrotScatterOffset count{};
+    const size_t max_entries = std::vector<int>().max_size();
     for (int e = 0; e < fes.GetNE(); ++e) {
         const auto *mat = ops.material_for_element(e);
         if (mat && mat->is_ferromagnet && ops.rotation_active(*mat)) {
+            const size_t n = size_t(3) * fes.GetFE(e)->GetDof();
+            if (n == 0 || n > (max_entries - count.full) / n) {
+                error = "FEM rotational stiffness scatter exceeds the address space";
+                return false;
+            }
             fm_elems.push_back(e);
-            max_d = std::max(max_d, fes.GetFE(e)->GetDof());
+            offsets.push_back(count);
+            count.full += n * n;
+            count.lower += n * (n - 1) / 2 + n;
         }
     }
     if (fm_elems.empty()) return true;
@@ -1246,42 +1255,44 @@ bool build_device_krot_table(const FemElasticOperators &ops,
     };
 
     const int n_fm = static_cast<int>(fm_elems.size());
-    const int stride3 = 3 * max_d;
     out.enabled = true;
     out.n_fm_elems = n_fm;
-    out.max_elem_dofs = max_d;
     out.lab_full_nnz = static_cast<int>(lab_full_csr.columns.size());
     out.solver_lower_nnz = static_cast<int>(solver_lower_csr.columns.size());
     out.solver_full_nnz = static_cast<int>(solver_full_csr.columns.size());
 
-    const size_t map_per_elem = static_cast<size_t>(stride3) * static_cast<size_t>(stride3);
-    std::vector<int> h_lab_full_idx(static_cast<size_t>(n_fm) * map_per_elem, -1);
-    std::vector<int> h_sol_lower_idx(static_cast<size_t>(n_fm) * map_per_elem, -1);
-    std::vector<int> h_sol_full_idx(static_cast<size_t>(n_fm) * map_per_elem, -1);
+    const bool shared_full = lab_full_csr.offsets == solver_full_csr.offsets &&
+                             lab_full_csr.columns == solver_full_csr.columns;
+    std::vector<int> h_lab_full_idx(count.full, -1);
+    std::vector<int> h_sol_lower_idx(solver_lower_csr.columns.empty() ? 0 : count.lower, -1);
+    std::vector<int> h_sol_full_idx(shared_full ? 0 : count.full, -1);
 
     mfem::Array<int> vdofs;
     for (int idx = 0; idx < n_fm; ++idx) {
         const int e = fm_elems[idx];
         get_element_interleaved_vdofs(fes, e, vdofs);
-        const int nd = fes.GetFE(e)->GetDof();
-        // Map local (row_loc = 3*b + cb, col_loc = 3*a + ca) -> CSR indices
-        const size_t base = static_cast<size_t>(idx) * map_per_elem;
-        for (int r_loc = 0; r_loc < 3 * nd; ++r_loc) {
+        const int stride = vdofs.Size();
+        const auto base = offsets[idx];
+        for (int r_loc = 0; r_loc < stride; ++r_loc) {
             const int gr = vdofs[r_loc] >= 0 ? vdofs[r_loc] : -1 - vdofs[r_loc];
-            for (int c_loc = 0; c_loc < 3 * nd; ++c_loc) {
+            for (int c_loc = 0; c_loc < stride; ++c_loc) {
                 const int gc = vdofs[c_loc] >= 0 ? vdofs[c_loc] : -1 - vdofs[c_loc];
-                const size_t off = base + static_cast<size_t>(r_loc * stride3 + c_loc);
+                const size_t off = base.full + static_cast<size_t>(r_loc) * stride + c_loc;
                 h_lab_full_idx[off] = find_csr_idx(lab_full_csr, gr, gc);
-                h_sol_lower_idx[off] = (gc <= gr) ? find_csr_idx(solver_lower_csr, gr, gc) : -1;
-                h_sol_full_idx[off] = find_csr_idx(solver_full_csr, gr, gc);
+                if (!h_sol_lower_idx.empty() && gc <= gr) {
+                    h_sol_lower_idx[base.lower + krot_lower_pair(r_loc, c_loc)] =
+                        find_csr_idx(solver_lower_csr, gr, gc);
+                }
+                if (!shared_full) h_sol_full_idx[off] = find_csr_idx(solver_full_csr, gr, gc);
             }
         }
 
     }
     if (!gpu_upload_vector(fm_elems, &out.d_rot_elems, "rotational elements", error) ||
+        !gpu_upload_vector(offsets, &out.d_scatter_offsets, "rotational scatter offsets", error) ||
         !gpu_upload_vector(h_lab_full_idx, &out.d_elem_lab_full_csr_idx, "krot lab idx", error) ||
         !gpu_upload_vector(h_sol_lower_idx, &out.d_elem_solver_lower_csr_idx, "krot sol lower idx", error) ||
-        !gpu_upload_vector(h_sol_full_idx, &out.d_elem_solver_full_csr_idx, "krot sol full idx", error)) {
+        !gpu_upload_vector(h_sol_full_idx, &out.d_distinct_solver_full_csr_idx, "krot sol full idx", error)) {
         out.release();
         return false;
     }
@@ -1577,7 +1588,7 @@ bool reassemble_gpu_krot(
         d_sol_full = rt.cudss_solver->full_krot_values();
     }
 
-    if (!rt.has_oblique_roller) {
+    if (!rt.has_oblique_roller && !rt.krot_table.d_distinct_solver_full_csr_idx) {
         // Lab full CSR and solver full CSR share the exact same sparsity pattern & frame!
         launch_assemble_krot_csr_kernel(
             rt.krot_table, rt.csr_triple, d_mx, d_my, d_mz,
@@ -1604,9 +1615,9 @@ bool reassemble_gpu_krot(
         if (d_sol_lower != nullptr || d_sol_full != nullptr) {
             launch_assemble_krot_csr_kernel(
                 rt.krot_table, rt.csr_triple, d_mx, d_my, d_mz,
-                rt.d_roller_Q9,
+                rt.has_oblique_roller ? rt.d_roller_Q9 : nullptr,
                 rt.krot_table.d_elem_solver_lower_csr_idx, rt.krot_table.solver_lower_nnz, d_sol_lower,
-                rt.krot_table.d_elem_solver_full_csr_idx, rt.krot_table.solver_full_nnz, d_sol_full,
+                rt.krot_table.solver_full_indices(), rt.krot_table.solver_full_nnz, d_sol_full,
                 stream);
         }
     }
@@ -1890,10 +1901,10 @@ void DeviceKrotTable::release() noexcept
 {
 #if FULLMAG_HAS_CUDA_RUNTIME
     auto f = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
-    f(d_rot_elems);
-    f(d_elem_lab_full_csr_idx); f(d_elem_solver_lower_csr_idx); f(d_elem_solver_full_csr_idx);
+    f(d_rot_elems); f(d_scatter_offsets);
+    f(d_elem_lab_full_csr_idx); f(d_elem_solver_lower_csr_idx); f(d_distinct_solver_full_csr_idx);
 #endif
-    enabled = false; n_fm_elems = 0; max_elem_dofs = 0;
+    enabled = false; n_fm_elems = 0;
     lab_full_nnz = 0; solver_lower_nnz = 0; solver_full_nnz = 0;
 }
 
@@ -4943,8 +4954,13 @@ bool probe_coupling_quadrature_parity(mfem::Element::Type type, int order, cudaS
         !build_device_field_recon_data(space.submesh->GetNV(), out, error) ||
         !build_device_krot_table(ops, full, lower, full, rot, error)) return false;
     if (!rot.enabled || full.Krot_val.empty()) { error = "Missing spatial rotational stiffness in probe"; return false; }
+    if (rot.solver_full_indices() != rot.d_elem_lab_full_csr_idx || lower.Krot_val.empty()) {
+        error = "The rotational stiffness probe requires a shared full scatter and a lower triangle";
+        return false;
+    }
     const size_t nnz = full.Krot_val.size();
-    std::vector<double> packed(6 * np + 3 * nd + 1 + nnz);
+    const size_t lower_nnz = lower.Krot_val.size();
+    std::vector<double> packed(6 * np + 3 * nd + 1 + nnz + lower_nnz);
     std::copy(m.begin(), m.end(), packed.begin());
     std::copy_n(u.GetData(), nd, packed.data() + 3 * np);
     std::copy_n(v.GetData(), nd, packed.data() + 3 * np + nd);
@@ -4956,7 +4972,8 @@ bool probe_coupling_quadrature_parity(mfem::Element::Type type, int order, cudaS
     launch_device_csr_triple_f_mel_kernel(grid, raw, my, mz, df, stream);
     launch_device_csr_triple_h_mel_kernel(grid, raw, my, mz, du, dh, dh + np, dh + 2*np, de, stream);
     launch_reconstruct_mechanical_fields_kernel(out, grid, raw, my, mz, du, dv, stream);
-    launch_assemble_krot_csr_kernel(rot, grid, raw, my, mz, nullptr, nullptr, 0, nullptr,
+    launch_assemble_krot_csr_kernel(rot, grid, raw, my, mz, nullptr,
+        rot.d_elem_solver_lower_csr_idx, static_cast<int>(lower_nnz), dk + nnz,
         rot.d_elem_lab_full_csr_idx, static_cast<int>(nnz), dk, stream);
     if (!check_cuda(cudaMemcpyAsync(packed.data(), raw, packed.size() * sizeof(double),
             cudaMemcpyDeviceToHost, stream), "coupling parity readback", error) ||
@@ -4974,6 +4991,7 @@ bool probe_coupling_quadrature_parity(mfem::Element::Type type, int order, cudaS
     const double *f = packed.data() + 3 * np + 2 * nd, *h = f + nd, *en = h + 3 * np;
     compare(f, force.GetData(), nd); compare(h, field.data(), 3*np);
     compare(en, &energy, 1); compare(en + 1, full.Krot_val.data(), nnz);
+    compare(en + 1 + nnz, lower.Krot_val.data(), lower_nnz);
     const std::pair<const double*, const std::vector<double>*> outputs[] = {
         {out.d_out_eps6, &maps.eps_ten_6}, {out.d_out_sigma6, &maps.sigma_6},
         {out.d_out_eden_el, &maps.eden_el}, {out.d_out_eden_mel, &maps.eden_mel},
