@@ -1422,6 +1422,77 @@ def test_v2_prescribed_field_and_energy_gpu() -> None:
         check_v2_prescribed_bilayer("gpu", precision, compare_scalar_only=True)
 
 
+def test_heun_subcycle_magnetic_backaction() -> None:
+    """One accepted Heun step of a longitudinal period-two magnetostrictive mode."""
+    from fullmag.init import SampledMagnetization
+
+    n = 16
+    h, rho, c11 = 1.0e-8, 5000.0, 1.0e11
+    b1, ms, gamma, bz = 2.0e8, 8.0e5, 2.211e5, 3.0
+    dt, substeps = 1.0e-12, 4
+    mu0 = 4.0e-7 * math.pi
+    c = math.sqrt(0.5)
+
+    fm.reset()
+    s = fm.study("t8_heun_subcycle_backaction")
+    s.engine("fdm")
+    s.device("gpu", precision="double")
+    s.mode("strict")
+    s.cell(h, h, h)
+    s.pbc(x=True, y=True, z=True)
+    cube = s.geometry(fm.Box(n * h, n * h, n * h), name="cube", object_id="cube")
+    cube.Ms = ms
+    cube.Aex = 1.3e-11
+    cube.alpha = 0.0
+    cube.m = SampledMagnetization([(c, c if i % 2 == 0 else -c, 0.0) for i in range(n**3)])
+    cube.elasticity = fm.Elasticity(symmetry="cubic", C11=c11, C12=0.0, C44=c11 / 2, rho=rho)
+    cube.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=b1, B2=0.0, include_rotation=False, anisotropy_reference="clamped"
+    )
+    s.disable_exchange()
+    s.disable_demag()
+    s.b_ext(0.0, 0.0, bz)
+    s.solver(integrator="heun", fix_dt=dt, gamma=gamma)
+    s.stages.add_run(dt, mechanics="elastodynamics", mechanical_scheme="verlet", mechanical_dt=dt / substeps)
+    ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+    ir["study"]["sampling"]["outputs"] = [{"kind": "field", "name": "m", "every_seconds": dt}]
+
+    # The normalized Euler predictor rotates both planar spins through phi.
+    # Its normalized chord at fraction f has angle a measured from that spin's m0.
+    q = dt * gamma * bz / mu0
+    phi = math.atan(q)
+    # With eps_xx alternating +e,-e the face stress divergence gives
+    # rho*h^2*e'' = -4*C11*e + 2*B1*sin(2*a). Integrate this single mode
+    # with kick-drift-kick using times alone, independent of all solver buffers.
+    dt_m = dt / substeps
+    strain = velocity = acceleration = 0.0
+    for k in range(1, substeps + 1):
+        f = k / substeps
+        angle = math.atan2(f * math.sin(phi), 1.0 - f + f * math.cos(phi))
+        velocity += 0.5 * dt_m * acceleration
+        strain += dt_m * velocity
+        acceleration = (-4.0 * c11 * strain + 2.0 * b1 * math.sin(2.0 * angle)) / (rho * h**2)
+        velocity += 0.5 * dt_m * acceleration
+
+    # At the predictor eps_xx changes Hx by -2*B1*strain*px/(mu0*Ms).
+    # The opposite sublattice reverses both strain and px*py, so the accepted
+    # normalized Heun spin has the same out-of-plane component on every cell.
+    px, py = math.cos(math.pi / 4 + phi), math.sin(math.pi / 4 + phi)
+    x = c - 0.5 * q * (c + py)
+    y = c + 0.5 * q * (c + px)
+    z = -dt * gamma * b1 * strain * px * py / (mu0 * ms)
+    expected_mz = z / math.sqrt(x * x + y * y + z * z)
+
+    summary, out = expect_run_ok("heun_subcycle_backaction", ir, until=dt)
+    assert summary["final_step"] == 1, summary
+    assert_strict_gpu_residency("heun_subcycle_backaction", out, required_bit=BIT_ELASTO_VERLET)
+    snapshot = load_latest_field(out, "m")
+    assert snapshot["step"] == 1 and math.isclose(snapshot["time"], dt, rel_tol=1.0e-12)
+    mz = field_array(snapshot).reshape(n, n, n, 3)[..., 2]
+    np.testing.assert_allclose(mz, expected_mz, rtol=0.0, atol=1.0e-8)
+    print(f"[Heun subcycles] expected mz={expected_mz:.12e}, max error={np.max(abs(mz - expected_mz)):.3e}")
+
+
 def test_weak_rigid_curvature_gpu() -> None:
     from test_task07_fdm_cpu_reference import check_weak_rigid_curvature
 
@@ -1429,6 +1500,7 @@ def test_weak_rigid_curvature_gpu() -> None:
 
 
 def main() -> int:
+    test_heun_subcycle_magnetic_backaction()
     test_weak_rigid_curvature_gpu()
     test_thermal_kelvin_voigt_gpu_capability()
     test_v2_prescribed_field_and_energy_gpu()
