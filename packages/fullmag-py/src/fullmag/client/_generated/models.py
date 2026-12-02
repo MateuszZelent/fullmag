@@ -811,6 +811,7 @@ CreateSessionRequest = TypedDict(
     'CreateSessionRequest',
     {
         'backend': 'ScratchSessionBackend',
+        'create_new_slot': 'bool',
         'device': 'ScratchSessionDevice',
         'name': 'str',
         'output_storage': 'Optional[OutputStorageSettingsSchema]',

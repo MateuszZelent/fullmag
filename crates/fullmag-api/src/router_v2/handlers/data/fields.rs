@@ -3174,7 +3174,7 @@ pub async fn get_field_meta(
     let request_context = crate::capture_current_live_request_context(&state).await?;
     let quantity_id = canonical_quantity_id(&quantity_id);
     let quantity_id = quantity_id.as_ref();
-    crate::live_field_demand::note_live_field_request(quantity_id);
+    crate::live_field_demand::note_live_field_request(&state, quantity_id);
     if let Some(field)=super::inspection_field_provider::resolve(&state,quantity_id,query.stage_id.as_deref(),
         query.carrier_id.as_deref(),query.view.as_deref()).await? {
         let locator=super::inspection_field_provider::validate_scope(&field,query.scope_kind.as_deref(),query.scope_id.as_deref(),
@@ -5293,7 +5293,7 @@ pub async fn get_field_vector(
     crate::validate_current_live_request_context(&state, &request_context).await?;
     let canonical=canonical_quantity_id(&quantity_id);
     // A read keeps its quantity in the live capture demand of an active run.
-    crate::live_field_demand::note_live_field_request(canonical.as_ref());
+    crate::live_field_demand::note_live_field_request(&state, canonical.as_ref());
     if let Some(field)=super::inspection_field_provider::resolve(&state,canonical.as_ref(),query.stage_id.as_deref(),
         query.carrier_id.as_deref(),query.view.as_deref()).await? {
         if headers.contains_key(HDR_EXPECTED_OBSERVATION_FRAME_ID) {

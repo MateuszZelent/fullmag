@@ -26,12 +26,19 @@ describe("ActiveSessions", () => {
     expect(html).toContain('data-session-current="true"');
   });
 
-  it("does not offer to open a session the workspace does not show", () => {
+  it("offers to open, open in new tab, and close non-current live sessions", () => {
     const html = renderToStaticMarkup(
-      <ActiveSessions onOpen={vi.fn()} sessions={[session({ current: false, name: "" })]} />,
+      <ActiveSessions
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        sessions={[session({ current: false, name: "" })]}
+      />,
     );
     expect(html).toContain("Untitled simulation");
-    expect(html).not.toContain("Open simulation");
+    expect(html).toContain("Open simulation");
+    expect(html).toContain("Open in new tab");
+    expect(html).toContain("Close");
+    expect(html).toContain('data-session-current="false"');
   });
 
   it("colours lifecycle words by meaning", () => {

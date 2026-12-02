@@ -3,9 +3,11 @@
 import { useEffect, useRef, useState } from "react";
 
 import type { DiscoveredInstance } from "../api/apiTypes";
+import { useKernel } from "../KernelContext";
+import { useRemoteBackends } from "../remote/remoteBackends";
 import { notifyTabRouteAddressChanged } from "./tabRouteAddressStore";
 import { useInstanceDiscovery } from "../resources/instanceDiscoveryResources";
-import { useSessionCollection } from "../resources/useSessionCollection";
+import { useActiveSessionId, useSessionCollection } from "../resources/useSessionCollection";
 import { homeView, useHomeViewOpen } from "./homeView";
 import { instanceTabLabel } from "./instanceTabModel";
 import { sessionPreviewSelection, useSessionPreviewSelection } from "./sessionPreviewSelection";
@@ -28,7 +30,11 @@ function locationRoute(): TabRoute {
   return parseTabRoute(window.location.pathname, window.location.search);
 }
 
-function applyTabRouteAction(action: TabRouteAction, hasSession: boolean): void {
+function applyTabRouteAction(
+  action: TabRouteAction,
+  hasSession: boolean,
+  onSelectSessionId?: (sessionId: string | null) => void,
+): void {
   if (action.kind === "preview") {
     sessionPreviewSelection.select(action.id);
     return;
@@ -42,6 +48,9 @@ function applyTabRouteAction(action: TabRouteAction, hasSession: boolean): void 
       return;
     case "session":
       instanceTabs.activate(null);
+      if (action.sessionId) {
+        onSelectSessionId?.(action.sessionId);
+      }
       homeView.close();
       return;
     case "instance":
@@ -59,8 +68,11 @@ function applyTabRouteAction(action: TabRouteAction, hasSession: boolean): void 
  * here navigates: every tab address serves this same page.
  */
 export function TabRouteSync() {
+  const { api } = useKernel();
   const sessions = useSessionCollection();
+  const activeSessionId = useActiveSessionId();
   const tabs = useInstanceTabs();
+  const remoteState = useRemoteBackends();
   const previewId = useSessionPreviewSelection();
   const homeOpen = useHomeViewOpen();
   const discovery = useInstanceDiscovery();
@@ -78,30 +90,56 @@ export function TabRouteSync() {
   }, []);
 
   const collection = sessions.resource.data;
-  const current = collection?.sessions.find((entry) => entry.current) ?? null;
-  const currentSessionName = current ? current.name : null;
+  const liveSessions = collection?.sessions.filter((entry) => entry.status !== "preview") ?? [];
+  const activeSession =
+    (activeSessionId
+      ? liveSessions.find((entry) => entry.session_id === activeSessionId)
+      : null) ??
+    liveSessions.find((entry) => entry.current) ??
+    liveSessions[0] ??
+    null;
+  const currentSessionName = activeSession ? activeSession.name : null;
   // A failed discovery is no instances, so an address never waits on it forever.
   const instances = discovery.data?.instances ?? (discovery.status === "error" ? NO_INSTANCES : null);
 
   useEffect(() => {
+    if (remoteState.activeRemoteId !== null) {
+      const activeRemote = remoteState.connections.find(
+        (conn) => conn.id === remoteState.activeRemoteId,
+      );
+      if (activeRemote) {
+        document.title = `${activeRemote.label} · Remote | ${APP_TITLE}`;
+      }
+      return;
+    }
     if (!collection || isEmbeddedInstanceTab()) return;
     // Opening an address only corrects the address bar afterwards.
     let correction = false;
     if (requested !== null && handled.current !== requested) {
       const previewIds = new Set(collection.sessions.filter((entry) => entry.status === "preview").map((entry) => entry.session_id));
-      const action = resolveTabRoute(requested, { currentSessionName, instances, previewIds });
+      const action = resolveTabRoute(requested, {
+        currentSessionName,
+        instances,
+        localSessions: liveSessions,
+        previewIds,
+      });
       if (action === "wait") return;
       handled.current = requested;
-      applyTabRouteAction(action, currentSessionName !== null);
+      applyTabRouteAction(action, currentSessionName !== null, (sessionId) => {
+        api.setActiveSessionId(sessionId);
+      });
       correction = true;
     }
 
     // Read the stores, which the request above may just have changed.
     const { activePort, openPorts } = instanceTabs.getSnapshot();
     const byPort = instances ? new Map(instances.map((instance) => [instance.port, instance])) : null;
+    const effectiveActiveSessionId = api.getActiveSessionId() ?? activeSession?.session_id ?? null;
     const route = activeTabRoute({
       homeOpen: homeView.isOpen(),
       activePort,
+      activeSessionId: effectiveActiveSessionId,
+      localSessionCount: liveSessions.length,
       currentSessionName,
       instances: byPort,
       previewId: sessionPreviewSelection.getSnapshot(),
@@ -131,7 +169,7 @@ export function TabRouteSync() {
       window.history.replaceState(null, "", href);
     }
     notifyTabRouteAddressChanged();
-  }, [collection, currentSessionName, homeOpen, instances, previewId, requested, tabs.activePort, tabs.openPorts]);
+  }, [activeSession?.session_id, activeSessionId, api, collection, currentSessionName, homeOpen, instances, liveSessions, previewId, remoteState.activeRemoteId, remoteState.connections, requested, tabs.activePort, tabs.openPorts]);
 
   return null;
 }

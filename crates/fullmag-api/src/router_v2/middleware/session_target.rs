@@ -1,0 +1,242 @@
+//! Pre-routing session target resolution and URI-prefix rewriting for
+//! multi-session live backends (`/v2/sessions/{session_id}/...`).
+//!
+//! Instead of duplicating 267 Axum routes and 243 `Path(...)` extractors, this
+//! dispatcher runs before route matching:
+//! - `/v2/sessions/current...` resolves the current default `LiveSessionContext`
+//!   and sets task-local `RequestedSessionTarget::Current`.
+//! - `/v2/sessions/<id>...` (where `<id>` is neither `"current"` nor `"previews"`)
+//!   percent-decodes `<id>`, resolves its `LiveSessionContext` (returning
+//!   `404 session_not_found` if absent), rewrites the URI prefix to
+//!   `/v2/sessions/current...` (preserving any query string), and dispatches to
+//!   a cached `Router` bound to that session's `AppState`.
+//! - `DELETE /v2/sessions/<id>` (with no subpath) is forwarded directly to the
+//!   root router so it matches the explicit session deletion handler.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+use axum::{
+    body::Body,
+    extract::State,
+    http::{Method, Request, Uri},
+    response::{IntoResponse, Response},
+    Router,
+};
+use tower::ServiceExt;
+
+use crate::error::ApiError;
+use crate::types::{AppState, LiveSessionContext};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequestedSessionTarget {
+    Current,
+    Explicit(String),
+}
+
+tokio::task_local! {
+    static REQUESTED_SESSION_TARGET: RequestedSessionTarget;
+}
+
+/// Returns the session target resolved for the current request task, if any.
+#[allow(dead_code)]
+pub(crate) fn current_requested_session_target() -> Option<RequestedSessionTarget> {
+    REQUESTED_SESSION_TARGET
+        .try_with(Clone::clone)
+        .ok()
+}
+
+struct SessionTargetDispatcher {
+    root_state: Arc<AppState>,
+    router_template: Router<Arc<AppState>>,
+    root_router: Router,
+    /// Per-session cached `Router<()>` keyed by `session_id` + `LiveSessionContext` pointer identity.
+    router_cache: RwLock<HashMap<String, (usize, Router)>>,
+}
+
+impl SessionTargetDispatcher {
+    fn new(router_template: Router<Arc<AppState>>, root_state: Arc<AppState>) -> Self {
+        let root_router = router_template.clone().with_state(root_state.clone());
+        Self {
+            root_state,
+            router_template,
+            root_router,
+            router_cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn router_for_context(
+        &self,
+        session_id: Option<&str>,
+        ctx: &Arc<LiveSessionContext>,
+    ) -> Router {
+        if Arc::ptr_eq(ctx, &self.root_state.bound_session) {
+            return self.root_router.clone();
+        }
+        let ptr_id = Arc::as_ptr(ctx) as usize;
+        if let Some(id) = session_id {
+            if let Some((cached_ptr, router)) = self
+                .router_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(id)
+            {
+                if *cached_ptr == ptr_id {
+                    return router.clone();
+                }
+            }
+            let session_state = self.root_state.with_live_session(ctx.clone());
+            let built = self.router_template.clone().with_state(session_state);
+            let mut cache = self
+                .router_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Prune entries for sessions that were deleted from `live_sessions`.
+            let active = self
+                .root_state
+                .live_sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.retain(|cached_id, _| active.contains_key(cached_id));
+            drop(active);
+            cache.insert(id.to_string(), (ptr_id, built.clone()));
+            return built;
+        }
+        let session_state = self.root_state.with_live_session(ctx.clone());
+        self.router_template.clone().with_state(session_state)
+    }
+}
+
+/// Wrap an un-stated `Router<Arc<AppState>>` with pre-routing multi-session
+/// resolution and URI-prefix rewriting.
+pub(crate) fn wrap_with_session_target(
+    router_template: Router<Arc<AppState>>,
+    root_state: Arc<AppState>,
+) -> Router {
+    let dispatcher = Arc::new(SessionTargetDispatcher::new(router_template, root_state));
+    Router::new()
+        .fallback(dispatch_session_target)
+        .with_state(dispatcher)
+}
+
+async fn dispatch_session_target(
+    State(dispatcher): State<Arc<SessionTargetDispatcher>>,
+    mut req: Request<Body>,
+) -> Response {
+    const PREFIX: &str = "/v2/sessions/";
+    let path = req.uri().path().to_string();
+
+    if let Some(after_prefix) = path.strip_prefix(PREFIX) {
+        let (raw_segment, rest) = match after_prefix.find('/') {
+            Some(idx) => (&after_prefix[..idx], &after_prefix[idx..]),
+            None => (after_prefix, ""),
+        };
+
+        if raw_segment.is_empty() || raw_segment == "previews" {
+            return forward(dispatcher.root_router.clone(), req).await;
+        }
+
+        if raw_segment == "current" {
+            let current_id = dispatcher.root_state.current_session_id();
+            let ctx = dispatcher.root_state.current_live_session();
+            let router = dispatcher.router_for_context(current_id.as_deref(), &ctx);
+            return REQUESTED_SESSION_TARGET
+                .scope(RequestedSessionTarget::Current, forward(router, req))
+                .await;
+        }
+
+        if rest.is_empty() && *req.method() == Method::DELETE {
+            return forward(dispatcher.root_router.clone(), req).await;
+        }
+
+        let decoded_id = match percent_decode_segment(raw_segment) {
+            Some(id) if !id.is_empty() => id,
+            _ => {
+                return ApiError::bad_request(format!(
+                    "invalid percent-encoded session_id segment: '{raw_segment}'"
+                ))
+                .into_response();
+            }
+        };
+
+        let Some(ctx) = dispatcher.root_state.get_live_session(&decoded_id) else {
+            return ApiError::not_found_with_code(
+                "session_not_found",
+                format!("live session '{decoded_id}' was not found"),
+            )
+            .into_response();
+        };
+
+        let rewritten_uri = match rewrite_session_uri(req.uri(), rest) {
+            Ok(uri) => uri,
+            Err(error) => return error.into_response(),
+        };
+        *req.uri_mut() = rewritten_uri;
+
+        let router = dispatcher.router_for_context(Some(&decoded_id), &ctx);
+        return REQUESTED_SESSION_TARGET
+            .scope(
+                RequestedSessionTarget::Explicit(decoded_id),
+                forward(router, req),
+            )
+            .await;
+    }
+
+    forward(dispatcher.root_router.clone(), req).await
+}
+
+async fn forward(router: Router, req: Request<Body>) -> Response {
+    match router.oneshot(req).await {
+        Ok(response) => response,
+        Err(infallible) => match infallible {},
+    }
+}
+
+fn rewrite_session_uri(original: &Uri, rest: &str) -> Result<Uri, ApiError> {
+    let mut path_and_query = String::with_capacity("/v2/sessions/current".len() + rest.len() + 32);
+    path_and_query.push_str("/v2/sessions/current");
+    path_and_query.push_str(rest);
+    if let Some(query) = original.query() {
+        path_and_query.push('?');
+        path_and_query.push_str(query);
+    }
+
+    let mut parts = original.clone().into_parts();
+    parts.path_and_query = Some(
+        path_and_query
+            .parse()
+            .map_err(|error| ApiError::bad_request(format!("invalid rewritten URI: {error}")))?,
+    );
+    Uri::from_parts(parts)
+        .map_err(|error| ApiError::bad_request(format!("failed to rebuild URI: {error}")))
+}
+
+fn percent_decode_segment(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}

@@ -31,15 +31,8 @@ function hydrate(): void {
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   hydrate();
-  const onStorage = (event: StorageEvent) => {
-    if (event.key !== ANALYSIS_VIEW_PREFERENCES_STORAGE_KEY) return;
-    snapshot = { isHydrated: true, preferences: parseStoredAnalysisViewPreferences(event.newValue) };
-    listeners.forEach((subscriber) => subscriber());
-  };
-  if (typeof window !== "undefined") window.addEventListener("storage", onStorage);
   return () => {
     listeners.delete(listener);
-    if (typeof window !== "undefined") window.removeEventListener("storage", onStorage);
   };
 }
 function update(mutator: (current: AnalysisViewPreferencesV2) => AnalysisViewPreferencesV2): void {

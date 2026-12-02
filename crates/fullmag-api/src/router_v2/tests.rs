@@ -677,7 +677,13 @@ fn sample_scoped_mesh_statistics() -> serde_json::Value {
 
 /// Minimal `AppState` with no active live session.
 pub(crate) fn test_app_state() -> Arc<AppState> {
-    let (control_events_tx, _rx) = watch::channel(0u64);
+    let now_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
 
     Arc::new(AppState {
         api_started_at: std::time::Instant::now(),
@@ -696,55 +702,14 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         .unwrap(),
         current_workspace_root: PathBuf::from("."),
         current_command_journal_store_root: None,
-        current_command_journal_revision: Arc::new(AtomicU64::new(0)),
-        current_live_state: Arc::new(RwLock::new(None)),
         session_previews: Default::default(),
-        accepted_run_reattach_identity: Arc::new(RwLock::new(None)),
-        current_live_session_transition: Arc::new(Mutex::new(())),
         request_scope_instance_id: "test-api-instance".to_string(),
-        current_live_session_epoch: Arc::new(AtomicU64::new(0)),
-        current_live_realtime_before_send_hook: Arc::new(Mutex::new(None)),
-        current_live_connectivity: Arc::new(RwLock::new(
-            crate::schemas::status::SessionConnectivity::Connected,
-        )),
-        current_live_last_seen_unix_ms: Arc::new(AtomicU64::new(
-            u64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis(),
-            )
-            .unwrap_or(u64::MAX),
-        )),
-        current_live_preparation_receipt: Arc::new(RwLock::new(None)),
-        current_live_realtime_events: tokio::sync::broadcast::channel(16).0,
-        current_live_realtime_replay: Arc::new(Mutex::new(VecDeque::new())),
-        current_live_realtime_next_seq: Arc::new(AtomicU64::new(0)),
-        current_live_realtime_pending_batches: Arc::new(Mutex::new(HashMap::new())),
-        current_live_realtime_scalar_sample_qos: Arc::new(Mutex::new(
-            crate::CurrentLiveRealtimeScalarSampleQosState::default(),
-        )),
-        current_live_realtime_policy: Arc::new(RwLock::new(
-            crate::realtime_policy::CurrentLiveRealtimePolicyState::default(),
-        )),
-        current_display_selection: Arc::new(RwLock::new(CurrentDisplaySelection::default())),
-        current_display_presentation: Arc::new(RwLock::new(DisplayPresentationState::default())),
-        current_visualization_client_acks: Arc::new(RwLock::new(Default::default())),
-        current_session_clients: Arc::new(RwLock::new(Default::default())),
-        current_session_clients_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        current_visualization_client_ack_revision: Arc::new(AtomicU64::new(0)),
-        current_workspace_selection: Arc::new(RwLock::new(CurrentWorkspaceSelection::default())),
-        current_workspace_ribbon: Arc::new(RwLock::new(CurrentWorkspaceRibbon::default())),
-        current_workspace_layout: Arc::new(RwLock::new(CurrentWorkspaceLayout::default())),
-        current_hysteresis_bookmarks: Arc::new(RwLock::new(BTreeMap::new())),
-        current_control_queue: Arc::new(Mutex::new(VecDeque::new())),
-        current_command_responses: Arc::new(Mutex::new(VecDeque::new())),
-        current_command_ledger: Arc::new(Mutex::new(VecDeque::new())),
-        current_control_events: control_events_tx,
-        current_control_next_seq: Arc::new(Mutex::new(0)),
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
-        frozen_spins_previews: Arc::new(RwLock::new(Default::default())),
+        live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
+        current_session_id: Arc::new(std::sync::RwLock::new(None)),
+        live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        bound_session: Arc::new(crate::types::LiveSessionContext::new(16, now_ms)),
     })
 }
 
@@ -1240,6 +1205,7 @@ async fn session_previews_coexist_with_live_run_and_close_independently() {
                 device: "cpu".into(),
                 precision: "double".into(),
                 replace_current: false,
+                create_new_slot: false,
                 output_storage: None,
             },
         )
@@ -1428,6 +1394,7 @@ async fn model_readiness_reports_all_empty_scene_blockers_in_stable_order() {
                     name: "Empty".into(),
                     precision: "double".into(),
                     replace_current: false,
+                    create_new_slot: false,
                     output_storage: None,
                 },
             )
@@ -2012,7 +1979,7 @@ async fn create_scratch_session_preserves_fdm_gpu_precision_without_runtime_clai
 async fn create_scratch_session_rejects_unsupported_precision_lanes_without_state() {
     for (backend, device, precision) in [
         ("fdm", "cpu", "single"), ("fem", "cpu", "single"),
-        ("fem", "gpu", "single"), ("fem", "gpu", "double"),
+        ("fem", "gpu", "single"),
         ("fdm", "gpu", "mixed"), ("fdm", "auto", "single"),
     ] {
         let state = test_app_state();
@@ -2154,6 +2121,7 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
                 device: "cpu".to_string(),
                 precision: "double".to_string(),
                 replace_current: false,
+                create_new_slot: false,
                 output_storage: None,
             }),
         )
@@ -2173,6 +2141,7 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
                 device: "cpu".to_string(),
                 precision: "double".to_string(),
                 replace_current: true,
+                create_new_slot: false,
                 output_storage: None,
             }),
         )
@@ -3463,7 +3432,13 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
     fs::write(&script_path, b"study = fullmag.Study()\n")
         .expect("canonical script fixture should be written");
 
-    let (control_events_tx, _rx) = watch::channel(0u64);
+    let now_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
 
     let state = Arc::new(AppState {
         api_started_at: std::time::Instant::now(),
@@ -3482,55 +3457,14 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         .unwrap(),
         current_workspace_root: repo_root.clone(),
         current_command_journal_store_root: None,
-        current_command_journal_revision: Arc::new(AtomicU64::new(0)),
-        current_live_state: Arc::new(RwLock::new(None)),
         session_previews: Default::default(),
-        accepted_run_reattach_identity: Arc::new(RwLock::new(None)),
-        current_live_session_transition: Arc::new(Mutex::new(())),
         request_scope_instance_id: "test-api-instance".to_string(),
-        current_live_session_epoch: Arc::new(AtomicU64::new(0)),
-        current_live_realtime_before_send_hook: Arc::new(Mutex::new(None)),
-        current_live_connectivity: Arc::new(RwLock::new(
-            crate::schemas::status::SessionConnectivity::Connected,
-        )),
-        current_live_last_seen_unix_ms: Arc::new(AtomicU64::new(
-            u64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis(),
-            )
-            .unwrap_or(u64::MAX),
-        )),
-        current_live_preparation_receipt: Arc::new(RwLock::new(None)),
-        current_live_realtime_events: tokio::sync::broadcast::channel(16).0,
-        current_live_realtime_replay: Arc::new(Mutex::new(VecDeque::new())),
-        current_live_realtime_next_seq: Arc::new(AtomicU64::new(0)),
-        current_live_realtime_pending_batches: Arc::new(Mutex::new(HashMap::new())),
-        current_live_realtime_scalar_sample_qos: Arc::new(Mutex::new(
-            crate::CurrentLiveRealtimeScalarSampleQosState::default(),
-        )),
-        current_live_realtime_policy: Arc::new(RwLock::new(
-            crate::realtime_policy::CurrentLiveRealtimePolicyState::default(),
-        )),
-        current_display_selection: Arc::new(RwLock::new(CurrentDisplaySelection::default())),
-        current_display_presentation: Arc::new(RwLock::new(DisplayPresentationState::default())),
-        current_visualization_client_acks: Arc::new(RwLock::new(Default::default())),
-        current_session_clients: Arc::new(RwLock::new(Default::default())),
-        current_session_clients_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        current_visualization_client_ack_revision: Arc::new(AtomicU64::new(0)),
-        current_workspace_selection: Arc::new(RwLock::new(CurrentWorkspaceSelection::default())),
-        current_workspace_ribbon: Arc::new(RwLock::new(CurrentWorkspaceRibbon::default())),
-        current_workspace_layout: Arc::new(RwLock::new(CurrentWorkspaceLayout::default())),
-        current_hysteresis_bookmarks: Arc::new(RwLock::new(BTreeMap::new())),
-        current_control_queue: Arc::new(Mutex::new(VecDeque::new())),
-        current_command_responses: Arc::new(Mutex::new(VecDeque::new())),
-        current_command_ledger: Arc::new(Mutex::new(VecDeque::new())),
-        current_control_events: control_events_tx,
-        current_control_next_seq: Arc::new(Mutex::new(0)),
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
-        frozen_spins_previews: Arc::new(RwLock::new(Default::default())),
+        live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
+        current_session_id: Arc::new(std::sync::RwLock::new(None)),
+        live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        bound_session: Arc::new(crate::types::LiveSessionContext::new(16, now_ms)),
     });
 
     let session = SessionManifest {
@@ -57780,4 +57714,394 @@ fn stl_upload_receipt_pins_the_exact_original_bytes() {
     assert_eq!(std::fs::read(response.stored_path).unwrap(), source);
     assert_eq!(response.summary.triangle_count, Some(1));
     assert!(response.summary.element_count.is_none());
+}
+
+#[tokio::test]
+async fn multi_session_concurrent_slots_isolate_status_objects_and_delete() {
+    let state = test_app_state();
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    // 1. Create Session A: FEM GPU double
+    let resp_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "FEM GPU Tab",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), StatusCode::CREATED);
+    let body_a = body_json(resp_a).await;
+    let id_a = body_a["session_id"].as_str().unwrap().to_string();
+
+    // 2. Create Session B: FDM GPU double without evicting Session A
+    let resp_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "FDM GPU Tab",
+                        "backend": "fdm",
+                        "device": "gpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), StatusCode::CREATED);
+    let body_b = body_json(resp_b).await;
+    let id_b = body_b["session_id"].as_str().unwrap().to_string();
+    assert_ne!(id_a, id_b);
+
+    // 3. GET /v2/sessions lists both live sessions, with Session A marked current
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json = body_json(list_resp).await;
+    let sessions = list_json["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions
+        .iter()
+        .any(|s| s["session_id"] == id_a && s["current"] == true));
+    assert!(sessions
+        .iter()
+        .any(|s| s["session_id"] == id_b && s["current"] == false));
+
+    // 4. Explicit /v2/sessions/{id}/status returns each session's isolated state
+    let status_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{id_a}/status"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_a.status(), StatusCode::OK);
+    let status_a_json = body_json(status_a).await;
+    assert_eq!(status_a_json["session"]["session_id"], id_a);
+
+    let status_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{id_b}/status"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_b.status(), StatusCode::OK);
+    let status_b_json = body_json(status_b).await;
+    assert_eq!(status_b_json["session"]["session_id"], id_b);
+
+    // 5. Mutate parameterized route in Session A (/v2/sessions/{id_a}/model/objects)
+    // and verify Session B is completely unaffected!
+    let add_obj_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{id_a}/model/objects"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "base_revision": 0,
+                        "object_id": "py_strip",
+                        "name": "Permalloy Strip",
+                        "geometry": {
+                            "geometry_kind": "Box",
+                            "geometry_params": { "size": [300e-9, 300e-9, 5e-9] }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_obj_a.status(), StatusCode::OK);
+
+    let scene_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{id_a}/model/scene"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scene_a.status(), StatusCode::OK);
+    let scene_a_json = body_json(scene_a).await;
+    assert_eq!(scene_a_json["objects"].as_array().unwrap().len(), 1);
+    assert_eq!(scene_a_json["objects"][0]["id"], "py_strip");
+
+    let scene_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{id_b}/model/scene"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scene_b.status(), StatusCode::OK);
+    let scene_b_json = body_json(scene_b).await;
+    assert!(scene_b_json
+        .get("objects")
+        .and_then(|v| v.as_array())
+        .map_or(true, |arr| arr.is_empty()));
+
+    // Parameterized `:object_id` route works on Session A and returns 404 on Session B
+    let patch_obj_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/v2/sessions/{id_a}/model/objects/py_strip"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "base_revision": 1,
+                        "name": "Permalloy Strip Updated"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_obj_a.status(), StatusCode::OK);
+
+    let patch_obj_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/v2/sessions/{id_b}/model/objects/py_strip"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "base_revision": 0,
+                        "name": "Should Not Exist"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_obj_b.status(), StatusCode::NOT_FOUND);
+
+    // 6. Backwards-compatible /v2/sessions/current/status returns Session A
+    let current_status = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions/current/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(current_status.status(), StatusCode::OK);
+    let current_status_json = body_json(current_status).await;
+    assert_eq!(current_status_json["session"]["session_id"], id_a);
+
+    // 7. Unknown explicit session_id returns 404 session_not_found
+    let unknown = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions/does-not-exist/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    // 8. DELETE /v2/sessions/{id_a} removes only Session A while Session B stays intact
+    let delete_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{id_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_a.status(), StatusCode::NO_CONTENT);
+
+    let status_a_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{id_a}/status"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_a_after.status(), StatusCode::NOT_FOUND);
+
+    let status_b_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{id_b}/status"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_b_after.status(), StatusCode::OK);
+
+    // Current alias now resolves cleanly to Session B
+    let current_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions/current/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(current_after.status(), StatusCode::OK);
+    assert_eq!(body_json(current_after).await["session"]["session_id"], id_b);
+}
+
+#[tokio::test]
+async fn bearer_auth_middleware_enforces_token_on_v2_http_and_ws() {
+    let state = test_app_state();
+    let token: Option<Arc<str>> = Some(Arc::from("hpc-secret-token"));
+    let app = crate::router_v2::build_v2_app(state).layer(axum::middleware::from_fn_with_state(
+        token,
+        crate::router_v2::middleware::auth::bearer_auth_middleware,
+    ));
+
+    // Missing token -> 401
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        missing.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+        "Bearer"
+    );
+
+    // Wrong token -> 401
+    let wrong = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions")
+                .header(header::AUTHORIZATION, "Bearer wrong-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid HTTP Bearer token -> 200
+    let valid = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions")
+                .header(header::AUTHORIZATION, "Bearer hpc-secret-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid.status(), StatusCode::OK);
+
+    // Valid WebSocket auth subprotocol passes auth middleware (does not return 401)
+    let ws_subprotocol = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions")
+                .header(
+                    header::SEC_WEBSOCKET_PROTOCOL,
+                    "fullmag.live.v1, fullmag.auth.hpc-secret-token",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_subprotocol.status(), StatusCode::OK);
+
+    // OPTIONS preflight is never blocked by Bearer auth
+    let preflight = app
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/v2/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(preflight.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn openapi_v2_exposes_explicit_session_id_paths_and_delete() {
+    let doc = crate::openapi_v2::openapi_json();
+    let paths = doc["paths"].as_object().expect("paths object");
+    assert!(paths.contains_key("/v2/sessions/current/status"));
+    assert!(paths.contains_key("/v2/sessions/{session_id}/status"));
+    assert!(paths["/v2/sessions/{session_id}"]["delete"].is_object());
+    let params = paths["/v2/sessions/{session_id}/status"]["get"]["parameters"]
+        .as_array()
+        .expect("explicit session status parameters");
+    assert!(params.iter().any(|p| p["name"] == "session_id"
+        && p["in"] == "path"
+        && p["required"] == true));
 }

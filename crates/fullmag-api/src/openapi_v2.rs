@@ -1283,6 +1283,7 @@ fn openapi_json_on_large_stack() -> Value {
     add_platform_document_paths(&mut doc);
     add_session_collection_paths(&mut doc);
     add_session_scope_header_parameter(&mut doc);
+    add_explicit_session_id_paths(&mut doc);
     let build_identity = fullmag_build_info::identity();
     doc["x-fullmag-build-identity"] = json!({
         "built_at_utc": build_identity.built_at_utc,
@@ -1476,6 +1477,76 @@ fn session_scope_header_applies(path: &str, method: &str) -> bool {
     // The metadata PATCH is an explicitly unsupported no-op and has no
     // current-session handler contract to protect.
     !(path == "/v2/sessions/current" && method == "patch")
+}
+
+fn add_explicit_session_id_paths(doc: &mut Value) {
+    let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) else {
+        return;
+    };
+
+    let session_id_param = json!({
+        "name": "session_id",
+        "in": "path",
+        "required": true,
+        "description": "Live session identifier",
+        "schema": { "type": "string" }
+    });
+
+    let mut cloned_entries: Vec<(String, Value)> = Vec::new();
+    for (path, path_item) in paths.iter() {
+        let Some(rest) = path.strip_prefix("/v2/sessions/current") else {
+            continue;
+        };
+        if !rest.is_empty() && !rest.starts_with('/') {
+            continue;
+        }
+        let explicit_path = format!("/v2/sessions/{{session_id}}{rest}");
+        let mut cloned_item = path_item.clone();
+        if let Some(item_obj) = cloned_item.as_object_mut() {
+            for method in ["get", "post", "put", "patch", "delete"] {
+                let Some(operation) = item_obj.get_mut(method).and_then(Value::as_object_mut)
+                else {
+                    continue;
+                };
+                let params = operation
+                    .entry("parameters".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(array) = params.as_array_mut() {
+                    let already_present = array.iter().any(|param| {
+                        param.get("name").and_then(Value::as_str) == Some("session_id")
+                            && param.get("in").and_then(Value::as_str) == Some("path")
+                    });
+                    if !already_present {
+                        array.insert(0, session_id_param.clone());
+                    }
+                }
+            }
+        }
+        cloned_entries.push((explicit_path, cloned_item));
+    }
+
+    for (explicit_path, cloned_item) in cloned_entries {
+        paths.insert(explicit_path, cloned_item);
+    }
+
+    // Ensure `DELETE /v2/sessions/{session_id}` is documented on the explicit session root.
+    let session_root = paths
+        .entry("/v2/sessions/{session_id}".to_string())
+        .or_insert_with(|| json!({}));
+    if let Some(item_obj) = session_root.as_object_mut() {
+        item_obj.insert(
+            "delete".to_string(),
+            json!({
+                "tags": ["sessions"],
+                "operationId": "sessions_delete_sessions_session_id",
+                "parameters": [session_id_param],
+                "responses": {
+                    "204": { "description": "Live session closed and removed" },
+                    "404": { "description": "Live session not found" }
+                }
+            }),
+        );
+    }
 }
 
 fn normalize_operation_ids(doc: &mut Value) {

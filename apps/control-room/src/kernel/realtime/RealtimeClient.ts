@@ -24,9 +24,10 @@ interface RealtimeBridge {
 }
 
 interface RealtimeClientOptions {
+  authToken?: string | null;
   beforeConnect?: () => Promise<boolean>;
   bridge: RealtimeBridge;
-  createSocket?: (url: string, protocol: string, instanceProtocol?: string) => RealtimeWebSocketLike;
+  createSocket?: (url: string, protocol: string, ...extraProtocols: string[]) => RealtimeWebSocketLike;
   diagnostics?: RequestDiagnosticsController;
   expectedRequestScopeEpoch?: string | null;
   expectedSessionId?: string | null;
@@ -193,13 +194,21 @@ export class RealtimeClient {
       return;
     }
     const instanceProtocol = pin ? `fullmag.api-instance.${pin}` : undefined;
+    const authToken = this.options.authToken?.trim();
+    const authProtocol = authToken ? `fullmag.auth.${authToken}` : undefined;
+    const extraProtocols = [instanceProtocol, authProtocol].filter(
+      (protocol): protocol is string => Boolean(protocol),
+    );
     const socket = this.options.createSocket
-      ? instanceProtocol
-        ? this.options.createSocket(url, FULLMAG_LIVE_SUBPROTOCOL, instanceProtocol)
+      ? extraProtocols.length > 0
+        ? this.options.createSocket(url, FULLMAG_LIVE_SUBPROTOCOL, ...extraProtocols)
         : this.options.createSocket(url, FULLMAG_LIVE_SUBPROTOCOL)
-      : new WebSocket(url, instanceProtocol
-        ? [FULLMAG_LIVE_SUBPROTOCOL, instanceProtocol]
-        : FULLMAG_LIVE_SUBPROTOCOL);
+      : new WebSocket(
+          url,
+          extraProtocols.length > 0
+            ? [FULLMAG_LIVE_SUBPROTOCOL, ...extraProtocols]
+            : FULLMAG_LIVE_SUBPROTOCOL,
+        );
     this.options.diagnostics?.record({
       byteLength: byteLengthFromText(FULLMAG_LIVE_SUBPROTOCOL),
       channel: "websocket",

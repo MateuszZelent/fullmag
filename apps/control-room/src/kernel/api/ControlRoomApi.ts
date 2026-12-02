@@ -15,6 +15,7 @@ import type { SavedPlaybackResource } from "./savedResultsPlayback";
 import { artifactFieldResponseIdentityError } from "./artifactFieldResponseIdentity";
 import { objectMeshPolicyWireRequest } from "./objectMeshPolicyWire";
 import { API_INSTANCE_HEADER, isApiInstanceId, resolveApiInstancePin } from "./apiInstancePin";
+import { normalizeControlRoomApiBase, rewriteSessionScopedApiPath } from "./apiRuntimeTarget";
 import {
   ANALYSIS_FREQUENCY_DOMAIN_MANIFEST_V1_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_BRANCHES_V2_PATH,
@@ -1210,7 +1211,9 @@ function delay(ms: number, signal?: AbortSignal | null): Promise<void> {
   });
 }
 
-interface ControlRoomApiOptions {
+export interface ControlRoomApiOptions {
+  authToken?: string | null;
+  credentialsMode?: RequestCredentials;
   expectedApiInstance?: string | null;
   baseUrl?: string;
   binaryDecodeScheduler?: BinaryDecodeScheduler;
@@ -1220,6 +1223,7 @@ interface ControlRoomApiOptions {
   maxGetRetries?: number;
   retryDelayMs?: number;
   requestIdFactory?: () => string;
+  sessionId?: string | null;
 }
 
 export class ControlRoomApiError extends Error {
@@ -1241,8 +1245,12 @@ function isHeldStudyRetirementPending(error: unknown): boolean {
 
 export class ControlRoomApi {
   /** Unique cache namespace for this API client instance. */
-  readonly resourceCacheScope = createRequestId();
+  readonly resourceCacheScope: string;
 
+  private activeSessionId: string | null;
+  private readonly authToken: string | null;
+  private readonly credentialsMode: RequestCredentials | undefined;
+  private readonly sessionListeners = new Set<(sessionId: string | null) => void>();
   private readonly expectedApiInstance: string | null;
   private apiInstanceMismatch = false;
   private readonly baseUrl: string;
@@ -1276,6 +1284,11 @@ export class ControlRoomApi {
       this.postJson<CreateSessionResponse, CreateSessionRequest>(
         SESSIONS_PATH,
         input,
+        options,
+      ),
+    delete: (sessionId: string, options?: RequestOptions) =>
+      this.deleteJson<void>(
+        `${SESSIONS_PATH}/${encodeURIComponent(sessionId)}` as OpenApiV2Path,
         options,
       ),
     current: {
@@ -4257,6 +4270,8 @@ export class ControlRoomApi {
   };
 
   constructor({
+    authToken = null,
+    credentialsMode,
     baseUrl,
     expectedApiInstance = resolveApiInstancePin(),
     binaryDecodeScheduler = createBinaryDecodeScheduler(),
@@ -4266,8 +4281,13 @@ export class ControlRoomApi {
     maxGetRetries = 2,
     retryDelayMs = 100,
     requestIdFactory = createRequestId,
+    sessionId = null,
   }: ControlRoomApiOptions = {}) {
     this.baseUrl = resolveBaseUrl(baseUrl);
+    this.activeSessionId = sanitizeSessionIdOption(sessionId);
+    this.authToken = normalizeAuthTokenOption(authToken);
+    this.credentialsMode = credentialsMode;
+    this.resourceCacheScope = `${this.baseUrl}::${this.activeSessionId ?? "default"}::${createRequestId()}`;
     if (expectedApiInstance !== null && !isApiInstanceId(expectedApiInstance)) {
       throw new ControlRoomApiError("Invalid API instance pin", 0, null, "API_INSTANCE_MISMATCH");
     }
@@ -4290,8 +4310,44 @@ export class ControlRoomApi {
     return this.baseUrl;
   }
 
+  getActiveSessionId(): string | null {
+    return this.activeSessionId;
+  }
+
+  setActiveSessionId(sessionId: string | null): void {
+    const normalized = sanitizeSessionIdOption(sessionId);
+    if (this.activeSessionId === normalized) {
+      return;
+    }
+    this.activeSessionId = normalized;
+    for (const listener of this.sessionListeners) {
+      listener(normalized);
+    }
+  }
+
+  subscribeActiveSessionId(
+    listener: (sessionId: string | null) => void,
+  ): () => void {
+    this.sessionListeners.add(listener);
+    return () => {
+      this.sessionListeners.delete(listener);
+    };
+  }
+
+  getAuthToken(): string | null {
+    return this.authToken;
+  }
+
+  getCredentialsMode(): RequestCredentials | undefined {
+    return this.credentialsMode;
+  }
+
   getExpectedApiInstance(): string | null {
     return this.expectedApiInstance;
+  }
+
+  private rewritePath(path: string): string {
+    return rewriteSessionScopedApiPath(path, this.activeSessionId);
   }
 
   private requireApiInstanceCurrent(): void {
@@ -4306,7 +4362,7 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<T> {
-    const result = await this.transport.GET(path as never, {
+    const result = await this.transport.GET(this.rewritePath(path) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -4321,7 +4377,7 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<T | null> {
-    const result = await this.transport.GET(path as never, {
+    const result = await this.transport.GET(this.rewritePath(path) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -4341,7 +4397,7 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<PendingJsonResourceResult<T>> {
-    const result = await this.transport.GET(path as never, {
+    const result = await this.transport.GET(this.rewritePath(path) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -4383,7 +4439,7 @@ export class ControlRoomApi {
     params?: Record<string, unknown>,
     additionalHeaders?: Record<string, string>,
   ): Promise<TResponse> {
-    const result = await this.transport.POST(path as never, {
+    const result = await this.transport.POST(this.rewritePath(path) as never, {
       body,
       cache: "no-store",
       headers: { ...sessionScopeHeaders(options), ...additionalHeaders },
@@ -4400,7 +4456,7 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<TResponse> {
-    const result = await this.transport.PATCH(path as never, {
+    const result = await this.transport.PATCH(this.rewritePath(path) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),
@@ -4417,7 +4473,7 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<JsonResponseIdentity<TResponse>> {
-    const result = await this.transport.PATCH(path as never, {
+    const result = await this.transport.PATCH(this.rewritePath(path) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),
@@ -4438,7 +4494,7 @@ export class ControlRoomApi {
     params?: Record<string, unknown>,
     additionalHeaders: Readonly<Record<string, string>> = {},
   ): Promise<TResponse> {
-    const result = await this.transport.PUT(path as never, {
+    const result = await this.transport.PUT(this.rewritePath(path) as never, {
       body,
       cache: "no-store",
       headers: { ...sessionScopeHeaders(options), ...additionalHeaders },
@@ -4454,7 +4510,7 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<TResponse> {
-    const result = await this.transport.DELETE(path as never, {
+    const result = await this.transport.DELETE(this.rewritePath(path) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -4470,7 +4526,7 @@ export class ControlRoomApi {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<TResponse> {
-    const result = await this.transport.DELETE(path as never, {
+    const result = await this.transport.DELETE(this.rewritePath(path) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),
@@ -5083,11 +5139,12 @@ export class ControlRoomApi {
           headers.range = options.range;
         }
 
+        const rewrittenPath = this.rewritePath(path as string);
         const requestState: {
           lastRequestPath: string;
           lastResponse: Response | null;
         } = {
-          lastRequestPath: path as string,
+          lastRequestPath: rewrittenPath,
           lastResponse: null,
         };
         let result: BinaryOpenApiTransportResult | null = null;
@@ -5095,7 +5152,7 @@ export class ControlRoomApi {
           result = await measureControlRoomApiPerformance(
             `${measureBase}.transport`,
             async () =>
-              this.transport.GET(path as never, {
+              this.transport.GET(rewrittenPath as never, {
                 cache: "no-store",
                 fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
                   requestState.lastRequestPath = pathFromUrl(
@@ -5283,6 +5340,9 @@ export class ControlRoomApi {
     if (this.expectedApiInstance) {
       headers.set(API_INSTANCE_HEADER, this.expectedApiInstance);
     }
+    if (this.authToken && !headers.has("authorization")) {
+      headers.set("Authorization", `Bearer ${this.authToken}`);
+    }
     const requestId = this.requestIdFactory();
     const sessionScopeKey = headers.get("x-fullmag-session-scope") ?? this.getDiagnosticSessionScope();
     headers.set("x-request-id", requestId);
@@ -5315,8 +5375,10 @@ export class ControlRoomApi {
         });
 
         const fetchImpl = this.fetchImpl;
+        const credentials = init.credentials ?? this.credentialsMode;
         const response = await fetchImpl(url, {
           ...init,
+          ...(credentials ? { credentials } : {}),
           cache: init.cache ?? "no-store",
           headers,
           method,
@@ -5487,9 +5549,22 @@ async function delayRetry(
   });
 }
 
+function sanitizeSessionIdOption(sessionId: string | null | undefined): string | null {
+  const trimmed = sessionId?.trim();
+  if (!trimmed || trimmed === "current") {
+    return null;
+  }
+  return trimmed;
+}
+
+function normalizeAuthTokenOption(authToken: string | null | undefined): string | null {
+  const trimmed = authToken?.trim();
+  return trimmed ? trimmed : null;
+}
+
 function resolveBaseUrl(baseUrl: string | undefined): string {
   if (baseUrl !== undefined) {
-    return baseUrl.replace(/\/$/, "");
+    return normalizeControlRoomApiBase(baseUrl) ?? baseUrl.replace(/\/+$/, "");
   }
 
   if (typeof window !== "undefined") {

@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { homeView } from "@/kernel/layout/homeView";
 import { instanceTabs, useEmbeddedInstanceTab } from "@/kernel/layout/instanceTabs";
+import { remoteBackends } from "@/kernel/remote/remoteBackends";
 import { useInstanceDiscovery } from "@/kernel/resources/instanceDiscoveryResources";
 import { useProjectDocumentSnapshot } from "@/kernel/persistence/ProjectDocumentStatus";
 import { SESSIONS_PATH } from "@/kernel/api/apiPaths";
@@ -138,16 +139,19 @@ export function StartScreen({ kernel }: ModuleProps) {
     startScreenStore.getSnapshot,
     startScreenStore.getServerSnapshot,
   );
-  // Home lies over the workspace while a session is open; list it so the
-  // simulation stays reachable (including sessions a Python script created).
+  // Home lies over the workspace while sessions are open; list all live
+  // sessions on this backend so each simulation stays reachable (including
+  // sessions created concurrently or by a Python script).
   const activeSessions = useMemo(
     () =>
-      (sessions.resource.data?.sessions ?? []).filter((entry) => entry.current).map((entry) => ({
-        sessionId: entry.session_id,
-        name: entry.name,
-        status: entry.status,
-        current: entry.current,
-      })),
+      (sessions.resource.data?.sessions ?? [])
+        .filter((entry) => entry.status !== "preview")
+        .map((entry) => ({
+          sessionId: entry.session_id,
+          name: entry.name,
+          status: entry.status,
+          current: entry.current,
+        })),
     [sessions.resource.data],
   );
   // Other instances open in tabs of this page; inside another instance's tab
@@ -232,6 +236,10 @@ export function StartScreen({ kernel }: ModuleProps) {
   const browseDisabledReason = startActionDisabledReason("start.browse", host, context);
 
   const runCommand = (commandId: string) => {
+    if (commandId === "start.connect-remote") {
+      remoteBackends.openDialog();
+      return;
+    }
     void kernel.commands.execute(commandId, context).then((result) => {
       // Opening a project leaves Home; creating one is closed by the session change.
       if (commandId === "start.browse" && result.status === "completed") homeView.close();
@@ -602,7 +610,22 @@ export function StartScreen({ kernel }: ModuleProps) {
               onDiscardContinue={discardContinue}
               onRunCommand={runCommand}
               activeSessions={activeSessions}
-              onOpenActiveSession={() => runCommand("workspace.return-to-workspace")}
+              onOpenActiveSession={(sessionId) => {
+                if (sessionId) {
+                  kernel.api.setActiveSessionId(sessionId);
+                  homeView.close();
+                  return;
+                }
+                runCommand("workspace.return-to-workspace");
+              }}
+              onCloseActiveSession={(sessionId) => {
+                void kernel.api.sessions.delete(sessionId).then(() => {
+                  if (kernel.api.getActiveSessionId() === sessionId) {
+                    kernel.api.setActiveSessionId(null);
+                  }
+                  kernel.resources.invalidate(SESSIONS_PATH, `deleted:${sessionId}:${Date.now()}`);
+                });
+              }}
               otherInstances={otherInstances}
               onOpenInstance={embeddedInTab ? undefined : instanceTabs.open}
             />

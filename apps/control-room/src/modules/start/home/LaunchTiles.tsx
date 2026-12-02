@@ -15,6 +15,7 @@ const tileVariants = cva("fm-start-tile", {
       import: "fm-start-tile--import",
       template: "fm-start-tile--template",
       script: "fm-start-tile--script",
+      remote: "fm-start-tile--remote",
     },
   },
 });

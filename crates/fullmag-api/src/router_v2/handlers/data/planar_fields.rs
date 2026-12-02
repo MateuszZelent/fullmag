@@ -509,7 +509,7 @@ async fn build_planar_field_from_source(
     }
     // Planar readers are live spatial consumers just like the 3D field routes.
     // Keep the advisory demand bounded by the existing recent-request policy.
-    crate::live_field_demand::note_live_field_request(quantity_id);
+    crate::live_field_demand::note_live_field_request(state, quantity_id);
     let request_context = crate::capture_current_live_request_context(state).await?;
     let resolution = resolve_resolution(query)?;
     validate_auxiliary_query(query)?;

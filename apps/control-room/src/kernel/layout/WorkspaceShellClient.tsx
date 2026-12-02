@@ -140,7 +140,7 @@ export function WorkspaceShellClient() {
     );
   }
 
-  return <ActiveWorkspaceShell />;
+  return <ActiveWorkspaceShell key={identity?.sessionId ?? "current"} />;
 }
 
 function SavedResultsWorkspaceShell() {
@@ -331,7 +331,7 @@ function StartScreenLoadingFallback({
   );
 }
 
-function ActiveWorkspaceShell() {
+export function ActiveWorkspaceShell() {
   const startupState = useSimulationStartupOverlayState();
   const homeOpen = useHomeViewOpen();
 

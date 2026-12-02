@@ -80,6 +80,7 @@ export function NewProblemDialog({
   const [folderOverride, setFolderOverride] = useState<string | null>(null);
   const [overrides, setOverrides] = useState<Partial<OutputStorageDefaultsRequest>>({});
   const [remember, setRemember] = useState(true);
+  const [sessionMode, setSessionMode] = useState<"replace" | "concurrent">("replace");
   const [replaceConfirmed, setReplaceConfirmed] = useState(false);
   const [pending, setPending] = useState(false);
   const [browsing, setBrowsing] = useState(false);
@@ -109,7 +110,8 @@ export function NewProblemDialog({
   const tempError = validateStorageParent(tempParent) || validateStorageSeparation(storage.output_dir || "", tempParent);
   const formatAvailable = base?.supported_formats.includes(settings.data_format) ?? false;
   const hasDirtyProject = projectDocument.state === "ready" && projectDocument.resource.dirty;
-  const mustConfirmReplacement = hasActiveSession || hasDirtyProject;
+  const replaceCurrent = hasActiveSession && sessionMode === "replace";
+  const mustConfirmReplacement = replaceCurrent || hasDirtyProject;
   const disabled = pending || browsing || creationAccepted;
   const canCreate = !disabled && Boolean(base) && Boolean(name.trim()) && !outputError && !folderError && !tempError
     && formatAvailable && (!mustConfirmReplacement || replaceConfirmed) && projectDocument.state !== "loading";
@@ -156,12 +158,15 @@ export function NewProblemDialog({
     try {
       const outcome = await createProblemWithPendingFormGuard(kernel.api.sessions, kernel.pendingForms, {
         backend, device: "cpu", name: name.trim(), precision: "double",
-        replace_current: hasActiveSession, output_storage: storage,
+        create_new_slot: !replaceCurrent, replace_current: replaceCurrent, output_storage: storage,
       }, () => kernel.authoringHistory?.clear());
       // The ACK is final. Subsequent archive/defaults errors must never enable
       // a second session create with the same form.
       setCreationAccepted(true);
       const response = outcome.response;
+      if (typeof kernel.api.setActiveSessionId === "function") {
+        kernel.api.setActiveSessionId(response.session_id);
+      }
       // Recorded before the session readback can confirm the new session;
       // the session connectors apply it once the identity is confirmed.
       if (domainSetupChoice === "now") requestDomainSetupNavigation(response.session_id);
@@ -301,6 +306,21 @@ export function NewProblemDialog({
               <div className="fm-new-problem__destination"><span>Temporary files</span><code>{tempParent || "Choose a temporary directory"}</code><p className="fm-new-problem__hint">{settings.cleanup === "on_success" ? "Removed after success. Kept if a run fails." : settings.cleanup === "always" ? "Removed after a run finishes, including failures." : "Kept until you remove them."}</p></div>
               <div className="fm-new-problem__assurance"><ShieldCheck size={16} aria-hidden="true" /><p>Results are kept. Cleanup removes only temporary folders created by Fullmag.</p></div>
             </aside>
+            {hasActiveSession && !creationAccepted ? (
+              <div className="fm-new-problem__field fm-new-problem__replacement">
+                <span>Active simulation</span>
+                <SegmentedControl
+                  aria-label="Active simulation behavior"
+                  disabled={disabled}
+                  options={[
+                    { label: "Replace current", value: "replace" },
+                    { label: "Open as new concurrent session", value: "concurrent" },
+                  ]}
+                  value={sessionMode}
+                  onValueChange={(value) => setSessionMode(value as "replace" | "concurrent")}
+                />
+              </div>
+            ) : null}
             {mustConfirmReplacement && !creationAccepted ? <label className="fm-new-problem__check fm-new-problem__replacement"><Checkbox checked={replaceConfirmed} disabled={disabled} onChange={(event) => setReplaceConfirmed(event.target.checked)} /><span>Replace the active simulation and its unsaved project changes.</span></label> : null}
           </div>
           <DialogFooter className="fm-new-problem__footer">

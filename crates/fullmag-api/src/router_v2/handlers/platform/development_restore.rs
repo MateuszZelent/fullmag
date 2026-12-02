@@ -201,6 +201,7 @@ mod tests {
             device: "cpu".to_string(),
             precision: "double".to_string(),
             replace_current: false,
+            create_new_slot: false,
             output_storage: None,
         })
         .expect("fixture scene should be created");

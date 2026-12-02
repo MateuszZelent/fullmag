@@ -30,7 +30,7 @@ interface ControlRoomApiRuntimeSource {
   readonly windowLocation?: WindowLocationLike;
 }
 
-function normalizeApiBase(value: unknown): string | null {
+export function normalizeControlRoomApiBase(value: unknown): string | null {
   if (typeof value !== "string") {
     return null;
   }
@@ -53,6 +53,69 @@ function normalizeApiBase(value: unknown): string | null {
   }
 
   return withoutTrailingSlash;
+}
+
+const normalizeApiBase = normalizeControlRoomApiBase;
+
+const SESSION_CURRENT_PREFIX = "/v2/sessions/current";
+const EXPLICIT_SESSION_PATH_RE = /^(\/v2\/sessions\/)([^/?#]+)(.*)$/;
+
+export function rewriteSessionScopedApiPath(
+  path: string,
+  sessionId: string | null | undefined,
+): string {
+  const normalizedSessionId = sessionId?.trim();
+  if (!normalizedSessionId || normalizedSessionId === "current") {
+    return path;
+  }
+  if (
+    path === SESSION_CURRENT_PREFIX ||
+    path.startsWith(`${SESSION_CURRENT_PREFIX}/`) ||
+    path.startsWith(`${SESSION_CURRENT_PREFIX}?`)
+  ) {
+    const suffix = path.slice(SESSION_CURRENT_PREFIX.length);
+    return `/v2/sessions/${encodeURIComponent(normalizedSessionId)}${suffix}`;
+  }
+  return path;
+}
+
+export function canonicalizeSessionResourcePath(path: string): string {
+  const match = EXPLICIT_SESSION_PATH_RE.exec(path);
+  if (!match) {
+    return path;
+  }
+  const segment = match[2];
+  if (segment === "current" || segment === "previews") {
+    return path;
+  }
+  return `${SESSION_CURRENT_PREFIX}${match[3]}`;
+}
+
+export function sessionEventsWsPath(sessionId?: string | null): string {
+  return rewriteSessionScopedApiPath("/v2/sessions/current/events/ws", sessionId);
+}
+
+export function joinControlRoomApiUrl(
+  apiBaseUrl: string,
+  path: string,
+  fallbackOrigin?: string,
+): string | null {
+  const normalizedBase = normalizeApiBase(apiBaseUrl);
+  const origin =
+    fallbackOrigin ??
+    (typeof window !== "undefined" ? window.location.origin : DEFAULT_NODE_API_BASE);
+
+  if (!normalizedBase) {
+    return null;
+  }
+
+  try {
+    const pathSuffix = path.startsWith("/") ? path : `/${path}`;
+    const url = new URL(`${normalizedBase}${pathSuffix}`, origin);
+    return url.toString();
+  } catch {
+    return null;
+  }
 }
 
 function defaultRuntimeSource(): ControlRoomApiRuntimeSource {
@@ -169,23 +232,26 @@ export function resolveControlRoomApiBase(
   );
 }
 
+export function previewRemoteSessionStatusUrl(apiBaseUrl: string): string {
+  const normalizedBase = normalizeApiBase(apiBaseUrl);
+  if (!normalizedBase) {
+    return "<baseUrl>/v2/sessions/{session_id}/status";
+  }
+  return `${normalizedBase}/v2/sessions/{session_id}/status`;
+}
+
 export function resolveControlRoomWebSocketUrl(
   apiBaseUrl: string,
   path: string,
   fallbackOrigin?: string,
 ): string | null {
-  const normalizedBase = normalizeApiBase(apiBaseUrl);
-  const origin =
-    fallbackOrigin ??
-    (typeof window !== "undefined" ? window.location.origin : DEFAULT_NODE_API_BASE);
-
-  if (!normalizedBase) {
+  const joined = joinControlRoomApiUrl(apiBaseUrl, path, fallbackOrigin);
+  if (!joined) {
     return null;
   }
 
   try {
-    const pathSuffix = path.startsWith("/") ? path : `/${path}`;
-    const url = new URL(`${normalizedBase}${pathSuffix}`, origin);
+    const url = new URL(joined);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     return url.toString();
   } catch {

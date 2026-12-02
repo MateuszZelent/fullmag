@@ -12,7 +12,7 @@ pub(crate) mod tests;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use serde::Deserialize;
@@ -88,6 +88,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions",
             get(list_sessions).post(handlers::sessions::create),
+        )
+        .route(
+            "/v2/sessions/:session_id",
+            delete(handlers::sessions::delete_session),
         )
         .route(
             "/v2/sessions/previews",
@@ -1536,18 +1540,48 @@ mod runtime_binding_tests {
     }
 }
 
+/// Build the v2 router wrapped with the pre-routing `/v2/sessions/{session_id}/...` dispatcher.
+pub fn build_v2_app(state: Arc<AppState>) -> Router {
+    middleware::session_target::wrap_with_session_target(build_v2_router(), state)
+}
+
 async fn list_sessions(
     State(state): State<Arc<AppState>>,
 ) -> Json<crate::schemas::sessions::SessionListResource> {
+    let current_id = state.current_session_id();
     let mut sessions = Vec::new();
-    if let Some(snapshot) = state.current_live_state.read().await.as_ref() {
-        sessions.push(crate::schemas::sessions::SessionSummaryResource {
-            session_id: snapshot.session.session_id.clone(),
-            name: snapshot.session.problem_name.clone(),
-            status: snapshot.session.status.clone(),
-            current: true,
-        });
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for (session_id, ctx) in state.all_live_sessions() {
+        if let Some(snapshot) = ctx.current_live_state.read().await.as_ref() {
+            let is_current = current_id.as_deref() == Some(session_id.as_str())
+                || (current_id.is_none() && Arc::ptr_eq(&ctx, &state.bound_session));
+            seen_ids.insert(snapshot.session.session_id.clone());
+            sessions.push(crate::schemas::sessions::SessionSummaryResource {
+                session_id: snapshot.session.session_id.clone(),
+                name: snapshot.session.problem_name.clone(),
+                status: snapshot.session.status.clone(),
+                current: is_current,
+            });
+        }
     }
+    if let Some(snapshot) = state.bound_session.current_live_state.read().await.as_ref() {
+        if seen_ids.insert(snapshot.session.session_id.clone()) {
+            let is_current = current_id.is_none()
+                || current_id.as_deref() == Some(snapshot.session.session_id.as_str());
+            sessions.push(crate::schemas::sessions::SessionSummaryResource {
+                session_id: snapshot.session.session_id.clone(),
+                name: snapshot.session.problem_name.clone(),
+                status: snapshot.session.status.clone(),
+                current: is_current,
+            });
+        }
+    }
+    sessions.sort_by(|a, b| {
+        b.current
+            .cmp(&a.current)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
     sessions.extend(state.session_previews.summaries().await);
     Json(crate::schemas::sessions::SessionListResource {
         schema_version: "2.0.0".to_string(),

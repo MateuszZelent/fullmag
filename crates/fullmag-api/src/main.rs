@@ -1796,6 +1796,7 @@ mod scratch_session_lifecycle_tests {
                 device: "cpu".to_string(),
                 precision: "double".to_string(),
                 replace_current: false,
+                create_new_slot: false,
                 output_storage: None,
             }),
         )
@@ -1809,6 +1810,7 @@ mod scratch_session_lifecycle_tests {
                 device: "cpu".to_string(),
                 precision: "double".to_string(),
                 replace_current: true,
+                create_new_slot: false,
                 output_storage: None,
             }),
         )
@@ -1870,6 +1872,7 @@ mod scratch_session_lifecycle_tests {
                 device: "cpu".to_string(),
                 precision: "double".to_string(),
                 replace_current: false,
+                create_new_slot: false,
                 output_storage: None,
             }),
         )
@@ -1933,6 +1936,7 @@ mod scratch_session_lifecycle_tests {
                     device: "cpu".to_string(),
                     precision: "double".to_string(),
                     replace_current: true,
+                    create_new_slot: false,
                     output_storage: None,
                 }),
             )
@@ -2662,48 +2666,14 @@ async fn run_api_server() {
             .expect("accepted run backlog limit configuration must be valid"),
         current_workspace_root,
         current_command_journal_store_root: Some(current_command_journal_store_root),
-        current_command_journal_revision: Arc::new(AtomicU64::new(0)),
-        current_live_state: Arc::new(RwLock::new(None)),
         session_previews: Default::default(),
-        accepted_run_reattach_identity: Arc::new(RwLock::new(None)),
-        current_live_session_transition: Arc::new(Mutex::new(())),
         request_scope_instance_id: router_v2::middleware::version::instance_id().to_string(),
-        current_live_session_epoch: Arc::new(AtomicU64::new(0)),
-        #[cfg(test)]
-        current_live_realtime_before_send_hook: Arc::new(Mutex::new(None)),
-        current_live_connectivity: Arc::new(RwLock::new(
-            crate::schemas::status::SessionConnectivity::Connected,
-        )),
-        current_live_last_seen_unix_ms: Arc::new(AtomicU64::new(0)),
-        current_live_preparation_receipt: Arc::new(RwLock::new(None)),
-        current_live_realtime_events: broadcast::channel(256).0,
-        current_live_realtime_replay: Arc::new(Mutex::new(VecDeque::new())),
-        current_live_realtime_next_seq: Arc::new(AtomicU64::new(0)),
-        current_live_realtime_pending_batches: Arc::new(Mutex::new(HashMap::new())),
-        current_live_realtime_scalar_sample_qos: Arc::new(Mutex::new(
-            CurrentLiveRealtimeScalarSampleQosState::default(),
-        )),
-        current_live_realtime_policy: Arc::new(RwLock::new(
-            CurrentLiveRealtimePolicyState::default(),
-        )),
-        current_display_selection: Arc::new(RwLock::new(CurrentDisplaySelection::default())),
-        current_display_presentation: Arc::new(RwLock::new(DisplayPresentationState::default())),
-        current_visualization_client_acks: Arc::new(RwLock::new(BTreeMap::new())),
-        current_session_clients: Arc::new(RwLock::new(BTreeMap::new())),
-        current_session_clients_revision: Arc::new(AtomicU64::new(0)),
-        current_visualization_client_ack_revision: Arc::new(AtomicU64::new(0)),
-        current_workspace_selection: Arc::new(RwLock::new(CurrentWorkspaceSelection::default())),
-        current_workspace_ribbon: Arc::new(RwLock::new(CurrentWorkspaceRibbon::default())),
-        current_workspace_layout: Arc::new(RwLock::new(CurrentWorkspaceLayout::default())),
-        current_hysteresis_bookmarks: Arc::new(RwLock::new(BTreeMap::new())),
-        current_control_queue: Arc::new(Mutex::new(VecDeque::new())),
-        current_command_responses: Arc::new(Mutex::new(VecDeque::new())),
-        current_command_ledger: Arc::new(Mutex::new(VecDeque::new())),
-        current_control_events: watch::channel(0).0,
-        current_control_next_seq: Arc::new(Mutex::new(0)),
         feature_flags,
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
-        frozen_spins_previews: Arc::new(RwLock::new(Default::default())),
+        live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
+        current_session_id: Arc::new(std::sync::RwLock::new(None)),
+        live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        bound_session: Arc::new(crate::types::LiveSessionContext::new(256, 0)),
     });
 
     // Observe the supervisor-owned fence before any startup path can restore or
@@ -2817,12 +2787,24 @@ async fn run_api_server() {
             diagnostic_reason.unwrap_or("runtime-failure-fence")
         );
     } else {
+        // Register any startup-restored session in the multi-session registry so
+        // explicit `/v2/sessions/{session_id}/...` requests can address it immediately.
+        if let Some(restored_id) = state
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .map(|snapshot| snapshot.session.session_id.clone())
+        {
+            state.insert_live_session(restored_id, state.bound_session.clone(), true);
+        }
         // Start the background projector only after restores, owner
         // preparation, and owner publication have succeeded.
         live_accepted_projection::spawn(state.clone());
     };
 
     let cors = router_v2::middleware::cors::cors_layer();
+    let api_auth_token = router_v2::middleware::auth::api_auth_token_from_environment();
 
     let app = Router::new()
         .route("/healthz", get(healthz))
@@ -2904,8 +2886,13 @@ async fn run_api_server() {
         ))
         .layer(cors)
     } else {
-        let app = app.layer(cors).with_state(state);
-        attach_static_web_fallback(app, static_web_root.as_deref())
+        let app_template = attach_static_web_fallback(app, static_web_root.as_deref());
+        router_v2::middleware::session_target::wrap_with_session_target(app_template, state)
+            .layer(axum::middleware::from_fn_with_state(
+                api_auth_token,
+                router_v2::middleware::auth::bearer_auth_middleware,
+            ))
+            .layer(cors)
     };
 
     let result = axum::serve(listener, app)
@@ -2950,7 +2937,10 @@ fn merge_live_retirement_routes(
     .merge(retirement_routes)
 }
 
-fn attach_static_web_fallback(app: Router, static_root: Option<&Path>) -> Router {
+fn attach_static_web_fallback<S: Clone + Send + Sync + 'static>(
+    app: Router<S>,
+    static_root: Option<&Path>,
+) -> Router<S> {
     let Some(static_root) = static_root else {
         return app;
     };

@@ -1,6 +1,7 @@
 import type { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
 import type { ResourceRevision } from "../api/apiTypes";
+import { canonicalizeSessionResourcePath } from "../api/apiRuntimeTarget";
 
 import type { ResourceKey } from "./resourceTypes";
 
@@ -139,8 +140,10 @@ function resourceKeyMatchesPrefix(
   resourceKey: ResourceKey,
   resourcePrefix: ResourceKey,
 ): boolean {
-  if (resourceKey === resourcePrefix) return false;
-  if (resourceKey.startsWith(resourcePrefix)) return true;
+  const canonicalPrefix = canonicalizeSessionResourcePath(resourcePrefix);
+  const canonicalKey = canonicalizeSessionResourcePath(resourceKey);
+  if (canonicalKey === canonicalPrefix) return false;
+  if (canonicalKey.startsWith(canonicalPrefix)) return true;
 
   const separator = resourceKey.indexOf("|");
   if (separator <= 0) return false;
@@ -148,7 +151,10 @@ function resourceKeyMatchesPrefix(
   if (!identity.startsWith("session=") || !identity.includes("&epoch=")) {
     return false;
   }
-  return resourceKey.slice(separator + 1).startsWith(resourcePrefix);
+  const canonicalSuffix = canonicalizeSessionResourcePath(
+    resourceKey.slice(separator + 1),
+  );
+  return canonicalSuffix.startsWith(canonicalPrefix);
 }
 
 function isSessionScopedExactResourceKey(
@@ -161,7 +167,10 @@ function isSessionScopedExactResourceKey(
   if (!identity.startsWith("session=") || !identity.includes("&epoch=")) {
     return false;
   }
-  return resourceKey.slice(separator + 1) === canonicalResourceKey;
+  return (
+    canonicalizeSessionResourcePath(resourceKey.slice(separator + 1)) ===
+    canonicalizeSessionResourcePath(canonicalResourceKey)
+  );
 }
 
 function selectRevision(

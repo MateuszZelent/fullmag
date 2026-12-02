@@ -1007,6 +1007,7 @@ pub fn scratch_authoring_capabilities(
             },
         )),
         ("fem", "cpu", "double") => Some(capabilities_for_fem_engine(FemEngine::CpuNative)),
+        ("fem", "gpu", "double") => Some(capabilities_for_fem_engine(FemEngine::NativeGpu)),
         _ => None,
     }
 }
@@ -2206,5 +2207,14 @@ mod tensor_projection_capability_tests {
         carrier.payload_state = FieldPayloadState::LegacyUnverified;
         assert!(resolve(available, request, QuantityMaterializationCapability::Materialized, &[carrier]).is_empty());
         assert!(!spec.interactive_preview && !spec.supports_preview_2d && !spec.supports_preview_3d);
+    }
+
+    #[test]
+    fn scratch_authoring_capabilities_unlocks_fem_gpu_double_lane() {
+        let caps = scratch_authoring_capabilities("fem", "gpu", "double")
+            .expect("fem gpu double must be available for scratch authoring");
+        assert_eq!(caps.engine_id, RuntimeEngineId::FemNativeGpu);
+        assert!(caps.supported_terms.iter().any(|t| t == "exchange"));
+        assert!(scratch_authoring_capabilities("fem", "gpu", "single").is_none());
     }
 }

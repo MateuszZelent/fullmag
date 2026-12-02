@@ -11,7 +11,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 
 import {
   DIAGNOSTICS_SESSION_ERRORS_PATH,
-  SESSION_EVENTS_WS_PATH,
+  SESSION_CURRENT_PATH,
   VISUALIZATION_STATE_PATH,
 } from "./api/apiPaths";
 import { planarMonitorFramePreviewStore } from "./workspace/planarMonitorFramePreview";
@@ -28,6 +28,7 @@ import { ControlRoomApi, ControlRoomApiError } from "./api/ControlRoomApi";
 import {
   resolveControlRoomApiBase,
   resolveControlRoomWebSocketUrl,
+  sessionEventsWsPath,
 } from "./api/apiRuntimeTarget";
 import { normalizeQuantityIdOrDefault } from "./api/quantityIds";
 import { isRequestDiagnosticFailure, RequestDiagnosticsController } from "./api/RequestDiagnosticsController";
@@ -88,8 +89,8 @@ import {
 import { listenForInstanceTabVisibility } from "./layout/instanceTabVisibility";
 import { useRuntimeCommandControlResourceData } from "./resources/studyRuntimeResources";
 import { confirmedSessionResourceIdentity, sessionRequestScopeKey, sessionScopedResourceKey, type SessionResourceIdentity } from "./resources/sessionResourceIdentity";
-import { useSessionResourceIdentity } from "./resources/useSessionStatus";
-import { useSessionCollection } from "./resources/useSessionCollection";
+import { SESSION_STATUS_RESOURCE_KEY, useSessionResourceIdentity } from "./resources/useSessionStatus";
+import { useActiveSessionId, useSessionCollection } from "./resources/useSessionCollection";
 import { isProjectWorkspaceCommand } from "./commands/projectWorkspaceCommandPolicy";
 import { STUDY_RUNTIME_COMMANDS } from "./runtime/studyRuntimeCommandContributions";
 import { createBuildStudyCommands } from "./runtime/buildStudyCommands";
@@ -120,11 +121,20 @@ import { resolveControlRoomModules } from "@/modules";
 
 installPerformanceMeasureGuard();
 
-interface KernelProviderProps {
-  children: ReactNode;
+export interface KernelConnectionConfig {
+  readonly authToken?: string | null;
+  readonly baseUrl?: string;
+  readonly credentialsMode?: RequestCredentials;
+  readonly expectedApiInstance?: string | null;
+  readonly sessionId?: string | null;
 }
 
-function createKernel(): KernelApi {
+interface KernelProviderProps {
+  children: ReactNode;
+  connection?: KernelConnectionConfig;
+}
+
+function createKernel(connection?: KernelConnectionConfig): KernelApi {
   const bus = new EventBus<KernelEventMap>();
   const diagnostics = new RequestDiagnosticsController();
   const browserConfig =
@@ -144,11 +154,20 @@ function createKernel(): KernelApi {
     },
   });
   const commands = new CommandRegistry();
+  const isExplicitRemote = Boolean(connection?.baseUrl);
   const api = new ControlRoomApi({
-    baseUrl: resolveControlRoomApiBase(),
+    authToken: connection?.authToken ?? null,
+    baseUrl: connection?.baseUrl ?? resolveControlRoomApiBase(),
     binaryDecodeScheduler,
+    credentialsMode: connection?.credentialsMode,
     diagnostics,
+    ...(isExplicitRemote
+      ? { expectedApiInstance: connection?.expectedApiInstance ?? null }
+      : connection?.expectedApiInstance !== undefined
+        ? { expectedApiInstance: connection.expectedApiInstance }
+        : {}),
     getDiagnosticSessionScope: () => commands.getSessionScopeKey() ?? null,
+    sessionId: connection?.sessionId ?? null,
   });
   const savedResultsPlayback = new SavedResultsPlaybackController();
   const savedRun = new SavedRunController();
@@ -157,6 +176,8 @@ function createKernel(): KernelApi {
     createCommandSessionScopeSource(
       sharedResourceRuntimeStore,
       api.resourceCacheScope,
+      () => api.getActiveSessionId(),
+      (listener) => api.subscribeActiveSessionId(() => listener()),
     ),
   );
   commands.attach(bus);
@@ -171,6 +192,11 @@ function createKernel(): KernelApi {
 
   const modules = new ModuleRegistry();
   const resources = new ResourceInvalidationController(bus);
+  api.subscribeActiveSessionId((nextSessionId) => {
+    const revision = `active-session:${nextSessionId ?? "current"}:${Date.now()}`;
+    resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
+    resources.invalidatePrefix(SESSION_CURRENT_PATH, revision);
+  });
   const authoringHistory = new AuthoringHistoryController(api, resources);
   const objectEditSession = new ObjectEditSessionController<GeometryObjectDraft>();
   const pendingForms = new PendingFormRegistry();
@@ -460,7 +486,7 @@ function RealtimeConnector({ kernel, sessionIdentity }: { kernel: KernelApi; ses
 
     const url = resolveControlRoomWebSocketUrl(
       kernel.api.getBaseUrl(),
-      SESSION_EVENTS_WS_PATH,
+      sessionEventsWsPath(expectedSessionId),
       window.location.origin,
     );
     if (!url) {
@@ -468,6 +494,7 @@ function RealtimeConnector({ kernel, sessionIdentity }: { kernel: KernelApi; ses
     }
 
     const client = new RealtimeClient({
+      authToken: kernel.api.getAuthToken(),
       beforeConnect: kernel.api.getExpectedApiInstance() ? async () => {
         try {
           await kernel.api.platform.health({ signal: AbortSignal.timeout(3000) });
@@ -582,8 +609,13 @@ function AvailableSessionRuntimeConnectors({ kernel, collection }: {
   kernel: KernelApi;
   collection: ReturnType<typeof useSessionCollection>["resource"]["data"];
 }) {
+  const activeSessionId = useActiveSessionId();
   const identity = useSessionResourceIdentity();
-  const confirmedIdentity = confirmedSessionResourceIdentity(identity, collection);
+  const confirmedIdentity = confirmedSessionResourceIdentity(
+    identity,
+    collection,
+    activeSessionId,
+  );
   const scopeKey = sessionRequestScopeKey(confirmedIdentity);
   useLayoutEffect(() => {
     const clearRuntimeSelection = () => {
@@ -1213,8 +1245,14 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
   return null;
 }
 
-export function KernelProvider({ children }: KernelProviderProps) {
-  const [kernel] = useState(() => createKernel());
+export function KernelProvider({ children, connection }: KernelProviderProps) {
+  const [kernel] = useState(() => createKernel(connection));
+
+  useEffect(() => {
+    if (connection?.sessionId !== undefined) {
+      kernel.api.setActiveSessionId(connection.sessionId);
+    }
+  }, [connection?.sessionId, kernel]);
 
   return (
     <KernelContext.Provider value={kernel}>

@@ -1,6 +1,6 @@
-import { FileCode2, FlaskConical, Grid3x3, Import, Triangle, type LucideIcon } from "lucide-react";
+import { FileCode2, FlaskConical, Globe, Grid3x3, Import, Triangle, type LucideIcon } from "lucide-react";
 
-type TileTone = "fdm" | "fem" | "import" | "template" | "script";
+type TileTone = "fdm" | "fem" | "import" | "template" | "script" | "remote";
 
 interface LaunchTile {
   readonly commandId: string;
@@ -73,5 +73,15 @@ export const LAUNCH_TILES: readonly LaunchTile[] = [
     id: "script",
     name: "Open script…",
     tone: "script",
+  },
+  {
+    commandId: "start.connect-remote",
+    description:
+      "Connect directly to a remote Microlab or TCP/IP Fullmag API server without iframes.",
+    foot: "Microlab · HTTPS · Bearer",
+    icon: Globe,
+    id: "remote",
+    name: "Connect remote backend",
+    tone: "remote",
   },
 ];

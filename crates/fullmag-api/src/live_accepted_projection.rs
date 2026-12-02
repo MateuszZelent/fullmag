@@ -317,68 +317,109 @@ struct DurableProjection {
 }
 
 /// Start the read-only accepted-output projector for the Docker API-only
+/// Spawn a per-session read-model projector that runs independently for `state`'s
+/// bound `LiveSessionContext` and exits cleanly when cancelled on session close.
+pub(crate) fn spawn_for_session(state: Arc<AppState>, session_id: String) {
+    if !crate::live_accepted_execution::docker_api_only_runtime() {
+        return;
+    }
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    state.register_session_projector(session_id, cancel_tx);
+    tokio::spawn(run_projector_loop(state, Some(cancel_rx)));
+}
+
 /// runtime.  The task remains idle for the native/legacy API lane and exits
 /// only with the process; current-session fencing makes a stale poll harmless.
 pub(crate) fn spawn(state: Arc<AppState>) {
     if !crate::live_accepted_execution::docker_api_only_runtime() {
         return;
     }
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(POLL_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut cursor: Option<ProjectionCursor> = None;
-        let mut study_cache: Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>> = None;
-        // Last live quantity demand published beside a run (run id, quantities).
-        let mut published_demand: Option<(String, Vec<String>)> = None;
-        let mut performance = crate::accepted_run_performance::InvalidationCursor::default();
-        // The poll repeats every interval; report each distinct deferral once.
-        let mut last_deferral: Option<String> = None;
-        let mut repeated_deferrals: u32 = 0;
-        loop {
-            interval.tick().await;
-            // The recorder advances independently of solver callbacks. Reuse
-            // this bounded tick without rebuilding physics/read-model state.
-            if let Err(error) = crate::accepted_run_performance::publish_if_changed(&state, &mut performance).await {
-                tracing::debug!(error = %error, "automatic performance invalidation deferred");
+    tokio::spawn(run_projector_loop(state, None));
+}
+
+async fn run_projector_loop(
+    state: Arc<AppState>,
+    mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    let mut interval = tokio::time::interval(POLL_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut cursor: Option<ProjectionCursor> = None;
+    let mut study_cache: Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>> = None;
+    // Last live quantity demand published beside a run (run id, quantities).
+    let mut published_demand: Option<(String, Vec<String>)> = None;
+    let mut performance = crate::accepted_run_performance::InvalidationCursor::default();
+    // The poll repeats every interval; report each distinct deferral once.
+    let mut last_deferral: Option<String> = None;
+    let mut repeated_deferrals: u32 = 0;
+    loop {
+        if let Some(rx) = cancel_rx.as_mut() {
+            if *rx.borrow() {
+                break;
             }
-            match observe_projection_phase("poll", poll_once(
-                &state, &mut cursor, &mut study_cache, &mut published_demand,
-            )).await {
-                Ok(()) => {
-                    last_deferral = None;
-                    repeated_deferrals = 0;
-                    // This poller is the Docker runtime's publication path. A
-                    // finished run publishes nothing more, yet the path stays
-                    // live; without this the session turned `disconnected`
-                    // 45 s after a run and rejected every further command.
-                    crate::router_v2::handlers::sessions::status::record_current_live_heartbeat(
-                        &state,
-                    )
-                    .await;
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
+                        break;
+                    }
                 }
-                Err(error) => {
-                    let detail = error.to_string();
-                    if last_deferral.as_deref() != Some(detail.as_str()) {
-                        tracing::warn!(
-                            code = ?error.code,
-                            error = %error,
-                            "accepted live read-model projection deferred"
-                        );
-                        last_deferral = Some(detail);
-                        repeated_deferrals = 0;
-                    } else {
-                        // Back off an unchanged deferral; a new run, session
-                        // or error still retries on the next interval.
-                        repeated_deferrals = repeated_deferrals.saturating_add(1);
-                        let backoff = projection_deferral_backoff(&error, repeated_deferrals);
-                        if !backoff.is_zero() {
+                _ = interval.tick() => {}
+            }
+        } else {
+            interval.tick().await;
+        }
+        // The recorder advances independently of solver callbacks. Reuse
+        // this bounded tick without rebuilding physics/read-model state.
+        if let Err(error) = crate::accepted_run_performance::publish_if_changed(&state, &mut performance).await {
+            tracing::debug!(error = %error, "automatic performance invalidation deferred");
+        }
+        match observe_projection_phase("poll", poll_once(
+            &state, &mut cursor, &mut study_cache, &mut published_demand,
+        )).await {
+            Ok(()) => {
+                last_deferral = None;
+                repeated_deferrals = 0;
+                // This poller is the Docker runtime's publication path. A
+                // finished run publishes nothing more, yet the path stays
+                // live; without this the session turned `disconnected`
+                // 45 s after a run and rejected every further command.
+                crate::router_v2::handlers::sessions::status::record_current_live_heartbeat(
+                    &state,
+                )
+                .await;
+            }
+            Err(error) => {
+                let detail = error.to_string();
+                if last_deferral.as_deref() != Some(detail.as_str()) {
+                    tracing::warn!(
+                        code = ?error.code,
+                        error = %error,
+                        "accepted live read-model projection deferred"
+                    );
+                    last_deferral = Some(detail);
+                    repeated_deferrals = 0;
+                } else {
+                    // Back off an unchanged deferral; a new run, session
+                    // or error still retries on the next interval.
+                    repeated_deferrals = repeated_deferrals.saturating_add(1);
+                    let backoff = projection_deferral_backoff(&error, repeated_deferrals);
+                    if !backoff.is_zero() {
+                        if let Some(rx) = cancel_rx.as_mut() {
+                            tokio::select! {
+                                changed = rx.changed() => {
+                                    if changed.is_err() || *rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(backoff) => {}
+                            }
+                        } else {
                             tokio::time::sleep(backoff).await;
                         }
                     }
                 }
             }
         }
-    });
+    }
 }
 
 impl DurableProjection {

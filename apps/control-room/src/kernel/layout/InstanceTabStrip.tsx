@@ -1,12 +1,14 @@
 "use client";
 
-import { ExternalLink, House, X } from "lucide-react";
+import { ExternalLink, Globe, House, Plus, X } from "lucide-react";
 
 import { Button } from "@/shared/ui/Button";
 import { Tabs, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 
+import { useKernel } from "../KernelContext";
+import { remoteBackends, useRemoteBackends } from "../remote/remoteBackends";
 import { useInstanceDiscovery } from "../resources/instanceDiscoveryResources";
-import { useSessionCollection } from "../resources/useSessionCollection";
+import { useActiveSessionId, useSessionCollection } from "../resources/useSessionCollection";
 import { useSessionTabAddress } from "./useSessionTabAddress";
 import { homeView, useHomeViewOpen } from "./homeView";
 import { instanceTabLabel, sessionTone } from "./instanceTabModel";
@@ -16,28 +18,12 @@ import { WorkspaceFullscreenButton } from "./WorkspaceFullscreenButton";
 import { useWorkspaceFullscreen } from "./workspaceFullscreenPreference";
 
 const HOME_TAB = "home";
-const SESSION_TAB = "session";
+const SESSION_TAB_PREFIX = "session:";
 const INSTANCE_TAB_PREFIX = "instance:";
 const PREVIEW_TAB_PREFIX = "preview:";
+const REMOTE_TAB_PREFIX = "remote:";
 
-function selectTab(next: string): void {
-  if (next.startsWith(PREVIEW_TAB_PREFIX)) {
-    sessionPreviewSelection.select(next.slice(PREVIEW_TAB_PREFIX.length));
-    return;
-  }
-  sessionPreviewSelection.select(null);
-  if (next === HOME_TAB) {
-    instanceTabs.activate(null);
-    homeView.open();
-  } else if (next === SESSION_TAB) {
-    instanceTabs.activate(null);
-    homeView.close();
-  } else if (next.startsWith(INSTANCE_TAB_PREFIX)) {
-    instanceTabs.activate(Number(next.slice(INSTANCE_TAB_PREFIX.length)));
-  }
-}
-
-function closeTab(port: number, element: HTMLElement): void {
+function closeInstanceTab(port: number, element: HTMLElement): void {
   const item = element.closest(".fm-instance-tabs__item");
   const next = item?.nextElementSibling?.querySelector<HTMLButtonElement>('[role="tab"]')
     ?? item?.previousElementSibling?.querySelector<HTMLButtonElement>('[role="tab"]')
@@ -46,38 +32,91 @@ function closeTab(port: number, element: HTMLElement): void {
   requestAnimationFrame(() => next?.focus());
 }
 
+function closeRemoteTab(remoteId: string, element: HTMLElement): void {
+  const item = element.closest(".fm-instance-tabs__item");
+  const next = item?.nextElementSibling?.querySelector<HTMLButtonElement>('[role="tab"]')
+    ?? item?.previousElementSibling?.querySelector<HTMLButtonElement>('[role="tab"]')
+    ?? element.closest(".fm-instance-tabs")?.querySelector<HTMLButtonElement>('[data-tab-kind="home"]');
+  remoteBackends.remove(remoteId);
+  requestAnimationFrame(() => next?.focus());
+}
+
 /**
- * Home, this instance's session and one tab per other Fullmag instance on the
- * host (ADR 0069). Switching tabs never stops a session: Home and other
- * instances lie over the mounted workspace.
+ * Home, all live sessions on this backend, remote API backend tabs (iframe-free,
+ * teal-accented), and peer local Fullmag instances (ADR 0069). Switching local
+ * session tabs or remote tabs cleanly unmounts inactive WebGL/WS streams.
  */
 export function InstanceTabStrip() {
+  const kernel = useKernel();
   const sessions = useSessionCollection();
+  const activeSessionId = useActiveSessionId();
   const tabs = useInstanceTabs();
+  const remote = useRemoteBackends();
   const homeOpen = useHomeViewOpen();
   const workspaceFullscreen = useWorkspaceFullscreen();
   const sessionTabAddress = useSessionTabAddress();
   const location = usePageLocation();
-  const current = sessions.resource.data?.sessions.find((entry) => entry.current) ?? null;
+  const liveSessions =
+    sessions.resource.data?.sessions.filter((entry) => entry.status !== "preview") ?? [];
+  const activeLocalSession =
+    (activeSessionId
+      ? liveSessions.find((entry) => entry.session_id === activeSessionId)
+      : null) ??
+    liveSessions.find((entry) => entry.current) ??
+    liveSessions[0] ??
+    null;
   const previewId = useSessionPreviewSelection();
   const previews = sessions.resource.data?.sessions.filter((entry) => entry.status === "preview") ?? [];
   // Instance status refreshes while it is on screen: Home (always shown
   // without a session) or any open instance tab. An idle workspace with no
   // instance tabs issues no discovery requests.
   const discovery = useInstanceDiscovery({
-    live: homeOpen || current === null || tabs.openPorts.length > 0,
+    live: homeOpen || liveSessions.length === 0 || tabs.openPorts.length > 0,
   });
   const instances = new Map(
     (discovery.data?.instances ?? []).map((instance) => [instance.port, instance]),
   );
   const discoveryKnown = discovery.data !== null;
 
+  const selectTab = (next: string) => {
+    if (next.startsWith(REMOTE_TAB_PREFIX)) {
+      sessionPreviewSelection.select(null);
+      instanceTabs.activate(null);
+      homeView.close();
+      remoteBackends.activate(next.slice(REMOTE_TAB_PREFIX.length));
+      return;
+    }
+    remoteBackends.activate(null);
+    if (next.startsWith(PREVIEW_TAB_PREFIX)) {
+      sessionPreviewSelection.select(next.slice(PREVIEW_TAB_PREFIX.length));
+      return;
+    }
+    sessionPreviewSelection.select(null);
+    if (next === HOME_TAB) {
+      instanceTabs.activate(null);
+      homeView.open();
+    } else if (next.startsWith(SESSION_TAB_PREFIX)) {
+      const targetSessionId = next.slice(SESSION_TAB_PREFIX.length);
+      instanceTabs.activate(null);
+      if (typeof kernel.api.setActiveSessionId === "function") {
+        kernel.api.setActiveSessionId(targetSessionId);
+      }
+      homeView.close();
+    } else if (next.startsWith(INSTANCE_TAB_PREFIX)) {
+      instanceTabs.activate(Number(next.slice(INSTANCE_TAB_PREFIX.length)));
+    }
+  };
+
   const awaitingSession = !homeOpen && sessionTabAddress !== false && sessions.state !== "no-session";
-  const value = tabs.activePort !== null
-    ? `${INSTANCE_TAB_PREFIX}${tabs.activePort}`
-    : previewId
-      ? `${PREVIEW_TAB_PREFIX}${previewId}`
-      : current && !homeOpen ? SESSION_TAB : awaitingSession ? "" : HOME_TAB;
+  const value = remote.activeRemoteId !== null
+    ? `${REMOTE_TAB_PREFIX}${remote.activeRemoteId}`
+    : tabs.activePort !== null
+      ? `${INSTANCE_TAB_PREFIX}${tabs.activePort}`
+      : previewId
+        ? `${PREVIEW_TAB_PREFIX}${previewId}`
+        : activeLocalSession && !homeOpen
+          ? `${SESSION_TAB_PREFIX}${activeLocalSession.session_id}`
+          : awaitingSession ? "" : HOME_TAB;
 
   return (
     <nav aria-label="Sessions" className="fm-instance-tabs" data-instance-tabs="">
@@ -87,17 +126,19 @@ export function InstanceTabStrip() {
             <House aria-hidden="true" size={13} />
             Home
           </TabsTrigger>
-          {current ? (
+          {liveSessions.map((entry) => (
             <TabsTrigger
               className="fm-instance-tabs__tab"
+              data-session-id={entry.session_id}
               data-tab-kind="session"
-              title={`${current.name} — ${current.status}`}
-              value={SESSION_TAB}
+              key={entry.session_id}
+              title={`${entry.name || "Untitled simulation"} — ${entry.status}`}
+              value={`${SESSION_TAB_PREFIX}${entry.session_id}`}
             >
-              <span aria-hidden="true" className="fm-instance-tabs__dot" data-tone={sessionTone(current.status)} />
-              <span className="fm-instance-tabs__name">{current.name || "Untitled simulation"}</span>
+              <span aria-hidden="true" className="fm-instance-tabs__dot" data-tone={sessionTone(entry.status)} />
+              <span className="fm-instance-tabs__name">{entry.name || "Untitled simulation"}</span>
             </TabsTrigger>
-          ) : null}
+          ))}
           {previews.map(({ session_id: id, name }) => (
             <TabsTrigger
               aria-controls="fm-session-preview"
@@ -125,7 +166,7 @@ export function InstanceTabStrip() {
                     if (event.key !== "Delete") return;
                     event.preventDefault();
                     event.stopPropagation();
-                    closeTab(port, event.currentTarget);
+                    closeInstanceTab(port, event.currentTarget);
                   }}
                   data-tab-kind="instance"
                   data-unavailable={unavailable || undefined}
@@ -143,7 +184,7 @@ export function InstanceTabStrip() {
                 <Button
                   aria-label={`Close tab ${label} (port ${port})`}
                   className="fm-instance-tabs__close"
-                  onClick={(event) => closeTab(port, event.currentTarget)}
+                  onClick={(event) => closeInstanceTab(port, event.currentTarget)}
                   size="icon"
                   type="button"
                   variant="ghost"
@@ -153,25 +194,75 @@ export function InstanceTabStrip() {
               </div>
             );
           })}
+          {remote.connections.map((conn) => (
+            <div
+              className="fm-instance-tabs__item fm-instance-tabs__item--remote"
+              data-remote-tab="true"
+              data-tab-kind="remote"
+              key={conn.id}
+            >
+              <TabsTrigger
+                className="fm-instance-tabs__tab fm-instance-tabs__tab--remote"
+                data-remote-id={conn.id}
+                data-tab-kind="remote"
+                onKeyDown={(event) => {
+                  if (event.key !== "Delete") return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  closeRemoteTab(conn.id, event.currentTarget);
+                }}
+                title={`${conn.label} — ${conn.baseUrl} (${conn.kind === "microlab" ? "Microlab" : "Direct"} remote API)`}
+                value={`${REMOTE_TAB_PREFIX}${conn.id}`}
+              >
+                <Globe aria-hidden="true" className="fm-instance-tabs__remote-icon" size={12} />
+                <span className="fm-instance-tabs__name">{conn.label}</span>
+                <span className="fm-instance-tabs__remote-badge">
+                  {conn.kind === "microlab" ? "Microlab" : "Remote"}
+                </span>
+              </TabsTrigger>
+              <Button
+                aria-label={`Disconnect remote tab ${conn.label}`}
+                className="fm-instance-tabs__close"
+                onClick={(event) => closeRemoteTab(conn.id, event.currentTarget)}
+                size="icon"
+                type="button"
+                variant="ghost"
+              >
+                <X aria-hidden="true" size={12} />
+              </Button>
+            </div>
+          ))}
         </TabsList>
       </Tabs>
-      {tabs.activePort !== null && location !== null ? (
-        // An instance older than tab support refuses to be framed; it can
-        // still be opened on its own.
-        <a
-          className="fm-instance-tabs__popout"
-          href={`${instanceOrigin(tabs.activePort, location)}/workspace`}
-          rel="noreferrer"
-          target="_blank"
+      <div className="fm-instance-tabs__actions">
+        <Button
+          className="fm-instance-tabs__add-remote"
+          data-action="connect-remote"
+          onClick={() => remoteBackends.openDialog()}
+          size="sm"
+          title="Connect to a remote Fullmag API backend (Direct HTTP/HTTPS or Microlab)"
+          type="button"
+          variant="ghost"
         >
-          <ExternalLink aria-hidden="true" size={12} />
-          Open in window
-        </a>
-      ) : workspaceFullscreen && !homeOpen && previewId === null ? (
-        <div className="fm-instance-tabs__actions">
+          <Plus aria-hidden="true" size={12} />
+          <span>Remote</span>
+        </Button>
+        {remote.activeRemoteId === null && tabs.activePort !== null && location !== null ? (
+          // An instance older than tab support refuses to be framed; it can
+          // still be opened on its own.
+          <a
+            className="fm-instance-tabs__popout"
+            href={`${instanceOrigin(tabs.activePort, location)}/workspace`}
+            rel="noreferrer"
+            target="_blank"
+          >
+            <ExternalLink aria-hidden="true" size={12} />
+            Open in window
+          </a>
+        ) : workspaceFullscreen && !homeOpen && previewId === null && remote.activeRemoteId === null ? (
           <WorkspaceFullscreenButton variant="strip" />
-        </div>
-      ) : null}
+        ) : null}
+      </div>
     </nav>
   );
 }

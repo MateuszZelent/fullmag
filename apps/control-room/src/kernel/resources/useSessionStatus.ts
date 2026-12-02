@@ -20,7 +20,7 @@ import {
   confirmedSessionResourceIdentity,
   type SessionResourceIdentity,
 } from "./sessionResourceIdentity";
-import { useSessionCollection } from "./useSessionCollection";
+import { useActiveSessionId, useSessionCollection } from "./useSessionCollection";
 
 export const SESSION_STATUS_RESOURCE_KEY = "session:status";
 
@@ -107,7 +107,12 @@ function useConfirmedSessionIdentity(
   collection: SessionListResource | null,
 ): SessionResourceIdentity | null {
   const { resources } = useKernel();
-  const recoveryRevision = sessionIdentityRecoveryRevision(identity, collection);
+  const activeSessionId = useActiveSessionId();
+  const recoveryRevision = sessionIdentityRecoveryRevision(
+    identity,
+    collection,
+    activeSessionId,
+  );
   useEffect(() => {
     // A stable revision deduplicates the same recovery across all hook consumers.
     if (recoveryRevision) {
@@ -115,7 +120,7 @@ function useConfirmedSessionIdentity(
       resources.invalidate(SESSION_STATUS_RESOURCE_KEY, recoveryRevision);
     }
   }, [recoveryRevision, resources]);
-  return confirmedSessionResourceIdentity(identity, collection);
+  return confirmedSessionResourceIdentity(identity, collection, activeSessionId);
 }
 
 export function useSessionResourceIdentity(): SessionResourceIdentity | null {
@@ -147,17 +152,19 @@ export function useSessionBootstrapStatus({
   collection: SessionListResource | null;
   enabled: boolean;
 }): SessionBootstrapStatus {
+  const activeSessionId = useActiveSessionId();
   const selectBootstrapStatus = useCallback(
     (status: ResourceResult<LiveStatusResource>): SessionBootstrapStatus => ({
       error: status.error,
       identity: confirmedSessionResourceIdentity(
         sessionResourceIdentityFromStatus(status.data),
         collection,
+        activeSessionId,
       ),
       refetch: status.refetch,
       status: status.status,
     }),
-    [collection],
+    [activeSessionId, collection],
   );
   return useSessionStatusSelector(selectBootstrapStatus, {
     enabled,

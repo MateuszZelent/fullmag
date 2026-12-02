@@ -19,8 +19,6 @@ use fullmag_runner::quantities::QuantityKind;
 const RECENT_FIELD_REQUEST_WINDOW: Duration = Duration::from_secs(15);
 const MAX_RECENT_FIELD_REQUESTS: usize = 32;
 
-static RECENT_FIELD_REQUESTS: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
-
 fn canonical_spatial_quantity(quantity_id: &str) -> Option<String> {
     let quantity = normalize_quantity_id(quantity_id.trim()).ok()?;
     let spec = quantity_spec(quantity.as_str())?;
@@ -33,12 +31,19 @@ fn canonical_spatial_quantity(quantity_id: &str) -> Option<String> {
     supported_shape.then(|| quantity.as_str().to_owned())
 }
 
-/// Record that a client read a spatial field, so live capture keeps it.
-pub(crate) fn note_live_field_request(quantity_id: &str) {
+/// Record that a client read a spatial field in this session, so live capture keeps it.
+pub(crate) fn note_live_field_request(state: &crate::AppState, quantity_id: &str) {
+    note_live_field_request_in(&state.recent_field_requests, quantity_id);
+}
+
+fn note_live_field_request_in(
+    recent_requests: &Mutex<BTreeMap<String, Instant>>,
+    quantity_id: &str,
+) {
     let Some(quantity) = canonical_spatial_quantity(quantity_id) else {
         return;
     };
-    let Ok(mut recent) = RECENT_FIELD_REQUESTS.lock() else {
+    let Ok(mut recent) = recent_requests.lock() else {
         return;
     };
     let now = Instant::now();
@@ -52,7 +57,10 @@ pub(crate) fn note_live_field_request(quantity_id: &str) {
 /// Displayed quantities first, then recently read ones; canonical, deduplicated.
 /// An empty display demand means no client expressed one: publish nothing and
 /// keep the full live catalog.
-fn current_live_demand(display: &[String]) -> Option<Vec<String>> {
+fn current_live_demand(
+    display: &[String],
+    recent_requests: &Mutex<BTreeMap<String, Instant>>,
+) -> Option<Vec<String>> {
     if display.is_empty() {
         return None;
     }
@@ -65,7 +73,7 @@ fn current_live_demand(display: &[String]) -> Option<Vec<String>> {
     for quantity in display.iter().filter_map(|id| canonical_spatial_quantity(id)) {
         push(quantity);
     }
-    if let Ok(recent) = RECENT_FIELD_REQUESTS.lock() {
+    if let Ok(recent) = recent_requests.lock() {
         let now = Instant::now();
         for (quantity, at) in recent.iter() {
             if now.duration_since(*at) <= RECENT_FIELD_REQUEST_WINDOW {
@@ -90,7 +98,7 @@ pub(crate) async fn publish_live_demand(
         .await
         .observation_quantities
         .clone();
-    let Some(demand) = current_live_demand(&display) else {
+    let Some(demand) = current_live_demand(&display, &state.recent_field_requests) else {
         return;
     };
     if last_published
@@ -120,16 +128,21 @@ mod tests {
 
     #[test]
     fn empty_display_demand_keeps_the_full_catalog() {
-        assert_eq!(current_live_demand(&[]), None);
+        let recent = Mutex::new(BTreeMap::new());
+        assert_eq!(current_live_demand(&[], &recent), None);
     }
 
     #[test]
     fn display_demand_is_canonical_and_spatial_only() {
-        let demand = current_live_demand(&[
-            "m".to_string(),
-            "E_total".to_string(),
-            "spin_current_tensor".to_string(),
-        ])
+        let recent = Mutex::new(BTreeMap::new());
+        let demand = current_live_demand(
+            &[
+                "m".to_string(),
+                "E_total".to_string(),
+                "spin_current_tensor".to_string(),
+            ],
+            &recent,
+        )
         .unwrap();
         assert!(demand.contains(&"m".to_string()));
         assert!(demand.contains(&"spin_current_tensor".to_string()));

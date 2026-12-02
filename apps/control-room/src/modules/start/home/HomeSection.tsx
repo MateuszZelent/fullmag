@@ -61,8 +61,10 @@ export interface HomeSectionProps {
   readonly onRunCommand: (commandId: string) => void;
   /** Sessions open in this instance; omitted or empty draws no section. */
   readonly activeSessions?: readonly ActiveSession[];
-  /** Leaves Home for the current session's workspace. */
-  readonly onOpenActiveSession?: () => void;
+  /** Leaves Home for the chosen (or current) session's workspace. */
+  readonly onOpenActiveSession?: (sessionId?: string) => void;
+  /** Closes a live session on this backend. */
+  readonly onCloseActiveSession?: (sessionId: string) => void;
   /** Other Fullmag instances on this host; omitted or empty draws no section. */
   readonly otherInstances?: readonly OtherInstance[];
   /** Opens another instance in its own tab. */
@@ -92,6 +94,7 @@ export function HomeSection({
   onRunCommand,
   activeSessions = EMPTY_ACTIVE_SESSIONS,
   onOpenActiveSession,
+  onCloseActiveSession,
   otherInstances = EMPTY_OTHER_INSTANCES,
   onOpenInstance,
 }: HomeSectionProps) {
@@ -144,7 +147,11 @@ export function HomeSection({
         {today ? <div className="fm-start-page-head__meta">{today}</div> : null}
       </header>
       {onOpenActiveSession ? (
-        <ActiveSessions onOpen={onOpenActiveSession} sessions={activeSessions} />
+        <ActiveSessions
+          onClose={onCloseActiveSession}
+          onOpen={onOpenActiveSession}
+          sessions={activeSessions}
+        />
       ) : null}
       {session && resolution && continueEntry ? (
         <section aria-labelledby="fm-start-continue-title" className="fm-start-section">

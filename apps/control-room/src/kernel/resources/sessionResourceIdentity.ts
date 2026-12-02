@@ -10,8 +10,18 @@ export interface SessionResourceIdentity {
 export function confirmedSessionResourceIdentity(
   identity: SessionResourceIdentity | null,
   collection: SessionListResource | null,
+  expectedSessionId?: string | null,
 ): SessionResourceIdentity | null {
   if (!identity || !collection) return null;
+  const explicitId = expectedSessionId?.trim();
+  if (explicitId && explicitId !== "current") {
+    if (identity.sessionId !== explicitId) return null;
+    const matched = collection.sessions.some(
+      (session) =>
+        session.session_id === explicitId && session.status !== "preview",
+    );
+    return matched ? identity : null;
+  }
   const current = collection.sessions.filter((session) => session.current);
   return current.length === 1 && current[0].session_id === identity.sessionId ? identity : null;
 }
@@ -20,12 +30,19 @@ export function confirmedSessionResourceIdentity(
 export function sessionIdentityRecoveryRevision(
   identity: SessionResourceIdentity | null,
   collection: SessionListResource | null,
+  expectedSessionId?: string | null,
 ): string | null {
-  if (!identity || !collection || confirmedSessionResourceIdentity(identity, collection)) return null;
+  if (
+    !identity ||
+    !collection ||
+    confirmedSessionResourceIdentity(identity, collection, expectedSessionId)
+  ) {
+    return null;
+  }
   const currentIds = collection.sessions
     .flatMap((session) => session.current ? [session.session_id] : [])
     .sort();
-  return `session-identity:${JSON.stringify([sessionRequestScopeKey(identity), currentIds])}`;
+  return `session-identity:${JSON.stringify([sessionRequestScopeKey(identity), expectedSessionId ?? null, currentIds])}`;
 }
 
 export function sessionResourceIdentityFromStatus(

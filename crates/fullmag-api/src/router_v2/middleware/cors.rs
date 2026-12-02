@@ -1,46 +1,101 @@
-use axum::http::{HeaderName, HeaderValue};
-use tower_http::cors::{Any, CorsLayer};
+use axum::http::{header, HeaderName, HeaderValue, Method};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 /// Canonical CORS policy for the resource-first API surface.
 pub fn cors_layer() -> CorsLayer {
-    let layer = CorsLayer::new()
-        .allow_methods(Any)
-        .allow_headers(Any)
-        .expose_headers([
-            HeaderName::from_static("x-api-contract-version"),
-            HeaderName::from_static("x-fullmag-api-instance"),
-            HeaderName::from_static("etag"),
-            HeaderName::from_static("content-range"),
-            HeaderName::from_static("x-request-id"),
-            HeaderName::from_static("x-fullmag-field-revision"),
-            HeaderName::from_static("x-fullmag-observation-frame-id"),
-            HeaderName::from_static("x-fullmag-field-generation-id"),
-            HeaderName::from_static("x-fullmag-source-id"),
-            HeaderName::from_static("x-fullmag-domain-generation-id"),
-            HeaderName::from_static("x-fullmag-quantity-id"),
-            HeaderName::from_static("x-fullmag-component"),
-            HeaderName::from_static("x-fullmag-encoding"),
-            HeaderName::from_static("x-fullmag-point-count"),
-            HeaderName::from_static("x-fullmag-value-count"),
-            HeaderName::from_static("x-fullmag-n-comp"),
-            HeaderName::from_static("x-fullmag-scope-kind"),
-            HeaderName::from_static("x-fullmag-scope-id"),
-            HeaderName::from_static("x-fullmag-snapshot-id"),
-            HeaderName::from_static("x-fullmag-mesh-topology-hash"),
-            HeaderName::from_static("x-fullmag-carrier-id"),
-            HeaderName::from_static("x-fullmag-carrier-revision"),
-            HeaderName::from_static("x-fullmag-carrier-digest"),
-            HeaderName::from_static("x-fullmag-field-indexing"),
-            HeaderName::from_static("x-fullmag-node-index-count"),
-            HeaderName::from_static("x-fullmag-table-series"),
-        ]);
+    let exposed_headers = [
+        HeaderName::from_static("x-api-contract-version"),
+        HeaderName::from_static("x-fullmag-api-instance"),
+        HeaderName::from_static("etag"),
+        HeaderName::from_static("content-range"),
+        HeaderName::from_static("x-request-id"),
+        HeaderName::from_static("x-fullmag-field-revision"),
+        HeaderName::from_static("x-fullmag-observation-frame-id"),
+        HeaderName::from_static("x-fullmag-field-generation-id"),
+        HeaderName::from_static("x-fullmag-source-id"),
+        HeaderName::from_static("x-fullmag-domain-generation-id"),
+        HeaderName::from_static("x-fullmag-quantity-id"),
+        HeaderName::from_static("x-fullmag-component"),
+        HeaderName::from_static("x-fullmag-encoding"),
+        HeaderName::from_static("x-fullmag-point-count"),
+        HeaderName::from_static("x-fullmag-value-count"),
+        HeaderName::from_static("x-fullmag-n-comp"),
+        HeaderName::from_static("x-fullmag-scope-kind"),
+        HeaderName::from_static("x-fullmag-scope-id"),
+        HeaderName::from_static("x-fullmag-snapshot-id"),
+        HeaderName::from_static("x-fullmag-mesh-topology-hash"),
+        HeaderName::from_static("x-fullmag-carrier-id"),
+        HeaderName::from_static("x-fullmag-carrier-revision"),
+        HeaderName::from_static("x-fullmag-carrier-digest"),
+        HeaderName::from_static("x-fullmag-field-indexing"),
+        HeaderName::from_static("x-fullmag-node-index-count"),
+        HeaderName::from_static("x-fullmag-table-series"),
+    ];
+
+    let explicit_headers = [
+        header::AUTHORIZATION,
+        header::CONTENT_TYPE,
+        header::ACCEPT,
+        header::IF_NONE_MATCH,
+        header::IF_MATCH,
+        HeaderName::from_static("x-fullmag-session-scope"),
+        HeaderName::from_static("x-request-id"),
+        HeaderName::from_static("x-fullmag-api-instance"),
+        HeaderName::from_static("x-fullmag-compute-operator-token"),
+        HeaderName::from_static("x-fullmag-expected-observation-frame-id"),
+        HeaderName::from_static("x-fullmag-expected-field-generation-id"),
+        HeaderName::from_static("x-fullmag-expected-domain-generation-id"),
+    ];
+
+    let explicit_methods = [
+        Method::GET,
+        Method::POST,
+        Method::PUT,
+        Method::PATCH,
+        Method::DELETE,
+        Method::OPTIONS,
+        Method::HEAD,
+    ];
+
+    // Prefer comma-separated `FULLMAG_CORS_ALLOW_ORIGINS` (with credentials), then
+    // legacy single-origin `FULLMAG_API_CORS_ALLOWED_ORIGIN`.
+    if let Ok(raw_origins) = std::env::var("FULLMAG_CORS_ALLOW_ORIGINS") {
+        let origins: Vec<HeaderValue> = raw_origins
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                entry
+                    .parse::<HeaderValue>()
+                    .expect("FULLMAG_CORS_ALLOW_ORIGINS entries must be valid origins")
+            })
+            .collect();
+        if !origins.is_empty() {
+            return CorsLayer::new()
+                .allow_origin(AllowOrigin::list(origins))
+                .allow_methods(explicit_methods)
+                .allow_headers(explicit_headers)
+                .allow_credentials(true)
+                .expose_headers(exposed_headers);
+        }
+    }
+
     match std::env::var("FULLMAG_API_CORS_ALLOWED_ORIGIN") {
-        Ok(origin) => layer.allow_origin(
-            origin
-                .parse::<HeaderValue>()
-                .expect("FULLMAG_API_CORS_ALLOWED_ORIGIN must be a valid origin"),
-        ),
-        Err(std::env::VarError::NotPresent) => layer.allow_origin(Any),
+        Ok(origin) => CorsLayer::new()
+            .allow_origin(
+                origin
+                    .parse::<HeaderValue>()
+                    .expect("FULLMAG_API_CORS_ALLOWED_ORIGIN must be a valid origin"),
+            )
+            .allow_methods(explicit_methods)
+            .allow_headers(explicit_headers)
+            .allow_credentials(true)
+            .expose_headers(exposed_headers),
+        Err(std::env::VarError::NotPresent) => CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any)
+            .expose_headers(exposed_headers),
         Err(error) => panic!("reading FULLMAG_API_CORS_ALLOWED_ORIGIN failed: {error}"),
     }
 }

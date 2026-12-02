@@ -45,6 +45,10 @@ pub struct CreateSessionRequest {
     pub precision: String,
     #[serde(default)]
     pub replace_current: bool,
+    /// When true, allocate a new concurrent live session slot without evicting
+    /// existing live sessions (ADR 0069 Variant 2).
+    #[serde(default)]
+    pub create_new_slot: bool,
     #[serde(default)]
     pub output_storage: Option<OutputStorageSettingsSchema>,
 }

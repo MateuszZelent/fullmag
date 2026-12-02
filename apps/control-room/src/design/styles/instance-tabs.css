@@ -290,6 +290,46 @@
   color: var(--fm-text-muted);
 }
 
+.fm-instance-tabs__item[data-remote-tab="true"] {
+  border-top: 2px solid #14b8a6;
+  background: color-mix(in srgb, #14b8a6 10%, transparent);
+}
+
+.fm-instance-tabs__item[data-remote-tab="true"]:has(> .fm-instance-tabs__tab[data-state="active"]) {
+  border-top-color: #2dd4bf;
+  background: color-mix(in srgb, #14b8a6 18%, var(--fm-chrome-tab-surface));
+}
+
+.fm-instance-tabs__remote-icon {
+  flex: none;
+  color: #2dd4bf;
+}
+
+.fm-instance-tabs__remote-badge {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #14b8a6 22%, transparent);
+  color: #5eead4;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.fm-instance-tabs__add-remote {
+  flex: none;
+  margin-left: 4px;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  color: #5eead4;
+}
+
+.fm-instance-tabs__add-remote:hover {
+  color: #99f6e4;
+}
+
 @media (prefers-reduced-transparency: reduce) {
   .fm-instance-tabs {
     --fm-chrome-tab-surface: var(--fm-bg-panel);

@@ -63,6 +63,13 @@ export function parseTabRoute(pathname: string, search: string): TabRoute {
     const port = parsePort(new URLSearchParams(search).get("port"));
     return { kind: "session", slug: sessionSlug(name), port };
   }
+  const sessionQuery = new URLSearchParams(search).get("session")?.trim();
+  if (
+    sessionQuery &&
+    (segments.length === 0 || (segments.length === 1 && segments[0] === "workspace"))
+  ) {
+    return { kind: "session", slug: sessionSlug(sessionQuery), port: null };
+  }
   return { kind: "default" };
 }
 
@@ -120,6 +127,10 @@ export interface ActiveTabState {
   readonly homeOpen: boolean;
   readonly activePort: number | null;
   readonly previewId?: string | null;
+  /** Explicitly active local session ID when multiple local sessions exist. */
+  readonly activeSessionId?: string | null;
+  /** Number of live (non-preview) sessions on this backend. */
+  readonly localSessionCount?: number;
   /** This instance's current session, or null when it has none. */
   readonly currentSessionName: string | null;
   /** Discovered instances by port, or null before discovery answered. */
@@ -135,8 +146,13 @@ export function activeTabRoute(state: ActiveTabState): Exclude<TabRoute, { kind:
       : { kind: "instance", port: state.activePort };
   }
   if (state.previewId) return { kind: "preview", id: state.previewId };
-  if (state.currentSessionName !== null && !state.homeOpen) {
-    return { kind: "session", slug: sessionSlug(state.currentSessionName), port: null };
+  if (!state.homeOpen) {
+    if (state.activeSessionId && (state.localSessionCount ?? 0) > 1) {
+      return { kind: "session", slug: state.activeSessionId, port: null };
+    }
+    if (state.currentSessionName !== null) {
+      return { kind: "session", slug: sessionSlug(state.currentSessionName), port: null };
+    }
   }
   return { kind: "home" };
 }
@@ -145,12 +161,21 @@ export function activeTabRoute(state: ActiveTabState): Exclude<TabRoute, { kind:
 export type TabRouteAction =
   | { readonly kind: "home" }
   | { readonly kind: "preview"; readonly id: string }
-  | { readonly kind: "session" }
+  | { readonly kind: "session"; readonly sessionId?: string }
   | { readonly kind: "instance"; readonly port: number }
   | { readonly kind: "none" };
 
+export interface LocalSessionSummaryLike {
+  readonly session_id: string;
+  readonly name: string;
+  readonly current?: boolean;
+  readonly status?: string;
+}
+
 export interface TabRouteContext {
   readonly previewIds?: ReadonlySet<string>;
+  /** All live sessions on this backend (for multi-session `/session/<id>` routing). */
+  readonly localSessions?: readonly LocalSessionSummaryLike[];
   /** This instance's current session, or null when it has none. */
   readonly currentSessionName: string | null;
   /** Discovered instances, or null while discovery has not answered. */
@@ -174,6 +199,21 @@ export function resolveTabRoute(route: TabRoute, context: TabRouteContext): TabR
       return { kind: "instance", port: route.port };
     case "session": {
       if (route.port !== null) return { kind: "instance", port: route.port };
+      if (context.localSessions) {
+        const liveSessions = context.localSessions.filter((entry) => entry.status !== "preview");
+        const byId = liveSessions.find(
+          (entry) =>
+            entry.session_id === route.slug ||
+            sessionSlug(entry.session_id) === route.slug,
+        );
+        if (byId) {
+          return { kind: "session", sessionId: byId.session_id };
+        }
+        const byName = liveSessions.find((entry) => sessionSlug(entry.name) === route.slug);
+        if (byName) {
+          return { kind: "session", sessionId: byName.session_id };
+        }
+      }
       if (
         context.currentSessionName !== null &&
         sessionSlug(context.currentSessionName) === route.slug
