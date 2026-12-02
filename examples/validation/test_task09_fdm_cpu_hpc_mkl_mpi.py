@@ -1468,7 +1468,16 @@ def test_group4_fail_closed_and_selection_guards() -> None:
     print(f"  [PASS] Group 4: pure-micromag engine='{eng_pure}', unknown ML field & MPI PML fail-closed OK")
 
 
+def test_thermal_kelvin_voigt_hpc_capability() -> None:
+    from test_task08_fdm_gpu_cuda import native_bath_ir
+
+    expect_run_fail("stochastic material stress", native_bath_ir("cpu"), until=1e-13,
+        extra_env={"FULLMAG_FDM_EXECUTION":"fdm_cpu_native_hpc"},
+        expect_substring="fdm_native_kelvin_voigt_thermal_noise_unsupported")
+
+
 def main() -> None:
+    test_thermal_kelvin_voigt_hpc_capability()
     test_group0_c_abi_cpu_hpc_lifecycle()
     test_group1_mkl_pardiso_parity_maps_provenance_p01()
     test_group2_omp_determinism_and_verlet_imex_parity()

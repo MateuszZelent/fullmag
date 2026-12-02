@@ -34,6 +34,7 @@ pub(crate) fn ensure_cuda_elastodynamics_supported(
     let Some(plan) = elasto else {
         return Ok(());
     };
+    crate::fdm::ensure_native_thermal_stresses(plan)?;
     if plan.mode == FdmMechanicalModeIR::PrescribedStrain {
         return Ok(());
     }

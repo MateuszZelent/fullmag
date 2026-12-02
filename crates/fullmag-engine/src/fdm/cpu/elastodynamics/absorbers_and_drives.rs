@@ -1925,7 +1925,7 @@ pub fn cholesky_6x6_psd(a: &[[f64; 6]; 6]) -> [[f64; 6]; 6] {
 }
 
 /// FDT Langevin thermal bath for mass-proportional and Kelvin–Voigt mechanical damping.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ThermalMechanicalBath {
     pub enabled: bool,
     pub temperature_k: f64,
@@ -1936,6 +1936,26 @@ pub struct ThermalMechanicalBath {
 }
 
 impl ThermalMechanicalBath {
+    /// Native Virieux shear viscosity acts on edges, whereas the tensor load is cell-centered.
+    /// A checkerboard edge shear is dissipative and orthogonal to every averaged cell stress.
+    /// Accept the matched cell-normal bath; defer a shear bath until the discrete edge
+    /// factor, including material interfaces and free-boundary condensation, is implemented.
+    pub(crate) fn check_staggered_stress_covariance(&self, grid: &StaggeredVirieuxGrid) -> Result<(), EngineError> {
+        if !self.has_kv_noise { return Ok(()); }
+        for (index, mat) in grid.materials.iter().enumerate() {
+            if !mat.thermal_bath_enabled || !mat.has_viscosity { continue; }
+            let shear = if let Some(ps) = &mat.plane_stress {
+                ps.eta_tilde_aa[2].iter().any(|&v| v != 0.0)
+            } else {
+                mat.eta_lab[3..].iter().flatten().any(|&v| v != 0.0)
+            };
+            if shear && grid.material_id_mask.contains(&((index + 1) as u16)) {
+                return Err(EngineError::new("UnsupportedCapability(\"fdm_reference_thermal_shear_covariance_unsupported\"): the edge shear viscosity needs a stochastic edge stress with matching discrete covariance"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn build(plan: &FdmElastodynamicsPlanIR, grid: &StaggeredVirieuxGrid) -> Self {
         let any_mat_thermal = grid.materials.iter().any(|m| m.thermal_bath_enabled);
         let enabled = plan.thermal_temperature_k > 0.0 && any_mat_thermal;
@@ -1996,6 +2016,34 @@ impl ThermalMechanicalBath {
                     s += l[i][j] * z[j];
                 }
                 cell_stress_out[c][i] += pre * s;
+            }
+        }
+    }
+
+    /// Scatter the cell-normal stress sample through the transpose of the same
+    /// engineering strain operator as the dissipative force. HHT needs the
+    /// resulting interval force independently of its deterministic acceleration history.
+    pub(crate) fn add_normal_stress_force(&self, grid: &StaggeredVirieuxGrid, step_id: u64, dt: f64,
+        mut forces: [&mut [f64]; 3]) {
+        if !self.has_kv_noise { return; }
+        let mut stress = Vec::new();
+        self.add_kelvin_voigt_thermal_stress(grid, step_id, dt, &mut stress);
+        for (c, sample) in stress.into_iter().enumerate() {
+            let Some(mat) = grid.cell_material(c) else { continue };
+            let mut normal = [sample[0], sample[1], sample[2]];
+            let dimensions = if let Some(ps) = &mat.plane_stress {
+                let transverse = [sample[2], sample[3], sample[4]];
+                for a in 0..2 {
+                    normal[a] -= (0..3).map(|j| ps.c_ab_c_bb_inv[a][j]*transverse[j]).sum::<f64>();
+                }
+                2
+            } else { 3 };
+            let (ix, iy, iz) = (c % grid.nx, (c / grid.nx) % grid.ny, c / (grid.nx*grid.ny));
+            for (a, component) in forces.iter_mut().enumerate().take(dimensions) {
+                let (lo, hi) = grid.cell_normal_faces(a, ix, iy, iz);
+                let force = grid.vc / grid.cell_m[a] * normal[a];
+                component[lo] += force;
+                component[hi] -= force;
             }
         }
     }

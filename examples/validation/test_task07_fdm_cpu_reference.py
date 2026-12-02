@@ -1141,6 +1141,23 @@ def check_v2_prescribed_bilayer(device: str, precision: str) -> None:
         np.testing.assert_allclose(summary[name], expected_e.sum()*a**3, rtol=tol, atol=0.)
 
 
+def test_reference_thermal_stress_covariance() -> None:
+    from test_task08_fdm_gpu_cuda import native_bath_ir
+
+    for scheme in ("verlet", "imex_z", "implicit_hht"):
+        shear = native_bath_ir("cpu", scheme=scheme)
+        rc, _, _, output = run_problem_direct(shear, until=1e-13)
+        assert rc != 0 and "fdm_reference_thermal_shear_covariance_unsupported" in output, output
+        velocities = []
+        for temperature in (75., 300.):
+            ir = native_bath_ir("cpu", normal_only=True, temperature=temperature, scheme=scheme)
+            ir["study"]["sampling"]["outputs"] = [{"kind":"field", "name":"u_dot", "every_seconds":1e-13}]
+            _, out = expect_run_ok("longitudinal stochastic stress", ir, until=1e-13)
+            velocities.append(field_array(load_latest_field(out, "u_dot")))
+        assert np.max(np.abs(velocities[0])) > 1e-12, scheme
+        np.testing.assert_allclose(velocities[1], 2*velocities[0], rtol=2e-8, atol=1e-12)
+
+
 def test_v2_prescribed_field_and_energy() -> None:
     check_v2_prescribed_field_and_energy("cpu", "double")
     check_v2_prescribed_bilayer("cpu", "double")
@@ -1176,6 +1193,7 @@ def test_free_bilayer_rejects_net_quasistatic_traction() -> None:
 
 
 def main() -> int:
+    test_reference_thermal_stress_covariance()
     test_v2_prescribed_field_and_energy()
     test_free_bilayer_rejects_net_quasistatic_traction()
     test_group_1_free_cube_rbm_hydrostatic_impulse_multilayer()

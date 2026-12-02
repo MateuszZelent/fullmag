@@ -370,6 +370,11 @@ pub fn step_implicit_hht_src(
         }
     }
 
+    // The full interval force participates in the predictor and the solve, then is
+    // removed from the stored acceleration before the next independent draw.
+    thermal.add_normal_stress_force(grid, step_id, dt, [&mut f_th_x, &mut f_th_y, &mut f_th_z]);
+    let deterministic = ThermalMechanicalBath::default();
+
     // 1. Evaluate residual force F^n = f^n - K u^n - C_KV v^n at t_start.
     let mut fn_x = vec![0.0_f64; nfx];
     let mut fn_y = vec![0.0_f64; nfy];
@@ -385,7 +390,7 @@ pub fn step_implicit_hht_src(
         src_start,
         drives,
         pml,
-        thermal,
+        &deterministic,
         t_start,
         dt,
         step_id,
@@ -515,7 +520,7 @@ pub fn step_implicit_hht_src(
         src_end,
         drives,
         pml,
-        thermal,
+        &deterministic,
         t_end,
         dt,
         step_id,
@@ -822,7 +827,7 @@ pub fn step_implicit_hht_src(
         src_end,
         drives,
         pml,
-        thermal,
+        &deterministic,
         t_end,
         dt,
         step_id,

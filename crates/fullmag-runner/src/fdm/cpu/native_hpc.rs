@@ -143,6 +143,7 @@ mod native_impl {
             FdmCpuElastodynamicsEngine,
         ) -> Result<R, RunError>,
     {
+            crate::fdm::ensure_native_thermal_stresses(elasto)?;
             if elasto.layout == FdmMechanicalLayoutIR::Lebedev4Grid {
                 return Err(RunError {
                     message: "UnsupportedCapability(\"fdm_cpu_native_hpc_lebedev4_unsupported\"): Lebedev4Grid mechanical layout is not supported on fdm_cpu_native_hpc".to_string(),

@@ -1370,6 +1370,36 @@ def test_group4_fix_round1_physics_solvers_and_fail_closed() -> None:
     )
 
 
+def native_bath_ir(device: str, enabled: bool = True, *, temperature: float = 300.,
+                   normal_only: bool = False, scheme: str = "verlet") -> dict[str, Any]:
+    fm.reset()
+    study = fm.study("kv_stochastic_admission")
+    study.engine("fdm")
+    study.device(device, precision="double")
+    study.mode("strict")
+    a = 1e-8
+    study.cell(a,a,a)
+    film = study.geometry(fm.Box(4*a,4*a,4*a), name="film", object_id="film")
+    film.Ms, film.Aex, film.alpha = 1.4e5, 3.7e-12, 0.05
+    film.m = fm.texture.uniform(1,0,0)
+    viscosity = np.diag([0.01, 0.01, 0.01, 0., 0., 0.]) if normal_only else np.eye(6)*0.01
+    film.elasticity = fm.Elasticity(symmetry="cubic", C11=269e9, C12=107e9, C44=76e9, rho=5170.,
+        thermal_bath=enabled, damping=fm.KelvinVoigtDamping(viscosity_voigt_pa_s=mat6_to_upper21(viscosity)))
+    film.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0., B2=0.,
+        include_rotation=False, anisotropy_reference="clamped")
+    study.exchange()
+    study.disable_demag()
+    study.thermal_noise(temperature=temperature, seed=42)
+    study.solver(integrator="heun", fix_dt=1e-13)
+    study.stages.add_run(1e-13, mechanics="elastodynamics", mechanical_scheme=scheme, mechanical_dt=1e-13)
+    return study.to_ir(stage_index=0, include_geometry_assets=False)
+
+
+def test_thermal_kelvin_voigt_gpu_capability() -> None:
+    rc, _, _, output = run_problem_direct(native_bath_ir("gpu"), until=1e-13)
+    assert rc != 0 and "fdm_native_kelvin_voigt_thermal_noise_unsupported" in output, output
+
+
 def test_v2_prescribed_field_and_energy_gpu() -> None:
     from test_task07_fdm_cpu_reference import check_v2_prescribed_bilayer, check_v2_prescribed_field_and_energy
 
@@ -1379,6 +1409,7 @@ def test_v2_prescribed_field_and_energy_gpu() -> None:
 
 
 def main() -> int:
+    test_thermal_kelvin_voigt_gpu_capability()
     test_v2_prescribed_field_and_energy_gpu()
     test_group1_thin_bilayer_imex_z()
     test_group2_dp45_parity_receipt_checkpoint_p01_signflip()

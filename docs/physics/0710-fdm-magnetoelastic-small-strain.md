@@ -221,7 +221,22 @@ unconditionally stable stiff $\mathcal{O}(\Delta t)$ convergence when $\Delta t\
    1-cell layer; only stiff-to-soft heterogeneous interface cells reduce $\theta_c < 1$ to preserve
    global $\mathbf{K}_{\text{FDM}}^{\text{split}} \succeq 0$. If $\min_c \theta_c < 0.5$ and
    unmodified 2nd-order interface anisotropy is required, switch to `lebedev`.
-3. **Zero hidden damping:** Default mechanical damping is strictly `0.0` (no implicit Rayleigh
+3. In a finite-temperature material with Kelvin–Voigt viscosity $\eta$ or Rayleigh
+   stiffness damping $\beta C$, fluctuation–dissipation also requires a stochastic
+   material stress. Its engineering-Voigt covariance per cell and interval is
+   $2k_BT\eta/(V_c\Delta t)$ in Pa². The native CPU HPC and CUDA lanes reject
+   this combination during setup (`fdm_native_kelvin_voigt_thermal_noise_unsupported`).
+   Zero temperature, an unthermostatted viscous material, and a bath confined to mass
+   damping do not require this stochastic stress. The Rust Virieux reference
+   admits cell-normal viscosity whose active tensor has no edge-shear channel.
+   Verlet, IMEX-$z$ and HHT reuse one cell stress realization for each interval
+   wherever the discrete force is evaluated. The native staggered shear damping
+   acts on each edge. Averaging four cell stresses onto that edge eliminates the
+   periodic alternating shear mode, even though its viscous power is positive.
+   This bath raises `fdm_reference_thermal_shear_covariance_unsupported` in the
+   reference until the edge covariance and boundary elimination are matched.
+
+   **Zero hidden damping:** Default mechanical damping is strictly `0.0` (no implicit Rayleigh
    stabilization that would corrupt $Q > 10^4$ YIG/GGG resonators).
    At a staggered face shared by two materials, let $m_i=\rho_i V_i$ denote
    each adjacent half-cell mass, $\alpha_i$ its mass-damping rate and $b_i\in\{0,1\}$

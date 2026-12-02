@@ -515,6 +515,10 @@ impl FdmCpuElastodynamicsEngine {
         let pml = AdeCfsPmlEngine::build(plan, &grid)?;
         let drives = AcousticDriveEvaluator::build(plan, &grid)?;
         let thermal = ThermalMechanicalBath::build(plan, &grid);
+        if !matches!(plan.mode, FdmMechanicalModeIR::PrescribedStrain | FdmMechanicalModeIR::Quasistatic)
+            && plan.layout != FdmMechanicalLayoutIR::Lebedev4Grid {
+            thermal.check_staggered_stress_covariance(&grid)?;
+        }
         let lebedev = if plan.layout == FdmMechanicalLayoutIR::Lebedev4Grid {
             if matches!(
                 plan.mode,

@@ -5385,6 +5385,32 @@ int validate_mech_checkpoint_v1(
 
 } // namespace
 
+static bool native_stochastic_stress_required(const fullmag_fdm_elastodynamics_desc_v1 &desc,
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *ext) {
+    const double temperature = ext && ext->temperature_k > 0 ? ext->temperature_k : desc.thermal_temperature_k;
+    if (!(temperature > 0) || desc.mode == FULLMAG_FDM_MECH_MODE_PRESCRIBED ||
+        desc.mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC || !desc.materials) return false;
+    const uint16_t *ids = ext ? ext->material_id_u16 : nullptr;
+    if (!ids && !desc.material_id) return false;
+    std::vector<uint8_t> stress_bath(desc.material_count, 0);
+    bool any = false;
+    for (uint32_t j=0; j<desc.material_count; ++j) {
+        const bool bath = ext && ext->mat_thermal_bath ? ext->mat_thermal_bath[j] != 0 :
+            ((ext && ext->thermal_bath) || desc.thermal_temperature_k > 0);
+        if (!bath) continue;
+        bool viscous = ext && ext->mat_beta_k && ext->mat_beta_k[j] > 0;
+        for (const double value : desc.materials[j].eta_voigt_upper_pas) viscous |= (value != 0.0);
+        stress_bath[j] = viscous;
+        any |= viscous;
+    }
+    if (!any) return false;
+    for (uint64_t c=0; c<desc.cell_count; ++c) {
+        const uint32_t id=ids ? ids[c] : desc.material_id[c];
+        if (id && id<=desc.material_count && stress_bath[id-1]) return true;
+    }
+    return false;
+}
+
 static bool valid_magnetic_quadrature(
     const fullmag_fdm_elastodynamics_ext_desc_v1 *ext, uint64_t cells)
 {
@@ -5461,6 +5487,10 @@ int fullmag_fdm_context_bind_elastodynamics_ext_v1(
     }
 #if FULLMAG_HAS_CUDA
     auto *ctx = reinterpret_cast<Context *>(handle);
+    if (native_stochastic_stress_required(*desc, ext)) {
+        ctx->last_error = "fdm_native_kelvin_voigt_thermal_noise_unsupported: native FDM lacks stochastic material stress";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
     if (desc->layout == FULLMAG_FDM_MECH_LAYOUT_LEBEDEV_4GRID) {
         ctx->last_error =
             "fdm_gpu_lebedev4_unsupported: Lebedev4Grid mechanical layout is not supported on fdm_gpu_cuda";
@@ -5812,6 +5842,7 @@ int fullmag_fdm_cpu_hpc_backend_create_ext_v1(
             return FULLMAG_FDM_ERR_ABI;
         }
     }
+    if (native_stochastic_stress_required(*desc, ext)) return FULLMAG_FDM_ERR_UNSUPPORTED;
     std::unique_ptr<fullmag_fdm_cpu_hpc_backend> h(new (std::nothrow) fullmag_fdm_cpu_hpc_backend());
     if (!h) {
         return FULLMAG_FDM_ERR_INTERNAL;
