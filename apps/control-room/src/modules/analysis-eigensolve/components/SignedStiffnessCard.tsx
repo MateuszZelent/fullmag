@@ -49,14 +49,14 @@ export function SignedStiffnessCard({
           <h3>
             Signed Stiffness{" "}
             <span style={{ fontFamily: "var(--fm-font-symbol)", fontStyle: "italic" }}>
-              {"ΔE_{ν,I}"}
+              ΔE<sub>ν,I</sub>
             </span>
           </h3>
           <Badge
             variant={
               stiffness.status === "solver"
                 ? "accent"
-                : stiffness.status === "approximate_client"
+                : stiffness.status === "shape_diagnostics"
                   ? "warning"
                   : "secondary"
             }
@@ -123,30 +123,58 @@ export function SignedStiffnessCard({
                 onCheckedChange={(checked) =>
                   eigensolveModuleStore.patchState({ allowClientStiffnessEstimate: checked })
                 }
-                aria-label="Opt into APPROXIMATE (Client) signed stiffness estimate"
+                aria-label="Show dimensionless client shape diagnostics from loaded mode vector"
               />
-              <span>Opt into APPROXIMATE (Client) estimate from loaded mode vector</span>
+              <span>Show dimensionless shape diagnostics from loaded mode vector</span>
             </label>
           </div>
-        ) : (
+        ) : stiffness.status === "shape_diagnostics" && stiffness.shapeDiagnostics ? (
           <>
-            {stiffness.status === "approximate_client" && stiffness.message && (
+            {stiffness.message && (
               <div
                 role="status"
-                data-stiffness-status="approximate_client"
+                data-stiffness-status="shape_diagnostics"
                 style={{
                   padding: "var(--fm-space-2)",
-                  border: "1px solid var(--fm-warning)",
+                  border: "1px solid var(--fm-border-default)",
                   borderRadius: "var(--fm-radius-md)",
                   fontSize: "var(--fm-font-size-xs)",
-                  color: "var(--fm-warning-text)",
+                  color: "var(--fm-text-secondary)",
                 }}
               >
-                <strong>APPROXIMATE (Client):</strong> {stiffness.message}
+                <strong>Dimensionless Shape Diagnostics:</strong> {stiffness.message}
               </div>
             )}
-
-            {/* Diverging signed horizontal bars centered on zero (no 0–100% stacked share bars) */}
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "1fr 1fr",
+                gap: "var(--fm-space-2)",
+                fontSize: "var(--fm-font-size-xs)",
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
+              <div>
+                <span style={{ color: "var(--fm-text-muted)" }}>Out-of-plane power frac: </span>
+                <strong>{formatEigenNumber(stiffness.shapeDiagnostics.outOfPlaneFraction, 3)}</strong>
+              </div>
+              <div>
+                <span style={{ color: "var(--fm-text-muted)" }}>In-plane power frac: </span>
+                <strong>{formatEigenNumber(stiffness.shapeDiagnostics.inPlaneFraction, 3)}</strong>
+              </div>
+              <div>
+                <span style={{ color: "var(--fm-text-muted)" }}>V_eff / V: </span>
+                <strong>{formatEigenNumber(stiffness.shapeDiagnostics.veffRatio, 3)}</strong>
+              </div>
+              <div>
+                <span style={{ color: "var(--fm-text-muted)" }}>IPR: </span>
+                <strong>{formatEigenNumber(stiffness.shapeDiagnostics.ipr, 2)}</strong>
+              </div>
+            </div>
+          </>
+        ) : (
+          <>
+            {/* Diverging signed horizontal bars centered on zero (solver-verified operators only) */}
             <div
               style={{
                 display: "grid",

@@ -8,9 +8,11 @@ import {
   computeModeLocalization,
   computeModeOverlapMatrix,
   computeModeScalarField,
+  computeSymplecticInnerProduct,
   computeVerbaKorberEllipticity,
   extractModeChordCut,
   extractModeNodalLines,
+  rotateComplexVectorsByPhasor,
   sliceComplexMode2D,
   type ComplexModeVector,
 } from "./modeDiagnostics";
@@ -179,6 +181,20 @@ describe("modeDiagnostics", () => {
     expect(res.hybridizations[0]!.overlap).toBeCloseTo(Math.SQRT1_2, 6);
     expect(res.hybridizations[0]!.anticrossingGap2gGHz).toBeGreaterThan(0);
     expect(res.hybridizations[0]!.cooperativity).toBeGreaterThan(0);
+    expect(res.hybridizations[0]!.isHeuristicGap).toBe(true);
+
+    // Exact LLG Krein-space symplectic orthogonality: elliptical conjugate partners (2, i, 0) & (2, -i, 0)
+    // have non-zero Euclidean overlap (3/5 = 0.6) yet strictly ZERO symplectic overlap!
+    const mPlus = makeUniformMode(8, 2, 0, 0, 1);
+    const mMinus = makeUniformMode(8, 2, 0, 0, -1);
+    expect(computeSymplecticInnerProduct(mPlus, mMinus, [0, 0, 1]).abs).toBeCloseTo(0, 9);
+    const sympRes = computeModeOverlapMatrix([
+      { id: "m+", vector: mPlus, m0Dir: [0, 0, 1] },
+      { id: "m-", vector: mMinus, m0Dir: [0, 0, 1] },
+    ]);
+    expect(sympRes.matrix[0]![1]).toBeCloseTo(0.6, 5);
+    expect(sympRes.symplecticMatrix[0]![1]).toBeCloseTo(0.0, 9);
+    expect(sympRes.hybridizations[0]!.symplecticOverlap).toBeCloseTo(0.0, 9);
   });
 
   it("slices structured 3D FDM grids and unstructured FEM tet4 meshes into 2D slices with chord cuts and nodal lines", () => {
@@ -277,5 +293,64 @@ describe("modeDiagnostics", () => {
     const centerIdx = 5 * 11 + 5;
     expect(femSlice.occupancyMask[centerIdx]).toBe(1);
     expect(femSlice.vector.reX[centerIdx]).toBeCloseTo(1.0, 3);
+  });
+
+  it("handles lossless Im(f)=0, singular symplectic norm, incompatible overlap spaces, and shared phasor sign", () => {
+    // 1. Explicit lossless Im(f) === 0 must produce alphaEff = 0, tau = Infinity (NOT alpha * E_nu)
+    const circ = makeUniformMode(8, 1, 0, 0, 1);
+    const lossless = computeGlobalModeMetrics({
+      vector: circ,
+      frequencyGHz: 10.0,
+      alpha: 0.01,
+      imaginaryFrequencyGHz: 0,
+      m0Dir: [0, 0, 1],
+    });
+    expect(lossless.alphaEff).toBe(0);
+    expect(lossless.linewidthFwhmGHz).toBe(0);
+    expect(lossless.qualityFactor).toBe(Number.POSITIVE_INFINITY);
+    expect(lossless.lifetimeNs).toBe(Number.POSITIVE_INFINITY);
+
+    // 2. Linearly polarized mode has vanishing symplectic norm => ellipticity = Infinity (NOT 1!)
+    const linear = makeUniformMode(8, 1, 0, 0, 0);
+    const linMetrics = computeGlobalModeMetrics({
+      vector: linear,
+      frequencyGHz: 10.0,
+      alpha: 0.01,
+      m0Dir: [0, 0, 1],
+    });
+    expect(linMetrics.ellipticityFactor).toBe(Number.POSITIVE_INFINITY);
+    expect(Number.isNaN(linMetrics.alphaEff)).toBe(true);
+
+    // Vanished symplectic norm is represented as NaN (no norm), NOT 0 (orthogonal)
+    const linOverlap = computeModeOverlapMatrix([
+      { id: "linA", vector: linear, m0Dir: [0, 0, 1] },
+      { id: "circB", vector: circ, m0Dir: [0, 0, 1] },
+    ]);
+    expect(Number.isNaN(linOverlap.symplecticMatrix[0]![0])).toBe(true);
+    expect(Number.isNaN(linOverlap.symplecticMatrix[0]![1])).toBe(true);
+    expect(linOverlap.hybridizations[0]!.symplecticOverlap).toBeNull();
+
+    // 3. Mismatched lengths or mesh IDs must NOT silently truncate to common prefix
+    const shortMode = makeUniformMode(5, 1, 0, 0, 1);
+    const mismatch = computeModeOverlapMatrix([
+      { id: "n8", vector: circ, meshId: "mesh-A", m0Dir: [0, 0, 1] },
+      { id: "n5", vector: shortMode, meshId: "mesh-A", m0Dir: [0, 0, 1] },
+      { id: "meshB", vector: circ, meshId: "mesh-B", m0Dir: [0, 0, 1] },
+    ]);
+    expect(Number.isNaN(mismatch.matrix[0]![1])).toBe(true);
+    expect(Number.isNaN(mismatch.matrix[0]![2])).toBe(true);
+    expect(mismatch.hybridizations.every((h) => Boolean(h.incompatibleReason))).toBe(true);
+
+    // 4. Shared phasor sign: Re[m~ exp(s i phi)] agrees between scalar field and rotated 3D vectors for both conventions
+    const vecTest = makeUniformMode(2, 0, 1, 0, 0); // pure i along x
+    const phi = Math.PI / 2;
+    for (const conv of ["exp_minus_i_omega_t", "exp_plus_i_omega_t"] as const) {
+      const scalar = computeModeScalarField(vecTest, "phasor", phi, [0, 0, 1], {
+        component: "x",
+        phasorConvention: conv,
+      });
+      const arrows = rotateComplexVectorsByPhasor(vecTest, 2, phi, conv);
+      expect(arrows[0]).toBeCloseTo(scalar.values[0]!, 6);
+    }
   });
 });

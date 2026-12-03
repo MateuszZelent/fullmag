@@ -28,6 +28,7 @@ import {
   computeModeScalarField,
   extractModeChordCut,
   extractModeNodalLines,
+  resolvePhasorTrig,
   sliceComplexMode2D,
   type ComplexMode3DSource,
   type ComplexModeSlice2D,
@@ -312,6 +313,9 @@ export interface ModeSliceDifferenceResult {
   readonly nv: number;
   readonly maxAbsDiff: number;
   readonly rmsDiff: number;
+  readonly compatible: boolean;
+  readonly overlapCellCount: number;
+  readonly incompatibilityReason: string | null;
 }
 
 const UNICODE_MINUS = "\u2212";
@@ -560,30 +564,96 @@ export function spatialFieldFromDecodedRealVector(
   };
 }
 
+/** Hard pre-allocation memory budget for multi-layer FDM boundary surface extraction (128 MiB). */
+export const MAX_MULTILAYER_SURFACE_BYTES = 128 * 1024 * 1024;
+/** Bytes per emitted boundary quad: 4 verts * (3*4 pos + 6*8 complex) + 6*4 tri indices = 264 bytes. */
+const MULTILAYER_BYTES_PER_QUAD = 4 * (12 + 48) + 24;
+
 function buildMultilayerSavedStudySurface(
   payload: SavedStudyStageResultSpatialPayload,
-  options: { readonly label?: string } = {},
+  options: { readonly label?: string; readonly maxBytes?: number } = {},
 ): SpatialFemSurfaceFieldData {
   const { state, support, magnetization } = payload;
   if (state.geometry.kind !== "fdm_multilayer") {
     throw new Error("Expected fdm_multilayer geometry.");
   }
 
-  // Emit 8 corner vertices + 12 triangles per active cell across all layers.
-  let activeCellCount = 0;
-  for (const layer of state.geometry.layers) {
-    const [nx, ny, nz] = layer.grid_cells;
-    const cellCount = nx * ny * nz;
-    for (let i = 0; i < cellCount; i += 1) {
-      const sampleIndex = layer.value_offset + i;
-      if (support && !savedSupportNodeIsActive(support, sampleIndex)) continue;
-      activeCellCount += 1;
-    }
+  const maxBytes = Math.max(4096, options.maxBytes ?? MAX_MULTILAYER_SURFACE_BYTES);
+
+  // Pass 1: build per-layer occupancy bitmaps and count ONLY exposed exterior boundary faces
+  // (culling interior shared faces between adjacent active cells reduces memory by ~O(N^(1/3))).
+  interface LayerOccupancy {
+    readonly nx: number;
+    readonly ny: number;
+    readonly nz: number;
+    readonly dx: number;
+    readonly dy: number;
+    readonly dz: number;
+    readonly ox: number;
+    readonly oy: number;
+    readonly oz: number;
+    readonly valueOffset: number;
+    readonly active: Uint8Array;
   }
 
-  const vertexCount = activeCellCount * 8;
+  const layers: LayerOccupancy[] = [];
+  let exposedQuadCount = 0;
+
+  for (const layer of state.geometry.layers) {
+    const [nx, ny, nz] = layer.grid_cells;
+    const [dx, dy, dz] = layer.cell_size_m;
+    const [ox, oy, oz] = layer.origin_m;
+    const cellCount = nx * ny * nz;
+    const active = new Uint8Array(cellCount);
+    for (let i = 0; i < cellCount; i += 1) {
+      const sampleIndex = layer.value_offset + i;
+      if (!support || savedSupportNodeIsActive(support, sampleIndex)) {
+        active[i] = 1;
+      }
+    }
+
+    const nxy = nx * ny;
+    for (let iz = 0; iz < nz; iz += 1) {
+      for (let iy = 0; iy < ny; iy += 1) {
+        const rowBase = iz * nxy + iy * nx;
+        for (let ix = 0; ix < nx; ix += 1) {
+          const idx = rowBase + ix;
+          if (active[idx] === 0) continue;
+          if (iz === 0 || active[idx - nxy] === 0) exposedQuadCount += 1;
+          if (iz === nz - 1 || active[idx + nxy] === 0) exposedQuadCount += 1;
+          if (iy === 0 || active[idx - nx] === 0) exposedQuadCount += 1;
+          if (iy === ny - 1 || active[idx + nx] === 0) exposedQuadCount += 1;
+          if (ix === 0 || active[idx - 1] === 0) exposedQuadCount += 1;
+          if (ix === nx - 1 || active[idx + 1] === 0) exposedQuadCount += 1;
+        }
+      }
+    }
+
+    layers.push({
+      nx,
+      ny,
+      nz,
+      dx,
+      dy,
+      dz,
+      ox,
+      oy,
+      oz,
+      valueOffset: layer.value_offset,
+      active,
+    });
+  }
+
+  const estimatedBytes = exposedQuadCount * MULTILAYER_BYTES_PER_QUAD;
+  if (estimatedBytes > maxBytes) {
+    throw new Error(
+      `Multilayer 3D boundary surface requires ${(estimatedBytes / (1024 * 1024)).toFixed(1)} MiB (${exposedQuadCount} faces), exceeding the ${(maxBytes / (1024 * 1024)).toFixed(1)} MiB safety budget.`,
+    );
+  }
+
+  const vertexCount = exposedQuadCount * 4;
   const positions = new Float32Array(vertexCount * 3);
-  const triangles = new Uint32Array(activeCellCount * 36);
+  const triangles = new Uint32Array(exposedQuadCount * 6);
   const reX = new Float64Array(vertexCount);
   const imX = new Float64Array(vertexCount);
   const reY = new Float64Array(vertexCount);
@@ -591,65 +661,78 @@ function buildMultilayerSavedStudySurface(
   const reZ = new Float64Array(vertexCount);
   const imZ = new Float64Array(vertexCount);
 
-  const BOX_TRIS = [
-    0, 2, 1, 0, 3, 2, // -z
-    4, 5, 6, 4, 6, 7, // +z
-    0, 1, 5, 0, 5, 4, // -y
-    2, 3, 7, 2, 7, 6, // +y
-    0, 4, 7, 0, 7, 3, // -x
-    1, 2, 6, 1, 6, 5, // +x
-  ] as const;
+  let quadCursor = 0;
+  const emitQuad = (
+    c0: readonly [number, number, number],
+    c1: readonly [number, number, number],
+    c2: readonly [number, number, number],
+    c3: readonly [number, number, number],
+    mx: number,
+    my: number,
+    mz: number,
+  ) => {
+    const vBase = quadCursor * 4;
+    const quadCorners = [c0, c1, c2, c3] as const;
+    for (let k = 0; k < 4; k += 1) {
+      const v = vBase + k;
+      const pt = quadCorners[k]!;
+      positions[v * 3] = pt[0];
+      positions[v * 3 + 1] = pt[1];
+      positions[v * 3 + 2] = pt[2];
+      reX[v] = mx;
+      reY[v] = my;
+      reZ[v] = mz;
+    }
+    const tBase = quadCursor * 6;
+    triangles[tBase] = vBase;
+    triangles[tBase + 1] = vBase + 1;
+    triangles[tBase + 2] = vBase + 2;
+    triangles[tBase + 3] = vBase;
+    triangles[tBase + 4] = vBase + 2;
+    triangles[tBase + 5] = vBase + 3;
+    quadCursor += 1;
+  };
 
-  let cellCursor = 0;
-  for (const layer of state.geometry.layers) {
-    const [nx, ny, nz] = layer.grid_cells;
-    const [dx, dy, dz] = layer.cell_size_m;
-    const [ox, oy, oz] = layer.origin_m;
-    const cellCount = nx * ny * nz;
-    for (let i = 0; i < cellCount; i += 1) {
-      const sampleIndex = layer.value_offset + i;
-      if (support && !savedSupportNodeIsActive(support, sampleIndex)) continue;
-
-      const ix = i % nx;
-      const iy = Math.floor(i / nx) % ny;
-      const iz = Math.floor(i / (nx * ny));
-      const x0 = ox + ix * dx;
-      const x1 = x0 + dx;
-      const y0 = oy + iy * dy;
-      const y1 = y0 + dy;
+  for (const layer of layers) {
+    const { nx, ny, nz, dx, dy, dz, ox, oy, oz, valueOffset, active } = layer;
+    const nxy = nx * ny;
+    for (let iz = 0; iz < nz; iz += 1) {
       const z0 = oz + iz * dz;
       const z1 = z0 + dz;
+      for (let iy = 0; iy < ny; iy += 1) {
+        const y0 = oy + iy * dy;
+        const y1 = y0 + dy;
+        const rowBase = iz * nxy + iy * nx;
+        for (let ix = 0; ix < nx; ix += 1) {
+          const idx = rowBase + ix;
+          if (active[idx] === 0) continue;
+          const x0 = ox + ix * dx;
+          const x1 = x0 + dx;
+          const sampleIndex = valueOffset + idx;
+          const mx = magnetization[sampleIndex * 3] ?? 0;
+          const my = magnetization[sampleIndex * 3 + 1] ?? 0;
+          const mz = magnetization[sampleIndex * 3 + 2] ?? 0;
 
-      const mx = magnetization[sampleIndex * 3] ?? 0;
-      const my = magnetization[sampleIndex * 3 + 1] ?? 0;
-      const mz = magnetization[sampleIndex * 3 + 2] ?? 0;
-
-      const vBase = cellCursor * 8;
-      const corners: readonly [number, number, number][] = [
-        [x0, y0, z0],
-        [x1, y0, z0],
-        [x1, y1, z0],
-        [x0, y1, z0],
-        [x0, y0, z1],
-        [x1, y0, z1],
-        [x1, y1, z1],
-        [x0, y1, z1],
-      ];
-      for (let c = 0; c < 8; c += 1) {
-        const v = vBase + c;
-        const corner = corners[c]!;
-        positions[v * 3] = corner[0];
-        positions[v * 3 + 1] = corner[1];
-        positions[v * 3 + 2] = corner[2];
-        reX[v] = mx;
-        reY[v] = my;
-        reZ[v] = mz;
+          if (iz === 0 || active[idx - nxy] === 0) {
+            emitQuad([x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0], mx, my, mz);
+          }
+          if (iz === nz - 1 || active[idx + nxy] === 0) {
+            emitQuad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], mx, my, mz);
+          }
+          if (iy === 0 || active[idx - nx] === 0) {
+            emitQuad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], mx, my, mz);
+          }
+          if (iy === ny - 1 || active[idx + nx] === 0) {
+            emitQuad([x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1], mx, my, mz);
+          }
+          if (ix === 0 || active[idx - 1] === 0) {
+            emitQuad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], mx, my, mz);
+          }
+          if (ix === nx - 1 || active[idx + 1] === 0) {
+            emitQuad([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], mx, my, mz);
+          }
+        }
       }
-      const tBase = cellCursor * 36;
-      for (let t = 0; t < 36; t += 1) {
-        triangles[tBase + t] = vBase + BOX_TRIS[t]!;
-      }
-      cellCursor += 1;
     }
   }
 
@@ -1179,8 +1262,10 @@ export function renderSpatialMode2DToCanvas(
     options.colormap && !useDirectionColor
       ? options.colormap
       : scalarField.recommendedColormap;
-  const cosP = Math.cos(-options.phaseRad);
-  const sinP = Math.sin(-options.phaseRad);
+  const { cosP, sinP } = resolvePhasorTrig(
+    options.phaseRad,
+    options.phasorConvention ?? "exp_minus_i_omega_t",
+  );
   let drawnCells = 0;
 
   if (showColor && rasterOpacity > 0.001) {
@@ -1383,8 +1468,10 @@ export function renderSpatialMode2DToCanvas(
 }
 
 /**
- * Computes pointwise difference between two 2D complex mode slices (resampling B onto A's grid
- * when dimensions differ) for `Mode A vs B` comparison panels.
+ * Computes pointwise difference between two 2D complex mode slices matched strictly in
+ * physical world coordinates `(u, v)` over the INTERSECTION of their physical bounds and
+ * occupancy masks. Disjoint domains or mismatched slice planes report `compatible: false`
+ * with `rmsDiff = NaN` rather than silently aligning unrelated index grids.
  */
 export function computeModeSliceDifference(
   sliceA: ComplexModeSlice2D,
@@ -1392,39 +1479,104 @@ export function computeModeSliceDifference(
   repr: ModeScalarRepresentation,
   phaseRad = 0,
   m0Dir: readonly [number, number, number] = [0, 0, 1],
+  options: {
+    readonly component?: ModeComponentSelector;
+    readonly phasorConvention?: PhasorConvention;
+    readonly m0DirB?: readonly [number, number, number];
+    readonly phasorConventionB?: PhasorConvention;
+  } = {},
 ): ModeSliceDifferenceResult {
-  const fA = computeModeScalarField(sliceA.vector, repr, phaseRad, m0Dir);
-  const fB = computeModeScalarField(sliceB.vector, repr, phaseRad, m0Dir);
   const nu = sliceA.nu;
   const nv = sliceA.nv;
   const total = nu * nv;
   const values = new Float64Array(total);
   const occupancyMask = new Uint8Array(total);
 
+  if (sliceA.plane !== sliceB.plane) {
+    return {
+      values,
+      occupancyMask,
+      nu,
+      nv,
+      maxAbsDiff: Number.NaN,
+      rmsDiff: Number.NaN,
+      compatible: false,
+      overlapCellCount: 0,
+      incompatibilityReason: `Slice plane mismatch (${sliceA.plane.toUpperCase()} vs ${sliceB.plane.toUpperCase()}).`,
+    };
+  }
+
+  const uOverlapLo = Math.max(sliceA.uMin, sliceB.uMin);
+  const uOverlapHi = Math.min(sliceA.uMax, sliceB.uMax);
+  const vOverlapLo = Math.max(sliceA.vMin, sliceB.vMin);
+  const vOverlapHi = Math.min(sliceA.vMax, sliceB.vMax);
+  const epsBounds = 1e-15;
+
+  if (uOverlapHi < uOverlapLo - epsBounds || vOverlapHi < vOverlapLo - epsBounds) {
+    return {
+      values,
+      occupancyMask,
+      nu,
+      nv,
+      maxAbsDiff: Number.NaN,
+      rmsDiff: Number.NaN,
+      compatible: false,
+      overlapCellCount: 0,
+      incompatibilityReason: "Disjoint physical coordinate bounds — slices do not overlap.",
+    };
+  }
+
+  const fA = computeModeScalarField(sliceA.vector, repr, phaseRad, m0Dir, {
+    component: options.component ?? "transverse_1",
+    phasorConvention: options.phasorConvention ?? "exp_minus_i_omega_t",
+  });
+  const fB = computeModeScalarField(
+    sliceB.vector,
+    repr,
+    phaseRad,
+    options.m0DirB ?? m0Dir,
+    {
+      component: options.component ?? "transverse_1",
+      phasorConvention:
+        options.phasorConventionB ?? options.phasorConvention ?? "exp_minus_i_omega_t",
+    },
+  );
+
+  const duA = sliceA.uMax - sliceA.uMin;
+  const dvA = sliceA.vMax - sliceA.vMin;
+  const duB = sliceB.uMax - sliceB.uMin;
+  const dvB = sliceB.vMax - sliceB.vMin;
+
   let maxAbsDiff = 0;
   let sumSq = 0;
   let validCount = 0;
 
   for (let iv = 0; iv < nv; iv++) {
-    const ivB =
-      sliceB.nv === nv
-        ? iv
-        : Math.min(sliceB.nv - 1, Math.round((iv / Math.max(1, nv - 1)) * (sliceB.nv - 1)));
+    const vCoord =
+      nv > 1 ? sliceA.vMin + (iv / (nv - 1)) * dvA : 0.5 * (sliceA.vMin + sliceA.vMax);
+    if (vCoord < sliceB.vMin - epsBounds || vCoord > sliceB.vMax + epsBounds) continue;
+    const vNormB = dvB > 1e-15 ? (vCoord - sliceB.vMin) / dvB : 0.5;
+    const ivB = Math.max(0, Math.min(sliceB.nv - 1, Math.round(vNormB * Math.max(0, sliceB.nv - 1))));
+
     for (let iu = 0; iu < nu; iu++) {
-      const iuB =
-        sliceB.nu === nu
-          ? iu
-          : Math.min(sliceB.nu - 1, Math.round((iu / Math.max(1, nu - 1)) * (sliceB.nu - 1)));
+      const uCoord =
+        nu > 1 ? sliceA.uMin + (iu / (nu - 1)) * duA : 0.5 * (sliceA.uMin + sliceA.uMax);
+      if (uCoord < sliceB.uMin - epsBounds || uCoord > sliceB.uMax + epsBounds) continue;
+      const uNormB = duB > 1e-15 ? (uCoord - sliceB.uMin) / duB : 0.5;
+      const iuB = Math.max(0, Math.min(sliceB.nu - 1, Math.round(uNormB * Math.max(0, sliceB.nu - 1))));
+
       const idxA = iv * nu + iu;
       const idxB = ivB * sliceB.nu + iuB;
-      if (sliceA.occupancyMask[idxA] === 0 && sliceB.occupancyMask[idxB] === 0) continue;
+      // Strict intersection of occupied cells — never invent difference where one domain is absent
+      if (sliceA.occupancyMask[idxA] === 0 || sliceB.occupancyMask[idxB] === 0) continue;
+
       occupancyMask[idxA] = 1;
       const a = fA.values[idxA] ?? 0;
       const b = fB.values[idxB] ?? 0;
       let d = a - b;
       if (repr === "phase") {
         // Wrap cyclic phase difference into [-pi, pi]
-        d = ((d + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+        d = (((d + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
       }
       values[idxA] = d;
       const ad = Math.abs(d);
@@ -1434,13 +1586,30 @@ export function computeModeSliceDifference(
     }
   }
 
+  if (validCount === 0) {
+    return {
+      values,
+      occupancyMask,
+      nu,
+      nv,
+      maxAbsDiff: Number.NaN,
+      rmsDiff: Number.NaN,
+      compatible: false,
+      overlapCellCount: 0,
+      incompatibilityReason: "No overlapping occupied cells between Mode A and Mode B.",
+    };
+  }
+
   return {
     values,
     occupancyMask,
     nu,
     nv,
     maxAbsDiff,
-    rmsDiff: validCount > 0 ? Math.sqrt(sumSq / validCount) : 0,
+    rmsDiff: Math.sqrt(sumSq / validCount),
+    compatible: true,
+    overlapCellCount: validCount,
+    incompatibilityReason: null,
   };
 }
 
@@ -1642,8 +1811,10 @@ export function renderSpatialMode3DToCanvas(
   const renderMode = options.renderMode ?? "presentation";
   const rasterOpacity = Math.max(0, Math.min(1, options.rasterOpacity ?? 1));
   const alphaArg = rasterOpacity < 0.999 ? rasterOpacity : undefined;
-  const cosP = Math.cos(-options.phaseRad);
-  const sinP = Math.sin(-options.phaseRad);
+  const { cosP, sinP } = resolvePhasorTrig(
+    options.phaseRad,
+    options.phasorConvention ?? "exp_minus_i_omega_t",
+  );
   const triangles: ProjectedTriangle[] = [];
   let totalSourceTriangles = 0;
 
