@@ -6897,6 +6897,7 @@ export interface components {
             base_revision?: number | null;
             /** @enum {string} */
             kind: "create_material";
+            material_class?: components["schemas"]["MaterialClass"];
             material_id: string;
             name: string;
             properties: components["schemas"]["MaterialPropertiesResource"];
@@ -11179,6 +11180,12 @@ export interface components {
             origin?: null | components["schemas"]["MaskLibraryCallResource"];
             time?: null | components["schemas"]["MaskFunctionResource"];
         };
+        /** @enum {string} */
+        MaterialAnisotropyReference: "clamped" | "stress_free";
+        /** @enum {string} */
+        MaterialClass: "ferromagnet" | "magnetoelastic" | "elastic_solid";
+        /** @enum {string} */
+        MaterialElasticSymmetry: "isotropic" | "cubic" | "hexagonal" | "trigonal_3m";
         MaterialLibraryDeleteRequest: {
             /**
              * Format: int64
@@ -11196,6 +11203,7 @@ export interface components {
         MaterialLibraryEntryResource: {
             id: string;
             kind: components["schemas"]["SceneMaterialSourceKind"];
+            material_class?: components["schemas"]["MaterialClass"];
             name: string;
             properties: components["schemas"]["MaterialPropertiesResource"];
             references: components["schemas"]["MaterialReferenceResource"][];
@@ -11226,6 +11234,7 @@ export interface components {
         };
         MaterialLibraryWriteRequest: {
             id?: string | null;
+            material_class?: components["schemas"]["MaterialClass"];
             name: string;
             properties: components["schemas"]["MaterialPropertiesResource"];
             references?: components["schemas"]["MaterialReferenceResource"][];
@@ -11234,6 +11243,8 @@ export interface components {
             source_project?: string | null;
             summary?: string | null;
         };
+        /** @enum {string} */
+        MaterialMagnetoelasticKind: "isotropic" | "cubic" | "hexagonal";
         MaterialParameterFieldDataListResource: {
             fields: components["schemas"]["MaterialParameterFieldDataSummaryResource"][];
             /** Format: int64 */
@@ -11322,6 +11333,7 @@ export interface components {
             warnings?: string[] | null;
         };
         MaterialPatchRequest: {
+            material_class?: null | components["schemas"]["MaterialClass"];
             name?: string | null;
             properties?: null | components["schemas"]["MaterialPropertiesPatchRequest"];
             references?: components["schemas"]["MaterialReferenceResource"][] | null;
@@ -11331,8 +11343,28 @@ export interface components {
             Dbulk?: null | components["schemas"]["NullableF64PatchValue"];
             Dind?: null | components["schemas"]["NullableF64PatchValue"];
             Ms?: null | components["schemas"]["NullableF64PatchValue"];
-            /** Format: double */
-            alpha?: number | null;
+            alpha?: null | components["schemas"]["NullableF64PatchValue"];
+            anisotropy_reference?: null | components["schemas"]["MaterialAnisotropyReference"];
+            b1_j_m3?: null | components["schemas"]["NullableF64PatchValue"];
+            b2_j_m3?: null | components["schemas"]["NullableF64PatchValue"];
+            b3_j_m3?: null | components["schemas"]["NullableF64PatchValue"];
+            b4_j_m3?: null | components["schemas"]["NullableF64PatchValue"];
+            c11_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c12_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c13_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c14_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c33_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            c44_pa?: null | components["schemas"]["NullableF64PatchValue"];
+            density_kg_m3?: null | components["schemas"]["NullableF64PatchValue"];
+            elastic_symmetry?: null | components["schemas"]["MaterialElasticSymmetry"];
+            include_lattice_rotation?: boolean | null;
+            lambda_100?: null | components["schemas"]["NullableF64PatchValue"];
+            lambda_111?: null | components["schemas"]["NullableF64PatchValue"];
+            lambda_s?: null | components["schemas"]["NullableF64PatchValue"];
+            magnetoelastic_kind?: null | components["schemas"]["MaterialMagnetoelasticKind"];
+            mechanical_damping_eta_m_per_s?: null | components["schemas"]["NullableF64PatchValue"];
+            poissons_ratio?: null | components["schemas"]["NullableF64PatchValue"];
+            youngs_modulus_pa?: null | components["schemas"]["NullableF64PatchValue"];
         };
         MaterialPropertiesResource: {
             /** Format: double */
@@ -11344,7 +11376,45 @@ export interface components {
             /** Format: double */
             Ms?: number | null;
             /** Format: double */
-            alpha: number;
+            alpha?: number | null;
+            anisotropy_reference?: null | components["schemas"]["MaterialAnisotropyReference"];
+            /** Format: double */
+            b1_j_m3?: number | null;
+            /** Format: double */
+            b2_j_m3?: number | null;
+            /** Format: double */
+            b3_j_m3?: number | null;
+            /** Format: double */
+            b4_j_m3?: number | null;
+            /** Format: double */
+            c11_pa?: number | null;
+            /** Format: double */
+            c12_pa?: number | null;
+            /** Format: double */
+            c13_pa?: number | null;
+            /** Format: double */
+            c14_pa?: number | null;
+            /** Format: double */
+            c33_pa?: number | null;
+            /** Format: double */
+            c44_pa?: number | null;
+            /** Format: double */
+            density_kg_m3?: number | null;
+            elastic_symmetry?: null | components["schemas"]["MaterialElasticSymmetry"];
+            include_lattice_rotation?: boolean | null;
+            /** Format: double */
+            lambda_100?: number | null;
+            /** Format: double */
+            lambda_111?: number | null;
+            /** Format: double */
+            lambda_s?: number | null;
+            magnetoelastic_kind?: null | components["schemas"]["MaterialMagnetoelasticKind"];
+            /** Format: double */
+            mechanical_damping_eta_m_per_s?: number | null;
+            /** Format: double */
+            poissons_ratio?: number | null;
+            /** Format: double */
+            youngs_modulus_pa?: number | null;
         };
         MaterialReferenceResource: {
             citation?: string | null;
@@ -11353,6 +11423,7 @@ export interface components {
         };
         MaterialResource: {
             id: string;
+            material_class?: components["schemas"]["MaterialClass"];
             name: string;
             properties: components["schemas"]["MaterialPropertiesResource"];
             references?: components["schemas"]["MaterialReferenceResource"][];
@@ -15675,6 +15746,7 @@ export interface components {
         };
         SceneMaterialResource: {
             id: string;
+            material_class?: components["schemas"]["MaterialClass"];
             name: string;
             properties: {
                 [key: string]: unknown;
@@ -15687,6 +15759,7 @@ export interface components {
             /** Format: int64 */
             catalog_revision: number;
             kind: components["schemas"]["SceneMaterialSourceKind"];
+            material_class?: components["schemas"]["MaterialClass"];
             name: string;
             properties: components["schemas"]["SceneMaterialSourceProperties"];
             references?: components["schemas"]["SceneMaterialReference"][];
@@ -15704,7 +15777,45 @@ export interface components {
             /** Format: double */
             Ms?: number | null;
             /** Format: double */
-            alpha: number;
+            alpha?: number | null;
+            anisotropy_reference?: null | components["schemas"]["MaterialAnisotropyReference"];
+            /** Format: double */
+            b1_j_m3?: number | null;
+            /** Format: double */
+            b2_j_m3?: number | null;
+            /** Format: double */
+            b3_j_m3?: number | null;
+            /** Format: double */
+            b4_j_m3?: number | null;
+            /** Format: double */
+            c11_pa?: number | null;
+            /** Format: double */
+            c12_pa?: number | null;
+            /** Format: double */
+            c13_pa?: number | null;
+            /** Format: double */
+            c14_pa?: number | null;
+            /** Format: double */
+            c33_pa?: number | null;
+            /** Format: double */
+            c44_pa?: number | null;
+            /** Format: double */
+            density_kg_m3?: number | null;
+            elastic_symmetry?: null | components["schemas"]["MaterialElasticSymmetry"];
+            include_lattice_rotation?: boolean | null;
+            /** Format: double */
+            lambda_100?: number | null;
+            /** Format: double */
+            lambda_111?: number | null;
+            /** Format: double */
+            lambda_s?: number | null;
+            magnetoelastic_kind?: null | components["schemas"]["MaterialMagnetoelasticKind"];
+            /** Format: double */
+            mechanical_damping_eta_m_per_s?: number | null;
+            /** Format: double */
+            poissons_ratio?: number | null;
+            /** Format: double */
+            youngs_modulus_pa?: number | null;
         };
         SceneMaterialTransition: {
             /** Format: int32 */

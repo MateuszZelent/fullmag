@@ -376,4 +376,42 @@ describe("material database assignment", () => {
     expect(buildMaterialParametersPatch({ ...direct, alpha: "-0.01" })).toHaveProperty("error");
     expect(buildMaterialParametersPatch({ ...direct, alpha: "0" })).toMatchObject({ patch: { properties: { alpha: 0 } } });
   });
+
+  it("propagates material_class and elastic properties when assigning an elastic_solid catalog entry", async () => {
+    const gggEntry = {
+      id: "builtin:ggg",
+      revision: 1,
+      kind: "builtin" as const,
+      material_class: "elastic_solid" as const,
+      name: "GGG (Gd3Ga5O12)",
+      summary: "Elastic substrate",
+      properties: {
+        Ms: null,
+        Aex: null,
+        Dind: null,
+        Dbulk: null,
+        density_kg_m3: 7080,
+        elastic_symmetry: "cubic" as const,
+        c11_pa: 285.7e9,
+        c12_pa: 114.9e9,
+        c44_pa: 90.2e9,
+      },
+      references: [],
+      source: null,
+    };
+    const asset = materialAssetFromLibraryEntry(gggEntry);
+    expect(asset.materialClass).toBe("elastic_solid");
+    expect(asset.source?.material_class).toBe("elastic_solid");
+    const created = { committed_scene: { revision: 5 }, scene_revision: 5, transaction_kind: "create_material" };
+    const api = { model: { createMaterial: vi.fn(async () => created), patchObject: vi.fn() } };
+    await createMaterialAssetThenAssign(api, "solid:sub", asset, 4, () => true);
+    expect(api.model.createMaterial).toHaveBeenCalledWith(
+      asset.materialId,
+      gggEntry.name,
+      gggEntry.properties,
+      [],
+      { baseRevision: 4 },
+      { source: asset.source, assignToObjectId: "solid:sub", materialClass: "elastic_solid" },
+    );
+  });
 });

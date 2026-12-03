@@ -11,6 +11,7 @@ export {
   syncMaterialPhysicsAutoActivation,
 } from "./materialPhysicsAutoActivation";
 export {
+  buildCanonicalElasticityModuleIR,
   buildConstitutiveMergePatch,
   buildUniaxialInteractionPayload,
   type BuiltInReferenceMaterial,
@@ -24,4 +25,8 @@ export {
   type UnifiedObjectMaterialDraft,
   validateBornCubicStability,
 } from "./materialShared";
+export {
+  buildSessionMaterialOptions,
+  isMaterialClassCompatibleWithObjectRole,
+} from "./ObjectMaterialHeaderFacts";
 export { ObjectMaterialInspectorPanel } from "./ObjectMaterialSpec";

@@ -209,6 +209,7 @@ const mocks = vi.hoisted(() => ({
     onOpenChange: (open: boolean) => void;
     onUseMaterial?: (selection: MaterialCatalogSelection) => Promise<void>;
     modelMaterial?: SceneMaterialResource;
+    targetObjectRole?: string | null;
   },
   sceneLoad: vi.fn(),
   createMaterial: vi.fn(),
@@ -299,6 +300,7 @@ vi.mock("@/kernel/layout/MaterialLibraryDialog", () => ({
     onOpenChange: (open: boolean) => void;
     onUseMaterial?: (selection: MaterialCatalogSelection) => Promise<void>;
     modelMaterial?: SceneMaterialResource;
+    targetObjectRole?: string | null;
   }) => {
     mocks.lastDialogProps = props;
     return props.open ? <div data-slot="mock-material-library-dialog" /> : null;
@@ -306,6 +308,8 @@ vi.mock("@/kernel/layout/MaterialLibraryDialog", () => ({
 }));
 
 import {
+  buildCanonicalElasticityModuleIR,
+  buildSessionMaterialOptions,
   buildUniaxialInteractionPayload,
   classifyUniaxialAnisotropyRegime,
   computeAnisotropyFieldTesla,
@@ -791,6 +795,86 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
         base_revision: 21,
         kind: "merge_patch",
         merge_patch: {
+          materials: [
+            expect.objectContaining({
+              id: "shared-co",
+              material_class: "magnetoelastic",
+              name: "Cobalt Film",
+              properties: expect.objectContaining({
+                Ms: 1.42e6,
+                Aex: 30e-12,
+                alpha: 0.01,
+                density_kg_m3: 8920,
+                elastic_symmetry: "cubic",
+                c11_pa: 240e9,
+                c12_pa: 140e9,
+                c44_pa: 95e9,
+                magnetoelastic_kind: "cubic",
+                b1_j_m3: -15e6,
+                b2_j_m3: -6.5e6,
+                anisotropy_reference: "stress_free",
+                include_lattice_rotation: true,
+              }),
+            }),
+          ],
+          elasticity_modules: [
+            {
+              id: "disk-a_elasticity",
+              object_id: "disk-a",
+              density_kg_m3: 8920,
+              stiffness: {
+                symmetry: "cubic",
+                c11_pa: 240e9,
+                c12_pa: 140e9,
+                c44_pa: 95e9,
+              },
+              damping: { kind: "none" },
+              thermal_bath_enabled: false,
+            },
+          ],
+          magnetoelastic_modules: [
+            {
+              id: "disk-a_magnetoelastic",
+              object_id: "disk-a",
+              law: {
+                kind: "cubic",
+                name: "disk-a_mel",
+                b1: -15e6,
+                b2: -6.5e6,
+              },
+              include_lattice_rotation: true,
+              include_shape_rotation: false,
+              include_barnett_gyromagnetic: false,
+              anisotropy_reference: "stress_free",
+            },
+          ],
+          objects: expect.arrayContaining([
+            expect.objectContaining({
+              id: "disk-a",
+              physics_stack: expect.arrayContaining([
+                expect.objectContaining({
+                  kind: "elasticity",
+                  enabled: true,
+                  params: expect.objectContaining({
+                    object_id: "disk-a",
+                    density_kg_m3: 8920,
+                  }),
+                }),
+                expect.objectContaining({
+                  kind: "magnetoelastic",
+                  enabled: true,
+                  params: expect.objectContaining({
+                    object_id: "disk-a",
+                    law: expect.objectContaining({
+                      kind: "cubic",
+                      b1: -15e6,
+                      b2: -6.5e6,
+                    }),
+                  }),
+                }),
+              ]),
+            }),
+          ]),
           study: {
             solver: { gamma: String(expectedGamma) },
             visualization_hint: {
@@ -815,6 +899,14 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
         },
       },
       { sessionScopeKey: "session=s1&epoch=e1&request_scope_epoch=r1" },
+    );
+    expect(mocks.invalidate).toHaveBeenCalledWith(
+      "/v2/sessions/current/model/objects/disk-a/interactions/elasticity",
+      23,
+    );
+    expect(mocks.invalidate).toHaveBeenCalledWith(
+      "/v2/sessions/current/model/objects/disk-a/interactions/magnetoelastic",
+      23,
     );
 
     // Verify round-trip hydration from committed scene
@@ -1384,5 +1476,531 @@ describe("ObjectMaterialSpec (Wave 4 Feature-Parity & Constitutive Authoring)", 
       22,
     );
     assertNoTemplateInvalidationKeys();
+  });
+
+  it("renders pure elastic inspector for role === 'solid', hides magnetic sections, switches symmetries, and commits canonical elasticity_modules", async () => {
+    mocks.sceneData = {
+      revision: 50,
+      materials: [
+        {
+          id: "mat:ggg",
+          material_class: "elastic_solid",
+          name: "GGG Substrate",
+          properties: {
+            Ms: null,
+            Aex: null,
+            Dind: null,
+            Dbulk: null,
+            density_kg_m3: 7080,
+            elastic_symmetry: "cubic",
+            c11_pa: 285.7e9,
+            c12_pa: 114.9e9,
+            c44_pa: 90.2e9,
+          },
+        },
+      ],
+      elasticity_modules: [
+        {
+          id: "sub-1_elasticity",
+          object_id: "sub-1",
+          density_kg_m3: 7080,
+          stiffness: {
+            symmetry: "cubic",
+            c11_pa: 285.7e9,
+            c12_pa: 114.9e9,
+            c44_pa: 90.2e9,
+          },
+          damping: { kind: "none" },
+          thermal_bath_enabled: false,
+        },
+      ],
+      objects: [
+        {
+          id: "sub-1",
+          name: "GGG Wafer",
+          role: "solid",
+          material_ref: "mat:ggg",
+        },
+      ],
+    };
+
+    mounted = mountWave4TestElement(
+      <ObjectMaterialInspectorPanel selection={makeSelection("sub-1")} />,
+    );
+
+    // NonMagneticSolid hides magnetic sections and promotes Mechanical & elasticity + elastic header facts
+    expect(mounted.host.textContent).not.toContain("Intrinsic magnetization, exchange & damping");
+    expect(mounted.host.textContent).not.toContain("Uniaxial magnetocrystalline anisotropy");
+    expect(mounted.host.textContent).not.toContain("Cubic anisotropy & chiral DMI");
+    expect(mounted.host.textContent).toContain("Mechanical & elasticity");
+    expect(mounted.host.textContent).toContain("7080 kg/m³");
+    expect(mounted.host.textContent).toContain("6352 m/s");
+    expect(mounted.host.textContent).toContain("Stable (SPD)");
+    expect(mocks.lastDialogProps?.targetObjectRole).toBe("solid");
+
+    // Switch symmetry from cubic to trigonal_3m -> reveals C13, C33, C14 and commits canonical trigonal3m StiffnessTensorIR
+    const symRow = findElement(
+      mounted.host,
+      (el) => el.getAttribute("data-row") === "elasticSymmetry",
+      "elasticSymmetry row",
+    );
+    const trigonalItem = findElement(
+      symRow,
+      (el) => el.getAttribute("data-select-item-value") === "trigonal_3m",
+      "trigonal_3m select item",
+    );
+    act(() => {
+      trigonalItem.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    expect(
+      findElements(mounted.host, (el) => el.getAttribute("data-row") === "c14"),
+    ).toHaveLength(1);
+
+    // Apply via Quick Picker Elastic Solids preset (Fused Silica, isotropic)
+    const assignBtn = findElement(
+      mounted.host,
+      (el) => el.tagName === "BUTTON" && Boolean(el.textContent?.includes("Assign from Library")),
+      "Assign from Library button",
+    );
+    act(() => {
+      assignBtn.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    const sio2Btn = findElement(
+      mounted.host,
+      (el) => el.getAttribute("data-preset-id") === "preset-sio2",
+      "Fused Silica preset button",
+    );
+    act(() => {
+      sio2Btn.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+
+    // Isotropic symmetry now reveals Young's modulus E and Poisson's ratio ν
+    expect(
+      findElements(mounted.host, (el) => el.getAttribute("data-row") === "youngsModulusPa"),
+    ).toHaveLength(1);
+    expect(
+      findElements(mounted.host, (el) => el.getAttribute("data-row") === "poissonsRatio"),
+    ).toHaveLength(1);
+
+    const applyBtn = findElement(
+      mounted.host,
+      (el) => el.tagName === "BUTTON" && Boolean(el.textContent?.includes("Apply")),
+    );
+    await act(async () => {
+      applyBtn?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+
+    expect(mocks.commitTransaction).toHaveBeenCalledTimes(1);
+    const [tx] = mocks.commitTransaction.mock.calls[0] as [
+      { merge_patch: Record<string, unknown> },
+    ];
+    expect(tx.merge_patch.elasticity_modules).toEqual([
+      expect.objectContaining({
+        object_id: "sub-1",
+        density_kg_m3: 2200,
+        stiffness: expect.objectContaining({
+          symmetry: "isotropic",
+          lambda_pa: expect.any(Number),
+          mu_pa: expect.any(Number),
+        }),
+      }),
+    ]);
+    expect(tx.merge_patch.materials).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          material_class: "elastic_solid",
+          name: "Fused Silica (SiO2)",
+          properties: expect.objectContaining({
+            density_kg_m3: 2200,
+            elastic_symmetry: "isotropic",
+            youngs_modulus_pa: 73e9,
+            poissons_ratio: 0.17,
+          }),
+        }),
+      ]),
+    );
+    expect(mocks.invalidate).toHaveBeenCalledWith(
+      "/v2/sessions/current/model/objects/sub-1/interactions/elasticity",
+      23,
+    );
+    assertNoTemplateInvalidationKeys();
+  });
+
+  it("strips stale stiffness/damping keys on symmetry switch, keeps ferromagnet clean on standalone elasticity, and preserves IR rotation/PML/damping", async () => {
+    // 1. Unit check for BLOCKER #2: buildCanonicalElasticityModuleIR preserves crystal_rotation_so3,
+    //    absorbing_boundary, and kelvin_voigt / rayleigh / combined damping from existingModule.
+    const rotation = [
+      [0, -1, 0],
+      [1, 0, 0],
+      [0, 0, 1],
+    ];
+    const pml = { kind: "ade_cfs_pml", faces: ["x_max"], width_m: 1e-6, target_reflection: 1e-4, f0_hz: 1e9 };
+    const voigt = new Array<number>(21).fill(1e-3);
+    const baseDraft = {
+      density: 7080,
+      elasticSymmetry: "cubic" as const,
+      youngsModulusPa: 73e9,
+      poissonsRatio: 0.17,
+      c11: 285.7e9,
+      c12: 114.9e9,
+      c44: 90.2e9,
+      c13: 75e9,
+      c33: 245e9,
+      c14: 9e9,
+      mechanicalDampingEta: 0,
+    };
+
+    const preservedKv = buildCanonicalElasticityModuleIR("sub-1", baseDraft, {
+      id: "sub-1_el_custom",
+      crystal_rotation_so3: rotation,
+      absorbing_boundary: pml,
+      thermal_bath_enabled: true,
+      damping: { kind: "kelvin_voigt", viscosity_voigt_pa_s: voigt },
+    });
+    expect(preservedKv).toMatchObject({
+      id: "sub-1_el_custom",
+      crystal_rotation_so3: rotation,
+      absorbing_boundary: pml,
+      thermal_bath_enabled: true,
+      damping: { kind: "kelvin_voigt", viscosity_voigt_pa_s: voigt },
+    });
+
+    const upgradedCombined = buildCanonicalElasticityModuleIR(
+      "sub-1",
+      { ...baseDraft, mechanicalDampingEta: 500 },
+      { damping: { kind: "kelvin_voigt", viscosity_voigt_pa_s: voigt } },
+    );
+    expect(upgradedCombined.damping).toEqual({
+      kind: "combined",
+      eta_m_per_s: 500,
+      viscosity_voigt_pa_s: voigt,
+    });
+
+    const preservedRayleigh = buildCanonicalElasticityModuleIR("sub-1", baseDraft, {
+      damping: { kind: "rayleigh", alpha_r_per_s: 1e4, beta_r_s: 1e-12 },
+    });
+    expect(preservedRayleigh.damping).toEqual({
+      kind: "rayleigh",
+      alpha_r_per_s: 1e4,
+      beta_r_s: 1e-12,
+    });
+
+    // 2. Unit check for BLOCKER #1(c): standalone elasticityEnabled on a ferromagnet magnet
+    //    must NOT write mechanical fields onto SceneMaterialAsset.properties.
+    const ferromagnetOnlyProps = resolveMaterialPropertiesFromDraft({
+      isElasticSolidBody: false,
+      isMagneticBody: true,
+      materialClass: "ferromagnet",
+      msSet: true,
+      ms: 8e5,
+      aexSet: true,
+      aex: 13e-12,
+      alpha: 0.008,
+      dindSet: false,
+      dind: 0,
+      dbulkSet: false,
+      dbulk: 0,
+      elasticityEnabled: true,
+      magnetoelasticEnabled: false,
+      density: 8700,
+      elasticSymmetry: "cubic",
+      c11: 210e9,
+      c12: 130e9,
+      c44: 80e9,
+    });
+    expect(ferromagnetOnlyProps).toEqual({
+      Ms: 8e5,
+      Aex: 13e-12,
+      alpha: 0.008,
+      Dind: null,
+      Dbulk: null,
+    });
+
+    // 3. DOM check for BLOCKER #1(a) & IMPORTANT #5 & #6:
+    //    Switching an existing trigonal_3m elastic_solid (with mechanical_damping_eta_m_per_s)
+    //    to isotropic with eta = 0 strips all stale c11..c14 and damping keys from merge_patch.materials,
+    //    shows s⁻¹ damping unit, and filters magnetic presets out of Quick Picker on solid objects.
+    mocks.sceneData = {
+      revision: 30,
+      materials: [
+        {
+          id: "mat:linbo3",
+          material_class: "elastic_solid",
+          name: "YZ-LiNbO3",
+          properties: {
+            Ms: null,
+            Aex: null,
+            Dind: null,
+            Dbulk: null,
+            density_kg_m3: 4647,
+            elastic_symmetry: "trigonal_3m",
+            c11_pa: 203e9,
+            c12_pa: 53e9,
+            c13_pa: 75e9,
+            c14_pa: 9e9,
+            c33_pa: 245e9,
+            c44_pa: 60e9,
+            mechanical_damping_eta_m_per_s: 250,
+          },
+          references: [],
+        },
+      ],
+      objects: [
+        {
+          id: "sub-2",
+          name: "LiNbO3 Substrate",
+          role: "solid",
+          material_ref: "mat:linbo3",
+          physics_stack: [],
+        },
+      ],
+      elasticity_modules: [
+        {
+          id: "sub-2_el",
+          object_id: "sub-2",
+          density_kg_m3: 4647,
+          stiffness: {
+            symmetry: "trigonal3m",
+            c11_pa: 203e9,
+            c12_pa: 53e9,
+            c13_pa: 75e9,
+            c14_pa: 9e9,
+            c33_pa: 245e9,
+            c44_pa: 60e9,
+          },
+          damping: { kind: "mass_proportional", eta_m_per_s: 250 },
+          crystal_rotation_so3: rotation,
+          absorbing_boundary: pml,
+          thermal_bath_enabled: false,
+        },
+      ],
+    };
+    mocks.materialResourceData = {
+      id: "mat:linbo3",
+      material_class: "elastic_solid",
+      name: "YZ-LiNbO3",
+      properties: mocks.sceneData.materials[0]!.properties,
+      references: [],
+      scene_revision: 30,
+    };
+    mocks.commitTransaction.mockResolvedValue({
+      committed_scene: { ...mocks.sceneData, revision: 31 },
+      scene_revision: 31,
+    });
+
+    mounted = mountWave4TestElement(
+      <ObjectMaterialInspectorPanel selection={makeSelection("sub-2")} />,
+    );
+
+    // IMPORTANT #5: mechanical damping uses s⁻¹ (never N·s/m⁴)
+    expect(mounted.host.textContent).toContain("s\u207b\u00b9");
+    expect(mounted.host.textContent).not.toContain("N\u00b7s/m\u2074");
+
+    // IMPORTANT #6b: Quick Picker on solid hides magnetic presets (no preset-cobalt / preset-permalloy)
+    const assignBtn = findElement(
+      mounted.host,
+      (el) => el.tagName === "BUTTON" && Boolean(el.textContent?.includes("Assign from Library")),
+      "Assign from Library button",
+    );
+    act(() => {
+      assignBtn.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    expect(
+      findElements(mounted.host, (el) => el.getAttribute("data-preset-id") === "preset-cobalt"),
+    ).toHaveLength(0);
+    expect(
+      findElements(mounted.host, (el) => el.getAttribute("data-preset-id") === "preset-ggg"),
+    ).toHaveLength(1);
+    const closeBtn = findElement(
+      mounted.host,
+      (el) => el.getAttribute("aria-label") === "Close reference material picker",
+      "Close picker button",
+    );
+    act(() => {
+      closeBtn.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+
+    // Switch symmetry from trigonal_3m -> isotropic and clear mechanicalDampingEta -> 0
+    const symRow = findElement(
+      mounted.host,
+      (el) => el.getAttribute("data-row") === "elasticSymmetry",
+      "elasticSymmetry row",
+    );
+    const isoItem = findElement(
+      symRow,
+      (el) => el.getAttribute("data-select-item-value") === "isotropic",
+      "isotropic select item",
+    );
+    act(() => {
+      isoItem.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    const etaRow = findElement(
+      mounted.host,
+      (el) => el.getAttribute("data-row") === "mechanicalDampingEta",
+      "mechanicalDampingEta row",
+    );
+    const etaInput = findElement(etaRow, (el) => el.tagName === "INPUT", "eta input");
+    act(() => {
+      editTextOrNumberInput(etaInput, "0");
+    });
+
+    const applyBtn = findElement(
+      mounted.host,
+      (el) => el.tagName === "BUTTON" && Boolean(el.textContent?.includes("Apply")),
+    );
+    await act(async () => {
+      applyBtn?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+
+    expect(mocks.commitTransaction).toHaveBeenCalledTimes(1);
+    const [tx] = mocks.commitTransaction.mock.calls[0] as [
+      { merge_patch: { materials: Array<{ properties: Record<string, unknown> }>; elasticity_modules: Array<Record<string, unknown>> } },
+    ];
+    const updatedMatProps = tx.merge_patch.materials[0]!.properties;
+    expect(updatedMatProps).toEqual({
+      Ms: null,
+      Aex: null,
+      Dind: null,
+      Dbulk: null,
+      density_kg_m3: 4647,
+      elastic_symmetry: "isotropic",
+      youngs_modulus_pa: 73e9,
+      poissons_ratio: 0.17,
+    });
+    expect("c11_pa" in updatedMatProps).toBe(false);
+    expect("c14_pa" in updatedMatProps).toBe(false);
+    expect("mechanical_damping_eta_m_per_s" in updatedMatProps).toBe(false);
+    // Preserved crystal_rotation_so3 & absorbing_boundary in committed elasticity_modules
+    expect(tx.merge_patch.elasticity_modules[0]).toMatchObject({
+      id: "sub-2_el",
+      crystal_rotation_so3: rotation,
+      absorbing_boundary: pml,
+      damping: { kind: "none" },
+    });
+  });
+
+  it("enforces isotropic magnetoelastic symmetry validation and hides Elastic Solids in Quick Picker on magnets", async () => {
+    mounted = mountWave4TestElement(
+      <ObjectMaterialInspectorPanel selection={makeSelection("mag-1")} />,
+    );
+
+    // Quick Picker on a magnet must NOT expose Elastic Solids presets
+    const assignBtn = findElement(
+      mounted.host,
+      (el) => el.tagName === "BUTTON" && Boolean(el.textContent?.includes("Assign from Library")),
+      "Assign from Library button",
+    );
+    act(() => {
+      assignBtn.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    expect(
+      findElements(mounted.host, (el) => el.getAttribute("data-preset-id") === "preset-ggg"),
+    ).toHaveLength(0);
+    expect(
+      findElements(mounted.host, (el) => el.getAttribute("data-preset-id") === "preset-cobalt"),
+    ).toHaveLength(1);
+    const closeBtn = findElement(
+      mounted.host,
+      (el) => el.getAttribute("aria-label") === "Close reference material picker",
+      "Close picker button",
+    );
+    act(() => {
+      closeBtn.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+
+    // Enable magnetoelastic coupling (defaults to cubic elasticSymmetry) and select isotropic coupling law
+    const melSwitchRow = findElement(
+      mounted.host,
+      (el) => el.getAttribute("data-row") === "magnetoelasticEnabled",
+      "magnetoelasticEnabled row",
+    );
+    const melSwitch = findElement(
+      melSwitchRow,
+      (el) => el.getAttribute("role") === "switch",
+      "magnetoelastic switch",
+    );
+    act(() => {
+      melSwitch.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    const melKindRow = findElement(
+      mounted.host,
+      (el) => el.getAttribute("data-row") === "magnetoelasticKind",
+      "magnetoelasticKind row",
+    );
+    const isoCouplingItem = findElement(
+      melKindRow,
+      (el) => el.getAttribute("data-select-item-value") === "isotropic",
+      "isotropic coupling item",
+    );
+    act(() => {
+      isoCouplingItem.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+
+    // Cross-field validation blocks invalid isotropic coupling on cubic elastic symmetry
+    expect(mounted.host.textContent).toContain(
+      "Isotropic magnetoelastic coupling requires isotropic elastic symmetry.",
+    );
+  });
+
+  it("filters session material dropdown options by target object role while preserving activeMaterialId", () => {
+    const mixedMaterials = [
+      {
+        id: "mat:py",
+        name: "Permalloy",
+        properties: { Ms: 8e5, Aex: 13e-12, alpha: 0.008, Dind: null, Dbulk: null },
+      },
+      {
+        id: "mat:yig",
+        material_class: "magnetoelastic" as const,
+        name: "YIG",
+        properties: {
+          Ms: 1.4e5,
+          Aex: 3.7e-12,
+          alpha: 1e-4,
+          Dind: null,
+          Dbulk: null,
+          density_kg_m3: 5170,
+          elastic_symmetry: "cubic" as const,
+          c11_pa: 269e9,
+          c12_pa: 107.7e9,
+          c44_pa: 76.4e9,
+          magnetoelastic_kind: "cubic" as const,
+          b1_j_m3: 0.348e6,
+          b2_j_m3: 0.696e6,
+        },
+      },
+      {
+        id: "mat:ggg",
+        material_class: "elastic_solid" as const,
+        name: "GGG",
+        properties: {
+          Ms: null,
+          Aex: null,
+          Dind: null,
+          Dbulk: null,
+          density_kg_m3: 7080,
+          elastic_symmetry: "cubic" as const,
+          c11_pa: 285.7e9,
+          c12_pa: 114.9e9,
+          c44_pa: 90.2e9,
+        },
+      },
+    ];
+
+    expect(
+      buildSessionMaterialOptions(mixedMaterials, { targetRole: "solid" }).map((o) => o.id),
+    ).toEqual(["mat:ggg"]);
+    expect(
+      buildSessionMaterialOptions(mixedMaterials, { targetRole: "magnet" }).map((o) => o.id),
+    ).toEqual(["mat:py", "mat:yig"]);
+    expect(
+      buildSessionMaterialOptions(mixedMaterials, { targetRole: "conductor" }).map((o) => o.id),
+    ).toEqual(["mat:py"]);
+    expect(
+      buildSessionMaterialOptions(mixedMaterials, {
+        targetRole: "solid",
+        activeMaterialId: "mat:py",
+      }).map((o) => o.id),
+    ).toEqual(["mat:py", "mat:ggg"]);
   });
 }, 25_000);

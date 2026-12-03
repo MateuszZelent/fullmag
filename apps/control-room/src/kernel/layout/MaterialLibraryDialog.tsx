@@ -4,8 +4,12 @@ import { Archive, BookOpen, Database, Plus, RefreshCw, Save, Search, Trash2, X }
 import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react";
 
 import type {
+  MaterialAnisotropyReference,
+  MaterialClass,
+  MaterialElasticSymmetry,
   MaterialLibraryEntryResource,
   MaterialLibraryWriteRequest,
+  MaterialMagnetoelasticKind,
   MaterialPropertiesResource,
   MaterialReferenceResource,
   PublishedMaterialVersion,
@@ -23,17 +27,28 @@ import {
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
 import {
+  ANISOTROPY_REFERENCE_LABELS,
+  ELASTIC_SYMMETRY_LABELS,
+  MAGNETOELASTIC_KIND_LABELS,
+  MATERIAL_CLASS_LABELS,
   MATERIAL_PROPERTY_FIELDS,
   copyMaterialSource,
   formatMaterialSourceChange,
+  hasElasticProperties,
+  hasMagnetoelasticProperties,
   materialCatalogSelectionSnapshot,
-  materialPropertiesFromDraft,
-  materialPropertiesToDraft,
+  materialClassPropertiesFromDraft,
+  materialClassPropertiesToDraft,
   materialSourceChanges,
+  publicationRequirement,
+  resolveMaterialClass,
+  validateElasticBornStability,
   type MaterialCatalogSelection,
-  type MaterialPropertiesDraft,
+  type MaterialClassFilter,
+  type MaterialClassPropertyDraft,
   type MaterialSourceSnapshot,
 } from "@/shared/domain/material/materialLibrary";
+import { isElasticSolidRole, isMagneticRole } from "@/shared/domain/physics/objectMagneticModel";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { Checkbox } from "@/shared/ui/Checkbox";
@@ -43,8 +58,9 @@ import { Input } from "@/shared/ui/Input";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Textarea } from "@/shared/ui/Textarea";
 import {
-  MATERIAL_CATALOG_FILTERS, MATERIAL_KIND_LABELS as KIND_LABELS, MATERIAL_VERSION_KEY_PATTERN,
-  builtinMaterialFamily, materialCatalogView, publishedMaterialKey, type MaterialCatalogFilter,
+  MATERIAL_CATALOG_FILTERS, MATERIAL_CLASS_FILTERS, MATERIAL_KIND_LABELS as KIND_LABELS,
+  MATERIAL_VERSION_KEY_PATTERN, builtinMaterialFamily, materialCatalogView, publishedMaterialKey,
+  type MaterialCatalogFilter,
 } from "./materialLibraryCatalog";
 
 export interface MaterialLibraryDialogProps {
@@ -52,6 +68,7 @@ export interface MaterialLibraryDialogProps {
   onOpenChange: (open: boolean) => void;
   onUseMaterial?: (selection: MaterialCatalogSelection) => Promise<void>;
   modelMaterial?: SceneMaterialResource;
+  targetObjectRole?: string | null;
 }
 
 interface ReferenceDraft { key: string; label: string; url: string; citation: string }
@@ -61,9 +78,10 @@ interface EditorDraft {
   mode: "create" | "edit";
   id: string | null;
   baseRevision: number | null;
+  materialClass: MaterialClass;
   name: string;
   summary: string;
-  properties: MaterialPropertiesDraft;
+  properties: MaterialClassPropertyDraft;
   references: ReferenceDraft[];
   source: MaterialSourceSnapshot | null;
   sourceProject: string | null;
@@ -101,20 +119,25 @@ function referenceDraft(reference: MaterialReferenceResource = {}): ReferenceDra
 }
 function signature(draft: Omit<EditorDraft, "baseline"> | EditorDraft): string {
   return JSON.stringify({
+    materialClass: draft.materialClass,
     name: draft.name, summary: draft.summary, properties: draft.properties, source: draft.source,
     sourceProject: draft.sourceProject,
     references: draft.references.map(({ label, url, citation }) => ({ label, url, citation })),
   });
 }
 function makeDraft(input: {
+  materialClass?: MaterialClass;
   name: string; summary?: string | null; properties: MaterialPropertiesResource;
   references?: readonly MaterialReferenceResource[] | null; source?: MaterialSourceSnapshot | null;
   entry?: MaterialLibraryEntryResource; sourceProject?: string | null;
 }): EditorDraft {
+  const materialClass = input.materialClass ?? resolveMaterialClass(input.entry ?? input.source);
   const draft: EditorDraft = {
     key: globalThis.crypto.randomUUID(), version: 0, mode: input.entry ? "edit" : "create",
     id: input.entry?.id ?? null, baseRevision: input.entry?.revision ?? null,
-    name: input.name, summary: input.summary ?? "", properties: materialPropertiesToDraft(input.properties),
+    materialClass,
+    name: input.name, summary: input.summary ?? "",
+    properties: materialClassPropertiesToDraft(materialClass, input.properties),
     references: (input.references ?? []).map(referenceDraft), source: input.source ?? null,
     sourceProject: input.sourceProject ?? input.entry?.source_project ?? null, baseline: "", conflicted: false,
   };
@@ -122,17 +145,52 @@ function makeDraft(input: {
   return draft;
 }
 function sceneProperties(material: SceneMaterialResource): MaterialPropertiesResource {
-  const properties = material.properties ?? {};
-  const optional = (key: string) => {
+  const properties = (material.properties ?? {}) as Record<string, unknown>;
+  const optionalNumber = (key: string): number | null => {
     const value = properties[key];
-    return typeof value === "number" ? value : null;
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
   };
-  return { Ms: optional("Ms"), Aex: optional("Aex"), alpha: optional("alpha") ?? Number.NaN, Dind: optional("Dind"), Dbulk: optional("Dbulk") };
+  const optionalString = <T extends string>(key: string, allowed: readonly T[]): T | null => {
+    const value = properties[key];
+    return typeof value === "string" && (allowed as readonly string[]).includes(value)
+      ? (value as T)
+      : null;
+  };
+  const materialClass = resolveMaterialClass(material);
+  const rawSymmetry = properties.elastic_symmetry === "trigonal3m"
+    ? "trigonal_3m"
+    : optionalString("elastic_symmetry", ["isotropic", "cubic", "hexagonal", "trigonal_3m"] as const);
+  const base: MaterialPropertiesResource = {
+    Ms: optionalNumber("Ms"),
+    Aex: optionalNumber("Aex"),
+    Dind: optionalNumber("Dind"),
+    Dbulk: optionalNumber("Dbulk"),
+    ...(materialClass !== "elastic_solid" ? { alpha: optionalNumber("alpha") ?? Number.NaN } : {}),
+  };
+  const density = optionalNumber("density_kg_m3");
+  if (density !== null) base.density_kg_m3 = density;
+  if (rawSymmetry !== null) base.elastic_symmetry = rawSymmetry;
+  for (const key of [
+    "youngs_modulus_pa", "poissons_ratio", "c11_pa", "c12_pa", "c44_pa",
+    "c13_pa", "c33_pa", "c14_pa", "mechanical_damping_eta_m_per_s",
+    "b1_j_m3", "b2_j_m3", "b3_j_m3", "b4_j_m3", "lambda_s", "lambda_100", "lambda_111",
+  ] as const) {
+    const num = optionalNumber(key);
+    if (num !== null) base[key] = num;
+  }
+  const melKind = optionalString("magnetoelastic_kind", ["isotropic", "cubic", "hexagonal"] as const);
+  if (melKind !== null) base.magnetoelastic_kind = melKind;
+  const anisoRef = optionalString("anisotropy_reference", ["clamped", "stress_free"] as const);
+  if (anisoRef !== null) base.anisotropy_reference = anisoRef;
+  if (typeof properties.include_lattice_rotation === "boolean") {
+    base.include_lattice_rotation = properties.include_lattice_rotation;
+  }
+  return base;
 }
 function requestFromDraft(draft: EditorDraft): { request: MaterialLibraryWriteRequest } | { error: string; field: string } {
   const name = draft.name.trim();
   if (!name) return { error: "Material name is required.", field: "name" };
-  const parsed = materialPropertiesFromDraft(draft.properties);
+  const parsed = materialClassPropertiesFromDraft(draft.materialClass, draft.properties);
   if ("error" in parsed) return parsed;
   const references: MaterialReferenceResource[] = [];
   for (const [index, reference] of draft.references.entries()) {
@@ -144,20 +202,71 @@ function requestFromDraft(draft: EditorDraft): { request: MaterialLibraryWriteRe
   }
   return {
     request: {
+      material_class: draft.materialClass,
       name, summary: draft.summary.trim() || null, properties: parsed.properties, references,
       source: draft.source ? copyMaterialSource(draft.source) : null,
       ...(draft.sourceProject ? { source_project: draft.sourceProject } : {}),
     },
   };
 }
-function publicationRequirement(properties: MaterialPropertiesResource): { field: "Ms" | "Aex"; message: string } | null {
-  if (properties.Ms == null || properties.Ms <= 0) {
-    return { field: "Ms", message: "Ms must be greater than 0 A/m to publish a version." };
+
+function useInModelCompatibilityReason(
+  materialClass: MaterialClass,
+  targetObjectRole?: string | null,
+): string | null {
+  if (!targetObjectRole) return null;
+  if (isElasticSolidRole(targetObjectRole)) {
+    return materialClass !== "elastic_solid"
+      ? "Requires an elastic_solid material for NonMagneticSolid objects"
+      : null;
   }
-  if (properties.Aex == null || properties.Aex <= 0) {
-    return { field: "Aex", message: "Aex must be greater than 0 J/m to publish a version." };
+  if (isMagneticRole(targetObjectRole)) {
+    return materialClass === "elastic_solid"
+      ? "Elastic solid materials apply to NonMagneticSolid objects"
+      : null;
+  }
+  if (materialClass === "elastic_solid") {
+    return "Elastic solid materials apply to NonMagneticSolid objects";
+  }
+  if (materialClass === "magnetoelastic") {
+    return "Magnetoelastic materials require a magnetic object";
   }
   return null;
+}
+
+function liveDraftBornError(draft: EditorDraft): string | null {
+  if (draft.materialClass === "ferromagnet") return null;
+  const parseNum = (text: string): number | null => {
+    const trimmed = text.trim();
+    if (!trimmed) return null;
+    const value = Number(trimmed);
+    return Number.isFinite(value) ? value : null;
+  };
+  const p = draft.properties;
+  const sym = p.elastic_symmetry;
+  if (sym === "isotropic") {
+    const E = parseNum(p.youngs_modulus_pa);
+    const nu = parseNum(p.poissons_ratio);
+    if (E === null && nu === null) return null;
+    return validateElasticBornStability(sym, { youngs_modulus_pa: E, poissons_ratio: nu });
+  }
+  const c11 = parseNum(p.c11_pa);
+  const c12 = parseNum(p.c12_pa);
+  const c44 = parseNum(p.c44_pa);
+  const c13 = parseNum(p.c13_pa);
+  const c33 = parseNum(p.c33_pa);
+  const c14 = parseNum(p.c14_pa);
+  if (c11 === null && c12 === null && c44 === null && c13 === null && c33 === null && c14 === null) {
+    return null;
+  }
+  return validateElasticBornStability(sym, {
+    c11_pa: c11,
+    c12_pa: c12,
+    c44_pa: c44,
+    c13_pa: c13,
+    c33_pa: c33,
+    c14_pa: c14,
+  });
 }
 
 function safeReferenceUrl(value: string): string | null {
@@ -189,6 +298,7 @@ export function MaterialLibraryDialog(props: MaterialLibraryDialogProps) {
 
 interface CatalogPosition {
   readonly filter: MaterialCatalogFilter;
+  readonly classFilter: MaterialClassFilter;
   readonly query: string;
   readonly showArchived: boolean;
   readonly selectedId: string | null;
@@ -197,6 +307,7 @@ interface CatalogPosition {
 
 type CatalogPositionAction =
   | { type: "filter"; filter: MaterialCatalogFilter }
+  | { type: "classFilter"; classFilter: MaterialClassFilter }
   | { type: "query"; query: string }
   | { type: "toggleArchived" }
   | { type: "select"; selectedId: string | null }
@@ -209,6 +320,7 @@ function updateCatalogPosition(
 ): CatalogPosition {
   switch (action.type) {
     case "filter": return { ...position, filter: action.filter };
+    case "classFilter": return { ...position, classFilter: action.classFilter };
     case "query": return { ...position, query: action.query };
     case "toggleArchived": {
       const showArchived = !position.showArchived;
@@ -216,13 +328,13 @@ function updateCatalogPosition(
       return { ...position, filter, showArchived };
     }
     case "select": return { ...position, selectedId: action.selectedId };
-    case "selectSaved": return { ...position, selectedId: action.selectedId, query: "", filter: "all" };
+    case "selectSaved": return { ...position, selectedId: action.selectedId, query: "", filter: "all", classFilter: "all" };
     case "showDetail": return { ...position, detailVisible: action.visible };
   }
 }
 
 function MaterialLibraryContent({
-  open, onOpenChange, onUseMaterial, modelMaterial, captureReturnFocus, restoreReturnFocus, sessionScopeKey,
+  open, onOpenChange, onUseMaterial, modelMaterial, targetObjectRole, captureReturnFocus, restoreReturnFocus, sessionScopeKey,
 }: MaterialLibraryDialogProps & {
   captureReturnFocus: () => void;
   restoreReturnFocus: () => void;
@@ -237,10 +349,11 @@ function MaterialLibraryContent({
   const searchRef = useRef<HTMLInputElement>(null);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const [{ detailVisible, filter, query, selectedId, showArchived }, moveCatalog] =
+  const [{ detailVisible, filter, classFilter, query, selectedId, showArchived }, moveCatalog] =
     useReducer(updateCatalogPosition, {
       detailVisible: false,
       filter: "all",
+      classFilter: "all",
       query: "",
       selectedId: null,
       showArchived: false,
@@ -259,7 +372,7 @@ function MaterialLibraryContent({
   const pendingRef = useRef(new Set<string>());
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const entries = library.data?.entries ?? [];
-  const catalog = materialCatalogView(entries, library.data?.versions ?? [], filter, query, showArchived);
+  const catalog = materialCatalogView(entries, library.data?.versions ?? [], filter, query, showArchived, classFilter);
   const filtered = catalog.groups.flatMap((group) => group.rows);
   const first = filtered[0];
   const selected = selectedId ? entries.find((entry) => entry.id === selectedId) : first && "entry" in first ? first.entry : undefined;
@@ -366,23 +479,27 @@ function MaterialLibraryContent({
   }
   function newCustom() {
     requestNavigation({ kind: "draft", draft: makeDraft({
+      materialClass: "ferromagnet",
       name: "", properties: { Ms: null, Aex: null, alpha: 0.01, Dind: null, Dbulk: null },
     }) });
   }
   function newVariant(selection: MaterialCatalogSelection) {
     const { name, source } = materialCatalogSelectionSnapshot(selection);
     const summary = "id" in selection ? selection.summary : null;
+    const materialClass = resolveMaterialClass("id" in selection ? selection : source);
     requestNavigation({ kind: "draft", draft: makeDraft({
+      materialClass,
       name: `${name} variant`, summary, properties: source.properties, references: source.references, source,
     }) });
   }
   function edit(entry: MaterialLibraryEntryResource) {
-    requestNavigation({ kind: "draft", draft: makeDraft({ ...entry, source: entry.source ?? null, entry }) });
+    requestNavigation({ kind: "draft", draft: makeDraft({ ...entry, materialClass: resolveMaterialClass(entry), source: entry.source ?? null, entry }) });
   }
   function copyModel() {
     if (!modelMaterial) return;
     const project = kernel.projectDocument?.getSnapshot();
     requestNavigation({ kind: "draft", draft: makeDraft({
+      materialClass: resolveMaterialClass(modelMaterial),
       name: modelMaterial.name, properties: sceneProperties(modelMaterial),
       references: modelMaterial.references, source: modelMaterial.source ?? null,
       sourceProject: project?.state === "ready" ? project.resource.name : null,
@@ -404,7 +521,10 @@ function MaterialLibraryContent({
       return;
     }
     if (continueToPublish) {
-      const requirement = publicationRequirement(parsed.request.properties);
+      const requirement = publicationRequirement({
+        material_class: snapshot.materialClass,
+        properties: parsed.request.properties,
+      });
       if (requirement) {
         setFeedback({ kind: "error", ...requirement });
         document.getElementById(fieldId(requirement.field))?.focus();
@@ -469,6 +589,7 @@ function MaterialLibraryContent({
     const operationKey = `use:${id}`;
     const isCurrent = captureView(id);
     const { name, source } = materialCatalogSelectionSnapshot(selection);
+    const materialClass = resolveMaterialClass("id" in selection ? selection : source);
     if (!startPending(operationKey)) return;
     setFeedback(null);
     try {
@@ -490,7 +611,11 @@ function MaterialLibraryContent({
           sessionScopeKey, isCurrentSessionScope,
         }, `Use material ${name}`, async ({ baseRevision }) => api.model.createMaterial(
           materialId, name, source.properties, source.references ?? [],
-          authoringWriteOptions(baseRevision ?? scene.data?.revision, sessionScopeKey), { source },
+          authoringWriteOptions(baseRevision ?? scene.data?.revision, sessionScopeKey),
+          {
+            source,
+            ...(materialClass !== "ferromagnet" ? { materialClass } : {}),
+          },
         ));
         if (isCurrentSessionScope()) {
           invalidateAuthoringMutationDependents(resources, "material", response.scene_revision);
@@ -565,7 +690,7 @@ function MaterialLibraryContent({
     : selectedVersion ? selectedVersion.original : selected?.source;
   const publishedSource = selectedVersion?.source;
   const preview = versionEditor?.kind === "publish" ? versionEditor.entry : publishedSource ?? selected;
-  const draftParsed = draft ? materialPropertiesFromDraft(draft.properties) : null;
+  const draftParsed = draft ? materialClassPropertiesFromDraft(draft.materialClass, draft.properties) : null;
   const shownProperties = draftParsed
     ? ("properties" in draftParsed ? draftParsed.properties : null)
     : preview?.properties;
@@ -574,7 +699,12 @@ function MaterialLibraryContent({
     : preview?.references;
   const differences = source && shownProperties ? materialSourceChanges(shownProperties, shownReferences, source) : [];
   const catalogChanged = Boolean(draft?.mode === "edit" && entries.find((entry) => entry.id === draft.id)?.revision !== draft.baseRevision);
-  const publishBlock = selected ? publicationRequirement(selected.properties) : null;
+  const selectedClass = selected ? resolveMaterialClass(selected) : "ferromagnet";
+  const selectedVersionClass = selectedVersion ? resolveMaterialClass(selectedVersion.source) : "ferromagnet";
+  const publishBlock = selected ? publicationRequirement(selected) : null;
+  const selectedUseBlock = selected ? useInModelCompatibilityReason(selectedClass, targetObjectRole) : null;
+  const selectedVersionUseBlock = selectedVersion ? useInModelCompatibilityReason(selectedVersionClass, targetObjectRole) : null;
+  const draftBornError = draft ? liveDraftBornError(draft) : null;
 
   return <>
     <Dialog open={open} onOpenChange={(next) => { if (!next) requestNavigation({ kind: "close" }); else onOpenChange(true); }}>
@@ -605,6 +735,7 @@ function MaterialLibraryContent({
                 <Input id={fieldId("search")} ref={searchRef} type="search" placeholder="Search materials, families, or keys…" value={query} onChange={(event) => { if (!draftRef.current && !versionEditor) viewEpoch.current += 1; moveCatalog({ type: "query", query: event.target.value }); }} />
               </div>
               <SegmentedControl aria-label="Material origin" columns={3} options={MATERIAL_CATALOG_FILTERS} value={filter} onValueChange={(value) => { if (!draftRef.current && !versionEditor) viewEpoch.current += 1; moveCatalog({ type: "filter", filter: value }); }} />
+              <SegmentedControl aria-label="Material class" columns={2} options={MATERIAL_CLASS_FILTERS} value={classFilter} onValueChange={(value) => { if (!draftRef.current && !versionEditor) viewEpoch.current += 1; moveCatalog({ type: "classFilter", classFilter: value }); }} />
               <div className="fm-material-library__catalog-actions">
                 <Button size="sm" type="button" variant="primary" onClick={newCustom}><Plus data-icon="inline-start" aria-hidden="true" size={13} />New material</Button>
                 <Button size="sm" type="button" variant="ghost" onClick={() => library.refetch()}><RefreshCw data-icon="inline-start" aria-hidden="true" size={12} />Refresh</Button>
@@ -624,14 +755,18 @@ function MaterialLibraryContent({
                   {rows.map((row) => {
                     const published = "published" in row ? row.published : null;
                     const entry = "entry" in row ? row.entry : null;
+                    const rowClass = resolveMaterialClass(published ? published.source : entry);
                     const active = view === row.id && !draft && !versionEditor;
                     return <Button key={row.id} type="button" variant="ghost" className="fm-material-library__item"
-                      data-material-id={row.id} data-active={active ? "true" : undefined}
+                      data-material-id={row.id} data-material-class={rowClass} data-active={active ? "true" : undefined}
                       data-version={published ? "true" : undefined} aria-pressed={active}
                       onClick={() => requestNavigation({ kind: "select", id: row.id })}>
                       <span className="fm-material-library__item-title">
                         <strong>{published?.display_name ?? entry?.name}</strong>
-                        <Badge variant={published ? (published.archived ? "default" : "accent") : "secondary"}>{published ? (published.archived ? "Archived" : "Published") : entry && KIND_LABELS[entry.kind]}</Badge>
+                        <span className="fm-material-library__item-badges">
+                          <MaterialClassBadge materialClass={rowClass} />
+                          <Badge variant={published ? (published.archived ? "default" : "accent") : "secondary"}>{published ? (published.archived ? "Archived" : "Published") : entry && KIND_LABELS[entry.kind]}</Badge>
+                        </span>
                       </span>
                       <span className={published ? "fm-material-library__item-subtitle fm-material-library__item-subtitle--mono" : "fm-material-library__item-subtitle"}>{published ? publishedMaterialKey(published) : entry?.summary || `Revision ${entry?.revision}`}</span>
                     </Button>;
@@ -639,7 +774,7 @@ function MaterialLibraryContent({
                 </div>
               ))}
               {!library.data && library.status === "loading" ? <p className="fm-material-library__empty" role="status">Loading material database…</p> : null}
-              {library.data && !filtered.length ? <EmptyState size="compact" heading="No matching materials" description="Change the search or origin filter, or add a material." /> : null}
+              {library.data && !filtered.length ? <EmptyState size="compact" heading="No matching materials" description="Change the search, class, or origin filter, or add a material." /> : null}
             </div>
           </section>
           <section className="fm-material-library__detail" aria-label={draft || versionEditor ? "Material editor" : "Material details"}>
@@ -698,25 +833,262 @@ function MaterialLibraryContent({
                     </>}
                   </div>
                   {versionEditor.kind === "publish" ? <>
-                    <MaterialProperties properties={versionEditor.entry.properties} />
+                    <MaterialProperties
+                      materialClass={resolveMaterialClass(versionEditor.entry)}
+                      properties={versionEditor.entry.properties}
+                    />
                     <MaterialReferences references={versionEditor.entry.references ?? []} />
                   </> : null}
                 </form>
               ) : draft ? <form id={fieldId("editor-form")} className="fm-material-library__form" onSubmit={(event) => { event.preventDefault(); void saveDraft(); }} aria-busy={saving}>
                 <div className="fm-material-library__detail-header">
-                  <div className="fm-material-library__section-heading"><h3>{draft.mode === "edit" ? "Edit database entry" : "New database entry"}</h3><Badge variant="accent">{draft.source ? "Modified" : "Custom"}</Badge></div>
+                  <div className="fm-material-library__section-heading">
+                    <h3>{draft.mode === "edit" ? "Edit database entry" : "New database entry"}</h3>
+                    <span className="fm-material-library__item-badges">
+                      <MaterialClassBadge materialClass={draft.materialClass} />
+                      <Badge variant="accent">{draft.source ? "Modified" : "Custom"}</Badge>
+                    </span>
+                  </div>
                   <p className="fm-material-library__note">{dirty ? "Unsaved changes" : "Editing a database entry"}. Saving here does not change any model.</p>
                 </div>
                 <div className="fm-material-library__card">
                   <div className="fm-material-library__grid">
                     <div className="fm-material-library__field fm-material-library__wide"><label htmlFor={fieldId("name")}>Material name</label><Input id={fieldId("name")} value={draft.name} aria-invalid={feedback?.field === "name" || undefined} aria-describedby={feedback?.field === "name" ? fieldId("feedback") : undefined} onChange={(event) => updateDraft({ name: event.target.value })} /></div>
+                    <div className="fm-material-library__field fm-material-library__wide">
+                      <label htmlFor={fieldId("material-class")}>Material class</label>
+                      <select
+                        id={fieldId("material-class")}
+                        className="fm-material-library__select"
+                        value={draft.materialClass}
+                        onChange={(event) => {
+                          const nextClass = event.target.value as MaterialClass;
+                          updateDraft({ materialClass: nextClass });
+                        }}
+                      >
+                        <option value="ferromagnet">Ferromagnet</option>
+                        <option value="magnetoelastic">Magnetoelastic</option>
+                        <option value="elastic_solid">Elastic Solid</option>
+                      </select>
+                    </div>
                     <div className="fm-material-library__field fm-material-library__wide"><label htmlFor={fieldId("summary")}>Summary</label><Textarea id={fieldId("summary")} value={draft.summary} onChange={(event) => updateDraft({ summary: event.target.value })} /></div>
-                    {MATERIAL_PROPERTY_FIELDS.map(({ key, label, unit }) => <div className="fm-material-library__field" key={key} data-invalid={feedback?.field === key || undefined}>
+                    {draft.materialClass !== "elastic_solid" ? MATERIAL_PROPERTY_FIELDS.map(({ key, label, unit }) => <div className="fm-material-library__field" key={key} data-invalid={feedback?.field === key || undefined}>
                       <label htmlFor={fieldId(key)}>{label} ({unit})</label><Input id={fieldId(key)} inputMode="decimal" value={draft.properties[key]} aria-invalid={feedback?.field === key || undefined} aria-describedby={feedback?.field === key ? fieldId("feedback") : undefined} onChange={(event) => updateDraft({ properties: { ...draft.properties, [key]: event.target.value } })} />
-                    </div>)}
+                    </div>) : null}
                   </div>
-                  <p className="fm-material-library__note">Blank Ms, Aex, or DMI remains unset. Alpha is required; signed DMI is allowed.</p>
+                  {draft.materialClass !== "elastic_solid" ? (
+                    <p className="fm-material-library__note">
+                      {draft.materialClass === "magnetoelastic"
+                        ? "Magnetoelastic entries require Ms > 0, Aex >= 0, alpha >= 0, Born-stable stiffness, and coupling constants."
+                        : "Blank Ms, Aex, or DMI remains unset. Alpha is required; signed DMI is allowed."}
+                    </p>
+                  ) : null}
                 </div>
+                {draft.materialClass !== "ferromagnet" ? (
+                  <fieldset className="fm-material-library__card fm-material-library__fieldset" aria-label="Mechanical and elasticity parameters">
+                    <div className="fm-material-library__card-head">
+                      <h4>Mechanical &amp; elasticity parameters</h4>
+                      <span className="fm-material-library__note">SI units (Pa, kg/m³)</span>
+                    </div>
+                    <div className="fm-material-library__grid">
+                      <div className="fm-material-library__field" data-invalid={feedback?.field === "density_kg_m3" || undefined}>
+                        <label htmlFor={fieldId("density_kg_m3")}>Density ρ (kg/m³)</label>
+                        <Input id={fieldId("density_kg_m3")} inputMode="decimal" value={draft.properties.density_kg_m3}
+                          aria-invalid={feedback?.field === "density_kg_m3" || undefined}
+                          onChange={(event) => updateDraft({ properties: { ...draft.properties, density_kg_m3: event.target.value } })} />
+                      </div>
+                      <div className="fm-material-library__field" data-invalid={feedback?.field === "elastic_symmetry" || undefined}>
+                        <label htmlFor={fieldId("elastic_symmetry")}>Elastic symmetry</label>
+                        <select
+                          id={fieldId("elastic_symmetry")}
+                          className="fm-material-library__select"
+                          value={draft.properties.elastic_symmetry}
+                          onChange={(event) =>
+                            updateDraft({
+                              properties: {
+                                ...draft.properties,
+                                elastic_symmetry: event.target.value as MaterialElasticSymmetry,
+                              },
+                            })
+                          }
+                        >
+                          <option value="isotropic">Isotropic</option>
+                          <option value="cubic">Cubic</option>
+                          <option value="hexagonal">Hexagonal</option>
+                          <option value="trigonal_3m">Trigonal 3m</option>
+                        </select>
+                      </div>
+                      {draft.properties.elastic_symmetry === "isotropic" ? <>
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "youngs_modulus_pa" || undefined}>
+                          <label htmlFor={fieldId("youngs_modulus_pa")}>Young&apos;s modulus E (Pa)</label>
+                          <Input id={fieldId("youngs_modulus_pa")} inputMode="decimal" value={draft.properties.youngs_modulus_pa}
+                            aria-invalid={feedback?.field === "youngs_modulus_pa" || undefined}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, youngs_modulus_pa: event.target.value } })} />
+                        </div>
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "poissons_ratio" || undefined}>
+                          <label htmlFor={fieldId("poissons_ratio")}>Poisson&apos;s ratio ν (1)</label>
+                          <Input id={fieldId("poissons_ratio")} inputMode="decimal" value={draft.properties.poissons_ratio}
+                            aria-invalid={feedback?.field === "poissons_ratio" || undefined}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, poissons_ratio: event.target.value } })} />
+                        </div>
+                      </> : <>
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "c11_pa" || undefined}>
+                          <label htmlFor={fieldId("c11_pa")}>C11 (Pa)</label>
+                          <Input id={fieldId("c11_pa")} inputMode="decimal" value={draft.properties.c11_pa}
+                            aria-invalid={feedback?.field === "c11_pa" || undefined}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, c11_pa: event.target.value } })} />
+                        </div>
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "c12_pa" || undefined}>
+                          <label htmlFor={fieldId("c12_pa")}>C12 (Pa)</label>
+                          <Input id={fieldId("c12_pa")} inputMode="decimal" value={draft.properties.c12_pa}
+                            aria-invalid={feedback?.field === "c12_pa" || undefined}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, c12_pa: event.target.value } })} />
+                        </div>
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "c44_pa" || undefined}>
+                          <label htmlFor={fieldId("c44_pa")}>C44 (Pa)</label>
+                          <Input id={fieldId("c44_pa")} inputMode="decimal" value={draft.properties.c44_pa}
+                            aria-invalid={feedback?.field === "c44_pa" || undefined}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, c44_pa: event.target.value } })} />
+                        </div>
+                        {(draft.properties.elastic_symmetry === "hexagonal" || draft.properties.elastic_symmetry === "trigonal_3m") ? <>
+                          <div className="fm-material-library__field" data-invalid={feedback?.field === "c13_pa" || undefined}>
+                            <label htmlFor={fieldId("c13_pa")}>C13 (Pa)</label>
+                            <Input id={fieldId("c13_pa")} inputMode="decimal" value={draft.properties.c13_pa}
+                              aria-invalid={feedback?.field === "c13_pa" || undefined}
+                              onChange={(event) => updateDraft({ properties: { ...draft.properties, c13_pa: event.target.value } })} />
+                          </div>
+                          <div className="fm-material-library__field" data-invalid={feedback?.field === "c33_pa" || undefined}>
+                            <label htmlFor={fieldId("c33_pa")}>C33 (Pa)</label>
+                            <Input id={fieldId("c33_pa")} inputMode="decimal" value={draft.properties.c33_pa}
+                              aria-invalid={feedback?.field === "c33_pa" || undefined}
+                              onChange={(event) => updateDraft({ properties: { ...draft.properties, c33_pa: event.target.value } })} />
+                          </div>
+                        </> : null}
+                        {draft.properties.elastic_symmetry === "trigonal_3m" ? (
+                          <div className="fm-material-library__field" data-invalid={feedback?.field === "c14_pa" || undefined}>
+                            <label htmlFor={fieldId("c14_pa")}>C14 (Pa)</label>
+                            <Input id={fieldId("c14_pa")} inputMode="decimal" value={draft.properties.c14_pa}
+                              aria-invalid={feedback?.field === "c14_pa" || undefined}
+                              onChange={(event) => updateDraft({ properties: { ...draft.properties, c14_pa: event.target.value } })} />
+                          </div>
+                        ) : null}
+                      </>}
+                      <div className="fm-material-library__field" data-invalid={feedback?.field === "mechanical_damping_eta_m_per_s" || undefined}>
+                        <label htmlFor={fieldId("mechanical_damping_eta_m_per_s")}>Mechanical damping η (s⁻¹)</label>
+                        <Input id={fieldId("mechanical_damping_eta_m_per_s")} inputMode="decimal" value={draft.properties.mechanical_damping_eta_m_per_s}
+                          aria-invalid={feedback?.field === "mechanical_damping_eta_m_per_s" || undefined}
+                          onChange={(event) => updateDraft({ properties: { ...draft.properties, mechanical_damping_eta_m_per_s: event.target.value } })} />
+                      </div>
+                    </div>
+                    {draftBornError ? (
+                      <p className="fm-material-library__callout" data-born-status="invalid" role="status">
+                        {draftBornError}
+                      </p>
+                    ) : null}
+                  </fieldset>
+                ) : null}
+                {draft.materialClass === "magnetoelastic" ? (
+                  <fieldset className="fm-material-library__card fm-material-library__fieldset" aria-label="Magnetoelastic coupling parameters">
+                    <div className="fm-material-library__card-head">
+                      <h4>Magnetoelastic coupling parameters</h4>
+                      <span className="fm-material-library__note">SI units (J/m³)</span>
+                    </div>
+                    <div className="fm-material-library__grid">
+                      <div className="fm-material-library__field">
+                        <label htmlFor={fieldId("magnetoelastic_kind")}>Coupling law</label>
+                        <select
+                          id={fieldId("magnetoelastic_kind")}
+                          className="fm-material-library__select"
+                          value={draft.properties.magnetoelastic_kind}
+                          onChange={(event) =>
+                            updateDraft({
+                              properties: {
+                                ...draft.properties,
+                                magnetoelastic_kind: event.target.value as MaterialMagnetoelasticKind,
+                              },
+                            })
+                          }
+                        >
+                          <option value="isotropic">Isotropic</option>
+                          <option value="cubic">Cubic</option>
+                          <option value="hexagonal">Hexagonal</option>
+                        </select>
+                      </div>
+                      <div className="fm-material-library__field">
+                        <label htmlFor={fieldId("anisotropy_reference")}>Anisotropy reference</label>
+                        <select
+                          id={fieldId("anisotropy_reference")}
+                          className="fm-material-library__select"
+                          value={draft.properties.anisotropy_reference}
+                          onChange={(event) =>
+                            updateDraft({
+                              properties: {
+                                ...draft.properties,
+                                anisotropy_reference: event.target.value as MaterialAnisotropyReference,
+                              },
+                            })
+                          }
+                        >
+                          <option value="stress_free">Stress-free</option>
+                          <option value="clamped">Clamped</option>
+                        </select>
+                      </div>
+                      {draft.properties.magnetoelastic_kind === "isotropic" ? (
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "lambda_s" || undefined}>
+                          <label htmlFor={fieldId("lambda_s")}>Saturation magnetostriction λ_s (1)</label>
+                          <Input id={fieldId("lambda_s")} inputMode="decimal" value={draft.properties.lambda_s}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, lambda_s: event.target.value } })} />
+                        </div>
+                      ) : draft.properties.magnetoelastic_kind === "cubic" ? <>
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "b1_j_m3" || undefined}>
+                          <label htmlFor={fieldId("b1_j_m3")}>B1 (J/m³)</label>
+                          <Input id={fieldId("b1_j_m3")} inputMode="decimal" value={draft.properties.b1_j_m3}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, b1_j_m3: event.target.value } })} />
+                        </div>
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "b2_j_m3" || undefined}>
+                          <label htmlFor={fieldId("b2_j_m3")}>B2 (J/m³)</label>
+                          <Input id={fieldId("b2_j_m3")} inputMode="decimal" value={draft.properties.b2_j_m3}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, b2_j_m3: event.target.value } })} />
+                        </div>
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "lambda_100" || undefined}>
+                          <label htmlFor={fieldId("lambda_100")}>λ_100 (1, alt. to B1)</label>
+                          <Input id={fieldId("lambda_100")} inputMode="decimal" value={draft.properties.lambda_100}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, lambda_100: event.target.value } })} />
+                        </div>
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "lambda_111" || undefined}>
+                          <label htmlFor={fieldId("lambda_111")}>λ_111 (1, alt. to B2)</label>
+                          <Input id={fieldId("lambda_111")} inputMode="decimal" value={draft.properties.lambda_111}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, lambda_111: event.target.value } })} />
+                        </div>
+                      </> : <>
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "b1_j_m3" || undefined}>
+                          <label htmlFor={fieldId("b1_j_m3")}>B1 (J/m³)</label>
+                          <Input id={fieldId("b1_j_m3")} inputMode="decimal" value={draft.properties.b1_j_m3}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, b1_j_m3: event.target.value } })} />
+                        </div>
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "b2_j_m3" || undefined}>
+                          <label htmlFor={fieldId("b2_j_m3")}>B2 (J/m³)</label>
+                          <Input id={fieldId("b2_j_m3")} inputMode="decimal" value={draft.properties.b2_j_m3}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, b2_j_m3: event.target.value } })} />
+                        </div>
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "b3_j_m3" || undefined}>
+                          <label htmlFor={fieldId("b3_j_m3")}>B3 (J/m³)</label>
+                          <Input id={fieldId("b3_j_m3")} inputMode="decimal" value={draft.properties.b3_j_m3}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, b3_j_m3: event.target.value } })} />
+                        </div>
+                        <div className="fm-material-library__field" data-invalid={feedback?.field === "b4_j_m3" || undefined}>
+                          <label htmlFor={fieldId("b4_j_m3")}>B4 (J/m³)</label>
+                          <Input id={fieldId("b4_j_m3")} inputMode="decimal" value={draft.properties.b4_j_m3}
+                            onChange={(event) => updateDraft({ properties: { ...draft.properties, b4_j_m3: event.target.value } })} />
+                        </div>
+                      </>}
+                    </div>
+                    <label className="fm-material-library__check">
+                      <Checkbox checked={draft.properties.include_lattice_rotation}
+                        onChange={(event) => updateDraft({ properties: { ...draft.properties, include_lattice_rotation: event.target.checked } })} />
+                      Include lattice rotation (ω_rot)
+                    </label>
+                  </fieldset>
+                ) : null}
                 <fieldset className="fm-material-library__references"><legend>Literature references</legend>
                   {draft.references.map((reference, index) => <fieldset className="fm-material-library__reference" key={reference.key}><legend>Reference {index + 1}</legend>
                     <div className="fm-material-library__grid">{(["label", "url", "citation"] as const).map((key) => <div className="fm-material-library__field fm-material-library__wide" key={key}>
@@ -732,7 +1104,10 @@ function MaterialLibraryContent({
                 <div className="fm-material-library__detail-header">
                   <div className="fm-material-library__section-heading">
                     <h3 id={fieldId("detail-heading")} tabIndex={-1}>{selectedVersion.display_name}</h3>
-                    <Badge variant={selectedVersion.archived ? "default" : "accent"}>{selectedVersion.archived ? "Archived" : "Published"}</Badge>
+                    <span className="fm-material-library__item-badges">
+                      <MaterialClassBadge materialClass={selectedVersionClass} />
+                      <Badge variant={selectedVersion.archived ? "default" : "accent"}>{selectedVersion.archived ? "Archived" : "Published"}</Badge>
+                    </span>
                   </div>
                   <div className="fm-material-library__meta-row">
                     <span className="fm-material-library__note">Python key <code className="fm-material-library__code">{`fm.materials.${publishedMaterialKey(selectedVersion)}`}</code></span>
@@ -741,17 +1116,29 @@ function MaterialLibraryContent({
                     {publishedSource?.version?.copied_from_family ? <span className="fm-material-library__note">Copied from family <code className="fm-material-library__code">{publishedSource.version.copied_from_family}</code></span> : null}
                   </div>
                 </div>
-                <MaterialProperties properties={selectedVersion.source.properties} />
+                <MaterialProperties materialClass={selectedVersionClass} properties={selectedVersion.source.properties} />
+                {selectedVersionUseBlock ? <p className="fm-material-library__callout">{selectedVersionUseBlock}</p> : null}
                 <MaterialReferences references={selectedVersion.source.references ?? []} />
                 {!selectedVersion.original ? <p className="fm-material-library__note">No original is available for this family.</p> : null}
               </> : selected ? <>
                 <div className="fm-material-library__detail-header">
-                  <div className="fm-material-library__section-heading"><h3 id={fieldId("detail-heading")} tabIndex={-1}>{selected.name}</h3><Badge variant="secondary">{KIND_LABELS[selected.kind]}</Badge></div>
+                  <div className="fm-material-library__section-heading">
+                    <h3 id={fieldId("detail-heading")} tabIndex={-1}>{selected.name}</h3>
+                    <span className="fm-material-library__item-badges">
+                      <MaterialClassBadge materialClass={selectedClass} />
+                      <Badge variant="secondary">{KIND_LABELS[selected.kind]}</Badge>
+                    </span>
+                  </div>
                   <p className="fm-material-library__note">Revision {selected.revision}{selected.kind === "builtin" ? " · Read-only original" : " · Shared database entry"}</p>
                   {selected.summary ? <p className="fm-material-library__summary">{selected.summary}</p> : null}
                 </div>
-                <MaterialProperties properties={selected.properties} />
-                {selected.properties.Ms == null || selected.properties.Aex == null ? <p className="fm-material-library__callout">Incomplete parameters: {[selected.properties.Ms == null ? "Ms" : null, selected.properties.Aex == null ? "Aex" : null].filter(Boolean).join(", ")}. Model readiness is checked before Compute.</p> : null}
+                <MaterialProperties materialClass={selectedClass} properties={selected.properties} />
+                {selectedClass !== "elastic_solid" && (selected.properties.Ms == null || selected.properties.Aex == null) ? (
+                  <p className="fm-material-library__callout">Incomplete parameters: {[selected.properties.Ms == null ? "Ms" : null, selected.properties.Aex == null ? "Aex" : null].filter(Boolean).join(", ")}. Model readiness is checked before Compute.</p>
+                ) : selectedClass === "elastic_solid" && publishBlock ? (
+                  <p className="fm-material-library__callout">{publishBlock.message}</p>
+                ) : null}
+                {selectedUseBlock ? <p className="fm-material-library__callout">{selectedUseBlock}</p> : null}
                 <MaterialReferences references={selected.references ?? []} />
                 {selected.kind === "builtin" ? <p className="fm-material-library__note">Seed parameters are starting values. Check them for your sample and experimental conditions.</p> : null}
               </> : <EmptyState size="compact" icon={<BookOpen aria-hidden="true" />} heading="Choose a material" description="Browse reference parameters or create your own database entry." />}
@@ -761,7 +1148,7 @@ function MaterialLibraryContent({
                   <span className="fm-material-library__note">{KIND_LABELS[source.kind]} · revision {source.catalog_revision}</span>
                 </div>
                 {!shownProperties ? <p className="fm-material-library__note">Enter valid SI values to compare this draft with its source.</p> : differences.length ? <ul className="fm-material-library__differences">{differences.map((change) => <li key={change.key}>{formatMaterialSourceChange(change)}</li>)}</ul> : <p className="fm-material-library__note">No parameter or reference changes from this source.</p>}
-                <details><summary>Saved source parameters and references</summary><MaterialProperties properties={source.properties} /><MaterialReferences references={source.references ?? []} /></details>
+                <details><summary>Saved source parameters and references</summary><MaterialProperties materialClass={resolveMaterialClass(source)} properties={source.properties} /><MaterialReferences references={source.references ?? []} /></details>
               </section> : null}
               {feedback ? <p id={fieldId("feedback")} className="fm-material-library__feedback" data-kind={feedback.kind} role={feedback.kind === "error" ? "alert" : "status"} aria-live={feedback.kind === "error" ? "assertive" : "polite"}>{feedback.message}</p> : null}
               {!draft && feedback?.conflict ? <Button type="button" size="sm" onClick={reloadEntry}>Reload catalog entry</Button> : null}
@@ -794,8 +1181,8 @@ function MaterialLibraryContent({
                     {!selectedVersion.archived ? <>
                       <Button type="button" onClick={() => newVariant(selectedVersion)}>Create variant</Button>
                       <Button type="button" variant="primary"
-                        disabled={pending.has(`use:${selectedVersion.source.catalog_id}`) || (!onUseMaterial && !sessionScopeKey)}
-                        disabledReason={!onUseMaterial && !sessionScopeKey ? "Open a model first." : undefined}
+                        disabled={pending.has(`use:${selectedVersion.source.catalog_id}`) || (!onUseMaterial && !sessionScopeKey) || selectedVersionUseBlock !== null}
+                        disabledReason={selectedVersionUseBlock ?? (!onUseMaterial && !sessionScopeKey ? "Open a model first." : undefined)}
                         onClick={() => void importIntoModel(selectedVersion)}>
                         {pending.has(`use:${selectedVersion.source.catalog_id}`) ? "Using material…" : "Use in model"}
                       </Button>
@@ -826,8 +1213,8 @@ function MaterialLibraryContent({
                       ) : null}
                       <Button type="button" onClick={() => newVariant(selected)}>Create variant</Button>
                       <Button type="button" variant="primary"
-                        disabled={pending.has(`use:${selected.id}`) || (!onUseMaterial && !sessionScopeKey)}
-                        disabledReason={!onUseMaterial && !sessionScopeKey ? "Open a model first." : undefined}
+                        disabled={pending.has(`use:${selected.id}`) || (!onUseMaterial && !sessionScopeKey) || selectedUseBlock !== null}
+                        disabledReason={selectedUseBlock ?? (!onUseMaterial && !sessionScopeKey ? "Open a model first." : undefined)}
                         onClick={() => void importIntoModel(selected)}>
                         {pending.has(`use:${selected.id}`) ? "Using material…" : "Use in model"}
                       </Button>
@@ -849,15 +1236,192 @@ function MaterialLibraryContent({
   </>;
 }
 
-function MaterialProperties({ properties }: { properties: Readonly<MaterialPropertiesResource> }) {
+function MaterialClassBadge({ materialClass }: { materialClass: MaterialClass }) {
+  const variant =
+    materialClass === "magnetoelastic"
+      ? "accent"
+      : materialClass === "elastic_solid"
+        ? "default"
+        : "secondary";
   return (
-    <section className="fm-material-library__card" aria-label="Material parameters">
-      <div className="fm-material-library__card-head">
-        <h4>Micromagnetic parameters</h4>
-        <span className="fm-material-library__note">SI units</span>
-      </div>
-      <dl className="fm-material-library__properties">{MATERIAL_PROPERTY_FIELDS.map(({ key, label, unit }) => <div key={key}><dt>{label} <span>({unit})</span></dt><dd>{properties[key] == null ? <span className="fm-material-library__missing">Not set</span> : String(properties[key])}</dd></div>)}</dl>
-    </section>
+    <Badge
+      className="fm-material-library__class-badge"
+      data-material-class={materialClass}
+      variant={variant}
+    >
+      {MATERIAL_CLASS_LABELS[materialClass]}
+    </Badge>
+  );
+}
+
+function formatGpa(pa: number | null | undefined): string | null {
+  if (typeof pa !== "number" || !Number.isFinite(pa)) return null;
+  return `${Number((pa / 1e9).toPrecision(4))}`;
+}
+
+function formatMjPerM3(jm3: number | null | undefined): string | null {
+  if (typeof jm3 !== "number" || !Number.isFinite(jm3)) return null;
+  return `${Number((jm3 / 1e6).toPrecision(4))}`;
+}
+
+function MaterialProperties({
+  materialClass = "ferromagnet",
+  properties,
+}: {
+  materialClass?: MaterialClass;
+  properties: Readonly<MaterialPropertiesResource>;
+}) {
+  const showMagnetic = materialClass !== "elastic_solid";
+  const showMechanical = materialClass !== "ferromagnet" || hasElasticProperties(properties);
+  // Strictly gated on magnetoelastic class (or explicit magnetoelastic constants) so
+  // pure ferromagnet views never display J/m³ magnetoelastic units.
+  const showMagnetoelastic = materialClass === "magnetoelastic" || hasMagnetoelasticProperties(properties);
+  const symmetry = properties.elastic_symmetry;
+  const melKind = properties.magnetoelastic_kind;
+
+  return (
+    <>
+      {showMagnetic ? (
+        <section className="fm-material-library__card" aria-label="Material parameters">
+          <div className="fm-material-library__card-head">
+            <h4>Micromagnetic parameters</h4>
+            <span className="fm-material-library__note">SI units</span>
+          </div>
+          <dl className="fm-material-library__properties">{MATERIAL_PROPERTY_FIELDS.map(({ key, label, unit }) => <div key={key}><dt>{label} <span>({unit})</span></dt><dd>{properties[key] == null ? <span className="fm-material-library__missing">Not set</span> : String(properties[key])}</dd></div>)}</dl>
+        </section>
+      ) : null}
+      {showMechanical ? (
+        <section className="fm-material-library__card" aria-label="Mechanical and elasticity parameters">
+          <div className="fm-material-library__card-head">
+            <h4>Mechanical &amp; elasticity</h4>
+            <span className="fm-material-library__note">SI / GPa</span>
+          </div>
+          <dl className="fm-material-library__properties">
+            <div>
+              <dt>Density ρ <span>(kg/m³)</span></dt>
+              <dd>{properties.density_kg_m3 == null ? <span className="fm-material-library__missing">Not set</span> : String(properties.density_kg_m3)}</dd>
+            </div>
+            <div>
+              <dt>Symmetry</dt>
+              <dd>{symmetry ? (ELASTIC_SYMMETRY_LABELS[symmetry] ?? symmetry) : <span className="fm-material-library__missing">Not set</span>}</dd>
+            </div>
+            {symmetry === "isotropic" ? <>
+              <div>
+                <dt>E <span>(GPa)</span></dt>
+                <dd>{formatGpa(properties.youngs_modulus_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+              </div>
+              <div>
+                <dt>ν <span>(1)</span></dt>
+                <dd>{properties.poissons_ratio == null ? <span className="fm-material-library__missing">Not set</span> : String(properties.poissons_ratio)}</dd>
+              </div>
+            </> : <>
+              <div>
+                <dt>C₁₁ <span>(GPa)</span></dt>
+                <dd>{formatGpa(properties.c11_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+              </div>
+              <div>
+                <dt>C₁₂ <span>(GPa)</span></dt>
+                <dd>{formatGpa(properties.c12_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+              </div>
+              <div>
+                <dt>C₄₄ <span>(GPa)</span></dt>
+                <dd>{formatGpa(properties.c44_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+              </div>
+              {(symmetry === "hexagonal" || symmetry === "trigonal_3m") ? <>
+                <div>
+                  <dt>C₁₃ <span>(GPa)</span></dt>
+                  <dd>{formatGpa(properties.c13_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+                </div>
+                <div>
+                  <dt>C₃₃ <span>(GPa)</span></dt>
+                  <dd>{formatGpa(properties.c33_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+                </div>
+              </> : null}
+              {symmetry === "trigonal_3m" ? (
+                <div>
+                  <dt>C₁₄ <span>(GPa)</span></dt>
+                  <dd>{formatGpa(properties.c14_pa) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+                </div>
+              ) : null}
+            </>}
+            {properties.mechanical_damping_eta_m_per_s != null ? (
+              <div>
+                <dt>η_mech <span>(s⁻¹)</span></dt>
+                <dd>{String(properties.mechanical_damping_eta_m_per_s)}</dd>
+              </div>
+            ) : null}
+          </dl>
+        </section>
+      ) : null}
+      {showMagnetoelastic ? (
+        <section className="fm-material-library__card" aria-label="Magnetoelastic coupling parameters">
+          <div className="fm-material-library__card-head">
+            <h4>Magnetoelastic coupling</h4>
+            <span className="fm-material-library__note">MJ/m³</span>
+          </div>
+          <dl className="fm-material-library__properties">
+            <div>
+              <dt>Coupling law</dt>
+              <dd>{melKind ? (MAGNETOELASTIC_KIND_LABELS[melKind] ?? melKind) : <span className="fm-material-library__missing">Not set</span>}</dd>
+            </div>
+            {melKind === "isotropic" ? (
+              <div>
+                <dt>λ_s <span>(1)</span></dt>
+                <dd>{properties.lambda_s == null ? <span className="fm-material-library__missing">Not set</span> : String(properties.lambda_s)}</dd>
+              </div>
+            ) : melKind === "cubic" ? <>
+              {properties.b1_j_m3 != null || properties.lambda_100 == null ? (
+                <div>
+                  <dt>B₁ <span>(MJ/m³)</span></dt>
+                  <dd>{formatMjPerM3(properties.b1_j_m3) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+                </div>
+              ) : (
+                <div>
+                  <dt>λ₁₀₀ <span>(1)</span></dt>
+                  <dd>{String(properties.lambda_100)}</dd>
+                </div>
+              )}
+              {properties.b2_j_m3 != null || properties.lambda_111 == null ? (
+                <div>
+                  <dt>B₂ <span>(MJ/m³)</span></dt>
+                  <dd>{formatMjPerM3(properties.b2_j_m3) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+                </div>
+              ) : (
+                <div>
+                  <dt>λ₁₁₁ <span>(1)</span></dt>
+                  <dd>{String(properties.lambda_111)}</dd>
+                </div>
+              )}
+            </> : melKind === "hexagonal" ? <>
+              <div>
+                <dt>B₁ <span>(MJ/m³)</span></dt>
+                <dd>{formatMjPerM3(properties.b1_j_m3) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+              </div>
+              <div>
+                <dt>B₂ <span>(MJ/m³)</span></dt>
+                <dd>{formatMjPerM3(properties.b2_j_m3) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+              </div>
+              <div>
+                <dt>B₃ <span>(MJ/m³)</span></dt>
+                <dd>{formatMjPerM3(properties.b3_j_m3) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+              </div>
+              <div>
+                <dt>B₄ <span>(MJ/m³)</span></dt>
+                <dd>{formatMjPerM3(properties.b4_j_m3) ?? <span className="fm-material-library__missing">Not set</span>}</dd>
+              </div>
+            </> : null}
+            <div>
+              <dt>Anisotropy reference</dt>
+              <dd>{properties.anisotropy_reference ? ANISOTROPY_REFERENCE_LABELS[properties.anisotropy_reference] : "Stress-free"}</dd>
+            </div>
+            <div>
+              <dt>Lattice rotation</dt>
+              <dd>{properties.include_lattice_rotation === false ? "Disabled" : "Enabled"}</dd>
+            </div>
+          </dl>
+        </section>
+      ) : null}
+    </>
   );
 }
 function MaterialReferences({ references }: { references: readonly MaterialReferenceResource[] }) {

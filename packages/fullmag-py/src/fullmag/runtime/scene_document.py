@@ -1814,7 +1814,12 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
         if metadata.get("inactive_dmi"):
             geometries = copy.deepcopy(geometries)
             restore_inactive_material_dmi(metadata, geometries)
-        material_metadata = reconcile_material_assets(metadata, geometries)
+        material_metadata = reconcile_material_assets(
+            metadata,
+            geometries,
+            elasticity_modules=builder.get("elasticity_modules"),
+            magnetoelastic_modules=builder.get("magnetoelastic_modules"),
+        )
     materials: list[dict[str, Any]] = material_metadata["materials"] if material_metadata is not None else []
     material_assignments = material_metadata["assignments"] if material_metadata is not None else {}
     object_ids = material_metadata["object_ids"] if material_metadata is not None else {}
@@ -1868,7 +1873,11 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
                     "scale": _one_vec3(),
                     "pivot": _zero_vec3(),
                 },
-                "material_ref": "" if is_auxiliary else material_assignments.get(object_id, _material_id(name)),
+                "material_ref": (
+                    material_assignments.get(object_id, "")
+                    if role == "solid"
+                    else ("" if is_auxiliary else material_assignments.get(object_id, _material_id(name)))
+                ),
                 "region_name": geometry.get("region_name"),
                 "magnetization_ref": None if is_auxiliary else _magnetization_id(name),
                 "physics_stack": [] if is_auxiliary else physics_stack,
@@ -2343,6 +2352,8 @@ def build_builder_from_scene_document(scene: dict[str, Any]) -> dict[str, Any]:
             entry["material"] = dict(material_properties)
             entry["magnetization"] = magnetization
             entry["physics_stack"] = physics_stack
+        elif role == "solid" and material_ref and material_ref in materials:
+            entry["material"] = dict(material_properties)
         geometries.append(entry)
 
     study = dict(scene.get("study") or {})

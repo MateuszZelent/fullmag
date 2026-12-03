@@ -2020,7 +2020,7 @@ fn scene_problem_patch_for_mesh(scene: &SceneDocument) -> Result<serde_json::Val
             cubic_anisotropy_kc1,
             cubic_anisotropy_kc2,
             cubic_anisotropy_kc3,
-            damping: material_asset.properties.alpha,
+            damping: material_asset.properties.alpha.unwrap_or(0.0),
             exchange_stiffness: material.exchange_stiffness,
             kc1_field: None,
             kc2_field: None,

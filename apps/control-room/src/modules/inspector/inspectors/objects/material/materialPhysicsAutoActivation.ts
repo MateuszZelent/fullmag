@@ -1,12 +1,8 @@
 import { MODEL_PHYSICS_GRAPH_PATH } from "@/kernel/api/apiPaths";
 import type {
   AuthoringTransactionResponse,
-  JsonObject,
-  JsonValue,
-  MaterialPropertiesResource,
-  MaterialReferenceResource,
+  MaterialPatchRequest,
   ObjectInteractionKind,
-  SceneMaterialSource,
   SceneResource,
 } from "@/kernel/api/apiTypes";
 import { authoringWriteOptions } from "@/kernel/authoring/authoringHistoryMutation";
@@ -17,21 +13,33 @@ import {
   resolveObjectInteractionResourceKey,
 } from "@/kernel/resources/geometryLifecycleResources";
 import type { KernelApi } from "@/kernel/types";
+import { MECHANICAL_AND_MAGNETOELASTIC_PROPERTY_KEYS } from "@/shared/domain/material/materialLibrary";
 
-import { fallbackRevision, normalizeVector3 } from "../../../panels/model-roots/SpecInspectorHost";
+import { fallbackRevision } from "../../../panels/model-roots/SpecInspectorHost";
 import {
   buildMaterialAssignmentPatch,
   MaterialAssignmentAfterCreateError,
 } from "../../../panels/ObjectMaterialPanelModel";
 import {
+  asJsonObject,
+  buildAtomicDuplicateAndUnlinkMergePatch,
+  buildAtomicMaterialCommitMergePatch,
+  buildCubicInteractionPayload,
+  computeAnisotropySyncPlan,
+  readCommittedPhysicsStackState,
+  readCommittedStudyPhysicsFlags,
+} from "./materialCanonicalPatch";
+import {
   buildConstitutiveMergePatch,
   buildUniaxialInteractionPayload,
   errorMessage,
-  orthogonalizeAxisGramSchmidt,
+  resolveDraftMaterialClass,
   resolveMaterialPropertiesFromDraft,
   suggestNewMaterialId,
   type UnifiedObjectMaterialDraft,
 } from "./materialShared";
+
+export { buildAtomicDuplicateAndUnlinkMergePatch };
 
 export interface PendingPhysicsActivation {
   readonly id:
@@ -52,179 +60,20 @@ export interface PhysicsActivationError {
   readonly message: string;
 }
 
-function asJsonObject(value: unknown): JsonObject | null {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
-    ? (value as JsonObject)
-    : null;
-}
-
-function cloneJsonValue(value: unknown): JsonValue {
-  return JSON.parse(JSON.stringify(value)) as JsonValue;
-}
-
-function readCommittedPhysicsStackState(
-  scene: SceneResource | null | undefined,
-  objectId: string,
-): Map<string, boolean> {
-  const state = new Map<string, boolean>();
-  const stack = scene?.objects?.find((o) => o.id === objectId)?.physics_stack;
-  if (!Array.isArray(stack)) return state;
-  for (const entry of stack) {
-    if (!entry || typeof entry !== "object") continue;
-    const kind = typeof entry.kind === "string" ? entry.kind.trim().toLowerCase() : "";
-    if (kind) state.set(kind, entry.enabled !== false);
-  }
-  return state;
-}
-
-function readCommittedStudyPhysicsFlags(scene: SceneResource | null | undefined): {
-  demagEnabled?: boolean;
-  exchangeEnabled?: boolean;
-} {
-  const study = scene?.study;
-  return {
-    demagEnabled: typeof study?.demag_enabled === "boolean" ? study.demag_enabled : undefined,
-    exchangeEnabled:
-      typeof study?.exchange_enabled === "boolean" ? study.exchange_enabled : undefined,
-  };
-}
-
-function upsertPhysicsStackEntry(
-  stack: readonly Record<string, unknown>[],
-  kind: ObjectInteractionKind,
-  entry: { enabled: boolean; params: Record<string, unknown> } | null,
-): Record<string, unknown>[] {
-  const normalizedKind = kind.toLowerCase();
-  const nextStack = stack.map((item) => ({ ...item }));
-  const existingIndex = nextStack.findIndex(
-    (item) => typeof item.kind === "string" && item.kind.trim().toLowerCase() === normalizedKind,
-  );
-  if (entry === null) {
-    if (existingIndex >= 0) nextStack.splice(existingIndex, 1);
-    return nextStack;
-  }
-  const updated: Record<string, unknown> = {
-    ...(existingIndex >= 0 ? nextStack[existingIndex] : {}),
-    kind,
-    enabled: entry.enabled,
-    params: entry.params,
-  };
-  if (existingIndex >= 0) {
-    nextStack[existingIndex] = updated;
-  } else {
-    nextStack.push(updated);
-  }
-  return nextStack;
-}
-
-function readExistingInteractionParams(
-  stack: readonly Record<string, unknown>[],
-  kind: ObjectInteractionKind,
-): Record<string, unknown> {
-  const normalizedKind = kind.toLowerCase();
-  const existing = stack.find(
-    (item) => typeof item.kind === "string" && item.kind.trim().toLowerCase() === normalizedKind,
-  );
-  return existing?.params && typeof existing.params === "object" && !Array.isArray(existing.params)
-    ? { ...(existing.params as Record<string, unknown>) }
-    : {};
-}
-
-function syncDmiParamsOnPhysicsStack(
-  stack: readonly Record<string, unknown>[],
-  dind: number | null | undefined,
-  dbulk: number | null | undefined,
-): { stack: Record<string, unknown>[]; changed: boolean } {
-  let changed = false;
-  const nextStack = stack.map((item) => {
-    const kind = typeof item.kind === "string" ? item.kind.trim().toLowerCase() : "";
-    if (kind !== "interfacial_dmi" && kind !== "bulk_dmi") return { ...item };
-    const key = kind === "interfacial_dmi" ? "dind" : "dbulk";
-    const nextCoeff = (kind === "interfacial_dmi" ? dind : dbulk) ?? 0;
-    const prevParams =
-      item.params && typeof item.params === "object" && !Array.isArray(item.params)
-        ? (item.params as Record<string, unknown>)
-        : {};
-    if (prevParams[key] === nextCoeff) return { ...item };
-    changed = true;
-    return { ...item, params: { ...prevParams, [key]: nextCoeff } };
-  });
-  return { stack: nextStack, changed };
-}
-
-function computeAnisotropySyncPlan(
-  draft: UnifiedObjectMaterialDraft,
-  prev: UnifiedObjectMaterialDraft,
-  committedStackState: ReadonlyMap<string, boolean>,
-) {
-  const effectiveUniaxialEnabled = draft.activateRequiredPhysics
-    ? draft.uniaxialEnabled || Math.abs(draft.ku1) > 0 || Math.abs(draft.ku2) > 0
-    : draft.uniaxialEnabled;
-  const effectiveUniaxialDraft =
-    effectiveUniaxialEnabled !== draft.uniaxialEnabled
-      ? { ...draft, uniaxialEnabled: effectiveUniaxialEnabled }
-      : draft;
-  const uniaxialChanged =
-    draft.isMagneticBody &&
-    (effectiveUniaxialDraft.uniaxialEnabled !== prev.uniaxialEnabled ||
-      (draft.activateRequiredPhysics &&
-        effectiveUniaxialEnabled &&
-        committedStackState.get("uniaxial_anisotropy") !== true) ||
-      draft.ku1 !== prev.ku1 ||
-      draft.ku2 !== prev.ku2 ||
-      JSON.stringify(draft.uniaxialAxis) !== JSON.stringify(prev.uniaxialAxis));
-
-  const effectiveCubicEnabled = draft.activateRequiredPhysics
-    ? draft.cubicEnabled ||
-      Math.abs(draft.kc1) > 0 ||
-      Math.abs(draft.kc2) > 0 ||
-      Math.abs(draft.kc3) > 0
-    : draft.cubicEnabled;
-  const cubicChanged =
-    draft.isMagneticBody &&
-    (effectiveCubicEnabled !== prev.cubicEnabled ||
-      (draft.activateRequiredPhysics &&
-        effectiveCubicEnabled &&
-        committedStackState.get("cubic_anisotropy") !== true) ||
-      draft.kc1 !== prev.kc1 ||
-      draft.kc2 !== prev.kc2 ||
-      draft.kc3 !== prev.kc3 ||
-      JSON.stringify(draft.cubicAxis1) !== JSON.stringify(prev.cubicAxis1) ||
-      JSON.stringify(draft.cubicAxis2) !== JSON.stringify(prev.cubicAxis2));
-
-  return {
-    effectiveUniaxialDraft,
-    uniaxialChanged,
-    effectiveCubicEnabled,
-    cubicChanged,
-  };
-}
-
-function buildCubicInteractionPayload(
-  draft: UnifiedObjectMaterialDraft,
-  effectiveCubicEnabled: boolean,
-) {
-  const axis1 = normalizeVector3(draft.cubicAxis1, [1, 0, 0]);
-  const axis2 = orthogonalizeAxisGramSchmidt(axis1, draft.cubicAxis2);
-  const present =
-    effectiveCubicEnabled ||
-    Math.abs(draft.kc1) > 0 ||
-    Math.abs(draft.kc2) > 0 ||
-    Math.abs(draft.kc3) > 0;
-  return {
-    enabled: effectiveCubicEnabled,
-    present,
-    params: { kc1: draft.kc1, kc2: draft.kc2, kc3: draft.kc3, axis1, axis2 },
-  };
-}
-
 function publishScene(
   resources: KernelApi["resources"],
   scene: SceneResource,
   rev: number | string | null | undefined,
   sessionScopeKey: string | null,
 ) {
-  publishCommittedSceneResource(resources, scene, fallbackRevision(rev), undefined, true, sessionScopeKey);
+  publishCommittedSceneResource(
+    resources,
+    scene,
+    fallbackRevision(rev),
+    undefined,
+    true,
+    sessionScopeKey,
+  );
 }
 
 function invalidateMaterialCommitResources(
@@ -397,7 +246,11 @@ export async function syncMaterialPhysicsAutoActivation(
       condition: boolean;
     }> = [
       { kind: "exchange", label: "Exchange", condition: draft.aexSet && draft.aex > 0 },
-      { kind: "interfacial_dmi", label: "Interfacial DMI", condition: draft.dindSet && draft.dind !== 0 },
+      {
+        kind: "interfacial_dmi",
+        label: "Interfacial DMI",
+        condition: draft.dindSet && draft.dind !== 0,
+      },
       { kind: "bulk_dmi", label: "Bulk DMI", condition: draft.dbulkSet && draft.dbulk !== 0 },
     ];
     for (const { kind, label, condition } of optInKinds) {
@@ -459,43 +312,6 @@ export async function syncMaterialPhysicsAutoActivation(
   }
 
   return { latestRevision, latestCommittedScene, interactionTouched, activationErrors };
-}
-
-/**
- * Builds a single atomic `merge_patch` consolidating Duplicate & Unlink
- * (cloned material creation with source/references provenance + object assignment
- * + constitutive study metadata) into one scene revision.
- */
-export function buildAtomicDuplicateAndUnlinkMergePatch(
-  sceneData: SceneResource,
-  objectId: string,
-  clonedAsset: {
-    readonly materialId: string;
-    readonly name: string;
-    readonly properties: MaterialPropertiesResource;
-    readonly references: readonly MaterialReferenceResource[];
-    readonly source: SceneMaterialSource | null;
-  },
-  draft: UnifiedObjectMaterialDraft,
-): JsonObject {
-  const nextMaterials = [
-    ...(sceneData.materials ?? []),
-    {
-      id: clonedAsset.materialId,
-      name: clonedAsset.name,
-      properties: clonedAsset.properties,
-      references: clonedAsset.references,
-      ...(clonedAsset.source ? { source: clonedAsset.source } : {}),
-    },
-  ];
-  const nextObjects = (sceneData.objects ?? []).map((obj) =>
-    obj.id === objectId ? { ...obj, material_ref: clonedAsset.materialId } : obj,
-  );
-  return {
-    ...buildConstitutiveMergePatch(clonedAsset.materialId, draft),
-    materials: cloneJsonValue(nextMaterials),
-    objects: cloneJsonValue(nextObjects),
-  };
 }
 
 export interface CommitObjectMaterialDraftParams {
@@ -565,16 +381,61 @@ export async function commitObjectMaterialDraft({
     Boolean(resolvedMatId) &&
     resolvedMatId !== prev.materialId;
 
+  const resolvedMaterialClass = resolveDraftMaterialClass(draft);
+  const prevMaterialClass = resolveDraftMaterialClass(prev);
+
+  const effectiveElasticityActive =
+    draft.isElasticSolidBody ||
+    (draft.isMagneticBody && (draft.elasticityEnabled || draft.magnetoelasticEnabled));
+  const prevElasticityActive =
+    prev.isElasticSolidBody ||
+    (prev.isMagneticBody && (prev.elasticityEnabled || prev.magnetoelasticEnabled));
+  const effectiveMagnetoelasticActive = draft.isMagneticBody && draft.magnetoelasticEnabled;
+  const prevMagnetoelasticActive = prev.isMagneticBody && prev.magnetoelasticEnabled;
+
+  const elasticParamsChanged =
+    effectiveElasticityActive !== prevElasticityActive ||
+    (effectiveElasticityActive &&
+      (draft.density !== prev.density ||
+        draft.elasticSymmetry !== prev.elasticSymmetry ||
+        draft.youngsModulusPa !== prev.youngsModulusPa ||
+        draft.poissonsRatio !== prev.poissonsRatio ||
+        draft.c11 !== prev.c11 ||
+        draft.c12 !== prev.c12 ||
+        draft.c44 !== prev.c44 ||
+        draft.c13 !== prev.c13 ||
+        draft.c33 !== prev.c33 ||
+        draft.c14 !== prev.c14 ||
+        draft.mechanicalDampingEta !== prev.mechanicalDampingEta));
+
+  const magnetoelasticParamsChanged =
+    effectiveMagnetoelasticActive !== prevMagnetoelasticActive ||
+    (effectiveMagnetoelasticActive &&
+      (draft.magnetoelasticKind !== prev.magnetoelasticKind ||
+        draft.lambdaS !== prev.lambdaS ||
+        draft.b1 !== prev.b1 ||
+        draft.b2 !== prev.b2 ||
+        draft.b3 !== prev.b3 ||
+        draft.b4 !== prev.b4 ||
+        draft.anisotropyReference !== prev.anisotropyReference ||
+        draft.includeLatticeRotation !== prev.includeLatticeRotation));
+
+  const needsElasticityModuleSync =
+    !isExplicitUnassign &&
+    (elasticParamsChanged ||
+      (shouldCreateNewMaterial && effectiveElasticityActive) ||
+      (materialReassigned && draft.isElasticSolidBody));
+  const needsMagnetoelasticModuleSync =
+    !isExplicitUnassign &&
+    (magnetoelasticParamsChanged || (shouldCreateNewMaterial && effectiveMagnetoelasticActive));
+
   const constantsChanged =
     !isExplicitUnassign &&
     !shouldCreateNewMaterial &&
     Boolean(resolvedMatId) &&
     (draft.materialName !== prev.materialName ||
-      propertiesPayload.Ms !== prevProperties.Ms ||
-      propertiesPayload.Aex !== prevProperties.Aex ||
-      propertiesPayload.alpha !== prevProperties.alpha ||
-      propertiesPayload.Dind !== prevProperties.Dind ||
-      propertiesPayload.Dbulk !== prevProperties.Dbulk);
+      resolvedMaterialClass !== prevMaterialClass ||
+      JSON.stringify(propertiesPayload) !== JSON.stringify(prevProperties));
 
   const constitutiveChanged =
     !isExplicitUnassign &&
@@ -590,7 +451,10 @@ export async function commitObjectMaterialDraft({
       draft.c44 !== prev.c44);
   const needsConstitutivePatch =
     !isExplicitUnassign &&
-    (constitutiveChanged || (shouldCreateNewMaterial && draft.magnetoelasticEnabled));
+    (constitutiveChanged ||
+      (shouldCreateNewMaterial && draft.magnetoelasticEnabled) ||
+      needsElasticityModuleSync ||
+      needsMagnetoelasticModuleSync);
 
   const committedStackState = readCommittedPhysicsStackState(sceneData, objectId);
   const { effectiveUniaxialDraft, uniaxialChanged, effectiveCubicEnabled, cubicChanged } =
@@ -614,15 +478,22 @@ export async function commitObjectMaterialDraft({
     enableExchange = draft.aexSet && draft.aex > 0 && studyFlags.exchangeEnabled === false;
   }
 
-  const hasStudyStep = needsConstitutivePatch || enableDemag || enableExchange;
+  const hasStudyStep =
+    needsConstitutivePatch ||
+    enableDemag ||
+    enableExchange ||
+    needsElasticityModuleSync ||
+    needsMagnetoelasticModuleSync;
   const totalMutationSteps =
     (isExplicitUnassign ? 1 : 0) +
-    (shouldCreateNewMaterial ? (draft.isMagneticBody ? 1 : 2) : 0) +
+    (shouldCreateNewMaterial ? (draft.isMagneticBody || draft.isElasticSolidBody ? 1 : 2) : 0) +
     (materialReassigned ? 1 : 0) +
     (constantsChanged ? 1 : 0) +
     (hasStudyStep ? 1 : 0) +
     (uniaxialChanged ? 1 : 0) +
     (cubicChanged ? 1 : 0) +
+    (needsElasticityModuleSync ? 1 : 0) +
+    (needsMagnetoelasticModuleSync ? 1 : 0) +
     optInObjectInteractions.length;
 
   const canCommitAtomically =
@@ -631,157 +502,41 @@ export async function commitObjectMaterialDraft({
 
   // M8: Single atomic commitTransaction(merge_patch) for compound or study-level applies.
   if (canCommitAtomically && (totalMutationSteps > 1 || hasStudyStep) && sceneData) {
-    const mergePatch: JsonObject = {};
-    let materialTouched = false;
-    let interactionTouched = false;
-
-    if (shouldCreateNewMaterial && resolvedMatId) {
-      const createdName = draft.materialName.trim() || `Material (${draft.objectName})`;
-      mergePatch.materials = cloneJsonValue([
-        ...(sceneData.materials ?? []),
-        { id: resolvedMatId, name: createdName, properties: propertiesPayload, references: [] },
-      ]);
-      materialTouched = true;
-    } else if (constantsChanged && resolvedMatId) {
-      mergePatch.materials = cloneJsonValue(
-        (sceneData.materials ?? []).map((mat) =>
-          mat.id === resolvedMatId
-            ? { ...mat, name: draft.materialName.trim(), properties: { ...mat.properties, ...propertiesPayload } }
-            : mat,
-        ),
-      );
-      materialTouched = true;
-    }
-
-    const dmiParamsChanged =
-      constantsChanged &&
-      (propertiesPayload.Dind !== prevProperties.Dind ||
-        propertiesPayload.Dbulk !== prevProperties.Dbulk);
-    const needsObjectsPatch =
-      isExplicitUnassign ||
-      shouldCreateNewMaterial ||
-      materialReassigned ||
-      uniaxialChanged ||
-      cubicChanged ||
-      optInObjectInteractions.length > 0 ||
-      dmiParamsChanged;
-
-    if (needsObjectsPatch) {
-      let objectsMutated = false;
-      const nextObjects = (sceneData.objects ?? []).map((obj) => {
-        const isTarget = obj.id === objectId;
-        const usesUpdatedMaterial =
-          Boolean(resolvedMatId) &&
-          (isTarget ? !isExplicitUnassign : obj.material_ref === resolvedMatId);
-        if (!isTarget && !(dmiParamsChanged && usesUpdatedMaterial)) return obj;
-
-        let nextMaterialRef = obj.material_ref ?? "";
-        if (isTarget) {
-          if (isExplicitUnassign) {
-            nextMaterialRef = "";
-            materialTouched = true;
-            objectsMutated = true;
-          } else if ((shouldCreateNewMaterial || materialReassigned) && resolvedMatId) {
-            nextMaterialRef = resolvedMatId;
-            materialTouched = true;
-            objectsMutated = true;
-          }
-        }
-
-        let nextStack: Record<string, unknown>[] = Array.isArray(obj.physics_stack)
-          ? obj.physics_stack.map((entry) => ({ ...entry }))
-          : [];
-        let stackChanged = false;
-
-        if (isTarget && uniaxialChanged) {
-          const payload = buildUniaxialInteractionPayload(effectiveUniaxialDraft);
-          nextStack = upsertPhysicsStackEntry(
-            nextStack,
-            "uniaxial_anisotropy",
-            payload.present ? { enabled: payload.enabled, params: payload.params } : null,
-          );
-          stackChanged = true;
-          interactionTouched = true;
-          invalidatedInteractionKinds.add("uniaxial_anisotropy");
-        }
-
-        if (isTarget && cubicChanged) {
-          const payload = buildCubicInteractionPayload(draft, effectiveCubicEnabled);
-          nextStack = upsertPhysicsStackEntry(
-            nextStack,
-            "cubic_anisotropy",
-            payload.present ? { enabled: payload.enabled, params: payload.params } : null,
-          );
-          stackChanged = true;
-          interactionTouched = true;
-          invalidatedInteractionKinds.add("cubic_anisotropy");
-        }
-
-        if (isTarget && optInObjectInteractions.length > 0) {
-          for (const kind of optInObjectInteractions) {
-            const existingParams = readExistingInteractionParams(nextStack, kind);
-            const params =
-              kind === "interfacial_dmi"
-                ? { interface_normal: [0, 0, 1], ...existingParams, dind: draft.dind }
-                : kind === "bulk_dmi"
-                  ? { ...existingParams, dbulk: draft.dbulk }
-                  : existingParams;
-            nextStack = upsertPhysicsStackEntry(nextStack, kind, { enabled: true, params });
-            stackChanged = true;
-            interactionTouched = true;
-            invalidatedInteractionKinds.add(kind);
-          }
-        }
-
-        if (dmiParamsChanged && usesUpdatedMaterial) {
-          const synced = syncDmiParamsOnPhysicsStack(
-            nextStack,
-            propertiesPayload.Dind,
-            propertiesPayload.Dbulk,
-          );
-          if (synced.changed) {
-            nextStack = synced.stack;
-            stackChanged = true;
-            interactionTouched = true;
-          }
-        }
-
-        if (stackChanged) {
-          objectsMutated = true;
-          return { ...obj, material_ref: nextMaterialRef, physics_stack: nextStack };
-        }
-        return isTarget ? { ...obj, material_ref: nextMaterialRef } : obj;
-      });
-      if (objectsMutated) mergePatch.objects = cloneJsonValue(nextObjects);
-    }
-
-    if (needsConstitutivePatch) {
-      Object.assign(
-        mergePatch,
-        buildConstitutiveMergePatch(
-          resolvedMatId ?? objectId,
-          draft,
-          sceneData.current_transports,
-          draft.sigma !== prev.sigma,
-        ),
-      );
-      materialTouched = true;
-    }
-
-    if (enableDemag || enableExchange) {
-      mergePatch.study = {
-        ...(asJsonObject(mergePatch.study) ?? {}),
-        ...(enableDemag ? { demag_enabled: true } : {}),
-        ...(enableExchange ? { exchange_enabled: true } : {}),
-      };
-      interactionTouched = true;
+    const patchPlan = buildAtomicMaterialCommitMergePatch({
+      sceneData,
+      objectId,
+      draft,
+      prev,
+      resolvedMatId,
+      resolvedMaterialClass,
+      propertiesPayload,
+      prevProperties,
+      isExplicitUnassign,
+      shouldCreateNewMaterial,
+      materialReassigned,
+      constantsChanged,
+      needsConstitutivePatch,
+      needsElasticityModuleSync,
+      effectiveElasticityActive,
+      needsMagnetoelasticModuleSync,
+      effectiveMagnetoelasticActive,
+      effectiveUniaxialDraft,
+      uniaxialChanged,
+      effectiveCubicEnabled,
+      cubicChanged,
+      optInObjectInteractions,
+      enableDemag,
+      enableExchange,
+    });
+    for (const kind of patchPlan.invalidatedInteractionKinds) {
+      invalidatedInteractionKinds.add(kind);
     }
 
     const tx = await api.model.commitTransaction(
       {
         ...(latestRevision !== null ? { base_revision: latestRevision } : {}),
         kind: "merge_patch",
-        merge_patch: mergePatch,
+        merge_patch: patchPlan.mergePatch,
       },
       requestScopeOptions,
     );
@@ -790,9 +545,19 @@ export async function commitObjectMaterialDraft({
     const rev = fallbackRevision(latestRevision);
     publishScene(resources, tx.committed_scene, rev, sessionScopeKey);
     invalidateMaterialCommitResources(
-      resources, objectId, rev, materialTouched, interactionTouched, invalidatedMaterialIds, invalidatedInteractionKinds,
+      resources,
+      objectId,
+      rev,
+      patchPlan.materialTouched,
+      patchPlan.interactionTouched,
+      invalidatedMaterialIds,
+      invalidatedInteractionKinds,
     );
-    return { committed_scene: latestCommittedScene, scene_revision: latestRevision, activationErrors: [] };
+    return {
+      committed_scene: latestCommittedScene,
+      scene_revision: latestRevision,
+      activationErrors: [],
+    };
   }
 
   // Single-operation atomic endpoints & sequential fallback (when commitTransaction is unavailable).
@@ -801,7 +566,9 @@ export async function commitObjectMaterialDraft({
 
   if (isExplicitUnassign) {
     const patchedScene = await api.model.patchObject(
-      objectId, buildMaterialAssignmentPatch({ materialRef: "" }, latestRevision), requestScopeOptions,
+      objectId,
+      buildMaterialAssignmentPatch({ materialRef: "" }, latestRevision),
+      requestScopeOptions,
     );
     latestRevision = patchedScene.revision ?? latestRevision;
     latestCommittedScene = patchedScene;
@@ -810,26 +577,48 @@ export async function commitObjectMaterialDraft({
   } else {
     if (shouldCreateNewMaterial && resolvedMatId) {
       const createdName = draft.materialName.trim() || `Material (${draft.objectName})`;
-      if (draft.isMagneticBody) {
+      if (draft.isMagneticBody || draft.isElasticSolidBody) {
         const tx: AuthoringTransactionResponse = await api.model.createMaterial(
-          resolvedMatId, createdName, propertiesPayload, [], authoringWriteOptions(latestRevision, sessionScopeKey),
-          { assignToObjectId: objectId },
+          resolvedMatId,
+          createdName,
+          propertiesPayload,
+          [],
+          authoringWriteOptions(latestRevision, sessionScopeKey),
+          {
+            assignToObjectId: objectId,
+            ...(resolvedMaterialClass !== "ferromagnet"
+              ? { materialClass: resolvedMaterialClass }
+              : {}),
+          },
         );
         latestRevision = tx.scene_revision;
         latestCommittedScene = tx.committed_scene;
       } else {
         const tx: AuthoringTransactionResponse = await api.model.createMaterial(
-          resolvedMatId, createdName, propertiesPayload, [], authoringWriteOptions(latestRevision, sessionScopeKey),
+          resolvedMatId,
+          createdName,
+          propertiesPayload,
+          [],
+          authoringWriteOptions(latestRevision, sessionScopeKey),
         );
         publishScene(resources, tx.committed_scene, tx.scene_revision, sessionScopeKey);
         try {
           const patchedScene = await api.model.patchObject(
-            objectId, buildMaterialAssignmentPatch({ materialRef: resolvedMatId }, tx.scene_revision), requestScopeOptions,
+            objectId,
+            buildMaterialAssignmentPatch({ materialRef: resolvedMatId }, tx.scene_revision),
+            requestScopeOptions,
           );
           latestRevision = patchedScene.revision ?? tx.scene_revision;
           latestCommittedScene = patchedScene;
         } catch (patchErr) {
-          throw new MaterialAssignmentAfterCreateError(objectId, resolvedMatId, tx, null, patchErr, sessionScopeKey);
+          throw new MaterialAssignmentAfterCreateError(
+            objectId,
+            resolvedMatId,
+            tx,
+            null,
+            patchErr,
+            sessionScopeKey,
+          );
         }
       }
       materialTouched = true;
@@ -837,7 +626,9 @@ export async function commitObjectMaterialDraft({
     } else if (resolvedMatId) {
       if (materialReassigned) {
         const patchedScene = await api.model.patchObject(
-          objectId, buildMaterialAssignmentPatch({ materialRef: resolvedMatId }, latestRevision), requestScopeOptions,
+          objectId,
+          buildMaterialAssignmentPatch({ materialRef: resolvedMatId }, latestRevision),
+          requestScopeOptions,
         );
         latestRevision = patchedScene.revision ?? latestRevision;
         latestCommittedScene = patchedScene;
@@ -845,8 +636,33 @@ export async function commitObjectMaterialDraft({
         publishScene(resources, patchedScene, patchedScene.revision, sessionScopeKey);
       }
       if (constantsChanged) {
+        const existingMat = sceneData?.materials?.find((m) => m.id === resolvedMatId);
+        const existingProps = (existingMat?.properties ?? {}) as Record<string, unknown>;
+        const nextPropsRecord = propertiesPayload as Record<string, unknown>;
+        const clearedStaleKeys: Record<string, null> = {};
+        for (const key of MECHANICAL_AND_MAGNETOELASTIC_PROPERTY_KEYS) {
+          if (
+            existingProps[key] !== undefined &&
+            existingProps[key] !== null &&
+            !(key in nextPropsRecord)
+          ) {
+            clearedStaleKeys[key] = null;
+          }
+        }
+        const patchPayload: MaterialPatchRequest = {
+          ...(resolvedMaterialClass !== prevMaterialClass ||
+          resolvedMaterialClass !== "ferromagnet"
+            ? { material_class: resolvedMaterialClass }
+            : {}),
+          name: draft.materialName.trim(),
+          properties: {
+            ...clearedStaleKeys,
+            ...propertiesPayload,
+          } as MaterialPatchRequest["properties"],
+        };
         const tx = await api.model.patchMaterialAsset(
-          resolvedMatId, { name: draft.materialName.trim(), properties: propertiesPayload },
+          resolvedMatId,
+          patchPayload,
           authoringWriteOptions(latestRevision, sessionScopeKey),
         );
         latestRevision = tx.scene_revision;
@@ -858,7 +674,10 @@ export async function commitObjectMaterialDraft({
 
     if (needsConstitutivePatch && typeof api.model.commitTransaction === "function") {
       const mergePatch = buildConstitutiveMergePatch(
-        resolvedMatId ?? objectId, draft, sceneData?.current_transports, draft.sigma !== prev.sigma,
+        resolvedMatId ?? objectId,
+        draft,
+        sceneData?.current_transports,
+        draft.sigma !== prev.sigma,
       );
       if (enableDemag || enableExchange) {
         mergePatch.study = {
@@ -869,7 +688,11 @@ export async function commitObjectMaterialDraft({
         studyFlagsAlreadyCommitted = true;
       }
       const mergeTx = await api.model.commitTransaction(
-        { ...(latestRevision !== null ? { base_revision: latestRevision } : {}), kind: "merge_patch", merge_patch: mergePatch },
+        {
+          ...(latestRevision !== null ? { base_revision: latestRevision } : {}),
+          kind: "merge_patch",
+          merge_patch: mergePatch,
+        },
         requestScopeOptions,
       );
       latestRevision = mergeTx.scene_revision;
@@ -880,15 +703,29 @@ export async function commitObjectMaterialDraft({
   }
 
   const physicsSync = await syncMaterialPhysicsAutoActivation({
-    objectId, draft, prev, sceneData, studyFlagsAlreadyCommitted, latestRevision,
-    latestCommittedScene, sessionScopeKey, requestScopeOptions, api, resources,
+    objectId,
+    draft,
+    prev,
+    sceneData,
+    studyFlagsAlreadyCommitted,
+    latestRevision,
+    latestCommittedScene,
+    sessionScopeKey,
+    requestScopeOptions,
+    api,
+    resources,
   });
   latestRevision = physicsSync.latestRevision;
   latestCommittedScene = physicsSync.latestCommittedScene;
 
   invalidateMaterialCommitResources(
-    resources, objectId, fallbackRevision(latestRevision), materialTouched,
-    physicsSync.interactionTouched || studyFlagsAlreadyCommitted, invalidatedMaterialIds, invalidatedInteractionKinds,
+    resources,
+    objectId,
+    fallbackRevision(latestRevision),
+    materialTouched,
+    physicsSync.interactionTouched || studyFlagsAlreadyCommitted,
+    invalidatedMaterialIds,
+    invalidatedInteractionKinds,
   );
 
   return {

@@ -459,6 +459,13 @@ export type RunPerformanceResource =
   components["schemas"]["RunPerformanceResource"];
 export type SolverProfileResource =
   components["schemas"]["SolverProfileResource"];
+export type MaterialClass = components["schemas"]["MaterialClass"];
+export type MaterialElasticSymmetry =
+  components["schemas"]["MaterialElasticSymmetry"];
+export type MaterialMagnetoelasticKind =
+  components["schemas"]["MaterialMagnetoelasticKind"];
+export type MaterialAnisotropyReference =
+  components["schemas"]["MaterialAnisotropyReference"];
 export type MaterialPatchRequest =
   components["schemas"]["MaterialPatchRequest"];
 export type MaterialPropertiesResource =
@@ -786,6 +793,7 @@ export type AuthoringTransactionRequest =
     })
   | (BaseAuthoringTransaction & {
       kind: "create_material";
+      material_class?: MaterialClass;
       source?: SceneMaterialSource | null;
       assign_to_object_id?: string | null;
       material_id: string;

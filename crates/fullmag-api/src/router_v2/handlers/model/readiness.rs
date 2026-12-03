@@ -313,7 +313,10 @@ fn elastic_only_scene(scene: &fullmag_authoring::SceneDocument) -> bool {
     });
     all_targets_are_solid
         && !scene.objects.iter().any(|object| object.role == "magnet")
-        && scene.materials.is_empty()
+        && !scene.materials.iter().any(|material| {
+            material.material_class != fullmag_authoring::MaterialClass::ElasticSolid
+                || material.properties.has_magnetic_fields()
+        })
         && scene.magnetization_assets.is_empty()
         && !scene.study.exchange_enabled
         && !scene.study.demag_enabled
@@ -841,5 +844,65 @@ mod tests {
             assert!(!readiness.ready_to_run, "{kind}");
             assert_eq!(readiness.preparation_owns_mesh, None, "{kind}");
         }
+    }
+
+    #[test]
+    fn elastic_only_scene_with_elastic_solid_material_remains_ready_to_run() {
+        let mut scene: fullmag_authoring::SceneDocument = serde_json::from_value(json!({
+            "version": "scene.v2",
+            "revision": 2,
+            "objects": [{
+                "id": "substrate",
+                "name": "Fused Silica",
+                "role": "solid",
+                "material_ref": "mat:sio2",
+                "geometry": {"geometry_kind": "box", "geometry_params": {"size": [1e-6, 1e-6, 1e-7]}}
+            }],
+            "materials": [{
+                "id": "mat:sio2",
+                "name": "Fused Silica (SiO2)",
+                "material_class": "elastic_solid",
+                "properties": {
+                    "density_kg_m3": 2200.0,
+                    "elastic_symmetry": "isotropic",
+                    "youngs_modulus_pa": 73.0e9,
+                    "poissons_ratio": 0.17
+                }
+            }],
+            "elasticity_modules": [{
+                "id": "substrate_elasticity",
+                "object_id": "substrate",
+                "density_kg_m3": 2200.0,
+                "stiffness": {"symmetry": "isotropic", "lambda_pa": 16.059322033898304e9, "mu_pa": 31.196581196581196e9},
+                "damping": {"kind": "none"},
+                "thermal_bath_enabled": false
+            }],
+            "study": {
+                "requested_backend": "fdm",
+                "requested_device": "cpu",
+                "exchange_enabled": false,
+                "demag_enabled": false,
+                "fdm": { "default_cell": [1e-8, 1e-8, 1e-8] },
+                "stages": [{
+                    "kind": "run",
+                    "entrypoint_kind": "study",
+                    "until_seconds": 1e-9
+                }]
+            }
+        }))
+        .unwrap();
+        let snapshot = unprepared_snapshot(&scene);
+        let readiness = build_model_readiness(&snapshot, &scene);
+        assert!(
+            readiness.ready_to_run,
+            "elastic_only scene with ElasticSolid material should be ready; blockers: {:?}",
+            readiness.blockers
+        );
+        assert!(readiness.ready_to_export);
+
+        // Adding a ferromagnet material must block elastic_only readiness.
+        scene.materials[0].material_class = fullmag_authoring::MaterialClass::Ferromagnet;
+        let blocked = build_model_readiness(&snapshot, &scene);
+        assert!(!blocked.ready_to_run);
     }
 }

@@ -3,6 +3,7 @@
 import { BookOpen, Database, Plus, Search, Sparkles, X } from "lucide-react";
 import { useMemo, useState } from "react";
 
+import { ELASTIC_SYMMETRY_LABELS } from "@/shared/domain/material/materialLibrary";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import {
@@ -30,6 +31,7 @@ type PickerCategory =
   | "ferromagnets"
   | "perpendicular-dmi"
   | "low-damping"
+  | "elastic-solids"
   | "conductors";
 
 const PICKER_CATEGORIES: readonly { readonly id: PickerCategory; readonly label: string }[] = [
@@ -37,8 +39,23 @@ const PICKER_CATEGORIES: readonly { readonly id: PickerCategory; readonly label:
   { id: "ferromagnets", label: "Ferromagnets" },
   { id: "perpendicular-dmi", label: "Perpendicular / DMI" },
   { id: "low-damping", label: "Low-Damping" },
+  { id: "elastic-solids", label: "Elastic Solids" },
   { id: "conductors", label: "Conductors" },
 ];
+
+function isElasticSolidPreset(preset: BuiltInReferenceMaterial): boolean {
+  return preset.category === "Elastic Solids" || preset.materialClass === "elastic_solid";
+}
+
+function isPresetCompatibleWithDraft(
+  preset: BuiltInReferenceMaterial,
+  draft: Pick<UnifiedObjectMaterialDraft, "isElasticSolidBody" | "isMagneticBody">,
+): boolean {
+  const elasticPreset = isElasticSolidPreset(preset);
+  if (draft.isElasticSolidBody) return elasticPreset;
+  if (draft.isMagneticBody) return !elasticPreset;
+  return !elasticPreset;
+}
 
 function matchesCategory(
   preset: BuiltInReferenceMaterial,
@@ -56,8 +73,10 @@ function matchesCategory(
       );
     case "low-damping":
       return preset.ms > 0 && preset.alpha > 0 && preset.alpha <= 0.005;
+    case "elastic-solids":
+      return isElasticSolidPreset(preset);
     case "conductors":
-      return preset.ms <= 0;
+      return preset.category === "Non-magnetic Conductors";
   }
 }
 
@@ -65,6 +84,9 @@ function resolvePresetBadge(preset: BuiltInReferenceMaterial): {
   label: string;
   variant: "secondary" | "accent" | "default";
 } {
+  if (preset.materialClass === "elastic_solid" || preset.category === "Elastic Solids") {
+    return { label: "Elastic Solid", variant: "default" };
+  }
   if (preset.ms <= 0) {
     return { label: "Conductor", variant: "default" };
   }
@@ -89,6 +111,27 @@ function formatAlpha(alpha: number): string {
 function formatParamPills(
   preset: BuiltInReferenceMaterial,
 ): readonly { readonly symbol: string; readonly value: string }[] {
+  if (preset.materialClass === "elastic_solid" || preset.category === "Elastic Solids") {
+    const pills: { symbol: string; value: string }[] = [
+      { symbol: "ρ", value: `${preset.density.toLocaleString("en-US")} kg/m³` },
+    ];
+    if (preset.elasticSymmetry) {
+      pills.push({ symbol: "Sym", value: ELASTIC_SYMMETRY_LABELS[preset.elasticSymmetry] });
+    }
+    if (preset.elasticSymmetry === "isotropic" && preset.youngsModulusPa != null) {
+      pills.push({ symbol: "E", value: `${(preset.youngsModulusPa / 1e9).toFixed(0)} GPa` });
+      if (preset.poissonsRatio != null) {
+        pills.push({ symbol: "ν", value: String(preset.poissonsRatio) });
+      }
+    } else if (preset.c11 != null) {
+      pills.push({ symbol: "C11", value: `${(preset.c11 / 1e9).toFixed(1)} GPa` });
+      if (preset.c44 != null) {
+        pills.push({ symbol: "C44", value: `${(preset.c44 / 1e9).toFixed(1)} GPa` });
+      }
+    }
+    return pills;
+  }
+
   if (preset.ms <= 0) {
     return [
       { symbol: "σ", value: `${(preset.sigma / 1e6).toFixed(2)} MS/m` },
@@ -130,9 +173,20 @@ export function MaterialLibraryPickerDialog({
   const [query, setQuery] = useState("");
   const [activeCategory, setActiveCategory] = useState<PickerCategory>("all");
 
+  const visibleCategories = useMemo(
+    () =>
+      PICKER_CATEGORIES.filter((category) =>
+        ctx.draft.isElasticSolidBody
+          ? category.id === "elastic-solids"
+          : category.id !== "elastic-solids",
+      ),
+    [ctx.draft.isElasticSolidBody],
+  );
+
   const filteredPresets = useMemo(() => {
     const q = query.trim().toLowerCase();
     return REFERENCE_MATERIALS_CATALOG.filter((preset) => {
+      if (!isPresetCompatibleWithDraft(preset, ctx.draft)) return false;
       if (!matchesCategory(preset, activeCategory)) return false;
       if (!q) return true;
       return (
@@ -141,42 +195,64 @@ export function MaterialLibraryPickerDialog({
         preset.category.toLowerCase().includes(q)
       );
     });
-  }, [activeCategory, query]);
+  }, [activeCategory, ctx.draft, query]);
 
   const closePicker = () => {
     setPickerOpen(false);
   };
 
   const applyPreset = (preset: BuiltInReferenceMaterial) => {
+    if (!isPresetCompatibleWithDraft(preset, ctx.draft)) return;
     const generatedId = suggestNewMaterialId(
       `${preset.id}-${ctx.draft.objectId || "obj"}`,
       existingIds,
     );
-    const hasPositiveMs = preset.ms > 0;
+    const isElasticPreset = isElasticSolidPreset(preset);
+    const hasPositiveMs = !isElasticPreset && preset.ms > 0;
     ctx.patchDraft({
       materialId: generatedId,
       newMaterialId: generatedId,
       materialName: preset.name,
       pendingNewMaterial: true,
+      ...(isElasticPreset
+        ? {
+            materialClass: "elastic_solid",
+            elasticityEnabled: true,
+            magnetoelasticEnabled: false,
+          }
+        : {}),
       msSet: hasPositiveMs,
       ms: preset.ms,
-      aexSet: hasPositiveMs || preset.aex > 0,
+      aexSet: hasPositiveMs || (!isElasticPreset && preset.aex > 0),
       aex: preset.aex,
       alpha: preset.alpha,
       landeG: preset.landeG,
       gamma: preset.landeG * ELECTRON_GAMMA_PER_G,
-      uniaxialEnabled: Math.abs(preset.ku1) > 0 || Math.abs(preset.ku2) > 0,
+      uniaxialEnabled: !isElasticPreset && (Math.abs(preset.ku1) > 0 || Math.abs(preset.ku2) > 0),
       ku1: preset.ku1,
       ku2: preset.ku2,
-      cubicEnabled: Math.abs(preset.kc1) > 0 || Math.abs(preset.kc2) > 0,
+      cubicEnabled: !isElasticPreset && (Math.abs(preset.kc1) > 0 || Math.abs(preset.kc2) > 0),
       kc1: preset.kc1,
       kc2: preset.kc2,
-      dindSet: preset.dind !== 0,
+      dindSet: !isElasticPreset && preset.dind !== 0,
       dind: preset.dind,
-      dbulkSet: preset.dbulk !== 0,
+      dbulkSet: !isElasticPreset && preset.dbulk !== 0,
       dbulk: preset.dbulk,
       sigma: preset.sigma,
       density: preset.density,
+      ...(preset.elasticSymmetry ? { elasticSymmetry: preset.elasticSymmetry } : {}),
+      ...(preset.youngsModulusPa !== undefined ? { youngsModulusPa: preset.youngsModulusPa } : {}),
+      ...(preset.poissonsRatio !== undefined ? { poissonsRatio: preset.poissonsRatio } : {}),
+      ...(preset.c11 !== undefined ? { c11: preset.c11 } : {}),
+      ...(preset.c12 !== undefined ? { c12: preset.c12 } : {}),
+      ...(preset.c44 !== undefined ? { c44: preset.c44 } : {}),
+      ...(preset.c13 !== undefined ? { c13: preset.c13 } : {}),
+      ...(preset.c33 !== undefined ? { c33: preset.c33 } : {}),
+      ...(preset.c14 !== undefined ? { c14: preset.c14 } : {}),
+      ...(preset.magnetoelasticKind ? { magnetoelasticKind: preset.magnetoelasticKind } : {}),
+      ...(preset.b1 !== undefined ? { b1: preset.b1 } : {}),
+      ...(preset.b2 !== undefined ? { b2: preset.b2 } : {}),
+      ...(preset.lambdaS !== undefined ? { lambdaS: preset.lambdaS } : {}),
     });
     setQuery("");
     setActiveCategory("all");
@@ -189,7 +265,10 @@ export function MaterialLibraryPickerDialog({
         size="sm"
         type="button"
         variant="secondary"
-        onClick={() => setPickerOpen(true)}
+        onClick={() => {
+          setActiveCategory(ctx.draft.isElasticSolidBody ? "elastic-solids" : "all");
+          setPickerOpen(true);
+        }}
       >
         <Sparkles aria-hidden="true" size={12} />
         <span>Assign from Library</span>
@@ -267,7 +346,7 @@ export function MaterialLibraryPickerDialog({
                 role="group"
               >
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {PICKER_CATEGORIES.map((category) => {
+                  {visibleCategories.map((category) => {
                     const active = activeCategory === category.id;
                     return (
                       <Button
@@ -362,7 +441,7 @@ export function MaterialLibraryPickerDialog({
                     variant="secondary"
                     onClick={() => {
                       setQuery("");
-                      setActiveCategory("all");
+                      setActiveCategory(ctx.draft.isElasticSolidBody ? "elastic-solids" : "all");
                     }}
                   >
                     Reset filters

@@ -7,8 +7,10 @@ import type {
   FieldAvailabilityQuery,
   FdmRegionMembershipResource,
   FieldMetaQuery,
+  MaterialClass,
   MeshSharedDomainManifestResource,
   MeshRegionMembershipResource,
+  SceneResource,
   VisualizationStatePatch,
   VisualizationStateResource,
   QuantityCatalogResource,
@@ -26,17 +28,29 @@ import {
   isConductorOnlyQuantityId,
 } from "@/kernel/resources/sessionPhysicsModules";
 import {
+  QUANTITY_PHYSICS_GROUP_LABELS,
+  QUANTITY_PHYSICS_GROUP_ORDER,
+  classifyQuantityPhysicsGroup,
   isAnalysisFieldQuantityId,
   fieldCatalogQuantitySupportsAirbox,
   fieldCatalogQuantitySupportsSpatialVisualization,
   isConductorTransportQuantityId,
+  isMechanicalQuantityId,
   isScalarSpatialQuantityId,
   quantityCatalogEntrySupportsAnyAirboxVisualization,
   quantityCatalogEntrySupportsAirbox,
   quantityCatalogEntrySupportsAnySpatialVisualization,
   quantityCatalogPickerItem,
   resolveCanonicalQuantityId,
+  resolveDefaultQuantityForObjectRole,
+  type QuantityPhysicsGroup,
 } from "@/kernel/api/quantityIds";
+import { resolveMaterialClass } from "@/shared/domain/material/materialLibrary";
+import {
+  isElasticSolidRole,
+  isMagneticRole,
+  isTransportConductorRole,
+} from "@/shared/domain/physics/objectMagneticModel";
 import {
   displayUnitItemsForSourceUnit,
   formatDisplayUnitValue,
@@ -2231,6 +2245,158 @@ export function geometryScopeVectorBudgetPatch({
   };
 }
 
+export type ObjectVisualizationMaterialScope =
+  | "magnetic"
+  | "magnetoelastic"
+  | "elastic_solid"
+  | "conductor"
+  | "nonmagnetic";
+
+export function isElasticOnlySceneDocument(
+  scene: Pick<SceneResource, "objects" | "materials" | "elasticity_modules"> | null | undefined,
+): boolean {
+  if (!scene) return false;
+  const objects = scene.objects ?? [];
+  const hasSolidOrElasticity =
+    objects.some((obj) => isElasticSolidRole(obj.role)) ||
+    (scene.elasticity_modules?.length ?? 0) > 0;
+  if (!hasSolidOrElasticity) return false;
+  const hasMagneticObject = objects.some((obj) => isMagneticRole(obj.role));
+  if (hasMagneticObject) return false;
+  const hasMagneticMaterial = (scene.materials ?? []).some(
+    (mat) => resolveMaterialClass(mat) !== "elastic_solid",
+  );
+  return !hasMagneticMaterial;
+}
+
+export function resolveObjectVisualizationMaterialScope({
+  object,
+  scene,
+}: {
+  object: NonNullable<SceneResource["objects"]>[number] | null | undefined;
+  scene?: Pick<
+    SceneResource,
+    "objects" | "materials" | "elasticity_modules" | "magnetoelastic_modules"
+  > | null;
+}): ObjectVisualizationMaterialScope {
+  if (!object) {
+    return isElasticOnlySceneDocument(scene) ? "elastic_solid" : "magnetic";
+  }
+  if (isElasticSolidRole(object.role)) {
+    return "elastic_solid";
+  }
+  if (isTransportConductorRole(object.role)) {
+    return "conductor";
+  }
+  const matRef = object.material_ref?.trim() ?? "";
+  const assignedMat = matRef
+    ? scene?.materials?.find((mat) => mat.id === matRef)
+    : undefined;
+  const materialClass = assignedMat ? resolveMaterialClass(assignedMat) : null;
+  if (materialClass === "elastic_solid") {
+    return "elastic_solid";
+  }
+  const hasElasticityModule = (scene?.elasticity_modules ?? []).some(
+    (mod) => (mod as { object_id?: unknown })?.object_id === object.id,
+  );
+  const hasMagnetoelasticModule = (scene?.magnetoelastic_modules ?? []).some(
+    (mod) => (mod as { object_id?: unknown })?.object_id === object.id,
+  );
+  const stackHasMechanics = (object.physics_stack ?? []).some((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const rec = entry as { kind?: unknown; enabled?: unknown };
+    if (rec.enabled === false) return false;
+    const kind = typeof rec.kind === "string" ? rec.kind.trim().toLowerCase() : "";
+    return kind === "elasticity" || kind === "magnetoelastic";
+  });
+  if (
+    isMagneticRole(object.role) &&
+    (materialClass === "magnetoelastic" ||
+      hasElasticityModule ||
+      hasMagnetoelasticModule ||
+      stackHasMechanics)
+  ) {
+    return "magnetoelastic";
+  }
+  if (isMagneticRole(object.role)) {
+    return "magnetic";
+  }
+  return "nonmagnetic";
+}
+
+export function resolveDefaultObjectVisualizationQuantityId(
+  target:
+    | {
+        readonly role?: string | null;
+        readonly materialClass?: MaterialClass | null;
+        readonly materialScope?: ObjectVisualizationMaterialScope | null;
+        readonly elasticOnlyScene?: boolean;
+      }
+    | null
+    | undefined,
+  quantities?: readonly (
+    | string
+    | { readonly id?: string; readonly quantity_id?: string; readonly value?: string }
+  )[] | null,
+): string {
+  const isElastic =
+    target?.materialScope === "elastic_solid" ||
+    isElasticSolidRole(target?.role) ||
+    target?.materialClass === "elastic_solid" ||
+    target?.elasticOnlyScene === true;
+  if (!isElastic) {
+    return "m";
+  }
+  const availableIds = quantities
+    ?.map((item) =>
+      typeof item === "string"
+        ? item
+        : item.id ?? item.quantity_id ?? item.value ?? "",
+    )
+    .filter((id) => id.length > 0);
+  return resolveDefaultQuantityForObjectRole("solid", "elastic_solid", availableIds);
+}
+
+export interface GroupedVisualizationQuantityItems<
+  Item extends { readonly value: string; readonly label: string; readonly disabled?: boolean },
+> {
+  readonly group: QuantityPhysicsGroup;
+  readonly label: string;
+  readonly items: readonly Item[];
+}
+
+export function groupVisualizationQuantityItems<
+  Item extends { readonly value: string; readonly label: string; readonly disabled?: boolean },
+>(
+  items: readonly Item[],
+  quantityCatalog?: QuantityCatalogResource | null,
+): readonly GroupedVisualizationQuantityItems<Item>[] {
+  const buckets = new Map<QuantityPhysicsGroup, Item[]>();
+  const catalogByCanonicalId = new Map<
+    string,
+    QuantityCatalogResource["quantities"][number]
+  >();
+  for (const entry of quantityCatalog?.quantities ?? []) {
+    catalogByCanonicalId.set(resolveCanonicalQuantityId(entry.id), entry);
+  }
+  for (const item of items) {
+    const entry = catalogByCanonicalId.get(resolveCanonicalQuantityId(item.value));
+    const group = classifyQuantityPhysicsGroup(item.value, {
+      domain: entry?.domain,
+      category: (entry as { category?: string | null } | undefined)?.category,
+    });
+    const list = buckets.get(group) ?? [];
+    list.push(item);
+    buckets.set(group, list);
+  }
+  return QUANTITY_PHYSICS_GROUP_ORDER.flatMap((group) => {
+    const groupItems = buckets.get(group);
+    return groupItems && groupItems.length > 0
+      ? [{ group, label: QUANTITY_PHYSICS_GROUP_LABELS[group], items: groupItems }]
+      : [];
+  });
+}
+
 export function visualizationQuantityItems(
   activeQuantityId: string,
   targetKind?: VisualizationTargetKind,
@@ -2240,11 +2406,20 @@ export function visualizationQuantityItems(
   authoredMagnetizationAvailable = false,
   conductor = false,
   acDcActive = true,
+  elasticSolid = false,
 ): Array<{ disabled?: boolean; label: string; value: string }> {
   const supportsTarget = targetKind === "airbox"
     ? quantityCatalogEntrySupportsAnyAirboxVisualization
     : quantityCatalogEntrySupportsAnySpatialVisualization;
-  const allowsQuantityForTarget = (quantityId: string): boolean => {
+  const allowsQuantityForTarget = (quantityId: string, domain?: string | null): boolean => {
+    if (elasticSolid) {
+      const normalizedDomain = domain?.trim().toLowerCase() ?? "";
+      return (
+        normalizedDomain === "mechanical_domain" ||
+        normalizedDomain === "mechanical" ||
+        isMechanicalQuantityId(quantityId)
+      );
+    }
     if (!conductor && isConductorOnlyQuantityId(quantityId)) {
       return false;
     }
@@ -2254,13 +2429,13 @@ export function visualizationQuantityItems(
     return true;
   };
   const capabilityItems = quantityCatalog?.quantities.flatMap((quantity) =>
-    supportsTarget(quantity) && allowsQuantityForTarget(quantity.id)
+    supportsTarget(quantity) && allowsQuantityForTarget(quantity.id, quantity.domain)
       ? [quantityCatalogPickerItem(quantity, quantity.label || quantity.id)]
       : [],
   ) ?? [];
   const fieldItems = fieldCatalog?.quantities.flatMap((quantity) => {
     if (!fieldCatalogQuantitySupportsSpatialVisualization(quantity)) return [];
-    if (!allowsQuantityForTarget(quantity.quantity_id)) return [];
+    if (!allowsQuantityForTarget(quantity.quantity_id, quantity.domain)) return [];
     if (targetKind === "airbox" && quantity.domain !== "full_domain") return [];
     return [{
       label: quantity.label || resolveCanonicalQuantityId(quantity.quantity_id),
@@ -2293,7 +2468,7 @@ export function visualizationQuantityItems(
       : fieldItems;
   const targetAwareItems = baseItems.map((item) => {
     const canonicalId = resolveCanonicalQuantityId(item.value);
-    if (authoredMagnetizationAvailable && targetKind !== "airbox" && canonicalId === "m") {
+    if (!elasticSolid && authoredMagnetizationAvailable && targetKind !== "airbox" && canonicalId === "m") {
       return item;
     }
     const availability = targetAvailability?.get(canonicalId);
@@ -2307,6 +2482,7 @@ export function visualizationQuantityItems(
   // enabled selectable so the inspector never shows "No compatible field
   // available" for a texture that is visibly rendered in the 3D viewport.
   const authoredMTextureItem =
+    !elasticSolid &&
     authoredMagnetizationAvailable &&
     targetKind !== "airbox" &&
     !targetAwareItems.some(
@@ -2335,6 +2511,10 @@ export function visualizationQuantityItems(
         resolveCanonicalQuantityId(activeQuantityId),
     )
   ) {
+    return enrichedItems;
+  }
+
+  if (elasticSolid && !allowsQuantityForTarget(activeQuantityId)) {
     return enrichedItems;
   }
 
@@ -2456,6 +2636,11 @@ export function quantitySourcePatch(
     if (settings.surfaceColorSource !== "colormap") {
       patch.surfaceColorSource = "colormap";
     }
+    return patch;
+  }
+
+  if (isMechanicalQuantityId(activeQuantityId) && settings.surfaceColorSource === "orientation") {
+    patch.surfaceColorSource = "magnitude";
     return patch;
   }
 
