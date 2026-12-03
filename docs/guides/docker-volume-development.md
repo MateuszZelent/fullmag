@@ -227,6 +227,29 @@ uruchamia ten sam frontend. Zachowuje cache oraz storage hosta. Nie jest komend�
 bez równoległych klientów wysyłających polecenia do tej grupy; odczyt health
 nie jest dowodem opróżnienia wszystkich kolejek aplikacji.
 
+### Zatrzymanie po utracie obserwacji działającego runtime
+
+Jeżeli API zamknęło przyjmowanie obliczeń z powodu `runtime_supervision`
+i `live_probe_failed`, a natywny proces znów odpowiada, operator może
+zatrzymać przypiętą grupę Linux DEV z pustym magazynem przyjętych zadań.
+Potrzebne są SHA-256 terminalu pierwotnego startu, identyfikator i SHA-256
+ostatniej udanej iteracji oraz SHA-256 bieżących plików `process-tree.json`,
+blokady API i natywnego `docker-all.json`.
+
+```text
+python3 -B scripts/docker_dev.py --repo-root <checkout> restart-idle-volume \
+  --attempt <development> --config-sha256 <compose-sha> --source-root <checkout> \
+  --port <port> --stop-only --fenced-idle-pins <development-sha> <iteration> \
+  <iteration-sha> <process-sha> <fence-sha> <native-config-sha> --preview-fenced-idle
+```
+
+Po sprawdzeniu wyniku wywołaj identyczne polecenie bez `--preview-fenced-idle`.
+Pod blokadą grupy launcher ponownie sprawdza właściciela, konfigurację, stan
+przyjęć i rezerwacje. SIGTERM uruchamia istniejący drain. Sukces wymaga
+receiptu `drained` dla tego samego właściciela oraz zatrzymania obu usług.
+Przekroczenie limitu oczekiwania pozostawia blokadę i dowody operacji.
+Udany stop pozwala użyć zwykłego `just docker-dev <checkout> <port>`.
+
 Opcjonalny ostatni argument `true` recepty `docker-dev-restart-idle` przekazuje
 istniejący tryb `--allow-prepared-session`. Pozwala zachować nigdy niewykonane,
 wstrzymane zadania Study również po zakończonym zadaniu. Nadal wymagane są
