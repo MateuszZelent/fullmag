@@ -254,7 +254,10 @@ describe("TrajectoryPostprocessPlugin (Task 6)", () => {
       ): Promise<TResponse> {
         if (path.endsWith("/run")) {
           const spec = opts.body as TrajectoryPipelineSpec;
-          return runLocalTrajectoryTransform(spec) as TResponse;
+          return {
+            ...runLocalTrajectoryTransform(spec),
+            synthetic_fallback: false,
+          } as TResponse;
         }
         throw new Error(`Unexpected path: ${path}`);
       },
@@ -358,6 +361,7 @@ describe("TrajectoryPostprocessPlugin (Task 6)", () => {
           }
           const computed: TrajectoryPostprocessResult = {
             ...runLocalTrajectoryTransform(spec),
+            synthetic_fallback: false,
             cached: false,
             frequencies_hz: [5e9, 10e9, 15e9, 20e9],
             psd: [0.1, 0.35, 1.0, 0.2],
@@ -590,5 +594,87 @@ describe("TrajectoryPostprocessPlugin (Task 6)", () => {
     expect(REPLACEMENT_POSTPROCESS_MODULE_ID).toBe("analysis.postprocess");
     expect(FORWARDED_METADATA).toBe(POSTPROCESS_MODULE_METADATA);
     expect(POSTPROCESS_OPERATIONS).toHaveLength(5);
+  });
+
+  it("pins source before await during runSinglePipeline and isolates errors/synthetic fallbacks from quantitative modules", async () => {
+    const sourceA: StandaloneFileAnalysisSource = {
+      kind: "standalone-file",
+      id: "standalone-file:/data/run-A/traj.zarr",
+      path: "/data/run-A/traj.zarr",
+      format: "zarr_v3",
+      label: "run-A",
+    };
+    const sourceB: StandaloneFileAnalysisSource = {
+      kind: "standalone-file",
+      id: "standalone-file:/data/run-B/traj.zarr",
+      path: "/data/run-B/traj.zarr",
+      format: "zarr_v3",
+      label: "run-B",
+    };
+
+    let releaseRun!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseRun = resolve;
+    });
+    const transport: TrajectoryApiTransport = {
+      async requestJson<TResponse, TBody = unknown>(
+        _path: string,
+        opts: { body?: TBody },
+      ): Promise<TResponse> {
+        const spec = opts.body as TrajectoryPipelineSpec;
+        await gate;
+        if (spec.path.includes("missing")) {
+          throw new ControlRoomApiError("File not found", 404);
+        }
+        return {
+          ...runLocalTrajectoryTransform(spec),
+          synthetic_fallback: false,
+        } as TResponse;
+      },
+    };
+
+    const context = createAnalysisContextStore({ activeSource: sourceA });
+    const registry = createDerivedDatasetRegistry();
+    const controller = createPostprocessWorkspaceController({
+      analysisContext: context,
+      derivedRegistry: registry,
+      clientOptions: { transport, sessionless: true },
+    });
+    controller.syncFromAnalysisContext();
+
+    // Start FFT on source A, then switch activeSource to B before await completes
+    const pending = controller.runSinglePipeline();
+    context.setActiveSource(sourceB);
+    releaseRun();
+    const outcome = await pending;
+
+    expect(outcome).not.toBeNull();
+    // Derived dataset MUST belong to pinned source A, never newly active source B
+    expect(outcome?.derivedDataset.parentSourceId).toBe(sourceA.id);
+    expect(registry.listForSource(sourceA.id)).toHaveLength(1);
+    expect(registry.listForSource(sourceB.id)).toHaveLength(0);
+    // Source B's active derived dataset must NOT be polluted by source A's late response
+    expect(context.get().activeSource?.id).toBe(sourceB.id);
+    expect(context.get().activeDerivedDatasetId).toBeNull();
+
+    // Missing file MUST error by default (no silent synthetic fallback)
+    const missingOutcome = await controller.runSinglePipeline({
+      specOverride: { path: "/data/missing.zarr" },
+    });
+    expect(missingOutcome).toBeNull();
+    expect(controller.get().runSingleError).toContain("File not found");
+
+    // Explicit fallbackToLocal synthetic result must NOT enter quantitative resonance/dispersion modules
+    const synthController = createPostprocessWorkspaceController({
+      analysisContext: createAnalysisContextStore({ activeSource: sourceB }),
+      derivedRegistry: registry,
+      clientOptions: { transport, sessionless: true, fallbackToLocal: true },
+    });
+    const synthOutcome = await synthController.runSinglePipeline({
+      specOverride: { path: "/data/missing.zarr" },
+    });
+    expect(synthOutcome?.result.synthetic_fallback).toBe(true);
+    expect(synthOutcome?.derivedDataset.isSynthetic).toBe(true);
+    expect(synthOutcome?.derivedDataset.compatibleModules).toEqual([POSTPROCESS_MODULE_ID]);
   });
 });
