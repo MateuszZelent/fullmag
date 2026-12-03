@@ -1062,11 +1062,14 @@ def test_7_e2e_mixed_airbox_submesh_p01_and_krylov_amg_receipt() -> None:
         assert pay_p01 is not None
         p01_summaries[label] = pay_p01
     for key in ("final_total_energy", "final_e_el", "final_e_mel", "final_e_kin_el"):
-        assert (
-            p01_summaries["m_only"][key]
-            == p01_summaries["m_u_eps"][key]
-            == p01_summaries["empty"][key]
-        ), f"FEM GPU P0.1 save-list invariance broken for {key}: {p01_summaries}"
+        # Identical CUDA FP64 solves can vary by ~1 ULP (~1e-16 relative) from parallel
+        # GPU reduction ordering; 1e-14 still fails closed on any save-list coupling bug.
+        ref_val = float(p01_summaries["m_only"][key])
+        for label in ("m_u_eps", "empty"):
+            cand_val = float(p01_summaries[label][key])
+            assert math.isclose(ref_val, cand_val, rel_tol=1.0e-14, abs_tol=1.0e-35), (
+                f"FEM GPU P0.1 save-list invariance broken for {key} ({label}): {p01_summaries}"
+            )
 
     # 7c. E2E forced Krylov-AMG (pcg_boomeramg_rbm) verifying coarse_relax_type == 18 & zero hot-loop transfers
     with tempfile.TemporaryDirectory(prefix="fullmag_task11_amg_") as td:

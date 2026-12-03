@@ -54,6 +54,7 @@ pub(crate) fn collect_scalar_schedules(
                     | "E_demag"
                     | "E_ext"
                     | "E_drive"
+                    | "E_ani"
                     | "E_dmi"
                     | "E_rotated_dmi"
                     | "E_mel"
@@ -318,5 +319,28 @@ mod tests {
             .expect_err("unresolved automatic output must fail closed");
 
         assert!(error.contains("unresolved automatic sampling"));
+    }
+
+    #[test]
+    fn scalar_schedules_accept_dmi_and_anisotropy_energies() {
+        let outputs = vec![
+            OutputIR::Scalar {
+                name: "E_ani".into(),
+                every_seconds: 1.0e-12,
+            },
+            OutputIR::Scalar {
+                name: "E_dmi".into(),
+                every_seconds: 1.0e-12,
+            },
+            OutputIR::Scalar {
+                name: "E_rotated_dmi".into(),
+                every_seconds: 1.0e-12,
+            },
+        ];
+
+        let schedules = collect_scalar_schedules(&outputs)
+            .expect("E_ani, E_dmi, and E_rotated_dmi must be accepted scalar schedules");
+        let names: Vec<&str> = schedules.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["E_ani", "E_dmi", "E_rotated_dmi"]);
     }
 }

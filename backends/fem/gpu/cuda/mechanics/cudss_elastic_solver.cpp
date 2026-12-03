@@ -1408,11 +1408,33 @@ bool GpuElasticCudssSolver::solve(
         launch_mask_pinned_rhs_kernel(full_.n_dofs, d_essential_mask_, d_b, d_b_masked_, stream);
         if (!rigid_bodies_.check_load(d_b_masked_, stream, transfer_audit, error)) return false;
     }
+    auto refine_direct_solution = [&]() -> bool {
+        // Up to 2 steps of device-resident iterative refinement on the certified physical
+        // residual (matching CpuMklPardisoSolver) to eliminate direct Cholesky rounding error
+        // when tight elastic_rtol (~1e-14) is requested on high-aspect-ratio domains.
+        for (int ref_it = 0;
+             ref_it < 2 && !out_result.converged && std::isfinite(out_result.true_rel_residual);
+             ++ref_it) {
+            launch_mask_pinned_rhs_kernel(lower_.n_dofs, d_pinned_mask_, d_r_true_, d_b_masked_, stream);
+            if (!check_cuda(cudaPeekAtLastError(), "mask refinement residual", error) ||
+                !apply_preconditioner_on_stream(d_b_masked_, d_z_, stream, error) ||
+                !check_cublas(cublasSetStream(cublas_handle_, stream), "refine axpy stream", error) ||
+                !check_cublas(cublasDaxpy(cublas_handle_, lower_.n_dofs, d_one_, d_z_, 1, d_x, 1),
+                              "refine x += dx", error) ||
+                !project_out_rbms(d_x, stream, error) ||
+                !certify_solution(d_b, d_x, cM, cD, cK, use_krot, stream, transfer_audit, out_result, error)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     // cK can be of order dt^2. An absolute tolerance here aliases distinct time steps.
     if (!force_pcg && !use_krot && !reference_has_krot_ &&
         cM == cM_ref_ && cD == cD_ref_ && cK == cK_ref_) {
         if (!run_direct_solve_device(d_b, d_x, stream, error) ||
-            !certify_solution(d_b, d_x, cM, cD, cK, use_krot, stream, transfer_audit, out_result, error)) return false;
+            !certify_solution(d_b, d_x, cM, cD, cK, use_krot, stream, transfer_audit, out_result, error) ||
+            !refine_direct_solution()) return false;
         if (out_result.converged) return true;
     }
 
@@ -1441,7 +1463,8 @@ bool GpuElasticCudssSolver::solve(
         if (!refactorize(dt_s > 0.0 ? dt_s : dt_ref_, cM, cD, cK, stream, error, transfer_audit)) return false;
         reference_has_krot_ = use_krot;
         if (!run_direct_solve_device(d_b, d_x, stream, error) ||
-            !certify_solution(d_b, d_x, cM, cD, cK, use_krot, stream, transfer_audit, out_result, error)) return false;
+            !certify_solution(d_b, d_x, cM, cD, cK, use_krot, stream, transfer_audit, out_result, error) ||
+            !refine_direct_solution()) return false;
         if (workspace_phase_ == WorkspacePhase::WarmSolve) workspace_phase_ = WorkspacePhase::ReusedSolve;
         out_result.triggered_refactor = true;
     }

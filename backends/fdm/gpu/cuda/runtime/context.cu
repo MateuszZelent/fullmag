@@ -4186,20 +4186,34 @@ bool context_upload_prescribed_mel(Context &ctx, uint32_t layer, const double *f
     if ((count != 1 && count != cells) || count > SIZE_MAX / (7*sizeof(double))) return false;
     for (uint64_t k = 0; k < 7*count; ++k)
         if (!std::isfinite(forms[k])) return false;
+    const bool setup_extension =
+        ctx.gpu_workspace_setup_complete &&
+        !ctx.gpu_workspace_step_active &&
+        ctx.gpu_workspace_observed_step_count == 0;
     auto &field = layer == UINT32_MAX ? ctx.prescribed_mel : ctx.multilayer_layers[layer].prescribed_mel;
     // A replacement is published only after the new coefficients arrive intact.
     double *next = nullptr;
     if (!upload_f64_array(ctx, next, forms, 7*count, "prescribed magnetoelastic energy")) {
         if (next) cudaFree(next);
+        if (setup_extension) context_mark_gpu_workspace_setup_complete(ctx);
         return false;
     }
     // A single scratch buffer serves all layers. Allocation happens only during setup.
-    if (cells > (SIZE_MAX / sizeof(double) - 1) / 3) { cudaFree(next); return false; }
+    if (cells > (SIZE_MAX / sizeof(double) - 1) / 3) {
+        cudaFree(next);
+        if (setup_extension) context_mark_gpu_workspace_setup_complete(ctx);
+        return false;
+    }
     const uint64_t capacity = 3*cells + 1;
     if (capacity > ctx.prescribed_mel_scratch_len) {
         double *scratch = nullptr;
         cudaError_t err = cudaMalloc(reinterpret_cast<void **>(&scratch), capacity*sizeof(double));
-        if (err != cudaSuccess) { cudaFree(next); set_cuda_error(ctx, "prescribed MEL workspace", err); return false; }
+        if (err != cudaSuccess) {
+            cudaFree(next);
+            if (setup_extension) context_mark_gpu_workspace_setup_complete(ctx);
+            set_cuda_error(ctx, "prescribed MEL workspace", err);
+            return false;
+        }
         if (ctx.prescribed_mel_scratch) cudaFree(ctx.prescribed_mel_scratch);
         ctx.prescribed_mel_scratch = scratch;
         ctx.prescribed_mel_scratch_len = capacity;
@@ -4208,6 +4222,9 @@ bool context_upload_prescribed_mel(Context &ctx, uint32_t layer, const double *f
     field.coefficients = next;
     field.count = count;
     ctx.has_magnetoelastic = true;
+    if (setup_extension) {
+        context_mark_gpu_workspace_setup_complete(ctx);
+    }
     return true;
 }
 

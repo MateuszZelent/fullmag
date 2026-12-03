@@ -1586,8 +1586,10 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
         s.exchange()
         s.disable_demag()
         s.b_ext(0.0, 0.0, 0.16)
+        # Roller symmetry places the lowest phonon doublet (~73.3 GHz) right above the
+        # uniform Kittel mode (4.47 GHz) and the 3 first standing spin-wave modes (~46.9 GHz).
         s.stages.add_eigenmodes(
-            count=3,
+            count=6,
             equilibrium_source="provided",
             include_demag=False,
             include_mechanics=True,
@@ -1616,7 +1618,7 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     modes_mag_only = spec_mag_only["modes"]
     modes_mech_only = spec_mech_only["modes"]
     modes_spatial_mech_only = spec_spatial_mech_only["modes"]
-    assert len(modes_mag_only) >= 3 and len(modes_mech_only) >= 3 and len(modes_spatial_mech_only) >= 3
+    assert len(modes_mag_only) >= 6 and len(modes_mech_only) >= 6 and len(modes_spatial_mech_only) >= 6
     mag_mode_A = min(modes_mag_only, key=lambda m: float(m["chi_ph"]))
     ph_mode_A = max(modes_mag_only, key=lambda m: float(m["chi_ph"]))
     mag_mode_B = min(modes_mech_only, key=lambda m: float(m["chi_ph"]))

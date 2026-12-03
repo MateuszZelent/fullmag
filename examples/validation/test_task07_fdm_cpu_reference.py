@@ -167,12 +167,41 @@ def run_mechanics_probe(case: str) -> dict[str, Any]:
 
 def load_latest_field(out_dir: Path, name: str) -> dict[str, Any]:
     field_dir = out_dir / "fields" / name
-    if not field_dir.is_dir():
-        raise AssertionError(f"Expected field directory {field_dir} to exist")
-    files = sorted(field_dir.glob("step_*.json"))
-    if not files:
-        raise AssertionError(f"No step_*.json files found in {field_dir}")
-    return json.loads(files[-1].read_text(encoding="utf-8"))
+    if field_dir.is_dir():
+        files = sorted(field_dir.glob("step_*.json"))
+        if not files:
+            raise AssertionError(f"No step_*.json files found in {field_dir}")
+        return json.loads(files[-1].read_text(encoding="utf-8"))
+    zarr_dir = out_dir / "fields" / f"{name}.zarr"
+    if zarr_dir.is_dir():
+        import csv
+
+        zarr_meta = json.loads((zarr_dir / ".zarray").read_text(encoding="utf-8"))
+        zattrs = json.loads((zarr_dir / ".zattrs").read_text(encoding="utf-8"))
+        with (zarr_dir / "samples.csv").open(encoding="utf-8") as fp:
+            rows = list(csv.DictReader(fp))
+        if not rows:
+            raise AssertionError(f"No samples recorded in {zarr_dir / 'samples.csv'}")
+        last = rows[-1]
+        dtype = np.dtype(last.get("dtype") or zarr_meta["dtype"])
+        raw = np.frombuffer((zarr_dir / last["chunk_key"]).read_bytes(), dtype=dtype)
+        cc = int(zattrs.get("component_count", 1))
+        n_cells = int(last["cell_count"])
+        if cc > 1 and zattrs.get("storage_layout") == "soa_component_major":
+            values = raw.reshape(cc, n_cells).T.reshape(-1).tolist()
+        else:
+            values = raw.reshape(-1).tolist()
+        return {
+            "observable": zattrs.get("observable", name),
+            "step": int(last["step"]),
+            "time": float(last["time"]),
+            "component_count": cc,
+            "component_order": zattrs.get("component_order", "scalar" if cc == 1 else ["x", "y", "z"]),
+            "location": zattrs.get("location", "sample"),
+            "scope": zattrs.get("scope", "full"),
+            "values": values,
+        }
+    raise AssertionError(f"Expected field directory {field_dir} or {zarr_dir} to exist")
 
 
 def field_array(snap: dict[str, Any]) -> np.ndarray:
