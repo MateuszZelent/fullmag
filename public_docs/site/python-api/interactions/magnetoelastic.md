@@ -4,8 +4,8 @@ status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-last_updated: 2026-11-26
-reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
+last_updated: 2026-12-03
+reviewed_revision: 9a857a0afdce4c58b718f64f3a09eea3689b9b6a
 ---
 
 # Magnetoelastic interaction
@@ -13,149 +13,250 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (magnetoelastic-api-problem-statement)=
 ## Problem statement
 
-`fm.Magnetoelastic` links already-authored magnetic, mechanical, and magnetostriction law objects by stable identifiers, while `fm.ElasticBody` binds an elastic geometry to an `fm.ElasticMaterial` and the mechanical dynamics mode descriptors (`fm.PrescribedStrain`, `fm.QuasistaticElasticity`, `fm.Elastodynamics`) declare the intended mechanical coupling regime.
+In stage-first FullMag studies, bidirectional magnetoelastic coupling is attached directly to
+objects: attach `fm.Elasticity` to every ferromagnetic film (`study.geometry(...)`) and
+non-magnetic elastic solid (`study.solid(...)`), attach `fm.MagnetoelasticCoupling` to each
+ferromagnet, configure boundary conditions via `body.mechanical_bc.*` and optional drives via
+`study.acoustic_drives.*`, and enable mechanics on stages (`mechanics="quasistatic" | "elastodynamics"`,
+or `include_mechanics=True` for `add_eigenmodes` / `add_frequency_response`). For pure-phonon
+(`elastic_only`) studies, omit `study.geometry(...)` and use only `study.solid(...)`.
 
-This page covers the Python authoring contract: construction validates non-empty identifier triples, elastic body links, and mechanical dynamics policy parameters in Python, while `to_ir()` emits canonical `ProblemIR` records.
+Legacy Mode 1 prescribed-strain link objects (`fm.Magnetoelastic`, `fm.ElasticBody`,
+`fm.PrescribedStrain`, `fm.QuasistaticElasticity`, `fm.Elastodynamics`) remain supported for
+backward compatibility.
 
 (python-api-interactions-magnetoelastic-governing-equations)=
 ## Governing equations
 
-Magnetoelastic coupling computes an effective anisotropy-like field $\mathbf{H}_{\mathrm{mel}} = -\frac{1}{\mu_0 M_s}\frac{\partial w_{\mathrm{mel}}(\mathbf{m}, \boldsymbol{\varepsilon})}{\partial \mathbf{m}}$ connecting magnetization $\mathbf{m}$ on `magnet`, strain state $\boldsymbol{\varepsilon}$ on `body`, and constitutive constants defined by `law`. Energy densities and bounded prescribed-strain, quasistatic, and elastodynamic regimes are documented in {doc}`../../physics/interactions/magnetoelastic/index`, {doc}`../materials/elastic-materials`, {doc}`../materials/magnetostriction-laws`, and {doc}`../boundary-conditions/mechanical-boundary-conditions`.
+Bidirectional coupling adds the magnetoelastic and Melcher rotational effective fields
+$\mathbf{H}_{\mathrm{mel}} + \mathbf{H}_{\mathrm{rot}}$ to LLG inside $\Omega_{\mathrm{mag}}$,
+and adds the magnetostrictive and antisymmetric rotational stresses
+$\boldsymbol{\sigma}^{\mathrm{mel}} + \boldsymbol{\sigma}^{\mathrm{rot}}$ to the momentum
+equation $\rho \ddot{\mathbf{u}} + \alpha_M \rho \dot{\mathbf{u}} = \nabla \cdot \boldsymbol{\sigma}^{\mathrm{tot}} + \mathbf{f}_{\mathrm{ext}}$
+on $\Omega_{\mathrm{mech}} = \Omega_{\mathrm{mag}} \cup \Omega_{\mathrm{sub}}$. For full
+continuum derivations, boundary conditions, and solver details, see
+{doc}`../../physics/interactions/magnetoelastic/index`,
+{doc}`../materials/elastic-materials`, {doc}`../materials/magnetostriction-laws`, and
+{doc}`../boundary-conditions/mechanical-boundary-conditions`.
 
 (python-api-interactions-magnetoelastic-symbols-and-si-units)=
 ## Symbols and SI units
 
-- `fm.Magnetoelastic` link identifiers (`magnet`, `body`, `law`) and `fm.ElasticBody` fields (`name`, `geometry`, `elastic_material`) are dimensionless identifiers or typed references ($1$).
-- Mechanical mode parameters: `QuasistaticElasticity.max_picard_iterations` ($1$), `QuasistaticElasticity.picard_tolerance` ($1$), and `Elastodynamics.mechanical_dt` in $\mathrm{s}$.
-- Physical magnetoelastic constants (`B1`, `B2` in $\mathrm{Pa}$, or dimensionless $\lambda_s$) and elastic moduli (`C11`, `C12`, `C44` in $\mathrm{Pa}$, density `rho` in $\mathrm{kg\,m^{-3}}$) reside on the referenced `fm.MagnetostrictionLaw` and `fm.ElasticMaterial` records.
+- Stage controls (`mechanics`, `mechanical_scheme`, `mechanical_solver`, `include_mechanics`) and
+  tolerances (`elastic_rtol`) are dimensionless ($1$).
+- Mechanical step size `mechanical_dt` uses seconds ($\mathrm{s}$).
+- Elastic moduli (`C11`..`C66`, `E`, `voigt_21`) and coupling constants (`B1`..`B4`) use pascals
+  ($\mathrm{Pa}$); density `rho` uses $\mathrm{kg\,m^{-3}}$.
+- Legacy link identifiers (`magnet`, `body`, `law`) are dimensionless strings ($1$).
 
 (python-api-interactions-magnetoelastic-assumptions-and-validity)=
 ## Assumptions and validity
 
-- `magnet`, `body`, and `law` on `fm.Magnetoelastic`, as well as `ElasticBody.name`, must be non-empty strings.
-- `fm.QuasistaticElasticity` requires `max_picard_iterations >= 1` and finite `picard_tolerance > 0`.
-- `fm.Elastodynamics` requires finite `mechanical_dt > 0` whenever supplied (when `None`, the mechanical step matches the LLG timestep).
-- Unresolved entity links or unsupported coupled mechanics regimes fail closed during planning.
+- Any ferromagnet with `film.magnetoelastic` set must also define `film.elasticity` for
+  bidirectional `quasistatic`, `elastodynamics`, `eigenmodes`, or `frequency_response` stages.
+- `study.stages.add_relax(..., mechanics=...)` accepts `"none"`, `"prescribed_strain"`, or
+  `"quasistatic"`, with finite `elastic_rtol > 0` and `mechanical_solver` in
+  `("auto", "direct", "iterative")`.
+- `study.stages.add_run(..., mechanics=...)` accepts `"none"`, `"prescribed_strain"`,
+  `"quasistatic"`, or `"elastodynamics"`, with `mechanical_scheme` in
+  `("auto", "verlet", "imex_z", "implicit_hht", "generalized_alpha", "central_difference")`.
+- `study.stages.add_eigenmodes(..., include_mechanics=True)` and
+  `add_frequency_response(..., include_mechanics=True)` require FP64 (`precision="double"`).
+- `fm.Magnetoelastic(magnet, body, law)` requires three non-empty strings.
 
 (python-api-interactions-magnetoelastic-python-api)=
 ## Python API
 
-### Constructor or function
+### Stage and object authoring entry points
 
-`fm.Magnetoelastic(magnet, body, law)`
+- Object properties: `film.elasticity = fm.Elasticity(...)`,
+  `film.magnetoelastic = fm.MagnetoelasticCoupling(...)`, `sub = study.solid(...)`,
+  `sub.elasticity = fm.Elasticity(...)`, `body.mechanical_bc.*`
+- Acoustic drives: `study.acoustic_drives.add_idt(...)`,
+  `study.acoustic_drives.add_picosecond_strain(...)`,
+  `study.acoustic_drives.add_harmonic_traction(...)`
+- Stage options: `study.stages.add_relax(..., mechanics=..., elastic_rtol=..., mechanical_solver=...)`,
+  `study.stages.add_run(..., mechanics=..., mechanical_scheme=..., mechanical_solver=..., mechanical_dt=...)`,
+  `study.stages.add_eigenmodes(..., include_mechanics=True)`,
+  `study.stages.add_frequency_response(..., include_mechanics=True)`
+- Legacy Mode 1 constructor: `fm.Magnetoelastic(magnet, body, law)`
 
 ### Parameters
 
 | Python name | Type | Default | SI unit | Validation | Meaning | FEM/FDM CPU/GPU support | ProblemIR destination |
 |---|---|---|---|---|---|---|---|
-| `magnet` | `str` | `required` | $1$ | non-empty magnet link | magnetic object link | FEM/FDM CPU/GPU: IR; coupled mechanics runtime required | `magnet` |
-| `body` | `str` | `required` | $1$ | non-empty body link | mechanical body link | FEM/FDM CPU/GPU: IR; coupled mechanics runtime required | `body` |
-| `law` | `str` | `required` | $1$ | non-empty law link | magnetostriction law link | FEM/FDM CPU/GPU: IR; coupled mechanics runtime required | `law` |
+| `study.stages.add_run.mechanics` | `str` | `"none"` | $1$ | `"none"`, `"prescribed_strain"`, `"quasistatic"`, or `"elastodynamics"` | mechanical coupling mode for a run stage | FDM/FEM CPU/GPU: validated (FP64) | `studies[].run.mechanics` |
+| `study.stages.add_run.mechanical_scheme` | `str` | `"auto"` | $1$ | `"auto"`, `"verlet"`, `"imex_z"`, `"implicit_hht"`, `"generalized_alpha"`, or `"central_difference"` | elastodynamics time integrator | FDM/FEM CPU/GPU: validated (FP64) | `studies[].run.mechanical_scheme` |
+| `study.stages.add_run.mechanical_dt` | `float \| None` | `None` | $\mathrm{s}$ | finite positive when supplied | explicit/implicit mechanical step override | FDM/FEM CPU/GPU: validated (FP64) | `studies[].run.mechanical_dt` |
+| `study.stages.add_relax.mechanics` | `str` | `"none"` | $1$ | `"none"`, `"prescribed_strain"`, or `"quasistatic"` | mechanical coupling mode for a relax stage | FDM/FEM CPU/GPU: validated (FP64) | `studies[].relax.mechanics` |
+| `study.stages.add_relax.elastic_rtol` | `float` | `1e-10` | $1$ | finite positive scalar | relative residual tolerance for quasistatic equilibrium | FDM/FEM CPU/GPU: validated (FP64) | `studies[].relax.elastic_rtol` |
+| `study.stages.add_eigenmodes.include_mechanics` | `bool \| None` | `None` | $1$ | boolean requiring active elasticity | enable coupled magnon–polaron eigenproblem | FDM/FEM CPU/GPU: validated (FP64) | `studies[].eigenmodes.include_mechanics` |
+| `study.stages.add_frequency_response.include_mechanics` | `bool \| None` | `None` | $1$ | boolean requiring active elasticity | enable coupled driven harmonic response | FDM/FEM CPU/GPU: validated (FP64) | `studies[].frequency_response.include_mechanics` |
+| `magnet` | `str` | `required` | $1$ | non-empty magnet link | legacy v1 magnetic object link | FDM/FEM CPU/GPU: legacy Mode 1 IR | `magnet` |
+| `body` | `str` | `required` | $1$ | non-empty body link | legacy v1 mechanical body link | FDM/FEM CPU/GPU: legacy Mode 1 IR | `body` |
+| `law` | `str` | `required` | $1$ | non-empty law link | legacy v1 magnetostriction law link | FDM/FEM CPU/GPU: legacy Mode 1 IR | `law` |
 
-### Companion elastic body and mechanical dynamics modes
+### Companion acoustic drives and legacy mode descriptors
 
-| Type | Parameters & defaults | Validation & SI units | ProblemIR output (`to_ir()`) |
+| Type / method | Parameters & defaults | Validation & SI units | ProblemIR output |
 |---|---|---|---|
-| `fm.ElasticBody` | `name: str`, `geometry: Geometry`, `elastic_material: ElasticMaterial` | `name` non-empty; binds geometry (`geometry.geometry_name`) and material (`elastic_material.name`) | `{"name", "geometry", "elastic_material"}` |
-| `fm.PrescribedStrain` | *(no parameters)* | no mechanical solve; reads strain/stress from `fm.MechanicalLoad` | `{"kind": "prescribed_strain"}` |
-| `fm.QuasistaticElasticity` | `max_picard_iterations: int = 3`, `picard_tolerance: float = 1e-6` | `max_picard_iterations >= 1`, `picard_tolerance > 0` ($1$) | `{"kind": "quasistatic_elasticity", "max_picard_iterations", "picard_tolerance"}` |
-| `fm.Elastodynamics` | `mechanical_dt: float \| None = None` | `mechanical_dt > 0` ($\mathrm{s}$) when supplied | `{"kind": "elastodynamics", ...}` |
+| `study.acoustic_drives.add_idt(...)` | `drive_id`, `target`, `surface`, `center_m`, `direction`, `pitch_m`, `finger_pairs`, `aperture_m`, `traction_amplitude_pa`, `frequency_hz`, `metallization_ratio=0.5`, `phase_rad=0.0`, `envelope=None` | `pitch_m`, `aperture_m` ($\mathrm{m}$), traction ($\mathrm{Pa}$), `frequency_hz` ($\mathrm{Hz}$) | `acoustic_drives[]` (`kind="idt_surface_traction"`) |
+| `study.acoustic_drives.add_picosecond_strain(...)` | `drive_id`, `target`, `surface`, `sigma_peak_pa`, `absorption_depth_m`, `t0_s`, `tau_rise_s`, `tau_cool_s`, `spot_radius_m=None` | peak stress ($\mathrm{Pa}$), depth ($\mathrm{m}$), times ($\mathrm{s}$) | `acoustic_drives[]` (`kind="picosecond_laser_strain"`) |
+| `study.acoustic_drives.add_harmonic_traction(...)` | `drive_id`, `target`, `surface`, `traction_phasor_pa` | `(3, 2)` `[re, im]` pairs ($\mathrm{Pa}$) | `acoustic_drives[]` (`kind="harmonic_surface_traction"`) |
+| `fm.PrescribedStrain` | *(no parameters)* | legacy Mode 1 prescribed-strain descriptor | `{"kind": "prescribed_strain"}` |
+| `fm.QuasistaticElasticity` | `max_picard_iterations=3`, `picard_tolerance=1e-6` | legacy Mode 2 descriptor | `{"kind": "quasistatic_elasticity", ...}` |
+| `fm.Elastodynamics` | `mechanical_dt=None` | legacy Mode 2 descriptor ($\mathrm{s}$) | `{"kind": "elastodynamics", ...}` |
 
 ### Stage-first example
 
 ```python
-# %%
+# %% Stage-first bidirectional YIG/GGG coupled study (relax -> elastodynamics -> eigenmodes)
 import fullmag as fm
 
-study = fm.study("magnetoelastic-example")
-study.objects.mesh.defaults(maximum_element_size=5e-9)
-film_box = fm.Box(size=(100e-9, 20e-9, 5e-9))
-film = study.geometry(film_box, name="film")
-film.Ms = 800.0e3
-film.Aex = 13.0e-12
-film.alpha = 0.02
-film.m = fm.texture.uniform(1.0, 0.0, 0.0)
-study.stages.add_relax(stage_id="mel-relax", dt=5e-13, max_steps=1)
+study = fm.study("yig_ggg_coupled_api_example")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.mode("strict")
+study.cell(20e-9, 20e-9, 10e-9)
+study.pbc(x=1, y=1, z=0)
 
-# %%
-elastic_mat = fm.ElasticMaterial(
-    name="ni-elastic",
-    C11=250.0e9,
-    C12=160.0e9,
-    C44=118.0e9,
-    rho=8908.0,
+ggg = study.solid(
+    fm.Box(40e-9, 40e-9, 100e-9).translate((0.0, 0.0, -50e-9)),
+    name="GGG",
+    object_id="ggg",
 )
-elastic_body = fm.ElasticBody(
-    name="substrate",
-    geometry=film_box,
-    elastic_material=elastic_mat,
+ggg.elasticity = fm.Elasticity(
+    symmetry="cubic", rho=7080.0, C11=285.7e9, C12=114.9e9, C44=90.2e9
 )
-law = fm.MagnetostrictionLaw(
-    name="cubic-law",
+ggg.mechanical_bc.clamped(faces=("z-",))
+
+yig = study.geometry(
+    fm.Box(40e-9, 40e-9, 40e-9).translate((0.0, 0.0, 20e-9)),
+    name="YIG",
+    object_id="yig",
+)
+yig.Ms = 140.0e3
+yig.Aex = 3.7e-12
+yig.alpha = 1.0e-3
+yig.m = fm.texture.uniform(0.0, 0.0, 1.0)
+yig.elasticity = fm.Elasticity(
+    symmetry="cubic", rho=5170.0, C11=269.0e9, C12=107.7e9, C44=76.4e9
+)
+yig.magnetoelastic = fm.MagnetoelasticCoupling(
     kind="cubic",
-    B1=6.2e6,
-    B2=4.3e6,
+    B1=3.48e5,
+    B2=6.96e5,
+    include_rotation=True,
+    anisotropy_reference="stress_free",
 )
-strain_load = fm.MechanicalLoad(
-    kind="prescribed_strain",
-    strain=(1.0e-4, 0.0, 0.0, 0.0, 0.0, 0.0),
+yig.mechanical_bc.traction_free(faces=("z+",))
+
+study.exchange()
+study.b_ext(0.18, theta=0.0, phi=0.0)
+study.stages.add_relax(
+    stage_id="eq",
+    algorithm="projected_gradient_bb",
+    mechanics="quasistatic",
+    elastic_rtol=1.0e-10,
 )
-mechanics_mode = fm.PrescribedStrain()
-value = fm.Magnetoelastic(magnet="film", body="substrate", law="cubic-law")
-canonical_ir = value.to_ir()
+study.stages.add_run(
+    5.0e-12,
+    stage_id="td",
+    mechanics="elastodynamics",
+    mechanical_scheme="verlet",
+)
+study.stages.add_eigenmodes(
+    stage_id="modes",
+    count=6,
+    k_sampling=fm.KPoint("KZ", (0.0, 0.0, 8.17e6)),
+    include_demag=False,
+    include_mechanics=True,
+)
+
+# %% Verify lowered ProblemIR contains both elasticity and magnetoelastic modules
+ir = study.to_ir(stage_index=1)
+assert len(ir["elasticity_modules"]) == 2
+assert len(ir["magnetoelastic_modules"]) == 1
 ```
 
 (python-api-interactions-magnetoelastic-problem-ir)=
 ## ProblemIR
 
-`value.to_ir()` emits `{"kind": "magnetoelastic", "magnet": ..., "body": ..., "law": ...}` referencing the authored entities by stable identifier. `fm.ElasticBody.to_ir()` emits `{"name": ..., "geometry": ..., "elastic_material": ...}`, and the mechanical dynamics mode classes emit `{"kind": "prescribed_strain"}`, `{"kind": "quasistatic_elasticity", ...}`, or `{"kind": "elastodynamics", ...}`.
+Calling `study.to_ir()` lowers per-object mechanics into top-level `elasticity_modules[]`,
+`magnetoelastic_modules[]`, `mechanical_bcs[]`, and `acoustic_drives[]` arrays alongside stage
+mechanics fields (`mechanics`, `mechanical_scheme`, `mechanical_solver`, `elastic_rtol`,
+`include_mechanics`). Legacy `fm.Magnetoelastic.to_ir()` emits
+`{"kind": "magnetoelastic", "magnet": ..., "body": ..., "law": ...}`.
 
 (python-api-interactions-magnetoelastic-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves the exact magnetic/mechanical/law identifier triples, elastic body bindings, and mechanical dynamics policy in `ProblemIR` independently of `resolved execution`. `Validation errors` reject empty link strings, non-positive Picard tolerances, or non-positive mechanical timesteps, while `unsupported combinations` (such as coupled `fm.QuasistaticElasticity` or `fm.Elastodynamics` on backends lacking coupled mechanics runtime support) fail closed at planning.
+- **Requested intent** stores all elastic and magnetoelastic modules, boundary conditions, acoustic
+  drives, and stage policies verbatim in `ProblemIR` independently of **resolved execution**.
+- **Validation errors** reject missing `.elasticity` on coupled ferromagnets, unknown drive target
+  object IDs, invalid stage modes or tolerances, and empty legacy link strings before planning.
+- **Unsupported combinations** (such as `Float32` coupled/spectral/FEM mechanics, `Hybrid`
+  coupling, `include_shape_rotation=True`, `include_barnett_field=True`, or magnetic terms in a
+  zero-magnet `elastic_only` study) fail closed at planning without silent fallback.
 
 (python-api-interactions-magnetoelastic-discrete-realization)=
 ## Discrete realization
 
-The Python contract supplies typed reference identifiers and mechanical regime policies in `ProblemIR`; evaluating strain-coupled effective fields and magnetoelastic energy on FEM or FDM discretizations is owned by the solver backends across the four execution lanes:
-
 | Backend lane | Authoring & IR | Runtime status & discretization notes |
 |---|---|---|
-| FEM CPU | Supported | IR lowering supported; prescribed-strain magnetoelastic field evaluation and coupled elasticity follow FEM mechanics runtime qualification and fail closed where unimplemented. |
-| FEM GPU | Supported | IR lowering supported; unsupported coupled mechanics regimes fail closed at planning. |
-| FDM CPU | Supported | IR lowering supported; prescribed-strain magnetoelastic effective field evaluation where enabled, with coupled elastodynamics failing closed unless supported. |
-| FDM GPU | Supported | IR lowering supported; unsupported coupled mechanics regimes fail closed at planning. |
+| FEM CPU | Supported | Validated (`G1`–`G8`, 4-rank MPI `G8`, `elastic_only`): `SubMesh`, `Generalized-alpha`, `Central Difference`, `PGBB`/`NCG`, `oneMKL PARDISO`, `MUMPS`, `SLEPc EPS_GNHEP`. |
+| FEM GPU | Supported | Validated (`G1`–`G8`, `elastic_only`, RTX 4080 SUPER): `GpuElasticCudssSolver` Frozen-Factor PCG, `libCEED` PA + `Hypre 3.1.0` `BoomerAMG`, complex `cuDSS` Block-Ritz & driven response. |
+| FDM CPU | Supported | Validated (`G1`–`G8`, `elastic_only`): Virieux, 4-grid Lebedev, `HEVI IMEX-z`, `SpectralZThomasPCG`, `oneMKL PARDISO`, 1D-$z$ Floquet `zgeev`, 3D Harmonic Balance. |
+| FDM GPU | Supported | Validated (`G1`–`G8`, `elastic_only`, RTX 4080 SUPER): 3.5D ping-pong CUDA `Verlet`/`IMEX-z`, `cuDSS`/`GMG`, `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic Balance. |
 
 (python-api-interactions-magnetoelastic-implementation-mapping)=
 ## Implementation mapping
 
-The authoritative Python implementations are `packages/fullmag-py/src/fullmag/model/energy.py` (`class Magnetoelastic`), `packages/fullmag-py/src/fullmag/model/mechanics.py` (`class ElasticBody`, `class ElasticMaterial`, `class MagnetostrictionLaw`, `class MechanicalLoad`), and `packages/fullmag-py/src/fullmag/model/dynamics.py` (`class PrescribedStrain`, `class QuasistaticElasticity`, `class Elastodynamics`).
+Python authoring lives in `packages/fullmag-py/src/fullmag/world.py` (`class SolidHandle`,
+`class MechanicalBoundaryHandle`, `class StudyAcousticDriveRegistry`, `add_relax`, `add_run`,
+`add_eigenmodes`, `add_frequency_response`), `packages/fullmag-py/src/fullmag/model/mechanics.py`
+(`class Elasticity`, `class MagnetoelasticCoupling`, drive classes, `class ElasticBody`),
+`packages/fullmag-py/src/fullmag/model/energy.py` (`class Magnetoelastic`), and
+`packages/fullmag-py/src/fullmag/model/dynamics.py` (`class PrescribedStrain`,
+`class QuasistaticElasticity`, `class Elastodynamics`).
 
 (python-api-interactions-magnetoelastic-validation)=
 ## Validation
 
-Focused repository unit tests covering magnetoelastic reference serialization include `test_magnetoelastic_links_round_trip`. Coupled runtime and Control Room behavior require separate qualification.
+All four lanes are verified end-to-end by `examples/validation/magnetoelastic_g1_variational_fd.py`
+through `magnetoelastic_g8_four_lane_parity.py` (including 4-rank MPI `G8`) and
+`examples/validation/test_task15b_pure_phonon_elastic_only.py`. See
+{doc}`../../examples/magnetoelastic/index` for worked scripts and measured results.
 
 (python-api-interactions-magnetoelastic-limitations)=
 ## Limitations and Control Room
 
-Control Room has no dedicated interactive editor for `fm.Magnetoelastic`, `fm.ElasticBody`, or the mechanical dynamics mode classes; author magnetoelastic couplings in Python scripts. See {doc}`/frontend/capability-register`.
+Coupled elastodynamics, spectral magnon–polarons, and FEM mechanics require FP64 (`double`).
+Check {doc}`/frontend/capability-register` for Control Room coverage of magnetoelastic inspectors
+and `FMVP v5` mechanical field streaming (`u`, `u_dot`, `eps`, `sigma:von_mises`).
 
 (python-api-interactions-magnetoelastic-scientific-bibliography)=
 ## Scientific bibliography
 
-- C. Kittel, “Physical Theory of Ferromagnetic Domains,” *Reviews of Modern Physics* **21**(4), 541–583 (1949), [doi:10.1103/RevModPhys.21.541](https://doi.org/10.1103/RevModPhys.21.541).
-- F. Vanderveken, J. Mulkers, J. Leliaert, B. Van Waeyenberge, B. Sorée, O. Zografos, F. Ciubotaru, and C. Adelmann, “Finite difference magnetoelastic simulator,” *Open Research Europe* **1**, 35 (2021), [doi:10.12688/openreseurope.13302.1](https://doi.org/10.12688/openreseurope.13302.1).
-- L. D. Landau and E. M. Lifshitz, *Theory of Elasticity*, 3rd ed., Pergamon / Elsevier, [doi:10.1016/C2013-0-03754-0](https://doi.org/10.1016/C2013-0-03754-0).
+- C. Kittel, “Interaction of Spin Waves and Ultrasonic Waves in Ferromagnetic Crystals,”
+  *Physical Review* **110**(4), 836–841 (1958),
+  [doi:10.1103/PhysRev.110.836](https://doi.org/10.1103/PhysRev.110.836).
+- F. Vanderveken *et al.*, “Finite difference magnetoelastic simulator,” *Open Research Europe*
+  **1**, 35 (2021), [doi:10.12688/openreseurope.13302.1](https://doi.org/10.12688/openreseurope.13302.1).
+- P. Flauger *et al.*, “Modeling magnetoelastic wave interactions in magnetic films and
+  heterostructures: A finite-difference approach,” *Physical Review Applied* **25**(3) (2026),
+  [doi:10.1103/9txq-sc8f](https://doi.org/10.1103/9txq-sc8f).
 
 (python-api-interactions-magnetoelastic-source-code-index)=
 ## Source code index
 
 | Source path | Symbol | Responsibility |
 |---|---|---|
-| [`packages/fullmag-py/src/fullmag/model/energy.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/energy.py#L477) | `class Magnetoelastic` | public magnetoelastic link constructor and IR lowering |
-| [`packages/fullmag-py/src/fullmag/model/mechanics.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/mechanics.py#L60) | `class ElasticBody` | elastic domain binding geometry and elastic material |
-| [`packages/fullmag-py/src/fullmag/model/dynamics.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/dynamics.py#L208) | `class PrescribedStrain` | prescribed strain/stress mechanical regime |
-| [`packages/fullmag-py/src/fullmag/model/dynamics.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/dynamics.py#L220) | `class QuasistaticElasticity` | quasistatic bidirectional Picard elasticity mode |
-| [`packages/fullmag-py/src/fullmag/model/dynamics.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/dynamics.py#L251) | `class Elastodynamics` | full coupled elastodynamics mode descriptor |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class Elasticity` | per-object 7-class linear elasticity module |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class MagnetoelasticCoupling` | per-object bidirectional magnetoelastic coupling |
+| `packages/fullmag-py/src/fullmag/world.py` | `class StudyAcousticDriveRegistry` | study-scoped IDT, picosecond laser, and harmonic traction drive registry |
+| `packages/fullmag-py/src/fullmag/model/energy.py` | `class Magnetoelastic` | legacy Mode 1 magnetoelastic link constructor and IR lowering |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class ElasticBody` | legacy Mode 1 elastic domain binding |
+| `packages/fullmag-py/src/fullmag/model/dynamics.py` | `class PrescribedStrain` | legacy prescribed-strain descriptor |
+| `packages/fullmag-py/src/fullmag/model/dynamics.py` | `class QuasistaticElasticity` | legacy quasistatic elasticity descriptor |
+| `packages/fullmag-py/src/fullmag/model/dynamics.py` | `class Elastodynamics` | legacy elastodynamics descriptor |

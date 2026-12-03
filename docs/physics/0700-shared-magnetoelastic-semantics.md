@@ -1,8 +1,8 @@
 # Shared magnetoelastic semantics
 
-- Status: reference contract (v2 bidirectional phonon–magnetoelastic foundation)
+- Status: validated reference contract (v2 bidirectional phonon–magnetoelastic foundation)
 - Owners: fullmag-core
-- Last updated: 2026-11-26
+- Last updated: 2026-12-03
 - Related specs: `docs/specs/problem-ir-magnetoelastic-v1.md`, `docs/specs/mechanical-bc-policy-v0.md`, `docs/specs/output-naming-policy-magnetoelastic-v1.md`
 - Related physics notes: `docs/physics/0710-fdm-magnetoelastic-small-strain.md`, `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md`, `docs/physics/0725-coupled-magnon-polaron-frequency-domain.md`
 
@@ -38,10 +38,10 @@ interaction** spanning four execution modes across all four backend lanes (`FDM 
 
 | Solver | Device | Status | Scope and evidence summary |
 |---|---|---|---|
-| FDM | CPU | `documented` | Mode 1 `prescribed_strain` (AoS + SoA) implemented in `crates/fullmag-engine`; bidirectional Virieux/IMEX-$z$ (`0710`) and spectral (`0725`) contracts planned in PR-2..PR-6. |
-| FDM | GPU | `documented` | Shared continuum physics applies identically; CUDA Virieux/IMEX-$z$ and Mode 1/2/3 GPU kernels planned in PR-4 (`0710`), runtime parity not yet qualified. |
-| FEM | CPU | `documented` | Mode 1 `prescribed_strain` implemented in `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp`; `SubMesh`/PARDISO/ParMETIS bidirectional FEM (`0720`) and coupled `(k, ω)` (`0725`) planned in PR-5..PR-6. |
-| FEM | GPU | `documented` | Mode 1 CUDA kernels source-visible in `magnetoelastic_kernels.cu`; `cuDSS`/`libCEED`/`Hypre` bidirectional FEM (`0720`) planned in PR-5, GPU runtime parity not yet qualified. |
+| FDM | CPU | `validated` | Mode 1 `prescribed_strain`, bidirectional Virieux / 4-grid Lebedev / `IMEX-z` elastodynamics, quasistatic RBM equilibrium, 1D-$z$ Floquet / 3D Harmonic Balance (`0710`, `0725`), and zero-magnet `elastic_only` mode verified in FP64 against gates `G1`–`G8` and pure-phonon analytical benchmarks. |
+| FDM | GPU | `validated` | Device-resident CUDA 3.5D ping-pong Virieux `Verlet` / `IMEX-z`, `cuDSS` / `GMG` / `SpectralZThomasPCG` quasistatics, `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic Balance (`0710`, `0725`), and `elastic_only` mode verified on RTX 4080 SUPER against `G1`–`G8` (CPU/GPU parity $< 10^{-14}$). |
+| FEM | CPU | `validated` | Mode 1 `prescribed_strain`, conforming `SubMesh`/`ParSubMesh` bidirectional FEM (`Generalized-alpha`, `Central Difference`, `PGBB`/`NCG`, `oneMKL PARDISO`, parallel `MUMPS`, `SLEPc EPS_GNHEP`, 3-weight `ParMETIS`, `0720`, `0725`), 4-rank MPI `G8`, and `elastic_only` mode verified against `G1`–`G8`. |
+| FEM | GPU | `validated` | Mode 1 CUDA kernels, `GpuElasticCudssSolver` Frozen-Factor PCG, `libCEED` PA + `Hypre 3.1.0` GPU `BoomerAMG`, complex `cuDSS` Block-Ritz and driven response (`0720`, `0725`), and `elastic_only` mode verified on RTX 4080 SUPER against `G1`–`G8` (CPU/GPU parity $< 10^{-14}$). |
 
 ---
 
@@ -357,16 +357,16 @@ P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left[\left(\eta_M + \Delta\et
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `fm.Elasticity.symmetry` | `str` | `required` | $1$ | `isotropic, cubic, hexagonal, trigonal_3m, tetragonal_4mmm, orthorhombic, or anisotropic` | crystal symmetry class selecting stiffness parameterization | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].stiffness.symmetry` |
-| `fm.Elasticity.C11` | `float \| None` | `None` | $\mathrm{Pa}$ | Born SPD with sibling elastic constants | longitudinal elastic stiffness constant $C_{11}$ | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].stiffness.c11_pa` |
-| `fm.Elasticity.C12` | `float \| None` | `None` | $\mathrm{Pa}$ | Born SPD with sibling elastic constants | off-diagonal elastic stiffness constant $C_{12}$ | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].stiffness.c12_pa` |
-| `fm.Elasticity.C44` | `float \| None` | `None` | $\mathrm{Pa}$ | finite $C_{44} > 0$ and Born SPD | shear elastic stiffness constant $C_{44}$ | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].stiffness.c44_pa` |
-| `fm.Elasticity.voigt_21` | `Sequence[float] \| None` | `None` | $\mathrm{Pa}$ | 21 finite entries forming Born SPD 6x6 matrix | full upper-triangle Voigt stiffness for `symmetry="anisotropic"` | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].stiffness.upper_triangle_pa` |
-| `fm.Elasticity.rho` | `float` | `required` | $\mathrm{kg\,m^{-3}}$ | finite $\rho > 0$ | mechanical mass density | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].density_kg_m3` |
-| `fm.MagnetoelasticCoupling.B1` | `float \| None` | `None` | $\mathrm{Pa}$ | finite real scalar (or derived from lambda_100) | cubic normal magnetoelastic constant | FDM/FEM CPU/GPU | `magnetoelastic_modules[].law.b1` |
-| `fm.MagnetoelasticCoupling.B2` | `float \| None` | `None` | $\mathrm{Pa}$ | finite real scalar (or derived from lambda_111) | cubic shear magnetoelastic constant | FDM/FEM CPU/GPU | `magnetoelastic_modules[].law.b2` |
-| `fm.MagnetoelasticCoupling.include_rotation` | `bool` | `True` | $1$ | boolean | enable Melcher $\mathcal{O}(\omega^2)$ lattice-rotation coupling | FDM/FEM CPU/GPU (planned v2) | `magnetoelastic_modules[].include_lattice_rotation` |
-| `fm.MagnetoelasticCoupling.anisotropy_reference` | `str` | `"stress_free"` | $1$ | `"stress_free" or "clamped"` | reference state for cubic anisotropy $K_{c1}$ | FDM/FEM CPU/GPU (planned v2) | `magnetoelastic_modules[].anisotropy_reference` |
+| `fm.Elasticity.symmetry` | `str` | `required` | $1$ | `isotropic, cubic, hexagonal, trigonal_3m, tetragonal_4mmm, orthorhombic, or anisotropic` | crystal symmetry class selecting stiffness parameterization | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].stiffness.symmetry` |
+| `fm.Elasticity.C11` | `float \| None` | `None` | $\mathrm{Pa}$ | Born SPD with sibling elastic constants | longitudinal elastic stiffness constant $C_{11}$ | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].stiffness.c11_pa` |
+| `fm.Elasticity.C12` | `float \| None` | `None` | $\mathrm{Pa}$ | Born SPD with sibling elastic constants | off-diagonal elastic stiffness constant $C_{12}$ | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].stiffness.c12_pa` |
+| `fm.Elasticity.C44` | `float \| None` | `None` | $\mathrm{Pa}$ | finite $C_{44} > 0$ and Born SPD | shear elastic stiffness constant $C_{44}$ | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].stiffness.c44_pa` |
+| `fm.Elasticity.voigt_21` | `Sequence[float] \| None` | `None` | $\mathrm{Pa}$ | 21 finite entries forming Born SPD 6x6 matrix | full upper-triangle Voigt stiffness for `symmetry="anisotropic"` | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].stiffness.upper_triangle_pa` |
+| `fm.Elasticity.rho` | `float` | `required` | $\mathrm{kg\,m^{-3}}$ | finite $\rho > 0$ | mechanical mass density | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].density_kg_m3` |
+| `fm.MagnetoelasticCoupling.B1` | `float \| None` | `None` | $\mathrm{Pa}$ | finite real scalar (or derived from lambda_100) | cubic normal magnetoelastic constant | FDM/FEM CPU/GPU (validated) | `magnetoelastic_modules[].law.b1` |
+| `fm.MagnetoelasticCoupling.B2` | `float \| None` | `None` | $\mathrm{Pa}$ | finite real scalar (or derived from lambda_111) | cubic shear magnetoelastic constant | FDM/FEM CPU/GPU (validated) | `magnetoelastic_modules[].law.b2` |
+| `fm.MagnetoelasticCoupling.include_rotation` | `bool` | `True` | $1$ | boolean | enable Melcher $\mathcal{O}(\omega^2)$ lattice-rotation coupling | FDM/FEM CPU/GPU (validated) | `magnetoelastic_modules[].include_lattice_rotation` |
+| `fm.MagnetoelasticCoupling.anisotropy_reference` | `str` | `"stress_free"` | $1$ | `"stress_free" or "clamped"` | reference state for cubic anisotropy $K_{c1}$ | FDM/FEM CPU/GPU (validated) | `magnetoelastic_modules[].anisotropy_reference` |
 
 ```python
 # %% Stage-first bilayer YIG/GGG authoring (shared continuum contract)
@@ -420,7 +420,12 @@ ggg.mechanical_bc.clamped(faces=("z-",))
 # %% Coupled quasistatic relaxation followed by elastodynamics
 study.exchange()
 study.b_ext(0.085, theta=90.0, phi=45.0)
-study.stages.add_relax(stage_id="relax_eq", mechanics="quasistatic", elastic_rtol=1.0e-10)
+study.stages.add_relax(
+    stage_id="relax_eq",
+    algorithm="projected_gradient_bb",
+    mechanics="quasistatic",
+    elastic_rtol=1.0e-10,
+)
 study.stages.add_run(stage_id="phonon_dynamics", until=5.0e-9, mechanics="elastodynamics")
 ```
 
@@ -492,9 +497,14 @@ spectral contract:
 Existing Mode 1 prescribed-strain symbols live in `crates/fullmag-ir/src/mechanics.rs`,
 `crates/fullmag-engine/src/magnetoelastic.rs`, `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp`,
 `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu`, and
-`packages/fullmag-py/src/fullmag/model/{mechanics,energy}.py`. Bidirectional v2 IR, boundary, and
-output extensions are anchored via `DOC-ANCHOR` entries in `docs/specs/*.md` (`planned_contract`)
-and will be replaced by Rust/C++/CUDA declaration symbols across PR-2..PR-6.
+`packages/fullmag-py/src/fullmag/model/{mechanics,energy}.py`. Bidirectional v2 authoring, IR,
+planning, and runtime modules live in `packages/fullmag-py/src/fullmag/model/mechanics.py`
+(`Elasticity`, `MagnetoelasticCoupling`, damping and acoustic-drive types),
+`crates/fullmag-ir/src/mechanics.rs` (`ObjectElasticityModuleIR`, `ObjectMagnetoelasticModuleIR`,
+`MechanicalBoundaryConditionIR`, `AcousticDriveIR`), `crates/fullmag-plan/src/mechanics.rs`
+(`lower_fdm_mechanics`, `lower_fem_v2_mechanics`, Fredholm and Born checks),
+`crates/fullmag-plan/src/quantities.rs` (`validate_quantity_requests`), and the FDM/FEM solvers
+indexed in `0710`, `0720`, and `0725`.
 
 ---
 
@@ -536,10 +546,13 @@ Every execution lane must pass the eight unified physics gates `G1`–`G8`:
 - Finite-strain hyperelasticity, third-order Murnaghan anharmonicity, LLB temperature-dependent
   $M_s(T)$, and fully self-consistent electrostatic–piezoelectric Maxwell–Poisson coupling are out of
   scope for v2.0.
-- `include_shape_rotation` (thin-film $kd \ll 1$) and `include_barnett_gyromagnetic` are specified
-  in IR but fail closed until v2.1.
-- Only Mode 1 prescribed-strain CPU/GPU paths exist in the repository at the current baseline;
-  bidirectional runtime execution and GPU/MPI parity remain unverified until PR-4..PR-8.
+- `include_shape_rotation` (thin-film $kd \ll 1$), `include_barnett_gyromagnetic`, and mixed
+  Taylor–Hood elements for $\nu_{\text{eff}} \ge 0.499$ are defined in IR and fail closed until
+  v2.1.
+- Bidirectional magnetoelasticity, coupled `(k, ω)` spectral runs, and FEM mechanics require FP64
+  (`double`); `Float32` coupled/spectral/FEM mechanics and `Hybrid` backend coupling fail closed.
+- Full qualification results across `G1`–`G8`, 4-rank MPI `G8`, and zero-magnet `elastic_only`
+  benchmarks are recorded in `docs/reports/2026-11-26-magnetoelastic-phonon-qualification-report.md`.
 
 ---
 
@@ -566,13 +579,16 @@ Every execution lane must pass the eight unified physics gates `G1`–`G8`:
 
 | Path | Symbol | Responsibility | Evidence status |
 |---|---|---|---|
-| `crates/fullmag-ir/src/mechanics.rs` | `MagnetostrictionLawIR` | Backward-compatible v1 magnetostriction IR enum. | `implemented` |
-| `crates/fullmag-engine/src/magnetoelastic.rs` | `e_mel_density_single` | Legacy Mode 1 prescribed-strain cubic energy density (documenting $+\frac{1}{3}B_1\operatorname{tr}\boldsymbol{\varepsilon}$ offset). | `implemented` |
-| `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp` | `compute_magnetoelastic_field` | Legacy Mode 1 FEM CPU prescribed-strain field and energy evaluator. | `implemented` |
-| `packages/fullmag-py/src/fullmag/model/energy.py` | `class Magnetoelastic` | Existing Python Mode 1 magnetoelastic energy constructor and IR lowering. | `implemented` |
-| `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-elasticity-module` | Planned v2 multi-domain elasticity IR, Bond rotation, and damping contract. | `planned_contract` |
-| `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-magnetoelastic-module` | Planned v2 magnetoelastic IR, Melcher $\mathcal{O}(\omega^2)$ rotation, and `anisotropy_reference` contract. | `planned_contract` |
-| `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-mechanics-modes-and-drives` | Planned v2 execution modes, IDT/Thomsen drives, and equilibrium handoff contract. | `planned_contract` |
-| `docs/specs/mechanical-bc-policy-v0.md` | `DOC-ANCHOR:mel-bc-free-surface-and-interface` | Planned v2 total-traction free-surface and $\Gamma_{\text{FM/NM}}$ jump policy. | `planned_contract` |
-| `docs/specs/mechanical-bc-policy-v0.md` | `DOC-ANCHOR:mel-bc-periodic-absorbing-pml` | Planned v2 periodic, Lysmer–Kuhlemeyer, and displacement-form `ADE-CFS-PML` policy. | `planned_contract` |
-| `docs/specs/output-naming-policy-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-output-canonical-fields-and-scalars` | Planned v2 canonical field/scalar observable dictionary (`u_dot`, `eden_*`, `omega_rot`, `sigma_rot`, `mode_hybridization_index`). | `planned_contract` |
+| `crates/fullmag-ir/src/mechanics.rs` | `MagnetostrictionLawIR` | Cubic, isotropic, and hexagonal magnetostriction IR enum. | `validated` |
+| `crates/fullmag-ir/src/mechanics.rs` | `ObjectElasticityModuleIR` | Multi-domain elasticity IR with 7-class stiffness, $SO(3)$ rotation, damping, and absorbing layer. | `validated` |
+| `crates/fullmag-ir/src/mechanics.rs` | `ObjectMagnetoelasticModuleIR` | Magnetoelastic coupling IR with Melcher $\mathcal{O}(\omega^2)$ rotation and `anisotropy_reference`. | `validated` |
+| `crates/fullmag-ir/src/mechanics.rs` | `MechanicalBoundaryConditionIR` | Eight mechanical BC kinds (`traction_free` through `ade_cfs_pml`). | `validated` |
+| `crates/fullmag-ir/src/mechanics.rs` | `AcousticDriveIR` | IDT surface traction, picosecond laser strain, and harmonic surface traction IR. | `validated` |
+| `crates/fullmag-plan/src/mechanics.rs` | `lower_fdm_mechanics` | FDM mechanics lowering, Born/Kelvin–Mandel checks, and multi-component Fredholm RBM analysis. | `validated` |
+| `crates/fullmag-plan/src/mechanics.rs` | `lower_fem_v2_mechanics` | FEM v2 mechanics lowering, locking checks, and multi-component Fredholm RBM analysis. | `validated` |
+| `crates/fullmag-plan/src/quantities.rs` | `validate_quantity_requests` | Canonical validation of mechanical and magnetoelastic fields/scalars (`u_dot`, `eden_*`, `omega_rot`, `sigma_rot`). | `validated` |
+| `crates/fullmag-engine/src/magnetoelastic.rs` | `e_mel_density_single` | Legacy Mode 1 prescribed-strain cubic energy density (documenting $+\frac{1}{3}B_1\operatorname{tr}\boldsymbol{\varepsilon}$ offset). | `validated` |
+| `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp` | `compute_magnetoelastic_field` | Legacy Mode 1 FEM CPU prescribed-strain field and energy evaluator. | `validated` |
+| `packages/fullmag-py/src/fullmag/model/energy.py` | `class Magnetoelastic` | Backward-compatible Python Mode 1 magnetoelastic link constructor and IR lowering. | `validated` |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class Elasticity` | Python v2 7-class Born-validated elasticity module constructor and IR lowering. | `validated` |
+| `packages/fullmag-py/src/fullmag/model/mechanics.py` | `class MagnetoelasticCoupling` | Python v2 bidirectional magnetoelastic coupling constructor and IR lowering. | `validated` |
