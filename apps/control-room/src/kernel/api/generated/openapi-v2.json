@@ -19766,6 +19766,12 @@
               "null"
             ]
           },
+          "loop_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "m_avg": {
             "items": {
               "format": "double",
@@ -19912,6 +19918,12 @@
             ]
           },
           "run_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "segment_id": {
             "type": [
               "string",
               "null"

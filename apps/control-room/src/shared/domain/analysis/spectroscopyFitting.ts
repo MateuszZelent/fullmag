@@ -8,10 +8,33 @@
  */
 
 import { susceptibilityTensorEntries } from "./susceptibilityTensorEntries";
-import { MU0, resolveGammaGHzPerT } from "./magnonicsPhysics";
+import { MU0, resolveGammaGHzPerT, solveSmitBeljersEquilibrium } from "./magnonicsPhysics";
 
 export type ResonanceFitModel = "lorentzian" | "dyson";
 export type VirtualAntennaPreset = "uniform" | "microstrip" | "cpw" | "ubls";
+export type SusceptibilityChannelKey =
+  | "xx"
+  | "xy"
+  | "xz"
+  | "yx"
+  | "yy"
+  | "yz"
+  | "zx"
+  | "zy"
+  | "zz";
+
+export interface ExtractSusceptibilityOptions {
+  /** Explicit tensor channel (e.g. "xx", "yy", or numeric component index) held fixed across all frequencies. */
+  readonly channel?: SusceptibilityChannelKey | number;
+  /** Explicit drive polarization vector e_rf for e_det^H * chi * e_rf projection on 3x3 tensors. */
+  readonly driveVector?: readonly [number, number, number];
+  /** Explicit detection polarization vector e_det for e_det^H * chi * e_rf projection on 3x3 tensors. */
+  readonly detectVector?: readonly [number, number, number];
+  /** Override calibration flag (e.g. false for raw temporal FFT without h_rf deconvolution). */
+  readonly isCalibratedSusceptibility?: boolean;
+  /** Optional explicit quantity label for axis/legend honesty. */
+  readonly quantityLabel?: string;
+}
 
 export interface ComplexSusceptibilitySpectrum {
   freqsHz: number[];
@@ -27,6 +50,16 @@ export interface ComplexSusceptibilitySpectrum {
     | "complex_arrays"
     | "polar_response"
     | "empty";
+  /** True when the spectrum represents calibrated susceptibility R/S or drive-projected SI chi; false for uncalibrated FFT. */
+  isCalibratedSusceptibility?: boolean;
+  /** Human-readable physical quantity & unit label for the primary ordinate axis. */
+  quantityLabel?: string;
+  /** Distinguishes calibrated physical W/m^3 absorbed power density from drive-projected proxy or relative omega*chi''. */
+  powerAbsKind?: "physical_w_per_m3" | "drive_projected_proxy" | "relative_omega_chi_imag";
+  /** Physical unit for powerAbs ("W/m³" only when solver publishes physical_power_density === true). */
+  powerAbsUnit?: string;
+  /** Selected tensor / projection channel held fixed across the entire spectrum. */
+  selectedChannelLabel?: string;
 }
 
 export interface ResonancePeakFitResult {
@@ -58,6 +91,8 @@ export interface KittelCurveParams {
   gamma?: number;
   /** Field orientation geometry (default "in_plane"). */
   geometry?: "in_plane" | "oop";
+  /** Optional explicit polar field angle theta_H from film plane in degrees [0, 90] (overrides geometry when set). */
+  theta_H_deg?: number;
   /** Optional exchange stiffness A_ex in J/m for PSSW n > 0 branches. */
   Aex?: number;
   /** Optional film thickness d in nm for PSSW n > 0 branches. */
@@ -70,6 +105,10 @@ export interface KittelFitResult {
   Meff_T: number;
   Hk_T: number;
   gammaGHzPerT: number;
+  /** True when gamma was fitted as a free parameter; false when held fixed. */
+  gammaFitted?: boolean;
+  /** True when H_k was fitted as a free parameter; false when held fixed (e.g. single OOP sweep). */
+  hkFitted?: boolean;
   fittedGHz: number[];
   residualsGHz: number[];
   rmseGHz: number;
@@ -79,26 +118,47 @@ export interface KittelFitResult {
 export interface GilbertLinewidthFitOptions {
   /** Verba-Korber ellipticity factor E_nu >= 1 (default 1.0, so slope = 2 * alpha * E). */
   ellipticity?: number;
+  /** Optional per-point exact field-dependent Kittel ellipticity epsilon(H_i) >= 1. */
+  fieldEllipticities?: readonly number[];
+  /** Optional effective magnetization mu_0 * M_eff in Tesla for Arias–Mills TMS kernel. */
+  Meff_T?: number;
+  /** Optional gyromagnetic ratio gamma/(2*pi) in GHz/T for Arias–Mills f_M = gamma * Meff_T. */
+  gamma?: number;
+  /** Field geometry: Arias–Mills TMS vanishes for out-of-plane saturation (theta_M > 45 deg). */
+  geometry?: "in_plane" | "oop";
   /** Optional onset frequency in GHz for Two-Magnon Scattering model (auto-estimated if omitted). */
   tmsOnsetGHz?: number;
 }
 
 export interface GilbertLinewidthFitResult {
-  /** Intrinsic Gilbert damping alpha = slope / (2 * ellipticity). */
+  /** Linear Gilbert-only damping alpha = slope / (2 * ellipticity). */
   alpha: number;
-  /** Extrapolated inhomogeneous broadening Delta f_0 at f = 0 in GHz. */
+  /** Linear Gilbert-only inhomogeneous broadening Delta f_0 at f = 0 in GHz. */
   df0GHz: number;
   /** Linear slope d(FWHM)/df (dimensionless). */
   slope: number;
   ellipticity: number;
+  /** R^2 of the linear Gilbert-only model. */
   rSquared: number;
   linearCurveGHz: number[];
   /** Non-Gilbert residual (fwhmGHz[i] - linearCurveGHz[i]) exposing Two-Magnon Scattering curvature. */
   tmsResidual: number[];
+  /** RMS residual of the linear Gilbert-only fit in GHz (kept for backward compatibility). */
   tmsRmsGHz: number;
-  /** Fitted Gilbert + Two-Magnon Scattering curve Delta f(f) + A_TMS * atan(max(0, f - f_0) / f_scale). */
+  /** Fitted Gilbert + Arias–Mills Two-Magnon Scattering curve in GHz. */
   tmsCurveGHz: number[];
+  /** Fitted Arias–Mills TMS amplitude Gamma_TMS in GHz. */
   tmsAmplitudeGHz: number;
+  /** Complete combined Gilbert+TMS model damping alpha (distinct from linear-only alpha!). */
+  tmsAlpha: number;
+  /** Complete combined Gilbert+TMS model inhomogeneous broadening Delta f_0 in GHz. */
+  tmsDf0GHz: number;
+  /** RMS residual of the combined Gilbert+TMS curve in GHz. */
+  tmsFitRmsGHz: number;
+  /** R^2 of the combined Gilbert+TMS model. */
+  tmsRSquared: number;
+  /** True when the combined Gilbert+TMS fit yielded a positive TMS amplitude (tmsAmplitudeGHz > 1e-6). */
+  tmsActive: boolean;
 }
 
 export interface VirtualAntennaConfig {
@@ -206,15 +266,149 @@ function toNumericArray(value: unknown): number[] {
   return out;
 }
 
+const CHANNEL_KEY_TO_INDEX: Readonly<Record<SusceptibilityChannelKey, number>> = {
+  xx: 0,
+  xy: 1,
+  xz: 2,
+  yx: 3,
+  yy: 4,
+  yz: 5,
+  zx: 6,
+  zy: 7,
+  zz: 8,
+};
+
+function parseAxisVector(raw: unknown): readonly [number, number, number] | null {
+  if (typeof raw === "string") {
+    const k = raw.trim().toLowerCase();
+    if (k === "x") return [1, 0, 0];
+    if (k === "y") return [0, 1, 0];
+    if (k === "z") return [0, 0, 1];
+    return null;
+  }
+  if (Array.isArray(raw) && raw.length >= 3) {
+    const x = toFiniteNumber(raw[0]);
+    const y = toFiniteNumber(raw[1]);
+    const z = toFiniteNumber(raw[2]);
+    if (x != null && y != null && z != null) {
+      const mag = Math.hypot(x, y, z);
+      if (mag > 1e-12) return [x / mag, y / mag, z / mag];
+    }
+  }
+  return null;
+}
+
+function extractComplexEntriesFromRaw(raw: unknown): { re: number; im: number }[] | null {
+  if (raw == null) return null;
+  const rec = asRecord(raw);
+  if (rec) {
+    const re = toFiniteNumber(rec.real ?? rec.re);
+    const im = toFiniteNumber(rec.imag ?? rec.im);
+    if (re != null && im != null) return [{ re, im }];
+    return null;
+  }
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+
+  // Nested 3x3 matrix of [re, im] pairs -> flatten to 9 entries
+  if (
+    raw.length === 3 &&
+    Array.isArray(raw[0]) &&
+    raw[0].length === 3 &&
+    (Array.isArray((raw[0] as unknown[])[0]) || asRecord((raw[0] as unknown[])[0]))
+  ) {
+    const flat: { re: number; im: number }[] = [];
+    for (let r = 0; r < 3; r++) {
+      const row = raw[r] as unknown[];
+      for (let c = 0; c < 3; c++) {
+        const cell = row[c];
+        if (Array.isArray(cell) && cell.length >= 2) {
+          const re = toFiniteNumber(cell[0]);
+          const im = toFiniteNumber(cell[1]);
+          if (re != null && im != null) flat.push({ re, im });
+        } else {
+          const cellRec = asRecord(cell);
+          const re = cellRec ? toFiniteNumber(cellRec.real ?? cellRec.re) : null;
+          const im = cellRec ? toFiniteNumber(cellRec.imag ?? cellRec.im) : null;
+          if (re != null && im != null) flat.push({ re, im });
+        }
+      }
+    }
+    return flat.length === 9 ? flat : null;
+  }
+
+  // Array of pairs [[re, im], ...] or [{ re, im }, ...] (or rectangular matrix of pairs)
+  if (Array.isArray(raw[0]) || asRecord(raw[0])) {
+    const out: { re: number; im: number }[] = [];
+    for (const entry of susceptibilityTensorEntries(raw)) {
+      let re: number | null = null;
+      let im: number | null = null;
+      if (Array.isArray(entry) && entry.length >= 2) {
+        re = toFiniteNumber(entry[0]);
+        im = toFiniteNumber(entry[1]);
+      } else {
+        const entryRec = asRecord(entry);
+        if (entryRec) {
+          re = toFiniteNumber(entryRec.real ?? entryRec.re);
+          im = toFiniteNumber(entryRec.imag ?? entryRec.im);
+        }
+      }
+      if (re != null && im != null) {
+        out.push({ re, im });
+      }
+    }
+    return out.length > 0 ? out : null;
+  }
+
+  // Flat pair [re, im] when exactly 2 numbers
+  if (raw.length === 2) {
+    const re = toFiniteNumber(raw[0]);
+    const im = toFiniteNumber(raw[1]);
+    if (re != null && im != null) return [{ re, im }];
+  }
+  return null;
+}
+
+function projectTensorEntries(
+  entries: readonly { re: number; im: number }[],
+  driveVec: readonly [number, number, number],
+  detectVec: readonly [number, number, number],
+): { re: number; im: number } | null {
+  if (entries.length === 9) {
+    let re = 0;
+    let im = 0;
+    for (let i = 0; i < 3; i++) {
+      for (let j = 0; j < 3; j++) {
+        const w = detectVec[i]! * driveVec[j]!;
+        const cell = entries[i * 3 + j]!;
+        re += w * cell.re;
+        im += w * cell.im;
+      }
+    }
+    return { re, im };
+  }
+  if (entries.length === 3) {
+    // Diagonal [chi_xx, chi_yy, chi_zz]
+    const re =
+      detectVec[0]! * driveVec[0]! * entries[0]!.re +
+      detectVec[1]! * driveVec[1]! * entries[1]!.re +
+      detectVec[2]! * driveVec[2]! * entries[2]!.re;
+    const im =
+      detectVec[0]! * driveVec[0]! * entries[0]!.im +
+      detectVec[1]! * driveVec[1]! * entries[1]!.im +
+      detectVec[2]! * driveVec[2]! * entries[2]!.im;
+    return { re, im };
+  }
+  return null;
+}
+
 /**
  * Extracts separated complex susceptibility spectra (`chiReal`, `chiImag`, `chiAbs`, `phaseRad`, `powerAbs`)
- * from any Fullmag spectroscopy payload:
- *   1. `SpinWaveGammaResource` (`gamma.v1`) via exact complex spectral division R(f) / S(f)
- *   2. Driven `magnetic-sweep` / `FrequencyResponsePoint[]` with complex `susceptibility_tensor` or polar `(amplitude, phaseRad)`
- *   3. Direct complex array objects `{ freqsHz, chiReal, chiImag }`
+ * from any Fullmag spectroscopy payload while holding a SINGLE consistent tensor projection / channel
+ * across the entire frequency sweep and preserving solver provenance & power calibration semantics.
  */
 export function extractComplexSusceptibility(
   gammaOrSweep: unknown,
+  options: ExtractSusceptibilityOptions = {},
 ): ComplexSusceptibilitySpectrum {
   const empty: ComplexSusceptibilitySpectrum = {
     freqsHz: [],
@@ -225,13 +419,16 @@ export function extractComplexSusceptibility(
     phaseRad: [],
     powerAbs: [],
     sourceKind: "empty",
+    isCalibratedSusceptibility: false,
+    powerAbsKind: "relative_omega_chi_imag",
+    powerAbsUnit: "arb.",
   };
 
   if (gammaOrSweep == null) return empty;
 
   // Case A: Array of FrequencyResponsePoint-like objects directly
   if (Array.isArray(gammaOrSweep)) {
-    return extractFromResponsePoints(gammaOrSweep);
+    return extractFromResponsePoints(gammaOrSweep, options);
   }
 
   const root = asRecord(gammaOrSweep);
@@ -255,6 +452,7 @@ export function extractComplexSusceptibility(
     const srcIm = Array.isArray(payload.source_spectrum_imag)
       ? toNumericArray(payload.source_spectrum_imag)
       : null;
+    const hasSourceDeconv = Boolean(srcRe && srcIm && srcRe.length > 0 && srcIm.length > 0);
 
     const n = Math.min(freqsHz.length, respRe.length, respIm.length);
     const outFreqsHz: number[] = [];
@@ -277,7 +475,6 @@ export function extractComplexSusceptibility(
         const si = srcIm[i]!;
         const denom = sr * sr + si * si;
         if (denom > 1e-30) {
-          // Complex division (rr + i*ri) / (sr + i*si)
           cr = (rr * sr + ri * si) / denom;
           ci = (ri * sr - rr * si) / denom;
         } else {
@@ -291,7 +488,7 @@ export function extractComplexSusceptibility(
 
       const absVal = Math.hypot(cr, ci);
       const ph = Math.atan2(ci, cr);
-      const pAbs = Math.max(0, 2 * Math.PI * (f * 1e-9) * Math.abs(ci));
+      const pAbs = Math.max(0, 2 * Math.PI * (f * 1e-9) * ci);
 
       outFreqsHz.push(f);
       outFreqsGHz.push(f * 1e-9);
@@ -302,6 +499,7 @@ export function extractComplexSusceptibility(
       powerAbs.push(pAbs);
     }
 
+    const isCalibrated = options.isCalibratedSusceptibility ?? hasSourceDeconv;
     return {
       freqsHz: outFreqsHz,
       freqsGHz: outFreqsGHz,
@@ -311,6 +509,12 @@ export function extractComplexSusceptibility(
       phaseRad,
       powerAbs,
       sourceKind: "gamma_v1",
+      isCalibratedSusceptibility: isCalibrated,
+      quantityLabel:
+        options.quantityLabel ??
+        (isCalibrated ? "χ(f) = R(f)/S(f)" : "m̃(f) (uncalibrated arb.)"),
+      powerAbsKind: "relative_omega_chi_imag",
+      powerAbsUnit: "arb.",
     };
   }
 
@@ -346,6 +550,14 @@ export function extractComplexSusceptibility(
       powerAbs.push(Math.max(0, 2 * Math.PI * (f * 1e-9) * ci));
     }
 
+    // Raw TrajectoryPostprocessResult carries `operation: "temporal_fft"` without drive deconvolution -> uncalibrated!
+    const isRawTemporalFft =
+      payload.operation === "temporal_fft" ||
+      payload.isCalibratedSusceptibility === false ||
+      payload.is_calibrated_susceptibility === false;
+    const isCalibrated =
+      options.isCalibratedSusceptibility ?? !isRawTemporalFft;
+
     return {
       freqsHz: freqsHz.slice(0, n),
       freqsGHz,
@@ -355,6 +567,14 @@ export function extractComplexSusceptibility(
       phaseRad,
       powerAbs,
       sourceKind: "complex_arrays",
+      isCalibratedSusceptibility: isCalibrated,
+      quantityLabel:
+        options.quantityLabel ??
+        (isCalibrated
+          ? "χ′, χ″ (arb.)"
+          : "m̃(f) FFT spectrum (uncalibrated, no h_rf deconvolution)"),
+      powerAbsKind: "relative_omega_chi_imag",
+      powerAbsUnit: "arb.",
     };
   }
 
@@ -362,64 +582,17 @@ export function extractComplexSusceptibility(
   const pointsCandidate =
     payload.points ?? payload.frequencies ?? payload.frequency_points ?? payload.rows;
   if (Array.isArray(pointsCandidate)) {
-    return extractFromResponsePoints(pointsCandidate);
+    return extractFromResponsePoints(pointsCandidate, options, payload);
   }
 
   return empty;
 }
 
-function extractPrimaryComplexFromSusceptibilityField(
-  raw: unknown,
-): { re: number; im: number } | null {
-  if (raw == null) return null;
-  const rec = asRecord(raw);
-  if (rec) {
-    const re = toFiniteNumber(rec.real ?? rec.re);
-    const im = toFiniteNumber(rec.imag ?? rec.im);
-    if (re != null && im != null) return { re, im };
-  }
-  if (!Array.isArray(raw) || raw.length === 0) return null;
-
-  // Nested pairs [[re, im], ...] -> pick dominant component by magnitude
-  if (Array.isArray(raw[0]) || asRecord(raw[0])) {
-    let bestRe = 0;
-    let bestIm = 0;
-    let bestMag = -1;
-    for (const entry of susceptibilityTensorEntries(raw)) {
-      let re: number | null = null;
-      let im: number | null = null;
-      if (Array.isArray(entry) && entry.length >= 2) {
-        re = toFiniteNumber(entry[0]);
-        im = toFiniteNumber(entry[1]);
-      } else {
-        const entryRec = asRecord(entry);
-        if (entryRec) {
-          re = toFiniteNumber(entryRec.real ?? entryRec.re);
-          im = toFiniteNumber(entryRec.imag ?? entryRec.im);
-        }
-      }
-      if (re != null && im != null) {
-        const mag = Math.hypot(re, im);
-        if (mag > bestMag) {
-          bestMag = mag;
-          bestRe = re;
-          bestIm = im;
-        }
-      }
-    }
-    return bestMag >= 0 ? { re: bestRe, im: bestIm } : null;
-  }
-
-  // Flat pair [re, im] when exactly 2 numbers
-  if (raw.length === 2) {
-    const re = toFiniteNumber(raw[0]);
-    const im = toFiniteNumber(raw[1]);
-    if (re != null && im != null) return { re, im };
-  }
-  return null;
-}
-
-function extractFromResponsePoints(points: readonly unknown[]): ComplexSusceptibilitySpectrum {
+function extractFromResponsePoints(
+  points: readonly unknown[],
+  options: ExtractSusceptibilityOptions = {},
+  parentMetadata?: Record<string, unknown>,
+): ComplexSusceptibilitySpectrum {
   const freqsHz: number[] = [];
   const freqsGHz: number[] = [];
   const chiReal: number[] = [];
@@ -429,55 +602,160 @@ function extractFromResponsePoints(points: readonly unknown[]): ComplexSusceptib
   const powerAbs: number[] = [];
   let sawComplex = false;
 
+  // First pass: inspect provenance and multi-entry tensor shapes ONCE so ONE fixed channel
+  // is held consistently across ALL frequency points (never switching components per frequency!).
+  const firstPointRec = points.map((p) => asRecord(p)).find((r) => r != null) ?? null;
+  const tensorProv = asRecord(
+    firstPointRec?.susceptibility_tensor_provenance ??
+      firstPointRec?.susceptibilityTensorProvenance ??
+      parentMetadata?.susceptibility_tensor_provenance,
+  );
+  const powerProv = asRecord(
+    firstPointRec?.absorbed_power_density_provenance ??
+      firstPointRec?.absorbedPowerDensityProvenance ??
+      parentMetadata?.absorbed_power_density_provenance,
+  );
+
+  const provKind = typeof tensorProv?.kind === "string" ? tensorProv.kind : "";
+  const isDriveProjectedScalar =
+    provKind === "drive_projected_si_susceptibility" || provKind === "drive_projected_scalar";
+  const isCalibratedSi =
+    options.isCalibratedSusceptibility ??
+    (provKind === "drive_projected_si_susceptibility" ||
+      tensorProv?.dimensionless_si_susceptibility === true ||
+      provKind === "");
+
+  const driveVec =
+    options.driveVector ??
+    parseAxisVector(
+      firstPointRec?.drive_axis ??
+        firstPointRec?.driveAxis ??
+        tensorProv?.drive_axis ??
+        parentMetadata?.drive_axis,
+    );
+  const detectVec =
+    options.detectVector ??
+    parseAxisVector(
+      firstPointRec?.detect_axis ??
+        firstPointRec?.detectAxis ??
+        tensorProv?.detect_axis ??
+        parentMetadata?.detect_axis,
+    ) ??
+    driveVec;
+
+  let fixedChannelIndex: number | null = null;
+  let selectedChannelLabel = "projected";
+  if (typeof options.channel === "number" && Number.isInteger(options.channel) && options.channel >= 0) {
+    fixedChannelIndex = options.channel;
+    selectedChannelLabel = `ch[${options.channel}]`;
+  } else if (typeof options.channel === "string" && options.channel in CHANNEL_KEY_TO_INDEX) {
+    fixedChannelIndex = CHANNEL_KEY_TO_INDEX[options.channel];
+    selectedChannelLabel = `χ_${options.channel}`;
+  } else if (isDriveProjectedScalar) {
+    fixedChannelIndex = 0;
+    selectedChannelLabel = provKind;
+  } else if (driveVec && detectVec) {
+    selectedChannelLabel = `e_det† χ e_rf`;
+  } else {
+    // No explicit channel or drive vector: pick ONE fixed dominant channel index by total spectral
+    // energy across the ENTIRE sweep so channel selection NEVER jumps between frequencies!
+    const energyByIndex: number[] = [];
+    for (const entry of points) {
+      const item = asRecord(entry);
+      if (!item) continue;
+      const expReArr = item.susceptibilityReal ?? item.susceptibility_real;
+      const expImArr = item.susceptibilityImag ?? item.susceptibility_imag;
+      let pairs: { re: number; im: number }[] | null = null;
+      if (Array.isArray(expReArr) && Array.isArray(expImArr) && expReArr.length > 0 && expImArr.length > 0) {
+        pairs = [];
+        const len = Math.min(expReArr.length, expImArr.length);
+        for (let k = 0; k < len; k++) {
+          const re = toFiniteNumber(expReArr[k]);
+          const im = toFiniteNumber(expImArr[k]);
+          if (re != null && im != null) pairs.push({ re, im });
+        }
+      } else {
+        pairs = extractComplexEntriesFromRaw(
+          item.susceptibility_tensor ?? item.susceptibilityTensor ?? item.susceptibility,
+        );
+      }
+      if (!pairs) continue;
+      for (let k = 0; k < pairs.length; k++) {
+        const p = pairs[k]!;
+        energyByIndex[k] = (energyByIndex[k] ?? 0) + p.re * p.re + p.im * p.im;
+      }
+    }
+    if (energyByIndex.length > 0) {
+      let bestIdx = 0;
+      let bestEnergy = -1;
+      for (let k = 0; k < energyByIndex.length; k++) {
+        if ((energyByIndex[k] ?? 0) > bestEnergy) {
+          bestEnergy = energyByIndex[k] ?? 0;
+          bestIdx = k;
+        }
+      }
+      fixedChannelIndex = bestIdx;
+      selectedChannelLabel = energyByIndex.length === 1 ? "projected" : `ch[${bestIdx}]`;
+    }
+  }
+
+  let sawPublishedPower = false;
   for (const entry of points) {
     const item = asRecord(entry);
     if (!item) continue;
     const f = toFiniteNumber(item.frequencyHz ?? item.frequency_hz);
     if (f == null) continue;
 
-    // 1. Check explicit separated fields first (from upgraded FrequencyResponsePoint)
+    // Gather multi-component complex susceptibility entries on this point
     const expReArr = item.susceptibilityReal ?? item.susceptibility_real;
     const expImArr = item.susceptibilityImag ?? item.susceptibility_imag;
     let cr: number | null = null;
     let ci: number | null = null;
 
+    let pairs: { re: number; im: number }[] | null = null;
     if (Array.isArray(expReArr) && Array.isArray(expImArr) && expReArr.length > 0 && expImArr.length > 0) {
-      let bestMag = -1;
+      pairs = [];
       const len = Math.min(expReArr.length, expImArr.length);
       for (let k = 0; k < len; k++) {
         const re = toFiniteNumber(expReArr[k]);
         const im = toFiniteNumber(expImArr[k]);
-        if (re != null && im != null) {
-          const mag = Math.hypot(re, im);
-          if (mag > bestMag) {
-            bestMag = mag;
-            cr = re;
-            ci = im;
-          }
-        }
+        if (re != null && im != null) pairs.push({ re, im });
       }
-      if (cr != null && ci != null) sawComplex = true;
+      if (pairs.length === 0) pairs = null;
     }
 
-    // 2. Check scalar chi_real / chi_imag on point
-    if (cr == null || ci == null) {
+    if (!pairs) {
+      // Check scalar chi_real / chi_imag on point
       const sr = toFiniteNumber(item.chiReal ?? item.chi_real);
       const si = toFiniteNumber(item.chiImag ?? item.chi_imag);
       if (sr != null && si != null) {
         cr = sr;
         ci = si;
         sawComplex = true;
+      } else {
+        pairs = extractComplexEntriesFromRaw(
+          item.susceptibility_tensor ?? item.susceptibilityTensor ?? item.susceptibility,
+        );
       }
     }
 
-    // 3. Check raw susceptibility_tensor / susceptibility complex pairs
-    if (cr == null || ci == null) {
-      const fromTensor = extractPrimaryComplexFromSusceptibilityField(
-        item.susceptibility_tensor ?? item.susceptibilityTensor ?? item.susceptibility,
-      );
-      if (fromTensor) {
-        cr = fromTensor.re;
-        ci = fromTensor.im;
+    if ((cr == null || ci == null) && pairs && pairs.length > 0) {
+      if (fixedChannelIndex != null && fixedChannelIndex < pairs.length) {
+        cr = pairs[fixedChannelIndex]!.re;
+        ci = pairs[fixedChannelIndex]!.im;
+        sawComplex = true;
+      } else if (driveVec && detectVec) {
+        const projected = projectTensorEntries(pairs, driveVec, detectVec);
+        if (projected) {
+          cr = projected.re;
+          ci = projected.im;
+          sawComplex = true;
+        }
+      }
+      if (cr == null || ci == null) {
+        // Fallback to index 0 consistently (never switching indices per frequency!)
+        cr = pairs[0]!.re;
+        ci = pairs[0]!.im;
         sawComplex = true;
       }
     }
@@ -499,7 +777,8 @@ function extractFromResponsePoints(points: readonly unknown[]): ComplexSusceptib
     const publishedPower = toFiniteNumber(
       item.absorbedPowerDensity ?? item.absorbed_power_density,
     );
-    const pAbs = publishedPower ?? Math.max(0, 2 * Math.PI * (f * 1e-9) * Math.abs(ci));
+    if (publishedPower != null) sawPublishedPower = true;
+    const pAbs = publishedPower ?? Math.max(0, 2 * Math.PI * (f * 1e-9) * ci);
 
     freqsHz.push(f);
     freqsGHz.push(f * 1e-9);
@@ -510,6 +789,28 @@ function extractFromResponsePoints(points: readonly unknown[]): ComplexSusceptib
     powerAbs.push(pAbs);
   }
 
+  const isPhysicalPowerDensity =
+    sawPublishedPower &&
+    (powerProv?.physical_power_density === true ||
+      powerProv?.full_power_density === true ||
+      powerProv?.units === "W/m^3");
+  const powerAbsKind: ComplexSusceptibilitySpectrum["powerAbsKind"] = isPhysicalPowerDensity
+    ? "physical_w_per_m3"
+    : sawPublishedPower
+      ? "drive_projected_proxy"
+      : "relative_omega_chi_imag";
+  const powerAbsUnit = isPhysicalPowerDensity ? "W/m³" : "arb.";
+
+  const responseUnits =
+    typeof tensorProv?.response_units === "string" ? tensorProv.response_units : null;
+  const quantityLabel =
+    options.quantityLabel ??
+    (provKind === "drive_projected_si_susceptibility"
+      ? "χ′, χ″ (SI, dimensionless)"
+      : provKind === "drive_projected_scalar"
+        ? `δm/h (${responseUnits ?? "m/A"})`
+        : "χ′, χ″ (arb.)");
+
   return {
     freqsHz,
     freqsGHz,
@@ -519,6 +820,11 @@ function extractFromResponsePoints(points: readonly unknown[]): ComplexSusceptib
     phaseRad,
     powerAbs,
     sourceKind: freqsHz.length === 0 ? "empty" : sawComplex ? "magnetic_sweep" : "polar_response",
+    isCalibratedSusceptibility: isCalibratedSi,
+    quantityLabel,
+    powerAbsKind,
+    powerAbsUnit,
+    selectedChannelLabel,
   };
 }
 
@@ -906,12 +1212,22 @@ export function fitResonancePeak(
 }
 
 /**
- * Evaluates the Kittel resonance curve f_r(H) in GHz over an array of applied fields `fieldsT` (in Tesla).
+ * Solves exact Smit–Beljers static equilibrium and tangent Hessian curvatures (h_theta, h_phi)
+ * for FMR frequency & LLG ellipticity at arbitrary applied field magnitude `fieldT`, polar
+ * angle `thetaHDeg` (0 = in-plane, 90 = out-of-plane), effective demagnetization `Meff_T`
+ * (negative for PMA), and uniaxial in-plane anisotropy `Hk_T` (Baselgia et al., PRB 38, 2237).
  */
-export function evalKittelCurveGHz(
-  fieldsT: ArrayLike<number>,
+export function evalSmitBeljersFmrAtField(
+  fieldT: number,
   params: KittelCurveParams,
-): number[] {
+): {
+  readonly freqGHz: number;
+  readonly ellipticity: number;
+  readonly thetaMDeg: number;
+  readonly hTheta_T: number;
+  readonly hPhi_T: number;
+  readonly isSaturated: boolean;
+} {
   const gammaGHzPerT = resolveGammaGHzPerT(params.gamma);
   const Meff_T =
     params.Meff_T != null && Number.isFinite(params.Meff_T)
@@ -919,48 +1235,140 @@ export function evalKittelCurveGHz(
       : MU0 * (params.Ms ?? 800e3);
   const Hk_T = params.Hk_T ?? 0;
   const geometry = params.geometry ?? "in_plane";
+  const thetaHDeg =
+    params.theta_H_deg != null && Number.isFinite(params.theta_H_deg)
+      ? Math.max(0, Math.min(90, params.theta_H_deg))
+      : geometry === "oop"
+        ? 90
+        : 0;
   const n = Math.max(0, Math.round(params.psswOrder ?? 0));
 
   let hExT = 0;
   if (n > 0 && params.Aex != null && params.d_nm != null && params.d_nm > 0) {
-    const Ms = params.Ms ?? Meff_T / MU0;
+    const Ms = params.Ms ?? Math.max(1e3, Math.abs(Meff_T) / MU0);
     const dM = params.d_nm * 1e-9;
     const kPerp = (n * Math.PI) / dM;
     hExT = Ms > 0 ? ((2 * params.Aex) / Ms) * kPerp * kPerp : 0;
   }
 
+  const B0 = Math.max(0, fieldT);
+  const B_eff = Meff_T + Hk_T;
+
+  // Special in-plane hard-axis case (Hk_T < 0, easy-plane Meff_T >= 0, B0 < |Hk_T|):
+  // magnetization cants in-plane with cos(phi_M) = B0 / (-Hk_T).
+  if (thetaHDeg <= 1e-6 && Hk_T < -1e-12 && B0 < -Hk_T && Meff_T >= 0) {
+    const cosPhiM = Math.max(0, Math.min(1, B0 / -Hk_T));
+    const sin2PhiM = Math.max(0, 1 - cosPhiM * cosPhiM);
+    const hTheta_T = Meff_T + hExT;
+    const hPhi_T = -Hk_T * sin2PhiM + hExT;
+    const prod = Math.max(0, hTheta_T * hPhi_T);
+    const freqGHz = gammaGHzPerT * Math.sqrt(prod);
+    const ellipticity =
+      prod > 1e-12 ? Math.max(1.0, (hTheta_T + hPhi_T) / (2 * Math.sqrt(prod))) : 1.0;
+    return {
+      freqGHz,
+      ellipticity,
+      thetaMDeg: 0,
+      hTheta_T,
+      hPhi_T,
+      isSaturated: false,
+    };
+  }
+
+  // Use the single shared Smit–Beljers equilibrium solver (reconstructing Ku from Meff_T = mu0*Ms - 2*Ku/Ms)
+  const MsRef = params.Ms && params.Ms > 0 ? params.Ms : 800e3;
+  const KuRef_kJpm3 = ((MU0 * MsRef - Meff_T) * MsRef) / 2e3;
+  const eq = solveSmitBeljersEquilibrium(B0 * 1e3, thetaHDeg, MsRef, KuRef_kJpm3, Hk_T * 1e3);
+
+  const rawHTheta = eq.hTheta_T + hExT;
+  const rawHPhi = eq.hPhi_T + hExT;
+  const hTheta_T = rawHTheta > 1e-10 ? rawHTheta : 0;
+  const hPhi_T = rawHPhi > 1e-10 ? rawHPhi : 0;
+  const prod = hTheta_T > 0 && hPhi_T > 0 ? hTheta_T * hPhi_T : 0;
+  const freqGHz = gammaGHzPerT * Math.sqrt(prod);
+  const ellipticity =
+    prod > 1e-12 ? Math.max(1.0, (hTheta_T + hPhi_T) / (2 * Math.sqrt(prod))) : 1.0;
+
+  return {
+    freqGHz,
+    ellipticity,
+    thetaMDeg: eq.thetaMDeg,
+    hTheta_T,
+    hPhi_T,
+    isSaturated: eq.isSaturated && B_eff === Meff_T + Hk_T,
+  };
+}
+
+/**
+ * Evaluates the Kittel / Smit–Beljers resonance curve f_r(H) in GHz over an array of applied fields
+ * `fieldsT` (in Tesla), using exact tangent Hessian curvatures at the true equilibrium minimum
+ * (including sub-saturation canted PMA & OOP states and arbitrary polar angle `theta_H_deg`).
+ */
+export function evalKittelCurveGHz(
+  fieldsT: ArrayLike<number>,
+  params: KittelCurveParams,
+): number[] {
   const out = new Array<number>(fieldsT.length);
   for (let i = 0; i < fieldsT.length; i++) {
-    const H = fieldsT[i]!;
-    if (geometry === "oop") {
-      out[i] = gammaGHzPerT * Math.max(0, H + Hk_T + hExT - Meff_T);
-    } else {
-      const hEff = Math.max(0, H + Hk_T + hExT);
-      out[i] = gammaGHzPerT * Math.sqrt(Math.max(0, hEff * (hEff + Meff_T)));
-    }
+    out[i] = evalSmitBeljersFmrAtField(fieldsT[i]!, params).freqGHz;
   }
   return out;
 }
 
 /**
- * Fits in-plane Kittel parameters (Meff_T, Hk_T) with fixed or free gyromagnetic ratio
- * using exact linearized quadratic regression on f^2(H) = gamma^2 * (H + Hk) * (H + Hk + Meff).
+ * Evaluates the exact LLG Smit–Beljers / Kittel precession ellipticity factor epsilon(H) >= 1
+ * from the two tangent energy Hessian curvatures `(h_theta, h_phi)` at equilibrium:
+ *   epsilon(H) = (h_theta + h_phi) / (2 * sqrt(h_theta * h_phi))
+ */
+export function evalKittelEllipticity(
+  fieldT: number,
+  params: KittelCurveParams,
+): number {
+  return evalSmitBeljersFmrAtField(fieldT, params).ellipticity;
+}
+
+/**
+ * Evaluates the Arias–Mills (1999) / Lenz et al. (2006) Two-Magnon Scattering (TMS)
+ * dimensionless frequency kernel for an in-plane magnetized thin film:
+ *   phi_TMS(f) = arcsin( sqrt( (sqrt(f^2 + (f_M/2)^2) - f_M/2) / (sqrt(f^2 + (f_M/2)^2) + f_M/2) ) )
+ * Vanishes strictly for out-of-plane magnetization (theta_M > 45 deg).
+ */
+export function evalAriasMillsTmsKernel(
+  freqGHz: number,
+  fM_GHz: number,
+  geometry: "in_plane" | "oop" = "in_plane",
+): number {
+  if (geometry === "oop" || freqGHz <= 0 || fM_GHz <= 1e-6) return 0;
+  const halfFm = 0.5 * Math.abs(fM_GHz);
+  const rad = Math.hypot(freqGHz, halfFm);
+  const ratio = Math.max(0, Math.min(1, (rad - halfFm) / Math.max(1e-12, rad + halfFm)));
+  return Math.asin(Math.sqrt(ratio));
+}
+
+/**
+ * Fits Kittel parameters (Meff_T, Hk_T, and optionally gamma) for BOTH in-plane and OOP
+ * geometries, preserving negative Meff_T < 0 for perpendicular magnetic anisotropy (PMA) films.
  */
 export function fitKittelCurve(
   fieldsT: ArrayLike<number>,
   freqsGHz: ArrayLike<number>,
-  initial: Partial<KittelCurveParams> = {},
+  initial: Partial<KittelCurveParams> & { readonly fitGamma?: boolean } = {},
 ): KittelFitResult {
   const n = Math.min(fieldsT.length, freqsGHz.length);
+  const geometry = initial.geometry ?? "in_plane";
   const fixedGamma = resolveGammaGHzPerT(initial.gamma);
+  const wantFitGamma = Boolean(initial.fitGamma) && n >= 3;
+
   if (n < 2) {
     const Meff_T = initial.Meff_T ?? MU0 * (initial.Ms ?? 800e3);
     const Hk_T = initial.Hk_T ?? 0;
-    const fittedGHz = evalKittelCurveGHz(fieldsT, { Meff_T, Hk_T, gamma: fixedGamma });
+    const fittedGHz = evalKittelCurveGHz(fieldsT, { Meff_T, Hk_T, gamma: fixedGamma, geometry });
     return {
       Meff_T,
       Hk_T,
       gammaGHzPerT: fixedGamma,
+      gammaFitted: false,
+      hkFitted: false,
       fittedGHz,
       residualsGHz: fittedGHz.map((f, i) => (freqsGHz[i] ?? 0) - f),
       rmseGHz: 0,
@@ -968,31 +1376,154 @@ export function fitKittelCurve(
     };
   }
 
-  // With gamma fixed: y_i = (f_i / gamma)^2 - H_i^2 = (Meff + 2*Hk) * H_i + Hk*(Hk + Meff) = p1 * H_i + p0
-  let sH = 0;
-  let sH2 = 0;
-  let sY = 0;
-  let sHY = 0;
-  for (let i = 0; i < n; i++) {
-    const H = fieldsT[i]!;
-    const f = freqsGHz[i]!;
-    const y = (f / fixedGamma) * (f / fixedGamma) - H * H;
-    sH += H;
-    sH2 += H * H;
-    sY += y;
-    sHY += H * y;
+  let Meff_T: number;
+  let Hk_T = initial.Hk_T ?? 0;
+  let gammaGHzPerT = fixedGamma;
+  let gammaFitted = false;
+  const hkFitted = geometry !== "oop";
+
+  if (geometry === "oop") {
+    // Out-of-plane saturated Kittel: f(H) = gamma * sqrt((H - Meff - Hk)*(H - Meff)) ~ gamma * (H - (Meff + 0.5*Hk))
+    // In a single OOP sweep H_k is non-identifiable independently from M_eff, so H_k is held fixed (hkFitted = false).
+    const satFields: number[] = [];
+    const satFreqs: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const f = freqsGHz[i]!;
+      const h = fieldsT[i]!;
+      if (Number.isFinite(f) && Number.isFinite(h) && f > 1e-4) {
+        satFields.push(h);
+        satFreqs.push(f);
+      }
+    }
+    const m = satFields.length;
+    if (m >= 2 && wantFitGamma) {
+      let sH = 0;
+      let sF = 0;
+      let sHH = 0;
+      let sHF = 0;
+      for (let i = 0; i < m; i++) {
+        sH += satFields[i]!;
+        sF += satFreqs[i]!;
+        sHH += satFields[i]! * satFields[i]!;
+        sHF += satFields[i]! * satFreqs[i]!;
+      }
+      const det = m * sHH - sH * sH;
+      if (Math.abs(det) > 1e-18) {
+        const slope = (m * sHF - sH * sF) / det;
+        const intercept = (sF - slope * sH) / m;
+        if (slope > 1 && slope < 100) {
+          gammaGHzPerT = slope;
+          gammaFitted = true;
+          Meff_T = -intercept / gammaGHzPerT - 0.5 * Hk_T;
+        } else {
+          Meff_T = (sH - sF / fixedGamma) / m - 0.5 * Hk_T;
+        }
+      } else {
+        Meff_T = initial.Meff_T ?? MU0 * (initial.Ms ?? 800e3);
+      }
+    } else if (m >= 1) {
+      let sumOffset = 0;
+      for (let i = 0; i < m; i++) {
+        sumOffset += satFields[i]! - satFreqs[i]! / fixedGamma;
+      }
+      Meff_T = sumOffset / m - 0.5 * Hk_T;
+    } else {
+      Meff_T = initial.Meff_T ?? MU0 * (initial.Ms ?? 800e3);
+    }
+  } else if (wantFitGamma) {
+    // 3-parameter quadratic fit: f^2(H) = c2 * H^2 + c1 * H + c0
+    // where c2 = gamma^2, c1 = gamma^2 * (Meff + 2*Hk), c0 = gamma^2 * Hk * (Hk + Meff)
+    let s0 = 0;
+    let s1 = 0;
+    let s2 = 0;
+    let s3 = 0;
+    let s4 = 0;
+    let b0 = 0;
+    let b1 = 0;
+    let b2 = 0;
+    for (let i = 0; i < n; i++) {
+      const H = fieldsT[i]!;
+      const y = freqsGHz[i]! * freqsGHz[i]!;
+      const H2 = H * H;
+      s0 += 1;
+      s1 += H;
+      s2 += H2;
+      s3 += H2 * H;
+      s4 += H2 * H2;
+      b0 += y;
+      b1 += H * y;
+      b2 += H2 * y;
+    }
+    const sol = solveSmallLinearSystem(
+      [
+        [s0, s1, s2],
+        [s1, s2, s3],
+        [s2, s3, s4 + 1e-18],
+      ],
+      [b0, b1, b2],
+    );
+    if (sol && sol[2]! > 100 && sol[2]! < 4000) {
+      gammaGHzPerT = Math.sqrt(sol[2]!);
+      gammaFitted = true;
+      const p1 = sol[1]! / sol[2]!;
+      const p0 = sol[0]! / sol[2]!;
+      const disc = Math.max(0, p1 * p1 - 4 * p0);
+      // Choose physical root closest to initial Hk_T
+      const r1 = 0.5 * (p1 - Math.sqrt(disc));
+      const r2 = 0.5 * (p1 + Math.sqrt(disc));
+      Hk_T = Math.abs(r1 - (initial.Hk_T ?? 0)) <= Math.abs(r2 - (initial.Hk_T ?? 0)) ? r1 : r2;
+      Meff_T = p1 - 2 * Hk_T;
+    } else {
+      // Fall back to fixed-gamma fit if 3-parameter Hessian is poorly conditioned
+      let sH = 0;
+      let sH2 = 0;
+      let sY = 0;
+      let sHY = 0;
+      for (let i = 0; i < n; i++) {
+        const H = fieldsT[i]!;
+        const f = freqsGHz[i]!;
+        const y = (f / fixedGamma) * (f / fixedGamma) - H * H;
+        sH += H;
+        sH2 += H * H;
+        sY += y;
+        sHY += H * y;
+      }
+      const denom = n * sH2 - sH * sH;
+      const p1 = Math.abs(denom) > 1e-18 ? (n * sHY - sH * sY) / denom : MU0 * (initial.Ms ?? 800e3);
+      const p0 = Math.abs(denom) > 1e-18 ? (sY - p1 * sH) / n : 0;
+      const disc = Math.max(0, p1 * p1 - 4 * p0);
+      const r1 = 0.5 * (p1 - Math.sqrt(disc));
+      const r2 = 0.5 * (p1 + Math.sqrt(disc));
+      Hk_T = Math.abs(r1 - (initial.Hk_T ?? 0)) <= Math.abs(r2 - (initial.Hk_T ?? 0)) ? r1 : r2;
+      Meff_T = p1 - 2 * Hk_T;
+    }
+  } else {
+    // Fixed-gamma in-plane regression: y_i = (f_i / gamma)^2 - H_i^2 = (Meff + 2*Hk)*H_i + Hk*(Hk + Meff)
+    let sH = 0;
+    let sH2 = 0;
+    let sY = 0;
+    let sHY = 0;
+    for (let i = 0; i < n; i++) {
+      const H = fieldsT[i]!;
+      const f = freqsGHz[i]!;
+      const y = (f / fixedGamma) * (f / fixedGamma) - H * H;
+      sH += H;
+      sH2 += H * H;
+      sY += y;
+      sHY += H * y;
+    }
+    const denom = n * sH2 - sH * sH;
+    const p1 = Math.abs(denom) > 1e-18 ? (n * sHY - sH * sY) / denom : MU0 * (initial.Ms ?? 800e3);
+    const p0 = Math.abs(denom) > 1e-18 ? (sY - p1 * sH) / n : 0;
+    const disc = Math.max(0, p1 * p1 - 4 * p0);
+    // Allow negative Meff_T < 0 for PMA films: pick root closest to initial Hk_T (typically near 0)
+    const r1 = 0.5 * (p1 - Math.sqrt(disc));
+    const r2 = 0.5 * (p1 + Math.sqrt(disc));
+    Hk_T = Math.abs(r1 - (initial.Hk_T ?? 0)) <= Math.abs(r2 - (initial.Hk_T ?? 0)) ? r1 : r2;
+    Meff_T = p1 - 2 * Hk_T;
   }
-  const denom = n * sH2 - sH * sH;
-  const p1 = Math.abs(denom) > 1e-18 ? (n * sHY - sH * sY) / denom : MU0 * (initial.Ms ?? 800e3);
-  const p0 = Math.abs(denom) > 1e-18 ? (sY - p1 * sH) / n : 0;
 
-  // Solve Hk^2 - p1*Hk + p0 = 0 => Hk = (p1 - sqrt(p1^2 - 4*p0)) / 2 (physical smaller root near 0)
-  // Wait: p1 = Meff + 2*Hk, p0 = Hk*(Hk + Meff) = Hk*(p1 - Hk) => Hk^2 - p1*Hk + p0 = 0!
-  const disc = Math.max(0, p1 * p1 - 4 * p0);
-  const Hk_T = 0.5 * (p1 - Math.sqrt(disc));
-  const Meff_T = Math.max(0, p1 - 2 * Hk_T);
-
-  const fittedGHz = evalKittelCurveGHz(fieldsT, { Meff_T, Hk_T, gamma: fixedGamma });
+  const fittedGHz = evalKittelCurveGHz(fieldsT, { Meff_T, Hk_T, gamma: gammaGHzPerT, geometry });
   let sse = 0;
   let meanF = 0;
   for (let i = 0; i < n; i++) meanF += freqsGHz[i]!;
@@ -1010,7 +1541,9 @@ export function fitKittelCurve(
   return {
     Meff_T,
     Hk_T,
-    gammaGHzPerT: fixedGamma,
+    gammaGHzPerT,
+    gammaFitted,
+    hkFitted,
     fittedGHz,
     residualsGHz,
     rmseGHz: Math.sqrt(sse / n),
@@ -1019,8 +1552,12 @@ export function fitKittelCurve(
 }
 
 /**
- * Performs linear Gilbert linewidth regression Delta f(f) = Delta f_0 + (2 * alpha * E) * f
- * and isolates the non-Gilbert Two-Magnon Scattering (TMS) residual and nonlinear curve.
+ * Performs Gilbert linewidth regression accounting for either exact per-field Kittel ellipticity
+ * `epsilon(H_i)` (Delta f_i = Delta f_0 + 2 * alpha * epsilon_i * f_i) or constant ellipticity,
+ * and returns TWO complete self-consistent model results:
+ *   1. Linear Gilbert-only (`alpha`, `df0GHz`, `linearCurveGHz`, `rSquared`, `tmsRmsGHz`)
+ *   2. Combined Gilbert + Arias–Mills TMS (`tmsAlpha`, `tmsDf0GHz`, `tmsAmplitudeGHz`,
+ *      `tmsCurveGHz`, `tmsFitRmsGHz`, `tmsRSquared`, `tmsActive`)
  */
 export function fitGilbertLinewidth(
   freqsGHz: ArrayLike<number>,
@@ -1028,7 +1565,15 @@ export function fitGilbertLinewidth(
   options: GilbertLinewidthFitOptions = {},
 ): GilbertLinewidthFitResult {
   const n = Math.min(freqsGHz.length, fwhmGHz.length);
-  const ellipticity = Math.max(1.0, options.ellipticity ?? 1.0);
+  const perPointEllip =
+    options.fieldEllipticities && options.fieldEllipticities.length >= n
+      ? options.fieldEllipticities
+      : null;
+  const constEllip = Math.max(1.0, options.ellipticity ?? 1.0);
+  const meanEllip = perPointEllip
+    ? Array.from({ length: n }, (_, i) => Math.max(1.0, perPointEllip[i]!)).reduce((a, b) => a + b, 0) /
+      Math.max(1, n)
+    : constEllip;
 
   if (n < 2) {
     const val = n === 1 ? fwhmGHz[0]! : 0;
@@ -1036,37 +1581,48 @@ export function fitGilbertLinewidth(
       alpha: 0,
       df0GHz: val,
       slope: 0,
-      ellipticity,
+      ellipticity: meanEllip,
       rSquared: 1,
       linearCurveGHz: n === 1 ? [val] : [],
       tmsResidual: n === 1 ? [0] : [],
       tmsRmsGHz: 0,
       tmsCurveGHz: n === 1 ? [val] : [],
       tmsAmplitudeGHz: 0,
+      tmsAlpha: 0,
+      tmsDf0GHz: val,
+      tmsFitRmsGHz: 0,
+      tmsRSquared: 1,
+      tmsActive: false,
     };
   }
 
+  // 1. Linear Gilbert-only model: Delta f_i = df0 + (2 * alpha) * (epsilon_i * f_i)
   let sx = 0;
   let sy = 0;
   let sxx = 0;
   let sxy = 0;
   let fMin = Number.POSITIVE_INFINITY;
   let fMax = Number.NEGATIVE_INFINITY;
+  const effX = new Array<number>(n);
   for (let i = 0; i < n; i++) {
-    const x = freqsGHz[i]!;
+    const f = freqsGHz[i]!;
+    const eps = perPointEllip ? Math.max(1.0, perPointEllip[i]!) : constEllip;
+    const x = eps * f;
+    effX[i] = x;
     const y = fwhmGHz[i]!;
     sx += x;
     sy += y;
     sxx += x * x;
     sxy += x * y;
-    if (x < fMin) fMin = x;
-    if (x > fMax) fMax = x;
+    if (f < fMin) fMin = f;
+    if (f > fMax) fMax = f;
   }
 
   const denom = n * sxx - sx * sx;
-  const slope = Math.abs(denom) > 1e-18 ? (n * sxy - sx * sy) / denom : 0;
-  const df0GHz = (sy - slope * sx) / n;
-  const alpha = Math.max(0, slope / (2 * ellipticity));
+  const twoAlpha = Math.abs(denom) > 1e-18 ? (n * sxy - sx * sy) / denom : 0;
+  const df0GHz = (sy - twoAlpha * sx) / n;
+  const alpha = Math.max(0, 0.5 * twoAlpha);
+  const slope = twoAlpha * meanEllip;
 
   const meanY = sy / n;
   let sst = 0;
@@ -1074,7 +1630,7 @@ export function fitGilbertLinewidth(
   const linearCurveGHz = new Array<number>(n);
   const tmsResidual = new Array<number>(n);
   for (let i = 0; i < n; i++) {
-    const lin = df0GHz + slope * freqsGHz[i]!;
+    const lin = df0GHz + twoAlpha * effX[i]!;
     const res = fwhmGHz[i]! - lin;
     linearCurveGHz[i] = lin;
     tmsResidual[i] = res;
@@ -1086,62 +1642,120 @@ export function fitGilbertLinewidth(
   const rSquared = sst > 1e-24 ? Math.max(0, 1 - sse / sst) : 1;
   const tmsRmsGHz = Math.sqrt(sse / n);
 
-  // Fit 1-parameter Two-Magnon Scattering correction atop the linear trend:
-  // Delta f_TMS(f) = c0 + c1 * f + A_tms * atan(max(0, f - f_onset) / f_scale)
-  const fOnset = options.tmsOnsetGHz ?? fMin;
-  const fScale = Math.max(1.0, (fMax - fMin) * 0.35);
-  let t01 = 0;
-  let t02 = 0;
-  let t11 = 0;
-  let t12 = 0;
-  let t22 = 0;
-  let tb0 = 0;
-  let tb1 = 0;
-  let tb2 = 0;
-  for (let i = 0; i < n; i++) {
-    const f = freqsGHz[i]!;
-    const y = fwhmGHz[i]!;
-    const phi = Math.atan(Math.max(0, f - fOnset) / fScale);
-    t01 += f;
-    t02 += phi;
-    t11 += f * f;
-    t12 += f * phi;
-    t22 += phi * phi;
-    tb0 += y;
-    tb1 += f * y;
-    tb2 += phi * y;
-  }
-  const tmsSol = solveSmallLinearSystem(
-    [
-      [n, t01, t02],
-      [t01, t11 + 1e-12, t12],
-      [t02, t12, t22 + 1e-12],
-    ],
-    [tb0, tb1, tb2],
-  );
-  const tmsAmplitudeGHz = tmsSol ? Math.max(0, tmsSol[2]!) : 0;
+  // 2. Complete combined Gilbert + Arias–Mills (1999) TMS model:
+  //    Delta f_i = tmsDf0 + (2 * tmsAlpha) * (eps_i * f_i) + tmsAmplitude * Phi_AM(max(f_i - f_onset, 0))
+  const geometry = options.geometry ?? "in_plane";
+  const gamma = resolveGammaGHzPerT(options.gamma);
+  const fMGHz =
+    options.Meff_T != null && Number.isFinite(options.Meff_T)
+      ? gamma * Math.abs(options.Meff_T)
+      : Math.max(4.0, (fMax - fMin) * 1.4);
+  const onsetGHz = Math.max(0, options.tmsOnsetGHz ?? 0);
+
   const tmsCurveGHz = new Array<number>(n);
-  if (tmsSol && tmsSol[2]! > 0) {
+  let tmsAmplitudeGHz = 0;
+  let tmsAlpha = alpha;
+  let tmsDf0GHz = df0GHz;
+  let tmsFitRmsGHz = tmsRmsGHz;
+  let tmsRSquared = rSquared;
+  let tmsActive = false;
+
+  if (geometry === "oop") {
+    for (let i = 0; i < n; i++) tmsCurveGHz[i] = linearCurveGHz[i]!;
+  } else {
+    let t01 = 0;
+    let t02 = 0;
+    let t11 = 0;
+    let t12 = 0;
+    let t22 = 0;
+    let tb0 = 0;
+    let tb1 = 0;
+    let tb2 = 0;
+    const phiArr = new Array<number>(n);
     for (let i = 0; i < n; i++) {
       const f = freqsGHz[i]!;
-      const phi = Math.atan(Math.max(0, f - fOnset) / fScale);
-      tmsCurveGHz[i] = tmsSol[0]! + tmsSol[1]! * f + tmsSol[2]! * phi;
+      const x = effX[i]!;
+      const y = fwhmGHz[i]!;
+      // Exact onset shift max(f - f_onset, 0) (zero at and below onset, strictly positive above)
+      const phi = evalAriasMillsTmsKernel(Math.max(0, f - onsetGHz), fMGHz, "in_plane");
+      phiArr[i] = phi;
+      t01 += x;
+      t02 += phi;
+      t11 += x * x;
+      t12 += x * phi;
+      t22 += phi * phi;
+      tb0 += y;
+      tb1 += x * y;
+      tb2 += phi * y;
     }
-  } else {
-    for (let i = 0; i < n; i++) tmsCurveGHz[i] = linearCurveGHz[i]!;
+    const tmsSol = solveSmallLinearSystem(
+      [
+        [n, t01, t02],
+        [t01, t11 + 1e-15, t12],
+        [t02, t12, t22 + 1e-15],
+      ],
+      [tb0, tb1, tb2],
+    );
+
+    // Non-negative least-squares (twoAlpha >= 0, gammaTms >= 0) on the combined Gilbert+TMS model
+    let bestCand: { df0: number; twoAlpha: number; amp: number; sse: number } | null = null;
+    const evalTmsCand = (candDf0: number, candTwoAlpha: number, candAmp: number) => {
+      if (candAmp <= 1e-6 || candTwoAlpha < 0) return;
+      let candSse = 0;
+      for (let i = 0; i < n; i++) {
+        const pred = candDf0 + candTwoAlpha * effX[i]! + candAmp * phiArr[i]!;
+        const diff = fwhmGHz[i]! - pred;
+        candSse += diff * diff;
+      }
+      if (!bestCand || candSse < bestCand.sse) {
+        bestCand = { df0: candDf0, twoAlpha: candTwoAlpha, amp: candAmp, sse: candSse };
+      }
+    };
+
+    if (tmsSol && tmsSol[2]! > 1e-6 && tmsSol[1]! >= -1e-9) {
+      evalTmsCand(tmsSol[0]!, Math.max(0, tmsSol[1]!), tmsSol[2]!);
+    } else if (tmsSol && tmsSol[2]! > 1e-6 && tmsSol[1]! < -1e-9) {
+      // Active constraint boundary: twoAlpha = 0, fit (df0, gammaTms) by exact 2x2 OLS
+      const detBoundary = n * t22 - t02 * t02;
+      if (Math.abs(detBoundary) > 1e-18) {
+        const bAmp = (n * tb2 - t02 * tb0) / detBoundary;
+        const bDf0 = (tb0 - bAmp * t02) / n;
+        evalTmsCand(bDf0, 0, bAmp);
+      }
+    }
+
+    if (bestCand !== null && (bestCand as { sse: number }).sse < sse - 1e-15) {
+      const accepted = bestCand as { df0: number; twoAlpha: number; amp: number; sse: number };
+      tmsDf0GHz = accepted.df0;
+      tmsAlpha = 0.5 * accepted.twoAlpha;
+      tmsAmplitudeGHz = accepted.amp;
+      tmsActive = true;
+      for (let i = 0; i < n; i++) {
+        tmsCurveGHz[i] = tmsDf0GHz + 2 * tmsAlpha * effX[i]! + tmsAmplitudeGHz * phiArr[i]!;
+      }
+      tmsFitRmsGHz = Math.sqrt(accepted.sse / n);
+      tmsRSquared = sst > 1e-24 ? Math.max(0, 1 - accepted.sse / sst) : 1;
+    } else {
+      for (let i = 0; i < n; i++) tmsCurveGHz[i] = linearCurveGHz[i]!;
+    }
   }
 
   return {
     alpha,
     df0GHz,
     slope,
-    ellipticity,
+    ellipticity: meanEllip,
     rSquared,
     linearCurveGHz,
     tmsResidual,
     tmsRmsGHz,
     tmsCurveGHz,
     tmsAmplitudeGHz,
+    tmsAlpha,
+    tmsDf0GHz,
+    tmsFitRmsGHz,
+    tmsRSquared,
+    tmsActive,
   };
 }
 
@@ -1290,25 +1904,31 @@ export function computeAntennaCouplingWeights(
       const h = Math.max(0.02, config.standoffUm ?? 0.25);
 
       if (preset === "uniform") {
-        // Uniform RF excites only symmetric (m = 0) modes strongly; higher radial orders drop ~ 1/(2n+1)^2
-        const symFactor = mAz === 0 ? 1 / Math.pow(2 * nRad + 1, 2) : 0.04 / (1 + mAz * mAz);
-        rawWeights[idx] = symFactor * Math.exp(-0.2 * k * k);
+        // Uniform RF couples strictly to k -> 0 symmetric (m = 0) modes; finite-k & odd-m modes are dark
+        const symFactor = mAz === 0 ? 1 / Math.pow(2 * nRad + 1, 2) : 0.02 / (1 + mAz * mAz);
+        const kEnvelope = k < 1e-6 ? 1.0 : Math.exp(-0.6 * k * k);
+        rawWeights[idx] = symFactor * kEnvelope;
       } else if (preset === "microstrip") {
-        const env = Math.exp(-k * h) * Math.pow(sinc(0.5 * k * wSig), 2);
-        const asymBoost = mAz === 1 ? 0.55 : mAz === 0 ? 0.85 : 0.35 / mAz;
-        rawWeights[idx] = Math.max(0.02, env * asymBoost);
+        // Exact Karlqvist microstrip Fourier power |h_rf(k)|^2 ~ exp(-2*k*h) * sinc^2(k * w_s / 2)
+        const env = Math.exp(-2 * k * h) * Math.pow(sinc(0.5 * k * wSig), 2);
+        const asymBoost = mAz === 1 ? 0.65 : mAz === 0 ? 0.85 : 0.35 / mAz;
+        rawWeights[idx] = Math.max(1e-4, env * asymBoost);
       } else if (preset === "cpw") {
-        // CPW suppresses k = 0 and peaks near k_cpw ~ pi / (w_s + g)
+        // Exact GSG CPW Fourier power |h_rf(k)|^2 ~ sin^4(k * (w_s + g) / 2) * sinc^2(k * w_s / 2) * exp(-2*k*h)
+        // Physically suppresses k = 0 uniform mode and peaks near k_cpw = pi / (w_s + g)
         const pitch = wSig + gap;
-        const cpwFilter = Math.pow(Math.sin(0.5 * k * pitch), 2) * Math.pow(sinc(0.5 * k * wSig), 2) * Math.exp(-k * h);
-        const symBoost = mAz > 0 ? 0.85 : 0.38;
-        rawWeights[idx] = Math.max(0.02, (0.25 + 1.4 * cpwFilter) * symBoost);
+        const cpwFilter =
+          Math.pow(Math.sin(0.5 * k * pitch), 4) *
+          Math.pow(sinc(0.5 * k * wSig), 2) *
+          Math.exp(-2 * k * h);
+        const symBoost = mAz > 0 ? 1.0 : 0.65;
+        rawWeights[idx] = Math.max(1e-4, cpwFilter * symBoost);
       } else {
-        // mu-BLS: Gaussian optical spot detects localized & high-k modes up to k_max ~ 4 / d_BLS
+        // mu-BLS: Gaussian optical spot detects localized & finite-k modes up to k_max ~ 4 / d_BLS
         const dSpot = Math.max(0.05, config.spotDiameterUm ?? 0.3);
         const kFilter = Math.exp(-0.125 * k * k * dSpot * dSpot);
         const localBoost = mode.veffRatio != null ? 0.55 + 0.45 * (1 - Math.min(1, mode.veffRatio)) : 0.75;
-        rawWeights[idx] = Math.max(0.05, kFilter * localBoost);
+        rawWeights[idx] = Math.max(0.02, kFilter * localBoost);
       }
     }
   }
@@ -1359,17 +1979,21 @@ export function computeAntennaCouplingWeights(
   const chiAbs = new Array<number>(freqsGHz.length);
   const powerAbs = new Array<number>(freqsGHz.length);
 
+  // Physical Lorentzian susceptibility normalization:
+  // chi(f) = sum_nu (eta_nu * g_ref) / ((f_nu - f) - i * g_nu)
+  // Peak chi''(f_nu) = eta_nu * (g_ref / g_nu) scales physically as 1 / alpha!
+  const gRefGHz = 0.25;
   for (let i = 0; i < freqsGHz.length; i++) {
     const f = freqsGHz[i]!;
     let re = 0;
     let im = 0;
     for (let k = 0; k < weights.length; k++) {
       const w = weights[k]!;
-      const g = 0.5 * w.fwhmGHz;
+      const g = Math.max(1e-4, 0.5 * w.fwhmGHz);
       const df = w.frequencyGHz - f;
       const denom = df * df + g * g;
-      re += (w.eta * g * df) / denom;
-      im += (w.eta * g * g) / denom;
+      re += (w.eta * gRefGHz * df) / denom;
+      im += (w.eta * gRefGHz * g) / denom;
     }
     chiReal[i] = re;
     chiImag[i] = im;

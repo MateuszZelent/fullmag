@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ArrowRight,
   Database,
@@ -18,6 +18,7 @@ import {
   ANALYZE_MODULE_REGISTRY,
   analysisContextStore,
   analysisSourceAdapterRegistry,
+  deriveCapabilitiesFromDatasets,
   derivedDatasetRegistry,
   MAX_PINNED_COMPARE_SOURCES,
   openAnalyzeForSource,
@@ -81,9 +82,27 @@ export function RunsCenterWorkspace({
     ],
     [activeSource, pinnedCompareSources],
   );
+  const datasetCacheRef = useRef<
+    Map<string, { readonly signature: string; readonly datasets: readonly AnalysisDatasetDescriptor[] }>
+  >(new Map());
+
+  const sourceSignatures = useMemo(() => {
+    void derivedVersion;
+    const map = new Map<string, string>();
+    for (const src of targets) {
+      const derivedIds = derivedDatasetRegistry
+        .listForSource(src.id)
+        .map((d) => `${d.id}@${d.createdAtIso}`)
+        .join(",");
+      const rev = src.kind === "folder-batch" ? `rev=${src.discoveryRevision}` : "";
+      map.set(src.id, `${src.id}|${rev}|${derivedIds}`);
+    }
+    return map;
+  }, [derivedVersion, targets]);
+
   const targetsKey = useMemo(
-    () => `${derivedVersion}:${targets.map((src) => src.id).join("|")}`,
-    [derivedVersion, targets],
+    () => targets.map((src) => sourceSignatures.get(src.id) ?? src.id).join("||"),
+    [sourceSignatures, targets],
   );
   const capabilities =
     targets.length > 0 && inspectState?.key === targetsKey ? inspectState.capabilities : null;
@@ -110,20 +129,26 @@ export function RunsCenterWorkspace({
 
       await Promise.all(
         targets.map(async (source) => {
-          try {
-            const list = await analysisSourceAdapterRegistry.listDatasets(
-              source,
-              controller.signal,
-            );
-            nextMap.set(source.id, list);
-            if (activeSource && source.id === activeSource.id) {
-              nextCaps = await analysisSourceAdapterRegistry.inspectCapabilities(
+          const sig = sourceSignatures.get(source.id) ?? source.id;
+          const cached = datasetCacheRef.current.get(source.id);
+          let list: readonly AnalysisDatasetDescriptor[];
+          if (cached && cached.signature === sig) {
+            list = cached.datasets;
+          } else {
+            try {
+              list = await analysisSourceAdapterRegistry.listDatasets(
                 source,
                 controller.signal,
               );
+              datasetCacheRef.current.set(source.id, { signature: sig, datasets: list });
+            } catch {
+              list = [];
             }
-          } catch {
-            nextMap.set(source.id, []);
+          }
+          nextMap.set(source.id, list);
+          if (activeSource && source.id === activeSource.id) {
+            // Compute capabilities synchronously from the single fetched dataset catalog (no duplicate listDatasets call!)
+            nextCaps = deriveCapabilitiesFromDatasets(source, list, true);
           }
         }),
       );
@@ -142,7 +167,7 @@ export function RunsCenterWorkspace({
       cancelled = true;
       controller.abort();
     };
-  }, [activeSource, targets, targetsKey]);
+  }, [activeSource, sourceSignatures, targets, targetsKey]);
 
   const coreModules = useMemo(
     () =>
@@ -190,7 +215,11 @@ export function RunsCenterWorkspace({
     [activeSource, kernel?.layout, onOpenSource, store],
   );
 
-  const recentFolders = useMemo(() => loadRecentFoldersFromStorage(), []);
+  const recentFolders = useMemo(() => {
+    void activeSource?.id;
+    void dialogState.open;
+    return loadRecentFoldersFromStorage();
+  }, [activeSource?.id, dialogState.open]);
 
   if (!activeSource) {
     return (

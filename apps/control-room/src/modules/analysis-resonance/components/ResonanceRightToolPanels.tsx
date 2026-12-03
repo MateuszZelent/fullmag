@@ -25,6 +25,8 @@ import { Switch } from "@/shared/ui/Switch";
 import {
   formatResonanceNumber,
   generateResonancePythonSnippet,
+  resolveActiveEllipticity,
+  resolveEffectiveMeffT,
   resolveResonanceBundle,
 } from "../resonanceModel";
 import { resonanceModuleStore, useResonanceSelector } from "../resonanceStore";
@@ -92,9 +94,19 @@ function FmrFitsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         />
       </label>
 
+      <SegmentedControl<"in_plane" | "oop">
+        aria-label="FMR magnetic field geometry"
+        options={[
+          { label: "In-Plane (∥)", value: "in_plane" },
+          { label: "OOP (⊥)", value: "oop" },
+        ]}
+        value={material.geometry}
+        onValueChange={(next) => resonanceModuleStore.patchMaterial({ geometry: next })}
+      />
+
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
         <label style={{ display: "grid", gap: 4 }}>
-          <span>M_s (kA/m)</span>
+          <span>M<sub>s</sub> (kA/m)</span>
           <Input
             type="number"
             value={Math.round(material.Ms / 1e3)}
@@ -105,7 +117,19 @@ function FmrFitsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           />
         </label>
         <label style={{ display: "grid", gap: 4 }}>
-          <span>μ₀H_k (mT)</span>
+          <span>μ₀H₀ (mT)</span>
+          <Input
+            type="number"
+            step="10"
+            value={Number(material.H0_mT.toFixed(1))}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isFinite(v) && v >= 0) resonanceModuleStore.patchMaterial({ H0_mT: v });
+            }}
+          />
+        </label>
+        <label style={{ display: "grid", gap: 4 }}>
+          <span>μ₀H<sub>k</sub> (mT)</span>
           <Input
             type="number"
             step="1"
@@ -113,6 +137,42 @@ function FmrFitsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             onChange={(e) => {
               const v = Number(e.target.value);
               if (Number.isFinite(v)) resonanceModuleStore.patchMaterial({ Hk_T: v * 1e-3 });
+            }}
+          />
+        </label>
+        <label style={{ display: "grid", gap: 4 }}>
+          <span>K<sub>u⊥</sub> (kJ/m³)</span>
+          <Input
+            type="number"
+            step="10"
+            value={Number((material.Ku_perp_kJpm3 ?? 0).toFixed(1))}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isFinite(v)) resonanceModuleStore.patchMaterial({ Ku_perp_kJpm3: v });
+            }}
+          />
+        </label>
+        <label style={{ display: "grid", gap: 4 }}>
+          <span>A<sub>ex</sub> (pJ/m)</span>
+          <Input
+            type="number"
+            step="0.5"
+            value={Number((material.Aex * 1e12).toFixed(2))}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isFinite(v) && v >= 0) resonanceModuleStore.patchMaterial({ Aex: v * 1e-12 });
+            }}
+          />
+        </label>
+        <label style={{ display: "grid", gap: 4 }}>
+          <span>Thickness d (nm)</span>
+          <Input
+            type="number"
+            step="2"
+            value={material.d_nm}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isFinite(v) && v > 0) resonanceModuleStore.patchMaterial({ d_nm: v });
             }}
           />
         </label>
@@ -153,16 +213,60 @@ function FmrFitsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           />
         </label>
         <label style={{ display: "grid", gap: 4 }}>
-          <span>Ellipticity ℰ</span>
+          <span>
+            {material.useExactEllipticity !== false ? "Exact ε(H₀)" : "Manual ε"}
+          </span>
           <Input
             type="number"
             step="0.05"
             min={1}
-            value={material.ellipticity}
+            disabled={material.useExactEllipticity !== false}
+            value={Number(resolveActiveEllipticity(material).toFixed(3))}
             onChange={(e) => {
               const v = Number(e.target.value);
               if (Number.isFinite(v) && v >= 1) resonanceModuleStore.patchMaterial({ ellipticity: v });
             }}
+          />
+        </label>
+      </div>
+
+      <div
+        style={{
+          fontSize: "var(--fm-font-size-xs)",
+          color: "var(--fm-text-muted)",
+          fontVariantNumeric: "tabular-nums",
+          display: "flex",
+          justifyContent: "space-between",
+          padding: "var(--fm-space-1) var(--fm-space-2)",
+          borderRadius: "var(--fm-radius-sm)",
+          background: "var(--fm-bg-surface)",
+          border: "1px solid var(--fm-border-subtle)",
+        }}
+      >
+        <span>μ₀M<sub>eff</sub></span>
+        <strong>{formatResonanceNumber(resolveEffectiveMeffT(material) * 1e3, 1, "mT")}</strong>
+      </div>
+
+      <div style={{ display: "grid", gap: "var(--fm-space-1)", fontSize: "var(--fm-font-size-xs)" }}>
+        <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <span>Exact Kittel ε(H₀)</span>
+          <Switch
+            checked={material.useExactEllipticity !== false}
+            onCheckedChange={(v) => resonanceModuleStore.patchMaterial({ useExactEllipticity: v })}
+          />
+        </label>
+        <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <span>Show PSSW (n=1) branch</span>
+          <Switch
+            checked={material.showPssw}
+            onCheckedChange={(v) => resonanceModuleStore.patchMaterial({ showPssw: v })}
+          />
+        </label>
+        <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <span>Fit γ/2π (free g-factor)</span>
+          <Switch
+            checked={Boolean(material.fitGamma)}
+            onCheckedChange={(v) => resonanceModuleStore.patchMaterial({ fitGamma: v })}
           />
         </label>
       </div>
@@ -189,6 +293,7 @@ function AntennaUblsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 
       <SegmentedControl<VirtualAntennaPreset>
         aria-label="Antenna emulator geometry"
+        columns={2}
         options={[
           { label: "Uniform", value: "uniform" },
           { label: "Strip", value: "microstrip" },
@@ -255,6 +360,7 @@ function AntennaUblsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 
 function ResonanceModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const activeField = useAnalysisContextSelector((s) => s.activeResultFieldRef);
+  const spatialPlane = useAnalysisContextSelector((s) => s.spatialVisualization.plane);
   const splitMode = useAnalysisContextSelector((s) => s.splitMode);
 
   return (
@@ -296,10 +402,11 @@ function ResonanceModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
               { label: "XZ", value: "xz" },
               { label: "YZ", value: "yz" },
             ]}
-            value={activeField.plane}
-            onValueChange={(plane) =>
-              analysisContextStore.setActiveResultFieldRef({ ...activeField, plane })
-            }
+            value={spatialPlane}
+            onValueChange={(plane) => {
+              analysisContextStore.patchSpatialVisualization({ plane });
+              analysisContextStore.setActiveResultFieldRef({ ...activeField, plane });
+            }}
           />
         </div>
       ) : (

@@ -73,7 +73,7 @@ function buildOptionalPlugin(spec: OptionalPreviewSpec): AnalyzeModulePlugin {
           "span",
           {
             className:
-              "rounded-fm-pill border border-fm-border bg-fm-field px-fm-2 py-0.5 text-fm-2xs text-fm-stale-text",
+              "rounded-fm-pill border border-fm-border bg-fm-field px-fm-2 py-0.5 text-fm-2xs text-fm-analyze-accent-text",
           },
           "Optional",
         ),
@@ -162,7 +162,7 @@ function buildOptionalPlugin(spec: OptionalPreviewSpec): AnalyzeModulePlugin {
             { className: "flex items-center gap-fm-2 min-w-0" },
             createElement(spec.icon, {
               size: 16,
-              className: "shrink-0 text-fm-stale-text",
+              className: "shrink-0 text-fm-analyze-accent-text",
               "aria-hidden": true,
             }),
             createElement(
@@ -175,7 +175,7 @@ function buildOptionalPlugin(spec: OptionalPreviewSpec): AnalyzeModulePlugin {
             "span",
             {
               className:
-                "rounded-fm-pill border border-fm-border bg-fm-field px-fm-2 py-0.5 text-fm-2xs font-medium text-fm-stale-text",
+                "rounded-fm-pill border border-fm-border bg-fm-field px-fm-2 py-0.5 text-fm-2xs font-medium text-fm-analyze-accent-text",
             },
             "Optional Extension Preview",
           ),

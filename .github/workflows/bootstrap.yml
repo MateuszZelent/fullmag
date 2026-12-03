@@ -248,6 +248,11 @@ jobs:
           sudo apt-get install -y ripgrep
           rg --version
 
+      - name: Install Python scientific packages for script parity tests
+        run: |
+          sudo apt-get install -y --no-install-recommends python3-numpy python3-scipy python3-h5py
+          python3 -c "import numpy, scipy, h5py; print(numpy.__version__, scipy.__version__, h5py.__version__)"
+
       - name: Resource-first migration gates
         run: ./scripts/ci-resource-first-gates.sh --strict
 

@@ -8,23 +8,35 @@ import {
   type ResolvedChartThemePalette,
 } from "@/shared/charts/ScientificEChart";
 import { Badge } from "@/shared/ui/Badge";
+import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import {
   formatResonanceNumber,
+  type GilbertLinewidthAxisMode,
   type ResolvedResonanceBundle,
 } from "../resonanceModel";
+import { resonanceModuleStore, useResonanceSelector } from "../resonanceStore";
 
 export interface GilbertLinewidthCardProps {
   readonly bundle: ResolvedResonanceBundle;
 }
 
+const AXIS_OPTIONS: readonly { label: string; value: GilbertLinewidthAxisMode }[] = [
+  { label: "Δf (GHz)", value: "freq_ghz" },
+  { label: "μ₀ΔH (mT)", value: "field_mt" },
+];
+
 /**
- * Gilbert linewidth Delta f(f) card with:
- * - Linear Gilbert alpha + inhomogeneous broadening Delta f_0 regression
- * - Two-Magnon Scattering (TMS) nonlinear curve & residual RMS readout
+ * Gilbert linewidth card supporting both:
+ * - Frequency-swept Delta f_FWHM(f) = Delta f_0 + 2 * alpha * epsilon(H) * f + TMS(f)
+ * - Field-swept mu_0 Delta H_FWHM(f) = mu_0 Delta H_0 + (2 * alpha / (gamma/2pi)) * f (strictly linear in f!)
+ * - Arias–Mills Two-Magnon Scattering (TMS) nonlinear curve & residual RMS readout (vanishes for OOP)
  * - Decision 2B explicit ANALYTIC MODEL linewidth guide from known material params
  */
 export function GilbertLinewidthCard({ bundle }: GilbertLinewidthCardProps): JSX.Element {
   const fit = bundle.gilbertFit;
+  const linewidthAxis = useResonanceSelector((s) => s.linewidthAxis);
+  const geometry = useResonanceSelector((s) => s.material.geometry);
+  const isFieldMode = linewidthAxis === "field_mt";
 
   const optionBuilder = useCallback(
     (palette: ResolvedChartThemePalette): EChartsOption => {
@@ -34,6 +46,9 @@ export function GilbertLinewidthCard({ bundle }: GilbertLinewidthCardProps): JSX
       const warningTone = palette.warning;
 
       const series: NonNullable<EChartsOption["series"]> = [];
+      const analyticY = isFieldMode
+        ? bundle.analyticGilbertDeltaHmT
+        : bundle.analyticGilbertFwhmGHz;
 
       if (bundle.analyticOverlayVisible && bundle.analyticGilbertFreqsGHz.length >= 2) {
         series.push({
@@ -42,7 +57,7 @@ export function GilbertLinewidthCard({ bundle }: GilbertLinewidthCardProps): JSX
           showSymbol: false,
           data: bundle.analyticGilbertFreqsGHz.map((f, i) => [
             f,
-            bundle.analyticGilbertFwhmGHz[i] ?? 0,
+            analyticY[i] ?? 0,
           ]),
           lineStyle: { color: warningTone, width: 1.7, type: "dashed" },
           itemStyle: { color: warningTone },
@@ -51,35 +66,41 @@ export function GilbertLinewidthCard({ bundle }: GilbertLinewidthCardProps): JSX
 
       if (bundle.gilbertPoints.length > 0) {
         series.push({
-          name: "Measured Δf(f)",
+          name: isFieldMode ? "Measured μ₀ΔH(f)" : "Measured Δf(f)",
           type: "scatter",
           symbolSize: 7,
-          data: bundle.gilbertPoints.map((pt) => [pt.freqGHz, pt.fwhmGHz]),
+          data: bundle.gilbertPoints.map((pt) => [
+            pt.freqGHz,
+            isFieldMode ? pt.deltaHmT : pt.fwhmGHz,
+          ]),
           itemStyle: { color: accentMauve },
         });
       }
 
       if (fit && bundle.gilbertPoints.length >= 2) {
+        const fitLinearY = isFieldMode ? bundle.gilbertFitLinearDeltaHmT : fit.linearCurveGHz;
+        const fitTmsY = isFieldMode ? bundle.gilbertFitTmsDeltaHmT : fit.tmsCurveGHz;
+
         series.push({
           name: "Gilbert Linear Fit",
           type: "line",
           showSymbol: false,
           data: bundle.gilbertPoints.map((pt, i) => [
             pt.freqGHz,
-            fit.linearCurveGHz[i] ?? pt.fwhmGHz,
+            fitLinearY[i] ?? (isFieldMode ? pt.deltaHmT : pt.fwhmGHz),
           ]),
           lineStyle: { color: tealTone, width: 1.8 },
           itemStyle: { color: tealTone },
         });
 
-        if (fit.tmsAmplitudeGHz > 1e-4) {
+        if (fit.tmsActive && geometry !== "oop") {
           series.push({
-            name: "Gilbert + TMS Fit",
+            name: "Gilbert + Arias–Mills TMS",
             type: "line",
             showSymbol: false,
             data: bundle.gilbertPoints.map((pt, i) => [
               pt.freqGHz,
-              fit.tmsCurveGHz[i] ?? pt.fwhmGHz,
+              fitTmsY[i] ?? (isFieldMode ? pt.deltaHmT : pt.fwhmGHz),
             ]),
             lineStyle: { color: peachTone, width: 1.6, type: "dotted" },
             itemStyle: { color: peachTone },
@@ -99,13 +120,14 @@ export function GilbertLinewidthCard({ bundle }: GilbertLinewidthCardProps): JSX
         },
         legend: {
           top: 4,
-          left: 8,
+          right: 12,
+          type: "scroll",
           itemWidth: 8,
           itemHeight: 8,
           icon: "roundRect",
           textStyle: { color: palette.textSecondary, fontFamily: palette.fontFamily, fontSize: 11 },
         },
-        grid: { left: 54, right: 18, top: 34, bottom: 38 },
+        grid: { left: 56, right: 18, top: 46, bottom: 38 },
         xAxis: {
           type: "value",
           name: "f_r (GHz)",
@@ -118,7 +140,8 @@ export function GilbertLinewidthCard({ bundle }: GilbertLinewidthCardProps): JSX
         },
         yAxis: {
           type: "value",
-          name: "Δf FWHM (GHz)",
+          name: isFieldMode ? "μ₀ΔH FWHM (mT)" : "Δf FWHM (GHz)",
+          nameGap: 14,
           nameTextStyle: { color: palette.textMuted, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
           axisLabel: { color: palette.textMuted, fontFamily: palette.fontFamily, fontSize: 11 },
           axisLine: { show: true, lineStyle: { color: palette.borderControl } },
@@ -127,7 +150,18 @@ export function GilbertLinewidthCard({ bundle }: GilbertLinewidthCardProps): JSX
         series,
       };
     },
-    [bundle.analyticGilbertFreqsGHz, bundle.analyticGilbertFwhmGHz, bundle.analyticOverlayVisible, bundle.gilbertPoints, fit],
+    [
+      bundle.analyticGilbertDeltaHmT,
+      bundle.analyticGilbertFreqsGHz,
+      bundle.analyticGilbertFwhmGHz,
+      bundle.analyticOverlayVisible,
+      bundle.gilbertFitLinearDeltaHmT,
+      bundle.gilbertFitTmsDeltaHmT,
+      bundle.gilbertPoints,
+      fit,
+      geometry,
+      isFieldMode,
+    ],
   );
 
   return (
@@ -141,19 +175,26 @@ export function GilbertLinewidthCard({ bundle }: GilbertLinewidthCardProps): JSX
           <h3>
             Gilbert Linewidth{" "}
             <span style={{ fontFamily: "var(--fm-font-symbol)", fontStyle: "italic" }}>
-              Δf(f) &amp; TMS
+              {isFieldMode ? "μ₀ΔH(f)" : "Δf(f)"} &amp; TMS
             </span>
           </h3>
           <Badge variant={fit ? "accent" : "warning"}>
             {fit ? "GILBERT + TMS FIT" : "ANALYTIC MODEL"}
           </Badge>
         </div>
+
+        <SegmentedControl
+          aria-label="Gilbert linewidth ordinate units"
+          options={AXIS_OPTIONS}
+          value={linewidthAxis}
+          onValueChange={(next) => resonanceModuleStore.patchState({ linewidthAxis: next })}
+        />
       </header>
 
-      <div className="fm-analysis-plots__chart-frame" style={{ minHeight: 220 }}>
+      <div className="fm-analysis-plots__chart-frame fm-analysis-plots__chart-frame--fit">
         <ScientificEChart
           ariaLabel="Gilbert damping linewidth versus resonance frequency chart"
-          height={220}
+          height={240}
           optionBuilder={optionBuilder}
         />
       </div>
@@ -165,21 +206,29 @@ export function GilbertLinewidthCard({ bundle }: GilbertLinewidthCardProps): JSX
         {fit ? (
           <>
             <span>
-              <em style={{ fontFamily: "var(--fm-font-symbol)" }}>α</em> ={" "}
-              {formatResonanceNumber(fit.alpha, 5)}
-            </span>
-            <span>
-              Δ<em style={{ fontFamily: "var(--fm-font-symbol)" }}>f</em>₀ ={" "}
-              {formatResonanceNumber(fit.df0GHz, 3, "GHz")}
-            </span>
-            <span>
-              TMS Amp = {formatResonanceNumber(fit.tmsAmplitudeGHz, 3, "GHz")} (RMS{" "}
+              Linear: <em style={{ fontFamily: "var(--fm-font-symbol)" }}>α</em> ={" "}
+              {formatResonanceNumber(fit.alpha, 5)}, Δ
+              <em style={{ fontFamily: "var(--fm-font-symbol)" }}>f</em>₀ ={" "}
+              {formatResonanceNumber(fit.df0GHz, 3, "GHz")} (RMS{" "}
               {formatResonanceNumber(fit.tmsRmsGHz, 4, "GHz")})
+            </span>
+            <span>
+              <em style={{ fontFamily: "var(--fm-font-symbol)" }}>ε</em> ={" "}
+              {formatResonanceNumber(fit.ellipticity, 2)}
+            </span>
+            <span>
+              {geometry === "oop"
+                ? "TMS = 0 (suppressed in OOP)"
+                : fit.tmsActive
+                  ? `Gilbert+TMS: α = ${formatResonanceNumber(fit.tmsAlpha, 5)}, Δf₀ = ${formatResonanceNumber(fit.tmsDf0GHz, 3, "GHz")}, Γ_TMS = ${formatResonanceNumber(fit.tmsAmplitudeGHz, 3, "GHz")} (RMS ${formatResonanceNumber(fit.tmsFitRmsGHz, 4, "GHz")})`
+                  : "TMS = 0 GHz (linear Gilbert sufficient)"}
             </span>
           </>
         ) : (
           <span>
-            <strong>ANALYTIC MODEL</strong> guide active — load a field sweep or multi-mode spectrum to extract α &amp; TMS.
+            <strong>ANALYTIC MODEL</strong> guide active (ℰ(H₀) ={" "}
+            {formatResonanceNumber(bundle.activeEllipticity, 2)}, μ₀M<sub>eff</sub> ={" "}
+            {formatResonanceNumber(bundle.effectiveMeffT * 1e3, 1, "mT")}) — load a field sweep to extract α &amp; TMS.
           </span>
         )}
       </footer>

@@ -57,9 +57,11 @@ import {
   buildArchivedScalarTraceOption,
   buildArchivedScalarTracesFromHysteresis,
   buildHysteresisLoopChartOption,
+  computeExtendedHysteresisPhysics,
   computeLoopMetricsSummary,
   formatFieldWithUnit,
   formatMomentValue,
+  formatSignedNumber,
   getHysteresisPointYValue,
   loadSessionlessHysteresisStage,
   resolveHysteresisTargetFromSource,
@@ -385,6 +387,11 @@ export function HysteresisCenterWorkspace({
     [points, settings.fieldUnit, stageData?.metrics],
   );
 
+  const extendedPhysics = useMemo(
+    () => computeExtendedHysteresisPhysics(stageData?.metrics ?? null, points),
+    [points, stageData?.metrics],
+  );
+
   if (!activeSource) {
     return (
       <div className="flex h-full min-h-0 min-w-0 items-center justify-center p-6">
@@ -449,6 +456,48 @@ export function HysteresisCenterWorkspace({
           </div>
         ))}
       </section>
+
+      {points.length >= 2 ? (
+        <div
+          aria-label="Extended hysteresis observables"
+          className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded border border-[var(--fm-border-subtle)] bg-[var(--fm-bg-surface)] px-3 py-1.5 font-mono text-[11px] tabular-nums text-[var(--fm-text-secondary)]"
+        >
+          <span>
+            Squareness <em>S</em> = M<sub>r</sub>/M<sub>s</sub>:{" "}
+            <strong className="text-[var(--fm-text-primary)]">
+              {extendedPhysics.squareness != null ? formatSignedNumber(extendedPhysics.squareness, 3) : "—"}
+            </strong>
+          </span>
+          <span>
+            <em>H</em><sub>c</sub>:{" "}
+            <strong className="text-[var(--fm-text-primary)]">
+              {formatFieldWithUnit(extendedPhysics.intrinsicCoercivityMt, settings.fieldUnit, 2)}
+            </strong>
+          </span>
+          <span>
+            Exchange Bias <em>H</em><sub>eb</sub>:{" "}
+            <strong className="text-[var(--fm-text-primary)]">
+              {formatFieldWithUnit(extendedPhysics.exchangeBiasMt, settings.fieldUnit, 2)}
+            </strong>
+          </span>
+          <span>
+            Loop Integral |∮(μ₀<em>H</em>) d(<em>M</em>/<em>M</em><sub>s</sub>)|:{" "}
+            <strong className="text-[var(--fm-text-primary)]">
+              {extendedPhysics.isClosedLoop
+                ? formatFieldWithUnit(extendedPhysics.loopAreaMt, settings.fieldUnit, 1)
+                : "— (open path)"}
+            </strong>
+          </span>
+          <span>
+            max |Δ<em>m</em>/Δ(μ₀<em>H</em>)| (secant):{" "}
+            <strong className="text-[var(--fm-text-primary)]">
+              {extendedPhysics.maxDiffSusceptibilityPerT != null
+                ? `${formatSignedNumber(extendedPhysics.maxDiffSusceptibilityPerT, 1)} T⁻¹`
+                : "—"}
+            </strong>
+          </span>
+        </div>
+      ) : null}
 
       {/* Primary M(H) Loop Card */}
       <section

@@ -84,6 +84,7 @@ export interface HysteresisStageData {
   readonly runId: string;
   readonly stageId: string;
   readonly revision: number | null;
+  readonly revisionConsistent?: boolean;
   readonly points: readonly HysteresisPointSchema[];
   readonly branches: readonly HysteresisBranchSchema[];
   readonly minorLoops: readonly HysteresisMinorLoopSchema[];
@@ -561,23 +562,62 @@ export async function loadSessionlessHysteresisStage(
     warnings.push("Branch decomposition not published — plotting raw point sequence.");
   }
 
-  const branches = Array.isArray(branchesRes?.branches) ? branchesRes.branches : [];
+  const canonicalStageId = pointsRes?.stage_id ?? branchesRes?.stage_id ?? target.stageId;
+  const canonicalRevision = pointsRes?.revision ?? branchesRes?.revision ?? metricsRes?.revision ?? null;
+  let revisionConsistent = true;
+
+  const isCoherentResponse = (
+    label: string,
+    res: { stage_id?: string | null; revision?: number | null } | null,
+  ): boolean => {
+    if (!res) return false;
+    if (res.stage_id && canonicalStageId && res.stage_id !== canonicalStageId) {
+      revisionConsistent = false;
+      warnings.push(
+        `Discarded mismatched ${label} response (stage '${res.stage_id}' != '${canonicalStageId}').`,
+      );
+      return false;
+    }
+    if (
+      res.revision != null &&
+      canonicalRevision != null &&
+      res.revision !== canonicalRevision
+    ) {
+      revisionConsistent = false;
+      warnings.push(
+        `Discarded stale ${label} response (revision ${res.revision} != ${canonicalRevision}).`,
+      );
+      return false;
+    }
+    return true;
+  };
+
+  const coherentBranchesRes = isCoherentResponse("branches", branchesRes) ? branchesRes : null;
+  const coherentMetricsRes = isCoherentResponse("metrics", metricsRes) ? metricsRes : null;
+  const coherentMinorLoopsRes = isCoherentResponse("minor-loops", minorLoopsRes)
+    ? minorLoopsRes
+    : null;
+
+  const branches = Array.isArray(coherentBranchesRes?.branches)
+    ? coherentBranchesRes.branches
+    : [];
   const points =
     Array.isArray(pointsRes?.points) && pointsRes.points.length > 0
       ? pointsRes.points
       : branches.flatMap((b) => b.points);
-  const minorLoops = Array.isArray(minorLoopsRes?.minor_loops)
-    ? minorLoopsRes.minor_loops
+  const minorLoops = Array.isArray(coherentMinorLoopsRes?.minor_loops)
+    ? coherentMinorLoopsRes.minor_loops
     : [];
 
   return {
     runId: target.runId,
-    stageId: pointsRes?.stage_id ?? branchesRes?.stage_id ?? target.stageId,
-    revision: pointsRes?.revision ?? branchesRes?.revision ?? metricsRes?.revision ?? null,
+    stageId: canonicalStageId,
+    revision: canonicalRevision,
+    revisionConsistent,
     points,
     branches,
     minorLoops,
-    metrics: metricsRes?.metrics ?? null,
+    metrics: coherentMetricsRes?.metrics ?? null,
     warnings,
   };
 }
@@ -829,33 +869,9 @@ export function buildHysteresisLoopChartOption({
     });
   });
 
-  if (overlayBundle && overlayBundle.series.length > 0) {
-    overlayBundle.series.forEach((entry, idx) => {
-      const strokeColor =
-        palette.series[(idx + 5) % palette.series.length] ?? palette.accent;
-      const len = Math.min(entry.frequenciesHz.length, entry.psd.length);
-      if (len === 0) return;
-      const pts: [number, number][] = [];
-      for (let i = 0; i < len; i += 1) {
-        const x = entry.frequenciesHz[i];
-        const y = entry.psd[i];
-        if (x !== undefined && y !== undefined && Number.isFinite(x) && Number.isFinite(y)) {
-          pts.push([x, y]);
-        }
-      }
-      if (pts.length > 0) {
-        baseSeries.push({
-          id: `bundle:${entry.cacheKey}:${idx}`,
-          name: entry.label,
-          type: "line",
-          showSymbol: false,
-          lineStyle: { width: 1.5, type: "dotted", color: strokeColor },
-          itemStyle: { color: strokeColor },
-          data: pts,
-        });
-      }
-    });
-  }
+  // Note: `overlayBundle` contains frequency-domain spectra (frequenciesHz vs psd) and must
+  // NEVER be plotted onto the M(H) applied-field axis. Keep parameter for API compatibility.
+  void overlayBundle;
 
   return {
     ...baseOption,
@@ -863,7 +879,8 @@ export function buildHysteresisLoopChartOption({
     backgroundColor: "transparent",
     legend: {
       top: 4,
-      left: 8,
+      right: 12,
+      type: "scroll",
       icon: "rect",
       itemWidth: 8,
       itemHeight: 8,
@@ -876,7 +893,7 @@ export function buildHysteresisLoopChartOption({
     grid: {
       left: 56,
       right: 20,
-      top: 36,
+      top: 44,
       bottom: 52,
       containLabel: false,
     },
@@ -1057,7 +1074,8 @@ export function buildArchivedScalarTraceOption(
     backgroundColor: "transparent",
     legend: {
       top: 4,
-      left: 8,
+      right: 12,
+      type: "scroll",
       icon: "rect",
       itemWidth: 8,
       itemHeight: 8,
@@ -1080,7 +1098,7 @@ export function buildArchivedScalarTraceOption(
     grid: {
       left: 56,
       right: 16,
-      top: 32,
+      top: 44,
       bottom: 36,
       containLabel: false,
     },
@@ -1153,6 +1171,119 @@ export function buildArchivedScalarTraceOption(
   };
 }
 
+function isVirginBranchPoint(point: HysteresisPointSchema): boolean {
+  const role = (point.protocol_role ?? "").toLowerCase();
+  if (role === "virgin" || role === "initial" || role.includes("virgin")) return true;
+  const seg = (point.segment_id ?? "").toLowerCase();
+  if (seg.startsWith("virgin") || seg.startsWith("initial")) return true;
+  const b = (point.branch_id ?? "").toLowerCase();
+  return b.includes("virgin") || b.includes("initial");
+}
+
+function isMinorBranchPoint(point: HysteresisPointSchema): boolean {
+  if (point.minor_loop_id != null && point.minor_loop_id !== "") return true;
+  return (point.protocol_role ?? "").toLowerCase() === "minor";
+}
+
+/**
+ * Separates major-loop points from virgin/initial magnetization curves and minor loops.
+ * Respects explicit `protocol_role` / `segment_id` / `branch_id` tags first, and falls back
+ * to monotonic-segment detection for untagged 3-segment `0 -> +-Hmax -> -+Hmax -> +-Hmax` sweeps.
+ */
+export function extractMajorLoopPoints(
+  points: readonly HysteresisPointSchema[],
+): readonly HysteresisPointSchema[] {
+  const nonMinor = points.filter((pt) => !isMinorBranchPoint(pt));
+  const hasExplicitVirgin = nonMinor.some((pt) => isVirginBranchPoint(pt));
+  if (hasExplicitVirgin) {
+    return nonMinor.filter((pt) => !isVirginBranchPoint(pt));
+  }
+  if (nonMinor.length < 4) return nonMinor;
+
+  // Detect untagged 3-segment virgin-then-major trajectory (0 -> extremum -> opposite extremum -> return)
+  const segments: { dir: number; start: number; end: number }[] = [];
+  let segStart = 0;
+  let activeDir = 0;
+  for (let i = 1; i < nonMinor.length; i += 1) {
+    const dH = nonMinor[i]!.field_value_mT - nonMinor[i - 1]!.field_value_mT;
+    const dir = Math.abs(dH) <= 1e-9 ? activeDir : dH > 0 ? 1 : -1;
+    if (activeDir === 0) {
+      activeDir = dir;
+    } else if (dir !== 0 && dir !== activeDir) {
+      segments.push({ dir: activeDir, start: segStart, end: i - 1 });
+      segStart = i - 1;
+      activeDir = dir;
+    }
+  }
+  segments.push({ dir: activeDir, start: segStart, end: nonMinor.length - 1 });
+
+  if (segments.length >= 3) {
+    const s0 = segments[0]!;
+    const s1 = segments[1]!;
+    const s2 = segments[2]!;
+    if (s0.dir !== 0 && s1.dir === -s0.dir && s2.dir === s0.dir) {
+      let maxAbsH = 0;
+      for (let i = 0; i < nonMinor.length; i += 1) {
+        const absH = Math.abs(nonMinor[i]!.field_value_mT);
+        if (absH > maxAbsH) maxAbsH = absH;
+      }
+      if (maxAbsH > 1e-12) {
+        const hStart = nonMinor[s0.start]!.field_value_mT;
+        const hPeak1 = nonMinor[s0.end]!.field_value_mT;
+        const hPeak2 = nonMinor[s1.end]!.field_value_mT;
+        const hEnd = nonMinor[s2.end]!.field_value_mT;
+        const startsNearZero = Math.abs(hStart) <= 0.05 * maxAbsH;
+        const reachesExtremum = Math.abs(hPeak1) >= 0.8 * maxAbsH;
+        const crossesOpposite = hPeak1 * hPeak2 < 0;
+        const returnsTowardPeak =
+          Math.abs(hEnd - hPeak1) <= 0.25 * Math.abs(hPeak1 - hPeak2);
+        if (startsNearZero && reachesExtremum && crossesOpposite && returnsTowardPeak) {
+          return nonMinor.slice(s0.end);
+        }
+      }
+    }
+  }
+
+  return nonMinor;
+}
+
+function isClosedMajorLoop(
+  loopPts: readonly HysteresisPointSchema[],
+  metrics?: HysteresisMetricsSchema | null,
+): boolean {
+  const closureStatus = metrics?.loop_closure_summary?.status;
+  if (closureStatus === "open" || closureStatus === "unavailable") {
+    return false;
+  }
+  if (closureStatus === "closed") {
+    return true;
+  }
+  if (loopPts.length < 4) return false;
+
+  let hasAsc = false;
+  let hasDesc = false;
+  let minH = Number.POSITIVE_INFINITY;
+  let maxH = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < loopPts.length; i += 1) {
+    const h = loopPts[i]!.field_value_mT;
+    if (h < minH) minH = h;
+    if (h > maxH) maxH = h;
+    if (i > 0) {
+      const dH = h - loopPts[i - 1]!.field_value_mT;
+      if (dH > 1e-9) hasAsc = true;
+      if (dH < -1e-9) hasDesc = true;
+    }
+  }
+  if (!hasAsc || !hasDesc) return false;
+
+  const spanH = Math.max(1e-9, maxH - minH);
+  const first = loopPts[0]!;
+  const last = loopPts[loopPts.length - 1]!;
+  const fieldGap = Math.abs(last.field_value_mT - first.field_value_mT);
+  const mGap = Math.abs(last.m_parallel - first.m_parallel);
+  return fieldGap <= Math.max(1e-3, 0.05 * spanH) && mGap <= 0.1;
+}
+
 function estimateFallbackCoercivityAndRemanence(
   points: readonly HysteresisPointSchema[],
 ): {
@@ -1161,52 +1292,98 @@ function estimateFallbackCoercivityAndRemanence(
   mrPlus: number | null;
   mrMinus: number | null;
   hSat: number | null;
+  maxAbsM: number;
+  isSaturated: boolean;
 } {
   if (points.length < 2) {
-    return { hcPlus: null, hcMinus: null, mrPlus: null, mrMinus: null, hSat: null };
+    return {
+      hcPlus: null,
+      hcMinus: null,
+      mrPlus: null,
+      mrMinus: null,
+      hSat: null,
+      maxAbsM: 0,
+      isSaturated: false,
+    };
   }
 
-  let maxAbsField = 0;
+  // Separate virgin/initial curve and minor loops from major branches
+  const loopPts = extractMajorLoopPoints(points);
+  if (loopPts.length < 2) {
+    return {
+      hcPlus: null,
+      hcMinus: null,
+      mrPlus: null,
+      mrMinus: null,
+      hSat: null,
+      maxAbsM: 0,
+      isSaturated: false,
+    };
+  }
+
+  let maxAbsM = 0;
+  for (let i = 0; i < loopPts.length; i += 1) {
+    const pt = loopPts[i];
+    if (!pt) continue;
+    const absM = Math.abs(pt.m_parallel);
+    if (absM > maxAbsM) maxAbsM = absM;
+  }
+
+  // m_parallel is normalized M / Ms in [-1, 1]. Require true physical saturation (|m| >= 0.95)
+  // AND plateau confirmation (>= 2 points at >= 0.99 * maxAbsM) rather than reporting endpoint |H| on an unsaturated ramp.
+  const isSaturated = maxAbsM >= 0.95;
+  let hSat: number | null = null;
+  if (isSaturated) {
+    const satThreshold = 0.99 * maxAbsM;
+    let satPointCount = 0;
+    let minSatField = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < loopPts.length; i += 1) {
+      const pt = loopPts[i];
+      if (!pt) continue;
+      if (Math.abs(pt.m_parallel) >= satThreshold) {
+        satPointCount += 1;
+        const absH = Math.abs(pt.field_value_mT);
+        if (absH < minSatField) minSatField = absH;
+      }
+    }
+    if (satPointCount >= 2 && Number.isFinite(minSatField) && minSatField > 0) {
+      hSat = minSatField;
+    }
+  }
+
   let hcPlus: number | null = null;
   let hcMinus: number | null = null;
   let mrPlus: number | null = null;
   let mrMinus: number | null = null;
 
-  for (let i = 0; i < points.length; i += 1) {
-    const pt = points[i];
-    if (!pt) continue;
-    const absH = Math.abs(pt.field_value_mT);
-    if (absH > maxAbsField) maxAbsField = absH;
-  }
-
-  for (let i = 1; i < points.length; i += 1) {
-    const a = points[i - 1];
-    const b = points[i];
+  for (let i = 1; i < loopPts.length; i += 1) {
+    const a = loopPts[i - 1];
+    const b = loopPts[i];
     if (!a || !b) continue;
+    const dH = b.field_value_mT - a.field_value_mT;
+    if (Math.abs(dH) <= 1e-12) continue;
 
-    // Zero crossing of M_parallel -> H_c
+    // Zero crossing of M_parallel -> H_c classified strictly by sweep branch direction (NOT sign of H!)
+    // so strongly exchange-biased loops with both H_c > 0 still resolve H_c↑ (ascending) and H_c↓ (descending).
     if ((a.m_parallel <= 0 && b.m_parallel > 0) || (a.m_parallel >= 0 && b.m_parallel < 0)) {
       const denom = b.m_parallel - a.m_parallel;
       if (Math.abs(denom) > 1e-12) {
         const frac = (0 - a.m_parallel) / denom;
-        const hCross = a.field_value_mT + frac * (b.field_value_mT - a.field_value_mT);
-        if (hCross >= 0 && hcPlus === null) hcPlus = hCross;
-        if (hCross < 0 && hcMinus === null) hcMinus = hCross;
+        const hCross = a.field_value_mT + frac * dH;
+        if (dH > 0 && hcPlus === null) hcPlus = hCross;
+        if (dH < 0 && hcMinus === null) hcMinus = hCross;
       }
     }
 
-    // Zero crossing of H -> M_r
+    // Zero crossing of H -> M_r classified strictly by sweep branch direction (descending -> M_r+, ascending -> M_r-)
     if (
       (a.field_value_mT <= 0 && b.field_value_mT > 0) ||
       (a.field_value_mT >= 0 && b.field_value_mT < 0)
     ) {
-      const denom = b.field_value_mT - a.field_value_mT;
-      if (Math.abs(denom) > 1e-12) {
-        const frac = (0 - a.field_value_mT) / denom;
-        const mCross = a.m_parallel + frac * (b.m_parallel - a.m_parallel);
-        if (mCross >= 0 && mrPlus === null) mrPlus = mCross;
-        if (mCross < 0 && mrMinus === null) mrMinus = mCross;
-      }
+      const frac = (0 - a.field_value_mT) / dH;
+      const mCross = a.m_parallel + frac * (b.m_parallel - a.m_parallel);
+      if (dH < 0 && mrPlus === null) mrPlus = mCross;
+      if (dH > 0 && mrMinus === null) mrMinus = mCross;
     }
   }
 
@@ -1215,7 +1392,104 @@ function estimateFallbackCoercivityAndRemanence(
     hcMinus,
     mrPlus,
     mrMinus,
-    hSat: maxAbsField > 0 ? maxAbsField : null,
+    hSat,
+    maxAbsM,
+    isSaturated,
+  };
+}
+
+export interface ExtendedHysteresisPhysicsSummary {
+  /** Squareness ratio S = <|M_r|> / M_s in [0, 1] (null if loop is unsaturated). */
+  readonly squareness: number | null;
+  /** Exchange bias field H_eb = (H_c↑ + H_c↓) / 2 in mT. */
+  readonly exchangeBiasMt: number | null;
+  /** Intrinsic coercivity H_c = (H_c↑ - H_c↓) / 2 in mT. */
+  readonly intrinsicCoercivityMt: number | null;
+  /** Closed-cycle normalized loop integral |∮ (mu_0 H) d(M/Ms)| in mT (null for open trajectories!). */
+  readonly loopAreaMt: number | null;
+  /** Volumetric energy loss density |∮ (mu_0 H) dM| in J/m³ (only when loop is closed AND M_s is supplied). */
+  readonly energyLossJPerM3: number | null;
+  /** True when the major loop forms a genuinely closed hysteresis cycle. */
+  readonly isClosedLoop: boolean;
+  /** Peak secant differential susceptibility max |Δm / Δ(mu_0 H)| in T^-1. */
+  readonly maxDiffSusceptibilityPerT: number | null;
+}
+
+/**
+ * Computes extended physical hysteresis observables: squareness S = M_r / M_s (only on saturated loops),
+ * exchange bias H_eb = (H_c↑ + H_c↓)/2, intrinsic coercivity H_c = (H_c↑ - H_c↓)/2,
+ * closed-cycle loop integral |∮ (μ₀H) d(M/M_s)| (and energy loss in J/m³ when M_s is provided),
+ * and peak secant differential susceptibility max |Δm/Δ(μ₀H)|.
+ */
+export function computeExtendedHysteresisPhysics(
+  metrics: HysteresisMetricsSchema | null,
+  points: readonly HysteresisPointSchema[],
+  options?: { readonly msApm?: number },
+): ExtendedHysteresisPhysicsSummary {
+  const est = estimateFallbackCoercivityAndRemanence(points);
+  const hcPlus = metrics?.H_c_plus ?? est.hcPlus;
+  const hcMinus = metrics?.H_c_minus ?? est.hcMinus;
+  const mrPlus = metrics?.M_r_plus ?? est.mrPlus;
+  const mrMinus = metrics?.M_r_minus ?? est.mrMinus;
+
+  const exchangeBiasMt =
+    hcPlus != null && hcMinus != null ? 0.5 * (hcPlus + hcMinus) : null;
+  const intrinsicCoercivityMt =
+    hcPlus != null && hcMinus != null ? 0.5 * (hcPlus - hcMinus) : null;
+
+  const mrSamples = [mrPlus, mrMinus].filter(
+    (v): v is number => typeof v === "number" && Number.isFinite(v),
+  );
+  const avgAbsMr =
+    mrSamples.length > 0
+      ? mrSamples.reduce((acc, v) => acc + Math.abs(v), 0) / mrSamples.length
+      : null;
+
+  // m_parallel is already normalized M/Ms: NEVER divide |M_r| by observed max|m| < 1 on an unsaturated curve.
+  const saturatedConfirmed = est.isSaturated || metrics?.saturation_status === "saturated";
+  const squareness =
+    avgAbsMr != null && saturatedConfirmed ? Math.min(1, avgAbsMr) : null;
+
+  const loopPts = extractMajorLoopPoints(points);
+  const closedLoop = isClosedMajorLoop(loopPts, metrics);
+
+  // Trapezoidal loop integral |∮ (mu_0 H) d(M/Ms)| in mT + peak secant susceptibility |Δm/Δ(mu_0 H)|
+  let signedAreaMt = 0;
+  let maxChiPerT = 0;
+  for (let i = 1; i < loopPts.length; i += 1) {
+    const a = loopPts[i - 1]!;
+    const b = loopPts[i]!;
+    const dM = b.m_parallel - a.m_parallel;
+    const dHMt = b.field_value_mT - a.field_value_mT;
+    signedAreaMt += 0.5 * (a.field_value_mT + b.field_value_mT) * dM;
+    if (Math.abs(dHMt) > 1e-6) {
+      const chiPerT = Math.abs(dM / (dHMt * 1e-3));
+      if (Number.isFinite(chiPerT) && chiPerT > maxChiPerT) {
+        maxChiPerT = chiPerT;
+      }
+    }
+  }
+
+  const loopAreaMt = !closedLoop
+    ? null
+    : typeof metrics?.loop_area === "number" && Number.isFinite(metrics.loop_area)
+      ? Math.abs(metrics.loop_area)
+      : Math.abs(signedAreaMt);
+
+  const msApm = options?.msApm;
+  const energyLossJPerM3 =
+    loopAreaMt != null && typeof msApm === "number" && Number.isFinite(msApm) && msApm > 0
+      ? loopAreaMt * 1e-3 * msApm
+      : null;
+
+  return {
+    squareness,
+    exchangeBiasMt,
+    intrinsicCoercivityMt,
+    loopAreaMt,
+    energyLossJPerM3,
+    isClosedLoop: closedLoop,
+    maxDiffSusceptibilityPerT: maxChiPerT > 0 ? maxChiPerT : null,
   };
 }
 
@@ -1229,15 +1503,16 @@ export function computeLoopMetricsSummary(
   const hcMinus = metrics?.H_c_minus ?? est.hcMinus;
   const mrPlus = metrics?.M_r_plus ?? est.mrPlus;
   const mrMinus = metrics?.M_r_minus ?? est.mrMinus;
-  const hSat = metrics?.saturation_preparation_field_mT ?? est.hSat;
+  // Physical saturation field H_sat must come from a verified plateau, NOT from saturation_preparation_field_mT
+  const hSat = est.hSat;
 
   return [
     {
       id: "hc-plus",
       symbol: "H",
       subscript: "c",
-      superscript: "+",
-      label: "Positive coercivity",
+      superscript: "↑",
+      label: "Ascending coercivity",
       formattedValue: formatFieldWithUnit(hcPlus, unit, 2),
       estimated: metrics?.H_c_plus == null && est.hcPlus != null,
     },
@@ -1245,8 +1520,8 @@ export function computeLoopMetricsSummary(
       id: "hc-minus",
       symbol: "H",
       subscript: "c",
-      superscript: UNICODE_MINUS,
-      label: "Negative coercivity",
+      superscript: "↓",
+      label: "Descending coercivity",
       formattedValue: formatFieldWithUnit(hcMinus, unit, 2),
       estimated: metrics?.H_c_minus == null && est.hcMinus != null,
     },
@@ -1254,8 +1529,8 @@ export function computeLoopMetricsSummary(
       id: "mr-plus",
       symbol: "M",
       subscript: "r",
-      superscript: "+",
-      label: "Positive remanence",
+      superscript: "↓",
+      label: "Descending remanence",
       formattedValue: formatMomentValue(mrPlus, 3),
       estimated: metrics?.M_r_plus == null && est.mrPlus != null,
     },
@@ -1263,8 +1538,8 @@ export function computeLoopMetricsSummary(
       id: "mr-minus",
       symbol: "M",
       subscript: "r",
-      superscript: UNICODE_MINUS,
-      label: "Negative remanence",
+      superscript: "↑",
+      label: "Ascending remanence",
       formattedValue: formatMomentValue(mrMinus, 3),
       estimated: metrics?.M_r_minus == null && est.mrMinus != null,
     },
@@ -1272,9 +1547,9 @@ export function computeLoopMetricsSummary(
       id: "hsat",
       symbol: "H",
       subscript: "sat",
-      label: "Saturation field",
+      label: "Saturation field (99% plateau)",
       formattedValue: formatFieldWithUnit(hSat, unit, 1),
-      estimated: metrics?.saturation_preparation_field_mT == null && est.hSat != null,
+      estimated: est.hSat != null,
     },
   ];
 }

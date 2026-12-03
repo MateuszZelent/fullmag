@@ -11,7 +11,25 @@ import {
   DEFAULT_BULK_MODE_MAX_MODES,
   type BulkModeLoadProgress,
 } from "./bulkModeLoader";
-import type { EigenModeSortKey, StiffnessDisplayUnit } from "./eigensolveModel";
+import type {
+  EigenModeEntry,
+  EigenModeSortKey,
+  StiffnessDisplayUnit,
+} from "./eigensolveModel";
+
+export interface NativeEigenModesLoadState {
+  readonly sourceId: string | null;
+  readonly status: "idle" | "loading" | "ready" | "error";
+  readonly modes: readonly EigenModeEntry[];
+  readonly error: string | null;
+}
+
+export const INITIAL_NATIVE_EIGEN_MODES_STATE: NativeEigenModesLoadState = Object.freeze({
+  sourceId: null,
+  status: "idle",
+  modes: [],
+  error: null,
+});
 
 export interface EigensolveModuleState {
   readonly sortBy: EigenModeSortKey;
@@ -24,6 +42,7 @@ export interface EigensolveModuleState {
   readonly maxModesCap: number;
   readonly maxBytesCap: number;
   readonly bulkLoadProgress: BulkModeLoadProgress | null;
+  readonly nativeModes: NativeEigenModesLoadState;
 }
 
 export const DEFAULT_EIGENSOLVE_MODULE_STATE: EigensolveModuleState = {
@@ -36,6 +55,7 @@ export const DEFAULT_EIGENSOLVE_MODULE_STATE: EigensolveModuleState = {
   maxModesCap: DEFAULT_BULK_MODE_MAX_MODES,
   maxBytesCap: DEFAULT_BULK_MODE_MAX_BYTES,
   bulkLoadProgress: null,
+  nativeModes: INITIAL_NATIVE_EIGEN_MODES_STATE,
 };
 
 type Listener = () => void;
