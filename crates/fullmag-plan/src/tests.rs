@@ -4643,6 +4643,11 @@ fn explicit_stage_mechanics_none_disables_v1_and_v2_then_the_next_stage_can_coup
         for modules in [false, true] {
             let mut problem = fem_shared_domain_ir_for_magnetoelastic();
             problem.backend_policy.requested_backend = backend;
+            // The common strip is 6 nm thick. Use an exactly commensurate FDM grid.
+            if backend == BackendTarget::Fdm {
+                let hints = problem.backend_policy.discretization_hints.as_mut().unwrap();
+                hints.fdm.as_mut().unwrap().cell[2] = 2e-9;
+            }
             if modules {
                 problem.energy_terms = vec![fullmag_ir::EnergyTermIR::Exchange];
                 problem.elastic_bodies.clear();
