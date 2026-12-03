@@ -125,10 +125,21 @@ Validation and semantic rules:
 (mel-ir-mechanics-modes-and-drives)=
 ## 5. Execution modes, acoustic drives, and equilibrium handoff
 
+`mechanics` is optional on a time-evolution or relaxation stage. An omitted
+field inherits the existing model default or a legacy LLG choice. The explicit
+Python value `mechanics="none"` serializes as `{"kind":"none"}`. It disables
+elastic motion, prescribed magnetostrictive fields, and the elastic thermal bath
+on that stage. Later stages resolve against the same authored model. A purely
+elastic stage with disabled mechanics has no degrees of freedom to evolve and
+fails validation. The public builder defaults to elastodynamics for pure
+elastic runs and quasistatic elasticity for pure elastic relaxation.
+
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MechanicsIR {
+    #[serde(rename = "none")]
+    Disabled,
     PrescribedStrain,
     QuasistaticElasticity {
         max_picard_iterations: u32,

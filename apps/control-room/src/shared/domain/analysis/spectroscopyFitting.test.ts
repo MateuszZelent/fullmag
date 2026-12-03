@@ -65,6 +65,19 @@ describe("spectroscopyFitting", () => {
     expect(spec.powerAbs).toEqual([12.5, 25.0]);
   });
 
+  it("keeps the signed dominant component of a full Cartesian SI tensor", () => {
+    const spec = extractComplexSusceptibility({
+      points: [{ frequency_hz: 4e9, susceptibility_tensor: [
+        [[1, 2], [3, 4], [0, 0]],
+        [[-5, 6], [7, -9], [0, 0]],
+        [[0, 0], [0, 0], [0, 0]],
+      ] }],
+    });
+    expect(spec.chiReal).toEqual([7]);
+    expect(spec.chiImag).toEqual([-9]);
+    expect(spec.chiAbs[0]).toBeCloseTo(Math.hypot(7, -9));
+  });
+
   it("fits symmetric Lorentzian resonance peak accurately with non-zero baseline", () => {
     const fTrue = 14.35e9;
     const fwhmTrue = 0.64e9;

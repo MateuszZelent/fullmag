@@ -347,28 +347,33 @@ pub fn step_implicit_hht_src(
         let inv_dt = 1.0 / dt;
         for (i, info) in grid.faces_x.iter().enumerate() {
             if info.active && !info.is_dirichlet {
-                let dv1 = thermal.half_kick_velocity_impulse(info.rayleigh_damping, info.mass, dt, step_id, 1, i as u64);
-                let dv2 = thermal.half_kick_velocity_impulse(info.rayleigh_damping, info.mass, dt, step_id, 2, i as u64);
+                let dv1 = thermal.half_kick_velocity_impulse(info.thermal_mass_damping, info.mass, dt, step_id, 1, i as u64);
+                let dv2 = thermal.half_kick_velocity_impulse(info.thermal_mass_damping, info.mass, dt, step_id, 2, i as u64);
                 f_th_x[i] = info.mass * inv_dt * (dv1 + dv2);
             }
         }
         for (i, info) in grid.faces_y.iter().enumerate() {
             if info.active && !info.is_dirichlet {
-                let dv1 = thermal.half_kick_velocity_impulse(info.rayleigh_damping, info.mass, dt, step_id, 1, off_y + i as u64);
-                let dv2 = thermal.half_kick_velocity_impulse(info.rayleigh_damping, info.mass, dt, step_id, 2, off_y + i as u64);
+                let dv1 = thermal.half_kick_velocity_impulse(info.thermal_mass_damping, info.mass, dt, step_id, 1, off_y + i as u64);
+                let dv2 = thermal.half_kick_velocity_impulse(info.thermal_mass_damping, info.mass, dt, step_id, 2, off_y + i as u64);
                 f_th_y[i] = info.mass * inv_dt * (dv1 + dv2);
             }
         }
         if !is_ps2d {
             for (i, info) in grid.faces_z.iter().enumerate() {
                 if info.active && !info.is_dirichlet {
-                    let dv1 = thermal.half_kick_velocity_impulse(info.rayleigh_damping, info.mass, dt, step_id, 1, off_z + i as u64);
-                    let dv2 = thermal.half_kick_velocity_impulse(info.rayleigh_damping, info.mass, dt, step_id, 2, off_z + i as u64);
+                    let dv1 = thermal.half_kick_velocity_impulse(info.thermal_mass_damping, info.mass, dt, step_id, 1, off_z + i as u64);
+                    let dv2 = thermal.half_kick_velocity_impulse(info.thermal_mass_damping, info.mass, dt, step_id, 2, off_z + i as u64);
                     f_th_z[i] = info.mass * inv_dt * (dv1 + dv2);
                 }
             }
         }
     }
+
+    // The full interval force participates in the predictor and the solve, then is
+    // removed from the stored acceleration before the next independent draw.
+    thermal.add_normal_stress_force(grid, step_id, dt, [&mut f_th_x, &mut f_th_y, &mut f_th_z]);
+    let deterministic = ThermalMechanicalBath::default();
 
     // 1. Evaluate residual force F^n = f^n - K u^n - C_KV v^n at t_start.
     let mut fn_x = vec![0.0_f64; nfx];
@@ -385,7 +390,7 @@ pub fn step_implicit_hht_src(
         src_start,
         drives,
         pml,
-        thermal,
+        &deterministic,
         t_start,
         dt,
         step_id,
@@ -515,7 +520,7 @@ pub fn step_implicit_hht_src(
         src_end,
         drives,
         pml,
-        thermal,
+        &deterministic,
         t_end,
         dt,
         step_id,
@@ -822,7 +827,7 @@ pub fn step_implicit_hht_src(
         src_end,
         drives,
         pml,
-        thermal,
+        &deterministic,
         t_end,
         dt,
         step_id,

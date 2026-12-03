@@ -30,10 +30,16 @@
   ],
   "equations": [
     {
+      "id": "eq-fdm-transient-plane-stress",
+      "symbols": ["e_membrane", "p_membrane", "eta_membrane"],
+      "sources": ["source-fdm-membrane-admission", "source-fdm-membrane-native", "source-fdm-virieux-grid"]
+    },
+    {
       "id": "eq-fdm-virieux-adjoint",
       "symbols": ["u_f", "v_f", "m_c", "H_mel_c", "U_elim", "theta_c", "V_c"],
       "sources": [
         "source-fdm-hmel",
+        "source-fdm-coupled-sample-energy",
         "source-fdm-soa",
         "source-fdm-virieux-grid",
         "source-fdm-lebedev4",
@@ -59,6 +65,7 @@
         "source-fdm-implicit-hht",
         "source-fdm-pml-drives-fdt",
         "source-fdm-gpu-verlet-fp64",
+        "source-fdm-gpu-subcycle-regression",
         "source-fdm-gpu-verlet-fp32",
         "source-fdm-gpu-imex-z",
         "source-fdm-gpu-implicit-hht",
@@ -69,6 +76,9 @@
     }
   ],
   "symbols": [
+    {"id": "e_membrane", "latex": "$e_a,e_b$", "meaning": "retained and eliminated engineering strains", "si_unit": "$1$"},
+    {"id": "p_membrane", "latex": "$p_b$", "meaning": "transverse eigenstress supplied by each cell source", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "eta_membrane", "latex": "$\\eta$", "meaning": "laboratory-frame Kelvin–Voigt viscosity tensor", "si_unit": "$\\mathrm{Pa\\,s}$"},
     {"id": "u_f", "latex": "$\\mathbf{u}_f$", "meaning": "face-staggered mechanical displacement", "si_unit": "$\\mathrm{m}$"},
     {"id": "v_f", "latex": "$\\mathbf{v}_f$", "meaning": "face-staggered mechanical velocity", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
     {"id": "m_c", "latex": "$\\mathbf{m}_c$", "meaning": "cell-centered reduced magnetization", "si_unit": "$1$"},
@@ -85,6 +95,24 @@
     {"id": "c_safety", "latex": "$c_{\\text{safety}}$", "meaning": "CFL safety factor", "si_unit": "$1$"}
   ],
   "sources": [
+    {
+      "id": "source-fdm-membrane-admission",
+      "path": "crates/fullmag-ir/src/fdm_plane_stress.rs",
+      "symbol": "validate_plane_stress_viscosity",
+      "responsibility": "Admission of instantaneous transverse strain recovery for transient FDM, including the spatial support and stress directions of time-dependent sources."
+    },
+    {
+      "id": "source-fdm-membrane-native",
+      "path": "backends/fdm/core/plane_stress_viscosity.hpp",
+      "symbol": "plane_stress_traction_error",
+      "responsibility": "CPU and CUDA descriptor admission based on the resolved transverse viscous traction, magnetic sample support and compiled laser loads."
+    },
+    {
+      "id": "source-fdm-coupled-sample-energy",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "materialize_coupled_magnetic_field_snapshot",
+      "responsibility": "Combines the magnetic energy density with the magnetoelastic density transferred onto the same magnetic samples."
+    },
     {
       "id": "source-fdm-hmel",
       "path": "crates/fullmag-engine/src/magnetoelastic.rs",
@@ -137,7 +165,7 @@
       "id": "source-fdm-quasistatic-rbm",
       "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/quasistatic.rs",
       "symbol": "solve_quasistatic_equilibrium",
-      "responsibility": "Multi-component quasistatic PCG solver with exact per-component RBM nullspace projection, 3-2-1 pinning, and Fredholm compatibility check (FDM CPU)."
+      "responsibility": "Per-component geometric rigid modes, spin-dependent condensed curvature, quasistatic PCG, 3-2-1 gauge pins, and Fredholm compatibility (FDM CPU reference)."
     },
     {
       "id": "source-fdm-pml-drives-fdt",
@@ -162,6 +190,12 @@
       "path": "backends/fdm/gpu/cuda/elastodynamics/verlet_3p5d_fp64.cu",
       "symbol": "elasto_verlet_substep_fp64",
       "responsibility": "Race-free 2-kernel 3.5D ping-pong FP64 Velocity-Verlet, localized theta_c, PlaneStress2D, Melcher O(omega^2), L-stable viscoelastic BDF2 ghost closure, and Cubic Hermite multirate corrector (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-subcycle-regression",
+      "path": "backends/fdm/tests/p0_audit_regression_cuda_runtime.cpp",
+      "symbol": "main",
+      "responsibility": "Check the final cubic magnetostress using orthogonal magnetic stage endpoints over two CUDA Verlet substeps and verify that displacement readback preserves the stage inputs."
     },
     {
       "id": "source-fdm-gpu-verlet-fp32",
@@ -191,7 +225,7 @@
       "id": "source-fdm-gpu-cudss",
       "path": "backends/fdm/gpu/cuda/elastodynamics/elastic_cudss_solver.cu",
       "symbol": "elasto_cudss_solve",
-      "responsibility": "FdmElasticCudssSolver (CUDSS_MTYPE_SPD, CUDSS_MVIEW_LOWER) with multi-component RBM nullspace projection, 3-2-1 pinning, Morton Z-order, and fail-closed VRAM budget guard (FDM GPU)."
+      "responsibility": "FdmElasticCudssSolver (CUDSS_MTYPE_SPD, CUDSS_MVIEW_LOWER) with spin-dependent rigid curvature, per-component Fredholm projection, 3-2-1 pinning, Morton Z-order, and fail-closed VRAM budget guard (FDM GPU)."
     },
     {
       "id": "source-fdm-gpu-gmg-spectral",
@@ -212,6 +246,48 @@
       "responsibility": "Pure AVX-512 8-column vectorized vertical Thomas and Sherman-Morrison cyclic-Thomas solvers for viscous IMEX-z HEVI PC2 (FDM CPU HPC)."
     },
     {
+      "id": "source-fdm-prescribed-v2-quadrature",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/prescribed.rs",
+      "symbol": "material_form",
+      "responsibility": "Resolve each fixed-strain or fixed-stress v2 constitutive tensor and volume-weight the lab-frame magnetic quadratic form."
+    },
+    {
+      "id": "source-fdm-prescribed-v2-cuda",
+      "path": "backends/fdm/gpu/cuda/interactions/prescribed_mel.cuh",
+      "symbol": "add_prescribed_mel_field",
+      "responsibility": "Evaluate the native-device fixed-deformation quadratic and its magnetization derivative in single- and double-precision loops."
+    },
+    {
+      "id": "source-fdm-gpu-layer-energy-reduction",
+      "path": "backends/fdm/gpu/cuda/runtime/multilayer_bb.cu",
+      "symbol": "multilayer_layer_scalars_kernel",
+      "responsibility": "Integrates prescribed magnetoelastic energy in J for each native magnetic layer on the existing CUDA scalar reduction stream."
+    },
+    {
+      "id": "source-fdm-magnetic-overlap",
+      "path": "backends/fdm/core/magnetic_overlap.hpp",
+      "symbol": "evaluate_magnetic_cell",
+      "responsibility": "Intersection-weighted symmetric and rotational energy and stress, and the per-sample magnetic derivative used by the native CPU and CUDA lanes."
+    },
+    {
+      "id": "source-fdm-reference-native-mel-density",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs",
+      "symbol": "accumulate_multilayer_mel_outputs",
+      "responsibility": "Partition each signed magnetoelastic overlap energy between the mechanical volume and the native magnetic sample volume."
+    },
+    {
+      "id": "source-fdm-reference-coupled-layer-density",
+      "path": "crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs",
+      "symbol": "coupled_multilayer_total_density",
+      "responsibility": "Add native magnetic and interface energies to the magnetoelastic density on each layer, using accepted exchange and cross-layer demagnetizing fields."
+    },
+    {
+      "id": "source-fdm-magnetic-overlap-contract",
+      "path": "backends/fdm/tests/magnetic_overlap_quadrature.cpp",
+      "symbol": "main",
+      "responsibility": "Antiparallel spins, partial fill, local Ms, rotation and central-difference field check."
+    },
+    {
       "id": "source-fdm-cpu-hpc-workspace",
       "path": "backends/fdm/cpu/elastodynamics/cpu_hpc_workspace.cpp",
       "symbol": "cpu_hpc_advance_hermite_corrector",
@@ -221,7 +297,7 @@
       "id": "source-fdm-cpu-hpc-mkl-pardiso",
       "path": "backends/fdm/cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp",
       "symbol": "MklPardisoElasticSolver",
-      "responsibility": "Intel oneMKL PARDISO (Fullmag::MklGnuThread, GNU libgomp.so only) sparse direct solver supporting SPD mtype=2 (iparm[23]=1, iparm[24]=2), symmetric indefinite mtype=-2/6/-4, complex general mtype=13 (iparm[23]=10), NVMe OOC iparm[59]=2 (iparm[23]=iparm[24]=0), multi-component 3-2-1 RBM pinning, and live /proc/self/maps hygiene verification (FDM CPU HPC)."
+      "responsibility": "Intel oneMKL PARDISO (Fullmag::MklGnuThread, GNU libgomp.so only) sparse direct solver supporting SPD mtype=2 (iparm[23]=1, iparm[24]=2), symmetric indefinite mtype=-2/6/-4, complex general mtype=13 (iparm[23]=10), NVMe OOC iparm[59]=2 (iparm[23]=iparm[24]=0), component-local rotational curvature, 3-2-1 RBM pinning, and live /proc/self/maps hygiene verification (FDM CPU HPC)."
     },
     {
       "id": "source-fdm-cpu-hpc-mpi-halo",

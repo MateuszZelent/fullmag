@@ -455,6 +455,14 @@ fn mean_magnetization(problem: &ExchangeLlgProblem, m: &[Vector3]) -> [f64; 3] {
     }
 }
 
+/// The planner excludes mixed rotated and conventional DMI. The native aggregate
+/// is the exact rotated component when this legal magnetic problem has only rDMI.
+pub(super) fn has_rotated_only_dmi(problem: &ExchangeLlgProblem) -> bool {
+    problem.terms.rotated_interfacial_dmi.is_some()
+        && problem.terms.interfacial_dmi.is_none()
+        && problem.terms.bulk_dmi.is_none()
+}
+
 fn build_coupled_step_stats(
     step: u64,
     time: f64,
@@ -468,6 +476,8 @@ fn build_coupled_step_stats(
 ) -> StepStats {
     let mean_m = mean_magnetization(problem, m);
     let e_total = obs.total_energy_joules + mech.e_el + mech.e_mel + mech.e_kin_el;
+    let (e_dmi, e_rotated_dmi) =
+        crate::types::split_rotated_only_dmi_energy(has_rotated_only_dmi(problem), obs.dmi_energy_joules);
     StepStats {
         step,
         time,
@@ -479,7 +489,8 @@ fn build_coupled_step_stats(
         e_demag: obs.demag_energy_joules,
         e_ext: obs.external_energy_joules,
         e_ani: obs.anisotropy_energy_joules,
-        e_dmi: obs.dmi_energy_joules,
+        e_dmi,
+        e_rotated_dmi,
         e_mel: mech.e_mel,
         e_el: mech.e_el,
         e_kin_el: mech.e_kin_el,
@@ -520,7 +531,7 @@ fn record_coupled_field_snapshots(
         .iter()
         .any(|n| is_mechanical_field_name(n) || n == "eden_total");
     let mut state_clone = mech_state.clone();
-    let (_obs, h_mel_mag, _) = eval_coupled_fields_and_energies(
+    let (obs, h_mel_mag, _) = eval_coupled_fields_and_energies(
         problem,
         ws,
         mech_engine,
@@ -602,6 +613,7 @@ fn record_coupled_field_snapshots(
             let snap = super::reference::materialize_coupled_magnetic_field_snapshot(
                 problem,
                 &tmp_state,
+                Some(&obs),
                 &h_mel_mag,
                 &eden_mel_mag,
                 name,

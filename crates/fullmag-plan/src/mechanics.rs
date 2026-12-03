@@ -56,6 +56,7 @@ pub(crate) fn problem_has_bidirectional_mechanics(problem: &ProblemIR) -> bool {
         Some(MechanicsIR::QuasistaticElasticity { .. } | MechanicsIR::Elastodynamics { .. }) => {
             true
         }
+        Some(MechanicsIR::Disabled) => false,
         Some(MechanicsIR::PrescribedStrain) | None => matches!(
             problem.study,
             StudyIR::Eigenmodes {
@@ -70,7 +71,7 @@ pub(crate) fn problem_has_bidirectional_mechanics(problem: &ProblemIR) -> bool {
 }
 
 pub(crate) fn problem_has_elastic_thermal_bath(problem: &ProblemIR) -> bool {
-    problem
+    !problem.study.disables_mechanics() && problem
         .elasticity_modules
         .iter()
         .any(|module| module.thermal_bath_enabled)
@@ -995,11 +996,15 @@ pub(crate) fn compute_material_v_imex(c_lab: &Mat6, rho: f64, alpha_z: f64) -> f
     (max_lambda / rho).max(0.0).sqrt()
 }
 
+fn voigt_shear_modulus(c: &Mat6) -> f64 {
+    ((c[0][0] + c[1][1] + c[2][2]) - (c[0][1] + c[0][2] + c[1][2])
+        + 3.0 * (c[3][3] + c[4][4] + c[5][5]))
+        / 15.0
+}
+
 pub(crate) fn effective_voigt_poisson_ratio(c: &Mat6) -> f64 {
     let k_v = ((c[0][0] + c[1][1] + c[2][2]) + 2.0 * (c[0][1] + c[0][2] + c[1][2])) / 9.0;
-    let g_v = ((c[0][0] + c[1][1] + c[2][2]) - (c[0][1] + c[0][2] + c[1][2])
-        + 3.0 * (c[3][3] + c[4][4] + c[5][5]))
-        / 15.0;
+    let g_v = voigt_shear_modulus(c);
     let denom = 2.0 * (3.0 * k_v + g_v);
     if denom.abs() > 0.0 {
         (3.0 * k_v - 2.0 * g_v) / denom
@@ -1022,16 +1027,61 @@ pub(crate) fn compute_delta_kc1_ms(
     if c44 <= 0.0 || (c11 - c12).abs() <= 0.0 {
         return 0.0;
     }
-    match *law {
-        MagnetostrictionLawIR::Cubic { b1, b2, .. } => {
-            (b2 * b2) / (2.0 * c44) - (b1 * b1) / (c11 - c12)
-        }
+    let (b1, b2) = match *law {
+        MagnetostrictionLawIR::Cubic { b1, b2, .. } => (b1, b2),
         MagnetostrictionLawIR::Isotropic { lambda_s, .. } => {
-            let b1 = -1.5 * lambda_s * (c11 - c12);
-            let b2 = -3.0 * lambda_s * c44;
-            (b2 * b2) / (2.0 * c44) - (b1 * b1) / (c11 - c12)
+            let b = -3.0 * lambda_s * voigt_shear_modulus(stiffness_cryst);
+            (b, b)
         }
-        MagnetostrictionLawIR::Hexagonal { .. } => 0.0,
+        MagnetostrictionLawIR::Hexagonal { .. } => return 0.0,
+    };
+    (b2 * b2) / (2.0 * c44) - (b1 * b1) / (c11 - c12)
+}
+
+#[cfg(test)]
+mod magnetostriction_reference_tests {
+    use super::*;
+
+    #[test]
+    fn fem_pml_admission_preserves_owner_and_rejects_overlapping_planes() {
+        let face = |side: usize, vertex: i64| {
+            let mut mask = [false; 6];
+            mask[side] = true;
+            ExposedBoundaryFace { comp_idx: 0, mat_idx: 0, normal: CARDINAL_NORMALS[side],
+                area: 1.0, centroid: [if side == 1 { 1.0 } else { 0.0 }, 0.0, 0.0],
+                object_face_mask: mask, global_face_mask: mask, vertex_keys: vec![[vertex,0,0]] }
+        };
+        let facets = [face(0, 0), face(1, 1), face(2, 0)];
+        let owners = [BTreeSet::from(["alias".to_owned(), "canonical".to_owned()])];
+        let bc = |name: &str, width_m| MechanicalBoundaryConditionIR::AdeCfsPml {
+            faces: vec![format!("alias:{name}")], width_m, target_reflection: 0.1, f0_hz: 5.0,
+        };
+        let admitted = |bcs: &[MechanicalBoundaryConditionIR], selections: &[Vec<usize>]| {
+            resolve_fem_bc_surfaces(bcs, selections, &facets, &owners, &["canonical"])
+        };
+        let bcs = admitted(&[bc("x-", 0.2), bc("x+", 0.4)], &[vec![0], vec![1]]).unwrap();
+        assert!(matches!(&bcs[0], MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. }
+            if faces == &["canonical:x-".to_owned()]));
+        for (face_name, width, index) in [("x+", 0.9, 1), ("y-", 0.1, 2)] {
+            let error = admitted(&[bc("x-", 0.2), bc(face_name, width)], &[vec![0], vec![index]]).unwrap_err();
+            assert!(error.reasons[0].contains("fem_ade_cfs_pml_overlapping_stretches"));
+        }
+    }
+
+    #[test]
+    fn isotropic_law_uses_one_voigt_modulus_for_the_cubic_reference_shift() {
+        let c = stiffness_tensor_to_voigt_cryst(&StiffnessTensorIR::Cubic {
+            c11_pa: 200e9,
+            c12_pa: 100e9,
+            c44_pa: 80e9,
+        });
+        let law = MagnetostrictionLawIR::Isotropic {
+            name: "test".into(),
+            lambda_s: 20e-6,
+        };
+        let shift = compute_delta_kc1_ms(&c, &law, AnisotropyReferenceIR::StressFree);
+        assert!((shift + 62.424).abs() < 1e-12, "shift {shift} J/m³");
+        assert_eq!(compute_delta_kc1_ms(&c, &law, AnisotropyReferenceIR::Clamped), 0.0);
     }
 }
 
@@ -1334,7 +1384,7 @@ fn compute_fdm_interface_thetas(
 
 /// Checks whether two right-handed orthonormal triads represent the exact same cubic
 /// anisotropy crystal frame modulo the 24 proper cubic signed-permutation symmetries.
-fn triads_equivalent_under_cubic_symmetry(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
+pub(super) fn triads_equivalent_under_cubic_symmetry(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
     let mut col_used = [false; 3];
     for i in 0..3 {
         let mut matched_col = None;
@@ -1358,6 +1408,14 @@ fn triads_equivalent_under_cubic_symmetry(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) ->
         col_used[col] = true;
     }
     true
+}
+
+pub(super) fn cubic_axis_triad(axes: [[f64; 3]; 2]) -> [[f64; 3]; 3] {
+    let a = normalize3(axes[0]);
+    let b = axes[1];
+    let proj = dot3(a, b);
+    let b = normalize3([b[0] - proj * a[0], b[1] - proj * a[1], b[2] - proj * a[2]]);
+    [a, b, normalize3(cross3(a, b))]
 }
 
 fn crystal_axes_from_rotation(r: &Mat3) -> [[f64; 3]; 3] {
@@ -1517,22 +1575,16 @@ fn build_resolved_materials(
                                 .is_some_and(|v| v != 0.0)
                                 || mag_mat.cubic_anisotropy_kc2.is_some_and(|v| v != 0.0)
                                 || mag_mat.cubic_anisotropy_kc3.is_some_and(|v| v != 0.0)
+                                || [&mag_mat.kc1_field, &mag_mat.kc2_field, &mag_mat.kc3_field]
+                                    .into_iter().flatten().any(|field| field.iter().any(|&v| v != 0.0))
                                 || mag_mat.cubic_anisotropy_axis1.is_some()
                                 || mag_mat.cubic_anisotropy_axis2.is_some();
                             if has_existing_cubic {
-                                let m1 = normalize3(
+                                let magnetic_axes = cubic_axis_triad([
                                     mag_mat.cubic_anisotropy_axis1.unwrap_or([1.0, 0.0, 0.0]),
-                                );
-                                let raw_m2 =
-                                    mag_mat.cubic_anisotropy_axis2.unwrap_or([0.0, 1.0, 0.0]);
-                                let proj = dot3(raw_m2, m1);
-                                let m2 = normalize3([
-                                    raw_m2[0] - proj * m1[0],
-                                    raw_m2[1] - proj * m1[1],
-                                    raw_m2[2] - proj * m1[2],
+                                    mag_mat.cubic_anisotropy_axis2.unwrap_or([0.0, 1.0, 0.0]),
                                 ]);
-                                let m3 = normalize3(cross3(m1, m2));
-                                if !triads_equivalent_under_cubic_symmetry(el_triad, [m1, m2, m3]) {
+                                if !triads_equivalent_under_cubic_symmetry(el_triad, magnetic_axes) {
                                     errors.push(format!(
                                         "stress_free_crystal_orientation_mismatch_with_magnetic_cubic_axes: object '{}' uses anisotropy_reference='stress_free' with rotated elastic crystal_rotation_so3 that does not align with magnetic cubic_anisotropy_axis1/2; align cubic_anisotropy_axis1/2 to the crystal orientation or use anisotropy_reference='clamped'",
                                         module.object_id
@@ -2056,6 +2108,81 @@ struct ExposedBoundaryFace {
     global_face_mask: [bool; 6],
     /// Quantized vertex keys for shared-node Dirichlet conflict detection.
     vertex_keys: Vec<[i64; 3]>,
+}
+
+/// Admit the uniaxial CFS time-domain realization at concrete FEM boundary facets.
+fn resolve_fem_bc_surfaces(
+    boundary_conditions: &[MechanicalBoundaryConditionIR],
+    matched: &[Vec<usize>],
+    facets: &[ExposedBoundaryFace],
+    aliases: &[BTreeSet<String>],
+    material_ids: &[&str],
+) -> Result<Vec<MechanicalBoundaryConditionIR>, PlanError> {
+    let fail = |reason: &str| PlanError { reasons: vec![reason.to_owned()] };
+    let canonicalize = |raw: &mut String| -> Result<Option<usize>, PlanError> {
+        let Some((owner, selector)) = raw.split_once(':') else { return Ok(None) };
+        let mut owners = aliases.iter().enumerate().filter(|(_, names)| names.contains(owner.trim()));
+        let index = owners.next().map(|(i, _)| i)
+            .filter(|_| owners.next().is_none())
+            .ok_or_else(|| fail(&format!("unassigned_mechanical_bc_owner: '{owner}' has no unique material")))?;
+        *raw = format!("{}:{}", material_ids[index], selector.trim());
+        Ok(Some(index))
+    };
+    let mut bcs = boundary_conditions.to_vec();
+    let mut vertex_profiles = BTreeMap::new();
+    let mut planes: BTreeMap<(usize, usize), (f64, f64)> = BTreeMap::new();
+    for (bc_index, bc) in bcs.iter_mut().enumerate() {
+        let (faces, width, reflection, frequency) = match bc {
+            MechanicalBoundaryConditionIR::AdeCfsPml { faces, width_m, target_reflection, f0_hz } =>
+                (faces, *width_m, *target_reflection, *f0_hz),
+            MechanicalBoundaryConditionIR::TractionFree { surface }
+            | MechanicalBoundaryConditionIR::Clamped { surface }
+            | MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, .. }
+            | MechanicalBoundaryConditionIR::PrescribedTraction { surface, .. }
+            | MechanicalBoundaryConditionIR::RollerSymmetry { surface }
+            | MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
+                canonicalize(surface)?;
+                continue;
+            }
+            MechanicalBoundaryConditionIR::Periodic { .. } => continue,
+        };
+        for raw in faces {
+            let owner = canonicalize(raw)?;
+            let (_, selector) = parse_mechanical_surface_spec(raw).map_err(|why| fail(&why))?;
+            let mut found = [false; 6];
+            for &idx in &matched[bc_index] {
+                let facet = &facets[idx];
+                if owner.is_some_and(|index| index != facet.mat_idx) { continue; }
+                let mask = if owner.is_some() { facet.object_face_mask } else { facet.global_face_mask };
+                if selector.all_exterior && !mask.iter().any(|&v| v) {
+                    return Err(fail("fem_ade_cfs_pml_requires_cartesian_face: exterior includes a non-Cartesian facet"));
+                }
+                for side in 0..6 {
+                    if !(mask[side] && selector.faces[side]) { continue; }
+                    found[side] = true;
+                    for vertex in &facet.vertex_keys {
+                        let profile = (side, width, reflection, frequency);
+                        if vertex_profiles.insert((facet.mat_idx, *vertex), profile)
+                            .is_some_and(|other| other != profile) {
+                            return Err(fail("fem_ade_cfs_pml_overlapping_stretches: different profiles share a material boundary vertex"));
+                        }
+                    }
+                    let coordinate = facet.centroid[side / 2];
+                    if let Some(&(other, other_width)) = planes.get(&(facet.mat_idx, side ^ 1)) {
+                        let distance = (coordinate - other).abs();
+                        if width + other_width > distance * (1.0 + 16.0 * f64::EPSILON) {
+                            return Err(fail("fem_ade_cfs_pml_overlapping_stretches: opposite layer widths overlap"));
+                        }
+                    }
+                    planes.insert((facet.mat_idx, side), (coordinate, width));
+                }
+            }
+            if !selector.all_exterior && (0..6).any(|s| selector.faces[s] && !found[s]) {
+                return Err(fail("fem_ade_cfs_pml_invalid_layer: selected Cartesian face has no exposed facets"));
+            }
+        }
+    }
+    Ok(bcs)
 }
 
 struct FemMechanicalBoundaryFacet {
@@ -3958,6 +4085,7 @@ impl DisjointSet {
 // FDM Lowering (Single-Grid, Multilayer, Coupled Eigen & FrequencyResponse)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 pub(crate) struct FdmMechanicsLoweringOutput {
     pub elastodynamics: Option<FdmElastodynamicsPlanIR>,
     /// Legacy one-way Mode 1 fields when `EnergyTermIR::Magnetoelastic` + `PrescribedStrain` is used.
@@ -4000,15 +4128,8 @@ pub(crate) fn lower_fdm_mechanics(
     mag_fixed_timestep: Option<f64>,
     force_spectral_quasistatic: bool,
 ) -> Result<FdmMechanicsLoweringOutput, PlanError> {
-    if !problem_has_any_mechanics(problem) {
-        return Ok(FdmMechanicsLoweringOutput {
-            elastodynamics: None,
-            legacy_mel_b1: None,
-            legacy_mel_b2: None,
-            legacy_mel_uniform_strain: None,
-            delta_kc1_by_object: BTreeMap::new(),
-            cubic_axes_by_object: BTreeMap::new(),
-        });
+    if (!force_spectral_quasistatic && problem.study.disables_mechanics()) || !problem_has_any_mechanics(problem) {
+        return Ok(FdmMechanicsLoweringOutput::default());
     }
 
     validate_deferred_v2_1_flags_and_gpu(problem)?;
@@ -4396,6 +4517,7 @@ pub(crate) fn lower_fdm_mechanics(
         (FdmMechanicalModeIR::Quasistatic, Some(50), Some(1e-10), None)
     } else {
         match problem.study.mechanics() {
+            Some(MechanicsIR::Disabled) => return Ok(FdmMechanicsLoweringOutput::default()),
             Some(MechanicsIR::PrescribedStrain) => {
                 (FdmMechanicalModeIR::PrescribedStrain, None, None, None)
             }
@@ -4613,11 +4735,17 @@ pub(crate) fn lower_fdm_mechanics(
                 MechanicalBoundaryConditionIR::Periodic { pair_id } => (pair_id.clone(), None),
                 MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. } => (faces.join(","), None),
             };
-            ResolvedFdmMechanicalBcPlanIR {
-                object_id,
-                surface,
-                bc: bc.clone(),
+            let mut resolved_bc = bc.clone();
+            if let MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. } = &mut resolved_bc {
+                for face in faces {
+                    if let Some((owner, selector)) = face.split_once(':') {
+                        if let Some(idx) = mat_aliases.iter().position(|aliases| aliases.contains(owner.trim())) {
+                            *face = format!("{}:{}", materials_resolved[idx].object_id, selector.trim());
+                        }
+                    }
+                }
             }
+            ResolvedFdmMechanicalBcPlanIR { object_id, surface, bc: resolved_bc }
         })
         .collect();
 
@@ -4659,6 +4787,7 @@ pub(crate) fn lower_fdm_mechanics(
             mag_subgrid_offset,
             material_id_mask,
             has_air_voids,
+            stationary_magnetic_materials: Vec::new(),
             materials_voigt_lab: materials_resolved,
             interface_cell_thetas,
             boundary_conditions,
@@ -4692,6 +4821,7 @@ pub(crate) fn lower_fdm_mechanics(
 // FEM Lowering (Multi-Domain Time/Relax, Eigenmodes & FrequencyResponse)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 pub(crate) struct FemMechanicsLoweringOutput {
     pub magnetoelastic: Option<FemMagnetoelasticPlanIR>,
     pub mechanics: Option<FemMechanicalPlanIR>,
@@ -4888,6 +5018,9 @@ pub(crate) fn lower_fem_v2_mechanics(
     fe_order: u32,
     force_spectral_quasistatic: bool,
 ) -> Result<FemMechanicsLoweringOutput, PlanError> {
+    if !force_spectral_quasistatic && problem.study.disables_mechanics() {
+        return Ok(FemMechanicsLoweringOutput::default());
+    }
     validate_deferred_v2_1_flags_and_gpu(problem)?;
 
     let rows = build_resolved_materials(problem)?;
@@ -5346,6 +5479,12 @@ pub(crate) fn lower_fem_v2_mechanics(
         fem_periodic.periodic_axis_vecs,
     )?;
 
+    let material_ids: Vec<&str> = materials.iter().map(|m| m.object_id.as_str()).collect();
+    let boundary_conditions = resolve_fem_bc_surfaces(
+        &problem.mechanical_bcs, &resolved_bcs.matched_faces_by_bc, &exposed_faces, &mat_aliases,
+        &material_ids,
+    )?;
+
     // Collect shared-vertex contact hinges between distinct face-bonded components.
     // Single-point contact -> 3 translation constraints (12 - 3 = 9 RBMs);
     // Single-edge contact -> 5 constraints (12 - 5 = 7 RBMs).
@@ -5386,6 +5525,7 @@ pub(crate) fn lower_fem_v2_mechanics(
             )
         } else {
             match problem.study.mechanics() {
+                Some(MechanicsIR::Disabled) => return Ok(FemMechanicsLoweringOutput::default()),
                 Some(MechanicsIR::PrescribedStrain) => (
                     FemMechanicalModeIR::PrescribedStrain,
                     FemMechanicalTimeSchemeIR::PrescribedStrain,
@@ -5599,7 +5739,7 @@ pub(crate) fn lower_fem_v2_mechanics(
             elastic_material: primary_material,
             magnetostriction_law: primary_law,
             mech_object_ids,
-            boundary_conditions: problem.mechanical_bcs.clone(),
+            boundary_conditions,
             loads: problem.mechanical_loads.clone(),
             same_mesh_only: true,
             max_picard_iterations,

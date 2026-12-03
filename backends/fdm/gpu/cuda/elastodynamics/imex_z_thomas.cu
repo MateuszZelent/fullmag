@@ -324,7 +324,7 @@ __global__ void imex_startup_rhs_kernel(
     const double rem = has_kv ? (neg_crem[i] + cz_v[i]) : 0.0;
     const double th_v = imex_philox_thermal_impulse(
         thermal_active, temperature_k, thermal_seed, step_id, 1u, face_id_offset + i,
-        info.rayleigh_damping, info.mass, dt);
+        info.thermal_mass_damping, info.mass, dt);
     rhs_out[i] = dt * info.mass * (v_comp[i] + th_v) + 0.5 * dt * dt * (f_el[i] + rem);
 }
 
@@ -355,7 +355,7 @@ __global__ void imex_startup_commit_kernel(
     if (info.active && !info.is_dirichlet) {
         const double th2 = imex_philox_thermal_impulse(
             thermal_active, temperature_k, thermal_seed, step_id, 2u, face_id_offset + i,
-            info.rayleigh_damping, info.mass, dt);
+            info.thermal_mass_damping, info.mass, dt);
         u_pad[p] = u_old + du_comp[i];
         v_pad[p] = du_comp[i] / dt + th2;
     } else if (info.active && info.is_dirichlet) {
@@ -401,10 +401,10 @@ __global__ void imex_b_base_kernel(
     const double dt2 = dt * dt;
     const double th_dv = imex_philox_thermal_impulse(
                              thermal_active, temperature_k, thermal_seed, step_id, 1u, face_id_offset + i,
-                             info.rayleigh_damping, info.mass, dt) +
+                             info.thermal_mass_damping, info.mass, dt) +
                          imex_philox_thermal_impulse(
                              thermal_active, temperature_k, thermal_seed, step_id, 2u, face_id_offset + i,
-                             info.rayleigh_damping, info.mass, dt);
+                             info.thermal_mass_damping, info.mass, dt);
     b_base_out[i] = 2.0 * info.mass * diff_u[i] + dt2 * kz_diff[i] + dt2 * f_el[i] + dt * info.mass * th_dv;
 }
 

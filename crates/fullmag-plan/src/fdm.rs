@@ -2513,6 +2513,105 @@ fn resolve_multilayer_material_dmi_scalar(
     first_authored
 }
 
+struct MembraneSpinGrid<'a> {
+    dims: [u32; 3],
+    origin: [f64; 3],
+    pitch: [f64; 3],
+    active: Option<&'a [bool]>,
+    ms: f64,
+    ms_field: Option<&'a [f64]>,
+    single_grid: bool,
+}
+
+// Transpose the native-to-mechanical overlap along one coordinate. The strict
+// overlap threshold and the nearest periodic images are those used by the
+// reference overlap quadrature. Widening the candidate bounds by one also
+// includes floating-point slivers at otherwise coincident interfaces.
+fn membrane_axis_cells(native_n: usize, native_origin: f64, native_h: f64, mech_n: usize,
+    mech_origin: f64, mech_h: f64, periodic: bool) -> Vec<Vec<usize>> {
+    let span = mech_n as f64 * mech_h;
+    let shifts: &[f64] = if periodic { &[-span, 0.0, span] } else { &[0.0] };
+    (0..native_n).map(|k| {
+        let lo = native_origin + k as f64 * native_h;
+        let hi = lo + native_h;
+        let mut overlaps = Vec::new();
+        for &shift in shifts {
+            let start = (((lo + shift - mech_origin) / mech_h).floor() as isize - 1).max(0) as usize;
+            let end = (((hi + shift - mech_origin) / mech_h).ceil() as isize + 1).max(0) as usize;
+            for i in start..end.min(mech_n) {
+                let mlo = mech_origin + i as f64 * mech_h;
+                let mhi = mlo + mech_h;
+                let overlap: f64 = shifts.iter().map(|&s| (mhi.min(hi+s) - mlo.max(lo+s)).max(0.0)).sum();
+                if overlap > 1e-30 * mech_h { overlaps.push(i); }
+            }
+        }
+        overlaps.sort_unstable();
+        overlaps.dedup();
+        overlaps
+    }).collect()
+}
+
+// A frozen native layer can share a mechanical cell with an evolving layer.
+fn validate_membrane_plan<'a>(
+    mechanics: &mut Option<fullmag_ir::FdmElastodynamicsPlanIR>,
+    grids: impl IntoIterator<Item = MembraneSpinGrid<'a>>,
+    frozen: Option<&[bool]>,
+    periodic: [bool;3],
+) -> Result<(), PlanError> {
+    use fullmag_ir::{FdmMechanicalLayoutIR, FdmMechanicalModeIR, MechanicalDampingIR};
+    let Some(p) = mechanics.as_mut() else { return Ok(()); };
+    if p.layout != FdmMechanicalLayoutIR::PlaneStress2D ||
+        matches!(p.mode, FdmMechanicalModeIR::Quasistatic | FdmMechanicalModeIR::PrescribedStrain) {
+        return Ok(());
+    }
+    let check_spins = p.materials_voigt_lab.iter().any(|row| {
+        row.is_ferromagnet && row.magnetostriction_law.is_some() && match row.damping {
+            MechanicalDampingIR::KelvinVoigt { .. } | MechanicalDampingIR::Combined { .. } => true,
+            MechanicalDampingIR::Rayleigh { beta_r_s, .. } => beta_r_s > 0.0,
+            _ => false,
+        }
+    });
+    if check_spins {
+        let mut mobile = vec![false; p.materials_voigt_lab.len() + 1];
+        let md = p.mech_grid.cells.map(|n| n as usize);
+        let mut offset = 0usize;
+        for grid in grids {
+            let dims = grid.dims.map(|n| n as usize);
+            let count: usize = dims.iter().product();
+            let overlaps: Option<[Vec<Vec<usize>>; 3]> = (!grid.single_grid).then(|| {
+                std::array::from_fn(|a| membrane_axis_cells(dims[a], grid.origin[a], grid.pitch[a],
+                    md[a], p.mech_origin_m[a], p.mech_cell_m[a], periodic[a]))
+            });
+            let shift = p.mag_subgrid_offset.map(|i| i as usize);
+            for cell in 0..count {
+                if grid.active.is_some_and(|mask| !mask[cell]) || frozen.is_some_and(|mask| mask[offset + cell])
+                    || grid.ms_field.map_or(grid.ms, |ms| ms[cell]) <= 0.0 { continue; }
+                let x = cell % dims[0];
+                let y = (cell / dims[0]) % dims[1];
+                let z = cell / (dims[0] * dims[1]);
+                let mut mark = |x, y, z| {
+                    let c: usize = (z * md[1] + y) * md[0] + x;
+                    if let Some(flag) = mobile.get_mut(p.material_id_mask[c] as usize) { *flag = true; }
+                };
+                if let Some(axis) = &overlaps {
+                    for &mz in &axis[2][z] {
+                        for &my in &axis[1][y] {
+                            for &mx in &axis[0][x] { mark(mx, my, mz); }
+                        }
+                    }
+                } else if x+shift[0] < md[0] && y+shift[1] < md[1] && z+shift[2] < md[2] {
+                    mark(x+shift[0], y+shift[1], z+shift[2]);
+                }
+            }
+            offset += count;
+        }
+        p.stationary_magnetic_materials = p.materials_voigt_lab.iter()
+            .filter(|m| m.is_ferromagnet && !mobile[m.material_id as usize])
+            .map(|m| m.material_id).collect();
+    }
+    p.validate_plane_stress_viscosity().map_err(|why| PlanError { reasons: vec![why] })
+}
+
 fn plan_fdm_elastic_only(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
@@ -2557,7 +2656,7 @@ fn plan_fdm_elastic_only(
         false,
         false,
         false,
-        true,
+        crate::validate::MechanicalOutputMode::Bidirectional,
         false,
         false,
         false,
@@ -2585,6 +2684,7 @@ fn plan_fdm_elastic_only(
             ],
         });
     };
+    elasto.validate_plane_stress_viscosity().map_err(|why| PlanError { reasons: vec![why] })?;
 
     let grid_cells = elasto.mech_grid.cells;
     let native_origin = elasto.mech_origin_m;
@@ -3105,8 +3205,8 @@ pub(crate) fn plan_fdm(
         has_rotated_interfacial_dmi,
         has_rotated_interfacial_dmi,
         false,
-        has_any_mechanics,
-        crate::mechanics::problem_has_bidirectional_mechanics(problem),
+        has_any_mechanics && !problem.study.disables_mechanics(),
+        crate::validate::MechanicalOutputMode::for_problem(problem, resolved_backend),
         problem
             .energy_terms
             .iter()
@@ -4075,6 +4175,12 @@ pub(crate) fn plan_fdm(
         sot_envelope: sot.envelope,
         sot_drive: sot.drive,
     };
+    let grid = MembraneSpinGrid { single_grid: true, dims: fdm_plan.grid.cells, origin: fdm_plan.origin_m,
+        pitch: fdm_plan.cell_size, active: fdm_plan.active_mask.as_deref(),
+        ms: fdm_plan.material.saturation_magnetisation, ms_field: fdm_plan.material.ms_field.as_deref() };
+    validate_membrane_plan(&mut fdm_plan.elastodynamics, [grid],
+        fdm_plan.frozen_spins.as_ref().map(|f| f.frozen_mask.as_slice()),
+        std::array::from_fn(|a| fdm_plan.periodicity.as_ref().is_some_and(|p| p.is_periodic(a))))?;
 
     for (term_index, term) in problem.energy_terms.iter().enumerate() {
         if let Some(oersted) = resolve_fdm_oersted_term(
@@ -5191,8 +5297,8 @@ pub(crate) fn plan_fdm_multilayer(
         rotated_interfacial_dmi.is_some(),
         rotated_interfacial_dmi.is_some(),
         false,
-        has_any_mechanics,
-        crate::mechanics::problem_has_bidirectional_mechanics(problem),
+        has_any_mechanics && !problem.study.disables_mechanics(),
+        crate::validate::MechanicalOutputMode::for_problem(problem, resolved_backend),
         has_elastic_thermal_bath,
         false,
         !problem.field_drives.is_empty(),
@@ -6162,7 +6268,7 @@ pub(crate) fn plan_fdm_multilayer(
         }
     }
 
-    let plan = FdmMultilayerPlanIR {
+    let mut plan = FdmMultilayerPlanIR {
         mode: selected_mode.clone(),
         common_cells,
         requested_common_cell_size: demag_hints.and_then(|hints| hints.common_cell_size),
@@ -6222,6 +6328,12 @@ pub(crate) fn plan_fdm_multilayer(
             },
         },
     };
+    let grids = plan.layers.iter().map(|l| MembraneSpinGrid { single_grid: false, dims: l.native_grid,
+        origin: l.native_origin, pitch: l.native_cell_size, active: l.native_active_mask.as_deref(),
+        ms: l.material.saturation_magnetisation, ms_field: l.material.ms_field.as_deref() });
+    validate_membrane_plan(&mut plan.elastodynamics, grids,
+        plan.frozen_spins.as_ref().map(|f| f.frozen_mask.as_slice()),
+        std::array::from_fn(|a| plan.periodicity.as_ref().is_some_and(|p| p.is_periodic(a))))?;
 
     if runtime_requests_cuda(problem) {
         if let Some(message) = fdm_multilayer_cuda_aligned_embedding_error(&plan) {
@@ -6467,6 +6579,16 @@ pub(crate) fn plan_fdm_eigen(
 
     let mut errors = Vec::new();
     validate_eigen_outputs(&sampling.outputs, k_sampling.as_ref(), false, &mut errors);
+    let nonzero_kz = match k_sampling {
+        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => k_vector[2] != 0.0,
+        Some(fullmag_ir::KSamplingIR::Path { points, .. }) => {
+            points.iter().any(|point| point.k_vector[2] != 0.0)
+        }
+        None => false,
+    };
+    if nonzero_kz && !problem.pbc.as_ref().is_some_and(|pbc| pbc.is_periodic(2)) {
+        errors.push("fdm_eigen_kz_requires_periodic_z: nonzero kz requires a periodic z stack".to_string());
+    }
     if !errors.is_empty() {
         return Err(PlanError { reasons: errors });
     }

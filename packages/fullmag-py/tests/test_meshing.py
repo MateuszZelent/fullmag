@@ -9782,6 +9782,40 @@ class MeshScaffoldTests(unittest.TestCase):
         with patch.dict(os.environ, {"FULLMAG_GMSH_THREADS": "6"}, clear=False):
             self.assertEqual(_resolve_gmsh_thread_count(2), 6)
 
+    def test_resolve_gmsh_thread_count_forces_single_thread_under_mpi_even_with_cpu_threads(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "FULLMAG_GMSH_THREADS": "",
+                "FULLMAG_CPU_THREADS": "4",
+                "FULLMAG_MPI_BATCH": "1",
+                "OMPI_COMM_WORLD_SIZE": "1",
+            },
+            clear=False,
+        ):
+            self.assertEqual(_resolve_gmsh_thread_count(4), 1)
+        with patch.dict(
+            os.environ,
+            {
+                "FULLMAG_GMSH_THREADS": "",
+                "FULLMAG_CPU_THREADS": "4",
+                "FULLMAG_MPI_BATCH": "",
+                "OMPI_COMM_WORLD_SIZE": "4",
+            },
+            clear=False,
+        ):
+            self.assertEqual(_resolve_gmsh_thread_count(4), 1)
+        with patch.dict(
+            os.environ,
+            {
+                "FULLMAG_GMSH_THREADS": "2",
+                "FULLMAG_CPU_THREADS": "4",
+                "FULLMAG_MPI_BATCH": "1",
+            },
+            clear=False,
+        ):
+            self.assertEqual(_resolve_gmsh_thread_count(4), 2)
+
     def test_configure_gmsh_threads_sets_parallel_options(self) -> None:
         class _FakeOption:
             def __init__(self) -> None:

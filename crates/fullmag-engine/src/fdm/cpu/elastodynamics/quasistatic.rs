@@ -51,6 +51,20 @@ fn norm3(ax: &[f64], ay: &[f64], az: &[f64]) -> f64 {
     dot3(ax, ay, az, ax, ay, az).sqrt()
 }
 
+fn free_face_component(grid: &StaggeredVirieuxGrid, info: &super::staggered_grid::FaceDofInfo) -> usize {
+    if !info.active || info.is_dirichlet {
+        return usize::MAX;
+    }
+    if info.c_minus != usize::MAX && grid.cell_component[info.c_minus] != usize::MAX {
+        grid.cell_component[info.c_minus]
+    } else if info.c_plus != usize::MAX {
+        grid.cell_component[info.c_plus]
+    } else {
+        usize::MAX
+    }
+
+}
+
 /// Exact Jacobi eigensolver for a small `n x n` (`n <= 6`) symmetric matrix.
 /// Returns `(eigenvalues, eigenvectors_as_columns)` where `vecs[row][col]`.
 fn symmetric_eigen_small(mut a: [[f64; 6]; 6], n: usize) -> ([f64; 6], [[f64; 6]; 6]) {
@@ -110,6 +124,72 @@ fn symmetric_eigen_small(mut a: [[f64; 6]; 6], n: usize) -> ([f64; 6], [[f64; 6]
     (eigs, v)
 }
 
+/// On a boundary-compatible rigid basis, the elastic response vanishes analytically.
+/// Subtract its computed action before projecting the condensed magnetic stiffness.
+fn classify_rigid_curvature(
+    grid: &StaggeredVirieuxGrid,
+    basis: &[RbmMode],
+    mag_src: MechanicalMagneticSource<'_>,
+    scratch: &mut ForceEvalScratch,
+    ghost: &mut Vec<f64>,
+    kx: &mut [f64],
+    ky: &mut [f64],
+    kz: &mut [f64],
+) -> Result<Vec<RbmMode>, EngineError> {
+    let n = basis.len();
+    let mut gram = [[0.0; 6]; 6];
+    let (mut bx, mut by, mut bz) = (vec![0.0; kx.len()], vec![0.0; ky.len()], vec![0.0; kz.len()]);
+    let mut scale = 0.0_f64;
+    for (col, q) in basis.iter().enumerate() {
+        apply_linear_stiffness_viscous_action_src(grid, &q.ux, &q.uy, &q.uz, 1.0, 0.0,
+            MechanicalMagneticSource::None, scratch, ghost, &mut bx, &mut by, &mut bz)?;
+        apply_linear_stiffness_viscous_action_src(grid, &q.ux, &q.uy, &q.uz, 1.0, 0.0,
+            mag_src, scratch, ghost, kx, ky, kz)?;
+        for (v, base) in kx.iter_mut().zip(&bx).chain(ky.iter_mut().zip(&by)).chain(kz.iter_mut().zip(&bz)) {
+            *v -= base;
+        }
+        let column_scale = norm3(&bx, &by, &bz).hypot(norm3(kx, ky, kz));
+        if !column_scale.is_finite() {
+            return Err(EngineError::new("non-finite rigid curvature action"));
+        }
+        scale = scale.max(column_scale);
+        for (row, t) in basis.iter().enumerate() {
+            gram[row][col] = dot3(&t.ux, &t.uy, &t.uz, kx, ky, kz);
+        }
+    }
+    if scale == 0.0 { return Ok(basis.to_vec()); }
+    for i in 0..n {
+        for j in i..n {
+            let value = 0.5 * (gram[i][j] / scale + gram[j][i] / scale);
+            gram[i][j] = value;
+            gram[j][i] = value;
+        }
+    }
+    let (eigs, axes) = symmetric_eigen_small(gram, n);
+    let tol = 128.0 * n as f64 * f64::EPSILON;
+    let mut null = Vec::new();
+    for (k, &ev) in eigs[..n].iter().enumerate() {
+        if !ev.is_finite() || ev < -tol {
+            return Err(EngineError::new(format!(
+                "quasistatic rotational instability on component {}: rigid curvature {:.3e} N/m",
+                basis[0].component_id, ev * scale)));
+        }
+        if ev.abs() <= tol {
+            let mut mode = RbmMode { component_id: basis[0].component_id,
+                ux: vec![0.0; kx.len()], uy: vec![0.0; ky.len()], uz: vec![0.0; kz.len()] };
+            for (j, q) in basis.iter().enumerate() {
+                let w = axes[j][k];
+                for (v, x) in mode.ux.iter_mut().zip(&q.ux).chain(mode.uy.iter_mut().zip(&q.uy))
+                    .chain(mode.uz.iter_mut().zip(&q.uz)) {
+                    *v += w * x;
+                }
+            }
+            null.push(mode);
+        }
+    }
+    Ok(null)
+}
+
 /// Discover the exact orthonormal per-component RBM nullspace basis `Q_rbm` of
 /// `K_stat = K_FDM + K_rot(m)` and validate positive semi-definiteness (detecting
 /// hard-axis Melcher rotational instability in strict mode, `03:796`).
@@ -137,7 +217,7 @@ pub fn build_rbm_nullspace_src(
     let nfz = grid.n_fz;
     let is_ps2d = grid.layout == FdmMechanicalLayoutIR::PlaneStress2D;
 
-    // Characteristic stiffness scale for nullspace eigenvalue tolerance.
+    // Identify only geometric constraints with the elastic, spin-independent stiffness.
     let c_max = grid
         .materials
         .iter()
@@ -145,23 +225,10 @@ pub fn build_rbm_nullspace_src(
         .fold(1.0_f64, f64::max);
     let h_min = grid.cell_m[0].min(grid.cell_m[1]).min(grid.cell_m[2]).max(1.0e-30);
     let k_scale = c_max * grid.vc / (h_min * h_min);
-    let zero_eig_tol = 1.0e-9 * k_scale;
-    let neg_eig_tol = -1.0e-7 * k_scale;
+    let geometric_tol = 1.0e-9;
 
     // Map each face to its connected component (usize::MAX if air or Dirichlet).
-    let face_comp = |info: &super::staggered_grid::FaceDofInfo| -> usize {
-        if !info.active || info.is_dirichlet {
-            return usize::MAX;
-        }
-        if info.c_minus != usize::MAX && grid.cell_component[info.c_minus] != usize::MAX {
-            grid.cell_component[info.c_minus]
-        } else if info.c_plus != usize::MAX {
-            grid.cell_component[info.c_plus]
-        } else {
-            usize::MAX
-        }
-    };
-
+    let face_comp = |info: &super::staggered_grid::FaceDofInfo| free_face_component(grid, info);
     let fx_comp: Vec<usize> = grid.faces_x.iter().map(face_comp).collect();
     let fy_comp: Vec<usize> = grid.faces_y.iter().map(face_comp).collect();
     let fz_comp: Vec<usize> = grid.faces_z.iter().map(face_comp).collect();
@@ -316,7 +383,9 @@ pub fn build_rbm_nullspace_src(
             continue;
         }
 
-        // Compute exact Rayleigh matrix G_{ab} = b_a^T (K_FDM + K_rot) b_b.
+        // Some trial rotations intersect constraints or wrap across a periodic seam.
+        // Discover the geometrically admissible subspace before applying lattice rotation.
+        let first = modes.len();
         let mut g_mat = [[0.0_f64; 6]; 6];
         for b in 0..m_dim {
             apply_linear_stiffness_viscous_action_src(
@@ -326,7 +395,7 @@ pub fn build_rbm_nullspace_src(
                 &basis[b].2,
                 1.0,
                 0.0,
-                mag_src,
+                MechanicalMagneticSource::None,
                 scratch,
                 &mut ghost_tmp,
                 &mut kx,
@@ -335,22 +404,17 @@ pub fn build_rbm_nullspace_src(
             )?;
             for a in 0..=b {
                 let val = dot3(&basis[a].0, &basis[a].1, &basis[a].2, &kx, &ky, &kz);
-                g_mat[a][b] = val;
-                g_mat[b][a] = val;
+                g_mat[a][b] = val / k_scale;
+                g_mat[b][a] = val / k_scale;
             }
         }
 
         let (eigs, evecs) = symmetric_eigen_small(g_mat, m_dim);
         for k in 0..m_dim {
-            if eigs[k] < neg_eig_tol {
-                return Err(EngineError::new(format!(
-                    "quasistatic rotational instability on free component {comp}: \
-                     K_FDM + K_rot has negative rigid-body eigenvalue {:.3e} (scale {:.3e}); \
-                     constrain rotations with a Dirichlet BC or switch to elastodynamics",
-                    eigs[k], k_scale
-                )));
+            if !eigs[k].is_finite() || eigs[k] < -geometric_tol {
+                return Err(EngineError::new(format!("invalid elastic rigid-mode stiffness on component {comp}")));
             }
-            if eigs[k].abs() <= zero_eig_tol {
+            if eigs[k].abs() <= geometric_tol {
                 // Combine basis vectors using eigenvector column `k`.
                 let mut mx = vec![0.0_f64; nfx];
                 let mut my = vec![0.0_f64; nfy];
@@ -390,6 +454,11 @@ pub fn build_rbm_nullspace_src(
                     });
                 }
             }
+        }
+        if grid.include_lattice_rotation && mag_src.is_some() && modes.len() > first {
+            let geometric = modes.split_off(first);
+            modes.extend(classify_rigid_curvature(grid, &geometric, mag_src, scratch,
+                &mut ghost_tmp, &mut kx, &mut ky, &mut kz)?);
         }
     }
 
@@ -607,8 +676,11 @@ pub fn solve_quasistatic_equilibrium_src(
         &mut bz,
     )?;
 
-    let rhs_norm = norm3(&bx, &by, &bz);
-    if rhs_norm <= 1.0e-300 {
+    let rhs_norm = bx.iter().chain(&by).chain(&bz).fold(0.0_f64, |norm, &value| norm.hypot(value));
+    if !rhs_norm.is_finite() {
+        return Err(EngineError::new("non-finite quasistatic equilibrium load"));
+    }
+    if rhs_norm == 0.0 {
         ux.copy_from_slice(&u_lift_x);
         uy.copy_from_slice(&u_lift_y);
         uz.copy_from_slice(&u_lift_z);
@@ -623,14 +695,24 @@ pub fn solve_quasistatic_equilibrium_src(
     }
 
     // 4. Fredholm compatibility check: `|q_k^T b| <= tol * ||b||` for every RBM mode on every free component!
-    let fredholm_tol = 1.0e-6 * rhs_norm + 1.0e-22;
+    let mut component_norms = vec![0.0_f64; grid.n_components];
+    for (faces, load) in [(&grid.faces_x, &bx), (&grid.faces_y, &by), (&grid.faces_z, &bz)] {
+        for (face, &force) in faces.iter().zip(load) {
+            let component = free_face_component(grid, face);
+            if component != usize::MAX {
+                component_norms[component] = component_norms[component].hypot(force);
+            }
+        }
+    }
     for (idx, mode) in rbm_modes.iter().enumerate() {
+        let local_norm = component_norms[mode.component_id];
+        let fredholm_tol = 1.0e-6 * local_norm + 1.0e-22;
         let proj = dot3(&mode.ux, &mode.uy, &mode.uz, &bx, &by, &bz);
-        if proj.abs() > fredholm_tol {
+        if !local_norm.is_finite() || !proj.is_finite() || proj.abs() > fredholm_tol {
             return Err(EngineError::new(format!(
                 "quasistatic Fredholm compatibility violation on component {} (RBM mode {}): \
                  |q^T f| = {:.3e} > {:.3e} (||f|| = {:.3e}); add mechanical constraints or switch to elastodynamics",
-                mode.component_id, idx, proj.abs(), fredholm_tol, rhs_norm
+                mode.component_id, idx, proj.abs(), fredholm_tol, local_norm
             )));
         }
     }
@@ -758,11 +840,17 @@ pub fn solve_quasistatic_equilibrium_src(
 
     let target_rtol = rtol.clamp(1.0e-15, 1.0e-3);
     let max_pcg_iters = max_iters.max(grid.total_face_dofs() * 2).max(200);
-    let mut abs_res = norm3(&rx, &ry, &rz);
-    let mut rel_res = abs_res / rhs_norm;
+    let init_rel_res = norm3(&rx, &ry, &rz) / rhs_norm;
     let mut iters = 0usize;
 
-    if rel_res > target_rtol {
+    const MAX_PCG_RESTARTS: usize = 8;
+    let mut restarts = 0usize;
+    let mut true_rx = vec![0.0_f64; nfx];
+    let mut true_ry = vec![0.0_f64; nfy];
+    let mut true_rz = vec![0.0_f64; nfz];
+    let mut verified_true: Option<(f64, f64)> = None;
+
+    if init_rel_res > target_rtol {
         apply_precond(&rx, &ry, &rz, &mut zx, &mut zy, &mut zz);
         let mut px = zx.clone();
         let mut py = zy.clone();
@@ -788,101 +876,172 @@ pub fn solve_quasistatic_equilibrium_src(
             project_out_rbm(&rbm_modes, &mut kwx, &mut kwy, &mut kwz);
 
             let p_kp = dot3(&px, &py, &pz, &kwx, &kwy, &kwz);
-            if !p_kp.is_finite() || p_kp <= 1.0e-300 {
-                break;
-            }
-            let alpha = rz_dot / p_kp;
-            for i in 0..nfx {
-                wx[i] += alpha * px[i];
-                rx[i] -= alpha * kwx[i];
-            }
-            for i in 0..nfy {
-                wy[i] += alpha * py[i];
-                ry[i] -= alpha * kwy[i];
-            }
-            if !is_ps2d {
-                for i in 0..nfz {
-                    wz[i] += alpha * pz[i];
-                    rz[i] -= alpha * kwz[i];
+            let mut trigger_check = !p_kp.is_finite() || p_kp <= 1.0e-300;
+            if !trigger_check {
+                let alpha = rz_dot / p_kp;
+                for i in 0..nfx {
+                    wx[i] += alpha * px[i];
+                    rx[i] -= alpha * kwx[i];
                 }
-            }
-            // Re-project residual every iteration to suppress roundoff drift into ker(K).
-            project_out_rbm(&rbm_modes, &mut rx, &mut ry, &mut rz);
+                for i in 0..nfy {
+                    wy[i] += alpha * py[i];
+                    ry[i] -= alpha * kwy[i];
+                }
+                if !is_ps2d {
+                    for i in 0..nfz {
+                        wz[i] += alpha * pz[i];
+                        rz[i] -= alpha * kwz[i];
+                    }
+                }
+                // Re-project residual every iteration to suppress roundoff drift into ker(K).
+                project_out_rbm(&rbm_modes, &mut rx, &mut ry, &mut rz);
 
-            abs_res = norm3(&rx, &ry, &rz);
-            rel_res = abs_res / rhs_norm;
-            if rel_res <= target_rtol {
-                break;
+                let rel_res = norm3(&rx, &ry, &rz) / rhs_norm;
+                if rel_res <= target_rtol {
+                    trigger_check = true;
+                }
             }
-            apply_precond(&rx, &ry, &rz, &mut zx, &mut zy, &mut zz);
-            let rz_new = dot3(&rx, &ry, &rz, &zx, &zy, &zz);
-            if !rz_new.is_finite() || rz_new <= 0.0 {
-                break;
+
+            if !trigger_check {
+                apply_precond(&rx, &ry, &rz, &mut zx, &mut zy, &mut zz);
+                let rz_new = dot3(&rx, &ry, &rz, &zx, &zy, &zz);
+                if rz_new.is_finite() && rz_new > 0.0 {
+                    let beta = rz_new / rz_dot.max(1.0e-300);
+                    rz_dot = rz_new;
+                    for i in 0..nfx {
+                        px[i] = zx[i] + beta * px[i];
+                    }
+                    for i in 0..nfy {
+                        py[i] = zy[i] + beta * py[i];
+                    }
+                    if !is_ps2d {
+                        for i in 0..nfz {
+                            pz[i] = zz[i] + beta * pz[i];
+                        }
+                    }
+                    continue;
+                }
             }
-            let beta = rz_new / rz_dot.max(1.0e-300);
-            rz_dot = rz_new;
+
+            // Verify TRUE residual before exiting; if the recursively updated residual drifted
+            // below `target_rtol` while `||F_tot(u_lift + w)|| / ||b|| > target_rtol`, perform
+            // a residual-replacement PCG restart to polish the true residual below `target_rtol`.
+            project_out_rbm(&rbm_modes, &mut wx, &mut wy, &mut wz);
             for i in 0..nfx {
-                px[i] = zx[i] + beta * px[i];
+                ux[i] = u_lift_x[i] + wx[i];
             }
             for i in 0..nfy {
-                py[i] = zy[i] + beta * py[i];
+                uy[i] = u_lift_y[i] + wy[i];
             }
             if !is_ps2d {
                 for i in 0..nfz {
-                    pz[i] = zz[i] + beta * pz[i];
+                    uz[i] = u_lift_z[i] + wz[i];
                 }
+            } else {
+                uz.fill(0.0);
+            }
+            evaluate_total_forces_ex(
+                grid,
+                ux,
+                uy,
+                uz,
+                &zero_vx,
+                &zero_vy,
+                &zero_vz,
+                mag_src,
+                drives,
+                &no_pml,
+                &no_thermal,
+                t_s,
+                0.0,
+                0,
+                false,
+                false,
+                ghost_eps,
+                bdf2_hist,
+                pml_state,
+                scratch,
+                &mut true_rx,
+                &mut true_ry,
+                &mut true_rz,
+            )?;
+            let true_abs = norm3(&true_rx, &true_ry, &true_rz);
+            let true_rel = true_abs / rhs_norm;
+            if true_rel.is_finite() && true_rel <= target_rtol {
+                verified_true = Some((true_abs, true_rel));
+                break;
+            }
+            if restarts >= MAX_PCG_RESTARTS || it == max_pcg_iters {
+                verified_true = Some((true_abs, true_rel));
+                break;
+            }
+            restarts += 1;
+            rx.copy_from_slice(&true_rx);
+            ry.copy_from_slice(&true_ry);
+            rz.copy_from_slice(&true_rz);
+            project_out_rbm(&rbm_modes, &mut rx, &mut ry, &mut rz);
+            apply_precond(&rx, &ry, &rz, &mut zx, &mut zy, &mut zz);
+            px.copy_from_slice(&zx);
+            py.copy_from_slice(&zy);
+            pz.copy_from_slice(&zz);
+            rz_dot = dot3(&rx, &ry, &rz, &zx, &zy, &zz);
+            if !rz_dot.is_finite() || rz_dot <= 0.0 {
+                verified_true = Some((true_abs, true_rel));
+                break;
             }
         }
     }
 
     // 7. Reconstruct full displacement `u = u_lift + w` (projected onto ker(K)^perp) and verify TRUE residual!
-    project_out_rbm(&rbm_modes, &mut wx, &mut wy, &mut wz);
-    for i in 0..nfx {
-        ux[i] = u_lift_x[i] + wx[i];
-    }
-    for i in 0..nfy {
-        uy[i] = u_lift_y[i] + wy[i];
-    }
-    if !is_ps2d {
-        for i in 0..nfz {
-            uz[i] = u_lift_z[i] + wz[i];
-        }
+    let (true_abs, true_rel) = if let Some(verified) = verified_true {
+        verified
     } else {
-        uz.fill(0.0);
-    }
+        project_out_rbm(&rbm_modes, &mut wx, &mut wy, &mut wz);
+        for i in 0..nfx {
+            ux[i] = u_lift_x[i] + wx[i];
+        }
+        for i in 0..nfy {
+            uy[i] = u_lift_y[i] + wy[i];
+        }
+        if !is_ps2d {
+            for i in 0..nfz {
+                uz[i] = u_lift_z[i] + wz[i];
+            }
+        } else {
+            uz.fill(0.0);
+        }
 
-    let mut true_rx = vec![0.0_f64; nfx];
-    let mut true_ry = vec![0.0_f64; nfy];
-    let mut true_rz = vec![0.0_f64; nfz];
-    evaluate_total_forces_ex(
-        grid,
-        ux,
-        uy,
-        uz,
-        &zero_vx,
-        &zero_vy,
-        &zero_vz,
-        mag_src,
-        drives,
-        &no_pml,
-        &no_thermal,
-        t_s,
-        0.0,
-        0,
-        false,
-        false,
-        ghost_eps,
-        bdf2_hist,
-        pml_state,
-        scratch,
-        &mut true_rx,
-        &mut true_ry,
-        &mut true_rz,
-    )?;
-    let true_abs = norm3(&true_rx, &true_ry, &true_rz);
-    let true_rel = true_abs / rhs_norm;
+        evaluate_total_forces_ex(
+            grid,
+            ux,
+            uy,
+            uz,
+            &zero_vx,
+            &zero_vy,
+            &zero_vz,
+            mag_src,
+            drives,
+            &no_pml,
+            &no_thermal,
+            t_s,
+            0.0,
+            0,
+            false,
+            false,
+            ghost_eps,
+            bdf2_hist,
+            pml_state,
+            scratch,
+            &mut true_rx,
+            &mut true_ry,
+            &mut true_rz,
+        )?;
+        let true_abs = norm3(&true_rx, &true_ry, &true_rz);
+        let true_rel = true_abs / rhs_norm;
+        (true_abs, true_rel)
+    };
 
-    if !true_rel.is_finite() || true_rel > (target_rtol * 1.0e3).max(1.0e-7) {
+    if !true_rel.is_finite() || true_rel > target_rtol {
         return Err(EngineError::new(format!(
             "quasistatic PCG failed to converge: true_rel_res={true_rel:.3e} > target {target_rtol:.3e} \
              after {iters} iterations (rbm_dim={})",
@@ -898,4 +1057,172 @@ pub fn solve_quasistatic_equilibrium_src(
         rbm_nullspace_dim: rbm_modes.len(),
         pin_dofs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use fullmag_ir::{
+        AnisotropyReferenceIR, FdmElastodynamicsPlanIR, FdmMechanicalLayoutIR,
+        FdmMechanicalModeIR, FdmMechanicalSolverKindIR, GridDimensions, MagnetostrictionLawIR,
+        MechanicalBoundaryConditionIR, MechanicalDampingIR, ResolvedElasticMaterialPlanIR,
+        ResolvedFdmMechanicalBcPlanIR,
+    };
+
+    use super::super::staggered_grid::{
+        kelvin_mandel_spectral_norm, symmetric_eigenvalues_6x6, CellMagneticAnisotropy,
+    };
+    use super::super::FdmCpuElastodynamicsEngine;
+
+    fn mat6_to_upper21(m: &[[f64; 6]; 6]) -> [f64; 21] {
+        let mut out = [0.0_f64; 21];
+        let mut k = 0;
+        for i in 0..6 {
+            for j in i..6 {
+                out[k] = m[i][j];
+                k += 1;
+            }
+        }
+        out
+    }
+
+    fn isotropic_mat6(e_young: f64, nu: f64) -> [[f64; 6]; 6] {
+        let lam = e_young * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+        let mu = e_young / (2.0 * (1.0 + nu));
+        [
+            [lam + 2.0 * mu, lam, lam, 0.0, 0.0, 0.0],
+            [lam, lam + 2.0 * mu, lam, 0.0, 0.0, 0.0],
+            [lam, lam, lam + 2.0 * mu, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, mu, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, mu, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, mu],
+        ]
+    }
+
+    fn make_mat(
+        material_id: u16,
+        object_id: &str,
+        is_fm: bool,
+        rho: f64,
+        c_lab: &[[f64; 6]; 6],
+        law: Option<MagnetostrictionLawIR>,
+    ) -> ResolvedElasticMaterialPlanIR {
+        let eigs = symmetric_eigenvalues_6x6(*c_lab);
+        let min_eig = eigs.iter().copied().fold(f64::INFINITY, f64::min);
+        let km = kelvin_mandel_spectral_norm(c_lab);
+        let v_max = (km / rho).sqrt();
+        ResolvedElasticMaterialPlanIR {
+            material_id,
+            object_id: object_id.to_string(),
+            geometry_name: object_id.to_string(),
+            is_ferromagnet: is_fm,
+            density_kg_m3: rho,
+            stiffness_voigt_lab_upper_pa: mat6_to_upper21(c_lab),
+            crystal_rotation_so3: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            theta_c: 1.0,
+            interface_stabilizer_active: false,
+            stiffness_min_eigenvalue_pa: min_eig,
+            kelvin_mandel_stiffness_norm_pa: km,
+            v_max_m_s: v_max,
+            v_max_kelvin_mandel_upper_m_s: v_max,
+            nu_max_m2_s: 0.0,
+            alpha_z: 1.0,
+            alpha_kv_z: 2.0,
+            damping: MechanicalDampingIR::None,
+            nu_eff: 0.3,
+            magnetostriction_law: law,
+            include_lattice_rotation: false,
+            anisotropy_reference: AnisotropyReferenceIR::Clamped,
+            delta_kc1_ms_j_m3: 0.0,
+            thermal_bath_enabled: false,
+        }
+    }
+
+    #[test]
+    fn quasistatic_pcg_restarts_residual_to_meet_tight_true_rtol_on_bilayer() {
+        // Ni/Al bilayer with clamped base matching Gate G2, solved to strict 1e-14 true residual.
+        let nx = 2u32;
+        let ny = 2u32;
+        let nz_al = 8u32;
+        let nz_ni = 4u32;
+        let nz = nz_al + nz_ni;
+        let n = (nx * ny * nz) as usize;
+        let mut mask = vec![1u16; n];
+        for k in nz_al..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let idx = (i + nx * (j + ny * k)) as usize;
+                    mask[idx] = 2;
+                }
+            }
+        }
+        let c_al = isotropic_mat6(70.0e9, 0.34);
+        let c_ni = isotropic_mat6(200.0e9, 0.31);
+        let b_iso = -3.0 * 34.0e-6 * (200.0e9 / (2.0 * (1.0 + 0.31)));
+        let plan = FdmElastodynamicsPlanIR {
+            mode: FdmMechanicalModeIR::Quasistatic,
+            layout: FdmMechanicalLayoutIR::Virieux3d,
+            requested_linear_solver: FdmMechanicalSolverKindIR::Auto,
+            resolved_linear_solver: FdmMechanicalSolverKindIR::Auto,
+            mech_grid: GridDimensions { cells: [nx, ny, nz] },
+            mech_origin_m: [0.0, 0.0, 0.0],
+            mech_cell_m: [20.0e-9, 20.0e-9, 5.0e-9],
+            mag_subgrid_offset: [0, 0, 0],
+            material_id_mask: mask,
+            has_air_voids: false,
+            stationary_magnetic_materials: Vec::new(),
+            materials_voigt_lab: vec![
+                make_mat(1, "al", false, 2700.0, &c_al, None),
+                make_mat(
+                    2,
+                    "ni",
+                    true,
+                    8900.0,
+                    &c_ni,
+                    Some(MagnetostrictionLawIR::Cubic {
+                        name: "ni_mel".to_string(),
+                        b1: b_iso,
+                        b2: b_iso,
+                    }),
+                ),
+            ],
+            interface_cell_thetas: Vec::new(),
+            boundary_conditions: vec![ResolvedFdmMechanicalBcPlanIR {
+                object_id: Some("al".to_string()),
+                surface: "z-".to_string(),
+                bc: MechanicalBoundaryConditionIR::Clamped {
+                    surface: "z-".to_string(),
+                },
+            }],
+            acoustic_drives: Vec::new(),
+            loads: Vec::new(),
+            include_lattice_rotation: false,
+            thermal_temperature_k: 0.0,
+            thermal_rng_seed: 1,
+            hht_alpha: -0.05,
+            cfl_safety: 0.85,
+            dt_explicit_cfl_s: 0.0,
+            dt_imex_z_cfl_s: 0.0,
+            v_imex_m_s: 1.0,
+            subcycle_ratio_k: 1,
+            free_component_count: 0,
+            expected_rbm_nullspace_dim: 0,
+            max_picard_iterations: Some(500),
+            picard_tolerance: Some(1.0e-14),
+            mechanical_dt: None,
+            absorbing_layers: Vec::new(),
+        };
+        let mut engine = FdmCpuElastodynamicsEngine::new(&plan, [true, true, false])
+            .expect("bilayer engine should construct");
+        let mut state = engine.initial_state();
+        let m = vec![[1.0_f64, 0.0, 0.0]; n];
+        let ani = vec![CellMagneticAnisotropy::default(); n];
+        let report = engine
+            .solve_quasistatic(&mut state, Some(&m), Some(&ani), 0.0)
+            .expect("quasistatic PCG must converge to 1e-14 true residual via residual-replacement restart");
+        assert!(
+            report.rel_residual <= 1.0e-14,
+            "expected true_rel <= 1e-14, got {:.3e}",
+            report.rel_residual
+        );
+    }
 }

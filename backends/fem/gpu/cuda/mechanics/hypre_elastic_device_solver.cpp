@@ -5,7 +5,7 @@
  *   - Path I (Elastodynamics): 100% GPU-native HYPRE_MEMORY_DEVICE setup + solve
  *     with NumFunctions=3, PMIS (coarsen=8), Extended+i (interp=6), PMaxElmts=4
  *   - Path II (Large-scale Quasistatics GM-2): SetNodal(1) + SetInterpVecVariant(2)
- *     + SetInterpVectors for 6*N_free_comp (or d_null) RBM vectors under
+ *     + SetInterpVectors for up to six component-packed coarse columns under
  *     std::scoped_lock + RAII HYPRE_SetMemoryLocation guard, followed by complete
  *     hypre_ParAMGData migration to HYPRE_MEMORY_DEVICE before hot loop!
  *   - Mandatory on BOTH paths:
@@ -409,9 +409,7 @@ void HypreElasticDeviceSolver::release() noexcept
         }
     };
     free_ptr(d_ess_mask_);
-    free_ptr(d_rbm_basis_);
-    free_ptr(d_m_rbm_basis_);
-    free_ptr(d_rbm_coeffs_);
+    rigid_bodies_.release();
     free_ptr(d_b_masked_);
     free_ptr(d_r_);
     free_ptr(d_r_proj_);
@@ -546,10 +544,18 @@ bool HypreElasticDeviceSolver::setup_amg_path1_gpu_native(
     return true;
 }
 
+// Compatibility for callers supplying one global interpolation column per motion.
+static bool pack_legacy_interpolation(const mfem::SparseMatrix &matrix, const std::vector<double> &cols,
+    int modes, std::vector<double> &packed, std::string &error) {
+    HostRigidBodyBasis coarse;
+    return coarse.from_dense(matrix.Height(), matrix.HostReadI(), matrix.HostReadJ(), cols, cols, modes, error) &&
+           coarse.coarse_columns(matrix.Height(), {}, packed, error);
+}
+
 bool HypreElasticDeviceSolver::setup_amg_path2_host_gm2_and_migrate(
     const mfem::SparseMatrix &coarse_mat,
-    const std::vector<double> &coarse_rbm_basis_col_major,
-    int num_rbm,
+    const std::vector<double> &packed_coarse_basis,
+    int num_amg_interp_vecs,
     cudaStream_t stream,
     std::string &error)
 {
@@ -566,7 +572,7 @@ bool HypreElasticDeviceSolver::setup_amg_path2_host_gm2_and_migrate(
 
     // Tiny diagonal stabilization ONLY on the AMG preconditioner matrix when num_rbm > 0
     // so coarse l1-Jacobi sweeps never encounter zero pivots while outer PCG applies the exact unshifted K!
-    const double shift_rel = (num_rbm > 0) ? 1.0e-7 : 0.0;
+    const double shift_rel = (num_amg_interp_vecs > 0) ? 1.0e-7 : 0.0;
     std::vector<HYPRE_Int> h_ncols;
     std::vector<HYPRE_BigInt> h_rows;
     std::vector<HYPRE_BigInt> h_cols;
@@ -603,131 +609,40 @@ bool HypreElasticDeviceSolver::setup_amg_path2_host_gm2_and_migrate(
             return false;
         }
 
-        // Build GM-2 near-nullspace interpolation vectors on HOST.
-        // Note: on multi-component meshes (e.g. 2 disconnected free bodies -> 12 RBMs),
-        // component-localized RBM vectors are identically zero on other components, which makes
-        // HYPRE GM-2's local C-point Gram system singular! Because disconnected components have
-        // zero off-block coupling in A and P, packing each component's up-to-6 RBMs into d_amg <= 6
-        // globally-supported columns gives full-rank local Gram matrices everywhere while P still
-        // preserves ALL 6*N_free_comp component RBMs independently! (Outer GPU PCG keeps all num_rbm
-        // component-localized M_s-orthonormal RBMs for exact Fredholm & M-orthogonal projection.)
+        // A coarse column may carry one independent mode on each disconnected component.
+        // GM-2 acts on each component separately. The fine projector retains all local modes.
         rbm_ij_vecs_.clear();
         rbm_par_vecs_.clear();
-        int num_amg_interp_vecs = 0;
-        if (num_rbm > 0) {
-            if (static_cast<int>(coarse_rbm_basis_col_major.size()) != nc * num_rbm) {
-                error = "HypreElasticDeviceSolver Path II coarse RBM basis size mismatch";
+
+        if (num_amg_interp_vecs > 0) {
+            if (num_amg_interp_vecs > 6 || packed_coarse_basis.size() != size_t(nc)*num_amg_interp_vecs) {
+                error = "Invalid packed mechanical coarse interpolation columns";
                 destroy_hypre_objects();
                 return false;
             }
-            // Detect connected components of coarse_mat via BFS over CSR graph
-            const int *cI = coarse_mat.HostReadI();
-            const int *cJ = coarse_mat.HostReadJ();
-            std::vector<int> dof_comp(static_cast<size_t>(nc), -1);
-            int n_comps = 0;
-            std::vector<int> bfs_q;
-            bfs_q.reserve(static_cast<size_t>(nc));
-            for (int r = 0; r < nc; ++r) {
-                if (dof_comp[static_cast<size_t>(r)] >= 0) continue;
-                dof_comp[static_cast<size_t>(r)] = n_comps;
-                bfs_q.clear();
-                bfs_q.push_back(r);
-                for (size_t qi = 0; qi < bfs_q.size(); ++qi) {
-                    const int u = bfs_q[qi];
-                    for (int p = cI[u]; p < cI[u + 1]; ++p) {
-                        const int v = cJ[p];
-                        if (v >= 0 && v < nc && dof_comp[static_cast<size_t>(v)] < 0) {
-                            dof_comp[static_cast<size_t>(v)] = n_comps;
-                            bfs_q.push_back(v);
-                        }
-                    }
-                }
-                ++n_comps;
+            std::vector<HYPRE_BigInt> idx(static_cast<size_t>(nc));
+            for (int i = 0; i < nc; ++i) {
+                idx[static_cast<size_t>(i)] = static_cast<HYPRE_BigInt>(i);
             }
-
-            // Assign each input RBM column to its dominant connected component & per-component slot
-            std::vector<std::vector<int>> comp_rbm_cols(static_cast<size_t>(n_comps));
-            int max_comp_rbms = 0;
-            for (int k = 0; k < num_rbm; ++k) {
-                const double *col_ptr =
-                    coarse_rbm_basis_col_major.data() + static_cast<size_t>(k) * static_cast<size_t>(nc);
-                std::vector<double> comp_nrm2(static_cast<size_t>(n_comps), 0.0);
-                for (int i = 0; i < nc; ++i) {
-                    comp_nrm2[static_cast<size_t>(dof_comp[static_cast<size_t>(i)])] += col_ptr[i] * col_ptr[i];
-                }
-                int best_c = 0;
-                for (int c = 1; c < n_comps; ++c) {
-                    if (comp_nrm2[static_cast<size_t>(c)] > comp_nrm2[static_cast<size_t>(best_c)]) {
-                        best_c = c;
-                    }
-                }
-                if (comp_nrm2[static_cast<size_t>(best_c)] > 0.0) {
-                    comp_rbm_cols[static_cast<size_t>(best_c)].push_back(k);
-                    max_comp_rbms = std::max(max_comp_rbms,
-                                             static_cast<int>(comp_rbm_cols[static_cast<size_t>(best_c)].size()));
-                }
-            }
-            num_amg_interp_vecs = std::min(max_comp_rbms, 6);
-            if (num_amg_interp_vecs > 0) {
-                std::vector<std::vector<double>> packed(
-                    static_cast<size_t>(num_amg_interp_vecs), std::vector<double>(static_cast<size_t>(nc), 0.0));
-                for (int c = 0; c < n_comps; ++c) {
-                    const auto &cols_c = comp_rbm_cols[static_cast<size_t>(c)];
-                    for (int slot = 0; slot < num_amg_interp_vecs; ++slot) {
-                        if (slot < static_cast<int>(cols_c.size())) {
-                            const int k = cols_c[static_cast<size_t>(slot)];
-                            const double *src = coarse_rbm_basis_col_major.data() +
-                                                static_cast<size_t>(k) * static_cast<size_t>(nc);
-                            double max_abs = 0.0;
-                            for (int i = 0; i < nc; ++i) {
-                                if (dof_comp[static_cast<size_t>(i)] == c) {
-                                    max_abs = std::max(max_abs, std::abs(src[i]));
-                                }
-                            }
-                            const double inv_s = (max_abs > 1.0e-30) ? (1.0 / max_abs) : 1.0;
-                            for (int i = 0; i < nc; ++i) {
-                                if (dof_comp[static_cast<size_t>(i)] == c) {
-                                    packed[static_cast<size_t>(slot)][static_cast<size_t>(i)] = src[i] * inv_s;
-                                }
-                            }
-                        } else {
-                            // Ensure non-zero linearly independent vector on clamped/lower-nullity components
-                            for (int i = 0; i < nc; ++i) {
-                                if (dof_comp[static_cast<size_t>(i)] == c) {
-                                    const int comp_dir = i % 3;
-                                    const double node_f = static_cast<double>((i / 3) + 1) / static_cast<double>(nc / 3 + 1);
-                                    packed[static_cast<size_t>(slot)][static_cast<size_t>(i)] =
-                                        (comp_dir == (slot % 3)) ? (slot < 3 ? 1.0 : node_f) : 0.0;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                std::vector<HYPRE_BigInt> idx(static_cast<size_t>(nc));
-                for (int i = 0; i < nc; ++i) {
-                    idx[static_cast<size_t>(i)] = static_cast<HYPRE_BigInt>(i);
-                }
-                rbm_ij_vecs_.resize(static_cast<size_t>(num_amg_interp_vecs), nullptr);
-                rbm_par_vecs_.resize(static_cast<size_t>(num_amg_interp_vecs), nullptr);
-                for (int k = 0; k < num_amg_interp_vecs; ++k) {
-                    if (!check_hypre(HYPRE_IJVectorCreate(comm, ilower, iupper, &rbm_ij_vecs_[static_cast<size_t>(k)]),
-                                     "Path2 RBM create", error) ||
-                        !check_hypre(HYPRE_IJVectorSetObjectType(rbm_ij_vecs_[static_cast<size_t>(k)], HYPRE_PARCSR),
-                                     "Path2 RBM type", error) ||
-                        !check_hypre(HYPRE_IJVectorInitialize_v2(rbm_ij_vecs_[static_cast<size_t>(k)], HYPRE_MEMORY_HOST),
-                                     "Path2 RBM init", error) ||
-                        !check_hypre(HYPRE_IJVectorSetValues(rbm_ij_vecs_[static_cast<size_t>(k)], nc, idx.data(),
-                                                             packed[static_cast<size_t>(k)].data()),
-                                     "Path2 RBM setValues", error) ||
-                        !check_hypre(HYPRE_IJVectorAssemble(rbm_ij_vecs_[static_cast<size_t>(k)]),
-                                     "Path2 RBM assemble", error) ||
-                        !check_hypre(HYPRE_IJVectorGetObject(rbm_ij_vecs_[static_cast<size_t>(k)],
-                                                             reinterpret_cast<void **>(&rbm_par_vecs_[static_cast<size_t>(k)])),
-                                     "Path2 RBM getObj", error)) {
-                        destroy_hypre_objects();
-                        return false;
-                    }
+            rbm_ij_vecs_.resize(static_cast<size_t>(num_amg_interp_vecs), nullptr);
+            rbm_par_vecs_.resize(static_cast<size_t>(num_amg_interp_vecs), nullptr);
+            for (int k = 0; k < num_amg_interp_vecs; ++k) {
+                if (!check_hypre(HYPRE_IJVectorCreate(comm, ilower, iupper, &rbm_ij_vecs_[static_cast<size_t>(k)]),
+                                 "Path2 RBM create", error) ||
+                    !check_hypre(HYPRE_IJVectorSetObjectType(rbm_ij_vecs_[static_cast<size_t>(k)], HYPRE_PARCSR),
+                                 "Path2 RBM type", error) ||
+                    !check_hypre(HYPRE_IJVectorInitialize_v2(rbm_ij_vecs_[static_cast<size_t>(k)], HYPRE_MEMORY_HOST),
+                                 "Path2 RBM init", error) ||
+                    !check_hypre(HYPRE_IJVectorSetValues(rbm_ij_vecs_[static_cast<size_t>(k)], nc, idx.data(),
+                                                         packed_coarse_basis.data() + size_t(k)*nc),
+                                 "Path2 RBM setValues", error) ||
+                    !check_hypre(HYPRE_IJVectorAssemble(rbm_ij_vecs_[static_cast<size_t>(k)]),
+                                 "Path2 RBM assemble", error) ||
+                    !check_hypre(HYPRE_IJVectorGetObject(rbm_ij_vecs_[static_cast<size_t>(k)],
+                                                         reinterpret_cast<void **>(&rbm_par_vecs_[static_cast<size_t>(k)])),
+                                 "Path2 RBM getObj", error)) {
+                    destroy_hypre_objects();
+                    return false;
                 }
             }
         }
@@ -792,13 +707,38 @@ bool HypreElasticDeviceSolver::initialize(
     double cM_ref,
     double cD_ref,
     double cK_ref,
-    const CeedElasticOperator *optional_ceed_op,
+    CeedElasticOperator *optional_ceed_op,
+    cudaStream_t stream,
+    std::string &error)
+{
+    HostRigidBodyBasis basis;
+    if (!basis.from_dense(fine_csr.n_dofs, fine_csr.offsets.data(), fine_csr.columns.data(),
+            rbm_basis_col_major, m_rbm_basis_col_major, num_rbm, error)) return false;
+    std::vector<double> packed;
+    if (!pack_legacy_interpolation(coarse_amg_matrix, coarse_rbm_basis_col_major, num_rbm, packed, error)) return false;
+    return initialize(fine_csr, coarse_amg_matrix, fine_essential_mask, basis, packed,
+        config, cM_ref, cD_ref, cK_ref, optional_ceed_op, stream, error);
+}
+
+bool HypreElasticDeviceSolver::initialize(
+    const HostUnionCsrData &fine_csr,
+    const mfem::SparseMatrix &coarse_amg_matrix,
+    const std::vector<uint8_t> &fine_essential_mask,
+    const HostRigidBodyBasis &basis,
+    const std::vector<double> &packed_coarse_basis,
+    const HypreElasticConfig &config,
+    double cM_ref,
+    double cD_ref,
+    double cK_ref,
+    CeedElasticOperator *optional_ceed_op,
     cudaStream_t stream,
     std::string &error)
 {
     release();
     config_ = config;
     ceed_op_ = optional_ceed_op;
+    has_assembled_damping_ = std::any_of(fine_csr.D_val.begin(), fine_csr.D_val.end(),
+        [](double value) { return value != 0.0; });
     n_fine_ = fine_csr.n_dofs;
     n_coarse_ = coarse_amg_matrix.Height();
     if (n_fine_ <= 0 || n_coarse_ <= 0) {
@@ -846,21 +786,10 @@ bool HypreElasticDeviceSolver::initialize(
     }
     // RBM projection applies strictly in quasistatics (cM == 0); in elastodynamics (cM > 0),
     // K_tilde = cM*M + cD*D + cK*K is already strictly SPD and dynamic rigid-body motion must be preserved!
-    num_rbm_ = (cM_ref > 0.0) ? 0 : num_rbm;
-    if (num_rbm_ > 0) {
-        const size_t expected = static_cast<size_t>(n_fine_) * static_cast<size_t>(num_rbm_);
-        if (rbm_basis_col_major.size() != expected || m_rbm_basis_col_major.size() != expected) {
-            error = "HypreElasticDeviceSolver::initialize fine RBM basis size mismatch";
-            release();
-            return false;
-        }
-        if (!upload_vec(rbm_basis_col_major, &d_rbm_basis_, "fine RBM basis") ||
-            !upload_vec(m_rbm_basis_col_major, &d_m_rbm_basis_, "fine M*RBM basis") ||
-            !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_rbm_coeffs_),
-                                   static_cast<size_t>(num_rbm_) * sizeof(double)), "RBM coeffs", error)) {
-            release();
-            return false;
-        }
+    num_rbm_ = (cM_ref > 0.0) ? 0 : basis.num_modes;
+    if (num_rbm_ && !rigid_bodies_.initialize(fine_csr, basis, error)) {
+        release();
+        return false;
     }
 
     // 3. Pre-allocate ALL PCG & p-MG work buffers BEFORE hot loop!
@@ -936,7 +865,7 @@ bool HypreElasticDeviceSolver::initialize(
         amg_ok = setup_amg_path1_gpu_native(coarse_amg_matrix, stream, error);
     } else {
         amg_ok = setup_amg_path2_host_gm2_and_migrate(
-            coarse_amg_matrix, coarse_rbm_basis_col_major, num_rbm_, stream, error);
+            coarse_amg_matrix, packed_coarse_basis, int(packed_coarse_basis.size()/size_t(n_coarse_)), stream, error);
     }
     if (!amg_ok) {
         release();
@@ -961,9 +890,16 @@ bool HypreElasticDeviceSolver::update_fine_coefficients(
     double cK,
     bool use_krot,
     cudaStream_t stream,
-    std::string &error)
+    std::string &error, TransferAudit *audit)
 {
     const bool krot_avail = use_krot && fine_.d_Krot_val != nullptr;
+    fine_damping_factor_ = has_assembled_damping_ ? cD : 0.0;
+    fine_rotation_factor_ = krot_avail ? cK : 0.0;
+    if (ceed_op_ && !ceed_op_->update_coefficients(cM, cD, cK, stream, error, true)) return false;
+    // AMG interpolation retains the geometric near-nullspace; the physical
+    // projections and Fredholm check use only the kernel at the current m.
+    if (!rigid_bodies_.refresh_rotational_kernel(fine_.d_offsets, fine_.d_columns,
+            krot_avail ? fine_.d_Krot_val : nullptr, d_ess_mask_, nullptr, stream, audit, error)) return false;
     launch_assemble_effective_csr_kernel(
         fine_.nnz, fine_.d_M_val, fine_.d_D_val, fine_.d_K_val, fine_.d_Krot_val,
         cM, cD, cK, krot_avail, fine_.d_Ktilde_val, stream);
@@ -982,8 +918,10 @@ bool HypreElasticDeviceSolver::rebuild_amg_hierarchy(
     if (config_.path == HypreElasticPathKind::Path1ElastodynamicsGpuNative) {
         return setup_amg_path1_gpu_native(coarse_amg_matrix, stream, error);
     }
-    return setup_amg_path2_host_gm2_and_migrate(
-        coarse_amg_matrix, coarse_rbm_basis_col_major, num_rbm, stream, error);
+    std::vector<double> packed;
+    if (!pack_legacy_interpolation(coarse_amg_matrix, coarse_rbm_basis_col_major, num_rbm, packed, error)) return false;
+    return setup_amg_path2_host_gm2_and_migrate(coarse_amg_matrix, packed,
+        int(packed.size()/size_t(coarse_amg_matrix.Height())), stream, error);
 }
 
 bool HypreElasticDeviceSolver::apply_fine_operator(
@@ -993,7 +931,11 @@ bool HypreElasticDeviceSolver::apply_fine_operator(
     std::string &error) const
 {
     if (ceed_op_ != nullptr && ceed_op_->is_initialized()) {
-        return ceed_op_->apply(d_in, d_out, stream, error);
+        if (!ceed_op_->apply(d_in, d_out, stream, error)) return false;
+        launch_add_constrained_damping_and_rotation(fine_.n_dofs, fine_.d_offsets, fine_.d_columns,
+            fine_.d_D_val, fine_.d_Krot_val, fine_damping_factor_, fine_rotation_factor_, d_ess_mask_,
+            d_in, d_out, stream);
+        return check_cuda(cudaPeekAtLastError(), "PA fine operator with assembled damping and rotation", error);
     }
     return check_cusparse(cusparseSetStream(cusparse_handle_, stream), "SpMV stream", error) &&
            check_cusparse(cusparseDnVecSetValues(cusparse_vec_x_, const_cast<double *>(d_in)), "SpMV x", error) &&
@@ -1005,21 +947,9 @@ bool HypreElasticDeviceSolver::apply_fine_operator(
 }
 
 bool HypreElasticDeviceSolver::project_out_rbms(
-    double *d_x,
-    cudaStream_t stream,
-    std::string &error) const
+    double *d_x, cudaStream_t stream, std::string &error) const
 {
-    if (num_rbm_ <= 0) {
-        return true;
-    }
-    if (!check_cublas(cublasSetStream(cublas_handle_, stream), "RBM cublas stream", error) ||
-        !check_cublas(cublasDgemv(
-            cublas_handle_, CUBLAS_OP_T, n_fine_, num_rbm_,
-            d_one_, d_m_rbm_basis_, n_fine_, d_x, 1, d_zero_, d_rbm_coeffs_, 1), "RBM dot", error)) {
-        return false;
-    }
-    launch_rbm_project_kernel(n_fine_, num_rbm_, d_rbm_basis_, d_rbm_coeffs_, d_x, stream);
-    return check_cuda(cudaPeekAtLastError(), "RBM project kernel", error);
+    return rigid_bodies_.project(d_x, false, stream, error);
 }
 
 bool HypreElasticDeviceSolver::project_out_rbms_transpose(
@@ -1038,14 +968,7 @@ bool HypreElasticDeviceSolver::project_out_rbms_transpose(
     if (num_rbm_ <= 0) {
         return true;
     }
-    // P_M^T r = r - (M * R) * (R^T * r)
-    if (!check_cublas(cublasSetStream(cublas_handle_, stream), "RBM^T cublas stream", error) ||
-        !check_cublas(cublasDgemv(
-            cublas_handle_, CUBLAS_OP_T, n_fine_, num_rbm_,
-            d_one_, d_rbm_basis_, n_fine_, d_out, 1, d_zero_, d_rbm_coeffs_, 1), "RBM^T dot", error)) {
-        return false;
-    }
-    launch_rbm_project_kernel(n_fine_, num_rbm_, d_m_rbm_basis_, d_rbm_coeffs_, d_out, stream);
+    if (!rigid_bodies_.project(d_out, true, stream, error)) return false;
     launch_mask_pinned_rhs_kernel(n_fine_, d_ess_mask_, d_out, d_out, stream);
     return check_cuda(cudaPeekAtLastError(), "RBM^T project kernel", error);
 }
@@ -1169,6 +1092,7 @@ bool HypreElasticDeviceSolver::solve(
 
     // 1. Mask essential DOFs on RHS and initial guess; project out RBMs on x0
     launch_mask_pinned_rhs_kernel(n, d_ess_mask_, d_b, d_b_masked_, stream);
+    if (!rigid_bodies_.check_load(d_b_masked_, stream, transfer_audit, error)) return false;
     if (!has_initial_guess) {
         if (!check_cuda(cudaMemsetAsync(d_x, 0, vec_bytes, stream), "zero x0", error)) {
             return false;

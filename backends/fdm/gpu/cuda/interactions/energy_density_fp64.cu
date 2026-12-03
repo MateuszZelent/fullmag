@@ -1,3 +1,4 @@
+#include "prescribed_mel.cuh"
 /* energy_density_fp64.cu - per-cell energy-density materialization. */
 
 #include "context.hpp"
@@ -119,7 +120,7 @@ __global__ void energy_density_kernel(
     int periodic_y,
     int periodic_z,
     int include_magnetoelastic,
-    double mel_b1,
+    DevicePrescribedMagneticEnergy prescribed, double mel_b1,
     double mel_b2,
     double mel_e11,
     double mel_e22,
@@ -221,7 +222,8 @@ __global__ void energy_density_kernel(
     // Magnetoelastic density (prescribed strain, tensor shear e_jk) has no
     // separate observable; it belongs to the total like the scalar E_total.
     if (wants_total && include_magnetoelastic) {
-        density += mel_b1 * (mmx * mmx * mel_e11 + mmy * mmy * mel_e22 + mmz * mmz * mel_e33) +
+        density += prescribed.coefficients ? prescribed_mel_density(prescribed, index, mmx, mmy, mmz) :
+            mel_b1 * (mmx * mmx * mel_e11 + mmy * mmy * mel_e22 + mmz * mmz * mel_e33) +
             2.0 * mel_b2 * (mmx * mmy * mel_e12 + mmx * mmz * mel_e13 + mmy * mmz * mel_e23);
     }
 
@@ -421,7 +423,7 @@ bool launch_energy_density_observable(
             ctx.D_interfacial, ctx.D_rotated_interfacial, ctx.D_bulk,
             0.5 / ctx.dx, 0.5 / ctx.dy, 0.5 / ctx.dz,
             ctx.periodic_x ? 1 : 0, ctx.periodic_y ? 1 : 0, ctx.periodic_z ? 1 : 0,
-            ctx.has_magnetoelastic ? 1 : 0, ctx.mel_b1, ctx.mel_b2,
+            ctx.has_magnetoelastic ? 1 : 0, ctx.prescribed_mel, ctx.mel_b1, ctx.mel_b2,
             ctx.mel_strain[0], ctx.mel_strain[1], ctx.mel_strain[2],
             0.5 * ctx.mel_strain[3], 0.5 * ctx.mel_strain[4], 0.5 * ctx.mel_strain[5]);
     } else {
@@ -493,7 +495,7 @@ bool launch_energy_density_observable(
             ctx.D_interfacial, ctx.D_rotated_interfacial, ctx.D_bulk,
             0.5 / ctx.dx, 0.5 / ctx.dy, 0.5 / ctx.dz,
             ctx.periodic_x ? 1 : 0, ctx.periodic_y ? 1 : 0, ctx.periodic_z ? 1 : 0,
-            ctx.has_magnetoelastic ? 1 : 0, ctx.mel_b1, ctx.mel_b2,
+            ctx.has_magnetoelastic ? 1 : 0, ctx.prescribed_mel, ctx.mel_b1, ctx.mel_b2,
             ctx.mel_strain[0], ctx.mel_strain[1], ctx.mel_strain[2],
             0.5 * ctx.mel_strain[3], 0.5 * ctx.mel_strain[4], 0.5 * ctx.mel_strain[5]);
     }

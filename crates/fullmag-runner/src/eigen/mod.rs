@@ -1,5 +1,6 @@
 pub mod artifacts;
 pub mod assembly_scalar;
+pub(crate) mod coupled_modes;
 pub mod diagnostics;
 pub(crate) mod diagnostic_artifact;
 pub(crate) mod k_process_pool;

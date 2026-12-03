@@ -1435,6 +1435,20 @@ struct Dg0EnergyProjection {
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn pack_fem_pml_faces(
+    faces: &[String], width_m: f64, reflection: f64, f0_hz: f64,
+    mut encode: impl FnMut(&str) -> Result<u32, RunError>,
+) -> Result<Vec<ffi::fullmag_fem_mech_bc_desc_v1>, RunError> {
+    faces.iter().map(|face| {
+        Ok(ffi::fullmag_fem_mech_bc_desc_v1 {
+            facet_marker: encode(face)?, bc_kind: 5, value_xyz: [0.0; 3],
+            pml_width_m: width_m, pml_target_reflection: reflection, pml_f0_hz: f0_hz,
+            waveform_drive_index: 0, reserved_pad: 0,
+        })
+    }).collect()
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 fn resolved_drive_target_markers(
     plan: &fullmag_ir::FemPlanIR,
     target: &fullmag_ir::FieldTargetIR,
@@ -3740,6 +3754,7 @@ pub(crate) struct NativeCoupledMagnonPolaronRequest<'a> {
     pub use_gpu: bool,
     pub use_sylvester_inertia: bool,
     pub periodic_axis_mask: u32,
+    pub susceptibility: bool,
     pub h_rf_re_a_m: [f64; 3],
     pub h_rf_im_a_m: [f64; 3],
 }
@@ -3750,12 +3765,19 @@ pub(crate) struct NativeCoupledMagnonPolaronResponse {
     pub omega_im_rad_s: Vec<f64>,
     pub hybridization_chi_ph: Vec<f64>,
     pub max_block_residual: Vec<f64>,
+    pub susceptibility: Vec<[f64; 22]>,
     pub absorbed_power_w: Vec<f64>,
     pub disp_amplitude_m: Vec<f64>,
     pub mean_delta_u_re_im: Vec<f64>,
     pub modes_q_u_re_im: Vec<f64>,
+    pub strain_complex: Option<Vec<f64>>,
+    pub stress_complex: Option<Vec<f64>>,
+    pub branch_ids: Vec<u32>,
+    pub tracking_omega_ref_rad_s: f64,
     pub stride_doubles: usize,
     pub mode_count_found: u32,
+    pub measured_cudss_pivots: Option<u32>,
+    pub cudss_pivot_status: &'static str,
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -5019,11 +5041,15 @@ impl NativeFemBackend {
                 if sel.all_exterior {
                     mask |= 1u32 << 6;
                 }
-                let owner_marker = owner_opt
-                    .or(default_owner)
-                    .and_then(|owner| object_to_marker.get(owner).copied())
-                    .unwrap_or(0);
-                Ok((mask & 0x7f) | ((owner_marker & 0xffff) << 16))
+                let owner_marker = match owner_opt.or(default_owner) {
+                    Some(owner) => object_to_marker.get(owner).copied()
+                        .filter(|&marker| marker > 0 && marker <= u16::MAX as u32)
+                        .ok_or_else(|| RunError {
+                            message: format!("FEM surface owner '{owner}' has no encodable material marker"),
+                        })?,
+                    None => 0,
+                };
+                Ok(mask | (owner_marker << 16))
             };
 
         let mut bc_descs: Vec<ffi::fullmag_fem_mech_bc_desc_v1> = Vec::new();
@@ -5096,20 +5122,10 @@ impl NativeFemBackend {
                     target_reflection,
                     f0_hz,
                 } => {
-                    let mut combined_mask: u32 = 0;
-                    for face in faces {
-                        combined_mask |= encode_surface_marker(face, None)? & 0x7f;
-                    }
-                    bc_descs.push(ffi::fullmag_fem_mech_bc_desc_v1 {
-                        facet_marker: combined_mask,
-                        bc_kind: 5,
-                        value_xyz: [0.0; 3],
-                        pml_width_m: *width_m,
-                        pml_target_reflection: *target_reflection,
-                        pml_f0_hz: *f0_hz,
-                        waveform_drive_index: 0,
-                        reserved_pad: 0,
-                    });
+                    bc_descs.extend(pack_fem_pml_faces(
+                        faces, *width_m, *target_reflection, *f0_hz,
+                        |face| encode_surface_marker(face, None),
+                    )?);
                 }
                 fullmag_ir::MechanicalBoundaryConditionIR::Periodic { pair_id } => {
                     return Err(RunError {
@@ -5598,6 +5614,14 @@ impl NativeFemBackend {
         &self,
         req: &NativeCoupledMagnonPolaronRequest<'_>,
     ) -> Result<NativeCoupledMagnonPolaronResponse, RunError> {
+        self.solve_coupled_magnon_polaron_with_element_fields(req, false, false)
+    }
+
+    pub(crate) fn solve_coupled_magnon_polaron_with_element_fields(
+        &self,
+        req: &NativeCoupledMagnonPolaronRequest<'_>,
+        write_strain: bool, write_stress: bool,
+    ) -> Result<NativeCoupledMagnonPolaronResponse, RunError> {
         let distinct_nonzero_markers: Vec<u32> = req
             .mesh
             .element_markers
@@ -5607,41 +5631,9 @@ impl NativeFemBackend {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let resolve_object_marker = |object_id: &str, geometry_name: &str, fallback: u32| -> u32 {
-            for part in req.mesh_parts {
-                let matches = part.object_id.as_deref() == Some(object_id)
-                    || part.id == object_id
-                    || part.geometry_id.as_deref() == Some(geometry_name);
-                if !matches {
-                    continue;
-                }
-                match &part.element_selector {
-                    fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
-                        if let Some(&m) = markers.iter().find(|&&m| m != 0) {
-                            return m;
-                        }
-                    }
-                    fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
-                        let s = *start as usize;
-                        let e = s
-                            .saturating_add(*count as usize)
-                            .min(req.mesh.element_markers.len());
-                        if let Some(&m) = req.mesh.element_markers[s..e].iter().find(|&&m| m != 0) {
-                            return m;
-                        }
-                    }
-                    fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. }
-                    | fullmag_ir::FemMeshPartSelector::NodeRange { .. } => {}
-                }
-            }
-            if distinct_nonzero_markers.len() == 1 {
-                return distinct_nonzero_markers[0];
-            }
-            if fallback != 0 {
-                fallback
-            } else {
-                distinct_nonzero_markers.first().copied().unwrap_or(1)
-            }
+        let resolve_object_marker = |object_id: &str, geometry_name: &str, fallback: u32| {
+            crate::fem::magnon_polaron::spectral_object_marker(req.mesh_parts, &req.mesh.element_markers,
+                &distinct_nonzero_markers, object_id, geometry_name, fallback)
         };
 
         let mech = req.mech;
@@ -5781,11 +5773,15 @@ impl NativeFemBackend {
                 if sel.all_exterior {
                     mask |= 1u32 << 6;
                 }
-                let owner_marker = owner_opt
-                    .or(default_owner)
-                    .and_then(|owner| object_to_marker.get(owner).copied())
-                    .unwrap_or(0);
-                Ok((mask & 0x7f) | ((owner_marker & 0xffff) << 16))
+                let owner_marker = match owner_opt.or(default_owner) {
+                    Some(owner) => object_to_marker.get(owner).copied()
+                        .filter(|&marker| marker > 0 && marker <= u16::MAX as u32)
+                        .ok_or_else(|| RunError {
+                            message: format!("FEM surface owner '{owner}' has no encodable material marker"),
+                        })?,
+                    None => 0,
+                };
+                Ok(mask | (owner_marker << 16))
             };
 
         let mut bc_descs: Vec<ffi::fullmag_fem_mech_bc_desc_v1> = Vec::new();
@@ -5858,20 +5854,10 @@ impl NativeFemBackend {
                     target_reflection,
                     f0_hz,
                 } => {
-                    let mut combined_mask: u32 = 0;
-                    for face in faces {
-                        combined_mask |= encode_surface_marker(face, None)? & 0x7f;
-                    }
-                    bc_descs.push(ffi::fullmag_fem_mech_bc_desc_v1 {
-                        facet_marker: combined_mask,
-                        bc_kind: 5,
-                        value_xyz: [0.0; 3],
-                        pml_width_m: *width_m,
-                        pml_target_reflection: *target_reflection,
-                        pml_f0_hz: *f0_hz,
-                        waveform_drive_index: 0,
-                        reserved_pad: 0,
-                    });
+                    bc_descs.extend(pack_fem_pml_faces(
+                        faces, *width_m, *target_reflection, *f0_hz,
+                        |face| encode_surface_marker(face, None),
+                    )?);
                 }
                 fullmag_ir::MechanicalBoundaryConditionIR::Periodic { .. } => {}
             }
@@ -6024,6 +6010,15 @@ impl NativeFemBackend {
         let n_parent = req.mesh.nodes.len();
         let stride_doubles = 10 * n_parent;
 
+        let tensor_len = if write_strain || write_stress {
+            if !is_driven { return Err(RunError { message: "Element tensor fields require a driven FEM sweep".into() }); }
+            n_items.checked_mul(req.mesh.cells.len()).and_then(|n| n.checked_mul(12))
+                .filter(|&n| n <= isize::MAX as usize / std::mem::size_of::<f64>())
+                .ok_or_else(|| RunError { message: "FEM harmonic element tensor buffer exceeds the address space".into() })?
+        } else { 0 };
+        let mut strain_complex = write_strain.then(|| vec![0.0; tensor_len]);
+        let mut stress_complex = write_stress.then(|| vec![0.0; tensor_len]);
+
         let mut out_omega_re = vec![0.0_f64; n_items];
         let mut out_omega_im = vec![0.0_f64; n_items];
         let mut out_chi_ph = vec![0.0_f64; n_items];
@@ -6058,7 +6053,10 @@ impl NativeFemBackend {
             requested_mode_count: req.requested_mode_count,
             waveguide_2p5d_axis_z: u32::from(req.waveguide_2p5d_axis_z),
         };
-        let mp_ext = ffi::fullmag_fem_magnon_polaron_ext_v1 {
+        let mut susceptibility = if req.susceptibility {
+            vec![[f64::NAN; 22]; req.frequencies_hz.len()]
+        } else { Vec::new() };
+        let mp_base = ffi::fullmag_fem_magnon_polaron_ext_v1 {
             abi_version: ffi::FULLMAG_FEM_MAGNON_POLARON_EXT_V1_ABI_VERSION,
             struct_size: std::mem::size_of::<ffi::fullmag_fem_magnon_polaron_ext_v1>() as u32,
             include_damping: u32::from(req.include_damping),
@@ -6075,6 +6073,7 @@ impl NativeFemBackend {
             out_mean_delta_u_re_im: out_mean_u.as_mut_ptr(),
             out_mode_count_found: &mut out_mode_count_found,
         };
+        let mp_ext = ffi::fullmag_fem_magnon_polaron_ext_susceptibility_v1::with_output(mp_base, &mut susceptibility);
         let mut mp_out = ffi::fullmag_fem_magnon_polaron_result_v1 {
             out_omega_re_rad_s: out_omega_re.as_mut_ptr(),
             out_omega_im_rad_s: out_omega_im.as_mut_ptr(),
@@ -6083,8 +6082,22 @@ impl NativeFemBackend {
             out_modes_q_u_re_im: out_modes_q_u.as_mut_ptr(),
         };
 
+        let mut max_pivots = -2;
+        let mut branch_ids = if is_driven { Vec::new() } else { vec![u32::MAX; n_items] };
+        let mut tracking_omega_ref_rad_s = 0.0;
         let rc = unsafe {
-            ffi::fullmag_fem_solve_coupled_magnon_polaron_ext_v1(&mp_desc, &mp_ext, &mut mp_out)
+            ffi::fullmag_fem_solve_coupled_magnon_polaron_tensors_v1(
+                &mp_desc,
+                &mp_ext.base,
+                &mut mp_out,
+                &mut max_pivots,
+                if is_driven { std::ptr::null_mut() } else { branch_ids.as_mut_ptr() },
+                branch_ids.len() as u64,
+                if is_driven { std::ptr::null_mut() } else { &mut tracking_omega_ref_rad_s },
+                strain_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                stress_complex.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                tensor_len as u64,
+            )
         };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("Coupled FEM magnon-polaron solve failed"));
@@ -6094,12 +6107,23 @@ impl NativeFemBackend {
             omega_im_rad_s: out_omega_im,
             hybridization_chi_ph: out_chi_ph,
             max_block_residual: out_max_res,
+            susceptibility,
             absorbed_power_w: out_absorbed,
             disp_amplitude_m: out_disp_amp,
             mean_delta_u_re_im: out_mean_u,
             modes_q_u_re_im: out_modes_q_u,
+            strain_complex,
+            stress_complex,
+            branch_ids,
+            tracking_omega_ref_rad_s,
             stride_doubles,
             mode_count_found: out_mode_count_found,
+            measured_cudss_pivots: u32::try_from(max_pivots).ok(),
+            cudss_pivot_status: match max_pivots {
+                -2 => "not_applicable",
+                -1 => "unsupported",
+                _ => "measured",
+            },
         })
     }
 
@@ -8889,21 +8913,81 @@ mod task5_energy_density_tests {
     }
 }
 
+#[cfg(any(test, feature = "fem-native"))]
+fn checked_fem_snapshot_value_count(
+    data: *const std::ffi::c_void,
+    nodes: u64,
+    components: u32,
+    scalar_bytes: u32,
+    len_bytes: u64,
+) -> Result<usize, &'static str> {
+    if !matches!(components, 1 | 3) || scalar_bytes != std::mem::size_of::<f64>() as u32 {
+        return Err("unsupported FP64 layout");
+    }
+    let expected = nodes
+        .checked_mul(u64::from(components))
+        .and_then(|count| count.checked_mul(u64::from(scalar_bytes)));
+    if expected != Some(len_bytes) || isize::try_from(len_bytes).is_err() {
+        return Err("invalid FP64 byte count");
+    }
+    let bytes = len_bytes as usize; // bounded by isize::MAX above
+    if bytes != 0
+        && (data.is_null()
+            || !data.cast::<f64>().is_aligned()
+            || data.addr().checked_add(bytes).is_none())
+    {
+        return Err("invalid FP64 buffer address");
+    }
+    Ok(bytes / std::mem::size_of::<f64>())
+}
+
+#[cfg(test)]
+mod fem_snapshot_buffer_tests {
+    use super::checked_fem_snapshot_value_count as check;
+    use std::{ffi::c_void, mem::align_of, ptr};
+
+    #[test]
+    fn fp64_snapshot_slices_require_matching_lengths_and_an_addressable_buffer() {
+        let values = [0.0_f64; 6];
+        let p = values.as_ptr().cast::<c_void>();
+        assert_eq!(check(p, 2, 3, 8, 48), Ok(6));
+        assert_eq!(check(p, 6, 1, 8, 48), Ok(6));
+        assert_eq!(check(ptr::null(), 0, 3, 8, 0), Ok(0));
+        assert!(check(ptr::null(), 1, 1, 8, 8).is_err());
+        assert!(check(p.cast::<u8>().wrapping_add(1).cast(), 1, 1, 8, 8).is_err());
+        let high = ptr::without_provenance(usize::MAX & !(align_of::<f64>() - 1));
+        assert!(check(high, 1, 1, 8, 8).is_err());
+        assert!(check(p, 2, 3, 8, 40).is_err());
+        assert!(check(p, 2, 2, 8, 32).is_err());
+        assert!(check(p, 2, 1, 4, 8).is_err());
+        assert!(check(p, u64::MAX, 3, 8, u64::MAX).is_err());
+        assert!(check(p, u64::MAX / 8 + 1, 1, 8, 0).is_err());
+        let largest = isize::MAX as u64 / 8;
+        let aligned = ptr::without_provenance(align_of::<f64>());
+        assert_eq!(
+            check(aligned, largest, 1, 8, largest * 8),
+            Ok(largest as usize)
+        );
+        let too_many = largest + 1;
+        assert!(check(p, too_many, 1, 8, too_many * 8).is_err());
+    }
+}
+
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 impl NativeFemFieldSnapshot {
     fn wait_payload(
         &mut self,
-    ) -> Result<(*const std::ffi::c_void, u64, NativeFemFieldSnapshotInfo), RunError> {
+    ) -> Result<(*const f64, usize, NativeFemFieldSnapshotInfo), RunError> {
         let mut data: *const std::ffi::c_void = ptr::null();
         let mut len_bytes = 0u64;
-        let mut desc = ffi::fullmag_fem_snapshot_desc {
-            node_count: 0,
-            component_count: 0,
-            scalar_bytes: 0,
-            scalar_type: ffi::fullmag_fem_snapshot_scalar_type::FULLMAG_FEM_SNAPSHOT_SCALAR_F64,
-        };
+        let mut desc = std::mem::MaybeUninit::<ffi::fullmag_fem_snapshot_desc>::zeroed();
         let rc = unsafe {
-            ffi::fullmag_fem_field_snapshot_wait(self.handle, &mut data, &mut len_bytes, &mut desc)
+            ffi::fullmag_fem_field_snapshot_wait(
+                self.handle,
+                &mut data,
+                &mut len_bytes,
+                desc.as_mut_ptr(),
+            )
         };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(RunError {
@@ -8913,31 +8997,54 @@ impl NativeFemFieldSnapshot {
                 ),
             });
         }
-        if !matches!(desc.component_count, 1 | 3)
-            || desc.scalar_bytes as usize != std::mem::size_of::<f64>()
-        {
-            return Err(RunError {
-                message: format!(
-                    "native FEM field snapshot '{}' returned unsupported layout",
-                    self.name
-                ),
-            });
-        }
-        let info = NativeFemFieldSnapshotInfo {
-            node_count: desc.node_count as usize,
-            component_count: desc.component_count as usize,
-            scalar_bytes: desc.scalar_bytes as usize,
+        // Check the raw C enum tag before creating a Rust enum value from foreign output.
+        const _: () = assert!(
+            std::mem::size_of::<ffi::fullmag_fem_snapshot_scalar_type>()
+                == std::mem::size_of::<u32>()
+        );
+        let tag = unsafe {
+            std::ptr::addr_of!((*desc.as_ptr()).scalar_type)
+                .cast::<u32>()
+                .read_unaligned()
         };
-        let expected_len = info.node_count.saturating_mul(info.component_count);
-        if len_bytes as usize != expected_len.saturating_mul(info.scalar_bytes) {
+        if tag != ffi::fullmag_fem_snapshot_scalar_type::FULLMAG_FEM_SNAPSHOT_SCALAR_F64 as u32 {
             return Err(RunError {
                 message: format!(
-                    "native FEM field snapshot '{}' returned mismatched payload length",
+                    "native FEM field snapshot '{}' has scalar type {tag}, expected FP64",
                     self.name
                 ),
             });
         }
-        Ok((data, len_bytes, info))
+        // All integer fields were initialized and the scalar tag has its sole valid discriminant.
+        let desc = unsafe { desc.assume_init() };
+        let count = checked_fem_snapshot_value_count(
+            data,
+            desc.node_count,
+            desc.component_count,
+            desc.scalar_bytes,
+            len_bytes,
+        )
+        .map_err(|why| RunError {
+            message: format!("native FEM field snapshot '{}': {why}", self.name),
+        })?;
+        let components = desc.component_count as usize;
+        let info = NativeFemFieldSnapshotInfo {
+            node_count: count / components,
+            component_count: components,
+            scalar_bytes: std::mem::size_of::<f64>(),
+        };
+        Ok((data.cast(), count, info))
+    }
+
+    /// Borrow the completed host payload while the snapshot handle owns it.
+    pub(crate) fn flat_values(&mut self) -> Result<(&[f64], NativeFemFieldSnapshotInfo), RunError> {
+        let (data, count, info) = self.wait_payload()?;
+        if count == 0 {
+            return Ok((&[], info));
+        }
+        // The ABI owns one initialized buffer until handle destruction. wait_payload checked
+        // its address, alignment, byte extent and component count; the borrow retains the handle.
+        Ok((unsafe { std::slice::from_raw_parts(data, count) }, info))
     }
 
     pub(crate) fn info(&mut self) -> Result<NativeFemFieldSnapshotInfo, RunError> {
@@ -8949,57 +9056,20 @@ impl NativeFemFieldSnapshot {
         &mut self,
         writer: &mut impl Write,
     ) -> Result<NativeFemFieldSnapshotInfo, RunError> {
-        let (data, len_bytes, info) = self.wait_payload()?;
-        let scalar_count = info.node_count.saturating_mul(info.component_count);
-        if !matches!(info.component_count, 1 | 3) || info.scalar_bytes != std::mem::size_of::<f64>()
-        {
-            return Err(RunError {
-                message: format!(
-                    "native FEM field snapshot '{}' returned unsupported payload layout",
-                    self.name
-                ),
-            });
-        }
-        if len_bytes as usize != scalar_count.saturating_mul(std::mem::size_of::<f64>()) {
-            return Err(RunError {
-                message: format!(
-                    "native FEM field snapshot '{}' returned mismatched payload length",
-                    self.name
-                ),
-            });
-        }
-        let values = unsafe { std::slice::from_raw_parts(data.cast::<f64>(), scalar_count) };
-        if info.component_count == 3 {
-            // Native FEM vector snapshots are AoS triples, while the shared
-            // Zarr field series is declared as [sample, component, cell].
-            // Transpose at the writer boundary so the bytes match metadata.
-            write_fem_aos_f64_as_component_major(values, info.node_count, writer).map_err(
-                |error| RunError {
-                    message: format!(
-                        "failed to write native FEM field snapshot payload for '{}': {}",
-                        self.name, error
-                    ),
-                },
-            )?;
+        let (values, info) = self.flat_values()?;
+        let written = if info.component_count == 3 {
+            write_fem_aos_f64_as_component_major(values, info.node_count, writer)
         } else {
-            for value in values {
-                writer
-                    .write_all(&value.to_le_bytes())
-                    .map_err(|error| RunError {
-                        message: format!(
-                            "failed to write native FEM scalar snapshot payload for '{}': {}",
-                            self.name, error
-                        ),
-                    })?;
-            }
-        }
+            values.iter().try_for_each(|value| writer.write_all(&value.to_le_bytes()))
+        };
+        written.map_err(|error| RunError {
+            message: format!("failed to write native FEM field snapshot payload for '{}': {}", self.name, error),
+        })?;
         Ok(info)
     }
 
     pub fn into_vector_field(mut self) -> Result<Vec<[f64; 3]>, RunError> {
-        let (data, _, info) = self.wait_payload()?;
-        let expected_len = info.node_count.saturating_mul(info.component_count);
-        let values = unsafe { std::slice::from_raw_parts(data.cast::<f64>(), expected_len) };
+        let (values, info) = self.flat_values()?;
         match info.component_count {
             3 => Ok(values.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()),
             1 => Ok(values.iter().map(|value| [*value, 0.0, 0.0]).collect()),
@@ -9019,10 +9089,8 @@ fn write_fem_aos_f64_as_component_major(
     node_count: usize,
     writer: &mut impl Write,
 ) -> std::io::Result<()> {
-    for component in 0..3usize {
-        for node in 0..node_count {
-            writer.write_all(&values[node * 3usize + component].to_le_bytes())?;
-        }
+    for value in crate::types::FieldSnapshot::component_major_values(&values[..node_count * 3], 3) {
+        writer.write_all(&value.to_le_bytes())?;
     }
     Ok(())
 }
@@ -9095,19 +9163,40 @@ struct NativeFemSessionKey {
     d_interfacial_bits: Option<u64>,
     d_rotated_bits: Option<u64>,
     d_bulk_bits: Option<u64>,
-    has_magnetoelastic: bool,
+    mechanical_context_digest: Option<[u8; 32]>,
     has_oersted: bool,
     has_spin_torque: bool,
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 impl NativeFemSessionKey {
+    fn mechanical_context_digest(plan: &fullmag_ir::FemPlanIR) -> Result<Option<[u8; 32]>, RunError> {
+        if plan.mechanics.is_none() && plan.magnetoelastic.is_none() {
+            return Ok(None);
+        }
+        let mut digest = Sha256::new();
+        {
+            let mut writer = std::io::BufWriter::new(&mut digest);
+            serde_json::to_writer(&mut writer, &(
+                &plan.mesh, &plan.mesh_parts, &plan.object_segments, &plan.material,
+                &plan.region_materials, &plan.anisotropy_axis_field, &plan.ms_element_field,
+                &plan.frozen_spins, &plan.magnetoelastic, &plan.mechanics,
+            )).map_err(|error| RunError {
+                message: format!("Cannot identify native FEM mechanical configuration: {error}"),
+            })?;
+            writer.flush().map_err(|error| RunError {
+                message: format!("Cannot finish native FEM mechanical configuration digest: {error}"),
+            })?;
+        }
+        Ok(Some(digest.finalize().into()))
+    }
+
     fn from_plan(
         engine: crate::dispatch::FemEngine,
         execution_mode: fullmag_ir::ExecutionMode,
         plan: &fullmag_ir::FemPlanIR,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, RunError> {
+        Ok(Self {
             engine,
             execution_mode,
             mfem_device_string: plan.mfem_device_string.clone(),
@@ -9137,7 +9226,7 @@ impl NativeFemSessionKey {
             d_interfacial_bits: plan.interfacial_dmi.map(f64::to_bits),
             d_rotated_bits: plan.rotated_interfacial_dmi.map(f64::to_bits),
             d_bulk_bits: plan.bulk_dmi.map(f64::to_bits),
-            has_magnetoelastic: plan.magnetoelastic.is_some(),
+            mechanical_context_digest: Self::mechanical_context_digest(plan)?,
             has_oersted: plan.has_oersted_cylinder
                 || plan
                     .oersted_field_xyz
@@ -9146,7 +9235,7 @@ impl NativeFemSessionKey {
             has_spin_torque: plan.spin_torque_contract.is_some()
                 || has_zhang_li_stt(plan)
                 || has_slonczewski_stt(plan),
-        }
+        })
     }
 }
 
@@ -9422,7 +9511,7 @@ impl PersistentNativeFemSession {
             });
         }
 
-        let key = NativeFemSessionKey::from_plan(engine, execution_mode, &runtime_plan);
+        let key = NativeFemSessionKey::from_plan(engine, execution_mode, &runtime_plan)?;
         let existing_backend = if self.key.as_ref() == Some(&key) {
             self.backend.take()
         } else {
@@ -9922,6 +10011,38 @@ mod cpu_fixed_coupling_tests {
 #[cfg(all(test, feature = "fem-gpu"))]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    #[test]
+    fn persistent_mechanical_context_changes_with_strain_and_equal_size_mesh() {
+        let mut plan = make_test_plan();
+        let key = |p: &fullmag_ir::FemPlanIR| NativeFemSessionKey::from_plan(
+            crate::dispatch::FemEngine::CpuNative, fullmag_ir::ExecutionMode::Strict, p,
+        ).unwrap();
+        plan.magnetoelastic = Some(fullmag_ir::FemMagnetoelasticPlanIR {
+            b1: 1e6, b2: -4e6, prescribed_strain: Some([0.0; 6]),
+        });
+        let original = key(&plan);
+        plan.external_field = Some([10.0, 0.0, 0.0]);
+        assert_eq!(key(&plan), original);
+        plan.magnetoelastic.as_mut().unwrap().prescribed_strain = Some([0.01; 6]);
+        let strained = key(&plan);
+        assert_ne!(strained, original);
+        plan.mesh.nodes[0][0] += 1e-9;
+        assert_ne!(key(&plan), strained);
+    }
+
+    #[test]
+    fn pml_descriptors_preserve_each_qualified_face() {
+        let faces = vec!["a:x-".to_string(), "b:y+".to_string()];
+        let descriptors = pack_fem_pml_faces(&faces, 0.25, 1e-6, 8e9, |face| {
+            Ok(if face == "a:x-" { (9 << 16) | 1 } else { (17 << 16) | 8 })
+        }).unwrap();
+        assert_eq!(descriptors.len(), 2);
+        assert_eq!(descriptors[0].facet_marker, (9 << 16) | 1);
+        assert_eq!(descriptors[1].facet_marker, (17 << 16) | 8);
+        assert_eq!(descriptors[1].pml_width_m, 0.25);
+    }
 
     #[test]
     fn frozen_spins_preview_is_a_binary_scalar_on_the_magnetic_fem_carrier() {

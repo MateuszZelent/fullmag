@@ -633,11 +633,28 @@ def test_2_ceed_pa_and_hypre_gpu_dual_path() -> None:
     assert res["path1_dyn_hot_loop_host_sync_count"] == 0, res
     # Path II: Quasistatics GM-2 SetNodal(1) + 6*N_free_comp RBM vectors + GPU migration
     assert res["path2_qs_2body_rbm_count"] == 12, res
+    # Disconnected P2 cubes with alternating free, fully fixed and oblique roller constraints.
+    compact = res["component_basis_storage"]
+    assert compact["components"] == 24 and compact["modes_per_group"] == [6, 0, 3], compact
+    assert compact["roller_plane_cpu_modes"] == [3, 1], compact
+    assert compact["roller_plane_gpu_modes"] == [3, 1], compact
+    assert compact["modes"] == 70 and compact["anchors"] == 70, compact
+    assert compact["physical_modes_z_roller"] == 1, compact
+    assert compact["coarse_ranks_free_fixed_z"] == [6, 6, 6], compact
+    assert compact["max_mass_gram_error"] < 2e-12 and compact["max_mass_action_error"] < 2e-12, compact
+    assert compact["max_essential_leak"] == 0 and compact["coarse_error"] < 1e-12, compact
+    assert compact["basis_entries"] <= 12 * compact["ndofs"], compact  # includes R and M R
+    assert compact["coarse_entries"] == 6 * compact["p1_ndofs"], compact
+
+    assert res["direct_rejects_unbalanced"] and res["amg_rejects_unbalanced"], res
+    assert 0.0 < res["direct_measured_residual"] < 1e-10, res
+    assert abs(res["direct_measured_residual"] - res["direct_independent_residual"]) < 2e-14, res
     assert res["path2_qs_2body_cpu_gpu_parity"] < 1e-10, res
     assert res["path2_qs_2body_rbm_orth"] < 1e-12, res
     assert res["path2_qs_1body_rbm_count"] == 6, res
     assert res["path2_qs_roller_rbm_count"] == 3, res
     assert res["path2_qs_roller_normal_leak"] < 1e-12, res
+    assert np.isfinite(res["path2_qs_roller_load_work_j"]) and res["path2_qs_roller_load_work_j"] > 0.0, res
     assert res["path2_qs_amg_coarse_relax_type"] == 18, res
     assert res["path2_qs_hot_loop_h2d_bytes"] == 0, res
     assert res["path2_qs_hot_loop_d2h_bytes"] == 0, res
@@ -661,6 +678,15 @@ def test_3_device_csr_triple_fd_and_gpu_primal_dual() -> None:
     assert res["primal_dual_exact_rel_err"] <= 1e-12, res
     assert res["primal_dual_inexact_rel_err"] <= 1e-12, res
     assert res["primal_dual_trial_mutation_err"] == 0.0, res
+    assert res["rigid_curvature_projection_error"] <= 1e-12, res
+    assert res["coupling_cpu_quadrature_rel_error"] <= 1e-12, res
+    for order in (1, 2):
+        energy, work, mean_density, nodal_density_error, field_error, stress_error = res[f"tet_p{order}_moments"]
+        for moment in (energy, work, mean_density):
+            assert abs(moment - 3.0 / 20.0) <= 5e-14, (order, res)
+        assert nodal_density_error <= 5e-14, (order, res)
+        assert field_error <= 5e-14, (order, res)
+        assert stress_error <= 5e-14, (order, res)
     print(
         f"  PASS: DeviceCsrTriple FD=(f_mel:{res['f_mel_fd_rel_err']:.2e}, H_mel:{res['h_mel_fd_rel_err']:.2e}, "
         f"multi-mat:{res['multimat_f_mel_fd_rel_err']:.2e}); GPU primal-dual err=({res['primal_dual_exact_rel_err']:.2e}, "
@@ -678,7 +704,11 @@ def test_4_gpu_kernels_pml_drives_fdt_cfl_defect_corr() -> None:
     assert res["lk_damped_energy_ratio"] < 0.9, res
     assert res["idt_cos_drive_rel_err"] < 1e-12, res
     assert res["laser_tau_cool_rel_err"] < 1e-12, res
+    assert res["tabulated_drive_error"] <= 1e-14, res
+    assert res["scoped_consistent_pml_error"] < 1e-12, res
     assert res["philox_fdt_rel_err"] < 0.12, res
+    assert res["philox_fdt_bbar_rel_err"] < 0.06, res
+    assert res["philox_fdt_mitc6_rel_err"] < 0.06, res
     assert res["central_diff_cfl_capped"] is True, res
     assert res["defect_corr_delta_norm"] > 0.0, res
     assert res["defect_corr_applied"] is True, res
@@ -1032,11 +1062,14 @@ def test_7_e2e_mixed_airbox_submesh_p01_and_krylov_amg_receipt() -> None:
         assert pay_p01 is not None
         p01_summaries[label] = pay_p01
     for key in ("final_total_energy", "final_e_el", "final_e_mel", "final_e_kin_el"):
-        assert (
-            p01_summaries["m_only"][key]
-            == p01_summaries["m_u_eps"][key]
-            == p01_summaries["empty"][key]
-        ), f"FEM GPU P0.1 save-list invariance broken for {key}: {p01_summaries}"
+        # Identical CUDA FP64 solves can vary by ~1 ULP (~1e-16 relative) from parallel
+        # GPU reduction ordering; 1e-14 still fails closed on any save-list coupling bug.
+        ref_val = float(p01_summaries["m_only"][key])
+        for label in ("m_u_eps", "empty"):
+            cand_val = float(p01_summaries[label][key])
+            assert math.isclose(ref_val, cand_val, rel_tol=1.0e-14, abs_tol=1.0e-35), (
+                f"FEM GPU P0.1 save-list invariance broken for {key} ({label}): {p01_summaries}"
+            )
 
     # 7c. E2E forced Krylov-AMG (pcg_boomeramg_rbm) verifying coarse_relax_type == 18 & zero hot-loop transfers
     with tempfile.TemporaryDirectory(prefix="fullmag_task11_amg_") as td:

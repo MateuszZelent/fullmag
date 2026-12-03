@@ -1358,7 +1358,7 @@ pub(crate) fn execute_gpu_fem_eigen_with_handoff_and_progress_and_producer_ident
 ) -> Result<ExecutedRun, RunError> {
     crate::validate_fem_eigen_mechanics_execution_support(plan)?;
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
-        return crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, true);
+        return crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, true, outputs);
     }
     if shared_domain_k0_modal_requested(plan)
         && !native_shared_domain_magnetic_assembly_available(plan)
@@ -1959,7 +1959,7 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
 ) -> Result<ExecutedRun, RunError> {
     crate::validate_fem_eigen_mechanics_execution_support(plan)?;
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
-        return crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, try_gpu);
+        return crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, try_gpu, outputs);
     }
     let damping_factor = damping_imaginary_factor(plan.material.damping, plan.damping_policy)?;
     validate_modal_solver_policy_admission(plan, try_gpu, use_native_modal_production)?;

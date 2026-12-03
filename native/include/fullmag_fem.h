@@ -5077,10 +5077,55 @@ typedef struct fullmag_fem_magnon_polaron_ext_v1 {
     uint32_t *out_mode_count_found;    /* optional scalar */
 } fullmag_fem_magnon_polaron_ext_v1;
 
+/* Optional, size-tagged extension. Each frequency writes 22 doubles:
+ * 3x3 Cartesian chi [response, drive, real/imag], 3 SI block residuals and magnetic volume [m^3].
+ * The base prefix keeps the original descriptor and all v1 entrypoints ABI compatible. */
+typedef struct fullmag_fem_magnon_polaron_ext_susceptibility_v1 {
+    fullmag_fem_magnon_polaron_ext_v1 base;
+    double *out_susceptibility;
+    uint64_t susceptibility_double_count;
+} fullmag_fem_magnon_polaron_ext_susceptibility_v1;
+
 FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_ext_v1(
     const fullmag_fem_magnon_polaron_desc_v1 *desc,
     const fullmag_fem_magnon_polaron_ext_v1 *ext,
     fullmag_fem_magnon_polaron_result_v1 *out
+);
+
+/* Maximum cuDSS pivot count, -1 if unavailable, -2 when the algorithm did not use cuDSS. */
+FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_diagnostics_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots
+);
+
+/* Optional k-major labels from assembled magnetic and mechanical mass products.
+ * branch_id_capacity counts uint32_t slots (k points times requested modes).
+ * Missing modes receive UINT32_MAX. The fixed sweep reference is in rad/s.
+ * Pass null label/reference outputs for driven response. Existing v1 layouts remain valid. */
+FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_tracked_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids,
+    uint64_t branch_id_capacity,
+    double *out_tracking_omega_ref_rad_s
+);
+
+/* Optional strain/stress [frequency][parent element][xx,yy,zz,yz,xz,xy][real,imag].
+ * tensor_capacity counts doubles for each non-null output. Shear strain is tensorial.
+ * Inactive elements are zero. The requested backend performs the original driven solve. */
+FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_tensors_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    fullmag_fem_magnon_polaron_result_v1 *out,
+    int32_t *out_max_cudss_pivots,
+    uint32_t *out_branch_ids,
+    uint64_t branch_id_capacity,
+    double *out_tracking_omega_ref_rad_s,
+    double *out_strain, double *out_stress, uint64_t tensor_capacity
 );
 
 FULLMAG_FEM_API int fullmag_fem_magnon_polaron_probe_v1(

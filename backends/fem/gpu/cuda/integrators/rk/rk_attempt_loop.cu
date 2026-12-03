@@ -311,7 +311,7 @@ bool gpu_rk_run_accepted_attempt_loop(
                 // Keep an already valid derivative only under the existing
                 // source policy; fields and Poisson guesses stay invalid.
                 gpu_rk_retain_restored_fsal_on_retry(ctx);
-                active_dt = adaptive_result.dt_next;
+                active_dt = std::min(adaptive_result.dt_next, mech_explicit_dt_cap);
                 ctx.base_plan.dt_seconds = active_dt;
                 ctx.adaptive_dt.current_dt = active_dt;
                 rejected_attempts += 1;

@@ -173,6 +173,7 @@ mod frequency_response;
 pub use frequency_response::{frequency_response_input_descriptor, FrequencyResponseInputDescriptor};
 pub use frequency_response::{
     collect_publish_accepted_frequency_response_artifacts,
+    validate_accepted_frequency_response_physics,
     preflight_frequency_response_artifact_resources, AcceptedFrequencyResponseArtifactLimits,
     AcceptedFrequencyResponseArtifacts, AcceptedFrequencyResponsePoint,
     AcceptedFrequencyResponseResourceEstimate, AcceptedFrequencyResponseArtifactRole, ArtifactFileBytes,
@@ -193,6 +194,7 @@ pub use native_fem_cuda_trace::{fem_cuda_trace_available, FemCudaTrace, FemCudaT
 pub use native_fem::prepare_fem_mesh_space;
 #[cfg(feature = "fem-gpu")]
 pub use native_fem::finalize_native_fem_gpu_modal_runtime;
+pub mod mechanical_equilibrium;
 mod observation;
 mod observation_runtime;
 mod physics_graph_execution;
@@ -2973,12 +2975,17 @@ pub fn validate_execution_plan_mechanics_support(
         BackendPlanIR::Fem(fem) => validate_fem_plan_mechanics_execution_support(fem),
         BackendPlanIR::FemEigen(eigen) => validate_fem_eigen_mechanics_execution_support(eigen),
         BackendPlanIR::FemFrequencyResponse(fr) => {
+            if fr.include_mechanics || fr.mechanical_plan.is_some() {
+                fem::magnon_polaron::validate_harmonic_element_topology(fr, &plan.output_plan.outputs)?;
+                frequency_response::validate_coupled_driven_outputs(&plan.output_plan.outputs, fr.is_elastic_only(), true)?;
+            }
             validate_fem_frequency_response_mechanics_execution_support(fr)
         }
         BackendPlanIR::FdmEigen(eigen) => {
             fdm::spectral::validate_fdm_eigen_execution_support(eigen)
         }
         BackendPlanIR::FdmFrequencyResponse(fr) => {
+            frequency_response::validate_coupled_driven_outputs(&plan.output_plan.outputs, fr.is_elastic_only(), true)?;
             fdm::spectral::validate_fdm_frequency_response_execution_support(fr)
         }
         BackendPlanIR::AntennaFieldOnly(_)
@@ -4449,12 +4456,14 @@ fn run_planned_problem_with_artifact_context(
         BackendPlanIR::FdmEigen(eigen) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu)
+            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu, &plan.output_plan.outputs)
         }
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, response.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_frequency_response(response, use_gpu, output_dir)
+            fdm::spectral::execute_fdm_coupled_frequency_response(
+                response, use_gpu, &plan.output_plan.outputs, output_dir,
+            )
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
             let stage_context =
@@ -4462,6 +4471,7 @@ fn run_planned_problem_with_artifact_context(
                     .expect("FEM stage context");
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
                 response,
+                &plan.output_plan.outputs,
                 &stage_context,
                 artifact_identity,
                 output_dir,
@@ -5170,16 +5180,19 @@ fn run_planned_problem_with_callback_artifact_context(
         BackendPlanIR::FdmEigen(eigen) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu)
+            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu, &plan.output_plan.outputs)
         }
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, response.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_frequency_response(response, use_gpu, output_dir)
+            fdm::spectral::execute_fdm_coupled_frequency_response(
+                response, use_gpu, &plan.output_plan.outputs, output_dir,
+            )
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
                 response,
+                &plan.output_plan.outputs,
                 fem_stage_context.as_ref().expect("FEM stage context"),
                 artifact_identity,
                 output_dir,
@@ -6036,16 +6049,19 @@ fn run_planned_problem_with_live_preview_artifact_context(
         BackendPlanIR::FdmEigen(eigen) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu)
+            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu, &plan.output_plan.outputs)
         }
         BackendPlanIR::FdmFrequencyResponse(response) => {
             let use_gpu =
                 dispatch::resolve_fdm_spectral_use_gpu(problem, response.fdm_base.precision)?;
-            fdm::spectral::execute_fdm_coupled_frequency_response(response, use_gpu, output_dir)
+            fdm::spectral::execute_fdm_coupled_frequency_response(
+                response, use_gpu, &plan.output_plan.outputs, output_dir,
+            )
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
                 response,
+                &plan.output_plan.outputs,
                 fem_stage_context.as_ref().expect("FEM stage context"),
                 artifact_identity,
                 output_dir,
@@ -11547,14 +11563,26 @@ mod tests {
             "/src/fem/relax/finalize.rs"
         ))
         .expect("read fem/relax/finalize.rs");
-        assert!(
-            finalize.contains("if artifacts.is_streaming()"),
-            "native FEM finalization must branch streaming field snapshots away from in-memory materialization"
-        );
-        assert!(
-            finalize.contains(".record_native_fem_field_snapshot(snapshot)?"),
-            "streaming native FEM field snapshots must enqueue pending snapshot handles to the writer"
-        );
+        let samples = include_str!("fem/relax/snapshots.rs");
+        for (producer, handoff) in [
+            (finalize.as_str(), "record_native_fem_field_sample(snapshot, targets)"),
+            (samples, "record_native_fem_field_sample(native, targets)"),
+        ] {
+            let streaming = producer.split_once("if artifacts.is_streaming()")
+                .expect("streaming must branch before in-memory materialization").1;
+            let pending = streaming.split_once(handoff)
+                .expect("terminal and scheduled FEM fields must hand their native handle and destinations to the recorder").0;
+            assert!(pending.contains("backend.begin_field_snapshot("));
+            assert!(!pending.contains(".flat_values(") && !pending.contains(".into_vector_field("));
+        }
+        let pipeline = include_str!("artifact_pipeline.rs");
+        let enqueue = pipeline.split_once("pub(crate) fn record_native_fem_field_sample(").unwrap().1
+            .split_once("pub(crate) fn finish(self)").unwrap().0;
+        assert!(enqueue.contains("pipeline.push(ArtifactJob::NativeFemFieldSnapshot"));
+        assert!(!enqueue.contains(".flat_values(") && !enqueue.contains(".write_payload("));
+        let writer = pipeline.split_once("fn writer_loop(").unwrap().1;
+        assert!(writer.contains("writer.append_fem_snapshot(&mut snapshot)"));
+        assert!(writer.contains("runtime.append_native_fem_field(&mut snapshot)"));
         assert!(
             finalize
                 .contains("copy_native_fem_field_snapshot(backend, &schedule.name, node_count)?"),

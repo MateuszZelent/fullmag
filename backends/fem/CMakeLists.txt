@@ -292,7 +292,9 @@ if(FULLMAG_USE_MFEM_STACK)
 
     list(APPEND FEM_SOURCES
         src/mfem_bridge.cpp
+        cpu/frequency_domain/magnon_polaron/magnon_polaron_branch_tracking.cpp
         cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp
+        cpu/frequency_domain/magnon_polaron/magnon_polaron_lowest.cpp
         cpu/mfem/common/sparse_linear_solver.cpp
         cpu/mfem/transport/steady_transport.cpp
         cpu/mfem/transport/affine_rt0_element.cpp
@@ -402,6 +404,7 @@ if(FULLMAG_USE_MFEM_STACK)
             gpu/cuda/mechanics/ceed_elastic_operator.cu
             gpu/cuda/mechanics/hypre_elastic_device_solver.cpp
             gpu/cuda/mechanics/mechanics_kernels.cu
+            gpu/cuda/mechanics/rigid_body_projector.cu
         )
         if(FULLMAG_FEM_WITH_SLEPC)
             # The GPU modal lane calls PETSc/SLEPc directly.  Keep it out of

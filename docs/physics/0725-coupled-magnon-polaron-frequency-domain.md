@@ -32,7 +32,7 @@ hybridized branches via the unscaled phonon participation index $\chi_{\text{ph}
 | FEM | CPU | `implemented` | Executable congruently-scaled 3D P1 coupled magnon–polaron `Eigenmodes` & `FrequencyResponse` E2E (airbox Poisson static+dynamic demag, harmonic & IDT drives, multi-$k$ $\mathcal{M}_{\text{track}}$ `branch_id`, multi-window `SLEPc EPS_GNHEP` with Schur $\delta\mathbf{v}$, lossless parallel `MUMPS` Sylvester inertia across `np=1,4`, `oneMKL PARDISO mtype=13`) plus kernel-level 2.5D canonical-$\hat{\mathbf{z}}$ waveguide template (`assemble_waveguide_2p5d_template`). Unsupported options (`fe_order=2`, DMI, Fredkin–Koehler FEM-BEM, oblique roller/LK/PML/SpongeAbl, `PicosecondLaserStrain`, 2.5D E2E dispatch, multi-$k$ `FrequencyResponse`) fail closed. |
 | FEM | GPU | `implemented` | Executable congruently-scaled 3D P1 complex `cuDSS` (`CUDSS_C_64F`, full `CUDSS_PHASE_FACTORIZATION`, `NPIVOTS == 0`) Shift-and-Invert Block-Ritz eigensolver (including lossless Hermitian `cuDSS` Sylvester inertia window slicing) and frequency-sweep driven response E2E (`magnon_polaron_gpu_ritz.cu` & `crates/fullmag-runner/src/fem/magnon_polaron.rs`); identical fail-closed scope as FEM CPU. |
 | FDM | CPU | `implemented` | Executable congruently-scaled 1D-in-$z$ Virieux staggered Floquet–Bloch multilayer $(k_x, k_y, \omega)$ eigensolver (`oneMKL LAPACK zgeev` via `Fullmag::MklGnuThread`, `libgomp.so.1` ONLY, exact thin-film/multilayer dynamic demag $\widehat{\mathsf{N}}_{k,k'}$, Melcher $\widehat{\mathbf{K}}_{uu}^{\text{rot}}$ Goldstone preservation, exact static-Schur / dynamic-viscous boundary ghost shear closure, $\mathcal{M}_{\text{track}}$ `branch_id`) AND 3D Virieux Harmonic Balance driven response (`oneMKL PARDISO mtype=13` reusing Phase 11 symbolic analysis across frequencies, `04 §3.4.5` per-block residual certification $\le 10^{-8}$, `m_complex` on `fdm_base.grid`, `absorbed_power_density` in $[\mathrm{W/m^3}]$). Double precision only; `Float32`, scalar/spatial DMI, `Lebedev4Grid`, `PlaneStress2D`, non-periodic/non-uniform lateral 1D-$z$ eigen, `AdeCfsPml` / $k \neq 0$ / periodic-demag / multi-$k$ 3D `FrequencyResponse`, STT/SOT/Oersted/frozen-spins/thermal, and uncertified `EquilibriumMechanicalStateIR` fail closed. |
-| FDM | GPU | `implemented` | Executable congruently-scaled 1D-in-$z$ Virieux staggered Floquet–Bloch eigensolver via CUDA 12.6 `cusolverDnXgeev` (`CUDA_C_64F`, ZERO silent CPU fallback) AND 3D Virieux Harmonic Balance driven response via NVIDIA `cuDSS` (`CUDSS_C_64F`, `CUDSS_DATA_INFO == 0`, `CUDSS_DATA_NPIVOTS == 0`) with receipt-accounted CUDA transfers (`floquet_dispersion_1d.cu` & `crates/fullmag-runner/src/fdm/spectral.rs`); identical fail-closed scope as FDM CPU. |
+| FDM | GPU | `implemented` | Executable congruently-scaled 1D-in-$z$ Virieux staggered Floquet–Bloch eigensolver via CUDA 12.6 `cusolverDnXgeev` (`CUDA_C_64F`, ZERO silent CPU fallback) AND 3D Virieux Harmonic Balance driven response via NVIDIA `cuDSS` (`CUDSS_C_64F`, `CUDSS_DATA_INFO == 0`, physical block residuals and explicit pivot measurement status) with receipt-accounted CUDA transfers (`floquet_dispersion_1d.cu` & `crates/fullmag-runner/src/fdm/spectral.rs`); identical fail-closed scope as FDM CPU. |
 
 ---
 
@@ -60,6 +60,38 @@ $C_{44} = 76.4\,\mathrm{GPa}$, $M_s = 140\,\mathrm{kA/m}$):
   \Delta H_{\text{mel},0}^{[001]} = \frac{2 B_1^2}{\mu_0 M_s(C_{11} - C_{12})} = \mathbf{8.535\,\mathrm{A/m}}, \qquad
   \Delta H_{\text{mel},0}^{[111]} = \frac{B_2^2}{\mu_0 M_s C_{44}} = \mathbf{36.040\,\mathrm{A/m}}.
   $$
+
+A cubic FEM verification problem uses a uniform equilibrium along $+z$ and
+symmetry planes at $x_{\min}$, $y_{\min}$ and $z_{\min}$. Each plane sets the
+normal displacement to zero and allows sliding in the tangent directions.
+With no static body force, minimization of the cubic elastic and traceless
+magnetoelastic energies gives $a=B_1/[3(C_{11}-C_{12})]$ and
+$\mathbf u_0=(a(x-x_{\min}),a(y-y_{\min}),-2a(z-z_{\min}))$.
+The shear strain and magnetic torque both vanish. A Tet4 mesh reproduces this
+affine displacement exactly up to the static solve tolerance. The driven
+and eigenmode checks compare the producer's nodal magnetization with the
+spectral reference and use the parent vertex map when comparing displacement.
+
+For $s=m\cdot u$ along the magnetic easy axis, the uniaxial energy density is
+$e_u=-K_{u1}s^2-K_{u2}s^4$. Its derivatives along $s$ are
+$e'_u=-2K_{u1}s-4K_{u2}s^3$, $e''_u=-2K_{u1}-12K_{u2}s^2$, and
+$e^{\prime\prime\prime}_u=-24K_{u2}s$. The FEM magnetic Hessian and lattice rotation use this same convention.
+
+For the FEM cubic anisotropy, let $x_i = m\cdot c_i$ in the magnetic crystal axes,
+$\sigma=x_1^2x_2^2+x_2^2x_3^2+x_3^2x_1^2$ and $\pi=x_1^2x_2^2x_3^2$.
+The energy density is $e=K_{c1}\sigma+K_{c2}\pi+K_{c3}\sigma^2$ in $\mathrm{J/m^3}$.
+The laboratory Hessian is the rotated sum of $(K_{c1}+2K_{c3}\sigma)\nabla^2\sigma$,
+$K_{c2}\nabla^2\pi$ and $2K_{c3}\nabla\sigma\,\nabla\sigma^T$. The cubic frame is
+independent of the elastic tensor frame. A supplied nodal coefficient is interpolated
+at each integration point. A `stress_free` reference shifts each supplied $K_{c1}$
+value by the owning magnetic body's $\Delta K_{c1}^{ms}$ before interpolation.
+For a nonzero shift the intrinsic cubic axes must agree with the elastic axes up to
+cubic symmetry, including when the intrinsic coefficients are purely nodal.
+The Melcher energy, rotational stiffness and mixed stress
+derivatives use the same local cubic law. The local polynomial has degree eight when
+$K_{c3}$ is present. The symmetric eight-point differentiation stencil used for its
+mixed blocks is exact for this polynomial in exact arithmetic. Spatial quadrature
+is elevated for these terms; nonuniform normalized spin textures require mesh convergence.
 
 ### 2.2 Coupled first-order pencil $L_{\text{mp}}\Psi = \lambda B_{\text{mp}}\Psi$ and exact Schur elimination of $\delta\mathbf{v}$
 
@@ -114,6 +146,58 @@ A_{\phi q} & 0 & P
   factorized matrix dimension from $2N_{\text{FM}} + N_\phi + 6N_{\text{mech}}$ to
   $N_{\text{aug}} = 2N_{\text{FM}} + N_\phi + 3N_{\text{mech}}$ while preserving exact Hermiticity
   (after scaling row $\phi$ by $-\mu_0$) in the lossless limit $\alpha = 0, D_{uu} = 0$.
+
+`SaveMode` selects eigenfields by raw slot or tracked branch within the requested
+samples. Sample indices and path labels form a union, and `all_modes=True`
+selects every computed mode at those samples. The scalar dispersion retains
+the solver indices. Each selected mode links to little-endian float64 files in
+`eigen/mode_fields/sample_NNNN/mode_NNNN/`. Complex pairs are ordered real then
+imaginary, with time factor $\exp(+i\omega t)$. The native eigenvector has an
+arbitrary common amplitude and phase. The tangent coordinates $q_1,q_2$ are
+dimensionless, and the recovered displacement coordinates are in meters.
+
+FEM publishes the two tangent coordinates and three Cartesian displacement
+components in parent-vertex order. Its Cartesian magnetic view is
+$\delta\mathbf m=q_1\mathbf e_1+q_2\mathbf e_2$ in the native equilibrium frame.
+FDM publishes one lateral Fourier profile through the mechanical stack. The
+origin and cell sizes define the coordinates. Within a reference cell, the
+magnetic pair is at $(1/2,1/2,1/2)$ and the offsets of $u_x,u_y,u_z$ are
+$(0,1/2,1/2)$, $(1/2,0,1/2)$ and $(1/2,1/2,0)$. Passive layers have zero
+magnetic amplitude. Open stacks include both exterior normal faces, with zero
+amplitude on constrained faces. Periodic stacks contain each normal face once.
+For a purely acoustic eigenvector the Cartesian view is displacement. On FDM
+it collocates both faces of each component using its Bloch phase. The three
+native staggered fields can be read independently. The mixed YIG/GGG readback
+is exercised by T14 and the equivalent periodic FEM vertices by T15b.
+
+The FEM nodal field stored by the native ABI is the periodic complex displacement envelope.
+Every member of a periodic equivalence class receives the same reduced amplitude. The physical
+Bloch phasor at node $x$ is the envelope multiplied by $\exp(-i k\cdot x)$.
+At Γ the driven FDM phasor at a mechanical cell center is the arithmetic
+mean of the two displacement phasors on its staggered faces along each component.
+`SaveResponse("u_complex")` stores these values in meters, including passive
+mechanical material, in a Zarr array with axes `[z,y,x,component,complex]`.
+Its active-cell mean and maximum vector modulus reproduce the two scalar outputs.
+For FDM harmonic balance, a cuDSS pivot count carries the status `measured`,
+`unsupported` or `not_applicable`. A successful factorization on a device
+without this diagnostic is certified by its original SI block residuals.
+An error reading an available diagnostic fails the solve. FEM reports the maximum
+measured cuDSS pivot count for a sweep or path in `cudss_npivots_max`, together
+with its status. A lossless Hermitian inertia count requires a measured zero.
+Each active magnetic, potential and mechanical residual must be finite before
+the solver accepts a forced response or a positive-frequency mode.
+
+For FEM driven response, `SaveResponse("u_complex")` publishes these values in meters
+at `response/field_payloads.zarr/frequency_NNNN/u_complex`. Each frequency point and
+both sweep manifests link to its array. Its shape is `[parent mesh nodes, 3, 2]`, with
+Cartesian `x,y,z` and real/imaginary parts in that order. Constrained components and
+nodes outside the mechanical domain have zero amplitude. The field uses the time
+convention $\exp(+i\omega t)$.
+For the periodic FDM demagnetizing image sum, combine the numerator decay across the stack
+with the layer-separation exponent before exponentiation. The nearest image on the opposite
+side of a thick periodic stack has a finite contribution even when $\exp(-qL_z)$ underflows. A finite
+stack with two physical end faces admits standing modes through its thickness and a lateral
+Bloch vector $(k_x,k_y,0)$. A nonzero $k_z$ requires identification of the two ends.
 
 ### 2.3 Mandatory diagonal congruence scaling ($S_L^{\mathsf{T}}, S$)
 
@@ -279,8 +363,52 @@ acoustic directional power ratios $b_{\text{ac},2}/a_{\text{ac},1}$ ($Z_{\text{a
 
 ---
 
+For a driven scan the reported phase is $\arg z$ in radians of the same complex
+component whose modulus gives `response_amplitude`. The point records the component basis
+and its index. Elastic-only spectra use displacement in metres. Mixed spectra use the
+dimensionless magnetic response. A zero-amplitude phasor has undefined phase, represented
+by JSON null and `undefined_zero_amplitude`. For a mixed system, the dimensionless SI
+`susceptibility_tensor` is the response of the mean magnetic moment density to three
+independent unit Cartesian field envelopes, in A/m. Each column solves the same
+linearized impedance with zero acoustic excitation. For the $e^{+i\omega t}$ convention,
+$\chi_{ij}=b_i^H q_j/(\mu_0 V_{\mathrm{FM}})$, where $q_j$ is the physical tangent
+response and $(b_i)_{na}=\mu_0\int_{\Omega_\mathrm{FM}} M_s N_n e_{a,n,i}\,dV$.
+FDM uses the active magnetic cells and their volumes. FEM integrates its nodal tangent
+basis and spatial $M_s$ over magnetic elements. This is the volume mean of
+$M_s\,\delta m_i$ per applied $H_j$. At finite Bloch wavevector it refers to the
+periodic envelope. Point artifacts store Cartesian response rows, drive columns, and
+real/imaginary pairs, together with the magnetic volume and each column's physical
+block residual. The authored fields and tractions still determine the reported
+displacement and absorbed power. The modal $\chi_{\rm ph}$ belongs to an eigenpair.
+
+In the 3D FDM harmonic balance, `strain_complex` reports the symmetric displacement
+gradient. Normal components use opposing staggered faces. Shear components use half
+the mean engineering shear of four incident edges, including each solved traction
+ghost. Normal stresses use the actual cell constitutive coefficients. For shear the
+solver forms $(C_e+i\omega\eta_e)\gamma_e$ on each edge and adds the adjacent-cell
+anisotropy and linearized magnetoelastic stress with the same weights as the force
+operator. The cell output averages those edge tractions. Both phasors use component
+order $xx,yy,zz,yz,xz,xy$. The symmetric stress in pascals excludes antisymmetric
+rotational stress. Air cells are zero outside the active mechanical domain.
+
 (mp-fd-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
+
+The quasistatic stage handoff binds the displacement file to the residual
+measured on the same accepted step. Its producer records the run, stage, step,
+resolved static plan, topology and final magnetization. The spectral consumer
+checks the displacement bytes, the topology and the magnetization before
+linearizing. The source plan identifies the material, constraints and loads of
+the preceding relaxation, including static loads that need not occur in a sweep.
+For independent input files the residual is supplied by the author. A
+SHA-256 pin verifies those file bytes. Spectral output records the source of
+the residual so an externally supplied value can be distinguished from a
+solver measurement.
+
+The native study runner exports the coupled response from the mechanical and magnetic
+degrees of freedom. The accepted FEM worker uses a magnetic FMR publication schema.
+Its preflight reports `accepted_coupled_driven_artifacts_unsupported` before a
+coupled solve can consume a solver allocation or publish fields.
 
 - **Requested intent and resolved execution:** Preserves requested product split (`modal_eigen` vs.
   `driven_response`), `include_mechanics`, damping policy, and frequency window separately from
@@ -311,6 +439,39 @@ acoustic directional power ratios $b_{\text{ac},2}/a_{\text{ac},1}$ ($Z_{\text{a
 ---
 
 (mp-fd-discrete-realization)=
+### Published FEM branch assignments
+
+The modal sweep compares displacement and tangent magnetization on their assembled reduced
+degrees of freedom. At adjacent samples $a,b$ it stores $q_a^H M_G q_b$ and
+$u_a^H M_{uu}u_b$, together with both sector norms. These products include consistent
+off-diagonal element masses, spatial material weighting and periodic identification.
+The common angular frequency is the arithmetic mean of the positive modal frequencies
+in the sweep. The normalized modulus of $q_a^H M_G q_b + \omega_{\rm ref}u_a^H M_{uu}u_b$
+determines the descending one-to-one assignment, with indices breaking exact score ties.
+Unmatched samples receive fresh labels. The spectrum and dispersion CSV publish the
+same labels. The eigen solver diagnostics record the metric and angular frequency.
+The native postprocessor operates on the reduced CPU or CUDA eigenvectors after the solve.
+
+### Lowest positive frequency
+
+`Lowest` selects eigenvalues in ascending order of $\operatorname{Re}\omega>0$, with multiplicity.
+For a stable conservative pencil, eliminating the negative definite potential block gives a
+positive physical energy on the complement of the rigid kernel. A pure displacement null
+vector contributes one negative direction to $Z(0^+)$ through $-\omega^2 M_{uu}$.
+If $r$ such directions span the kernel, the number of positive modes below a regular
+endpoint $b$ equals $n_-(Z(b))-n_\phi-r$. The lower slice endpoint must have zero
+positive count. An inertia count at an arbitrary small positive frequency alone cannot
+establish that property. Every regular slice is verified against the number of independent
+eigenvectors and the original SI block residuals before returning the requested prefix.
+
+With damping or an unresolved conservative kernel, a bounded complete finite spectrum
+eliminates the algebraic potential. In descriptor order $(D,\phi)$ with $D=(q,u,v)$,
+solving $[iB_{:D},-L_{:\phi}]X=L_{:D}$ yields $T=X_D$ and $\phi=X_\phi z_D$.
+The eigenvalues of $T$ are the dimensionless finite roots. The reference angular frequency
+rescales these roots and sets no physical frequency cutoff. Roots at zero and purely
+relaxational roots do not count as positive oscillations. Size, separation and residual
+checks can report an unresolved `Lowest` request before publishing a mode.
+
 ## 8. Discrete realization (`SLEPc`, parallel `MUMPS` HBAR inertia, complex `cuDSS`, 2.5D waveguide, 1D-in-$z$ FDM)
 
 1. **Real-split `SLEPc` (`EPS_GNHEP` default / `EPS_GHIEP` fallback):**
@@ -354,7 +515,7 @@ The coupled FEM $(k, \omega)$ magnon–polaron solver is implemented in:
 The coupled FDM $(k_x, k_y, \omega)$ 1D-in-$z$ multilayer Virieux Floquet–Bloch eigensolver and
 3D Virieux Harmonic Balance driven-response solver are implemented in:
 - `backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp` (`solve_floquet_1d_ext`, `solve_harmonic_balance_3d`, exact Virieux $\hat{d}_\alpha, \hat{\mu}_\alpha$ symbols, canonical FullMag $K_{u2}$ / $K_{c3}$ anisotropy with $SO(3)$ static $\boldsymbol{\omega}_0$ pullback, static-Schur / dynamic-viscous boundary ghost shear closure, Melcher $\widehat{\mathbf{K}}_{uu}^{\text{rot}}$, exact layer-averaged 1D-$z$ dynamic demag $\widehat{\mathsf{N}}_{k,k'}$, solid–air-safe interior $\mathbf{u}_0$ gradient reconstruction, `oneMKL LAPACK zgeev`, `oneMKL PARDISO mtype=13` with Phase 11 symbolic analysis reuse, and strict `04 §3.4.5` per-block operator-norm residual certification $\le 10^{-8}$),
-- `backends/fdm/gpu/cuda/elastodynamics/floquet_dispersion_1d.cu` (`gpu_cusolver_zgeev_colmajor` via CUDA 12.6 `cusolverDnXgeev` `CUDA_C_64F`, `gpu_cudss_harmonic_balance_sweep` via `cuDSS` `CUDSS_C_64F` with `NPIVOTS == 0` and receipt-accounted CUDA transfers),
+- `backends/fdm/gpu/cuda/elastodynamics/floquet_dispersion_1d.cu` (`gpu_cusolver_zgeev_colmajor` via CUDA 12.6 `cusolverDnXgeev` `CUDA_C_64F`, `gpu_cudss_harmonic_balance_sweep` via `cuDSS` `CUDSS_C_64F` with SI residuals and receipt-accounted CUDA transfers),
 - `crates/fullmag-runner/src/fdm/spectral.rs` (`execute_fdm_coupled_eigen`, `execute_fdm_coupled_frequency_response`, canonical Voigt isotropic $b_{\text{iso}} = -3\lambda_s\mu_{\text{Voigt}}$, strict `EquilibriumMechanicalStateIR` certification, independent sector damping policies, `m_complex` extraction on `fdm_base.grid`, and `absorbed_power_density` in $[\mathrm{W/m^3}]$).
 - Frozen C ABI compatibility note: `backends/fdm/api/c_api.cpp` retains the frozen v1 signature `fullmag_fdm_solve_floquet_1d_v1` as an explicit fail-closed stub (`FULLMAG_FDM_ERR_UNSUPPORTED`), while all production calls route through the append-only entrypoints `fullmag_fdm_solve_floquet_1d_ext_v1` and `fullmag_fdm_solve_harmonic_balance_3d_v1`.
 
@@ -417,6 +578,8 @@ Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/wo
 
 | Path | Symbol | Responsibility | Evidence status |
 |---|---|---|---|
+| `examples/validation/test_task13_fem_magnon_polaron_spectrum.py` | `test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed` | Checks the magnetization and affine displacement used to linearize the manufactured cubic FEM problem. | `implemented` |
+| `crates/fullmag-runner/src/mechanical_equilibrium.rs` | `capture_quasistatic` | Connects a converged quasistatic displacement and its measured residual to the spectral linearization. | `implemented` |
 | `packages/fullmag-py/src/fullmag/world.py` | `frequency_response_stage` | Existing stage-first frequency-response lowering and Floquet metadata entrypoint. | `implemented` |
 | `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp` | `apply_Aomega` | Existing phase-aware magnetic linearized dynamic pencil operator. | `implemented` |
 | `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp` | `assemble_coupled_magnon_polaron_3d` | 3D open/clamped/`floquet_airbox` coupled magnon–polaron pencil assembly with disjoint $K_{qq}^{\text{mel},0}$, $K_{uu}^{\text{rot}}(\mathbf{m}_0)$, $N_i^*$-conjugated $A_{qu}(\mathbf{k})$, and unscaled dynamic magnetostatics. | `implemented` |
@@ -429,5 +592,36 @@ Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/wo
 | `crates/fullmag-runner/src/fem/magnon_polaron.rs` | `execute_fem_coupled_magnon_polaron_frequency_response` | Strict `EquilibriumMechanicalStateIR` certification, coupled FEM CPU/GPU `FrequencyResponse` & `Eigenmodes` execution, and canonical spectral artifact emission. | `implemented` |
 | `backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp` | `solve_floquet_1d_ext` | Congruently-scaled 1D-in-$z$ Virieux staggered Floquet–Bloch multilayer eigensolver (`oneMKL LAPACK zgeev`), Melcher $\widehat{\mathbf{K}}_{uu}^{\text{rot}}$, exact 1D-$z$ dynamic demag $\widehat{\mathsf{N}}_{k,k'}$, Schur ghost elimination, unscaled certification, and $\mathcal{M}_{\text{track}}$ `branch_id`. | `implemented` |
 | `backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp` | `solve_harmonic_balance_3d` | Congruently-scaled 3D Virieux Harmonic Balance driven-response solver (`oneMKL PARDISO mtype=13` CPU / `cuDSS` GPU dispatch) with unscaled block residual and absorbed power certification. | `implemented` |
-| `backends/fdm/gpu/cuda/elastodynamics/floquet_dispersion_1d.cu` | `gpu_cusolver_zgeev_colmajor` | Genuine GPU 1D-in-$z$ Floquet eigensolver via CUDA 12.6 `cusolverDnXgeev` (`CUDA_C_64F`) and GPU 3D Harmonic Balance via complex `cuDSS` (`CUDSS_C_64F`, `NPIVOTS == 0`) with receipt-accounted transfers. | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/floquet_dispersion_1d.cu` | `gpu_cusolver_zgeev_colmajor` | Genuine GPU 1D-in-$z$ Floquet eigensolver via CUDA 12.6 `cusolverDnXgeev` (`CUDA_C_64F`) and GPU 3D Harmonic Balance via complex `cuDSS` (`CUDSS_C_64F`, physical residuals and pivot telemetry) with receipt-accounted transfers. | `implemented` |
 | `crates/fullmag-runner/src/fdm/spectral.rs` | `execute_fdm_coupled_eigen` | Production FDM CPU/GPU runner wiring for `FdmEigenPlanIR` and `FdmFrequencyResponsePlanIR`, strict `EquilibriumMechanicalStateIR` validation, independent sector damping policies, and canonical artifact emission. | `implemented` |
+
+### Baza zespolonego pola magnetycznego w odpowiedzi wymuszonej
+
+W FEM pole `m_complex` zachowuje kolejność par zespolonych $q_1,q_2$ w węźle
+rodzica. Metadane `m_complex_metadata` podają lokalną bazę styczną. Tablica
+Zarr `delta_m_complex` zawiera bezwymiarową amplitudę
+$\delta\mathbf m=q_1\mathbf e_1+q_2\mathbf e_2$ w bazie globalnej XYZ na tych
+samych węzłach. Oba pola zachowują periodyczną obwiednię Blocha. W FDM
+`m_complex` zawiera tę globalną amplitudę w środkach komórek magnetycznych.
+
+### Zespolone odkształcenie i naprężenie na elementach FEM
+
+Średnia po objętości każdego aktywnego elementu $e$ korzysta z tej samej
+reguły MFEM, transformacji geometrii i klas periodycznych co macierze 3D.
+Dla obwiedni $\exp(-i\mathbf k\cdot\mathbf r)$ przyjmujemy
+$D_k N=\nabla N-i\mathbf k N$ i $\gamma=B_k u$ w konwencji inżynierskiej.
+`strain_complex` publikuje sześć składowych $\langle\epsilon\rangle_e$
+w kolejności $xx,yy,zz,yz,xz,xy$, ze ścinaniami $\gamma_j/2$.
+`stress_complex` publikuje w Pa średnią symetrycznego naprężenia
+$\langle (C+i\omega(\eta+\beta_R C))\gamma+
+\operatorname{sym}(\partial_m\sigma_{mag})\,\delta m\rangle_e$.
+Macierze materiałowe są stałe w obrębie elementu. Pochodna magnetostrykcji,
+interpolowana magnetyzacja równowagowa oraz lokalne ramy styczne korzystają
+z kwadratury sprzężenia magnetosprężystego. Tarcie masowe i antysymetryczne
+naprężenie rotacyjne pozostają w odpowiednich równaniach dynamicznych.
+
+Oba bufory mają osie `[parent_mesh_element, tensor_component, complex]`.
+Poza mechaniczną podsiatką wartości są zerowe. Dla dyskretyzacji pierwszego
+rzędu elementami mechanicznymi mogą być Tet4, Prism6 i Hex8. Pyramid5 jest
+obsługiwany w powietrzu. Pyramid5 z mechanicznym znacznikiem materiałowym
+lub inny niż pierwszy rząd wymaga zatrzymania przed rozwiązaniem.

@@ -27,36 +27,10 @@ static void set_abs_cuda_error(Context &ctx, const char *stage, cudaError_t err)
     ctx.last_error = std::string("fdm_gpu_cuda.absorbers_drives.") + stage + ": " + cudaGetErrorString(err);
 }
 
-__device__ inline void eval_pml_axis_device(
-    const DevicePmlAxis &ax,
-    double coord_m,
-    double &d_out,
-    double &kappa_out,
-    double &alpha_out)
+__device__ inline void eval_pml_axis_device(const DevicePmlAxis &axis, double coordinate,
+    PmlOwners owners, double &d, double &kappa, double &alpha)
 {
-    double xi = 0.0;
-    if (ax.active_minus && ax.width_m > 0.0) {
-        const double depth = ax.width_m - (coord_m - ax.axis_min_m);
-        if (depth > 0.0) {
-            const double s = fmin(fmax(depth / ax.width_m, 0.0), 1.0);
-            xi = fmax(xi, s);
-        }
-    }
-    if (ax.active_plus && ax.width_m > 0.0) {
-        const double depth = ax.width_m - (ax.axis_max_m - coord_m);
-        if (depth > 0.0) {
-            const double s = fmin(fmax(depth / ax.width_m, 0.0), 1.0);
-            xi = fmax(xi, s);
-        }
-    }
-    if (xi <= 0.0) {
-        d_out = 0.0; kappa_out = 1.0; alpha_out = 0.0;
-        return;
-    }
-    const double xp = pow(xi, ax.poly_order);
-    d_out = ax.d_max * xp;
-    kappa_out = 1.0 + (ax.kappa_max - 1.0) * xp;
-    alpha_out = ax.alpha_max * (1.0 - xi);
+    eval_pml_profiles(axis.profiles, axis.count, coordinate, owners, d, kappa, alpha);
 }
 
 __device__ inline void pml_update_coeffs_device(
@@ -265,7 +239,7 @@ __global__ void pml_stretch_cell_strains_kernel(
     const DevicePmlAxis axes[3] = {ax0, ax1, ax2};
     for (int a = 0; a < 3; ++a) {
         double d = 0.0, kappa = 1.0, alpha = 0.0;
-        eval_pml_axis_device(axes[a], pos[a], d, kappa, alpha);
+        eval_pml_axis_device(axes[a], pos[a], PmlOwners{{mat_mask[c]}}, d, kappa, alpha);
         if (d <= 0.0 && fabs(kappa - 1.0) <= 1.0e-15) continue;
         const double raw = cell_eps_voigt[6u * c + a];
         double psi = psi_cell_eps[3u * c + a];
@@ -287,6 +261,7 @@ __global__ void pml_stretch_edge_kinematics_kernel(
     double dx, double dy, double dz,
     DevicePmlAxis ax_p, DevicePmlAxis ax_q,
     const DeviceEdgeInfo *__restrict__ edges,
+    const uint16_t *__restrict__ mat_mask,
     const double *__restrict__ ux,
     const double *__restrict__ uy,
     const double *__restrict__ uz,
@@ -313,8 +288,8 @@ __global__ void pml_stretch_edge_kinematics_kernel(
     const uint8_t q = (fam == kEdgeXy) ? 1u : 2u;
     double dq = 0.0, kq = 1.0, aq = 0.0;
     double dp = 0.0, kp = 1.0, ap = 0.0;
-    eval_pml_axis_device(ax_q, pos[q], dq, kq, aq);
-    eval_pml_axis_device(ax_p, pos[p], dp, kp, ap);
+    eval_pml_axis_device(ax_q, pos[q], pml_edge_owners(e, mat_mask), dq, kq, aq);
+    eval_pml_axis_device(ax_p, pos[p], pml_edge_owners(e, mat_mask), dp, kp, ap);
     if (dq <= 0.0 && dp <= 0.0 && fabs(kq - 1.0) <= 1.0e-15 && fabs(kp - 1.0) <= 1.0e-15) return;
 
     double g1_raw = 0.0, g2_raw = 0.0;
@@ -351,6 +326,7 @@ __global__ void pml_stress_divergence_kernel(
     double ox, double oy, double oz,
     double dx, double dy, double dz,
     DevicePmlAxis ax0, DevicePmlAxis ax1, DevicePmlAxis ax2,
+    const uint16_t *__restrict__ mat_mask,
     const DeviceFaceInfo *__restrict__ faces_x,
     const DeviceFaceInfo *__restrict__ faces_y,
     const DeviceFaceInfo *__restrict__ faces_z,
@@ -392,9 +368,9 @@ __global__ void pml_stress_divergence_kernel(
         if (info.active && !info.is_dirichlet) {
             const double px = ox + ix * dx, py = oy + (iy + 0.5) * dy, pz = oz + (iz + 0.5) * dz;
             double dx_d, dx_k, dx_a, dy_d, dy_k, dy_a, dz_d, dz_k, dz_a;
-            eval_pml_axis_device(ax0, px, dx_d, dx_k, dx_a);
-            eval_pml_axis_device(ax1, py, dy_d, dy_k, dy_a);
-            eval_pml_axis_device(ax2, pz, dz_d, dz_k, dz_a);
+            eval_pml_axis_device(ax0, px, pml_face_owners(info, mat_mask), dx_d, dx_k, dx_a);
+            eval_pml_axis_device(ax1, py, pml_face_owners(info, mat_mask), dy_d, dy_k, dy_a);
+            eval_pml_axis_device(ax2, pz, pml_face_owners(info, mat_mask), dz_d, dz_k, dz_a);
             if (dx_d > 0.0 || dy_d > 0.0 || dz_d > 0.0) {
                 const double vf = info.control_volume;
                 double delta_f = 0.0;
@@ -428,9 +404,9 @@ __global__ void pml_stress_divergence_kernel(
         if (info.active && !info.is_dirichlet) {
             const double px = ox + (ix + 0.5) * dx, py = oy + iy * dy, pz = oz + (iz + 0.5) * dz;
             double dx_d, dx_k, dx_a, dy_d, dy_k, dy_a, dz_d, dz_k, dz_a;
-            eval_pml_axis_device(ax0, px, dx_d, dx_k, dx_a);
-            eval_pml_axis_device(ax1, py, dy_d, dy_k, dy_a);
-            eval_pml_axis_device(ax2, pz, dz_d, dz_k, dz_a);
+            eval_pml_axis_device(ax0, px, pml_face_owners(info, mat_mask), dx_d, dx_k, dx_a);
+            eval_pml_axis_device(ax1, py, pml_face_owners(info, mat_mask), dy_d, dy_k, dy_a);
+            eval_pml_axis_device(ax2, pz, pml_face_owners(info, mat_mask), dz_d, dz_k, dz_a);
             if (dx_d > 0.0 || dy_d > 0.0 || dz_d > 0.0) {
                 const double vf = info.control_volume;
                 double delta_f = 0.0;
@@ -464,9 +440,9 @@ __global__ void pml_stress_divergence_kernel(
         if (info.active && !info.is_dirichlet) {
             const double px = ox + (ix + 0.5) * dx, py = oy + (iy + 0.5) * dy, pz = oz + iz * dz;
             double dx_d, dx_k, dx_a, dy_d, dy_k, dy_a, dz_d, dz_k, dz_a;
-            eval_pml_axis_device(ax0, px, dx_d, dx_k, dx_a);
-            eval_pml_axis_device(ax1, py, dy_d, dy_k, dy_a);
-            eval_pml_axis_device(ax2, pz, dz_d, dz_k, dz_a);
+            eval_pml_axis_device(ax0, px, pml_face_owners(info, mat_mask), dx_d, dx_k, dx_a);
+            eval_pml_axis_device(ax1, py, pml_face_owners(info, mat_mask), dy_d, dy_k, dy_a);
+            eval_pml_axis_device(ax2, pz, pml_face_owners(info, mat_mask), dz_d, dz_k, dz_a);
             if (dx_d > 0.0 || dy_d > 0.0 || dz_d > 0.0) {
                 const double vf = info.control_volume;
                 double delta_f = 0.0;
@@ -511,31 +487,31 @@ __global__ void fdt_langevin_half_kick_kernel(
     const uint64_t seed_mix = seed ^ (static_cast<uint64_t>(half_kick_id) * 0x9e3779b97f4a7c15ULL);
     if (i < n_fx) {
         const auto &info = faces_x[i];
-        if (info.active && !info.is_dirichlet && info.rayleigh_damping > 0.0 && info.mass > 0.0) {
+        if (info.active && !info.is_dirichlet && info.thermal_mass_damping > 0.0 && info.mass > 0.0) {
             curandStatePhilox4_32_10_t st;
             curand_init(seed_mix, i, static_cast<unsigned long long>(step_id), &st);
             const double z = curand_normal_double(&st);
-            const double dv = sqrt(info.rayleigh_damping * kBoltzmann * temperature_k * dt_sub / info.mass) * z;
+            const double dv = sqrt(info.thermal_mass_damping * kBoltzmann * temperature_k * dt_sub / info.mass) * z;
             vx_pad[dims.compact_fx_to_padded(static_cast<int32_t>(i))] += dv;
         }
     }
     if (i < n_fy) {
         const auto &info = faces_y[i];
-        if (info.active && !info.is_dirichlet && info.rayleigh_damping > 0.0 && info.mass > 0.0) {
+        if (info.active && !info.is_dirichlet && info.thermal_mass_damping > 0.0 && info.mass > 0.0) {
             curandStatePhilox4_32_10_t st;
             curand_init(seed_mix, n_fx + i, static_cast<unsigned long long>(step_id), &st);
             const double z = curand_normal_double(&st);
-            const double dv = sqrt(info.rayleigh_damping * kBoltzmann * temperature_k * dt_sub / info.mass) * z;
+            const double dv = sqrt(info.thermal_mass_damping * kBoltzmann * temperature_k * dt_sub / info.mass) * z;
             vy_pad[dims.compact_fy_to_padded(static_cast<int32_t>(i))] += dv;
         }
     }
     if (!plane_stress_2d && i < n_fz) {
         const auto &info = faces_z[i];
-        if (info.active && !info.is_dirichlet && info.rayleigh_damping > 0.0 && info.mass > 0.0) {
+        if (info.active && !info.is_dirichlet && info.thermal_mass_damping > 0.0 && info.mass > 0.0) {
             curandStatePhilox4_32_10_t st;
             curand_init(seed_mix, n_fx + n_fy + i, static_cast<unsigned long long>(step_id), &st);
             const double z = curand_normal_double(&st);
-            const double dv = sqrt(info.rayleigh_damping * kBoltzmann * temperature_k * dt_sub / info.mass) * z;
+            const double dv = sqrt(info.thermal_mass_damping * kBoltzmann * temperature_k * dt_sub / info.mass) * z;
             vz_pad[dims.compact_fz_to_padded(static_cast<int32_t>(i))] += dv;
         }
     }
@@ -553,16 +529,8 @@ bool elasto_absorbers_drives_init(
 
     /* 1. Configure ADE-CFS-PML axes (skipping periodic axes!) */
     ws->pml.enabled = false;
-    for (int a = 0; a < 3; ++a) {
-        auto &ax = ws->pml.axes[a];
-        ax = DevicePmlAxis{};
-        ax.kappa_max = 1.0;
-        ax.poly_order = 3.0;
-        ax.axis_min_m = ws->origin[a];
-        const uint32_t n_a = (a == 0) ? ws->nx : ((a == 1) ? ws->ny : ws->nz);
-        const double h_a = (a == 0) ? ws->dx : ((a == 1) ? ws->dy : ws->dz);
-        ax.axis_max_m = ws->origin[a] + static_cast<double>(n_a) * h_a;
-    }
+    std::vector<PmlFaceProfile> profiles[3];
+    std::vector<PmlBounds> pml_extents;
 
     double v_max = 1.0;
     for (size_t i = 1; i < ws->h_materials.size(); ++i) {
@@ -594,16 +562,30 @@ bool elasto_absorbers_drives_init(
             const double d_max = -(p + 1.0) * v_max * std::log(r0) / (2.0 * width);
             const bool is_plus = (fc % 2) == 1;
             ws->pml.enabled = true;
-            auto &ax = ws->pml.axes[axis];
-            if (is_plus) ax.active_plus = 1u; else ax.active_minus = 1u;
-            ax.width_m = std::max(ax.width_m, width);
-            ax.d_max = std::max(ax.d_max, d_max);
-            ax.kappa_max = std::max(ax.kappa_max, 1.0);
-            ax.alpha_max = std::max(ax.alpha_max, alpha_max);
+            if (pml_extents.empty()) {
+                pml_extents = pml_bounds(ws->h_material_id_mask, ws->h_materials.size() - 1, ws->origin,
+                    {ws->nx, ws->ny, ws->nz}, {ws->dx, ws->dy, ws->dz}, ext && ext->bc_owner_material_id);
+            }
+            const uint32_t owner = ext && ext->bc_owner_material_id ? ext->bc_owner_material_id[i] : 0;
+            if (owner >= pml_extents.size() || !std::isfinite(pml_extents[owner][is_plus][axis])) {
+                ctx.last_error = "fdm_gpu_cuda: empty or unknown PML material";
+                return false;
+            }
+            profiles[axis].push_back({owner, is_plus, pml_extents[owner][is_plus][axis], width, d_max, alpha_max});
         }
     }
 
     if (ws->pml.enabled) {
+        for (int a = 0; a < 3; ++a) {
+            if (profiles[a].empty()) continue;
+            auto &axis = ws->pml.axes[a];
+            const size_t bytes = profiles[a].size() * sizeof(PmlFaceProfile);
+            auto err = context_gpu_workspace_cuda_malloc(ctx, reinterpret_cast<void **>(&axis.profiles), bytes);
+            if (err == cudaSuccess)
+                err = fullmag_fdm_receipt_cuda_memcpy(ctx, axis.profiles, profiles[a].data(), bytes, cudaMemcpyHostToDevice);
+            if (err != cudaSuccess) { set_abs_cuda_error(ctx, "pml_profiles", err); return false; }
+            axis.count = static_cast<uint32_t>(profiles[a].size());
+        }
         auto alloc_pml = [&](double *&ptr, uint64_t count, const char *label) -> bool {
             const uint64_t n = std::max<uint64_t>(count, 1u);
             const cudaError_t err = context_gpu_workspace_cuda_malloc(ctx, reinterpret_cast<void **>(&ptr), n * sizeof(double));
@@ -714,6 +696,7 @@ void elasto_absorbers_drives_free(Context &ctx) {
             p = nullptr;
         }
     };
+    for (auto &axis : ws->pml.axes) { freep(axis.profiles); axis.count = 0; }
     freep(ws->pml.psi_cell_eps); freep(ws->pml.psi_cell_eps_pre); freep(ws->pml.psi_cell_eps_pred);
     freep(ws->pml.psi_face_x); freep(ws->pml.psi_face_y); freep(ws->pml.psi_face_z);
     freep(ws->pml.psi_face_x_pre); freep(ws->pml.psi_face_y_pre); freep(ws->pml.psi_face_z_pre);
@@ -853,7 +836,7 @@ bool elasto_apply_pml_edge_stretch(
         pml_stretch_edge_kinematics_kernel<<<blocks, threads, 0, stream>>>(
             dims, fam, ws->edge_dims[fam][0], ws->edge_dims[fam][1], ws->edge_dims[fam][2],
             ws->origin[0], ws->origin[1], ws->origin[2], ws->dx, ws->dy, ws->dz,
-            ws->pml.axes[p], ws->pml.axes[q], ws->d_edges[fam],
+            ws->pml.axes[p], ws->pml.axes[q], ws->d_edges[fam], ws->d_material_id_mask,
             ws->u.x, ws->u.y, ws->u.z, dt_step, advance_memory,
             ws->pml.psi_edge_gamma[fam], ws->d_edge_eps[fam], ws->d_edge_omega[fam]);
     }
@@ -876,7 +859,7 @@ bool elasto_apply_pml_stress_divergence(
     const dim3 grd((max_x + blk.x - 1u) / blk.x, (max_y + blk.y - 1u) / blk.y, max_z);
     pml_stress_divergence_kernel<<<grd, blk, 0, stream>>>(
         dims, ws->origin[0], ws->origin[1], ws->origin[2], ws->dx, ws->dy, ws->dz,
-        ws->pml.axes[0], ws->pml.axes[1], ws->pml.axes[2],
+        ws->pml.axes[0], ws->pml.axes[1], ws->pml.axes[2], ws->d_material_id_mask,
         ws->d_faces_x, ws->d_faces_y, ws->d_faces_z,
         ws->d_cell_sigma_norm,
         ws->d_edge_sigma_sym[0], ws->d_edge_sigma_sym[1], ws->d_edge_sigma_sym[2],
