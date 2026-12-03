@@ -65,7 +65,7 @@
     },
     {
       "id": "generated-python",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/render.py",
       "symbol": "render_loaded_problem_as_script",
       "responsibility": "Emits stage-first Python with independent Demag and FDM policy calls."
     },
