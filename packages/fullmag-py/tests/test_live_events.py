@@ -123,6 +123,33 @@ def test_cleartext_non_loopback_url_with_auth_token_is_rejected(monkeypatch) -> 
             EventStream(bad_ws_url, token="remote-secret")
         with pytest.raises(ValueError, match="cleartext"):
             EventStream(bad_ws_url, headers={"Authorization": "Bearer remote-secret"})
+        with pytest.raises(ValueError, match="cleartext"):
+            EventStream(bad_ws_url, headers={"x-fullmag-operator-token": "operator-secret"})
+        with pytest.raises(ValueError, match="cleartext"):
+            EventStream(bad_ws_url, subprotocols=["fullmag.live.v1", "fullmag.auth.b64.abc"])
+
+    from fullmag.client.events import WebSocketConnection
+
+    with pytest.raises(ValueError, match="cleartext"):
+        WebSocketConnection.connect(
+            "ws://example.org/v2/sessions/s1/events/ws",
+            subprotocols=["fullmag.live.v1", "fullmag.auth.b64.abc"],
+        )
+    with pytest.raises(ValueError, match="cleartext"):
+        WebSocketConnection.connect(
+            "ws://example.org",
+            "/v2/sessions/s1/events/ws",
+            subprotocol="fullmag.live.v1, fullmag.auth.b64.abc",
+            timeout=1.0,
+        )
+    with pytest.raises(ValueError, match="cleartext"):
+        WebSocketConnection.connect(
+            "ws://example.org",
+            "/v2/sessions/s1/events/ws",
+            subprotocol="fullmag.live.v1",
+            timeout=1.0,
+            headers={"x-fullmag-operator-token": "operator-secret"},
+        )
 
     # HTTPS / WSS remote URLs and loopback HTTP / WS URLs with tokens are accepted.
     assert Client("https://example.org", token="remote-secret").url == "https://example.org"

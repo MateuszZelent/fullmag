@@ -198,11 +198,11 @@ where
     }
     let session_epoch = {
         let mut current = state.current_live_state.write().await;
+        let epoch = state.allocate_live_session_epoch()?;
         state.bound_session.closed_tx.send_replace(false);
-        let epoch = state
+        state
             .current_live_session_epoch
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
+            .store(epoch, Ordering::Release);
         *current = Some(snapshot);
         epoch
     };

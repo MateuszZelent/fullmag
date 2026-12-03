@@ -23,16 +23,32 @@ mod development_workspace_probe;
 pub(crate) const LOCALHOST_HTTP_HOST: &str = "localhost";
 pub(crate) const LOOPBACK_V4_OCTETS: [u8; 4] = [127, 0, 0, 1];
 
-// Keep the internal API target on IPv4 on Windows.  `localhost` may resolve
-// to an unrelated IPv6 listener (for example WSL or Docker port forwarding)
-// before the native Fullmag API bound to 127.0.0.1 gets a chance to answer.
-#[cfg(windows)]
+// Keep the internal API target on IPv4 loopback by default on all platforms so
+// discovery/health probes and live publication always address the exact same
+// host and `localhost` cannot resolve to an unrelated IPv6 listener (e.g. WSL
+// or Docker port forwarding) before the native Fullmag API on 127.0.0.1 answers.
 const DEFAULT_API_HOST: &str = "127.0.0.1";
-#[cfg(not(windows))]
-const DEFAULT_API_HOST: &str = LOCALHOST_HTTP_HOST;
 
 static RESOLVED_API_PORT: OnceLock<u16> = OnceLock::new();
 static RESOLVED_API_PORT_EXPLICIT: OnceLock<bool> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApiAuthEndpoint {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PinnedApiAuthTarget {
+    scheme: String,
+    host: String,
+    port: u16,
+    api_instance_id: String,
+}
+
+static PINNED_API_AUTH_TARGET: std::sync::RwLock<Option<PinnedApiAuthTarget>> =
+    std::sync::RwLock::new(None);
 
 /// Private manager input is legal only for a fresh development authoring hub.
 /// Check before preparing a script or touching startup state.
@@ -62,6 +78,72 @@ fn api_port_is_explicit() -> bool {
     RESOLVED_API_PORT_EXPLICIT.get().copied().unwrap_or(false)
 }
 
+fn normalize_api_auth_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
+fn format_url_host(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_api_auth_endpoint(url: &str) -> Option<ApiAuthEndpoint> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str().map(normalize_api_auth_host)?;
+    if host.is_empty() {
+        return None;
+    }
+    let port = parsed.port_or_known_default()?;
+    Some(ApiAuthEndpoint { scheme, host, port })
+}
+
+fn parse_explicit_api_url(raw: &str) -> Result<ApiAuthEndpoint> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .with_context(|| format!("FULLMAG_API_URL must be a valid http(s) URL, got '{trimmed}'"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        bail!("FULLMAG_API_URL scheme must be http or https, got '{scheme}'");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("FULLMAG_API_URL must not contain userinfo");
+    }
+    if !matches!(parsed.path(), "" | "/") || parsed.query().is_some() || parsed.fragment().is_some()
+    {
+        bail!("FULLMAG_API_URL must contain only scheme, host, and port");
+    }
+    let host = parsed
+        .host_str()
+        .map(normalize_api_auth_host)
+        .filter(|host| !host.is_empty())
+        .context("FULLMAG_API_URL must include a host")?;
+    let port = parsed
+        .port_or_known_default()
+        .context("FULLMAG_API_URL must include a valid port")?;
+    Ok(ApiAuthEndpoint { scheme, host, port })
+}
+
+fn configured_explicit_api_url() -> Result<Option<ApiAuthEndpoint>> {
+    match std::env::var("FULLMAG_API_URL") {
+        Ok(raw) if !raw.trim().is_empty() => parse_explicit_api_url(&raw).map(Some),
+        _ => Ok(None),
+    }
+}
+
 fn api_host_from_configured(configured: Option<&str>) -> String {
     configured
         .map(str::trim)
@@ -70,12 +152,68 @@ fn api_host_from_configured(configured: Option<&str>) -> String {
         .to_string()
 }
 
+fn api_scheme_and_host() -> (String, String) {
+    if std::env::var_os("FULLMAG_API_PORT").is_none() {
+        if let Ok(Some(endpoint)) = configured_explicit_api_url() {
+            return (endpoint.scheme, endpoint.host);
+        }
+    }
+    (
+        "http".to_string(),
+        api_host_from_configured(std::env::var("FULLMAG_API_HOST").ok().as_deref()),
+    )
+}
+
 fn api_host() -> String {
-    api_host_from_configured(std::env::var("FULLMAG_API_HOST").ok().as_deref())
+    api_scheme_and_host().1
 }
 
 pub(crate) fn api_base_url() -> String {
-    format!("http://{}:{}", api_host(), api_port())
+    let (scheme, host) = api_scheme_and_host();
+    format!("{}://{}:{}", scheme, format_url_host(&host), api_port())
+}
+
+fn pin_verified_api_auth_target(scheme: &str, host: &str, port: u16, api_instance_id: &str) {
+    let scheme = scheme.trim().to_ascii_lowercase();
+    let host = normalize_api_auth_host(host);
+    let api_instance_id = api_instance_id.trim().to_string();
+    if (scheme != "http" && scheme != "https")
+        || host.is_empty()
+        || port == 0
+        || api_instance_id.is_empty()
+    {
+        return;
+    }
+    let mut slot = PINNED_API_AUTH_TARGET
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some(PinnedApiAuthTarget {
+        scheme,
+        host,
+        port,
+        api_instance_id,
+    });
+}
+
+fn clear_pinned_api_auth_target() {
+    let mut slot = PINNED_API_AUTH_TARGET
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = None;
+}
+
+pub(crate) fn pinned_api_auth_instance_for_url(url: &str) -> Option<String> {
+    let target = parse_api_auth_endpoint(url)?;
+    let slot = PINNED_API_AUTH_TARGET
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slot.as_ref().and_then(|pinned| {
+        (!pinned.api_instance_id.is_empty()
+            && pinned.scheme == target.scheme
+            && pinned.host == target.host
+            && pinned.port == target.port)
+            .then(|| pinned.api_instance_id.clone())
+    })
 }
 
 pub(crate) fn swagger_ui_url() -> String {
@@ -147,6 +285,55 @@ pub(crate) fn internal_live_api_url(path: &str) -> String {
     )
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let normalized = normalize_api_auth_host(host);
+    normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1"
+}
+
+fn probe_https_fullmag_api_health(endpoint: &ApiAuthEndpoint) -> Option<FullmagApiHealthIdentity> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+    let url = format!(
+        "{}://{}:{}/healthz",
+        endpoint.scheme,
+        format_url_host(&endpoint.host),
+        endpoint.port
+    );
+    let response = client.get(&url).send().ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    if let Some(contract) = response
+        .headers()
+        .get("x-api-contract-version")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if contract != "1.0.0" {
+            return None;
+        }
+    }
+    let instance_id = response
+        .headers()
+        .get("x-fullmag-api-instance")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let document = response.json::<serde_json::Value>().ok()?;
+    let object = document.as_object()?;
+    if object.get("status").and_then(serde_json::Value::as_str) != Some("ok")
+        || object.get("service").and_then(serde_json::Value::as_str) != Some("fullmag-api")
+    {
+        return None;
+    }
+    Some(FullmagApiHealthIdentity { instance_id })
+}
+
 fn resolve_api_port_with_origin() -> Result<(u16, bool)> {
     if let Ok(raw) = std::env::var("FULLMAG_API_PORT") {
         let raw = raw.trim();
@@ -154,30 +341,90 @@ fn resolve_api_port_with_origin() -> Result<(u16, bool)> {
             .parse::<u16>()
             .with_context(|| format!("FULLMAG_API_PORT must be a valid u16 port, got '{raw}'"))?;
         if port == 0 {
+            clear_pinned_api_auth_target();
             return Ok((0, true));
         }
+        let host = api_host();
         if std::env::var_os("FULLMAG_ATTACHED_SESSION_ID").is_some() {
             // The scratch supervisor already verified this API before spawning
             // the attached child.  Re-reading the large OpenAPI document here
-            // races with the first live snapshot on busy local Windows hosts.
+            // races with the first live snapshot on busy local Windows hosts,
+            // so we perform only a lightweight unauthenticated `/healthz`
+            // identity check to pin the bearer auth target.
+            if let Some(health) = probe_fullmag_api_health_for_host(&host, port) {
+                if let Some(instance_id) = health
+                    .instance_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+                {
+                    let scope_matches = std::env::var(live_publisher_scope::ATTACHED_SCOPE_ENV)
+                        .ok()
+                        .and_then(|value| {
+                            live_publisher_scope::parse_expected_session_scope(&value).ok()
+                        })
+                        .map_or(true, |scope| {
+                            scope
+                                .request_scope_epoch
+                                .rsplit_once(':')
+                                .map(|(inst, _)| inst)
+                                == Some(instance_id)
+                        });
+                    if scope_matches {
+                        pin_verified_api_auth_target("http", &host, port, instance_id);
+                    }
+                }
+            }
             return Ok((port, true));
         }
-        if api_bridge_is_ready_explicit(port) || port_is_bindable(port) {
+        if api_bridge_is_ready_explicit_for_host(&host, port) || port_is_bindable(port) {
             return Ok((port, true));
         }
         bail!("requested FULLMAG_API_PORT={port} is not bindable and does not serve a compatible fullmag-api");
     }
 
+    if let Some(endpoint) = configured_explicit_api_url()? {
+        if endpoint.scheme == "http" {
+            if api_bridge_is_ready_explicit_for_host(&endpoint.host, endpoint.port)
+                || (is_loopback_host(&endpoint.host) && port_is_bindable(endpoint.port))
+            {
+                return Ok((endpoint.port, true));
+            }
+        } else if let Some(health) = probe_https_fullmag_api_health(&endpoint) {
+            if let Some(instance_id) = health
+                .instance_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+            {
+                pin_verified_api_auth_target(
+                    &endpoint.scheme,
+                    &endpoint.host,
+                    endpoint.port,
+                    instance_id,
+                );
+                return Ok((endpoint.port, true));
+            }
+        }
+        bail!(
+            "requested FULLMAG_API_URL={}://{}:{} does not serve a compatible fullmag-api",
+            endpoint.scheme,
+            format_url_host(&endpoint.host),
+            endpoint.port
+        );
+    }
+
     // Auto port discovery: never transmit FULLMAG_API_AUTH_TOKEN while scanning
-    // unpinned candidate ports. Only unauthenticated discovery probes are sent
-    // during port selection.
-    if api_bridge_is_ready_for_discovery(8081) || port_is_bindable(8081) {
+    // unpinned candidate ports, and never pin an auto-discovered backend for
+    // bearer authentication. Only a backend explicitly configured or launched
+    // & verified by this CLI process is pinned.
+    clear_pinned_api_auth_target();
+    let host = api_host();
+    if api_bridge_is_ready_for_discovery_for_host(&host, 8081) || port_is_bindable(8081) {
         return Ok((8081, false));
     }
 
     const CANDIDATE_API_PORTS: &[u16] = &[8080, 8082, 8083, 8084, 8085, 8086, 8087, 8088, 8089];
     for &port in CANDIDATE_API_PORTS {
-        if api_bridge_is_ready_for_discovery(port) {
+        if api_bridge_is_ready_for_discovery_for_host(&host, port) {
             return Ok((port, false));
         }
         if port_is_bindable(port) {
@@ -1461,6 +1708,8 @@ mod control_room_guard_tests {
         );
     }
 
+    static AUTH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn api_auth_token_attaches_bearer_header_to_backend_probes_and_requests() {
         // Pure request formatting tests (no global env mutation needed).
@@ -1492,10 +1741,14 @@ mod control_room_guard_tests {
         );
 
         // End-to-end loopback verification with FULLMAG_API_AUTH_TOKEN set.
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let previous = std::env::var_os(super::API_AUTH_TOKEN_ENV);
+        let previous_host = std::env::var_os("FULLMAG_API_HOST");
+        let previous_url = std::env::var_os("FULLMAG_API_URL");
+        std::env::remove_var("FULLMAG_API_HOST");
+        std::env::remove_var("FULLMAG_API_URL");
         std::env::set_var(super::API_AUTH_TOKEN_ENV, "  loopback-cli-token  ");
+        super::clear_pinned_api_auth_target();
 
         let listener = TcpListener::bind((std::net::Ipv4Addr::from(super::LOOPBACK_V4_OCTETS), 0))
             .expect("auth probe listener should bind");
@@ -1503,7 +1756,7 @@ mod control_room_guard_tests {
         let captured = Arc::new(Mutex::new(Vec::<String>::new()));
         let captured_server = Arc::clone(&captured);
         let server = thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let mut buf = [0_u8; 4096];
                     let n = stream.read(&mut buf).unwrap_or(0);
@@ -1518,37 +1771,68 @@ mod control_room_guard_tests {
             }
         });
 
-        let _ = super::api_openapi_is_compatible_with_policy(port, true, true, None);
-        let resp = super::with_api_auth(
-            super::current_live_api_client().get(format!("http://127.0.0.1:{port}/v2/sessions/current/status")),
+        let status_url = format!("http://127.0.0.1:{port}/v2/sessions/current/status");
+        // Unpinned request MUST NOT attach Authorization.
+        let unpinned_resp = super::with_api_auth_for_url(
+            super::current_live_api_client().get(&status_url),
+            &status_url,
         )
         .send()
-        .expect("reqwest with_api_auth request should succeed");
+        .expect("unpinned reqwest request should succeed");
+        assert!(unpinned_resp.status().is_success());
+
+        // Pin the verified (scheme, host, port, api_instance_id) target.
+        super::pin_verified_api_auth_target("http", "127.0.0.1", port, "verified-inst-1");
+        let _ = super::api_openapi_is_compatible_with_policy(port, true, true, None);
+        let resp = super::with_api_auth_for_url(
+            super::current_live_api_client().get(&status_url),
+            &status_url,
+        )
+        .send()
+        .expect("pinned reqwest with_api_auth_for_url request should succeed");
         assert!(resp.status().is_success());
         let _ = server.join();
 
+        super::clear_pinned_api_auth_target();
         match previous {
             Some(val) => std::env::set_var(super::API_AUTH_TOKEN_ENV, val),
             None => std::env::remove_var(super::API_AUTH_TOKEN_ENV),
         }
+        match previous_host {
+            Some(val) => std::env::set_var("FULLMAG_API_HOST", val),
+            None => std::env::remove_var("FULLMAG_API_HOST"),
+        }
+        match previous_url {
+            Some(val) => std::env::set_var("FULLMAG_API_URL", val),
+            None => std::env::remove_var("FULLMAG_API_URL"),
+        }
 
         let requests = captured.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        for req in requests.iter() {
+        assert_eq!(requests.len(), 3);
+        assert!(
+            !requests[0].to_ascii_lowercase().contains("authorization:"),
+            "unpinned request MUST NOT attach Authorization: {}",
+            requests[0]
+        );
+        for req in &requests[1..] {
             assert!(
                 req.to_ascii_lowercase()
                     .contains("authorization: bearer loopback-cli-token"),
-                "backend request missing expected Bearer header: {req}"
+                "pinned backend request missing expected Bearer header: {req}"
             );
         }
     }
 
     #[test]
     fn api_auth_token_never_sent_to_foreign_healthz_or_unpinned_discovery_listener() {
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let previous = std::env::var_os(super::API_AUTH_TOKEN_ENV);
+        let previous_host = std::env::var_os("FULLMAG_API_HOST");
+        let previous_url = std::env::var_os("FULLMAG_API_URL");
+        std::env::remove_var("FULLMAG_API_HOST");
+        std::env::remove_var("FULLMAG_API_URL");
         std::env::set_var(super::API_AUTH_TOKEN_ENV, "cli-secret-must-not-leak");
+        super::clear_pinned_api_auth_target();
 
         // 1. A foreign server that answers HTTP 200 on /healthz without Fullmag's
         //    /healthz payload/identity MUST NEVER receive Authorization under any probe mode.
@@ -1658,9 +1942,18 @@ mod control_room_guard_tests {
         spoof_stop.store(true, Ordering::Release);
         let _ = spoof_server.join();
 
+        super::clear_pinned_api_auth_target();
         match previous {
             Some(val) => std::env::set_var(super::API_AUTH_TOKEN_ENV, val),
             None => std::env::remove_var(super::API_AUTH_TOKEN_ENV),
+        }
+        match previous_host {
+            Some(val) => std::env::set_var("FULLMAG_API_HOST", val),
+            None => std::env::remove_var("FULLMAG_API_HOST"),
+        }
+        match previous_url {
+            Some(val) => std::env::set_var("FULLMAG_API_URL", val),
+            None => std::env::remove_var("FULLMAG_API_URL"),
         }
 
         let spoof_requests = spoof_captured.lock().unwrap();
@@ -1694,6 +1987,229 @@ mod control_room_guard_tests {
                     .contains("authorization: bearer cli-secret-must-not-leak"),
             "explicit pinned probe after /healthz verification must send Authorization: {}",
             spoof_requests[4]
+        );
+    }
+
+    #[test]
+    fn api_auth_token_first_live_publication_pinned_vs_unpinned_and_mismatched_host() {
+        let _env_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os(super::API_AUTH_TOKEN_ENV);
+        let previous_host = std::env::var_os("FULLMAG_API_HOST");
+        let previous_url = std::env::var_os("FULLMAG_API_URL");
+        std::env::remove_var("FULLMAG_API_HOST");
+        std::env::remove_var("FULLMAG_API_URL");
+        std::env::set_var(super::API_AUTH_TOKEN_ENV, "publish-secret-token");
+        super::clear_pinned_api_auth_target();
+
+        let identity = fullmag_build_info::identity();
+        let openapi_body = format!(
+            concat!(
+                "{{\"paths\":{{",
+                "\"/v2/sessions/current/model/scene\":{{}},",
+                "\"/v2/sessions/current/data/mesh-region-memberships\":{{}},",
+                "\"/v2/sessions/current/simulation/objects/{{object_id}}/metrics\":{{}}",
+                "}},\"x-fullmag-study-primitive-stage-kinds\":",
+                "[\"add_field_drive\",\"add_mask_field_drive\",\"update_mask_field_drive\",\"remove_field_drive\",\"table_autosave\",\"autosave\",\"fft_response\"],",
+                "\"x-fullmag-build-identity\":{{",
+                "\"built_at_utc\":\"{}\",",
+                "\"git_commit\":\"{}\",",
+                "\"worktree_state\":\"{}\",",
+                "\"source_snapshot_sha256\":\"{}\"",
+                "}}}}"
+            ),
+            identity.built_at_utc,
+            identity.git_commit,
+            identity.worktree_state,
+            identity.source_snapshot_sha256,
+        );
+
+        let spawn_mock_api = |instance_id: &'static str, openapi_json: String| {
+            let listener =
+                TcpListener::bind((std::net::Ipv4Addr::from(super::LOOPBACK_V4_OCTETS), 0))
+                    .expect("mock api listener should bind");
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+            let captured_srv = Arc::clone(&captured);
+            let handle = thread::spawn(move || {
+                while !stop_srv.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let mut buf = [0_u8; 8192];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            captured_srv.lock().unwrap().push(req.clone());
+                            let (status, body) = if req.starts_with("GET /healthz ") {
+                                ("200 OK", r#"{"status":"ok","service":"fullmag-api"}"#.to_string())
+                            } else if req.starts_with("GET /v2/platform/openapi.json ") {
+                                ("200 OK", openapi_json.clone())
+                            } else if req.starts_with("POST /v1/internal/live/current/snapshot ") {
+                                (
+                                    "200 OK",
+                                    format!(
+                                        "{{\"status\":\"ok\",\"revision\":1,\"session_scope\":{{\"session_id\":\"sess-pub-1\",\"session_epoch\":\"sess-pub-1@rev1\",\"request_scope_epoch\":\"{instance_id}:1\"}}}}"
+                                    ),
+                                )
+                            } else {
+                                ("404 Not Found", "{}".to_string())
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (port, stop, captured, handle)
+        };
+
+        // 1. Auto-discovered / unpinned listener: passes discovery compatibility check,
+        //    must NOT become pinned, and MUST NOT receive Authorization on first
+        //    LivePublisherScope::send!
+        let (unpinned_port, unpinned_stop, unpinned_captured, unpinned_handle) =
+            spawn_mock_api("discovered-inst-1", openapi_body.clone());
+        assert!(super::api_bridge_is_ready_with_policy_for_host(
+            "127.0.0.1",
+            unpinned_port,
+            true,
+            false,
+        ));
+        let unpinned_url = format!("http://127.0.0.1:{unpinned_port}/v1/internal/live/current/snapshot");
+        let unpinned_scope = super::LivePublisherScope::new("sess-pub-1");
+        unpinned_scope
+            .send(
+                "sess-pub-1",
+                &unpinned_url,
+                super::current_live_api_client()
+                    .post(&unpinned_url)
+                    .json(&serde_json::json!({ "session_id": "sess-pub-1" })),
+            )
+            .expect("unpinned first publication should succeed without auth");
+
+        // 2. Launched / explicitly verified listener on 127.0.0.1: passes startup
+        //    verification and gets pinned to ("http", "127.0.0.1", pinned_port, "pinned-inst-1").
+        let (pinned_port, pinned_stop, pinned_captured, pinned_handle) =
+            spawn_mock_api("pinned-inst-1", openapi_body);
+        assert!(super::api_bridge_is_ready_for_startup_for_host(
+            "127.0.0.1",
+            pinned_port,
+        ));
+
+        // 2a. First publication to a MISMATCHED host (`localhost` vs pinned `127.0.0.1`)
+        //     or a different port MUST NOT attach Authorization!
+        let mismatched_host_url =
+            format!("http://localhost:{pinned_port}/v1/internal/live/current/snapshot");
+        let mismatch_scope = super::LivePublisherScope::new("sess-pub-1");
+        let _ = mismatch_scope.send(
+            "sess-pub-1",
+            &mismatched_host_url,
+            super::current_live_api_client()
+                .post(&mismatched_host_url)
+                .json(&serde_json::json!({ "session_id": "sess-pub-1" })),
+        );
+        // Also verify a different port on 127.0.0.1 does not receive Authorization.
+        let wrong_port_scope = super::LivePublisherScope::new("sess-pub-1");
+        wrong_port_scope
+            .send(
+                "sess-pub-1",
+                &unpinned_url,
+                super::current_live_api_client()
+                    .post(&unpinned_url)
+                    .json(&serde_json::json!({ "session_id": "sess-pub-1" })),
+            )
+            .expect("different-port publication should complete without auth");
+
+        // 2b. First publication to the EXACT pinned target ("http", "127.0.0.1", pinned_port)
+        //     MUST attach Authorization: Bearer publish-secret-token!
+        let pinned_url =
+            format!("http://127.0.0.1:{pinned_port}/v1/internal/live/current/snapshot");
+        let pinned_scope = super::LivePublisherScope::new("sess-pub-1");
+        pinned_scope
+            .send(
+                "sess-pub-1",
+                &pinned_url,
+                super::current_live_api_client()
+                    .post(&pinned_url)
+                    .json(&serde_json::json!({ "session_id": "sess-pub-1" })),
+            )
+            .expect("pinned first publication should succeed with bearer auth");
+
+        unpinned_stop.store(true, Ordering::Release);
+        pinned_stop.store(true, Ordering::Release);
+        let _ = unpinned_handle.join();
+        let _ = pinned_handle.join();
+        super::clear_pinned_api_auth_target();
+
+        match previous {
+            Some(val) => std::env::set_var(super::API_AUTH_TOKEN_ENV, val),
+            None => std::env::remove_var(super::API_AUTH_TOKEN_ENV),
+        }
+        match previous_host {
+            Some(val) => std::env::set_var("FULLMAG_API_HOST", val),
+            None => std::env::remove_var("FULLMAG_API_HOST"),
+        }
+        match previous_url {
+            Some(val) => std::env::set_var("FULLMAG_API_URL", val),
+            None => std::env::remove_var("FULLMAG_API_URL"),
+        }
+
+        let unpinned_reqs = unpinned_captured.lock().unwrap();
+        assert!(
+            unpinned_reqs
+                .iter()
+                .any(|req| req.starts_with("POST /v1/internal/live/current/snapshot ")),
+            "unpinned listener should have observed snapshot publications: {:?}",
+            *unpinned_reqs
+        );
+        for req in unpinned_reqs.iter() {
+            assert!(
+                !req.to_ascii_lowercase().contains("authorization:"),
+                "unpinned / different-port listener MUST NEVER receive Authorization: {req}"
+            );
+        }
+
+        let pinned_reqs = pinned_captured.lock().unwrap();
+        // Check mismatched-host request (if localhost resolved to 127.0.0.1 on this host)
+        // never carried Authorization.
+        for req in pinned_reqs
+            .iter()
+            .filter(|req| req.to_ascii_lowercase().contains(&format!("host: localhost:{pinned_port}")))
+        {
+            assert!(
+                !req.to_ascii_lowercase().contains("authorization:"),
+                "mismatched-host request MUST NEVER carry Authorization: {req}"
+            );
+        }
+        let matching_pub = pinned_reqs
+            .iter()
+            .filter(|req| {
+                req.starts_with("POST /v1/internal/live/current/snapshot ")
+                    && req.contains(&format!("127.0.0.1:{pinned_port}"))
+                    && req.contains("\"session_id\"")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            matching_pub.len(),
+            1,
+            "expected exactly one pinned LivePublisherScope::send snapshot request, got {:?}",
+            *pinned_reqs
+        );
+        assert!(
+            matching_pub[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer publish-secret-token"),
+            "pinned first LivePublisherScope::send MUST attach Bearer token: {}",
+            matching_pub[0]
         );
     }
 
@@ -2554,17 +3070,45 @@ fn parse_fullmag_api_health_response(response: &str) -> Option<FullmagApiHealthI
     Some(FullmagApiHealthIdentity { instance_id })
 }
 
-fn probe_fullmag_api_health(port: u16) -> Option<FullmagApiHealthIdentity> {
-    let addr = std::net::SocketAddr::from((LOOPBACK_V4_OCTETS, port));
-    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+fn connect_api_tcp(host: &str, port: u16, timeout: Duration) -> Option<std::net::TcpStream> {
+    use std::net::ToSocketAddrs;
+    let normalized = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if normalized.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = normalized.parse::<std::net::IpAddr>() {
+        return std::net::TcpStream::connect_timeout(&std::net::SocketAddr::new(ip, port), timeout)
+            .ok();
+    }
+    let addrs = (normalized, port).to_socket_addrs().ok()?;
+    for addr in addrs {
+        if let Ok(stream) = std::net::TcpStream::connect_timeout(&addr, timeout) {
+            return Some(stream);
+        }
+    }
+    None
+}
+
+fn format_http_host_header(host: &str, port: u16) -> String {
+    format!("{}:{port}", format_url_host(host))
+}
+
+fn probe_fullmag_api_health_for_host(host: &str, port: u16) -> Option<FullmagApiHealthIdentity> {
+    let mut stream = connect_api_tcp(host, port, Duration::from_millis(250))?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .ok()?;
+    let host_header = format_http_host_header(host, port);
+    let request =
+        format!("GET /healthz HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
     let mut response = String::new();
     stream.read_to_string(&mut response).ok()?;
     parse_fullmag_api_health_response(&response)
+}
+
+fn probe_fullmag_api_health(port: u16) -> Option<FullmagApiHealthIdentity> {
+    let host = api_host();
+    probe_fullmag_api_health_for_host(&host, port)
 }
 
 pub(crate) fn api_is_ready(port: u16) -> bool {
@@ -2572,22 +3116,35 @@ pub(crate) fn api_is_ready(port: u16) -> bool {
 }
 
 /// Probe an unpinned candidate port during auto-discovery. Never transmits
-/// `FULLMAG_API_AUTH_TOKEN` to an unverified listener.
-fn api_bridge_is_ready_for_discovery(port: u16) -> bool {
-    api_bridge_is_ready_with_policy(port, false, false)
+/// `FULLMAG_API_AUTH_TOKEN` to an unverified listener and never pins it.
+fn api_bridge_is_ready_for_discovery_for_host(host: &str, port: u16) -> bool {
+    api_bridge_is_ready_with_policy_for_host(host, port, false, false)
 }
 
-/// Probe an explicitly configured `FULLMAG_API_PORT` backend. Still requires
-/// unauthenticated `/healthz` to confirm Fullmag identity before sending auth.
+fn api_bridge_is_ready_for_discovery(port: u16) -> bool {
+    let host = api_host();
+    api_bridge_is_ready_for_discovery_for_host(&host, port)
+}
+
+/// Probe an explicitly configured `FULLMAG_API_PORT`/`FULLMAG_API_URL` backend.
+/// Requires unauthenticated `/healthz` to confirm Fullmag identity before sending
+/// auth, and pins `(scheme, host, port, api_instance_id)` only after verification.
+fn api_bridge_is_ready_explicit_for_host(host: &str, port: u16) -> bool {
+    api_bridge_is_ready_with_policy_for_host(host, port, false, true)
+}
+
 fn api_bridge_is_ready_explicit(port: u16) -> bool {
-    api_bridge_is_ready_with_policy(port, false, true)
+    let host = api_host();
+    api_bridge_is_ready_explicit_for_host(&host, port)
 }
 
 fn api_bridge_is_ready_for_resolved_port(port: u16) -> bool {
+    let host = api_host();
     if api_port_is_explicit() {
-        api_bridge_is_ready_explicit(port)
+        api_bridge_is_ready_explicit_for_host(&host, port)
     } else {
-        api_bridge_is_ready_for_discovery(port)
+        clear_pinned_api_auth_target();
+        api_bridge_is_ready_for_discovery_for_host(&host, port)
     }
 }
 
@@ -2595,8 +3152,13 @@ fn api_bridge_is_ready_for_resolved_port(port: u16) -> bool {
 // have an unknown source snapshot.  It is still safe to accept that child
 // when its commit matches the launcher and the complete API contract matches;
 // reuse of an already listening process remains strict and fail-closed.
+fn api_bridge_is_ready_for_startup_for_host(host: &str, port: u16) -> bool {
+    api_bridge_is_ready_with_policy_for_host(host, port, true, true)
+}
+
 fn api_bridge_is_ready_for_startup(port: u16) -> bool {
-    api_bridge_is_ready_with_policy(port, true, true)
+    let host = api_host();
+    api_bridge_is_ready_for_startup_for_host(&host, port)
 }
 
 pub(crate) const API_AUTH_TOKEN_ENV: &str = "FULLMAG_API_AUTH_TOKEN";
@@ -2618,57 +3180,81 @@ fn format_api_auth_header_line(token: Option<&str>) -> String {
     }
 }
 
+fn build_api_bridge_probe_request_for_host(host_header: &str, token: Option<&str>) -> String {
+    format!(
+        "POST /v1/internal/live/current/snapshot HTTP/1.1\r\nHost: {host_header}\r\n{}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        format_api_auth_header_line(token),
+    )
+}
+
+fn build_api_openapi_probe_request_for_host(host_header: &str, token: Option<&str>) -> String {
+    format!(
+        "GET /v2/platform/openapi.json HTTP/1.1\r\nHost: {host_header}\r\n{}Connection: close\r\n\r\n",
+        format_api_auth_header_line(token),
+    )
+}
+
+#[cfg(test)]
 fn build_api_bridge_probe_request(token: Option<&str>) -> String {
-    format!(
-        "POST /v1/internal/live/current/snapshot HTTP/1.1\r\nHost: localhost\r\n{}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
-        format_api_auth_header_line(token),
-    )
+    build_api_bridge_probe_request_for_host("localhost", token)
 }
 
+#[cfg(test)]
 fn build_api_openapi_probe_request(token: Option<&str>) -> String {
-    format!(
-        "GET /v2/platform/openapi.json HTTP/1.1\r\nHost: localhost\r\n{}Connection: close\r\n\r\n",
-        format_api_auth_header_line(token),
-    )
+    build_api_openapi_probe_request_for_host("localhost", token)
 }
 
-pub(crate) fn with_api_auth(
+/// Attach `Authorization: Bearer <token>` ONLY when `url`'s `(scheme, host, port)`
+/// matches the verified pinned Fullmag API target (explicitly configured or
+/// launched & verified by this CLI process). Never attaches credentials to an
+/// unpinned/auto-discovered or mismatched-host target.
+pub(crate) fn with_api_auth_for_url(
     request: reqwest::blocking::RequestBuilder,
+    url: &str,
 ) -> reqwest::blocking::RequestBuilder {
+    if pinned_api_auth_instance_for_url(url).is_none() {
+        return request;
+    }
     match api_auth_token_from_env() {
         Some(token) => request.bearer_auth(token),
         None => request,
     }
 }
 
-fn api_bridge_is_ready_with_policy(
+fn api_bridge_is_ready_with_policy_for_host(
+    host: &str,
     port: u16,
     allow_unknown_snapshot: bool,
     allow_auth: bool,
 ) -> bool {
-    let Some(health) = probe_fullmag_api_health(port) else {
+    let Some(health) = probe_fullmag_api_health_for_host(host, port) else {
         return false;
     };
-    let send_auth = allow_auth && health.instance_id.is_some();
-    let openapi_ready = api_openapi_is_compatible_with_policy(
+    let instance_id = health
+        .instance_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty());
+    let send_auth = allow_auth && instance_id.is_some();
+    let openapi_ready = api_openapi_is_compatible_with_policy_for_host(
+        host,
         port,
         allow_unknown_snapshot,
         send_auth,
-        health.instance_id.as_deref(),
+        instance_id,
     );
     if !openapi_ready {
         return false;
     }
 
-    let addr = std::net::SocketAddr::from((LOOPBACK_V4_OCTETS, port));
-    let mut stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
-        Ok(stream) => stream,
-        Err(_) => return false,
+    let mut stream = match connect_api_tcp(host, port, Duration::from_millis(500)) {
+        Some(stream) => stream,
+        None => return false,
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
     let token = send_auth.then(api_auth_token_from_env).flatten();
-    let request = build_api_bridge_probe_request(token.as_deref());
+    let host_header = format_http_host_header(host, port);
+    let request = build_api_bridge_probe_request_for_host(&host_header, token.as_deref());
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
@@ -2676,24 +3262,44 @@ fn api_bridge_is_ready_with_policy(
     if stream.read_to_string(&mut response).is_err() {
         return false;
     }
-    response.starts_with("HTTP/1.1 200")
+    let ok = response.starts_with("HTTP/1.1 200")
         || response.starts_with("HTTP/1.0 200")
         || response.starts_with("HTTP/1.1 400")
         || response.starts_with("HTTP/1.0 400")
         || response.starts_with("HTTP/1.1 422")
-        || response.starts_with("HTTP/1.0 422")
+        || response.starts_with("HTTP/1.0 422");
+    if !ok {
+        return false;
+    }
+    if let Some(expected_instance) = instance_id {
+        if let Some((headers, _)) = response.split_once("\r\n\r\n") {
+            if let Some(observed_instance) =
+                header_value_case_insensitive(headers, "x-fullmag-api-instance")
+            {
+                if observed_instance != expected_instance {
+                    return false;
+                }
+            }
+        }
+    }
+    if send_auth {
+        if let Some(verified_instance) = instance_id {
+            pin_verified_api_auth_target("http", host, port, verified_instance);
+        }
+    }
+    true
 }
 
-fn api_openapi_is_compatible_with_policy(
+fn api_openapi_is_compatible_with_policy_for_host(
+    host: &str,
     port: u16,
     allow_unknown_snapshot: bool,
     allow_auth: bool,
     expected_instance_id: Option<&str>,
 ) -> bool {
-    let addr = std::net::SocketAddr::from((LOOPBACK_V4_OCTETS, port));
-    let mut stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
-        Ok(stream) => stream,
-        Err(_) => return false,
+    let mut stream = match connect_api_tcp(host, port, Duration::from_millis(500)) {
+        Some(stream) => stream,
+        None => return false,
     };
     // The v2 document is intentionally comprehensive and can exceed half a
     // megabyte on a local Windows checkout.  Keep the compatibility probe
@@ -2702,7 +3308,8 @@ fn api_openapi_is_compatible_with_policy(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
     let token = allow_auth.then(api_auth_token_from_env).flatten();
-    let request = build_api_openapi_probe_request(token.as_deref());
+    let host_header = format_http_host_header(host, port);
+    let request = build_api_openapi_probe_request_for_host(&host_header, token.as_deref());
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
@@ -2721,6 +3328,23 @@ fn api_openapi_is_compatible_with_policy(
         }
     }
     api_openapi_response_is_compatible_with_identity(&response, allow_unknown_snapshot)
+}
+
+#[cfg(test)]
+fn api_openapi_is_compatible_with_policy(
+    port: u16,
+    allow_unknown_snapshot: bool,
+    allow_auth: bool,
+    expected_instance_id: Option<&str>,
+) -> bool {
+    let host = api_host();
+    api_openapi_is_compatible_with_policy_for_host(
+        &host,
+        port,
+        allow_unknown_snapshot,
+        allow_auth,
+        expected_instance_id,
+    )
 }
 
 #[cfg(test)]
@@ -2817,6 +3441,7 @@ pub(crate) fn current_live_api_client() -> &'static reqwest::blocking::Client {
     CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("current live API client should build")
     })
@@ -2827,6 +3452,7 @@ fn current_live_snapshot_api_client() -> &'static reqwest::blocking::Client {
     CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(180))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("current live snapshot API client should build")
     })
@@ -2852,8 +3478,10 @@ pub(crate) struct TerminalSnapshotOwner {
 }
 
 pub(crate) fn capture_terminal_snapshot_owner(session_id: &str, run_id: &str) -> Result<Option<TerminalSnapshotOwner>> {
-    let response = with_api_auth(
-        current_live_api_client().get(format!("{}/v2/sessions/current/status", api_base_url())),
+    let url = format!("{}/v2/sessions/current/status", api_base_url());
+    let response = with_api_auth_for_url(
+        current_live_api_client().get(&url),
+        &url,
     )
     .send()
     .context("terminal owner status request failed")?;
@@ -2886,11 +3514,12 @@ pub(crate) fn sync_current_live_terminal_snapshot(session_id: &str, payload: &Cu
 
 fn sync_current_live_snapshot_with_owner(session_id: &str, payload: &CurrentLiveSnapshotPayload,
     owner: Option<&TerminalSnapshotOwner>, scope: &LivePublisherScope) -> Result<()> {
-    let mut request = current_live_snapshot_api_client().post(internal_live_api_url("snapshot"));
+    let url = internal_live_api_url("snapshot");
+    let mut request = current_live_snapshot_api_client().post(&url);
     if let Some(owner) = owner {
         request = request.header("x-fullmag-terminal-owner", serde_json::to_string(owner)?);
     }
-    scope.send(session_id, request
+    scope.send(session_id, &url, request
         .json(&CurrentLiveSnapshotRequest {
             session_id,
             session: payload.session.as_ref(),
@@ -2959,8 +3588,9 @@ fn sync_current_live_session_frame(
     payload: &CurrentLiveSnapshotPayload,
     scope: &LivePublisherScope,
 ) -> Result<()> {
-    scope.send(session_id, current_live_api_client()
-        .post(internal_live_api_url("session"))
+    let url = internal_live_api_url("session");
+    scope.send(session_id, &url, current_live_api_client()
+        .post(&url)
         .json(&CurrentLiveSessionFrameRequest {
             session_id,
             session: payload.session.as_ref(),
@@ -2979,8 +3609,9 @@ fn sync_current_live_runtime_frame(
     payload: &CurrentLiveSnapshotPayload,
     scope: &LivePublisherScope,
 ) -> Result<()> {
-    scope.send(session_id, current_live_api_client()
-        .post(internal_live_api_url("runtime"))
+    let url = internal_live_api_url("runtime");
+    scope.send(session_id, &url, current_live_api_client()
+        .post(&url)
         .json(&CurrentLiveRuntimeFrameRequest {
             session_id,
             live_state: payload.live_state.as_ref(),
@@ -2997,8 +3628,9 @@ fn sync_current_live_scalar_frame(
     payload: &CurrentLiveSnapshotPayload,
     scope: &LivePublisherScope,
 ) -> Result<()> {
-    scope.send(session_id, current_live_api_client()
-        .post(internal_live_api_url("scalars"))
+    let url = internal_live_api_url("scalars");
+    scope.send(session_id, &url, current_live_api_client()
+        .post(&url)
         .json(&CurrentLiveScalarFrameRequest {
             session_id,
             latest_scalar_row: payload.latest_scalar_row.as_ref(),
@@ -3011,8 +3643,9 @@ fn sync_current_live_field_frame(
     payload: &CurrentLiveSnapshotPayload,
     scope: &LivePublisherScope,
 ) -> Result<()> {
-    scope.send(session_id, current_live_api_client()
-        .post(internal_live_api_url("fields"))
+    let url = internal_live_api_url("fields");
+    scope.send(session_id, &url, current_live_api_client()
+        .post(&url)
         .json(&CurrentLiveFieldFrameRequest {
             session_id,
             latest_fields: payload.latest_fields.as_ref(),
@@ -3025,8 +3658,9 @@ fn sync_current_live_field_frame(
 }
 
 fn sync_current_live_heartbeat(session_id: &str, scope: &LivePublisherScope) -> Result<()> {
-    scope.send(session_id, current_live_api_client()
-        .post(internal_live_api_url("heartbeat"))
+    let url = internal_live_api_url("heartbeat");
+    scope.send(session_id, &url, current_live_api_client()
+        .post(&url)
         .json(&serde_json::json!({ "session_id": session_id }))
     )
 }
@@ -3294,10 +3928,8 @@ mod live_delta_routing_tests {
 /// `overrides`, `quantity`, `clip`, `vector_style`, `layers`, etc.).
 /// Errors are non-fatal — the control room opens with defaults if the PATCH fails.
 pub(crate) fn sync_initial_visualization_state(patch: serde_json::Value) -> Result<()> {
-    with_api_auth(current_live_api_client().patch(format!(
-        "{}/v2/sessions/current/visualization/state",
-        api_base_url()
-    )))
+    let url = format!("{}/v2/sessions/current/visualization/state", api_base_url());
+    with_api_auth_for_url(current_live_api_client().patch(&url), &url)
     .json(&patch)
     .send()
     .context("failed to apply initial visualization state")?
@@ -3852,12 +4484,14 @@ fn verify_owned_restart_consumer(
         .build()?;
     let url = format!("http://127.0.0.1:{}", api_port());
     let before_scene = if scene_case {
-        with_api_auth(client.post(format!("{url}/v2/sessions")))
+        let create_url = format!("{url}/v2/sessions");
+        with_api_auth_for_url(client.post(&create_url), &create_url)
             .header("x-fullmag-api-instance", old_instance)
             .json(&serde_json::json!({"name":"Native consumer model", "backend":"fdm", "device":"cpu", "precision":"double"}))
             .send()?.error_for_status()?;
+        let scene_url = format!("{url}/v2/sessions/current/model/scene");
         Some(
-            with_api_auth(client.get(format!("{url}/v2/sessions/current/model/scene")))
+            with_api_auth_for_url(client.get(&scene_url), &scene_url)
                 .header("x-fullmag-api-instance", old_instance)
                 .send()?
                 .error_for_status()?
@@ -4131,7 +4765,8 @@ pub(crate) fn verify_development_api_owner() -> Result<()> {
         .timeout(Duration::from_secs(5))
         .build()?;
     let url = format!("http://127.0.0.1:{}", api_port());
-    let response = with_api_auth(client.get(format!("{url}/v2/platform/development-backend")))
+    let dev_url = format!("{url}/v2/platform/development-backend");
+    let response = with_api_auth_for_url(client.get(&dev_url), &dev_url)
         .send()?
         .error_for_status()?;
     let instance = response

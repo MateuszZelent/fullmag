@@ -331,6 +331,11 @@ pub(crate) struct AppState {
     /// Lock order: `session_registry_transition` precedes per-session `current_live_session_transition`,
     /// which precedes sync locks `live_sessions` -> `current_session_id` -> `retired_session_ids` -> `session_router_cache` -> `live_session_projectors`.
     pub session_registry_transition: Arc<Mutex<()>>,
+    /// Process-monotonic live session epoch allocator shared across all
+    /// `AppState` clones and `LiveSessionContext`s in this server instance.
+    /// Starts at `1` so deleted and recreated/re-imported session IDs never
+    /// reuse an old epoch from a prior incarnation.
+    pub next_session_epoch: Arc<AtomicU64>,
     /// Default/current `session_id` targeted by `/v2/sessions/current/...` aliases.
     pub current_session_id: Arc<std::sync::RwLock<Option<String>>>,
     /// Per-session accepted-run projector `(context_id, cancel_tx)` keyed by `session_id`.
@@ -358,6 +363,43 @@ impl std::ops::Deref for AppState {
 }
 
 impl AppState {
+    /// Allocate the next strictly positive, strictly monotonic live session
+    /// epoch for this `AppState` / server process without wrapping `u64::MAX`.
+    pub(crate) fn allocate_live_session_epoch(&self) -> Result<u64, crate::error::ApiError> {
+        self.allocate_live_session_epoch_at_least(1)
+    }
+
+    /// Allocate a strictly fresh live session epoch that is strictly greater
+    /// than any previously allocated epoch and at least `min_epoch`.
+    pub(crate) fn allocate_live_session_epoch_at_least(
+        &self,
+        min_epoch: u64,
+    ) -> Result<u64, crate::error::ApiError> {
+        let mut current = self.next_session_epoch.load(Ordering::Acquire);
+        loop {
+            let candidate = current.max(min_epoch);
+            let next = candidate.checked_add(1).ok_or_else(|| {
+                crate::error::ApiError::conflict("current_live_session_epoch_exhausted")
+            })?;
+            match self.next_session_epoch.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(candidate),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Advance `next_session_epoch` past an externally restored epoch value so
+    /// subsequent session transitions allocate strictly higher epochs.
+    pub(crate) fn advance_next_session_epoch_past(&self, restored_epoch: u64) {
+        let floor = restored_epoch.saturating_add(1);
+        let _ = self.next_session_epoch.fetch_max(floor, Ordering::AcqRel);
+    }
+
     /// Allocate a fresh `LiveSessionContext` inheriting any process-wide test hooks.
     pub(crate) fn new_live_session_context(
         &self,

@@ -1925,8 +1925,10 @@ fn wait_for_current_live_control(
         session_id,
         grid_refresh_command_id,
     );
-    let request = crate::control_room::with_api_auth(
-        current_live_api_client().get(internal_live_api_url("control/wait")),
+    let url = internal_live_api_url("control/wait");
+    let request = crate::control_room::with_api_auth_for_url(
+        current_live_api_client().get(&url),
+        &url,
     )
     .query(&query);
     let response = match request.send() {
@@ -1977,8 +1979,10 @@ fn current_live_control_wait_query_parameters(
 }
 
 fn current_live_session_matches(owner_session_id: &str) -> Option<bool> {
-    let response = crate::control_room::with_api_auth(
-        current_live_api_client().get(format!("{}/v2/sessions/current/status", api_base_url())),
+    let url = format!("{}/v2/sessions/current/status", api_base_url());
+    let response = crate::control_room::with_api_auth_for_url(
+        current_live_api_client().get(&url),
+        &url,
     )
     .send()
     .ok()?
@@ -1993,8 +1997,10 @@ fn current_live_session_matches(owner_session_id: &str) -> Option<bool> {
 }
 
 fn current_live_display_selection() -> Result<CurrentDisplaySelection> {
-    crate::control_room::with_api_auth(
-        current_live_api_client().get(internal_live_api_url("display-selection")),
+    let url = internal_live_api_url("display-selection");
+    crate::control_room::with_api_auth_for_url(
+        current_live_api_client().get(&url),
+        &url,
     )
     .send()
     .context("failed to fetch current live status for display selection")?

@@ -184,10 +184,10 @@ class BackendHealthcheckContractTests(TestCase):
                 receipt.write_text(json.dumps({
                     "schema": "fullmag.docker-process-tree.v1", "state": state,
                 }), encoding="utf-8")
-                with patch.object(health.urllib.request, "urlopen") as request:
+                with patch.object(health.http.client, "HTTPConnection") as connection_cls:
                     with self.assertRaisesRegex(RuntimeError, "supervisor"):
                         health._check_backend_readiness(receipt)
-                request.assert_not_called()
+                connection_cls.assert_not_called()
 
 
     def test_confirmed_supervisor_still_requires_live_native_readiness(self):
@@ -198,19 +198,42 @@ class BackendHealthcheckContractTests(TestCase):
                 "schema": "fullmag.docker-process-tree.v1", "state": "ready",
             }), encoding="utf-8")
             for state in ("ready", "observation_unknown"):
-                responses = [io.BytesIO(b""), io.BytesIO(json.dumps({
-                    "schema_version": "application_service_status.v1",
-                    "configured": True, "state": state,
-                }).encode())]
-                for response in responses:
-                    response.status = 200
-                with patch.object(health.urllib.request, "urlopen", side_effect=responses) as request:
+                payloads = [
+                    (200, b'{"status":"ok","service":"fullmag-api"}'),
+                    (200, json.dumps({
+                        "schema_version": "application_service_status.v1",
+                        "configured": True, "state": state,
+                    }).encode()),
+                ]
+                call_index = 0
+                timeouts: list[float] = []
+
+                class FakeConnection:
+                    def __init__(self, host, port, timeout=None):
+                        timeouts.append(timeout)
+                        self._resp = None
+
+                    def request(self, method, path, headers=None):
+                        nonlocal call_index
+                        status_code, body = payloads[call_index]
+                        call_index += 1
+                        resp = io.BytesIO(body)
+                        resp.status = status_code
+                        self._resp = resp
+
+                    def getresponse(self):
+                        return self._resp
+
+                    def close(self):
+                        pass
+
+                with patch.object(health.http.client, "HTTPConnection", side_effect=FakeConnection):
                     if state == "ready":
                         health._check_backend_readiness(receipt)
                     else:
                         with self.assertRaisesRegex(RuntimeError, "native backend"):
                             health._check_backend_readiness(receipt)
-                self.assertGreater(request.call_args.kwargs["timeout"], 3)
+                self.assertGreater(timeouts[-1], 3)
 
 
 class FrontendControlVolumeContractTests(TestCase):

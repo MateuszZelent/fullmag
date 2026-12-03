@@ -840,6 +840,82 @@ def _api_auth_token() -> str | None:
     return token
 
 
+def _response_header_case_insensitive(response: Any, name: str) -> str | None:
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    target = name.lower()
+    if hasattr(headers, "items"):
+        for key, value in headers.items():
+            if str(key).lower() == target and isinstance(value, str):
+                trimmed = value.strip()
+                if trimmed:
+                    return trimmed
+        return None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        value = getter(name)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _verify_local_fullmag_api_identity(
+    pinned_base: str, label: str, *, timeout: float = 5.0
+) -> str:
+    """Verify fullmag-api identity via unauthenticated GET /healthz (no redirects)
+    before transmitting FULLMAG_API_AUTH_TOKEN."""
+
+    request = urllib.request.Request(
+        pinned_base + "/healthz",
+        headers={"Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(request, timeout=min(timeout, 5.0)) as result:
+            if result.status != 200:
+                raise StartupScriptError(
+                    f"{label} /healthz identity probe returned HTTP {result.status}"
+                )
+            body = result.read(MAX_RESPONSE_BYTES + 1)
+            instance_id = _response_header_case_insensitive(
+                result, "x-fullmag-api-instance"
+            )
+            contract_version = _response_header_case_insensitive(
+                result, "x-api-contract-version"
+            )
+    except StartupScriptError:
+        raise
+    except (OSError, urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as error:
+        raise StartupScriptError(
+            f"{label} /healthz identity probe failed: {error}"
+        ) from error
+    if len(body) > MAX_RESPONSE_BYTES:
+        raise StartupScriptError(f"{label} /healthz response exceeds its size bound")
+    try:
+        document = json.loads(body.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise StartupScriptError(f"{label} /healthz response is not valid JSON") from error
+    if (
+        not isinstance(document, dict)
+        or document.get("status") != "ok"
+        or document.get("service") != "fullmag-api"
+    ):
+        raise StartupScriptError(
+            f"{label} /healthz did not confirm fullmag-api identity"
+        )
+    if contract_version is not None and contract_version != "1.0.0":
+        raise StartupScriptError(
+            f"{label} /healthz returned unsupported API contract version"
+        )
+    if not instance_id or "\r" in instance_id or "\n" in instance_id:
+        raise StartupScriptError(
+            f"{label} /healthz did not provide a valid x-fullmag-api-instance header"
+        )
+    return instance_id
+
+
 def _assert_no_active_session(
     api_base: str, *, timeout: float = 5.0
 ) -> dict[str, Any]:
@@ -849,6 +925,7 @@ def _assert_no_active_session(
     headers = {"Accept": "application/json"}
     api_auth_token = _api_auth_token()
     if api_auth_token:
+        _verify_local_fullmag_api_identity(pinned_base, "startup health", timeout=timeout)
         headers["Authorization"] = f"Bearer {api_auth_token}"
     request = urllib.request.Request(
         pinned_base + "/v2/platform/health",
@@ -939,15 +1016,19 @@ def _retirement_scope(value: Any) -> str:
 
 def _retirement_context(api_base: str, token: str, *, timeout: float) -> dict[str, Any]:
     """Observe the API-owned scope before any mutating request is sent."""
+    pinned_base = _retirement_api_base(api_base)
     headers = {"Accept": "application/json"}
     api_auth_token = _api_auth_token()
     if api_auth_token:
+        _verify_local_fullmag_api_identity(
+            pinned_base, "workspace retirement context", timeout=timeout
+        )
         headers["Authorization"] = f"Bearer {api_auth_token}"
         headers["x-fullmag-operator-token"] = token
     else:
         headers["Authorization"] = "Bearer " + token
     request = urllib.request.Request(
-        _retirement_api_base(api_base) + RETIREMENT_ENDPOINT,
+        pinned_base + RETIREMENT_ENDPOINT,
         headers=headers,
         method="GET",
     )
@@ -1421,17 +1502,21 @@ def _retire_current_workspace_transport(
                 "proof_sha256": proof_sha256,
                 "request_scope_epoch": predecessor_scope,
             }
+    pinned_base = _retirement_api_base(api_base)
     headers = {
         "Content-Type": "application/json", "Accept": "application/json",
     }
     api_auth_token = _api_auth_token()
     if api_auth_token:
+        _verify_local_fullmag_api_identity(
+            pinned_base, "workspace retirement", timeout=timeout
+        )
         headers["Authorization"] = f"Bearer {api_auth_token}"
         headers["x-fullmag-operator-token"] = token
     else:
         headers["Authorization"] = "Bearer " + token
     request = urllib.request.Request(
-        _retirement_api_base(api_base) + RETIREMENT_ENDPOINT,
+        pinned_base + RETIREMENT_ENDPOINT,
         data=json.dumps(body, separators=(",", ":")).encode("utf-8"),
         headers=headers,
         method="POST",
@@ -1617,6 +1702,9 @@ def activate(
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     api_auth_token = _api_auth_token()
     if api_auth_token:
+        _verify_local_fullmag_api_identity(
+            pinned_base, "startup activation", timeout=timeout
+        )
         headers["Authorization"] = f"Bearer {api_auth_token}"
     request = urllib.request.Request(
         pinned_base + STARTUP_ENDPOINT,

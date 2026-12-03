@@ -148,7 +148,7 @@ class HttpTransport:
         if headers:
             request_headers.update(headers)
         has_auth = any(
-            name.lower() == "authorization" and str(value).strip()
+            name.lower() in {"authorization", "x-fullmag-operator-token"} and str(value).strip()
             for name, value in request_headers.items()
         )
         validate_transport_security(self.base_url, has_auth=has_auth)

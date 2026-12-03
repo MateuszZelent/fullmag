@@ -715,6 +715,7 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
+        next_session_epoch: Arc::new(AtomicU64::new(1)),
         current_session_id: Arc::new(std::sync::RwLock::new(None)),
         live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
         session_router_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -3504,6 +3505,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
+        next_session_epoch: Arc::new(AtomicU64::new(1)),
         current_session_id: Arc::new(std::sync::RwLock::new(None)),
         live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
         session_router_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -60165,4 +60167,651 @@ async fn multi_session_closed_tx_send_replace_survives_zero_receiver_delete_and_
     );
 
     server.abort();
+}
+
+#[tokio::test]
+async fn multi_session_reimported_session_never_reuses_old_epoch_and_rejects_stale_replace_and_scope() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!(
+        "fullmag-monotonic-epoch-test-{}",
+        crate::uuid_v4_hex()
+    ));
+    let workspace_dir = root.join("workspace");
+    fs::create_dir_all(&workspace_dir).unwrap();
+    let script_path = workspace_dir.join("session_b.py");
+    fs::write(&script_path, "import fullmag as fm\n").unwrap();
+
+    let mut state = test_app_state();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test state");
+        state_mut.repo_root = crate::script::repo_root();
+        state_mut.current_workspace_root = workspace_dir.clone();
+        state_mut.current_command_journal_store_root = Some(root.join("session-store"));
+    }
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    // 1. Create session B and record its initial epoch and request scope.
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Session B Original",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let id_b = body_json(create_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Attach a script path so `.fms` export succeeds.
+    {
+        let ctx_b = state.get_live_session(&id_b).unwrap();
+        let mut guard = ctx_b.current_live_state.write().await;
+        guard.as_mut().unwrap().session.script_path = script_path.display().to_string();
+    }
+
+    let status_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v2/sessions/{id_b}/status"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_before = body_json(status_resp).await;
+    let old_session_epoch_str = status_before["session"]["session_epoch"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let old_request_scope_epoch = status_before["session"]["request_scope_epoch"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let old_epoch: u64 = old_request_scope_epoch
+        .rsplit_once(':')
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    assert_eq!(old_epoch, 1);
+
+    // Export session B to `.fms`.
+    let export_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{id_b}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    let fms_base64 = body_json(export_resp).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. DELETE session B, then re-import B from `.fms`.
+    let delete_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{id_b}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_resp.status(), StatusCode::NO_CONTENT);
+    assert!(state.get_live_session(&id_b).is_none());
+
+    let reimport_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions/current/persistence/imports")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "fms_base64": fms_base64,
+                        "restore_mode": "visualization_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reimport_resp.status(), StatusCode::OK);
+
+    let status_after_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v2/sessions/{id_b}/status"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_after_resp.status(), StatusCode::OK);
+    let status_after = body_json(status_after_resp).await;
+    let new_request_scope_epoch = status_after["session"]["request_scope_epoch"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let new_epoch: u64 = new_request_scope_epoch
+        .rsplit_once(':')
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    assert!(
+        new_epoch > old_epoch,
+        "re-imported session B must receive strictly higher epoch ({new_epoch} > {old_epoch})"
+    );
+
+    // 3. Delayed POST /v2/sessions with replace_current + stale old_epoch MUST return
+    //    409 request_context_stale AND preserve restored session B!
+    let stale_replace_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Delayed Stale Replace",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double",
+                        "replace_current": true,
+                        "replace_session_id": id_b,
+                        "replace_session_epoch": old_epoch
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_replace_resp.status(), StatusCode::CONFLICT);
+    let stale_replace_body = body_json(stale_replace_resp).await;
+    assert_eq!(stale_replace_body["code"], "request_context_stale");
+
+    // Restored session B must remain active and unmodified.
+    let preserved_ctx = state
+        .get_live_session(&id_b)
+        .expect("restored session B must be preserved after stale replace");
+    assert_eq!(
+        preserved_ctx
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire),
+        new_epoch
+    );
+    assert_eq!(
+        preserved_ctx
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .session
+            .problem_name,
+        "Session B Original"
+    );
+
+    // 4. GET /v2/sessions/B/status with stale x-fullmag-session-scope containing old_epoch
+    //    MUST return 409 Conflict!
+    let stale_scope_header = format!(
+        "session={}&epoch={}&request_scope_epoch={}",
+        id_b,
+        old_session_epoch_str.replace('@', "%40"),
+        old_request_scope_epoch.replace(':', "%3A"),
+    );
+    let stale_scope_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v2/sessions/{id_b}/status"))
+                .header("x-fullmag-session-scope", stale_scope_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_scope_resp.status(),
+        StatusCode::CONFLICT,
+        "stale x-fullmag-session-scope with old_epoch must return 409"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn multi_session_explicit_target_import_returns_404_when_target_deleted_before_read_or_commit() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!(
+        "fullmag-explicit-import-404-test-{}",
+        crate::uuid_v4_hex()
+    ));
+    let workspace_dir = root.join("workspace");
+    fs::create_dir_all(&workspace_dir).unwrap();
+    let script_path = workspace_dir.join("session_b.py");
+    fs::write(&script_path, "import fullmag as fm\n").unwrap();
+
+    let mut state = test_app_state();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test state");
+        state_mut.repo_root = crate::script::repo_root();
+        state_mut.current_workspace_root = workspace_dir.clone();
+        state_mut.current_command_journal_store_root = Some(root.join("session-store"));
+    }
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    // Create and export session B, then delete B so it is absent from live_sessions.
+    let create_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Archive Session B",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_b.status(), StatusCode::CREATED);
+    let id_b = body_json(create_b).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    {
+        let ctx_b = state.get_live_session(&id_b).unwrap();
+        ctx_b
+            .current_live_state
+            .write()
+            .await
+            .as_mut()
+            .unwrap()
+            .session
+            .script_path = script_path.display().to_string();
+    }
+    let export_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{id_b}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_b.status(), StatusCode::OK);
+    let fms_base64 = body_json(export_b).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let delete_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{id_b}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_b.status(), StatusCode::NO_CONTENT);
+
+    // Case 1: DELETE A happens BEFORE the import handler reads
+    // `capture_optional_current_live_request_context` on Explicit(A).
+    let create_a1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Session A1",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_a1.status(), StatusCode::CREATED);
+    let id_a1 = body_json(create_a1).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ctx_a1 = state.get_live_session(&id_a1).unwrap();
+    let state_a1 = state.with_live_session(ctx_a1);
+
+    let delete_a1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{id_a1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_a1.status(), StatusCode::NO_CONTENT);
+
+    let err_before_read = crate::router_v2::middleware::session_target::with_explicit_session_target_for_test(
+        id_a1.clone(),
+        crate::router_v2::handlers::persistence::session::commit_session(
+            axum::extract::State(state_a1),
+            Ok(axum::Json(
+                serde_json::from_value(serde_json::json!({
+                    "fms_base64": fms_base64,
+                    "restore_mode": "visualization_only"
+                }))
+                .unwrap(),
+            )),
+        ),
+    )
+    .await
+    .expect_err("explicit import targeting deleted session A1 must fail before read");
+    assert_eq!(err_before_read.status, StatusCode::NOT_FOUND);
+    assert_eq!(err_before_read.code.as_deref(), Some("session_not_found"));
+    assert!(
+        state.get_live_session(&id_b).is_none(),
+        "session B MUST NOT be registered when Explicit(A1) was deleted before read"
+    );
+
+    // Case 2: DELETE A2 happens AFTER capture_optional_current_live_request_context
+    // succeeds, right BEFORE import_session_commit_with_context commits under lock.
+    let create_a2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Session A2",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_a2.status(), StatusCode::CREATED);
+    let id_a2 = body_json(create_a2).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ctx_a2 = state.get_live_session(&id_a2).unwrap();
+    let state_a2 = state.with_live_session(ctx_a2);
+
+    let captured_context = crate::router_v2::middleware::session_target::with_explicit_session_target_for_test(
+        id_a2.clone(),
+        crate::capture_optional_current_live_request_context(&state_a2),
+    )
+    .await
+    .expect("capture on live A2 should succeed")
+    .expect("live A2 should produce a request context");
+
+    let delete_a2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{id_a2}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_a2.status(), StatusCode::NO_CONTENT);
+
+    let err_before_commit = crate::router_v2::middleware::session_target::with_explicit_session_target_for_test(
+        id_a2.clone(),
+        crate::session_persistence::import_session_commit_with_context(
+            axum::extract::State(state_a2),
+            axum::Json(
+                serde_json::from_value(serde_json::json!({
+                    "fms_base64": fms_base64,
+                    "restore_mode": "visualization_only"
+                }))
+                .unwrap(),
+            ),
+            Some(&captured_context),
+        ),
+    )
+    .await
+    .expect_err("explicit import targeting deleted session A2 must fail before commit");
+    assert_eq!(err_before_commit.status, StatusCode::NOT_FOUND);
+    assert_eq!(err_before_commit.code.as_deref(), Some("session_not_found"));
+    assert!(
+        state.get_live_session(&id_b).is_none(),
+        "session B MUST NOT be registered when Explicit(A2) was deleted before commit"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn multi_session_unsynced_user_file_fms_export_renders_edited_scene_not_stale_user_file() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!(
+        "fullmag-unsynced-user-file-export-{}",
+        crate::uuid_v4_hex()
+    ));
+    let workspace_dir = root.join("workspace");
+    let user_dir = root.join("user-scripts");
+    fs::create_dir_all(&workspace_dir).unwrap();
+    fs::create_dir_all(&user_dir).unwrap();
+
+    let user_script = user_dir.join("stale_model.py");
+    let original_user_script = concat!(
+        "import fullmag as fm\n",
+        "\n",
+        "# STALE_PRE_EDIT_MARKER\n",
+        "fm.engine(\"fem\")\n",
+        "fm.mesh(size=10e-9)\n",
+        "layer = fm.geometry(fm.Box(100e-9, 50e-9, 10e-9), name=\"layer\")\n",
+        "layer.Ms = 800e3\n",
+        "layer.Aex = 13e-12\n",
+        "layer.alpha = 0.01\n",
+        "layer.m = fm.texture.uniform(1, 0, 0)\n",
+        "fm.relax()\n",
+    );
+    fs::write(&user_script, original_user_script).unwrap();
+
+    let mut state = test_app_state();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test state");
+        state_mut.repo_root = crate::script::repo_root();
+        state_mut.current_workspace_root = workspace_dir.clone();
+        state_mut.current_command_journal_store_root = Some(root.join("session-store"));
+    }
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Unsynced User File Export Test",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let session_id = body_json(create_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Point the session at the user_file script with an edited scene (`Ms = 910e3`, `alpha = 0.07`),
+    // and intentionally DO NOT call POST /model/syncs.
+    let ctx = state.get_live_session(&session_id).unwrap();
+    {
+        let mut scene = sample_scene_document();
+        scene.scene.id = session_id.clone();
+        scene.scene.name = "Unsynced Edited User File Scene".to_string();
+        if let Some(material) = scene.materials.first_mut() {
+            material.properties.ms = Some(910e3);
+            material.properties.alpha = 0.07;
+        }
+        let mut guard = ctx.current_live_state.write().await;
+        let snap = guard.as_mut().unwrap();
+        snap.session.script_path = user_script.display().to_string();
+        snap.scene_document = Some(scene);
+    }
+
+    let (_, origin, managed_copy, canonical) = crate::script::resolve_canonical_script_path(
+        &workspace_dir,
+        &session_id,
+        &user_script,
+    );
+    assert_eq!(origin, "user_file");
+    assert!(managed_copy.is_none());
+    assert!(!canonical, "user_file without sync must be non-canonical");
+
+    // Export `.fms` WITHOUT syncing, then import `.fms` back.
+    let export_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{session_id}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    let fms_base64 = body_json(export_resp).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        fs::read_to_string(&user_script).unwrap(),
+        original_user_script,
+        "original user script must remain untouched"
+    );
+
+    let import_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{session_id}/persistence/imports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "fms_base64": fms_base64,
+                        "restore_mode": "visualization_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+
+    let restored_ctx = state.get_live_session(&session_id).unwrap();
+    let imported_script_path = PathBuf::from(
+        restored_ctx
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .session
+            .script_path
+            .clone(),
+    );
+    assert!(imported_script_path.ends_with("project/main.py"));
+    let imported_script = fs::read_to_string(&imported_script_path).unwrap();
+    assert!(
+        !imported_script.contains("STALE_PRE_EDIT_MARKER"),
+        "exported project/main.py MUST NOT package the stale unsynced user file: {imported_script}"
+    );
+    assert!(
+        imported_script.contains("910000") || imported_script.contains("910e3") || imported_script.contains("9.1e5") || imported_script.contains("9.1e+05"),
+        "exported project/main.py MUST reflect the edited Ms=910e3 scene parameter: {imported_script}"
+    );
+    assert!(
+        imported_script.contains("0.07"),
+        "exported project/main.py MUST reflect the edited alpha=0.07 scene parameter: {imported_script}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

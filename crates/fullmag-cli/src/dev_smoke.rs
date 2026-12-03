@@ -356,7 +356,7 @@ where
     let mut last_error: Option<anyhow::Error> = None;
 
     while Instant::now() < deadline {
-        match crate::control_room::with_api_auth(current_live_api_client().get(&url)).send() {
+        match crate::control_room::with_api_auth_for_url(current_live_api_client().get(&url), &url).send() {
             Ok(response) => {
                 let status = response.status();
                 if status == reqwest::StatusCode::NOT_FOUND
@@ -399,7 +399,7 @@ fn wait_for_binary_resource(path: &str, label: &str) -> Result<Vec<u8>> {
     let mut last_error: Option<anyhow::Error> = None;
 
     while Instant::now() < deadline {
-        match crate::control_room::with_api_auth(current_live_api_client().get(&url)).send() {
+        match crate::control_room::with_api_auth_for_url(current_live_api_client().get(&url), &url).send() {
             Ok(response) => {
                 let status = response.status();
                 if status == reqwest::StatusCode::NOT_FOUND

@@ -18,6 +18,7 @@ import {
   PERSISTENCE_FIELD_STATE_IMPORT_INSPECTIONS_PATH,
   PERSISTENCE_FIELD_STATE_IMPORTS_PATH,
   PERSISTENCE_IMPORTS_PATH,
+  SESSIONS_PATH,
   SIMULATION_COMMANDS_PATH,
   SIMULATION_OBJECT_METRICS_PATH,
   SIMULATION_PREPARATION_PATH,
@@ -91,6 +92,8 @@ import {
   applyControlRoomUiState,
   exportControlRoomUiState,
 } from "../persistence/controlRoomUiState";
+import { markPendingTabSessionReplacement } from "../layout/tabRoutes";
+import { remoteBackends } from "../remote/remoteBackends";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
 import {
   hasSessionActiveLaneDeclaration,
@@ -1197,6 +1200,7 @@ function invalidateImportedSessionResources(
   revision: string | number,
 ): void {
   invalidateRestoredStateResources(context, revision);
+  context.resources?.invalidate(SESSIONS_PATH, revision);
   context.resources?.invalidate(PERSISTENCE_IMPORTS_PATH, revision);
   context.resources?.invalidate(MODEL_SCENE_PATH, revision);
   context.resources?.invalidate(MODEL_READINESS_PATH, revision);
@@ -3170,22 +3174,74 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       }
 
       assertCurrentSessionScope(context);
+      const originSessionId =
+        typeof context.api.getActiveSessionId === "function"
+          ? context.api.getActiveSessionId()
+          : null;
       const response = await context.api.persistence.imports.commit({
         fms_base64: fmsBase64,
         restore_mode: input?.restoreMode ?? "resume",
       }, sessionRequestOptions(context));
+      const importedSessionId = response.session_id?.trim() || null;
+      const currentApiSessionId =
+        typeof context.api.getActiveSessionId === "function"
+          ? context.api.getActiveSessionId()
+          : null;
+      const switchedAwayDuringCommit =
+        originSessionId !== null
+          ? currentApiSessionId !== originSessionId &&
+            currentApiSessionId !== importedSessionId
+          : currentApiSessionId !== null &&
+            currentApiSessionId !== importedSessionId;
+      if (switchedAwayDuringCommit) {
+        context.resources?.invalidate(SESSIONS_PATH, response.session_id);
+        return {
+          message: "A different session became active before the import response could be applied.",
+          status: "cancelled",
+        };
+      }
+      if (
+        importedSessionId &&
+        typeof context.api.setActiveSessionId === "function"
+      ) {
+        if (
+          importedSessionId !== originSessionId &&
+          remoteBackends.getSnapshot().activeRemoteId === null
+        ) {
+          markPendingTabSessionReplacement(originSessionId, importedSessionId);
+        }
+        context.api.setActiveSessionId(importedSessionId);
+      }
       let activeStatus: LiveStatusResource;
       try {
         activeStatus = await context.api.sessions.current.status();
       } catch {
+        context.resources?.invalidate(SESSIONS_PATH, response.session_id);
         context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, response.session_id);
         return {
           message: "Import committed, but the active session could not be verified. Refresh the workspace before continuing.",
           status: "pending",
         };
       }
+      const postStatusApiSessionId =
+        typeof context.api.getActiveSessionId === "function"
+          ? context.api.getActiveSessionId()
+          : null;
+      if (
+        importedSessionId &&
+        typeof context.api.setActiveSessionId === "function" &&
+        postStatusApiSessionId !== null &&
+        postStatusApiSessionId !== importedSessionId
+      ) {
+        context.resources?.invalidate(SESSIONS_PATH, response.session_id);
+        return {
+          message: "A different session became active before the import response could be applied.",
+          status: "cancelled",
+        };
+      }
       const activeIdentity = sessionResourceIdentityFromStatus(activeStatus);
       if (activeIdentity?.sessionId !== response.session_id) {
+        context.resources?.invalidate(SESSIONS_PATH, response.session_id);
         context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, response.session_id);
         return {
           message: "A different session became active before the import response could be applied.",
@@ -3194,6 +3250,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       }
       const activeScopeKey = sessionRequestScopeKey(activeIdentity);
       if (context.sessionScopeKey && activeScopeKey === context.sessionScopeKey) {
+        context.resources?.invalidate(SESSIONS_PATH, response.session_id);
         context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, response.session_id);
         return {
           message: "Import committed, but the active session transition is not visible yet. Refresh the workspace before continuing.",

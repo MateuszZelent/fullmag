@@ -2862,20 +2862,60 @@ fn accepted_captured_script(store: &SessionStore, accepted: &fullmag_runtime_con
 }
 
 async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExportCapture>) -> Result<Vec<u8>, ApiError> {
-    let guard = state.current_live_state.read().await;
-    let snapshot = guard
-        .as_ref()
-        .ok_or_else(|| ApiError::not_found("no active workspace"))?;
-    if let Some(capture) = accepted {
-        if let Some(script) = accepted_export_script(state, snapshot, capture)? {
-            return Ok(script);
+    let (session_id, script_path, scene_document) = {
+        let guard = state.current_live_state.read().await;
+        let snapshot = guard
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no active workspace"))?;
+        if let Some(capture) = accepted {
+            if let Some(script) = accepted_export_script(state, snapshot, capture)? {
+                return Ok(script);
+            }
+        }
+        (
+            snapshot.session.session_id.clone(),
+            PathBuf::from(&snapshot.session.script_path),
+            snapshot.scene_document.clone(),
+        )
+    };
+    let (resolved_script_path, _, _, canonical) = crate::script::resolve_canonical_script_path(
+        &state.current_workspace_root,
+        &session_id,
+        &script_path,
+    );
+    if !canonical {
+        if let Some(scene_document) = scene_document {
+            // Unsynced `user_file` sessions with a live `scene_document` must
+            // never package the stale pre-edit user file as `project/main.py`.
+            // Render the canonical Python script directly from `scene_document`
+            // so `project/main.py` matches the exported `scene_document.json`.
+            let repo_root = state.repo_root.clone();
+            let workspace_root = state.current_workspace_root.clone();
+            return tokio::task::spawn_blocking(move || {
+                let rendered = crate::script::render_accepted_scene_source_bounded(
+                    &repo_root,
+                    &workspace_root,
+                    &scene_document,
+                )?;
+                let script = std::fs::read(&rendered.path).map_err(|error| {
+                    ApiError::internal(format!(
+                        "failed to read rendered canonical scene script '{}': {error}",
+                        rendered.path.display()
+                    ))
+                })?;
+                if script.is_empty() {
+                    return Err(ApiError::unprocessable(
+                        "invalid_script: rendered canonical scene script must be non-empty",
+                    ));
+                }
+                Ok(script)
+            })
+            .await
+            .map_err(|error| {
+                ApiError::internal(format!("canonical script render task failed: {error}"))
+            })?;
         }
     }
-    let (resolved_script_path, _, _, _) = crate::script::resolve_canonical_script_path(
-        &state.current_workspace_root,
-        &snapshot.session.session_id,
-        Path::new(&snapshot.session.script_path),
-    );
     let script_path = resolved_script_path.as_path();
     let metadata = std::fs::symlink_metadata(script_path).map_err(|_| {
         ApiError::unprocessable(
@@ -3773,6 +3813,25 @@ pub(crate) async fn import_session_commit_with_context(
     Json(req): Json<SessionImportCommitRequest>,
     request_context: Option<&crate::types::CurrentLiveRequestContext>,
 ) -> Result<Json<SessionImportCommitResponse>, ApiError> {
+    let explicit_target = match crate::router_v2::middleware::session_target::current_requested_session_target() {
+        Some(
+            crate::router_v2::middleware::session_target::RequestedSessionTarget::Explicit(
+                target_id,
+            ),
+        ) => Some((target_id, state.bound_session.context_id)),
+        _ => None,
+    };
+    if let Some((ref target_id, expected_context_id)) = explicit_target {
+        let target_still_bound = state
+            .get_live_session(target_id)
+            .is_some_and(|ctx| ctx.context_id == expected_context_id);
+        if !target_still_bound {
+            return Err(ApiError::not_found_with_code(
+                "session_not_found",
+                format!("live session '{target_id}' was not found"),
+            ));
+        }
+    }
     if let Some(context) = request_context {
         crate::validate_current_live_request_context(&state, context).await?;
     }
@@ -3874,6 +3933,17 @@ pub(crate) async fn import_session_commit_with_context(
     // but it still must be serialized against other session transitions.
     let _registry_transition = state.session_registry_transition.lock().await;
     let _transition = state.current_live_session_transition.lock().await;
+    if let Some((ref target_id, expected_context_id)) = explicit_target {
+        let target_still_bound = state
+            .get_live_session(target_id)
+            .is_some_and(|ctx| ctx.context_id == expected_context_id);
+        if !target_still_bound {
+            return Err(ApiError::not_found_with_code(
+                "session_not_found",
+                format!("live session '{target_id}' was not found"),
+            ));
+        }
+    }
     if let Some(context) = request_context {
         crate::validate_current_live_request_context(&state, context).await?;
     }
@@ -3912,6 +3982,8 @@ pub(crate) async fn import_session_commit_with_context(
         // Allocate a fresh LiveSessionContext for imported session B so any
         // in-flight request already dispatched to old context A can never
         // observe session B's snapshot.
+        let new_epoch = state.allocate_live_session_epoch()?;
+        let retired_epoch = state.allocate_live_session_epoch()?;
         let new_ctx = state.new_live_session_context(
             256,
             u64::try_from(crate::unix_time_millis_now()).unwrap_or(u64::MAX),
@@ -3922,7 +3994,7 @@ pub(crate) async fn import_session_commit_with_context(
             new_state.bound_session.closed_tx.send_replace(false);
             new_state
                 .current_live_session_epoch
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                .store(new_epoch, std::sync::atomic::Ordering::Release);
             *current = Some(restored.clone());
         }
         {
@@ -3955,7 +4027,7 @@ pub(crate) async fn import_session_commit_with_context(
             state
                 .bound_session
                 .current_live_session_epoch
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                .store(retired_epoch, std::sync::atomic::Ordering::Release);
             state.bound_session.closed_tx.send_replace(true);
         }
         state.register_or_rekey_live_session(
@@ -3967,13 +4039,14 @@ pub(crate) async fn import_session_commit_with_context(
         state.ensure_session_projector(restored.session.session_id.clone(), new_ctx);
         new_state
     } else {
+        let new_epoch = state.allocate_live_session_epoch()?;
         crate::reset_current_live_session_resources(&state).await;
         {
             let mut current = state.current_live_state.write().await;
             state.bound_session.closed_tx.send_replace(false);
             state
                 .current_live_session_epoch
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                .store(new_epoch, std::sync::atomic::Ordering::Release);
             *current = Some(restored.clone());
         }
         state.register_or_rekey_live_session(

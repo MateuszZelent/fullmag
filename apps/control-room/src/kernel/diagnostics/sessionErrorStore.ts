@@ -149,6 +149,30 @@ function outboxStorageIdentity(
     : `${normalizedSession}::${trimmedScope}`;
 }
 
+function legacyBackendOutboxStorageIdentities(
+  sessionId: string,
+  scopeKey: string,
+): string[] {
+  const separatorIndex = scopeKey.indexOf("::");
+  if (separatorIndex <= 0) return [];
+  const backendPrefix = scopeKey.slice(0, separatorIndex).trim();
+  if (!backendPrefix) return [];
+  const identities = [`${backendPrefix}::${sessionId}`];
+  const normalizedBackend = normalizeControlRoomApiBase(backendPrefix);
+  if (normalizedBackend && normalizedBackend !== backendPrefix) {
+    identities.push(`${normalizedBackend}::${sessionId}`);
+  }
+  return identities;
+}
+
+function mergeOptionalGeneration(
+  left: number | null,
+  right: number | null,
+): number | null {
+  if (left !== null && right !== null) return Math.max(left, right);
+  return left ?? right;
+}
+
 function isLegacyLocalScope(
   scopeKey: string,
   localApiBaseUrl?: string | null,
@@ -485,6 +509,7 @@ class SessionErrorStore {
   private sessionId: string | null = null;
   private scopeKey: string | null = null;
   private globalOutbox = emptyOutbox();
+  private localDiskGlobalMigrated = false;
   private readonly scopeStates = new Map<string, ScopeState>();
   private sequence = 0;
   private snapshot: SessionErrorSnapshot = {
@@ -547,16 +572,33 @@ class SessionErrorStore {
           syncStatus: "loading",
         };
         this.scopeStates.set(nextScope, state);
+        for (const legacyBackendStorageId of legacyBackendOutboxStorageIdentities(
+          nextId,
+          nextScope,
+        )) {
+          this.migrateLegacyOutbox(state, legacyBackendStorageId);
+        }
         if (allowLegacy) {
+          this.migrateLegacyOutbox(state, nextId);
           this.migrateLegacy(state, nextId, true);
         }
       }
+      const shouldClaimDiskGlobal = allowLegacy && !this.localDiskGlobalMigrated;
       if (allowLegacy) {
-        this.migrateLegacy(state, null, previousId === null);
+        this.migrateLegacy(state, null, previousId === null || shouldClaimDiskGlobal);
       }
-      if (previousId === null) {
-        this.mergeEarlyOutbox(state, earlyOutbox, allowLegacy);
-        this.globalOutbox = emptyOutbox();
+      if (previousId === null || shouldClaimDiskGlobal) {
+        this.mergeEarlyOutbox(
+          state,
+          previousId === null ? earlyOutbox : emptyOutbox(),
+          shouldClaimDiskGlobal,
+        );
+        if (previousId === null) {
+          this.globalOutbox = emptyOutbox();
+        }
+        if (shouldClaimDiskGlobal) {
+          this.localDiskGlobalMigrated = true;
+        }
       }
     }
     this.publish(true);
@@ -760,6 +802,13 @@ class SessionErrorStore {
   resetForTests(): void {
     for (const state of this.scopeStates.values()) {
       removeItem(this.storage, storageKey(OUTBOX_PREFIX, state.storageId));
+      for (const legacyBackendStorageId of legacyBackendOutboxStorageIdentities(
+        state.sessionId,
+        state.scopeKey,
+      )) {
+        removeItem(this.storage, storageKey(OUTBOX_PREFIX, legacyBackendStorageId));
+      }
+      removeItem(this.storage, storageKey(OUTBOX_PREFIX, state.sessionId));
       removeItem(this.storage, storageKey(LEGACY_PREFIX, state.sessionId));
     }
     removeItem(this.storage, storageKey(OUTBOX_PREFIX, this.sessionId));
@@ -770,6 +819,7 @@ class SessionErrorStore {
     this.sessionId = null;
     this.scopeKey = null;
     this.globalOutbox = emptyOutbox();
+    this.localDiskGlobalMigrated = false;
     this.sequence = 0;
     this.publish(true);
   }
@@ -805,6 +855,41 @@ class SessionErrorStore {
         : observed === null ? null : observed + 1,
       clearRequested: true,
     };
+  }
+
+  private migrateLegacyOutbox(state: ScopeState, legacyStorageId: string): void {
+    if (!this.storage || legacyStorageId === state.storageId) return;
+    const legacyKey = storageKey(OUTBOX_PREFIX, legacyStorageId);
+    const legacy = readOutbox(this.storage, legacyStorageId);
+    if (legacy.occurrences.length === 0 && !legacy.clearRequested) return;
+    const prior = state.outbox;
+    const known = new Set(prior.occurrences.map((item) => item.event.eventId));
+    const additions = legacy.occurrences.filter((item) => {
+      if (known.has(item.event.eventId)) return false;
+      known.add(item.event.eventId);
+      return true;
+    });
+    const clearRequested = prior.clearRequested || legacy.clearRequested;
+    const clearGeneration = mergeOptionalGeneration(
+      prior.clearGeneration,
+      legacy.clearGeneration,
+    );
+    const pendingClearGeneration = clearRequested
+      ? mergeOptionalGeneration(
+          prior.pendingClearGeneration,
+          legacy.pendingClearGeneration,
+        )
+      : null;
+    state.outbox = {
+      version: 1,
+      clearGeneration,
+      pendingClearGeneration,
+      clearRequested,
+      occurrences: [...prior.occurrences, ...additions].slice(-MAX_OUTBOX_EVENTS),
+    };
+    if (writeOutbox(this.storage, state.storageId, state.outbox)) {
+      removeItem(this.storage, legacyKey);
+    }
   }
 
   private migrateLegacy(

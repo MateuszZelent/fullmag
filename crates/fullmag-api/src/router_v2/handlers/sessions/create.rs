@@ -43,13 +43,6 @@ pub async fn create(
         256,
         u64::try_from(unix_time_millis_now()).unwrap_or(u64::MAX),
     );
-    {
-        let mut current = new_ctx.current_live_state.write().await;
-        new_ctx
-            .current_live_session_epoch
-            .fetch_add(1, Ordering::AcqRel);
-        *current = Some(snapshot.clone());
-    }
 
     let make_current: bool;
     let replaced_old_id: Option<String>;
@@ -111,12 +104,13 @@ pub async fn create(
             }
             let was_current = state.current_session_id().as_deref() == Some(old_id.as_str())
                 || state.current_session_id().is_none();
+            let retired_epoch = state.allocate_live_session_epoch()?;
             let old_state = state.with_live_session(old_ctx.clone());
             reset_current_live_session_resources(&old_state).await;
             *old_ctx.current_live_state.write().await = None;
             old_ctx
                 .current_live_session_epoch
-                .fetch_add(1, Ordering::AcqRel);
+                .store(retired_epoch, Ordering::Release);
             old_ctx.closed_tx.send_replace(true);
             state.cancel_session_projector(&old_id);
             state.evict_session_router(&old_id);
@@ -161,6 +155,15 @@ pub async fn create(
         }
         replaced_old_id = None;
         make_current = true;
+    }
+
+    let new_epoch = state.allocate_live_session_epoch()?;
+    {
+        let mut current = new_ctx.current_live_state.write().await;
+        new_ctx
+            .current_live_session_epoch
+            .store(new_epoch, Ordering::Release);
+        *current = Some(snapshot.clone());
     }
 
     state.register_or_rekey_live_session(
@@ -271,11 +274,12 @@ pub async fn delete_session(
         ));
     }
 
+    let retired_epoch = state.allocate_live_session_epoch()?;
     let target_state = state.with_live_session(ctx.clone());
     reset_current_live_session_resources(&target_state).await;
     *ctx.current_live_state.write().await = None;
     ctx.current_live_session_epoch
-        .fetch_add(1, Ordering::AcqRel);
+        .store(retired_epoch, Ordering::Release);
     ctx.closed_tx.send_replace(true);
     state.remove_live_session(&session_id);
     Ok(StatusCode::NO_CONTENT)

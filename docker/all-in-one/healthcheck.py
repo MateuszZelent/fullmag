@@ -1,12 +1,12 @@
 """Read-only readiness of the actual container process tree."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from pathlib import Path
 import socket
 import stat
-import urllib.request
 from typing import Any, Mapping
 
 
@@ -31,6 +31,9 @@ def backend_receipt_path(environment: Mapping[str, str] | None = None) -> Path:
 
 BACKEND_RECEIPT_PATH = backend_receipt_path()
 MAX_BACKEND_RECEIPT_BYTES = 512 * 1024
+MAX_BACKEND_RESPONSE_BYTES = 512 * 1024
+BACKEND_INTERNAL_HOST = "127.0.0.1"
+BACKEND_INTERNAL_PORT = 8081
 # The native control probe may use three seconds before Windows-folder I/O.
 BACKEND_LIVENESS_TIMEOUT_SECONDS = 5.0
 
@@ -233,35 +236,72 @@ def _api_auth_token() -> str | None:
     return token
 
 
-def _check_backend_readiness(receipt_path: Path = BACKEND_RECEIPT_PATH) -> None:
+def _http_get_no_redirect(
+    path: str,
+    *,
+    host: str = BACKEND_INTERNAL_HOST,
+    port: int = BACKEND_INTERNAL_PORT,
+    timeout: float,
+    headers: Mapping[str, str] | None = None,
+) -> tuple[int, bytes]:
+    """Perform a single loopback GET without following any HTTP redirect."""
+
+    if not 1 <= port <= 65535 or not path.startswith("/"):
+        raise RuntimeError("invalid loopback backend probe")
+    request_headers = {"Host": f"{host}:{port}", "Connection": "close"}
+    if headers:
+        request_headers.update(headers)
+    connection = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        connection.request("GET", path, headers=request_headers)
+        response = connection.getresponse()
+        body = response.read(MAX_BACKEND_RESPONSE_BYTES + 1)
+        if len(body) > MAX_BACKEND_RESPONSE_BYTES:
+            raise RuntimeError(f"backend probe {path} exceeded its size bound")
+        return response.status, body
+    except OSError as error:
+        raise RuntimeError(f"backend probe {path} failed: {error}") from error
+    finally:
+        connection.close()
+
+
+def _check_backend_readiness(
+    receipt_path: Path = BACKEND_RECEIPT_PATH,
+    *,
+    api_port: int = BACKEND_INTERNAL_PORT,
+) -> None:
     receipt = _read_bounded_json(
         receipt_path, "backend process-tree receipt", MAX_BACKEND_RECEIPT_BYTES
     )
     if (receipt.get("schema") != "fullmag.docker-process-tree.v1"
             or receipt.get("state") != "ready"):
         raise RuntimeError("backend supervisor has not confirmed startup readiness")
-    with urllib.request.urlopen("http://127.0.0.1:8081/healthz", timeout=2) as response:
-        if response.status != 200:
-            raise RuntimeError("backend API is unavailable")
+    health_status, _ = _http_get_no_redirect("/healthz", port=api_port, timeout=2)
+    if health_status != 200:
+        raise RuntimeError("backend API is unavailable")
     headers = {"Accept": "application/json"}
     api_auth_token = _api_auth_token()
     if api_auth_token:
         headers["Authorization"] = f"Bearer {api_auth_token}"
-    runtime_request = urllib.request.Request(
-        "http://127.0.0.1:8081/v2/platform/runtime-service",
-        headers=headers,
-        method="GET",
-    )
-    with urllib.request.urlopen(
-        runtime_request,
+    runtime_status, runtime_body = _http_get_no_redirect(
+        "/v2/platform/runtime-service",
+        port=api_port,
         timeout=BACKEND_LIVENESS_TIMEOUT_SECONDS,
-    ) as response:
-        status = json.load(response)
-        if (response.status != 200
-                or status.get("schema_version") != "application_service_status.v1"
-                or status.get("state") != "ready"
-                or status.get("configured") is not True):
-            raise RuntimeError("native backend readiness is not confirmed")
+        headers=headers,
+    )
+    if runtime_status != 200:
+        raise RuntimeError("native backend readiness is not confirmed")
+    try:
+        status = json.loads(
+            runtime_body.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"native backend readiness JSON is invalid: {error}") from error
+    if (not isinstance(status, dict)
+            or status.get("schema_version") != "application_service_status.v1"
+            or status.get("state") != "ready"
+            or status.get("configured") is not True):
+        raise RuntimeError("native backend readiness is not confirmed")
 
 
 def _run() -> None:

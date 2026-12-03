@@ -3109,6 +3109,7 @@ async fn run_api_server() {
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
+        next_session_epoch: Arc::new(AtomicU64::new(1)),
         current_session_id: Arc::new(std::sync::RwLock::new(None)),
         live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
         session_router_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -5111,12 +5112,17 @@ where
         }
     };
     // A legacy publisher may create the first session without going through
-    // the v2 Create command. Reserve its epoch now, but publish it only after
-    // the complete frame has been accepted under the transition lock.
-    let first_session_epoch = if previous_snapshot.is_none() {
-        Some(admission_epoch.checked_add(1).ok_or_else(|| {
+    // the v2 Create command. Validate epoch headroom now, and allocate the
+    // process-monotonic epoch only after the complete frame has been accepted
+    // under the transition lock.
+    let first_session_min_epoch = if previous_snapshot.is_none() {
+        let min_epoch = admission_epoch.checked_add(1).ok_or_else(|| {
             ApiError::conflict("current_live_session_epoch_exhausted")
-        })?)
+        })?;
+        if state.next_session_epoch.load(Ordering::Acquire) == u64::MAX {
+            return Err(ApiError::conflict("current_live_session_epoch_exhausted"));
+        }
+        Some(min_epoch)
     } else {
         None
     };
@@ -5284,11 +5290,16 @@ where
             .await
             .clear();
     }
-    let registered_bootstrap_session_id = first_session_epoch
+    let registered_bootstrap_session_id = first_session_min_epoch
         .is_some()
         .then(|| next.session.session_id.clone());
     {
         let mut current = state.current_live_state.write().await;
+        let allocated_epoch = if let Some(min_epoch) = first_session_min_epoch {
+            Some(state.allocate_live_session_epoch_at_least(min_epoch)?)
+        } else {
+            None
+        };
         if let Some(ref bootstrap_id) = registered_bootstrap_session_id {
             if !state.try_claim_initial_bootstrap_session(
                 bootstrap_id.clone(),
@@ -5299,7 +5310,7 @@ where
                 ));
             }
         }
-        if let Some(epoch) = first_session_epoch {
+        if let Some(epoch) = allocated_epoch {
             state.bound_session.closed_tx.send_replace(false);
             state
                 .current_live_session_epoch
@@ -5972,6 +5983,17 @@ pub(crate) async fn capture_optional_current_live_request_context(
     state: &Arc<AppState>,
 ) -> Result<Option<CurrentLiveRequestContext>, ApiError> {
     if state.current_live_state.read().await.is_none() {
+        if let Some(
+            crate::router_v2::middleware::session_target::RequestedSessionTarget::Explicit(
+                ref target_id,
+            ),
+        ) = crate::router_v2::middleware::session_target::current_requested_session_target()
+        {
+            return Err(ApiError::not_found_with_code(
+                "session_not_found",
+                format!("live session '{target_id}' was not found"),
+            ));
+        }
         return Ok(None);
     }
     capture_current_live_request_context(state).await.map(Some)

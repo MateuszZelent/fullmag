@@ -47,10 +47,16 @@ impl LivePublisherScope {
         let binding = self.binding.lock().map_err(|_| anyhow!("publisher scope lock poisoned"))?;
         binding.as_ref().map(|scope| scope.is_some()).map_err(|error| anyhow!(error.clone()))
     }
-    pub(crate) fn send(&self, session_id: &str, mut request: reqwest::blocking::RequestBuilder) -> Result<()> {
+    pub(crate) fn send(
+        &self,
+        session_id: &str,
+        url: &str,
+        mut request: reqwest::blocking::RequestBuilder,
+    ) -> Result<()> {
         let mut binding = self.binding.lock().map_err(|_| anyhow!("publisher scope lock poisoned"))?;
         let previous = binding.as_ref().map_err(|error| anyhow!(error.clone()))?.clone();
-        request = super::with_api_auth(request);
+        let expected_pinned_instance = super::pinned_api_auth_instance_for_url(url);
+        request = super::with_api_auth_for_url(request, url);
         if let Some(scope) = previous.as_ref() {
             scope.validate(session_id)?;
             request = request.header(HEADER_NAME, scope.header());
@@ -71,6 +77,16 @@ impl LivePublisherScope {
             .context("API does not acknowledge publisher session scope")
             .and_then(|ack| {
                 ack.session_scope.validate(session_id)?;
+                if let Some(ref pinned_instance) = expected_pinned_instance {
+                    let ack_instance = ack
+                        .session_scope
+                        .request_scope_epoch
+                        .rsplit_once(':')
+                        .map(|(instance, _)| instance);
+                    if ack_instance != Some(pinned_instance.as_str()) {
+                        bail!("publisher acknowledgement came from unexpected API instance");
+                    }
+                }
                 if ack.revision == 0 || previous.as_ref().is_some_and(|scope|
                     scope.request_scope_epoch != ack.session_scope.request_scope_epoch)
                 { bail!("publisher acknowledgement changed API/session incarnation"); }

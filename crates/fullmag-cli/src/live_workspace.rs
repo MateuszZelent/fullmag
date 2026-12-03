@@ -5963,8 +5963,10 @@ fn owner_session_lost(session_id: &str, enabled: bool) -> bool {
     if !enabled || !api_is_ready(api_port()) {
         return false;
     }
-    let Ok(response) = crate::control_room::with_api_auth(
-        current_live_api_client().get(format!("{}/v2/sessions/current/status", api_base_url())),
+    let status_url = format!("{}/v2/sessions/current/status", api_base_url());
+    let Ok(response) = crate::control_room::with_api_auth_for_url(
+        current_live_api_client().get(&status_url),
+        &status_url,
     )
     .send() else {
         return false;
