@@ -71,10 +71,12 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
       const redTone = palette.series[5] ?? palette.danger;
 
       const series: NonNullable<EChartsOption["series"]> = [];
+      const isCalibrated = spec.isCalibratedSusceptibility !== false;
+      const hasPhysicalPowerAxis = showPowerAbs && spec.powerAbsKind === "physical_w_per_m3";
 
       if (showChiImag) {
         series.push({
-          name: "χ″(f) Absorption",
+          name: isCalibrated ? "χ″(f) Absorption" : "Im m̃(f) (uncalibrated)",
           type: "line",
           yAxisIndex: 0,
           showSymbol: false,
@@ -91,7 +93,7 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
 
       if (showChiReal) {
         series.push({
-          name: "χ′(f) Dispersion",
+          name: isCalibrated ? "χ′(f) Dispersion" : "Re m̃(f) (uncalibrated)",
           type: "line",
           yAxisIndex: 0,
           showSymbol: false,
@@ -103,9 +105,14 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
 
       if (showPowerAbs) {
         series.push({
-          name: "P_abs(f)",
+          name:
+            spec.powerAbsKind === "physical_w_per_m3"
+              ? `P_abs(f) (${spec.powerAbsUnit ?? "W/m³"})`
+              : spec.powerAbsKind === "drive_projected_proxy"
+                ? "P_abs proxy (arb.)"
+                : "ωχ″(f) (rel. proxy)",
           type: "line",
-          yAxisIndex: 0,
+          yAxisIndex: hasPhysicalPowerAxis ? 2 : 0,
           showSymbol: false,
           data: spec.freqsGHz.map((f, i) => [f, spec.powerAbs[i] ?? 0]),
           lineStyle: { color: peachTone, width: 1.5 },
@@ -115,7 +122,7 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
 
       if (showPhase) {
         series.push({
-          name: "arg χ(f) (rad)",
+          name: isCalibrated ? "arg χ(f) (rad)" : "arg m̃(f) (rad)",
           type: "line",
           yAxisIndex: 1,
           showSymbol: false,
@@ -164,6 +171,8 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
         });
       }
 
+      const rightAxesCount = (showPhase ? 1 : 0) + (hasPhysicalPowerAxis ? 1 : 0);
+
       return {
         animation: false,
         backgroundColor: "transparent",
@@ -176,13 +185,14 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
         },
         legend: {
           top: 4,
-          left: 8,
+          right: 12,
+          type: "scroll",
           itemWidth: 8,
           itemHeight: 8,
           icon: "roundRect",
           textStyle: { color: palette.textSecondary, fontFamily: palette.fontFamily, fontSize: 11 },
         },
-        grid: { left: 54, right: showPhase ? 54 : 18, top: 34, bottom: 38 },
+        grid: { left: 56, right: rightAxesCount === 0 ? 18 : rightAxesCount === 1 ? 62 : 114, top: 46, bottom: 38 },
         xAxis: {
           type: "value",
           name: "f (GHz)",
@@ -196,7 +206,8 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
         yAxis: [
           {
             type: "value",
-            name: "χ′, χ″ (arb.)",
+            name: spec.quantityLabel ?? (isCalibrated ? "χ′, χ″ (arb.)" : "m̃(f) (uncalibrated FFT, arb.)"),
+            nameGap: 14,
             nameTextStyle: { color: palette.textMuted, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
             axisLabel: { color: palette.textMuted, fontFamily: palette.fontFamily, fontSize: 11 },
             axisLine: { show: true, lineStyle: { color: palette.borderControl } },
@@ -205,11 +216,22 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
           {
             type: "value",
             show: showPhase,
-            name: "arg χ (rad)",
+            position: "right",
+            name: isCalibrated ? "arg χ (rad)" : "arg m̃ (rad)",
             min: -Math.PI,
             max: Math.PI,
             nameTextStyle: { color: tealTone, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
             axisLabel: { color: tealTone, fontFamily: palette.fontFamily, fontSize: 11 },
+            splitLine: { show: false },
+          },
+          {
+            type: "value",
+            show: hasPhysicalPowerAxis,
+            position: "right",
+            offset: showPhase ? 52 : 0,
+            name: `P_abs (${spec.powerAbsUnit ?? "W/m³"})`,
+            nameTextStyle: { color: peachTone, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
+            axisLabel: { color: peachTone, fontFamily: palette.fontFamily, fontSize: 11 },
             splitLine: { show: false },
           },
         ],
@@ -237,16 +259,19 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
       style={{ display: "flex", flexDirection: "column", minInlineSize: 0 }}
     >
       <header className="fm-analysis-plots__header">
-        <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", minInlineSize: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", minInlineSize: 0, flexWrap: "wrap" }}>
           <h3>
-            Susceptibility{" "}
+            {spec.isCalibratedSusceptibility === false ? "Magnetization Spectrum" : "Susceptibility"}{" "}
             <span style={{ fontFamily: "var(--fm-font-symbol)", fontStyle: "italic" }}>
-              χ″(f), χ′(f)
+              {spec.isCalibratedSusceptibility === false ? "m̃(f)" : "χ″(f), χ′(f)"}
             </span>
           </h3>
           <Badge variant={bundle.isAnalyticSpectrum ? "warning" : "accent"}>
             {bundle.spectrumBadge}
           </Badge>
+          {spec.selectedChannelLabel && (
+            <Badge variant="secondary">{spec.selectedChannelLabel}</Badge>
+          )}
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
@@ -265,10 +290,10 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
         </div>
       </header>
 
-      <div className="fm-analysis-plots__chart-frame" style={{ minHeight: 245 }}>
+      <div className="fm-analysis-plots__chart-frame fm-analysis-plots__chart-frame--fit">
         <ScientificEChart
           ariaLabel="Complex susceptibility chi imag and chi real spectrum with inline resonance fit"
-          height={245}
+          height={256}
           optionBuilder={optionBuilder}
           onPointSelect={handlePointSelect}
         />
@@ -284,8 +309,8 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-3)", flexWrap: "wrap" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flex: "1 1 220px" }}>
-            <span>A/B Window:</span>
+          <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flex: "1 1 260px", minInlineSize: 0 }}>
+            <span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>A/B Window:</span>
             <Slider
               aria-label="Resonance fit cursor A and B window"
               min={fMin}
@@ -298,7 +323,7 @@ export function FmrSusceptibilityCard({ bundle }: FmrSusceptibilityCardProps): J
                 }
               }}
             />
-            <span>
+            <span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
               [{formatResonanceNumber(cursorA, 2)}, {formatResonanceNumber(cursorB, 2)}] GHz
             </span>
           </div>

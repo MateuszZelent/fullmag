@@ -255,7 +255,7 @@ export function TransformBatchToolPanel(_props: AnalyzeModulePanelProps): JSX.El
                 className={cn(
                   "flex min-w-0 items-center justify-between gap-fm-2 rounded-fm-sm border px-fm-2 py-1.5 text-left text-fm-xs transition-colors",
                   active
-                    ? "border-fm-stale bg-fm-raised text-fm-primary"
+                    ? "border-fm-analyze-accent bg-fm-raised text-fm-primary"
                     : "border-fm-subtle bg-fm-field text-fm-secondary hover:bg-fm-hover",
                 )}
                 onClick={() =>
@@ -410,8 +410,15 @@ export function Mode2D3DToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
     controller,
   );
 
+  const spatialViz = useAnalysisContextSelector((s) => s.spatialVisualization);
   const patchField = (patch: Partial<NonNullable<typeof activeField>>) => {
     if (!activeField) return;
+    analysisContextStore.patchSpatialVisualization({
+      ...(patch.plane !== undefined ? { plane: patch.plane } : {}),
+      ...(patch.sliceFraction !== undefined ? { sliceFraction: patch.sliceFraction } : {}),
+      ...(patch.showNodes !== undefined ? { showContours: patch.showNodes } : {}),
+      ...(patch.showArrows !== undefined ? { showArrows: patch.showArrows } : {}),
+    });
     analysisContextStore.setActiveResultFieldRef({
       ...activeField,
       ...patch,
@@ -474,7 +481,7 @@ export function Mode2D3DToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
                 { value: "xz", label: "XZ" },
                 { value: "yz", label: "YZ" },
               ]}
-              value={activeField.plane}
+              value={spatialViz.plane}
               onValueChange={(plane) => patchField({ plane })}
             />
           </div>
@@ -483,7 +490,7 @@ export function Mode2D3DToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
             <div className="flex items-center justify-between text-fm-2xs text-fm-muted">
               <span>Slice Fraction</span>
               <span className="font-fm-mono tabular-nums">
-                {Math.round(activeField.sliceFraction * 100)}%
+                {Math.round(spatialViz.sliceFraction * 100)}%
               </span>
             </div>
             <Slider
@@ -491,7 +498,7 @@ export function Mode2D3DToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
               max={1}
               min={0}
               step={0.05}
-              value={[activeField.sliceFraction]}
+              value={[spatialViz.sliceFraction]}
               onValueChange={(vals) => {
                 if (vals[0] !== undefined) patchField({ sliceFraction: vals[0] });
               }}
@@ -502,7 +509,7 @@ export function Mode2D3DToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
             <span>Show Nodal Lines</span>
             <Switch
               aria-label="Show nodal lines"
-              checked={activeField.showNodes}
+              checked={spatialViz.showContours}
               onCheckedChange={(showNodes) => patchField({ showNodes })}
             />
           </label>
@@ -511,7 +518,7 @@ export function Mode2D3DToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
             <span>Show Vector Arrows</span>
             <Switch
               aria-label="Show vector arrows"
-              checked={activeField.showArrows}
+              checked={spatialViz.showArrows}
               onCheckedChange={(showArrows) => patchField({ showArrows })}
             />
           </label>
@@ -542,7 +549,7 @@ export function Mode2D3DToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
                   className={cn(
                     "flex items-center justify-between rounded-fm-sm border px-fm-2 py-1 font-fm-mono text-fm-xs tabular-nums transition-colors",
                     idx === selectedPeakIndex
-                      ? "border-fm-stale bg-fm-raised text-fm-primary"
+                      ? "border-fm-analyze-accent bg-fm-raised text-fm-primary"
                       : "border-fm-subtle bg-fm-field text-fm-secondary hover:bg-fm-hover",
                   )}
                   onClick={() => void controller.selectTemporalFftPeak(idx)}

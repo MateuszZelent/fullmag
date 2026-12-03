@@ -93,6 +93,7 @@ _STUDY_FIELDS = frozenset(
         "solver",
         "universe_mesh",
         "shared_domain_mesh",
+        "shared_domain_mesh_source",
         "fem_domain_mesh",
         "mesh_defaults",
         "mesh_interfaces",

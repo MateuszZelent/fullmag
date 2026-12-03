@@ -26,6 +26,10 @@ pub struct HysteresisPointSchema {
     pub warning_count: Option<u32>,
     pub snapshot_id: Option<String>,
     pub protocol_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_id: Option<String>,
     pub branch_id: Option<String>,
     pub branch_ids: Option<Vec<String>>,
     pub branch_index: Option<u32>,

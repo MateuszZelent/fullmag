@@ -25,6 +25,10 @@ import {
 import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
 import type { KernelApi } from "@/kernel/types";
 import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
+import {
+  getActiveWebglContextCount,
+  subscribeWebglContextCount,
+} from "@/kernel/visualization/webglContextTracker";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/shared/ui/Resizable";
 import { cn } from "@/shared/utils/className";
 
@@ -178,6 +182,11 @@ export function AnalyzeStudioHost({
     useCallback(() => registry.getManifest(activeModuleId) ?? null, [registry, activeModuleId]),
     useCallback(() => registry.getManifest(activeModuleId) ?? null, [registry, activeModuleId]),
   );
+  const activeWebglContexts = useSyncExternalStore(
+    subscribeWebglContextCount,
+    getActiveWebglContextCount,
+    getActiveWebglContextCount,
+  );
 
   const [reloadNonce, setReloadNonce] = useState(0);
   const cachedPlugin = registry.getLoadedPlugin(activeModuleId) ?? null;
@@ -304,7 +313,7 @@ export function AnalyzeStudioHost({
       data-analyze-module-id={activeModuleId}
       data-analyze-split-mode={splitMode}
       data-analyze-view-surface={viewSurface}
-      data-webgl-contexts="0"
+      data-webgl-contexts={String(activeWebglContexts)}
       data-workspace-surface="analyze"
       style={ANALYZE_SURFACE_STYLE}
     >

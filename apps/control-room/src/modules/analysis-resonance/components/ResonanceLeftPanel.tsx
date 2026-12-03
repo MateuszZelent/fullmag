@@ -162,6 +162,7 @@ export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element
               key={String(w.id)}
               size="sm"
               variant="ghost"
+              title={`${w.label ?? `Mode ${w.id}`} — ${formatResonanceNumber(w.frequencyGHz, 2, "GHz")} (η = ${formatResonanceNumber(w.eta, 2)})`}
               onClick={() => {
                 analysisContextStore.patchFocus({ frequencyHz: w.frequencyGHz * 1e9 });
                 resonanceModuleStore.patchState({
@@ -171,14 +172,37 @@ export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element
                   ],
                 });
               }}
-              style={{ justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "stretch",
+                gap: 2,
+                height: "auto",
+                paddingBlock: 4,
+                fontSize: "var(--fm-font-size-xs)",
+              }}
             >
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              <span
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  textAlign: "left",
+                  fontWeight: 500,
+                }}
+              >
                 {w.label ?? `Mode ${w.id}`}
               </span>
-              <span>
-                {formatResonanceNumber(w.frequencyGHz, 2, "GHz")} · η=
-                {formatResonanceNumber(w.eta, 2)}
+              <span
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  color: "var(--fm-text-muted)",
+                  fontSize: "var(--fm-font-size-2xs)",
+                }}
+              >
+                <span>{formatResonanceNumber(w.frequencyGHz, 2, "GHz")}</span>
+                <span>η = {formatResonanceNumber(w.eta, 2)}</span>
               </span>
             </Button>
           ))}

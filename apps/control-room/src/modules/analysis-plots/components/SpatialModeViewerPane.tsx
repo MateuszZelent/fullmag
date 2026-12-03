@@ -38,6 +38,7 @@ import {
 import {
   computeModeScalarField,
   extractModeChordCut,
+  rotateComplexVectorsByPhasor,
   sliceComplexMode2D,
   type ModeComponentSelector,
   type ModeScalarRepresentation,
@@ -231,8 +232,30 @@ function useResolvedSpatialField(
               { signal: controller.signal },
             );
             topology = meshResp.decoded ?? null;
-          } catch {
-            topology = null;
+          } catch (meshErr) {
+            if (!active || controller.signal.aborted) return;
+            const meshMessage =
+              meshErr instanceof Error
+                ? meshErr.message
+                : "FEM mesh topology fetch failed.";
+            setFetched({
+              key: fetchKey,
+              data: null,
+              loading: false,
+              error: `FEM mesh topology unavailable (${meshMessage}) — refusing to substitute a synthetic regular grid.`,
+            });
+            return;
+          }
+          if (!topology || topology.nodeCount <= 0) {
+            if (!active || controller.signal.aborted) return;
+            setFetched({
+              key: fetchKey,
+              data: null,
+              loading: false,
+              error:
+                "FEM mesh topology is missing or empty — refusing to substitute a synthetic regular grid.",
+            });
+            return;
           }
         }
         if (!active || controller.signal.aborted) return;
@@ -287,29 +310,6 @@ function useResolvedSpatialField(
     return { data: fetched.data, loading: fetched.loading, error: fetched.error };
   }
   return { data: null, loading: true, error: null };
-}
-
-function packRotatedWorldVectors(
-  vec: {
-    readonly reX: ArrayLike<number>;
-    readonly imX: ArrayLike<number>;
-    readonly reY: ArrayLike<number>;
-    readonly imY: ArrayLike<number>;
-    readonly reZ: ArrayLike<number>;
-    readonly imZ: ArrayLike<number>;
-  },
-  count: number,
-  phaseRad: number,
-): Float32Array {
-  const out = new Float32Array(count * 3);
-  const cosP = Math.cos(-phaseRad);
-  const sinP = Math.sin(-phaseRad);
-  for (let i = 0; i < count; i += 1) {
-    out[i * 3] = (vec.reX[i] ?? 0) * cosP - (vec.imX[i] ?? 0) * sinP;
-    out[i * 3 + 1] = (vec.reY[i] ?? 0) * cosP - (vec.imY[i] ?? 0) * sinP;
-    out[i * 3 + 2] = (vec.reZ[i] ?? 0) * cosP - (vec.imZ[i] ?? 0) * sinP;
-  }
-  return out;
 }
 
 /**
@@ -385,12 +385,15 @@ export function SpatialModeViewerPane({
   const [phaseSliderRad, setPhaseSliderRad] = useState<number>(0);
   const [cameraResetNonce, setCameraResetNonce] = useState<number>(0);
 
-  // Sync representation when switching to a newly selected eigenmode / frequency ref,
+  // Sync representation when switching to a newly selected eigenmode / frequency ref
+  // OR when an Analyze right tool panel updates `activeResultFieldRef.representation`,
   // while preserving shared 2D/3D inspector controls when scrubbing saved time frames.
-  const [prevPrimaryId, setPrevPrimaryId] = useState<string | null>(primaryRef?.id ?? null);
-  const nextPrimaryId = primaryRef?.id ?? null;
-  if (nextPrimaryId !== prevPrimaryId) {
-    setPrevPrimaryId(nextPrimaryId);
+  const [prevPrimaryKey, setPrevPrimaryKey] = useState<string | null>(
+    primaryRef ? `${primaryRef.id}:${primaryRef.representation}` : null,
+  );
+  const nextPrimaryKey = primaryRef ? `${primaryRef.id}:${primaryRef.representation}` : null;
+  if (nextPrimaryKey !== prevPrimaryKey) {
+    setPrevPrimaryKey(nextPrimaryKey);
     if (primaryRef && primaryRef.sourceKind !== "saved-field") {
       setRepresentation(primaryRef.representation);
     }
@@ -516,7 +519,12 @@ export function SpatialModeViewerPane({
     }
     const worldVectors = isScalarQuantity
       ? null
-      : packRotatedWorldVectors(primarySlice.vector, pixelCount, phaseSliderRad);
+      : rotateComplexVectorsByPhasor(
+          primarySlice.vector,
+          pixelCount,
+          phaseSliderRad,
+          primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+        );
     // `modeDiagnostics` uses `1 = occupied, 0 = empty`, whereas `field-map`
     // (`PLANAR_OCCUPANCY`) uses `0 = occupied, 1 = empty`.
     const planarMask = Uint8Array.from(primarySlice.occupancyMask, (occ) =>
@@ -572,7 +580,12 @@ export function SpatialModeViewerPane({
     }
     const vectorValues = isScalarQuantity
       ? null
-      : packRotatedWorldVectors(field.vector, pointCount, phaseSliderRad);
+      : rotateComplexVectorsByPhasor(
+          field.vector,
+          pointCount,
+          phaseSliderRad,
+          primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+        );
 
     if (field.kind === "fdm-grid") {
       const bounds: readonly [number, number, number, number, number, number] =
@@ -620,7 +633,10 @@ export function SpatialModeViewerPane({
         const chordCanvas = chordCanvasRef.current;
         const chordCtx = chordCanvas?.getContext("2d");
         if (chordCanvas && chordCtx) {
-          const chord = extractModeChordCut(primarySlice, chordAxis, chordFraction, phaseRad, m0Dir);
+          const chord = extractModeChordCut(primarySlice, chordAxis, chordFraction, phaseRad, m0Dir, {
+            component: effectiveComponent ?? "transverse_1",
+            phasorConvention: primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+          });
           renderModeChordCutToCanvas(
             chordCtx,
             chord,
@@ -692,6 +708,13 @@ export function SpatialModeViewerPane({
               effectiveRepresentation,
               phaseRad,
               m0Dir,
+              {
+                component: effectiveComponent ?? "transverse_1",
+                phasorConvention: primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+                m0DirB: secondaryResolved.data?.m0Dir ?? m0Dir,
+                phasorConventionB:
+                  secondaryRef?.phasorConvention ?? primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+              },
             );
             renderModeDifferenceToCanvas(diffCtx, diff, {
               width: diffCanvas.width || 220,
