@@ -3511,4 +3511,83 @@ describe("authored object quantity context", () => {
       wireframeVisible: true, pointsVisible: true,
     })).toMatchObject({ shaderVisible: true, wireframeVisible: true, pointsVisible: true, vectorsVisible: false });
   });
+
+  it("restricts role === 'solid' objects to mechanical quantities and defaults to u with magnitude colorSource", () => {
+    const mixedCatalog: Catalog = {
+      schema_version: "2.0",
+      quantities: [
+        catalog("m", "magnetic_only").quantities[0]!,
+        catalog("H_mel", "magnetic_only").quantities[0]!,
+        catalog("u", "mechanical_domain").quantities[0]!,
+        catalog("sigma", "mechanical_domain").quantities[0]!,
+        catalog("eps", "mechanical_domain").quantities[0]!,
+        catalog("u_dot", "mechanical_domain").quantities[0]!,
+        catalog("eden_el", "mechanical_domain").quantities[0]!,
+      ],
+    };
+    const solid: ContextObject = { id: "ggg_sub", role: "solid", material_ref: "mat:ggg" };
+    const filtered = resolveObjectVisualizationQuantityCatalog(mixedCatalog, solid);
+    expect(filtered?.quantities.map((q) => q.id)).toEqual([
+      "u",
+      "sigma",
+      "eps",
+      "u_dot",
+      "eden_el",
+    ]);
+
+    const controller = new ObjectVisualizationController();
+    const solidTarget = { kind: "object" as const, id: "object:ggg_sub" };
+    const resolved = resolveTargetVisualization({
+      snapshot: controller.getSnapshot(),
+      target: solidTarget,
+      objectContext: {
+        object: solid,
+        quantityCatalog: mixedCatalog,
+        materialClass: "elastic_solid",
+      },
+    });
+    expect(resolved.settings.activeQuantityId).toBe("u");
+    expect(resolved.settings.surfaceColorSource).toBe("magnitude");
+    expect(resolved.settings.shaderColorMode).toBe("magnitude");
+
+    // Magnetoelastic magnet retains Magnetic + Magnetoelastic + Mechanical quantities
+    const magnet: ContextObject = {
+      id: "yig_film",
+      role: "magnet",
+      magnetization_ref: "mag:init",
+    };
+    const melCatalog = resolveObjectVisualizationQuantityCatalog(mixedCatalog, magnet, {
+      materialClass: "magnetoelastic",
+      hasElasticityModule: true,
+      hasMagnetoelasticModule: true,
+    });
+    expect(melCatalog?.quantities.map((q) => q.id)).toEqual([
+      "m",
+      "H_mel",
+      "u",
+      "sigma",
+      "eps",
+      "u_dot",
+      "eden_el",
+    ]);
+
+    // Pure ferromagnet without elasticity hides unavailable mechanical/magnetoelastic quantities
+    const unavailableMixed: Catalog = {
+      schema_version: "2.0",
+      quantities: mixedCatalog.quantities.map((entry) =>
+        entry.id === "m"
+          ? entry
+          : {
+              ...entry,
+              resolved_capability: { ...entry.resolved_capability!, provider: "unavailable" },
+            },
+      ),
+    };
+    const ferroCatalog = resolveObjectVisualizationQuantityCatalog(unavailableMixed, magnet, {
+      materialClass: "ferromagnet",
+      hasElasticityModule: false,
+      hasMagnetoelasticModule: false,
+    });
+    expect(ferroCatalog?.quantities.map((q) => q.id)).toEqual(["m"]);
+  });
 });

@@ -95,6 +95,7 @@ from fullmag.model.structure import (
     Ferromagnet,
     Material,
     MaterialParameterAssignment,
+    NonMagneticSolid,
     ObjectRegion,
     Region,
 )
@@ -2811,8 +2812,12 @@ class Problem:
     mechanical_loads: Sequence[MechanicalLoad] = ()
     elasticity_modules: Sequence[ObjectElasticityModule] = ()
     magnetoelastic_modules: Sequence[ObjectMagnetoelasticModule] = ()
+    solids: Sequence[NonMagneticSolid] = ()
     acoustic_drives: Sequence[AcousticDrive] = ()
     equilibrium_mechanical_state: EquilibriumMechanicalState | None = None
+    _derived_elasticity_oids: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
+    _derived_magnetoelastic_oids: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
+    _merged_solid_geom_names: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
     selections: Sequence[SelectionDefinition] = ()
     magnetization_constraints: Sequence[FrozenSpins] = ()
     # Optional versioned authoring parameter library.  It is lowered as
@@ -2834,6 +2839,143 @@ class Problem:
             parameter_snapshot = ParameterLibrary.from_ir(self.parameters.to_ir())
             parameter_snapshot.resolve_all()
             object.__setattr__(self, "parameters", parameter_snapshot)
+        if self.solids:
+            if any(not isinstance(solid_item, NonMagneticSolid) for solid_item in self.solids):
+                raise TypeError("Problem.solids must contain NonMagneticSolid objects")
+            aux_geoms = list(self.auxiliary_geometries)
+            aux_roles = dict(self.auxiliary_geometry_roles)
+            aux_names = dict(self.auxiliary_geometry_names)
+            aux_oids = dict(self.auxiliary_geometry_object_ids)
+            merged_solid_names: set[str] = set()
+            for solid_item in self.solids:
+                gname = str(getattr(solid_item.geometry, "geometry_name", ""))
+                already_merged = (
+                    any(existing is solid_item.geometry for existing in aux_geoms)
+                    and aux_roles.get(gname) == "solid"
+                    and aux_names.get(gname) == solid_item.name
+                    and aux_oids.get(gname) == solid_item.id
+                )
+                if not already_merged:
+                    aux_geoms.append(solid_item.geometry)
+                    aux_roles[gname] = "solid"
+                    aux_names[gname] = solid_item.name
+                    aux_oids[gname] = solid_item.id
+                merged_solid_names.add(gname)
+            object.__setattr__(self, "auxiliary_geometries", tuple(aux_geoms))
+            object.__setattr__(self, "auxiliary_geometry_roles", aux_roles)
+            object.__setattr__(self, "auxiliary_geometry_names", aux_names)
+            object.__setattr__(self, "auxiliary_geometry_object_ids", aux_oids)
+            object.__setattr__(self, "_merged_solid_geom_names", frozenset(merged_solid_names))
+
+        # Auto-derive ObjectElasticityModule / ObjectMagnetoelasticModule from
+        # NonMagneticSolid.material and Ferromagnet._magnetoelastic_material,
+        # failing closed if a duplicate explicit module was also passed for the same object_id.
+        existing_el_by_oid: dict[str, ObjectElasticityModule] = {}
+        for module in self.elasticity_modules:
+            if isinstance(module, ObjectElasticityModule):
+                if module.object_id in existing_el_by_oid:
+                    raise ValueError(
+                        f"duplicate elasticity_modules object_id {module.object_id!r}"
+                    )
+                existing_el_by_oid[module.object_id] = module
+        existing_mel_by_oid: dict[str, ObjectMagnetoelasticModule] = {}
+        for module in self.magnetoelastic_modules:
+            if isinstance(module, ObjectMagnetoelasticModule):
+                if module.object_id in existing_mel_by_oid:
+                    raise ValueError(
+                        f"duplicate magnetoelastic_modules object_id {module.object_id!r}"
+                    )
+                existing_mel_by_oid[module.object_id] = module
+
+        derived_el_list = list(self.elasticity_modules)
+        derived_mel_list = list(self.magnetoelastic_modules)
+        derived_el_oids: set[str] = set()
+        derived_mel_oids: set[str] = set()
+
+        for solid_item in self.solids:
+            if solid_item.material is None:
+                continue
+            oid = solid_item.id
+            auto_el = ObjectElasticityModule(
+                id=f"{oid}:elasticity",
+                object_id=oid,
+                elasticity=solid_item.material.to_elasticity(),
+            )
+            object.__setattr__(auto_el, "_auto_derived_from_material", True)
+            if oid in existing_el_by_oid:
+                if (
+                    existing_el_by_oid[oid]._auto_derived_from_material
+                    and existing_el_by_oid[oid].to_ir() == auto_el.to_ir()
+                ):
+                    derived_el_oids.add(oid)
+                    continue
+                raise ValueError(
+                    f"Duplicate elasticity definition for solid object_id {oid!r}: "
+                    "NonMagneticSolid already defines material; remove the explicit "
+                    "ObjectElasticityModule or omit NonMagneticSolid.material."
+                )
+            existing_el_by_oid[oid] = auto_el
+            derived_el_list.append(auto_el)
+            derived_el_oids.add(oid)
+
+        for magnet in self.magnets:
+            mel_mat = getattr(magnet, "_magnetoelastic_material", None)
+            if mel_mat is None:
+                continue
+            oid = magnet.object_id if magnet.object_id is not None else magnet.name
+            el = mel_mat.to_elasticity()
+            cpl = mel_mat.to_coupling()
+            resolved_law = cpl.resolve_law_ir(el, default_name=f"{oid}_mel")
+            auto_el = ObjectElasticityModule(
+                id=f"{oid}:elasticity",
+                object_id=oid,
+                elasticity=el,
+            )
+            object.__setattr__(auto_el, "_auto_derived_from_material", True)
+            auto_mel = ObjectMagnetoelasticModule(
+                id=f"{oid}:magnetoelastic",
+                object_id=oid,
+                coupling=cpl,
+                resolved_law=resolved_law,
+            )
+            object.__setattr__(auto_mel, "_auto_derived_from_material", True)
+            if oid in existing_el_by_oid:
+                if not (
+                    existing_el_by_oid[oid]._auto_derived_from_material
+                    and existing_el_by_oid[oid].to_ir() == auto_el.to_ir()
+                ):
+                    raise ValueError(
+                        f"Duplicate elasticity module for object_id {oid!r}: "
+                        "MagnetoelasticMaterial already supplies elasticity; either remove "
+                        "the explicit ObjectElasticityModule or pass a plain Material."
+                    )
+                derived_el_oids.add(oid)
+            else:
+                existing_el_by_oid[oid] = auto_el
+                derived_el_list.append(auto_el)
+                derived_el_oids.add(oid)
+
+            if oid in existing_mel_by_oid:
+                if not (
+                    existing_mel_by_oid[oid]._auto_derived_from_material
+                    and existing_mel_by_oid[oid].to_ir(elasticity=el) == auto_mel.to_ir(elasticity=el)
+                ):
+                    raise ValueError(
+                        f"Duplicate magnetoelastic module for object_id {oid!r}: "
+                        "MagnetoelasticMaterial already supplies magnetoelastic coupling; either remove "
+                        "the explicit ObjectMagnetoelasticModule or pass a plain Material."
+                    )
+                derived_mel_oids.add(oid)
+            else:
+                existing_mel_by_oid[oid] = auto_mel
+                derived_mel_list.append(auto_mel)
+                derived_mel_oids.add(oid)
+
+        object.__setattr__(self, "elasticity_modules", tuple(derived_el_list))
+        object.__setattr__(self, "magnetoelastic_modules", tuple(derived_mel_list))
+        object.__setattr__(self, "_derived_elasticity_oids", frozenset(derived_el_oids))
+        object.__setattr__(self, "_derived_magnetoelastic_oids", frozenset(derived_mel_oids))
+
         roles = {
             require_non_empty(str(name), "auxiliary_geometry_roles.name"): require_non_empty(
                 str(role), "auxiliary_geometry_roles.role"

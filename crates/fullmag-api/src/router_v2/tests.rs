@@ -156,14 +156,8 @@ fn sample_scene_document() -> fullmag_authoring::SceneDocument {
             material: fullmag_authoring::ScriptBuilderMaterialState {
                 ms: Some(800e3),
                 aex: Some(13e-12),
-                alpha: 0.02,
-                dind: None,
-                dbulk: None,
-                ku1: None,
-                ku2: None,
-                kc1: None,
-                kc2: None,
-                kc3: None,
+                alpha: Some(0.02),
+                ..Default::default()
             },
             magnetization: fullmag_authoring::ScriptBuilderMagnetizationState {
                 kind: "preset_texture".to_string(),
@@ -202,6 +196,8 @@ fn sample_scene_document() -> fullmag_authoring::SceneDocument {
         antenna_target_projections: Vec::new(),
         solved_antenna_drives: Vec::new(),
         antenna_spectrum_requests: Vec::new(),
+        elasticity_modules: Vec::new(),
+        magnetoelastic_modules: Vec::new(),
         excitation_analysis: None,
     };
     fullmag_authoring::scene_document_from_script_builder(&builder)
@@ -24383,7 +24379,7 @@ async fn authoring_material_patch_commits_requested_material() {
     assert_eq!(material.name, "Body Material");
     assert_eq!(material.properties.ms, None);
     assert_eq!(material.properties.aex, Some(15e-12));
-    assert_eq!(material.properties.alpha, 0.05);
+    assert_eq!(material.properties.alpha, Some(0.05));
 }
 
 #[tokio::test]

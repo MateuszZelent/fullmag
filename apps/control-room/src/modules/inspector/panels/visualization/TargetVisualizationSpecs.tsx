@@ -19,6 +19,14 @@ import type {
   VisualizationStatePatch,
   VisualizationStateResource,
 } from "@/kernel/api/apiTypes";
+import {
+  DEFAULT_ELASTIC_SOLID_QUANTITY_ID,
+  QUANTITY_PHYSICS_GROUP_LABELS,
+  classifyQuantityPhysicsGroup,
+  isMechanicalQuantityId,
+  isScalarSpatialQuantityId,
+  resolveCanonicalQuantityId,
+} from "@/kernel/api/quantityIds";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import type { CommandId } from "@/kernel/commands/commandTypes";
 import { KernelContext, useKernel } from "@/kernel/KernelContext";
@@ -86,10 +94,13 @@ import {
 } from "../ObjectVisualizationPanel";
 import {
   queuePartVectorVisibilityPatch,
+  resolveDefaultObjectVisualizationQuantityId,
+  resolveObjectVisualizationMaterialScope,
   resolveObjectVisualizationPanelTarget,
   resolveSelectedTargetVectorMeshPartRows,
   scalarColorPalettePatch,
   visualizationOverridesForTargetReset,
+  type ObjectVisualizationMaterialScope,
 } from "../ObjectVisualizationPanelModel";
 import {
   ANGLE_RAD_UNITS_SI,
@@ -475,10 +486,68 @@ const DEFAULT_VIZ_DRAFT: TargetVisualizationDraft = {
   phaseDeg: 0,
 };
 
+interface GroupedSurfaceQuantityOption {
+  readonly value: string;
+  readonly label: string;
+  readonly group?: string;
+}
+
+const MAGNETIC_SURFACE_OPTIONS: readonly GroupedSurfaceQuantityOption[] = [
+  { value: "m", label: "Magnetization m", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetic },
+  { value: "B_demag", label: "Demagnetizing field B_demag", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetic },
+  { value: "B_eff", label: "Effective field B_eff", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetic },
+];
+
+const MAGNETOELASTIC_SURFACE_OPTIONS: readonly GroupedSurfaceQuantityOption[] = [
+  { value: "H_mel", label: "Magnetoelastic field H_mel", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetoelastic },
+  { value: "sigma_rot", label: "Magnetorotational stress \u03c3_rot", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetoelastic },
+  { value: "eden_mel", label: "Magnetoelastic energy density", group: QUANTITY_PHYSICS_GROUP_LABELS.magnetoelastic },
+];
+
+const MECHANICAL_SURFACE_OPTIONS: readonly GroupedSurfaceQuantityOption[] = [
+  { value: "u", label: "Displacement u", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "sigma", label: "Cauchy stress tensor \u03c3", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "eps", label: "Strain tensor \u03b5", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "u_dot", label: "Mechanical velocity u_dot", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+  { value: "eden_el", label: "Elastic energy density", group: QUANTITY_PHYSICS_GROUP_LABELS.mechanical },
+];
+
+const TRANSPORT_SURFACE_OPTIONS: readonly GroupedSurfaceQuantityOption[] = [
+  { value: "V_electric", label: "Electric potential V_electric", group: QUANTITY_PHYSICS_GROUP_LABELS.transport },
+  { value: "J_charge", label: "Charge current density J_charge", group: QUANTITY_PHYSICS_GROUP_LABELS.transport },
+  { value: "spin_potential", label: "Spin potential", group: QUANTITY_PHYSICS_GROUP_LABELS.transport },
+];
+
+const SOLID_TINT_OPTION: GroupedSurfaceQuantityOption = {
+  value: "solid",
+  label: "Uniform material tint",
+};
+
+export function buildSurfaceQuantityOptionsForScope(
+  scope: ObjectVisualizationMaterialScope | null | undefined,
+): readonly GroupedSurfaceQuantityOption[] {
+  if (scope === "elastic_solid") {
+    return [...MECHANICAL_SURFACE_OPTIONS, SOLID_TINT_OPTION];
+  }
+  if (scope === "magnetoelastic") {
+    return [
+      ...MAGNETIC_SURFACE_OPTIONS,
+      ...MAGNETOELASTIC_SURFACE_OPTIONS,
+      ...MECHANICAL_SURFACE_OPTIONS,
+      SOLID_TINT_OPTION,
+    ];
+  }
+  if (scope === "conductor") {
+    return [...TRANSPORT_SURFACE_OPTIONS, SOLID_TINT_OPTION];
+  }
+  return [...MAGNETIC_SURFACE_OPTIONS, SOLID_TINT_OPTION];
+}
+
 function buildTargetVisualizationSpec({
   breadcrumbs,
   idPrefix,
   kindLabel,
+  materialScope,
   onResetDisplay,
   onToggleSurfaceVectors,
   selection,
@@ -488,12 +557,14 @@ function buildTargetVisualizationSpec({
   breadcrumbs: readonly string[];
   idPrefix: string;
   kindLabel: string;
+  materialScope?: ObjectVisualizationMaterialScope | null;
   onResetDisplay: () => void;
   onToggleSurfaceVectors?: (partId: string, visible: boolean) => void;
   selection: InspectorPanelProps["selection"];
   surfaces?: readonly SurfacePartVectorRow[];
   titleFallback: string;
 }): InspectorSpec<TargetVisualizationDraft> {
+  const surfaceQuantityOptions = buildSurfaceQuantityOptionsForScope(materialScope);
   return {
     id: idPrefix,
     header: {
@@ -562,12 +633,7 @@ function buildTargetVisualizationSpec({
             type: "select",
             key: "surfaceQuantity",
             label: "Field quantity",
-            options: [
-              { value: "m", label: "Magnetization m" },
-              { value: "B_demag", label: "Demagnetizing field B_demag" },
-              { value: "B_eff", label: "Effective field B_eff" },
-              { value: "solid", label: "Uniform material tint" },
-            ],
+            options: surfaceQuantityOptions,
           },
           {
             type: "select",
@@ -656,19 +722,27 @@ function deriveRenderModeFromSettings(settings: {
 
 function patchFromVisualizationDraft(
   draft: TargetVisualizationDraft,
+  defaultQuantityId = "m",
 ): VisualizationTargetPatch {
   const shaderVisible =
     draft.renderMode === "surface" || draft.renderMode === "surface+edges";
   const wireframeVisible =
     draft.renderMode === "wireframe" || draft.renderMode === "surface+edges";
   const pointsVisible = draft.renderMode === "points";
+  const isSolid = draft.surfaceQuantity === "solid";
+  const activeQuantityId = isSolid ? defaultQuantityId : draft.surfaceQuantity;
+  const surfaceColorSource = isSolid
+    ? "solid"
+    : isMechanicalQuantityId(activeQuantityId) && !isScalarSpatialQuantityId(activeQuantityId)
+      ? "magnitude"
+      : "colormap";
   return {
     visible: draft.visible,
     shaderVisible,
     wireframeVisible,
     pointsVisible,
-    activeQuantityId: draft.surfaceQuantity === "solid" ? "m" : draft.surfaceQuantity,
-    surfaceColorSource: draft.surfaceQuantity === "solid" ? "solid" : "colormap",
+    activeQuantityId,
+    surfaceColorSource,
     surfaceOpacityPercent: draft.opacityPercent,
     ...scalarColorPalettePatch(draft.palette),
     vectorsVisible: draft.vectorsVisible,
@@ -728,22 +802,57 @@ function ConnectedTargetVisualizationView({
   );
   const settings = targetVisualization?.settings ?? null;
 
-  const hydratedBaseline = useMemo<TargetVisualizationDraft>(
-    () => ({
+  const contextObjectId =
+    resolvedTarget?.kind === "object"
+      ? resolvedTarget.id.slice("object:".length)
+      : selection.ref?.type === "scene-object"
+        ? selection.ref.objectId
+        : selection.objectId ?? null;
+  const contextObject = useMemo(
+    () =>
+      contextObjectId
+        ? scene.data?.objects?.find((obj) => obj.id === contextObjectId) ?? null
+        : null,
+    [contextObjectId, scene.data?.objects],
+  );
+  const materialScope = useMemo(
+    () =>
+      resolveObjectVisualizationMaterialScope({
+        object: contextObject,
+        scene: scene.data,
+      }),
+    [contextObject, scene.data],
+  );
+  const defaultQuantityId = useMemo(
+    () =>
+      resolveDefaultObjectVisualizationQuantityId({
+        role: contextObject?.role,
+        materialScope,
+      }),
+    [contextObject?.role, materialScope],
+  );
+  const hydratedBaseline = useMemo<TargetVisualizationDraft>(() => {
+    const rawQty = settings?.activeQuantityId;
+    const isElasticSolid = materialScope === "elastic_solid";
+    const resolvedQty =
+      isElasticSolid &&
+      (!rawQty ||
+        classifyQuantityPhysicsGroup(rawQty) !== "mechanical" ||
+        resolveCanonicalQuantityId(rawQty) === "m")
+        ? DEFAULT_ELASTIC_SOLID_QUANTITY_ID
+        : rawQty || defaultQuantityId;
+    return {
       visible: settings?.visible ?? true,
       renderMode: deriveRenderModeFromSettings(settings),
       surfaceQuantity:
-        settings?.surfaceColorSource === "solid"
-          ? "solid"
-          : (settings?.activeQuantityId ?? "m"),
+        settings?.surfaceColorSource === "solid" ? "solid" : resolvedQty,
       palette: settings?.scalarColorPalette ?? "viridis",
       vectorsVisible: settings?.vectorsVisible ?? true,
       vectorBudget: settings?.vectorBudget ?? 2500,
       opacityPercent: settings?.surfaceOpacityPercent ?? 100,
       phaseDeg: 0,
-    }),
-    [settings],
-  );
+    };
+  }, [defaultQuantityId, materialScope, settings]);
 
   const liveSurfaces = useMemo<readonly SurfacePartVectorRow[]>(() => {
     if (!includeObjectSurfaces || !resolvedTarget) return [];
@@ -855,9 +964,9 @@ function ConnectedTargetVisualizationView({
 
   const handleAfterFieldChange = useCallback(
     (_key: string, _val: unknown, nextDraft: TargetVisualizationDraft) => {
-      applyTargetPatch(patchFromVisualizationDraft(nextDraft));
+      applyTargetPatch(patchFromVisualizationDraft(nextDraft, defaultQuantityId));
     },
-    [applyTargetPatch],
+    [applyTargetPatch, defaultQuantityId],
   );
 
   const handleToggleSurface = useCallback(
@@ -923,6 +1032,7 @@ function ConnectedTargetVisualizationView({
         breadcrumbs,
         titleFallback,
         kindLabel,
+        materialScope,
         selection,
         surfaces: liveSurfaces,
         onToggleSurfaceVectors: handleToggleSurface,
@@ -935,6 +1045,7 @@ function ConnectedTargetVisualizationView({
       idPrefix,
       kindLabel,
       liveSurfaces,
+      materialScope,
       selection,
       titleFallback,
     ],

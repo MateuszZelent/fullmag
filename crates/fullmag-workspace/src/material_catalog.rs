@@ -1,4 +1,8 @@
 //! Durable per-user material catalog. Scene assets are independent copies.
+pub use fullmag_authoring::{
+    validate_material_properties_for_class, validate_material_source, MaterialAnisotropyReference,
+    MaterialClass, MaterialElasticSymmetry, MaterialMagnetoelasticKind,
+};
 use fullmag_authoring::{
     validate_material_source_project, SceneMaterialReference, SceneMaterialSource,
     SceneMaterialSourceKind, SceneMaterialSourceProperties, PUBLISHED_MATERIAL_ID_PREFIX,
@@ -50,17 +54,126 @@ impl From<serde_json::Error> for MaterialLibraryError {
 }
 type Result<T> = std::result::Result<T, MaterialLibraryError>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct MaterialPropertiesResource {
-    #[serde(rename = "Ms")]
+    #[serde(default, rename = "Ms")]
     pub ms: Option<f64>,
-    #[serde(rename = "Aex")]
+    #[serde(default, rename = "Aex")]
     pub aex: Option<f64>,
-    pub alpha: f64,
-    #[serde(rename = "Dind")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f64>,
+    #[serde(default, rename = "Dind")]
     pub dind: Option<f64>,
-    #[serde(rename = "Dbulk")]
+    #[serde(default, rename = "Dbulk")]
     pub dbulk: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density_kg_m3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastic_symmetry: Option<MaterialElasticSymmetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youngs_modulus_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poissons_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c11_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c12_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c44_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c13_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c33_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c14_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_damping_eta_m_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnetoelastic_kind: Option<MaterialMagnetoelasticKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b1_j_m3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b2_j_m3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b3_j_m3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b4_j_m3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_100: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_111: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anisotropy_reference: Option<MaterialAnisotropyReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_lattice_rotation: Option<bool>,
+}
+
+impl From<&MaterialPropertiesResource> for SceneMaterialSourceProperties {
+    fn from(properties: &MaterialPropertiesResource) -> Self {
+        Self {
+            ms: properties.ms,
+            aex: properties.aex,
+            alpha: properties.alpha,
+            dind: properties.dind,
+            dbulk: properties.dbulk,
+            density_kg_m3: properties.density_kg_m3,
+            elastic_symmetry: properties.elastic_symmetry,
+            youngs_modulus_pa: properties.youngs_modulus_pa,
+            poissons_ratio: properties.poissons_ratio,
+            c11_pa: properties.c11_pa,
+            c12_pa: properties.c12_pa,
+            c44_pa: properties.c44_pa,
+            c13_pa: properties.c13_pa,
+            c33_pa: properties.c33_pa,
+            c14_pa: properties.c14_pa,
+            mechanical_damping_eta_m_per_s: properties.mechanical_damping_eta_m_per_s,
+            magnetoelastic_kind: properties.magnetoelastic_kind,
+            b1_j_m3: properties.b1_j_m3,
+            b2_j_m3: properties.b2_j_m3,
+            b3_j_m3: properties.b3_j_m3,
+            b4_j_m3: properties.b4_j_m3,
+            lambda_s: properties.lambda_s,
+            lambda_100: properties.lambda_100,
+            lambda_111: properties.lambda_111,
+            anisotropy_reference: properties.anisotropy_reference,
+            include_lattice_rotation: properties.include_lattice_rotation,
+        }
+    }
+}
+
+impl From<&SceneMaterialSourceProperties> for MaterialPropertiesResource {
+    fn from(properties: &SceneMaterialSourceProperties) -> Self {
+        Self {
+            ms: properties.ms,
+            aex: properties.aex,
+            alpha: properties.alpha,
+            dind: properties.dind,
+            dbulk: properties.dbulk,
+            density_kg_m3: properties.density_kg_m3,
+            elastic_symmetry: properties.elastic_symmetry,
+            youngs_modulus_pa: properties.youngs_modulus_pa,
+            poissons_ratio: properties.poissons_ratio,
+            c11_pa: properties.c11_pa,
+            c12_pa: properties.c12_pa,
+            c44_pa: properties.c44_pa,
+            c13_pa: properties.c13_pa,
+            c33_pa: properties.c33_pa,
+            c14_pa: properties.c14_pa,
+            mechanical_damping_eta_m_per_s: properties.mechanical_damping_eta_m_per_s,
+            magnetoelastic_kind: properties.magnetoelastic_kind,
+            b1_j_m3: properties.b1_j_m3,
+            b2_j_m3: properties.b2_j_m3,
+            b3_j_m3: properties.b3_j_m3,
+            b4_j_m3: properties.b4_j_m3,
+            lambda_s: properties.lambda_s,
+            lambda_100: properties.lambda_100,
+            lambda_111: properties.lambda_111,
+            anisotropy_reference: properties.anisotropy_reference,
+            include_lattice_rotation: properties.include_lattice_rotation,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -74,12 +187,15 @@ pub struct MaterialReferenceResource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(try_from = "MaterialLibraryWriteRequestWire")]
 pub struct MaterialLibraryWriteRequest {
     #[serde(default)]
     pub id: Option<String>,
     pub name: String,
     #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default)]
+    pub material_class: MaterialClass,
     pub properties: MaterialPropertiesResource,
     #[serde(default)]
     pub references: Vec<MaterialReferenceResource>,
@@ -90,6 +206,44 @@ pub struct MaterialLibraryWriteRequest {
     pub source_project: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct MaterialLibraryWriteRequestWire {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    material_class: MaterialClass,
+    properties: MaterialPropertiesResource,
+    #[serde(default)]
+    references: Vec<MaterialReferenceResource>,
+    #[serde(default)]
+    source: Option<SceneMaterialSource>,
+    #[serde(default)]
+    source_project: Option<String>,
+}
+
+impl TryFrom<MaterialLibraryWriteRequestWire> for MaterialLibraryWriteRequest {
+    type Error = String;
+
+    fn try_from(wire: MaterialLibraryWriteRequestWire) -> std::result::Result<Self, Self::Error> {
+        if wire.material_class != MaterialClass::ElasticSolid && wire.properties.alpha.is_none() {
+            return Err("missing field `alpha` for ferromagnet or magnetoelastic material".into());
+        }
+        Ok(Self {
+            id: wire.id,
+            name: wire.name,
+            summary: wire.summary,
+            material_class: wire.material_class,
+            properties: wire.properties,
+            references: wire.references,
+            source: wire.source,
+            source_project: wire.source_project,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct MaterialLibraryEntryResource {
     pub id: String,
@@ -97,6 +251,8 @@ pub struct MaterialLibraryEntryResource {
     pub name: String,
     pub summary: Option<String>,
     pub kind: SceneMaterialSourceKind,
+    #[serde(default)]
+    pub material_class: MaterialClass,
     pub properties: MaterialPropertiesResource,
     pub references: Vec<MaterialReferenceResource>,
     pub source: Option<SceneMaterialSource>,
@@ -111,13 +267,8 @@ impl MaterialLibraryEntryResource {
             catalog_revision: self.revision,
             name: self.name.clone(),
             kind: self.kind.clone(),
-            properties: SceneMaterialSourceProperties {
-                ms: self.properties.ms,
-                aex: self.properties.aex,
-                alpha: self.properties.alpha,
-                dind: self.properties.dind,
-                dbulk: self.properties.dbulk,
-            },
+            material_class: self.material_class,
+            properties: SceneMaterialSourceProperties::from(&self.properties),
             version: None,
             references: self
                 .references
@@ -434,6 +585,7 @@ fn entry_from_request(
         } else {
             SceneMaterialSourceKind::Custom
         },
+        material_class: request.material_class,
         properties: request.properties,
         references: request.references,
         source: request.source,
@@ -466,7 +618,7 @@ fn validate_entry(entry: &MaterialLibraryEntryResource) -> Result<()> {
             "material summary is too long".into(),
         ));
     }
-    validate_properties(&entry.properties)?;
+    validate_properties_for_class(entry.material_class, &entry.properties, false)?;
     validate_references(&entry.references)?;
     if let Some(source) = &entry.source {
         validate_material_source(source).map_err(MaterialLibraryError::Invalid)?;
@@ -476,26 +628,23 @@ fn validate_entry(entry: &MaterialLibraryEntryResource) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn validate_properties_for_class(
+    material_class: MaterialClass,
+    properties: &MaterialPropertiesResource,
+    require_publish_complete: bool,
+) -> Result<()> {
+    let source_properties = SceneMaterialSourceProperties::from(properties);
+    validate_material_properties_for_class(
+        material_class,
+        &source_properties,
+        require_publish_complete,
+    )
+    .map_err(MaterialLibraryError::Invalid)
+}
+
 pub fn validate_properties(properties: &MaterialPropertiesResource) -> Result<()> {
-    for (name, value) in [
-        ("Ms", properties.ms),
-        ("Aex", properties.aex),
-        ("alpha", Some(properties.alpha)),
-        ("Dind", properties.dind),
-        ("Dbulk", properties.dbulk),
-    ] {
-        if let Some(value) = value {
-            if !value.is_finite()
-                || (name == "Ms" && value <= 0.0)
-                || ((name == "Aex" || name == "alpha") && value < 0.0)
-            {
-                return Err(MaterialLibraryError::Invalid(format!(
-                    "invalid {name}: expected a finite SI value within the authoring range"
-                )));
-            }
-        }
-    }
-    Ok(())
+    validate_properties_for_class(MaterialClass::Ferromagnet, properties, false)
 }
 fn validate_references(references: &[MaterialReferenceResource]) -> Result<()> {
     let values = references
@@ -508,20 +657,299 @@ fn validate_references(references: &[MaterialReferenceResource]) -> Result<()> {
         .collect::<Vec<_>>();
     fullmag_authoring::validate_material_references(&values).map_err(MaterialLibraryError::Invalid)
 }
-pub use fullmag_authoring::validate_material_source;
+fn doi_ref(label: &str, doi: &str) -> MaterialReferenceResource {
+    MaterialReferenceResource {
+        label: Some(label.into()),
+        url: Some(format!("https://doi.org/{doi}")),
+        citation: None,
+    }
+}
+
 fn builtin_entries() -> Vec<MaterialLibraryEntryResource> {
-    [
-        ("permalloy","Permalloy Ni80Fe20",1.3e-11,8e5,0.01,"10.1063/1.3072096"),
-        ("cofeb","CoFeB",1.5e-11,1e6,0.008,"10.1063/1.2711781"),
-        ("yig","YIG",3.7e-12,1.4e5,1e-4,"10.1109/TMAG.1988.194098"),
-        ("nickel","Ni",8e-12,4.85e5,0.03,"10.1103/RevModPhys.17.15"),
-        ("iron","Fe",2.1e-11,1.7e6,0.002,"10.1063/1.1724669"),
-    ].into_iter().map(|(id,name,aex,ms,alpha,doi)| MaterialLibraryEntryResource {
-        id:format!("builtin:{id}"),revision:1,name:name.into(),kind:SceneMaterialSourceKind::Builtin,
-        summary:Some("Seed parameters; verify suitability for your sample and conditions. References do not certify every parameter.".into()),
-        properties:MaterialPropertiesResource {ms:Some(ms),aex:Some(aex),alpha,dind:None,dbulk:None},
-        references:vec![MaterialReferenceResource {label:Some("Reference".into()),url:Some(format!("https://doi.org/{doi}")),citation:None}],source:None,source_project:None,
-    }).collect()
+    const SEED_SUMMARY: &str =
+        "Seed parameters; verify suitability for your sample and conditions. References do not certify every parameter.";
+    vec![
+        MaterialLibraryEntryResource {
+            id: "builtin:permalloy".into(),
+            revision: 1,
+            name: "Permalloy Ni80Fe20".into(),
+            summary: Some(SEED_SUMMARY.into()),
+            kind: SceneMaterialSourceKind::Builtin,
+            material_class: MaterialClass::Magnetoelastic,
+            properties: MaterialPropertiesResource {
+                ms: Some(800_000.0),
+                aex: Some(1.3e-11),
+                alpha: Some(0.01),
+                density_kg_m3: Some(8700.0),
+                elastic_symmetry: Some(MaterialElasticSymmetry::Isotropic),
+                youngs_modulus_pa: Some(200.0e9),
+                poissons_ratio: Some(0.30),
+                magnetoelastic_kind: Some(MaterialMagnetoelasticKind::Isotropic),
+                lambda_s: Some(1.0e-6),
+                anisotropy_reference: Some(MaterialAnisotropyReference::StressFree),
+                include_lattice_rotation: Some(true),
+                ..Default::default()
+            },
+            references: vec![
+                doi_ref("Magnetic reference", "10.1063/1.3072096"),
+                doi_ref(
+                    "Elastic & magnetoelastic reference (Klokholm & Aboaf, J. Appl. Phys. 52, 2474, 1981)",
+                    "10.1063/1.328971",
+                ),
+            ],
+            source: None,
+            source_project: None,
+        },
+        MaterialLibraryEntryResource {
+            id: "builtin:cofeb".into(),
+            revision: 1,
+            name: "CoFeB".into(),
+            summary: Some(SEED_SUMMARY.into()),
+            kind: SceneMaterialSourceKind::Builtin,
+            material_class: MaterialClass::Magnetoelastic,
+            properties: MaterialPropertiesResource {
+                ms: Some(1_000_000.0),
+                aex: Some(1.5e-11),
+                alpha: Some(0.008),
+                density_kg_m3: Some(7700.0),
+                elastic_symmetry: Some(MaterialElasticSymmetry::Isotropic),
+                youngs_modulus_pa: Some(160.0e9),
+                poissons_ratio: Some(0.30),
+                magnetoelastic_kind: Some(MaterialMagnetoelasticKind::Isotropic),
+                lambda_s: Some(30.0e-6),
+                anisotropy_reference: Some(MaterialAnisotropyReference::StressFree),
+                include_lattice_rotation: Some(true),
+                ..Default::default()
+            },
+            references: vec![
+                doi_ref("Magnetic reference", "10.1063/1.2711781"),
+                doi_ref(
+                    "Elastic & magnetoelastic reference (Gueye et al., Appl. Phys. Lett. 105, 062409, 2014)",
+                    "10.1063/1.4893157",
+                ),
+            ],
+            source: None,
+            source_project: None,
+        },
+        MaterialLibraryEntryResource {
+            id: "builtin:yig".into(),
+            revision: 1,
+            name: "YIG".into(),
+            summary: Some(SEED_SUMMARY.into()),
+            kind: SceneMaterialSourceKind::Builtin,
+            material_class: MaterialClass::Magnetoelastic,
+            properties: MaterialPropertiesResource {
+                ms: Some(140_000.0),
+                aex: Some(3.7e-12),
+                alpha: Some(1e-4),
+                density_kg_m3: Some(5170.0),
+                elastic_symmetry: Some(MaterialElasticSymmetry::Cubic),
+                c11_pa: Some(269.0e9),
+                c12_pa: Some(107.7e9),
+                c44_pa: Some(76.4e9),
+                magnetoelastic_kind: Some(MaterialMagnetoelasticKind::Cubic),
+                b1_j_m3: Some(0.348e6),
+                b2_j_m3: Some(0.696e6),
+                anisotropy_reference: Some(MaterialAnisotropyReference::StressFree),
+                include_lattice_rotation: Some(true),
+                ..Default::default()
+            },
+            references: vec![
+                doi_ref("Magnetic reference", "10.1109/TMAG.1988.194098"),
+                doi_ref(
+                    "Elastic & magnetoelastic reference (Clark & Strakna, J. Appl. Phys. 32, 1172, 1961)",
+                    "10.1063/1.1736184",
+                ),
+            ],
+            source: None,
+            source_project: None,
+        },
+        MaterialLibraryEntryResource {
+            id: "builtin:nickel".into(),
+            revision: 1,
+            name: "Ni".into(),
+            summary: Some(SEED_SUMMARY.into()),
+            kind: SceneMaterialSourceKind::Builtin,
+            material_class: MaterialClass::Magnetoelastic,
+            properties: MaterialPropertiesResource {
+                ms: Some(485_000.0),
+                aex: Some(8e-12),
+                alpha: Some(0.03),
+                density_kg_m3: Some(8908.0),
+                elastic_symmetry: Some(MaterialElasticSymmetry::Cubic),
+                c11_pa: Some(254.0e9),
+                c12_pa: Some(155.0e9),
+                c44_pa: Some(122.0e9),
+                magnetoelastic_kind: Some(MaterialMagnetoelasticKind::Cubic),
+                b1_j_m3: Some(6.831e6),
+                b2_j_m3: Some(8.784e6),
+                anisotropy_reference: Some(MaterialAnisotropyReference::StressFree),
+                include_lattice_rotation: Some(true),
+                ..Default::default()
+            },
+            references: vec![
+                doi_ref("Magnetic reference", "10.1103/RevModPhys.17.15"),
+                doi_ref(
+                    "Elastic constants (Alers, Neighbours & Sato, J. Phys. Chem. Solids 13, 40, 1960)",
+                    "10.1016/0022-3697(60)90125-6",
+                ),
+                doi_ref(
+                    "Magnetoelastic coupling (Lee, Rep. Prog. Phys. 18, 184, 1955)",
+                    "10.1088/0034-4885/18/1/305",
+                ),
+            ],
+            source: None,
+            source_project: None,
+        },
+        MaterialLibraryEntryResource {
+            id: "builtin:iron".into(),
+            revision: 1,
+            name: "Fe".into(),
+            summary: Some(SEED_SUMMARY.into()),
+            kind: SceneMaterialSourceKind::Builtin,
+            material_class: MaterialClass::Magnetoelastic,
+            properties: MaterialPropertiesResource {
+                ms: Some(1_700_000.0),
+                aex: Some(2.1e-11),
+                alpha: Some(0.002),
+                density_kg_m3: Some(7874.0),
+                elastic_symmetry: Some(MaterialElasticSymmetry::Cubic),
+                c11_pa: Some(231.4e9),
+                c12_pa: Some(134.7e9),
+                c44_pa: Some(116.4e9),
+                magnetoelastic_kind: Some(MaterialMagnetoelasticKind::Cubic),
+                b1_j_m3: Some(-3.43e6),
+                b2_j_m3: Some(7.83e6),
+                anisotropy_reference: Some(MaterialAnisotropyReference::StressFree),
+                include_lattice_rotation: Some(true),
+                ..Default::default()
+            },
+            references: vec![
+                doi_ref("Magnetic reference", "10.1063/1.1724669"),
+                doi_ref(
+                    "Elastic constants (Rayne & Chandrasekhar, Phys. Rev. 122, 1714, 1961)",
+                    "10.1103/PhysRev.122.1714",
+                ),
+                doi_ref(
+                    "Magnetoelastic coupling (Sander, Rep. Prog. Phys. 62, 809, 1999)",
+                    "10.1088/0034-4885/62/5/204",
+                ),
+            ],
+            source: None,
+            source_project: None,
+        },
+        MaterialLibraryEntryResource {
+            id: "builtin:ggg".into(),
+            revision: 1,
+            name: "GGG (Gd3Ga5O12)".into(),
+            summary: Some(SEED_SUMMARY.into()),
+            kind: SceneMaterialSourceKind::Builtin,
+            material_class: MaterialClass::ElasticSolid,
+            properties: MaterialPropertiesResource {
+                density_kg_m3: Some(7080.0),
+                elastic_symmetry: Some(MaterialElasticSymmetry::Cubic),
+                c11_pa: Some(285.7e9),
+                c12_pa: Some(114.9e9),
+                c44_pa: Some(90.2e9),
+                ..Default::default()
+            },
+            references: vec![doi_ref(
+                "Elastic constants (Graham & Chang, J. Appl. Phys. 41, 2247, 1970)",
+                "10.1063/1.1659195",
+            )],
+            source: None,
+            source_project: None,
+        },
+        MaterialLibraryEntryResource {
+            id: "builtin:sio2".into(),
+            revision: 1,
+            name: "Fused Silica (SiO2)".into(),
+            summary: Some(SEED_SUMMARY.into()),
+            kind: SceneMaterialSourceKind::Builtin,
+            material_class: MaterialClass::ElasticSolid,
+            properties: MaterialPropertiesResource {
+                density_kg_m3: Some(2200.0),
+                elastic_symmetry: Some(MaterialElasticSymmetry::Isotropic),
+                youngs_modulus_pa: Some(73.0e9),
+                poissons_ratio: Some(0.17),
+                ..Default::default()
+            },
+            references: vec![doi_ref(
+                "Elastic constants (Royer & Dieulesaint, Elastic Waves in Solids I, Springer, 2000)",
+                "10.1007/978-3-662-06938-7",
+            )],
+            source: None,
+            source_project: None,
+        },
+        MaterialLibraryEntryResource {
+            id: "builtin:silicon".into(),
+            revision: 1,
+            name: "Silicon (Si)".into(),
+            summary: Some(SEED_SUMMARY.into()),
+            kind: SceneMaterialSourceKind::Builtin,
+            material_class: MaterialClass::ElasticSolid,
+            properties: MaterialPropertiesResource {
+                density_kg_m3: Some(2329.0),
+                elastic_symmetry: Some(MaterialElasticSymmetry::Cubic),
+                c11_pa: Some(165.7e9),
+                c12_pa: Some(63.9e9),
+                c44_pa: Some(79.6e9),
+                ..Default::default()
+            },
+            references: vec![doi_ref(
+                "Elastic constants (Hopcroft, Nix & Kenny, J. Microelectromech. Syst. 19, 229, 2010)",
+                "10.1109/JMEMS.2009.2039697",
+            )],
+            source: None,
+            source_project: None,
+        },
+        MaterialLibraryEntryResource {
+            id: "builtin:aluminum".into(),
+            revision: 1,
+            name: "Aluminum (Al)".into(),
+            summary: Some(SEED_SUMMARY.into()),
+            kind: SceneMaterialSourceKind::Builtin,
+            material_class: MaterialClass::ElasticSolid,
+            properties: MaterialPropertiesResource {
+                density_kg_m3: Some(2700.0),
+                elastic_symmetry: Some(MaterialElasticSymmetry::Isotropic),
+                youngs_modulus_pa: Some(70.0e9),
+                poissons_ratio: Some(0.35),
+                ..Default::default()
+            },
+            references: vec![doi_ref(
+                "Elastic constants (Ledbetter & Naimon, J. Phys. Chem. Ref. Data 3, 897, 1974)",
+                "10.1063/1.3253150",
+            )],
+            source: None,
+            source_project: None,
+        },
+        MaterialLibraryEntryResource {
+            id: "builtin:yz_linbo3".into(),
+            revision: 1,
+            name: "Lithium Niobate (YZ-LiNbO3)".into(),
+            summary: Some(SEED_SUMMARY.into()),
+            kind: SceneMaterialSourceKind::Builtin,
+            material_class: MaterialClass::ElasticSolid,
+            properties: MaterialPropertiesResource {
+                density_kg_m3: Some(4647.0),
+                elastic_symmetry: Some(MaterialElasticSymmetry::Trigonal3m),
+                c11_pa: Some(203.0e9),
+                c12_pa: Some(53.0e9),
+                c13_pa: Some(75.0e9),
+                c14_pa: Some(9.0e9),
+                c33_pa: Some(245.0e9),
+                c44_pa: Some(60.0e9),
+                ..Default::default()
+            },
+            references: vec![doi_ref(
+                "Elastic constants (Warner, Onoe & Coquin, J. Acoust. Soc. Am. 42, 1223, 1967)",
+                "10.1121/1.1910709",
+            )],
+            source: None,
+            source_project: None,
+        },
+    ]
 }
 
 fn builtin_entry(family: &str) -> Option<MaterialLibraryEntryResource> {

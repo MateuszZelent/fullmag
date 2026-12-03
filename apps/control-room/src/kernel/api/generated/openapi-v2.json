@@ -5587,6 +5587,9 @@
                 ],
                 "type": "string"
               },
+              "material_class": {
+                "$ref": "#/components/schemas/MaterialClass"
+              },
               "material_id": {
                 "type": "string"
               },
@@ -22682,6 +22685,30 @@
         ],
         "type": "object"
       },
+      "MaterialAnisotropyReference": {
+        "enum": [
+          "clamped",
+          "stress_free"
+        ],
+        "type": "string"
+      },
+      "MaterialClass": {
+        "enum": [
+          "ferromagnet",
+          "magnetoelastic",
+          "elastic_solid"
+        ],
+        "type": "string"
+      },
+      "MaterialElasticSymmetry": {
+        "enum": [
+          "isotropic",
+          "cubic",
+          "hexagonal",
+          "trigonal_3m"
+        ],
+        "type": "string"
+      },
       "MaterialLibraryDeleteRequest": {
         "additionalProperties": false,
         "properties": {
@@ -22718,6 +22745,9 @@
           },
           "kind": {
             "$ref": "#/components/schemas/SceneMaterialSourceKind"
+          },
+          "material_class": {
+            "$ref": "#/components/schemas/MaterialClass"
           },
           "name": {
             "type": "string"
@@ -22847,6 +22877,9 @@
               "null"
             ]
           },
+          "material_class": {
+            "$ref": "#/components/schemas/MaterialClass"
+          },
           "name": {
             "type": "string"
           },
@@ -22888,6 +22921,14 @@
           "properties"
         ],
         "type": "object"
+      },
+      "MaterialMagnetoelasticKind": {
+        "enum": [
+          "isotropic",
+          "cubic",
+          "hexagonal"
+        ],
+        "type": "string"
       },
       "MaterialParameterFieldDataListResource": {
         "properties": {
@@ -23270,6 +23311,16 @@
       },
       "MaterialPatchRequest": {
         "properties": {
+          "material_class": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialClass"
+              }
+            ]
+          },
           "name": {
             "type": [
               "string",
@@ -23341,10 +23392,219 @@
             ]
           },
           "alpha": {
-            "format": "double",
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "anisotropy_reference": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialAnisotropyReference"
+              }
+            ]
+          },
+          "b1_j_m3": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "b2_j_m3": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "b3_j_m3": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "b4_j_m3": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c11_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c12_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c13_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c14_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c33_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "c44_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "density_kg_m3": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "elastic_symmetry": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialElasticSymmetry"
+              }
+            ]
+          },
+          "include_lattice_rotation": {
             "type": [
-              "number",
+              "boolean",
               "null"
+            ]
+          },
+          "lambda_100": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "lambda_111": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "lambda_s": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "magnetoelastic_kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialMagnetoelasticKind"
+              }
+            ]
+          },
+          "mechanical_damping_eta_m_per_s": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "poissons_ratio": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "youngs_modulus_pa": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
             ]
           }
         },
@@ -23382,12 +23642,167 @@
           },
           "alpha": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "anisotropy_reference": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialAnisotropyReference"
+              }
+            ]
+          },
+          "b1_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "b2_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "b3_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "b4_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c11_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c12_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c13_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c14_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c33_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c44_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "density_kg_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "elastic_symmetry": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialElasticSymmetry"
+              }
+            ]
+          },
+          "include_lattice_rotation": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "lambda_100": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lambda_111": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lambda_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "magnetoelastic_kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialMagnetoelasticKind"
+              }
+            ]
+          },
+          "mechanical_damping_eta_m_per_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "poissons_ratio": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "youngs_modulus_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
           }
         },
-        "required": [
-          "alpha"
-        ],
         "type": "object"
       },
       "MaterialReferenceResource": {
@@ -23417,6 +23832,9 @@
         "properties": {
           "id": {
             "type": "string"
+          },
+          "material_class": {
+            "$ref": "#/components/schemas/MaterialClass"
           },
           "name": {
             "type": "string"
@@ -39901,6 +40319,9 @@
           "id": {
             "type": "string"
           },
+          "material_class": {
+            "$ref": "#/components/schemas/MaterialClass"
+          },
           "name": {
             "type": "string"
           },
@@ -39944,6 +40365,9 @@
           },
           "kind": {
             "$ref": "#/components/schemas/SceneMaterialSourceKind"
+          },
+          "material_class": {
+            "$ref": "#/components/schemas/MaterialClass"
           },
           "name": {
             "type": "string"
@@ -40017,12 +40441,167 @@
           },
           "alpha": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "anisotropy_reference": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialAnisotropyReference"
+              }
+            ]
+          },
+          "b1_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "b2_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "b3_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "b4_j_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c11_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c12_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c13_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c14_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c33_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "c44_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "density_kg_m3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "elastic_symmetry": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialElasticSymmetry"
+              }
+            ]
+          },
+          "include_lattice_rotation": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "lambda_100": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lambda_111": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lambda_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "magnetoelastic_kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MaterialMagnetoelasticKind"
+              }
+            ]
+          },
+          "mechanical_damping_eta_m_per_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "poissons_ratio": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "youngs_modulus_pa": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
           }
         },
-        "required": [
-          "alpha"
-        ],
         "type": "object"
       },
       "SceneMaterialTransition": {

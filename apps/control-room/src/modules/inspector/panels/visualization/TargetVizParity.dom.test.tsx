@@ -61,6 +61,7 @@ import { getViewport3DInspectorSnapshot } from "@/modules/viewport-3d/viewport3d
 import {
   AirboxVisualizationDebugTemplatePanel,
   AirboxVisualizationTemplatePanel,
+  buildSurfaceQuantityOptionsForScope,
   MeshPartVisualizationDebugTemplatePanel,
   MeshPartVisualizationTemplatePanel,
   ModeVisualizationTemplatePanel,
@@ -942,5 +943,168 @@ describe("Wave 6 Target Visualization & 3D Viewport Parity (#157 / #173)", () =>
     expect(settingsMarkup).toContain("fm-inspector__body");
     expect(settingsMarkup).toContain("fm-inspector__footer");
     expect(settingsMarkup).toContain("Live camera controls");
+  });
+
+  it("defaults elastic_solid targets to u, excludes m, and groups magnetoelastic quantities as Magnetic / Magnetoelastic / Mechanical", async () => {
+    // Verify grouped surface quantity options for elastic_solid vs magnetoelastic
+    const solidOptions = buildSurfaceQuantityOptionsForScope("elastic_solid");
+    expect(solidOptions.some((opt) => opt.value === "m")).toBe(false);
+    expect(solidOptions[0]).toEqual({
+      value: "u",
+      label: "Displacement u",
+      group: "Mechanical",
+    });
+
+    const melOptions = buildSurfaceQuantityOptionsForScope("magnetoelastic");
+    const groups = [...new Set(melOptions.map((opt) => opt.group).filter(Boolean))];
+    expect(groups).toEqual(["Magnetic", "Magnetoelastic", "Mechanical"]);
+    expect(melOptions.some((opt) => opt.value === "H_mel" && opt.group === "Magnetoelastic")).toBe(true);
+    expect(melOptions.some((opt) => opt.value === "u" && opt.group === "Mechanical")).toBe(true);
+
+    // Mount full parity ObjectVisualizationTemplatePanel on a role === 'solid' object
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container);
+    cleanupFn = () => {
+      act(() => root.unmount());
+      dom.restore();
+    };
+
+    const kernel = createFullParityKernel();
+    kernel.api.model.scene = async () => ({
+      objects: [{ id: "ggg_sub", name: "GGG Substrate", role: "solid", material_ref: "mat:ggg" }],
+      materials: [{ id: "mat:ggg", name: "GGG", material_class: "elastic_solid", properties: {} }],
+      elasticity_modules: [{ id: "ggg_sub_el", object_id: "ggg_sub" }],
+      revision: 3,
+    }) as never;
+    kernel.api.data.quantities.catalog = async () => ({
+      schema_version: "2.0.0",
+      quantities: [
+        {
+          capability_state: "supported",
+          description: "Normalized magnetization",
+          domain: "magnetic_only",
+          id: "m",
+          interactive_preview: true,
+          label: "Magnetization m",
+          location: "node",
+          materializable: true,
+          materialization_state: "complete",
+          n_comp: 3,
+          normalization_hint: "none",
+          publication_state: "interactive",
+          renderable: true,
+          requestable: true,
+          shape: "vector_field",
+          solver_capability: "supported",
+          supports_export: true,
+          supports_history: true,
+          supports_preview_2d: true,
+          supports_preview_3d: true,
+          unit: "1",
+          resolved_capability: {
+            quantity_id: "m",
+            provider: "available",
+            request: "field_vector",
+            materialization: "materialized",
+            render: "renderable",
+            publication: "interactive",
+            scope: "object",
+            lane: "fem",
+            precision: "double",
+            carriers: [],
+          },
+        },
+        {
+          capability_state: "supported",
+          description: "Mechanical displacement",
+          domain: "mechanical_domain",
+          id: "u",
+          interactive_preview: true,
+          label: "Displacement u",
+          location: "node",
+          materializable: true,
+          materialization_state: "complete",
+          n_comp: 3,
+          normalization_hint: "none",
+          publication_state: "interactive",
+          renderable: true,
+          requestable: true,
+          shape: "vector_field",
+          solver_capability: "supported",
+          supports_export: true,
+          supports_history: true,
+          supports_preview_2d: true,
+          supports_preview_3d: true,
+          unit: "m",
+          resolved_capability: {
+            quantity_id: "u",
+            provider: "available",
+            request: "field_vector",
+            materialization: "materialized",
+            render: "renderable",
+            publication: "interactive",
+            scope: "object",
+            lane: "fem",
+            precision: "double",
+            carriers: [],
+          },
+        },
+      ],
+    });
+    kernel.api.data.fields.catalog = async () => ({
+      domain_generation_id: "gen-solid",
+      revision: 3,
+      quantities: [
+        {
+          available: true,
+          components: 3,
+          domain: "mechanical_domain",
+          domain_generation_id: "gen-solid",
+          field_revision: 3,
+          kind: "vector_field",
+          label: "Displacement u",
+          location: "node",
+          materialization_wall_time_ns: 0,
+          materialized_at_unix_ms: 1,
+          quantity_id: "u",
+          source_revision: 3,
+          source_step: 1,
+          spatial: true,
+          stale_by_steps: 0,
+          state: "complete",
+          ui_exposed: true,
+          unit: "m",
+        },
+      ],
+    });
+
+    const solidSel: Selection = {
+      kind: "object.visualization",
+      label: "GGG Substrate Visualization",
+      moduleSource: "explorer",
+      nodeId: "model:object:ggg_sub:visualization",
+      objectId: "ggg_sub",
+      ref: {
+        kind: "object.visualization",
+        nodeId: "model:object:ggg_sub:visualization",
+        objectId: "ggg_sub",
+        type: "scene-object",
+        visualizationTargetId: "object:ggg_sub",
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <KernelContext.Provider value={kernel}>
+          <ObjectVisualizationTemplatePanel selection={solidSel} />
+        </KernelContext.Provider>,
+      );
+    });
+    await flushAsync(container);
+
+    expect(container.textContent).toContain("Displacement u");
+    expect(container.textContent).not.toContain("Magnetization m");
   });
 });

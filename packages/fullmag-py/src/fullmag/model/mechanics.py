@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
-from typing import Literal, Mapping, Sequence, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence, TypeAlias
+
+if TYPE_CHECKING:
+    from fullmag.model.structure import Material
 
 from fullmag._validation import (
     as_vector3,
@@ -601,6 +604,7 @@ _SYMMETRY_ALIASES: dict[str, ElasticSymmetry] = {
     "tetragonal4mmm": "tetragonal_4mmm",
     "orthorhombic": "orthorhombic",
     "anisotropic": "anisotropic",
+    "general_anisotropic": "anisotropic",
     "anisotropic_voigt21": "anisotropic",
 }
 
@@ -1136,6 +1140,120 @@ class Elasticity:
             kwargs["absorbing_boundary"] = SpatialAbsorbingLayer.from_ir(raw["absorbing_boundary"])  # type: ignore[arg-type]
         return module_id, object_id, cls(**kwargs)  # type: ignore[arg-type]
 
+    @classmethod
+    def isotropic(
+        cls,
+        *,
+        rho: float,
+        E: float | None = None,
+        nu: float | None = None,
+        C11: float | None = None,
+        C12: float | None = None,
+        C44: float | None = None,
+        crystal_axes: CrystalOrientation | None = None,
+        damping: MechanicalDampingSpec | None = None,
+        thermal_bath: bool = False,
+        absorbing_boundary: SpatialAbsorbingLayer | None = None,
+    ) -> Elasticity:
+        return cls(
+            symmetry="isotropic",
+            rho=rho,
+            E=E,
+            nu=nu,
+            C11=C11,
+            C12=C12,
+            C44=C44,
+            crystal_axes=crystal_axes,
+            damping=damping,
+            thermal_bath=thermal_bath,
+            absorbing_boundary=absorbing_boundary,
+        )
+
+    @classmethod
+    def cubic(
+        cls,
+        *,
+        rho: float,
+        C11: float,
+        C12: float,
+        C44: float,
+        crystal_axes: CrystalOrientation | None = None,
+        damping: MechanicalDampingSpec | None = None,
+        thermal_bath: bool = False,
+        absorbing_boundary: SpatialAbsorbingLayer | None = None,
+    ) -> Elasticity:
+        return cls(
+            symmetry="cubic",
+            rho=rho,
+            C11=C11,
+            C12=C12,
+            C44=C44,
+            crystal_axes=crystal_axes,
+            damping=damping,
+            thermal_bath=thermal_bath,
+            absorbing_boundary=absorbing_boundary,
+        )
+
+    @classmethod
+    def hexagonal(
+        cls,
+        *,
+        rho: float,
+        C11: float,
+        C12: float,
+        C13: float,
+        C33: float,
+        C44: float,
+        crystal_axes: CrystalOrientation | None = None,
+        damping: MechanicalDampingSpec | None = None,
+        thermal_bath: bool = False,
+        absorbing_boundary: SpatialAbsorbingLayer | None = None,
+    ) -> Elasticity:
+        return cls(
+            symmetry="hexagonal",
+            rho=rho,
+            C11=C11,
+            C12=C12,
+            C13=C13,
+            C33=C33,
+            C44=C44,
+            crystal_axes=crystal_axes,
+            damping=damping,
+            thermal_bath=thermal_bath,
+            absorbing_boundary=absorbing_boundary,
+        )
+
+    @classmethod
+    def trigonal_3m(
+        cls,
+        *,
+        rho: float,
+        C11: float,
+        C12: float,
+        C13: float,
+        C14: float,
+        C33: float,
+        C44: float,
+        crystal_axes: CrystalOrientation | None = None,
+        damping: MechanicalDampingSpec | None = None,
+        thermal_bath: bool = False,
+        absorbing_boundary: SpatialAbsorbingLayer | None = None,
+    ) -> Elasticity:
+        return cls(
+            symmetry="trigonal_3m",
+            rho=rho,
+            C11=C11,
+            C12=C12,
+            C13=C13,
+            C14=C14,
+            C33=C33,
+            C44=C44,
+            crystal_axes=crystal_axes,
+            damping=damping,
+            thermal_bath=thermal_bath,
+            absorbing_boundary=absorbing_boundary,
+        )
+
 
 # ── Magnetoelastic coupling ───────────────────────────────
 
@@ -1201,14 +1319,20 @@ class MagnetoelasticCoupling:
                 raise ValueError("cubic MagnetoelasticCoupling cannot specify both B1 and lambda_100")
             if self.B2 is not None and self.lambda_111 is not None:
                 raise ValueError("cubic MagnetoelasticCoupling cannot specify both B2 and lambda_111")
-            if all(v is None for v in (self.B1, self.B2, self.lambda_100, self.lambda_111)):
+            has_axis1 = (self.B1 is not None) != (self.lambda_100 is not None)
+            has_axis2 = (self.B2 is not None) != (self.lambda_111 is not None)
+            if not has_axis1 and not has_axis2:
                 raise ValueError(
                     "cubic MagnetoelasticCoupling requires (B1, B2) or (lambda_100, lambda_111)"
                 )
-            if self.B1 is not None and self.B2 is None and self.lambda_111 is None:
-                raise ValueError("cubic MagnetoelasticCoupling with B1 also requires B2 or lambda_111")
-            if self.B2 is not None and self.B1 is None and self.lambda_100 is None:
-                raise ValueError("cubic MagnetoelasticCoupling with B2 also requires B1 or lambda_100")
+            if not has_axis2:
+                raise ValueError(
+                    "cubic MagnetoelasticCoupling with B1 or lambda_100 also requires B2 or lambda_111"
+                )
+            if not has_axis1:
+                raise ValueError(
+                    "cubic MagnetoelasticCoupling with B2 or lambda_111 also requires B1 or lambda_100"
+                )
         elif kind == "isotropic":
             if self.lambda_s is None:
                 raise ValueError("isotropic MagnetoelasticCoupling requires lambda_s")
@@ -1389,6 +1513,81 @@ class MagnetoelasticCoupling:
             raise ValueError(f"unsupported magnetoelastic law kind {kind!r}")
         return module_id, object_id, cls(**common)  # type: ignore[arg-type]
 
+    @classmethod
+    def isotropic(
+        cls,
+        *,
+        lambda_s: float,
+        name: str | None = None,
+        include_rotation: bool = True,
+        include_shape_rotation: bool = False,
+        include_barnett_field: bool = False,
+        anisotropy_reference: AnisotropyReference = "stress_free",
+    ) -> MagnetoelasticCoupling:
+        return cls(
+            kind="isotropic",
+            name=name,
+            lambda_s=lambda_s,
+            include_rotation=include_rotation,
+            include_shape_rotation=include_shape_rotation,
+            include_barnett_field=include_barnett_field,
+            anisotropy_reference=anisotropy_reference,
+        )
+
+    @classmethod
+    def cubic(
+        cls,
+        *,
+        B1: float | None = None,
+        B2: float | None = None,
+        lambda_100: float | None = None,
+        lambda_111: float | None = None,
+        name: str | None = None,
+        include_rotation: bool = True,
+        include_shape_rotation: bool = False,
+        include_barnett_field: bool = False,
+        anisotropy_reference: AnisotropyReference = "stress_free",
+    ) -> MagnetoelasticCoupling:
+        return cls(
+            kind="cubic",
+            name=name,
+            B1=B1,
+            B2=B2,
+            lambda_100=lambda_100,
+            lambda_111=lambda_111,
+            include_rotation=include_rotation,
+            include_shape_rotation=include_shape_rotation,
+            include_barnett_field=include_barnett_field,
+            anisotropy_reference=anisotropy_reference,
+        )
+
+    @classmethod
+    def hexagonal(
+        cls,
+        *,
+        B1: float,
+        B2: float,
+        B3: float,
+        B4: float,
+        name: str | None = None,
+        include_rotation: bool = True,
+        include_shape_rotation: bool = False,
+        include_barnett_field: bool = False,
+        anisotropy_reference: AnisotropyReference = "stress_free",
+    ) -> MagnetoelasticCoupling:
+        return cls(
+            kind="hexagonal",
+            name=name,
+            B1=B1,
+            B2=B2,
+            B3=B3,
+            B4=B4,
+            include_rotation=include_rotation,
+            include_shape_rotation=include_shape_rotation,
+            include_barnett_field=include_barnett_field,
+            anisotropy_reference=anisotropy_reference,
+        )
+
 
 # ── Bound Problem-level module records ────────────────────
 
@@ -1400,6 +1599,7 @@ class ObjectElasticityModule:
     id: str
     object_id: str
     elasticity: Elasticity
+    _auto_derived_from_material: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "id", require_non_empty(self.id, "id"))
@@ -1424,6 +1624,7 @@ class ObjectMagnetoelasticModule:
     object_id: str
     coupling: MagnetoelasticCoupling
     resolved_law: Mapping[str, object] | None = None
+    _auto_derived_from_material: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "id", require_non_empty(self.id, "id"))
@@ -1759,40 +1960,924 @@ class EquilibriumMechanicalState:
         )
 
 
-# ── Legacy v1 Elastic material / body / law ───────────────
+# ── Catalog property conversion helpers ───────────────────
+
+_CATALOG_ELASTIC_SYMMETRIES = frozenset({"isotropic", "cubic", "hexagonal", "trigonal_3m"})
+_CATALOG_MAGNETIC_KEYS = ("Ms", "Aex", "alpha", "Dind", "Dbulk")
+_CATALOG_MECHANICAL_STIFFNESS_KEYS = (
+    "youngs_modulus_pa",
+    "poissons_ratio",
+    "c11_pa",
+    "c12_pa",
+    "c44_pa",
+    "c13_pa",
+    "c33_pa",
+    "c14_pa",
+)
+_CATALOG_MAGNETOELASTIC_KEYS = (
+    "magnetoelastic_kind",
+    "b1_j_m3",
+    "b2_j_m3",
+    "b3_j_m3",
+    "b4_j_m3",
+    "lambda_s",
+    "lambda_100",
+    "lambda_111",
+    "anisotropy_reference",
+    "include_lattice_rotation",
+)
 
 
-@dataclass(frozen=True, slots=True)
+def _infer_elastic_symmetry(
+    *,
+    symmetry: str | None,
+    E: float | None,
+    nu: float | None,
+    C13: float | None,
+    C33: float | None,
+    C14: float | None,
+    C22: float | None,
+    C23: float | None,
+    C55: float | None,
+    C66: float | None,
+    voigt_21: Sequence[float] | None,
+) -> ElasticSymmetry:
+    if symmetry is not None:
+        raw = str(symmetry).strip().lower()
+        resolved = _SYMMETRY_ALIASES.get(raw)
+        if resolved is None:
+            raise ValueError(
+                f"Elasticity symmetry must be one of isotropic, cubic, hexagonal, "
+                f"trigonal_3m, tetragonal_4mmm, orthorhombic, general_anisotropic; got {symmetry!r}"
+            )
+        return resolved
+    if E is not None or nu is not None:
+        return "isotropic"
+    if C14 is not None:
+        return "trigonal_3m"
+    if C22 is not None or C23 is not None or C55 is not None:
+        return "orthorhombic"
+    if C66 is not None:
+        return "tetragonal_4mmm"
+    if C13 is not None or C33 is not None:
+        return "hexagonal"
+    if voigt_21 is not None:
+        return "anisotropic"
+    return "cubic"
+
+
+def elasticity_to_catalog_properties(elasticity: Elasticity) -> dict[str, Any]:
+    """Serialize an ``Elasticity`` into Section 2.2 catalog property keys."""
+    if elasticity.symmetry not in _CATALOG_ELASTIC_SYMMETRIES:
+        raise ValueError(
+            f"Catalog properties only support symmetries {sorted(_CATALOG_ELASTIC_SYMMETRIES)!r}; "
+            f"got {elasticity.symmetry!r}"
+        )
+    props: dict[str, Any] = {
+        "density_kg_m3": float(elasticity.rho),
+        "elastic_symmetry": elasticity.symmetry,
+    }
+    if elasticity.symmetry == "isotropic":
+        if elasticity.E is None or elasticity.nu is None:
+            raise ValueError("isotropic Elasticity must have finite (E, nu) for catalog properties")
+        props["youngs_modulus_pa"] = float(elasticity.E)
+        props["poissons_ratio"] = float(elasticity.nu)
+    elif elasticity.symmetry == "cubic":
+        props["c11_pa"] = float(elasticity.C11)  # type: ignore[arg-type]
+        props["c12_pa"] = float(elasticity.C12)  # type: ignore[arg-type]
+        props["c44_pa"] = float(elasticity.C44)  # type: ignore[arg-type]
+    elif elasticity.symmetry == "hexagonal":
+        props["c11_pa"] = float(elasticity.C11)  # type: ignore[arg-type]
+        props["c12_pa"] = float(elasticity.C12)  # type: ignore[arg-type]
+        props["c13_pa"] = float(elasticity.C13)  # type: ignore[arg-type]
+        props["c33_pa"] = float(elasticity.C33)  # type: ignore[arg-type]
+        props["c44_pa"] = float(elasticity.C44)  # type: ignore[arg-type]
+    elif elasticity.symmetry == "trigonal_3m":
+        props["c11_pa"] = float(elasticity.C11)  # type: ignore[arg-type]
+        props["c12_pa"] = float(elasticity.C12)  # type: ignore[arg-type]
+        props["c13_pa"] = float(elasticity.C13)  # type: ignore[arg-type]
+        props["c14_pa"] = float(elasticity.C14)  # type: ignore[arg-type]
+        props["c33_pa"] = float(elasticity.C33)  # type: ignore[arg-type]
+        props["c44_pa"] = float(elasticity.C44)  # type: ignore[arg-type]
+
+    if elasticity.damping is not None and not isinstance(elasticity.damping, NoMechanicalDamping):
+        if isinstance(elasticity.damping, MassProportionalDamping):
+            props["mechanical_damping_eta_m_per_s"] = float(elasticity.damping.eta_m_per_s)
+        else:
+            raise ValueError(
+                f"Catalog properties only support scalar MassProportionalDamping (eta_mech), "
+                f"got {type(elasticity.damping).__name__}"
+            )
+    return props
+
+
+def elasticity_from_catalog_properties(properties: Mapping[str, Any]) -> Elasticity:
+    """Build a Born-validated ``Elasticity`` from Section 2.2 catalog properties."""
+    if not isinstance(properties, Mapping):
+        raise ValueError("catalog properties must be a mapping")
+    rho = properties.get("density_kg_m3")
+    if rho is None:
+        raise ValueError("catalog properties require density_kg_m3")
+    raw_sym = properties.get("elastic_symmetry")
+    if not isinstance(raw_sym, str) or not raw_sym.strip():
+        raise ValueError("catalog properties require elastic_symmetry")
+    normalized_sym = _SYMMETRY_ALIASES.get(raw_sym.strip().lower())
+    if normalized_sym not in _CATALOG_ELASTIC_SYMMETRIES:
+        raise ValueError(
+            f"catalog elastic_symmetry must be one of isotropic, cubic, hexagonal, trigonal_3m; "
+            f"got {raw_sym!r}"
+        )
+
+    expected_by_sym: dict[str, set[str]] = {
+        "isotropic": {"youngs_modulus_pa", "poissons_ratio"},
+        "cubic": {"c11_pa", "c12_pa", "c44_pa"},
+        "hexagonal": {"c11_pa", "c12_pa", "c13_pa", "c33_pa", "c44_pa"},
+        "trigonal_3m": {"c11_pa", "c12_pa", "c13_pa", "c14_pa", "c33_pa", "c44_pa"},
+    }
+    allowed_stiffness = expected_by_sym[normalized_sym]
+    for key in _CATALOG_MECHANICAL_STIFFNESS_KEYS:
+        if key not in allowed_stiffness and properties.get(key) is not None:
+            raise ValueError(
+                f"elastic_symmetry={normalized_sym!r} forbids stiffness constant {key!r}"
+            )
+
+    eta = properties.get("mechanical_damping_eta_m_per_s")
+    damping = (
+        MassProportionalDamping(eta_m_per_s=_require_non_negative_scalar(eta, "mechanical_damping_eta_m_per_s"))
+        if eta is not None
+        else None
+    )
+
+    if normalized_sym == "isotropic":
+        return Elasticity(
+            symmetry="isotropic",
+            rho=rho,  # type: ignore[arg-type]
+            E=properties.get("youngs_modulus_pa"),  # type: ignore[arg-type]
+            nu=properties.get("poissons_ratio"),  # type: ignore[arg-type]
+            damping=damping,
+        )
+    if normalized_sym == "cubic":
+        return Elasticity(
+            symmetry="cubic",
+            rho=rho,  # type: ignore[arg-type]
+            C11=properties.get("c11_pa"),  # type: ignore[arg-type]
+            C12=properties.get("c12_pa"),  # type: ignore[arg-type]
+            C44=properties.get("c44_pa"),  # type: ignore[arg-type]
+            damping=damping,
+        )
+    if normalized_sym == "hexagonal":
+        return Elasticity(
+            symmetry="hexagonal",
+            rho=rho,  # type: ignore[arg-type]
+            C11=properties.get("c11_pa"),  # type: ignore[arg-type]
+            C12=properties.get("c12_pa"),  # type: ignore[arg-type]
+            C13=properties.get("c13_pa"),  # type: ignore[arg-type]
+            C33=properties.get("c33_pa"),  # type: ignore[arg-type]
+            C44=properties.get("c44_pa"),  # type: ignore[arg-type]
+            damping=damping,
+        )
+    return Elasticity(
+        symmetry="trigonal_3m",
+        rho=rho,  # type: ignore[arg-type]
+        C11=properties.get("c11_pa"),  # type: ignore[arg-type]
+        C12=properties.get("c12_pa"),  # type: ignore[arg-type]
+        C13=properties.get("c13_pa"),  # type: ignore[arg-type]
+        C14=properties.get("c14_pa"),  # type: ignore[arg-type]
+        C33=properties.get("c33_pa"),  # type: ignore[arg-type]
+        C44=properties.get("c44_pa"),  # type: ignore[arg-type]
+        damping=damping,
+    )
+
+
+def coupling_to_catalog_properties(coupling: MagnetoelasticCoupling) -> dict[str, Any]:
+    """Serialize a ``MagnetoelasticCoupling`` into Section 2.2 catalog property keys."""
+    props: dict[str, Any] = {"magnetoelastic_kind": coupling.kind}
+    if coupling.kind == "isotropic":
+        props["lambda_s"] = float(coupling.lambda_s)  # type: ignore[arg-type]
+    elif coupling.kind == "cubic":
+        if coupling.B1 is not None:
+            props["b1_j_m3"] = float(coupling.B1)
+        if coupling.lambda_100 is not None:
+            props["lambda_100"] = float(coupling.lambda_100)
+        if coupling.B2 is not None:
+            props["b2_j_m3"] = float(coupling.B2)
+        if coupling.lambda_111 is not None:
+            props["lambda_111"] = float(coupling.lambda_111)
+    elif coupling.kind == "hexagonal":
+        props["b1_j_m3"] = float(coupling.B1)  # type: ignore[arg-type]
+        props["b2_j_m3"] = float(coupling.B2)  # type: ignore[arg-type]
+        props["b3_j_m3"] = float(coupling.B3)  # type: ignore[arg-type]
+        props["b4_j_m3"] = float(coupling.B4)  # type: ignore[arg-type]
+    props["anisotropy_reference"] = coupling.anisotropy_reference
+    props["include_lattice_rotation"] = bool(coupling.include_rotation)
+    return props
+
+
+def coupling_from_catalog_properties(
+    name: str,
+    properties: Mapping[str, Any],
+) -> MagnetoelasticCoupling:
+    """Build a validated ``MagnetoelasticCoupling`` from Section 2.2 catalog properties."""
+    if not isinstance(properties, Mapping):
+        raise ValueError("catalog properties must be a mapping")
+    raw_kind = properties.get("magnetoelastic_kind")
+    if not isinstance(raw_kind, str) or not raw_kind.strip():
+        raise ValueError("catalog properties require magnetoelastic_kind")
+    kind = raw_kind.strip().lower()
+    raw_ref = properties.get("anisotropy_reference")
+    anisotropy_reference = "stress_free" if raw_ref is None else str(raw_ref).strip().lower()
+    raw_rot = properties.get("include_lattice_rotation")
+    if raw_rot is None:
+        include_rotation = True
+    elif isinstance(raw_rot, bool):
+        include_rotation = raw_rot
+    else:
+        raise ValueError("include_lattice_rotation must be a bool")
+
+    if kind == "cubic":
+        has_b1 = properties.get("b1_j_m3") is not None
+        has_l100 = properties.get("lambda_100") is not None
+        has_b2 = properties.get("b2_j_m3") is not None
+        has_l111 = properties.get("lambda_111") is not None
+        if has_b1 == has_l100:
+            raise ValueError(
+                "cubic magnetoelastic coupling requires exactly one of b1_j_m3 or lambda_100"
+            )
+        if has_b2 == has_l111:
+            raise ValueError(
+                "cubic magnetoelastic coupling requires exactly one of b2_j_m3 or lambda_111"
+            )
+
+    return MagnetoelasticCoupling(
+        kind=kind,  # type: ignore[arg-type]
+        name=f"{require_non_empty(name, 'name')}_mel",
+        B1=properties.get("b1_j_m3"),  # type: ignore[arg-type]
+        B2=properties.get("b2_j_m3"),  # type: ignore[arg-type]
+        B3=properties.get("b3_j_m3"),  # type: ignore[arg-type]
+        B4=properties.get("b4_j_m3"),  # type: ignore[arg-type]
+        lambda_s=properties.get("lambda_s"),  # type: ignore[arg-type]
+        lambda_100=properties.get("lambda_100"),  # type: ignore[arg-type]
+        lambda_111=properties.get("lambda_111"),  # type: ignore[arg-type]
+        include_rotation=include_rotation,
+        anisotropy_reference=anisotropy_reference,  # type: ignore[arg-type]
+    )
+
+
+def _validate_magnetoelastic_compatibility(
+    elasticity: Elasticity,
+    coupling: MagnetoelasticCoupling,
+    *,
+    name: str,
+) -> None:
+    if coupling.kind == "isotropic" and elasticity.symmetry != "isotropic":
+        raise ValueError(
+            f"MagnetoelasticMaterial {name!r}: isotropic magnetoelastic coupling requires "
+            f"isotropic elasticity, got symmetry={elasticity.symmetry!r}"
+        )
+    if coupling.requires_elasticity_for_conversion():
+        coupling.resolve_law_ir(elasticity, default_name=f"{name}_mel")
+
+
+# ── First-class ElasticMaterial (v1 + v2) & MagnetoelasticMaterial ────
+
+
 class ElasticMaterial:
-    """Linear elastic material with cubic or isotropic symmetry (v1 compatibility)."""
+    """First-class elastic solid material (``material_class == 'elastic_solid'``).
 
-    name: str
-    C11: float
-    C12: float
-    C44: float
-    rho: float
-    eta_mech: float | None = None
+    Preserves 100% v1 cubic positional/keyword signature compatibility while
+    supporting all v2 symmetries (``isotropic``, ``cubic``, ``hexagonal``,
+    ``trigonal_3m``, ``tetragonal_4mmm``, ``orthorhombic``, ``general_anisotropic``),
+    crystal orientation, mechanical damping, thermal bath, and absorbing boundary,
+    or wrapping an existing :class:`Elasticity` instance.
+    """
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "name", require_non_empty(self.name, "name"))
-        require_positive(self.C11, "C11")
-        require_positive(self.C12, "C12")
-        require_positive(self.C44, "C44")
-        require_positive(self.rho, "rho")
-        if self.eta_mech is not None:
-            require_non_negative(self.eta_mech, "eta_mech")
+    material_class: Literal["elastic_solid"] = "elastic_solid"
 
-    def to_ir(self) -> dict[str, object]:
-        ir: dict[str, object] = {
+    def __init__(
+        self,
+        name: str,
+        C11: float | None = None,
+        C12: float | None = None,
+        C44: float | None = None,
+        rho: float | None = None,
+        eta_mech: float | None = None,
+        *,
+        symmetry: ElasticSymmetry | Literal["general_anisotropic"] | None = None,
+        E: float | None = None,
+        nu: float | None = None,
+        C13: float | None = None,
+        C33: float | None = None,
+        C14: float | None = None,
+        C22: float | None = None,
+        C23: float | None = None,
+        C55: float | None = None,
+        C66: float | None = None,
+        voigt_21: Sequence[float] | None = None,
+        crystal_axes: CrystalOrientation | None = None,
+        damping: MechanicalDampingSpec | None = None,
+        thermal_bath: bool = False,
+        absorbing_boundary: SpatialAbsorbingLayer | None = None,
+        elasticity: Elasticity | None = None,
+    ) -> None:
+        resolved_name = require_non_empty(name, "name")
+        if elasticity is not None:
+            if not isinstance(elasticity, Elasticity):
+                raise TypeError("ElasticMaterial elasticity must be an Elasticity instance")
+            conflicting = [
+                key
+                for key, val in (
+                    ("C11", C11),
+                    ("C12", C12),
+                    ("C44", C44),
+                    ("rho", rho),
+                    ("eta_mech", eta_mech),
+                    ("symmetry", symmetry),
+                    ("E", E),
+                    ("nu", nu),
+                    ("C13", C13),
+                    ("C33", C33),
+                    ("C14", C14),
+                    ("C22", C22),
+                    ("C23", C23),
+                    ("C55", C55),
+                    ("C66", C66),
+                    ("voigt_21", voigt_21),
+                    ("crystal_axes", crystal_axes),
+                    ("damping", damping),
+                    ("absorbing_boundary", absorbing_boundary),
+                )
+                if val is not None
+            ]
+            if thermal_bath is not False:
+                conflicting.append("thermal_bath")
+            if conflicting:
+                raise ValueError(
+                    "ElasticMaterial cannot combine elasticity=... with stiffness/option kwargs: "
+                    + ", ".join(conflicting)
+                )
+            resolved_elasticity = elasticity
+        else:
+            if eta_mech is not None and damping is not None:
+                raise ValueError("ElasticMaterial accepts either eta_mech or damping, not both")
+            if rho is None:
+                raise ValueError("ElasticMaterial requires rho")
+            resolved_damping: MechanicalDampingSpec | None = (
+                MassProportionalDamping(eta_m_per_s=_require_non_negative_scalar(eta_mech, "eta_mech"))
+                if eta_mech is not None
+                else damping
+            )
+            resolved_sym = _infer_elastic_symmetry(
+                symmetry=symmetry,
+                E=E,
+                nu=nu,
+                C13=C13,
+                C33=C33,
+                C14=C14,
+                C22=C22,
+                C23=C23,
+                C55=C55,
+                C66=C66,
+                voigt_21=voigt_21,
+            )
+            resolved_elasticity = Elasticity(
+                symmetry=resolved_sym,
+                rho=rho,
+                C11=C11,
+                C12=C12,
+                C13=C13,
+                C14=C14,
+                C22=C22,
+                C23=C23,
+                C33=C33,
+                C44=C44,
+                C55=C55,
+                C66=C66,
+                E=E,
+                nu=nu,
+                voigt_21=voigt_21,
+                crystal_axes=crystal_axes,
+                damping=resolved_damping,
+                thermal_bath=thermal_bath,
+                absorbing_boundary=absorbing_boundary,
+            )
+
+        resolved_eta = (
+            resolved_elasticity.damping.eta_m_per_s
+            if isinstance(resolved_elasticity.damping, MassProportionalDamping)
+            else None
+        )
+        object.__setattr__(self, "name", resolved_name)
+        object.__setattr__(self, "_elasticity", resolved_elasticity)
+        object.__setattr__(self, "symmetry", resolved_elasticity.symmetry)
+        object.__setattr__(self, "rho", resolved_elasticity.rho)
+        object.__setattr__(self, "C11", resolved_elasticity.C11)
+        object.__setattr__(self, "C12", resolved_elasticity.C12)
+        object.__setattr__(self, "C44", resolved_elasticity.C44)
+        object.__setattr__(self, "C13", resolved_elasticity.C13)
+        object.__setattr__(self, "C33", resolved_elasticity.C33)
+        object.__setattr__(self, "C14", resolved_elasticity.C14)
+        object.__setattr__(self, "C22", resolved_elasticity.C22)
+        object.__setattr__(self, "C23", resolved_elasticity.C23)
+        object.__setattr__(self, "C55", resolved_elasticity.C55)
+        object.__setattr__(self, "C66", resolved_elasticity.C66)
+        object.__setattr__(self, "E", resolved_elasticity.E)
+        object.__setattr__(self, "nu", resolved_elasticity.nu)
+        object.__setattr__(self, "voigt_21", resolved_elasticity.voigt_21)
+        object.__setattr__(self, "crystal_axes", resolved_elasticity.crystal_axes)
+        object.__setattr__(self, "damping", resolved_elasticity.damping)
+        object.__setattr__(self, "thermal_bath", resolved_elasticity.thermal_bath)
+        object.__setattr__(self, "absorbing_boundary", resolved_elasticity.absorbing_layer)
+        object.__setattr__(self, "eta_mech", resolved_eta)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError(f"ElasticMaterial is immutable; cannot set attribute {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"ElasticMaterial is immutable; cannot delete attribute {name!r}")
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ElasticMaterial):
+            return NotImplemented
+        return (
+            self.name == other.name
+            and self._elasticity.to_module_ir("_eq") == other._elasticity.to_module_ir("_eq")
+        )
+
+    def __repr__(self) -> str:
+        return f"ElasticMaterial({self.name!r}, symmetry={self.symmetry!r}, rho={self.rho!r})"
+
+    def to_elasticity(self) -> Elasticity:
+        return self._elasticity
+
+    def to_module_ir(self, object_id: str, *, module_id: str | None = None) -> dict[str, Any]:
+        return self._elasticity.to_module_ir(object_id, module_id=module_id)
+
+    def to_ir(self) -> dict[str, Any]:
+        voigt = self._elasticity.voigt_matrix_6x6()
+        c11 = self.C11 if self.C11 is not None else voigt[0][0]
+        c12 = self.C12 if self.C12 is not None else voigt[0][1]
+        c44 = self.C44 if self.C44 is not None else voigt[3][3]
+        ir: dict[str, Any] = {
             "name": self.name,
-            "c11": self.C11,
-            "c12": self.C12,
-            "c44": self.C44,
+            "c11": c11,
+            "c12": c12,
+            "c44": c44,
             "density": self.rho,
         }
         if self.eta_mech is not None:
             ir["mechanical_damping"] = self.eta_mech
         return ir
+
+    def to_catalog_properties(self) -> dict[str, Any]:
+        mech = elasticity_to_catalog_properties(self._elasticity)
+        return {
+            "Ms": None,
+            "Aex": None,
+            "Dind": None,
+            "Dbulk": None,
+            **mech,
+        }
+
+    @classmethod
+    def from_catalog_properties(
+        cls,
+        name: str,
+        properties: Mapping[str, Any],
+    ) -> ElasticMaterial:
+        if not isinstance(properties, Mapping):
+            raise ValueError("catalog properties must be a mapping")
+        for key in (*_CATALOG_MAGNETIC_KEYS, *_CATALOG_MAGNETOELASTIC_KEYS):
+            if properties.get(key) is not None:
+                raise ValueError(
+                    f"ElasticMaterial.from_catalog_properties forbids non-elastic field {key!r}"
+                )
+        elasticity = elasticity_from_catalog_properties(properties)
+        return cls(name=name, elasticity=elasticity)
+
+
+class MagnetoelasticMaterial:
+    """First-class coupled magnetoelastic material (``material_class == 'magnetoelastic'``).
+
+    Supports both structured composition ``(magnetic, elasticity, coupling)`` and
+    flat SI keyword arguments with eager Born stability and cross-domain validation.
+    """
+
+    material_class: Literal["magnetoelastic"] = "magnetoelastic"
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        # Composed form
+        magnetic: Material | None = None,
+        elasticity: Elasticity | ElasticMaterial | None = None,
+        coupling: MagnetoelasticCoupling | None = None,
+        # Flat magnetic kwargs
+        Ms: float | None = None,
+        A: float | None = None,
+        Aex: float | None = None,
+        alpha: float | None = None,
+        Ku1: float | None = None,
+        Ku2: float | None = None,
+        anisU: tuple[float, float, float] | None = None,
+        Kc1: float | None = None,
+        Kc2: float | None = None,
+        Kc3: float | None = None,
+        anisC1: tuple[float, float, float] | None = None,
+        anisC2: tuple[float, float, float] | None = None,
+        Dind: float | None = None,
+        Dbulk: float | None = None,
+        # Flat elastic kwargs
+        symmetry: ElasticSymmetry | Literal["general_anisotropic"] | None = None,
+        rho: float | None = None,
+        E: float | None = None,
+        nu: float | None = None,
+        C11: float | None = None,
+        C12: float | None = None,
+        C44: float | None = None,
+        C13: float | None = None,
+        C33: float | None = None,
+        C14: float | None = None,
+        C22: float | None = None,
+        C23: float | None = None,
+        C55: float | None = None,
+        C66: float | None = None,
+        voigt_21: Sequence[float] | None = None,
+        eta_mech: float | None = None,
+        damping: MechanicalDampingSpec | None = None,
+        crystal_axes: CrystalOrientation | None = None,
+        thermal_bath: bool | None = None,
+        absorbing_boundary: SpatialAbsorbingLayer | None = None,
+        # Flat coupling kwargs
+        magnetoelastic_kind: MagnetoelasticKind | None = None,
+        B1: float | None = None,
+        B2: float | None = None,
+        B3: float | None = None,
+        B4: float | None = None,
+        lambda_s: float | None = None,
+        lambda_100: float | None = None,
+        lambda_111: float | None = None,
+        anisotropy_reference: AnisotropyReference | None = None,
+        include_rotation: bool | None = None,
+        include_shape_rotation: bool | None = None,
+        include_barnett_field: bool | None = None,
+    ) -> None:
+        from fullmag.model.structure import Material
+
+        resolved_name = require_non_empty(name, "name")
+        has_composed = any(item is not None for item in (magnetic, elasticity, coupling))
+        flat_items = (
+            ("Ms", Ms),
+            ("A", A),
+            ("Aex", Aex),
+            ("alpha", alpha),
+            ("Ku1", Ku1),
+            ("Ku2", Ku2),
+            ("anisU", anisU),
+            ("Kc1", Kc1),
+            ("Kc2", Kc2),
+            ("Kc3", Kc3),
+            ("anisC1", anisC1),
+            ("anisC2", anisC2),
+            ("Dind", Dind),
+            ("Dbulk", Dbulk),
+            ("symmetry", symmetry),
+            ("rho", rho),
+            ("E", E),
+            ("nu", nu),
+            ("C11", C11),
+            ("C12", C12),
+            ("C44", C44),
+            ("C13", C13),
+            ("C33", C33),
+            ("C14", C14),
+            ("C22", C22),
+            ("C23", C23),
+            ("C55", C55),
+            ("C66", C66),
+            ("voigt_21", voigt_21),
+            ("eta_mech", eta_mech),
+            ("damping", damping),
+            ("crystal_axes", crystal_axes),
+            ("thermal_bath", thermal_bath),
+            ("absorbing_boundary", absorbing_boundary),
+            ("magnetoelastic_kind", magnetoelastic_kind),
+            ("B1", B1),
+            ("B2", B2),
+            ("B3", B3),
+            ("B4", B4),
+            ("lambda_s", lambda_s),
+            ("lambda_100", lambda_100),
+            ("lambda_111", lambda_111),
+            ("anisotropy_reference", anisotropy_reference),
+            ("include_rotation", include_rotation),
+            ("include_shape_rotation", include_shape_rotation),
+            ("include_barnett_field", include_barnett_field),
+        )
+        flat_provided = [k for k, v in flat_items if v is not None]
+
+        if has_composed:
+            if flat_provided:
+                raise ValueError(
+                    "MagnetoelasticMaterial cannot mix composed (magnetic, elasticity, coupling) "
+                    "with flat SI kwargs: " + ", ".join(flat_provided)
+                )
+            if magnetic is None or elasticity is None or coupling is None:
+                raise ValueError(
+                    "Composed MagnetoelasticMaterial requires all three of magnetic, elasticity, and coupling"
+                )
+            if not isinstance(magnetic, Material):
+                raise TypeError("MagnetoelasticMaterial.magnetic must be a Material instance")
+            if isinstance(elasticity, ElasticMaterial):
+                resolved_elasticity = elasticity.to_elasticity()
+            elif isinstance(elasticity, Elasticity):
+                resolved_elasticity = elasticity
+            else:
+                raise TypeError(
+                    "MagnetoelasticMaterial.elasticity must be an Elasticity or ElasticMaterial instance"
+                )
+            if not isinstance(coupling, MagnetoelasticCoupling):
+                raise TypeError(
+                    "MagnetoelasticMaterial.coupling must be a MagnetoelasticCoupling instance"
+                )
+            resolved_magnetic = magnetic
+            resolved_coupling = coupling
+        else:
+            if Ms is None:
+                raise ValueError("MagnetoelasticMaterial requires Ms")
+            if A is not None and Aex is not None:
+                a_f = _require_finite_scalar(A, "A")
+                aex_f = _require_finite_scalar(Aex, "Aex")
+                if a_f != aex_f:
+                    raise ValueError(f"MagnetoelasticMaterial received conflicting A={A!r} and Aex={Aex!r}")
+                resolved_a = a_f
+            elif A is not None:
+                resolved_a = A
+            elif Aex is not None:
+                resolved_a = Aex
+            else:
+                raise ValueError("MagnetoelasticMaterial requires A or Aex")
+            if alpha is None:
+                raise ValueError("MagnetoelasticMaterial requires alpha")
+            if rho is None:
+                raise ValueError("MagnetoelasticMaterial requires rho")
+            if eta_mech is not None and damping is not None:
+                raise ValueError("MagnetoelasticMaterial accepts either eta_mech or damping, not both")
+
+            resolved_magnetic = Material(
+                name=resolved_name,
+                Ms=Ms,
+                A=resolved_a,
+                alpha=alpha,
+                Ku1=Ku1,
+                Ku2=Ku2,
+                anisU=anisU,
+                Kc1=Kc1,
+                Kc2=Kc2,
+                Kc3=Kc3,
+                anisC1=anisC1,
+                anisC2=anisC2,
+                Dind=Dind,
+                Dbulk=Dbulk,
+            )
+            resolved_damping: MechanicalDampingSpec | None = (
+                MassProportionalDamping(eta_m_per_s=_require_non_negative_scalar(eta_mech, "eta_mech"))
+                if eta_mech is not None
+                else damping
+            )
+            resolved_sym = _infer_elastic_symmetry(
+                symmetry=symmetry,
+                E=E,
+                nu=nu,
+                C13=C13,
+                C33=C33,
+                C14=C14,
+                C22=C22,
+                C23=C23,
+                C55=C55,
+                C66=C66,
+                voigt_21=voigt_21,
+            )
+            resolved_elasticity = Elasticity(
+                symmetry=resolved_sym,
+                rho=rho,
+                C11=C11,
+                C12=C12,
+                C13=C13,
+                C14=C14,
+                C22=C22,
+                C23=C23,
+                C33=C33,
+                C44=C44,
+                C55=C55,
+                C66=C66,
+                E=E,
+                nu=nu,
+                voigt_21=voigt_21,
+                crystal_axes=crystal_axes,
+                damping=resolved_damping,
+                thermal_bath=False if thermal_bath is None else thermal_bath,
+                absorbing_boundary=absorbing_boundary,
+            )
+            if magnetoelastic_kind is not None:
+                resolved_mel_kind = magnetoelastic_kind
+            elif lambda_s is not None:
+                resolved_mel_kind = "isotropic"
+            elif B3 is not None or B4 is not None:
+                resolved_mel_kind = "hexagonal"
+            elif any(v is not None for v in (B1, B2, lambda_100, lambda_111)):
+                resolved_mel_kind = "cubic"
+            else:
+                raise ValueError(
+                    "MagnetoelasticMaterial requires magnetoelastic coupling constants "
+                    "(lambda_s, B1/B2, lambda_100/lambda_111, or B1..B4)"
+                )
+            resolved_coupling = MagnetoelasticCoupling(
+                kind=resolved_mel_kind,
+                name=f"{resolved_name}_mel",
+                B1=B1,
+                B2=B2,
+                B3=B3,
+                B4=B4,
+                lambda_s=lambda_s,
+                lambda_100=lambda_100,
+                lambda_111=lambda_111,
+                include_rotation=True if include_rotation is None else include_rotation,
+                include_shape_rotation=False if include_shape_rotation is None else include_shape_rotation,
+                include_barnett_field=False if include_barnett_field is None else include_barnett_field,
+                anisotropy_reference="stress_free" if anisotropy_reference is None else anisotropy_reference,
+            )
+
+        _validate_magnetoelastic_compatibility(
+            resolved_elasticity,
+            resolved_coupling,
+            name=resolved_name,
+        )
+
+        object.__setattr__(self, "name", resolved_name)
+        object.__setattr__(self, "_magnetic", resolved_magnetic)
+        object.__setattr__(self, "_elasticity", resolved_elasticity)
+        object.__setattr__(self, "_coupling", resolved_coupling)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError(f"MagnetoelasticMaterial is immutable; cannot set attribute {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"MagnetoelasticMaterial is immutable; cannot delete attribute {name!r}")
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, MagnetoelasticMaterial):
+            return NotImplemented
+        return (
+            self.name == other.name
+            and self._magnetic == other._magnetic
+            and self._elasticity.to_module_ir("_eq") == other._elasticity.to_module_ir("_eq")
+            and self._coupling == other._coupling
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"MagnetoelasticMaterial({self.name!r}, Ms={self._magnetic.Ms!r}, "
+            f"symmetry={self._elasticity.symmetry!r}, kind={self._coupling.kind!r})"
+        )
+
+    # Structured domain accessors
+    @property
+    def magnetic(self) -> Material:
+        return self._magnetic
+
+    @property
+    def elasticity(self) -> Elasticity:
+        return self._elasticity
+
+    @property
+    def coupling(self) -> MagnetoelasticCoupling:
+        return self._coupling
+
+    # Delegated magnetic & mechanical attributes
+    @property
+    def Ms(self) -> float:
+        return self._magnetic.Ms
+
+    @property
+    def A(self) -> float:
+        return self._magnetic.A
+
+    @property
+    def Aex(self) -> float:
+        return self._magnetic.A
+
+    @property
+    def alpha(self) -> float:
+        return self._magnetic.alpha
+
+    @property
+    def Ku1(self) -> float | None:
+        return self._magnetic.Ku1
+
+    @property
+    def Ku2(self) -> float | None:
+        return self._magnetic.Ku2
+
+    @property
+    def anisU(self) -> tuple[float, float, float] | None:
+        return self._magnetic.anisU
+
+    @property
+    def Kc1(self) -> float | None:
+        return self._magnetic.Kc1
+
+    @property
+    def Kc2(self) -> float | None:
+        return self._magnetic.Kc2
+
+    @property
+    def Kc3(self) -> float | None:
+        return self._magnetic.Kc3
+
+    @property
+    def anisC1(self) -> tuple[float, float, float] | None:
+        return self._magnetic.anisC1
+
+    @property
+    def anisC2(self) -> tuple[float, float, float] | None:
+        return self._magnetic.anisC2
+
+    @property
+    def Dind(self) -> float | None:
+        return self._magnetic.Dind
+
+    @property
+    def Dbulk(self) -> float | None:
+        return self._magnetic.Dbulk
+
+    @property
+    def rho(self) -> float:
+        return self._elasticity.rho
+
+    @property
+    def symmetry(self) -> ElasticSymmetry:
+        return self._elasticity.symmetry
+
+    @property
+    def magnetoelastic_kind(self) -> MagnetoelasticKind:
+        return self._coupling.kind
+
+    def to_magnetic_material(self) -> Material:
+        return self._magnetic
+
+    def to_elasticity(self) -> Elasticity:
+        return self._elasticity
+
+    def to_coupling(self) -> MagnetoelasticCoupling:
+        return self._coupling
+
+    def to_ir(self) -> dict[str, Any]:
+        return self._magnetic.to_ir()
+
+    def to_catalog_properties(self) -> dict[str, Any]:
+        mag = self._magnetic.to_catalog_properties()
+        mech = elasticity_to_catalog_properties(self._elasticity)
+        mel = coupling_to_catalog_properties(self._coupling)
+        return {**mag, **mech, **mel}
+
+    @classmethod
+    def from_catalog_properties(
+        cls,
+        name: str,
+        properties: Mapping[str, Any],
+    ) -> MagnetoelasticMaterial:
+        from fullmag.model.structure import Material
+
+        if not isinstance(properties, Mapping):
+            raise ValueError("catalog properties must be a mapping")
+        ms = properties.get("Ms")
+        aex = properties.get("Aex")
+        alpha = properties.get("alpha")
+        if ms is None or aex is None or alpha is None:
+            raise ValueError(
+                "MagnetoelasticMaterial.from_catalog_properties requires Ms, Aex, and alpha"
+            )
+        magnetic = Material(
+            name=name,
+            Ms=_require_positive_scalar(ms, "Ms"),
+            A=_require_positive_scalar(aex, "Aex"),
+            alpha=_require_non_negative_scalar(alpha, "alpha"),
+            Dind=_require_finite_scalar(properties["Dind"], "Dind")
+            if properties.get("Dind") is not None
+            else None,
+            Dbulk=_require_finite_scalar(properties["Dbulk"], "Dbulk")
+            if properties.get("Dbulk") is not None
+            else None,
+        )
+        elasticity = elasticity_from_catalog_properties(properties)
+        coupling = coupling_from_catalog_properties(name, properties)
+        return cls(
+            name=name,
+            magnetic=magnetic,
+            elasticity=elasticity,
+            coupling=coupling,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2042,6 +3127,7 @@ __all__ = [
     "KelvinVoigtDamping",
     "MagnetoelasticCoupling",
     "MagnetoelasticKind",
+    "MagnetoelasticMaterial",
     "MagnetostrictionLaw",
     "MassProportionalDamping",
     "MechanicalBoundaryCondition",
@@ -2055,6 +3141,10 @@ __all__ = [
     "SO3_TOLERANCE",
     "VOIGT21_DIAGONAL_INDICES",
     "acoustic_drive_from_ir",
+    "coupling_from_catalog_properties",
+    "coupling_to_catalog_properties",
+    "elasticity_from_catalog_properties",
+    "elasticity_to_catalog_properties",
     "mechanical_damping_from_ir",
     "time_envelope_from_ir",
 ]

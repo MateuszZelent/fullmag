@@ -3496,17 +3496,12 @@ mod tests {
             materials: vec![SceneMaterialAsset {
                 id: "mat:free".to_string(),
                 name: "material".to_string(),
+                material_class: crate::MaterialClass::Ferromagnet,
                 properties: ScriptBuilderMaterialState {
                     ms: None,
                     aex: None,
-                    alpha: 0.01,
-                    dind: None,
-                    dbulk: None,
-                    ku1: None,
-                    ku2: None,
-                    kc1: None,
-                    kc2: None,
-                    kc3: None,
+                    alpha: Some(0.01),
+                    ..Default::default()
                 },
                 source: None,
                 references: Vec::new(),

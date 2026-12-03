@@ -1,7 +1,9 @@
 import type {
   FieldCatalogResource,
+  MaterialClass,
   QuantityCatalogResource,
 } from "./apiTypes";
+import { isElasticSolidRole } from "@/shared/domain/physics/objectMagneticModel";
 
 import {
   isFlowMajorTensorDescriptor,
@@ -255,6 +257,188 @@ const CONDUCTOR_TRANSPORT_QUANTITIES = new Set([
 
 export function isConductorTransportQuantityId(id: string): boolean {
   return CONDUCTOR_TRANSPORT_QUANTITIES.has(resolveCanonicalQuantityId(id));
+}
+
+export const DEFAULT_ELASTIC_SOLID_QUANTITY_ID = "u" as const;
+
+export type QuantityPhysicsGroup =
+  | "magnetic"
+  | "magnetoelastic"
+  | "mechanical"
+  | "transport"
+  | "other";
+
+export const QUANTITY_PHYSICS_GROUP_ORDER: readonly QuantityPhysicsGroup[] = [
+  "magnetic",
+  "magnetoelastic",
+  "mechanical",
+  "transport",
+  "other",
+];
+
+export const QUANTITY_PHYSICS_GROUP_LABELS: Record<QuantityPhysicsGroup, string> = {
+  magnetic: "Magnetic",
+  magnetoelastic: "Magnetoelastic",
+  mechanical: "Mechanical",
+  transport: "Transport",
+  other: "Other",
+};
+
+export const MECHANICAL_QUANTITY_IDS = new Set([
+  "u",
+  "u_dot",
+  "eps",
+  "sigma",
+  "eden_el",
+  "eden_kin_el",
+  "omega_rot",
+]);
+
+export const MAGNETOELASTIC_QUANTITY_IDS = new Set([
+  "H_mel",
+  "sigma_rot",
+  "eden_mel",
+]);
+
+const TRANSPORT_QUANTITY_IDS = new Set([
+  ...CONDUCTOR_TRANSPORT_QUANTITIES,
+  "H_oe",
+  "torque_stt",
+  "torque_sot",
+]);
+
+const MAGNETIC_QUANTITY_IDS = new Set([
+  "m",
+  "M",
+  "B",
+  "B_demag",
+  "B_eff",
+  "B_drive",
+  "H_eff",
+  "H_demag",
+  "H_ex",
+  "H_exch",
+  "H_ani",
+  "H_anis",
+  "H_ani_cubic",
+  "H_dmi",
+  "H_dmi_bulk",
+  "H_rotated_dmi",
+  "H_ext",
+  "H_drive",
+  "H_ant",
+  "H_therm",
+  "dm_dt",
+  "torque",
+  "tau",
+  "Q_top",
+  "frozen_spins",
+  "eden_total",
+  "eden_ex",
+  "eden_demag",
+  "eden_ani",
+  "eden_dmi",
+  "eden_rotated_dmi",
+  "eden_ext",
+  "eden_drive",
+  "e_tot",
+  "e_exch",
+  "e_demag",
+  "e_anis",
+  "e_zeeman",
+  "e_dmi",
+  "mat_ms",
+  "mat_aex",
+  "mat_alpha",
+  "mat_dind",
+  "mat_dbulk",
+]);
+
+const ELASTIC_SOLID_PREFERRED_QUANTITIES = [
+  "u",
+  "sigma",
+  "eps",
+  "u_dot",
+  "eden_el",
+  "omega_rot",
+  "eden_kin_el",
+] as const;
+
+export function isMechanicalQuantityId(quantityId: string): boolean {
+  return MECHANICAL_QUANTITY_IDS.has(resolveCanonicalQuantityId(quantityId));
+}
+
+export function isMagnetoelasticQuantityId(quantityId: string): boolean {
+  const canonical = resolveCanonicalQuantityId(quantityId);
+  return MAGNETOELASTIC_QUANTITY_IDS.has(canonical);
+}
+
+export function classifyQuantityPhysicsGroup(
+  quantityId: string,
+  descriptor?: { readonly domain?: string | null; readonly category?: string | null } | null,
+): QuantityPhysicsGroup {
+  const canonical = resolveCanonicalQuantityId(quantityId);
+  const domain = descriptor?.domain?.trim().toLowerCase() ?? "";
+  const category = descriptor?.category?.trim().toLowerCase() ?? "";
+
+  if (
+    isMechanicalQuantityId(canonical) ||
+    domain === "mechanical_domain" ||
+    domain === "mechanical" ||
+    category === "mechanical" ||
+    category === "elasticity"
+  ) {
+    return "mechanical";
+  }
+
+  if (
+    isMagnetoelasticQuantityId(canonical) ||
+    category === "magnetoelastic"
+  ) {
+    return "magnetoelastic";
+  }
+
+  if (
+    TRANSPORT_QUANTITY_IDS.has(canonical) ||
+    category === "transport"
+  ) {
+    return "transport";
+  }
+
+  if (
+    MAGNETIC_QUANTITY_IDS.has(canonical) ||
+    domain === "magnetic_only" ||
+    domain === "magnetic" ||
+    category === "magnetic" ||
+    isAnalysisFieldQuantityId(canonical)
+  ) {
+    return "magnetic";
+  }
+
+  return "other";
+}
+
+export function resolveDefaultQuantityForObjectRole(
+  role: string | null | undefined,
+  materialClass?: MaterialClass | null,
+  availableIds?: readonly string[],
+): string {
+  if (isElasticSolidRole(role) || materialClass === "elastic_solid") {
+    if (availableIds && availableIds.length > 0) {
+      const canonicalMap = new Map<string, string>();
+      for (const id of availableIds) {
+        canonicalMap.set(resolveCanonicalQuantityId(id), id);
+      }
+      for (const preferred of ELASTIC_SOLID_PREFERRED_QUANTITIES) {
+        const match = canonicalMap.get(preferred);
+        if (match) return match;
+      }
+      const anyMechanical = availableIds.find((id) => isMechanicalQuantityId(id));
+      if (anyMechanical) return anyMechanical;
+    }
+    return DEFAULT_ELASTIC_SOLID_QUANTITY_ID;
+  }
+  return "m";
 }
 
 const SCALAR_SPATIAL_QUANTITY_IDS = new Set([
