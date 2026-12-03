@@ -35,6 +35,7 @@ mod mask_field;
 mod magnetization_textures_v2;
 mod material;
 mod material_transition;
+mod mechanics;
 mod mesh;
 pub mod mtj;
 mod oersted;
@@ -228,12 +229,12 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         });
     }
 
-    if let Some(resources) =
+    let parsed_compute_resources =
         fullmag_ir::ComputeResourcesIR::from_problem(problem).map_err(|reason| PlanError {
             reasons: vec![reason],
-        })?
-    {
-        compute_resources::validate_current_runtime_support(&resources)
+        })?;
+    if let Some(resources) = parsed_compute_resources.as_ref() {
+        compute_resources::validate_current_runtime_support(resources)
             .map_err(|reasons| PlanError { reasons })?;
     }
 
@@ -329,23 +330,35 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
                     ],
                 });
             }
-            if matches!(problem.study, StudyIR::Eigenmodes { .. }) {
-                return Err(PlanError {
-                    reasons: vec![
-                        "StudyIR::Eigenmodes is currently executable only with backend='fem'"
-                            .to_string(),
-                    ],
-                });
-            }
-            if matches!(problem.study, StudyIR::FrequencyResponse { .. }) {
-                return Err(PlanError {
-                    reasons: vec![
-                        "StudyIR::FrequencyResponse is not executable on backend='fdm'; use backend='fem' for the dense validation frequency-response path or wait for a production FDM frequency-domain backend"
-                            .to_string(),
-                    ],
-                });
-            }
-            if routes_to_fdm_multilayer(problem) {
+            if let StudyIR::Eigenmodes {
+                include_mechanics, ..
+            } = problem.study
+            {
+                if include_mechanics {
+                    fdm::plan_fdm_eigen(problem, resolved_backend)
+                } else {
+                    return Err(PlanError {
+                        reasons: vec![
+                            "StudyIR::Eigenmodes is currently executable only with backend='fem'"
+                                .to_string(),
+                        ],
+                    });
+                }
+            } else if let StudyIR::FrequencyResponse {
+                include_mechanics, ..
+            } = problem.study
+            {
+                if include_mechanics {
+                    fdm::plan_fdm_frequency_response(problem, resolved_backend)
+                } else {
+                    return Err(PlanError {
+                        reasons: vec![
+                            "StudyIR::FrequencyResponse is not executable on backend='fdm'; use backend='fem' for the dense validation frequency-response path or wait for a production FDM frequency-domain backend"
+                                .to_string(),
+                        ],
+                    });
+                }
+            } else if routes_to_fdm_multilayer(problem) {
                 fdm::plan_fdm_multilayer(problem, resolved_backend)
             } else {
                 fdm::plan_fdm(problem, resolved_backend)
@@ -382,7 +395,62 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
                 .map_err(|reasons| PlanError { reasons })?;
     }
 
+    execution_plan.provenance.gpu_selection =
+        extract_gpu_selection_provenance(problem, parsed_compute_resources.as_ref());
+
     Ok(execution_plan)
+}
+
+fn extract_gpu_selection_provenance(
+    problem: &ProblemIR,
+    resources: Option<&fullmag_ir::ComputeResourcesIR>,
+) -> Option<fullmag_ir::GpuSelectionProvenanceIR> {
+    let legacy_device_index = problem
+        .problem_meta
+        .runtime_metadata
+        .get("runtime_selection")
+        .and_then(|selection| selection.get("device_index"))
+        .and_then(|value| value.as_i64())
+        .and_then(|ordinal| i32::try_from(ordinal).ok())
+        .filter(|ordinal| *ordinal >= 0);
+
+    if let Some(gpu) = resources.and_then(|res| res.gpu.as_ref()) {
+        return Some(fullmag_ir::GpuSelectionProvenanceIR {
+            requested_selector: gpu.selector,
+            requested_device_uuids: gpu.device_uuids.clone(),
+            requested_device_index: legacy_device_index,
+            selection_policy: gpu.selection_policy,
+            allocation_mode: gpu.allocation_mode,
+            min_vram_bytes: gpu.vram_per_device_bytes,
+            ..Default::default()
+        });
+    }
+
+    if let Some(ordinal) = legacy_device_index {
+        let legacy_uuid = problem
+            .problem_meta
+            .runtime_metadata
+            .get("runtime_selection")
+            .and_then(|selection| selection.get("legacy_cuda_binding"))
+            .and_then(|binding| binding.get("gpu_uuid"))
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
+        let (selector, uuids) = match legacy_uuid {
+            Some(uuid) => (fullmag_ir::GpuSelectorIR::Required, vec![uuid]),
+            None => (fullmag_ir::GpuSelectorIR::AnyCompatible, Vec::new()),
+        };
+        return Some(fullmag_ir::GpuSelectionProvenanceIR {
+            requested_selector: selector,
+            requested_device_uuids: uuids,
+            requested_device_index: Some(ordinal),
+            selection_policy: fullmag_ir::GpuSelectionPolicyIR::Auto,
+            allocation_mode: fullmag_ir::GpuAllocationModeIR::OnCompute,
+            min_vram_bytes: None,
+            ..Default::default()
+        });
+    }
+
+    None
 }
 
 fn has_active_finite_k_source(problem: &ProblemIR) -> bool {

@@ -323,10 +323,10 @@ describe("ObjectPhysics Symmetric exchange toggle & study sync", () => {
       (el) => el.getAttribute("aria-label") === "Toggle Symmetric exchange",
       "Toggle Symmetric exchange switch",
     );
-    // Initial state: study.exchange_enabled is false -> switch is OFF, KPI is 0 active / 0 of 5
+    // Initial state: study.exchange_enabled is false -> switch is OFF, KPI is 0 active / 0 of 7
     expect(exchangeSwitch.getAttribute("aria-checked")).toBe("false");
     expect(mounted.host.textContent).toContain("0 active");
-    expect(mounted.host.textContent).toContain("0 of 5");
+    expect(mounted.host.textContent).toContain("0 of 7");
 
     await act(async () => {
       exchangeSwitch.dispatchEvent(new TestEvent("click", { bubbles: true }));
@@ -358,7 +358,7 @@ describe("ObjectPhysics Symmetric exchange toggle & study sync", () => {
     expect(mocks.invalidate).toHaveBeenCalledWith(MODEL_SCENE_PATH, 12);
     expect(mocks.invalidate).toHaveBeenCalledWith(MODEL_PHYSICS_GRAPH_PATH, 12);
 
-    // Rerender with committed scene -> Switch turns ON and KPI strip updates to 1 active / 1 of 5
+    // Rerender with committed scene -> Switch turns ON and KPI strip updates to 1 active / 1 of 7
     mocks.sceneData = updatedScene;
     mounted.rerender(
       <ObjectPhysicsInspectorPanel selection={bottomPhysicsSelection} />,
@@ -369,7 +369,7 @@ describe("ObjectPhysics Symmetric exchange toggle & study sync", () => {
     );
     expect(updatedSwitch.getAttribute("aria-checked")).toBe("true");
     expect(mounted.host.textContent).toContain("1 active");
-    expect(mounted.host.textContent).toContain("1 of 5");
+    expect(mounted.host.textContent).toContain("1 of 7");
   });
 
   it("keeps study.exchange_enabled = true when another magnet still has exchange enabled, and disables study.exchange_enabled when disabling the last active magnet", async () => {

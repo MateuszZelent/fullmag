@@ -26,11 +26,16 @@ describe("explorer store subscription performance contracts", () => {
 
   it("keeps model mode visualization resource loading narrower than full results loading", () => {
     expect(explorerModuleSource).toContain("modeVisualizationResourceActive");
-    expect(explorerModuleSource).toContain(
-      "enabled: frequencyDomainTabActive",
+    expect(explorerModuleSource).toContain("const modelHasRuntimeResults =");
+    expect(explorerModuleSource).toContain("modelHasRuntimeResults");
+    expect(explorerModuleSource).not.toContain(
+      "modelHasArtifacts ||\n      (sessionStatusData?.resources.stages_revision ?? 0) > 0",
     );
-    expect(explorerModuleSource).toContain(
-      "enabled: activeTab === \"results\" || modeVisualizationResourceActive",
+    expect(explorerModuleSource).not.toContain(
+      "enabled: frequencyDomainTabActive || modelTabActive",
+    );
+    expect(explorerModuleSource).not.toContain(
+      "enabled: resultsResourceActive || modelTabActive",
     );
   });
 });

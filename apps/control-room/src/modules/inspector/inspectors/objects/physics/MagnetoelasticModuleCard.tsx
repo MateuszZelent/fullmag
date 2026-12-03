@@ -1,0 +1,186 @@
+"use client";
+
+import { Waves } from "lucide-react";
+
+import { Badge } from "@/shared/ui/Badge";
+import { Input } from "@/shared/ui/Input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
+import { Switch } from "@/shared/ui/Switch";
+
+export type MagnetoelasticLawKindOption = "cubic" | "isotropic" | "hexagonal";
+export type AnisotropyReferenceOption = "stress_free" | "clamped";
+
+export interface MagnetoelasticModuleCardValue {
+  lawKind: MagnetoelasticLawKindOption;
+  b1: number;
+  b2: number;
+  b3Pa: number;
+  b4Pa: number;
+  lambdaS: number;
+  includeLatticeRotation: boolean;
+  anisotropyReference: AnisotropyReferenceOption;
+  hasPreservedV21Flags?: boolean;
+}
+
+export interface MagnetoelasticModuleCardProps {
+  value: MagnetoelasticModuleCardValue;
+  onChange?: (patch: Partial<MagnetoelasticModuleCardValue>) => void;
+  readOnly?: boolean;
+}
+
+export function MagnetoelasticModuleCard({
+  value,
+  onChange,
+  readOnly = false,
+}: MagnetoelasticModuleCardProps) {
+  const parseFinite = (raw: string, fallback: number): number => {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
+
+  return (
+    <div
+      className="flex flex-col gap-3 rounded-[var(--fm-radius-md)] border border-[var(--fm-border)] bg-[var(--fm-surface-2)] p-3"
+      data-testid="magnetoelastic-module-card"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--fm-text)]">
+          <Waves aria-hidden="true" className="h-3.5 w-3.5 text-[var(--fm-accent)]" />
+          <span>Bidirectional Magnetoelastic Coupling</span>
+        </div>
+        <Badge variant="secondary">Ω_FM · Voigt [xx,yy,zz,yz,xz,xy]</Badge>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2 text-xs">
+        <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
+          <span>Coupling law</span>
+          <Select
+            disabled={readOnly || !onChange}
+            value={value.lawKind}
+            onValueChange={(next) =>
+              onChange?.({ lawKind: next as MagnetoelasticLawKindOption })
+            }
+          >
+            <SelectTrigger aria-label="Magnetoelastic coupling law">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="cubic">Cubic (B1, B2)</SelectItem>
+              <SelectItem value="isotropic">Isotropic (λ_s)</SelectItem>
+              <SelectItem value="hexagonal">Hexagonal (B1..B4)</SelectItem>
+            </SelectContent>
+          </Select>
+        </label>
+
+        <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
+          <span>Anisotropy reference</span>
+          <Select
+            disabled={readOnly || !onChange}
+            value={value.anisotropyReference}
+            onValueChange={(next) =>
+              onChange?.({ anisotropyReference: next as AnisotropyReferenceOption })
+            }
+          >
+            <SelectTrigger aria-label="Anisotropy thermodynamic reference">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="stress_free">Stress-free</SelectItem>
+              <SelectItem value="clamped">Clamped</SelectItem>
+            </SelectContent>
+          </Select>
+        </label>
+
+        {value.lawKind === "isotropic" ? (
+          <label className="col-span-2 flex flex-col gap-1 text-[var(--fm-text-muted)]">
+            <span>Saturation magnetostriction λ_s [1]</span>
+            <Input
+              aria-label="Saturation magnetostriction lambda_s"
+              disabled={readOnly || !onChange}
+              type="number"
+              value={String(value.lambdaS)}
+              onChange={(e) =>
+                onChange?.({ lambdaS: parseFinite(e.target.value, value.lambdaS) })
+              }
+            />
+          </label>
+        ) : (
+          <>
+            <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
+              <span>B1 [MJ/m³]</span>
+              <Input
+                aria-label="Magnetoelastic constant B1 MJ/m^3"
+                disabled={readOnly || !onChange}
+                type="number"
+                value={String(Number(value.b1 / 1e6))}
+                onChange={(e) =>
+                  onChange?.({ b1: parseFinite(e.target.value, value.b1 / 1e6) * 1e6 })
+                }
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
+              <span>B2 [MJ/m³]</span>
+              <Input
+                aria-label="Magnetoelastic constant B2 MJ/m^3"
+                disabled={readOnly || !onChange}
+                type="number"
+                value={String(Number(value.b2 / 1e6))}
+                onChange={(e) =>
+                  onChange?.({ b2: parseFinite(e.target.value, value.b2 / 1e6) * 1e6 })
+                }
+              />
+            </label>
+            {value.lawKind === "hexagonal" ? (
+              <>
+                <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
+                  <span>B3 [MJ/m³]</span>
+                  <Input
+                    aria-label="Magnetoelastic constant B3 MJ/m^3"
+                    disabled={readOnly || !onChange}
+                    type="number"
+                    value={String(Number(value.b3Pa / 1e6))}
+                    onChange={(e) =>
+                      onChange?.({
+                        b3Pa: parseFinite(e.target.value, value.b3Pa / 1e6) * 1e6,
+                      })
+                    }
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
+                  <span>B4 [MJ/m³]</span>
+                  <Input
+                    aria-label="Magnetoelastic constant B4 MJ/m^3"
+                    disabled={readOnly || !onChange}
+                    type="number"
+                    value={String(Number(value.b4Pa / 1e6))}
+                    onChange={(e) =>
+                      onChange?.({
+                        b4Pa: parseFinite(e.target.value, value.b4Pa / 1e6) * 1e6,
+                      })
+                    }
+                  />
+                </label>
+              </>
+            ) : null}
+          </>
+        )}
+      </div>
+
+      <div className="flex items-center justify-between gap-2 text-xs text-[var(--fm-text-muted)]">
+        <span>Include lattice rotation (Melcher ω_rot torque)</span>
+        <Switch
+          aria-label="Include lattice rotation Melcher torque"
+          checked={value.includeLatticeRotation}
+          disabled={readOnly || !onChange}
+          onCheckedChange={(checked) => onChange?.({ includeLatticeRotation: checked })}
+        />
+      </div>
+
+      {value.hasPreservedV21Flags ? (
+        <div className="flex flex-wrap gap-1.5 text-xs">
+          <Badge variant="secondary">Deferred v2.1 flags preserved verbatim</Badge>
+        </div>
+      ) : null}
+    </div>
+  );
+}

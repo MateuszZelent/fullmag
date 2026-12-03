@@ -59,6 +59,8 @@ class Vector;
 namespace fullmag::fem {
 
 struct DemagRecoveryWorkspace;
+struct FemCpuMechanicsRuntime;
+struct FemGpuMechanicsRuntime;
 struct PoissonHypreWorkspace;
 struct PoissonRhsWorkspace;
 
@@ -69,8 +71,10 @@ struct Context {
 
     AnisotropyRuntimeState anisotropy{};
 
-    // ── Magnetoelastic coupling (prescribed-strain) ──────────────────
+    // ── Magnetoelastic coupling (prescribed-strain + Task 10 CPU + Task 11 GPU) ──
     MagnetoelasticRuntimeState magnetoelastic{};
+    FemCpuMechanicsRuntime *cpu_mechanics = nullptr;
+    FemGpuMechanicsRuntime *gpu_mechanics = nullptr;
 
     FemMaterialFieldsRuntimeState material_fields{};
 

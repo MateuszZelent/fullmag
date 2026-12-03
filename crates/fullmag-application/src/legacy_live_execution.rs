@@ -305,6 +305,7 @@ mod tests {
                 device_uuids: Vec::new(),
                 devices_per_task: 1,
                 vram_per_device_bytes: Some(8 * 1024 * 1024 * 1024),
+                ..Default::default()
             }),
             ram: fullmag_ir::MemoryReservationIR {
                 reservation_bytes: Some(2 * 1024 * 1024 * 1024),

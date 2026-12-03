@@ -1,64 +1,176 @@
-/* Selected/open state is read from aria-selected / aria-expanded, never from
-   data-state: the Tooltip wrapped around each trigger writes its own
-   data-state (closed / delayed-open) over the Tabs, Popover and Dropdown
-   one, which silently dropped the active highlight. */
+/* Selected/open state is read strictly from aria-selected / aria-expanded / aria-pressed,
+   never from data-state (MWG tabs + Tooltip safety). */
 
-/* Center surface rail (specs/frontend-v2/10 §1a): the strip above the
-   viewport speaks the side-rail language turned horizontal — 36 px icon
-   items on the panel glass, the open surface raised with an accent glyph and an
-   indicator bar on the edge facing its content. Sits in fm-modules so it
-   wins over the generic line-tab primitive. */
-.fm-viewport-tabs__root {
-  grid-template-rows: auto minmax(0, 1fr);
+/* Zero-specificity default surface variation fallback (usage-aware-component-variations). */
+:where(.fm-viewport-tabs) {
+  --fm-workspace-surface: live;
+  --fm-surface-accent: var(--fm-accent);
+  --fm-surface-accent-text: var(--fm-accent-text);
 }
 
-/* The docked frame already paints the shared glass (layout.css), exactly as
-   behind the Explorer and Inspector headers. The bar and the tab root add no
-   fill of their own: slots.css gives them --fm-bg-chrome / --fm-bg-viewport,
-   which read as a darker band than the neighbouring panels in both themes. */
 .fm-viewport-tabs {
+  container: workspace-topbar / inline-size;
+  min-inline-size: 0;
   border: 0;
   background: transparent;
 }
 
+@container style(--fm-workspace-surface: analyze) {
+  .fm-viewport-tabs__bar {
+    --fm-surface-accent: var(--fm-analyze-accent, var(--fm-chart-mauve));
+    --fm-surface-accent-text: var(--fm-analyze-accent-text, var(--fm-mauve-text));
+    border-bottom-color: color-mix(
+      in oklab,
+      var(--fm-analyze-accent, var(--fm-chart-mauve)) 32%,
+      var(--fm-border-default)
+    );
+  }
+}
+
+.fm-viewport-tabs[data-workspace-surface="analyze"] .fm-viewport-tabs__bar {
+  --fm-surface-accent: var(--fm-analyze-accent, var(--fm-chart-mauve));
+  --fm-surface-accent-text: var(--fm-analyze-accent-text, var(--fm-mauve-text));
+  border-bottom-color: color-mix(
+    in oklab,
+    var(--fm-analyze-accent, var(--fm-chart-mauve)) 32%,
+    var(--fm-border-default)
+  );
+}
+
+.fm-viewport-tabs__root {
+  grid-template-rows: auto minmax(0, 1fr);
+  min-inline-size: 0;
+}
+
+/* Single-row workspace top bar: never wraps to a second row; clips cleanly with overflow menu. */
 .fm-viewport-tabs__bar {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
   min-height: var(--fm-rail-height);
-  gap: var(--fm-space-1);
-  border-bottom: 1px solid var(--fm-border-muted);
-  background: transparent;
+  min-inline-size: 0;
+  gap: var(--fm-space-2);
+  overflow: clip;
+  border-bottom: 1px solid var(--fm-glass-line);
+  background: color-mix(in srgb, var(--fm-glass-strong) 84%, transparent);
+  box-shadow: inset 0 1px 0 var(--fm-glass-highlight);
+  -webkit-backdrop-filter: var(--fm-glass-backdrop);
+  backdrop-filter: var(--fm-glass-backdrop);
   padding-inline: var(--fm-space-2);
 }
 
+@media (prefers-reduced-transparency: reduce) {
+  .fm-viewport-tabs__bar {
+    background: var(--fm-bg-panel);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+.fm-viewport-tabs__strip {
+  display: flex;
+  flex: 1 1 0;
+  flex-wrap: nowrap;
+  align-items: center;
+  min-inline-size: 0;
+  gap: var(--fm-space-1);
+  overflow: clip;
+}
+
 .fm-viewport-tabs__list.fm-tabs-list {
-  flex: 1;
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  align-items: center;
   height: auto;
+  min-inline-size: 0;
   min-height: 0;
   gap: var(--fm-space-1);
+  overflow: clip;
   border-bottom: 0;
-  /* The 6 px indicator offset needs room inside the strip. */
   padding-block: var(--fm-space-1-5);
+}
+
+/* Domain color accents (Blue, Teal, Green, Mauve) resolved strictly from theme.css tokens. */
+.fm-viewport-tabs__trigger {
+  --fm-tab-accent: var(--fm-accent);
+  --fm-tab-accent-text: var(--fm-accent-text);
+}
+
+.fm-viewport-tabs__trigger[data-domain="blue"] {
+  --fm-tab-accent: var(--fm-chart-blue);
+  --fm-tab-accent-text: var(--fm-accent-text);
+}
+
+.fm-viewport-tabs__trigger[data-domain="teal"] {
+  --fm-tab-accent: var(--fm-chart-teal);
+  --fm-tab-accent-text: var(--fm-teal-text);
+}
+
+.fm-viewport-tabs__trigger[data-domain="green"] {
+  --fm-tab-accent: var(--fm-chart-green);
+  --fm-tab-accent-text: var(--fm-success-text);
+}
+
+.fm-viewport-tabs__trigger[data-domain="mauve"] {
+  --fm-tab-accent: var(--fm-analyze-accent, var(--fm-chart-mauve));
+  --fm-tab-accent-text: var(--fm-analyze-accent-text, var(--fm-mauve-text));
 }
 
 .fm-viewport-tabs__list .fm-viewport-tabs__trigger {
   position: relative;
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: var(--fm-rail-item-size);
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: var(--fm-space-1-5);
   height: var(--fm-rail-item-size);
   min-height: var(--fm-rail-item-size);
   max-width: none;
+  padding-inline: var(--fm-space-2);
   overflow: visible;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: var(--fm-radius-field);
   background: transparent;
   box-shadow: none;
   color: var(--fm-text-muted);
-  padding: 0;
+  font-family: var(--fm-font-ui);
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.fm-viewport-tabs__icon {
+  flex: none;
+}
+
+.fm-viewport-tabs__label {
+  white-space: nowrap;
+}
+
+.fm-viewport-tabs__label--compact {
+  display: none;
+  white-space: nowrap;
+}
+
+/* Overflowed triggers stay in layout box via visibility: hidden (MWG tabs + IntersectionObserver). */
+.fm-viewport-tabs__list .fm-viewport-tabs__trigger[data-overflowed="true"] {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.fm-viewport-tabs__list .fm-viewport-tabs__trigger[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 @media (hover: hover) {
-  .fm-viewport-tabs__list .fm-viewport-tabs__trigger:hover:not(:disabled) {
+  .fm-viewport-tabs__list
+    .fm-viewport-tabs__trigger:hover:not(:disabled):not([aria-disabled="true"]) {
     background: color-mix(in srgb, var(--fm-text-primary) 7%, transparent);
     color: var(--fm-text-primary);
   }
@@ -69,112 +181,276 @@
   box-shadow: var(--fm-focus-ring);
 }
 
-.fm-viewport-tabs__list .fm-viewport-tabs__trigger[aria-selected="true"]:not(:disabled) {
-  border: 0;
-  background: var(--fm-raised-bg);
-  /* Raised fill alone is near-white on near-white glass in the light theme;
-     a hairline accent ring keeps the open surface visible in both. */
-  box-shadow:
-    var(--fm-elevation-sm),
-    inset 0 0 0 1px color-mix(in srgb, var(--fm-accent) 38%, transparent);
-  color: var(--fm-accent);
-  font-weight: inherit;
+.fm-viewport-tabs__list
+  .fm-viewport-tabs__trigger[aria-selected="true"]:not(:disabled):not([aria-disabled="true"]) {
+  border-color: color-mix(in srgb, var(--fm-tab-accent) 36%, transparent);
+  background: color-mix(in srgb, var(--fm-tab-accent) 12%, var(--fm-raised-bg));
+  box-shadow: none;
+  color: var(--fm-tab-accent-text);
+  font-weight: var(--fm-font-weight-semibold);
 }
 
-/* Indicator bar under the active item, facing the surface it opens. */
-.fm-viewport-tabs__trigger::before {
+/* Active tab indicator border pseudo-element (MWG tabs: [aria-selected="true"]::after, 0 layout shift). */
+.fm-viewport-tabs__trigger::after {
   position: absolute;
   right: var(--fm-space-2);
   bottom: calc(-1 * var(--fm-space-1-5));
   left: var(--fm-space-2);
-  height: var(--fm-rail-indicator-height);
+  height: 2px;
   border-radius: var(--fm-radius-pill);
-  background: var(--fm-accent);
+  background: var(--fm-tab-accent);
   content: "";
   scale: 0 1;
 }
 
-.fm-viewport-tabs__trigger[aria-selected="true"]::before {
+.fm-viewport-tabs__trigger[aria-selected="true"]::after {
   scale: 1 1;
 }
 
-/* The split companion keeps a quieter mark: a dot, not the bar. */
-.fm-viewport-tabs__trigger[data-companion="true"]::after {
-  position: absolute;
-  top: var(--fm-space-1);
-  right: var(--fm-space-1);
+/* Live split companion mark: quiet tinted ring + indicator dot (never conflicts with ::after). */
+.fm-viewport-tabs__list
+  .fm-viewport-tabs__trigger[data-companion="true"]:not([aria-selected="true"]) {
+  border-color: color-mix(in srgb, var(--fm-tab-accent) 38%, transparent);
+  background: color-mix(in srgb, var(--fm-tab-accent) 10%, transparent);
+  color: var(--fm-tab-accent-text);
+}
+
+.fm-viewport-tabs__companion-dot {
   width: var(--fm-space-1-5);
   height: var(--fm-space-1-5);
+  flex: none;
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-tab-accent);
+}
+
+/* Overflow menu trigger outside tablist */
+.fm-viewport-tabs__overflow-btn {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: var(--fm-control-height-compact);
+  height: var(--fm-control-height-compact);
+  padding: 0;
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-field);
+  background: var(--fm-field-bg);
+  color: var(--fm-text-secondary);
+  cursor: pointer;
+}
+
+.fm-viewport-tabs__overflow-btn:hover {
+  border-color: var(--fm-border-default);
+  color: var(--fm-text-primary);
+}
+
+.fm-viewport-tabs__overflow-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--fm-focus-ring);
+}
+
+/* Right-side Live split controls & AnalyzeTopBarControls slot */
+.fm-viewport-tabs__actions {
+  display: inline-flex;
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--fm-space-1);
+  min-inline-size: 0;
+  overflow: clip;
+}
+
+.fm-viewport-tabs__analyze-controls {
+  flex: 0 0 auto;
+  min-inline-size: 0;
+}
+
+.fm-viewport-tabs__divider {
+  width: 1px;
+  height: 18px;
+  margin-inline: var(--fm-space-1);
+  background: var(--fm-border-subtle);
+  flex: none;
+}
+
+.fm-viewport-tabs__split-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--fm-space-1-5);
+  height: var(--fm-control-height-compact);
+  max-width: 196px;
+  padding-inline: var(--fm-space-2);
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-field);
+  background: var(--fm-field-bg);
+  color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .fm-viewport-tabs__split-chip:hover:not(:disabled) {
+    border-color: var(--fm-border-default);
+    color: var(--fm-text-primary);
+  }
+}
+
+.fm-viewport-tabs__split-chip:focus-visible,
+.fm-viewport-tabs__split-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--fm-focus-ring);
+}
+
+.fm-viewport-tabs__split-chip[data-active="true"] {
+  border-color: color-mix(in srgb, var(--fm-hue-visualization) 42%, transparent);
+  background: var(--fm-raised-bg);
+  box-shadow: none;
+  color: var(--fm-text-primary);
+}
+
+.fm-viewport-tabs__split-dot {
+  width: var(--fm-space-1-5);
+  height: var(--fm-space-1-5);
+  flex: none;
   border-radius: var(--fm-radius-pill);
   background: var(--fm-hue-visualization);
-  content: "";
+}
+
+.fm-viewport-tabs__split-label {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fm-viewport-tabs__split-btn {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: var(--fm-control-height-compact);
+  height: var(--fm-control-height-compact);
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--fm-radius-field);
+  background: transparent;
+  color: var(--fm-text-muted);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .fm-viewport-tabs__split-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--fm-text-primary) 7%, transparent);
+    color: var(--fm-text-primary);
+  }
+}
+
+.fm-viewport-tabs__split-btn[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--fm-accent) 36%, transparent);
+  background: var(--fm-raised-bg);
+  box-shadow: none;
+  color: var(--fm-accent);
+}
+
+.fm-viewport-tabs__menu-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fm-space-2);
+  width: 100%;
+  min-inline-size: 0;
+}
+
+.fm-viewport-tabs__menu-check {
+  margin-inline-start: auto;
+  color: var(--fm-hue-visualization-text);
+}
+
+.fm-viewport-tabs__icon--rows {
+  transform: rotate(90deg);
+}
+
+/* Container-query responsive tightening for 1280x800 and 900x800 (zero clipping, zero wrap). */
+@container workspace-topbar (max-width: 820px) {
+  .fm-viewport-tabs__list .fm-viewport-tabs__trigger {
+    padding-inline: var(--fm-space-1-5);
+    gap: var(--fm-space-1);
+  }
+
+  .fm-viewport-tabs[data-workspace-surface="analyze"] .fm-viewport-tabs__label {
+    display: none;
+  }
+
+  .fm-viewport-tabs[data-workspace-surface="analyze"] .fm-viewport-tabs__label--compact {
+    display: inline;
+  }
+}
+
+@container workspace-topbar (max-width: 780px) {
+  .fm-viewport-tabs__label {
+    display: none;
+  }
+
+  .fm-viewport-tabs__label--compact {
+    display: inline;
+  }
+}
+
+@container workspace-topbar (max-width: 520px) {
+  .fm-viewport-tabs__split-label {
+    display: none;
+  }
+}
+
+/* Split and single viewport surface container */
+.fm-viewport-tabs__surface {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-inline-size: 0;
+  min-height: 0;
+  overflow: clip;
+}
+
+.fm-viewport-tabs__pane {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-inline-size: 0;
+  min-height: 0;
+  overflow: clip;
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .fm-viewport-tabs__trigger::before {
+  .fm-viewport-tabs__trigger::after {
     transition: scale var(--fm-duration-micro) var(--fm-ease-out-soft);
+  }
+
+  .fm-viewport-tabs__split-chip,
+  .fm-viewport-tabs__split-btn,
+  .fm-viewport-tabs__overflow-btn {
+    transition:
+      background var(--fm-duration-micro) var(--fm-ease-out-soft),
+      border-color var(--fm-duration-micro) var(--fm-ease-out-soft),
+      color var(--fm-duration-micro) var(--fm-ease-out-soft);
+  }
+
+  .fm-viewport-tabs__surface[data-surface-motion] > * {
+    animation: fm-surface-enter var(--fm-duration-panel) var(--fm-ease-out-soft) backwards;
   }
 }
 
 @media (forced-colors: active) {
-  .fm-viewport-tabs__trigger::before {
+  .fm-viewport-tabs__trigger[aria-selected="true"]::after {
     border-block-end: 3px solid Highlight;
     background: none;
   }
-}
 
-/* Sliding indicator (anchor positioning): one bar on the tab strip tethered
-   to the open tab, so it glides between tabs instead of switching on and off.
-   Where anchor positioning is missing (Firefox) the static per-tab bar above
-   stays. The bar is decoration only; aria-selected carries the state. */
-@supports (position-anchor: auto) {
-  .fm-viewport-tabs__trigger[aria-selected="true"] {
-    anchor-name: --fm-rail-active;
-  }
-
-  .fm-viewport-tabs__trigger::before {
-    display: none;
-  }
-
-  .fm-viewport-tabs__list.fm-tabs-list {
-    position: relative;
-  }
-
-  .fm-viewport-tabs__list.fm-tabs-list::before {
-    position: absolute;
-    position-anchor: --fm-rail-active;
-    /* Not position-area: it cannot be transitioned. */
-    top: calc(anchor(bottom) + var(--fm-space-1-5) - var(--fm-rail-indicator-height));
-    left: calc(anchor(left) + var(--fm-space-2));
-    right: calc(anchor(right) + var(--fm-space-2));
-    height: var(--fm-rail-indicator-height);
-    border-radius: var(--fm-radius-pill);
-    background: var(--fm-accent);
-    content: "";
-    pointer-events: none;
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    .fm-viewport-tabs__list.fm-tabs-list::before {
-      transition: inset var(--fm-duration-panel) var(--fm-ease-out-soft);
-    }
-  }
-
-  @media (forced-colors: active) {
-    .fm-viewport-tabs__list.fm-tabs-list::before {
-      background: Highlight;
-    }
-  }
-}
-
-/* A new surface (3D, 2D, charts) eases in after the user switches tabs.
-   Only the first child of the surface animates, only opacity and a short
-   translate: the canvas is never resized. `backwards` fill leaves no
-   transform behind once it ends. The attribute is set by ViewportTabHost on
-   the first user switch, so a page load does not animate. */
-@media (prefers-reduced-motion: no-preference) {
-  .fm-viewport-tabs__surface[data-surface-motion] > * {
-    animation: fm-surface-enter var(--fm-duration-panel) var(--fm-ease-out-soft) backwards;
+  .fm-viewport-tabs__split-chip[data-active="true"],
+  .fm-viewport-tabs__split-btn[aria-pressed="true"] {
+    outline: 2px solid Highlight;
   }
 }
 
@@ -183,4 +459,167 @@
     opacity: 0;
     translate: 0 var(--fm-space-2);
   }
+}
+
+/* Generalized center Split-Screen controls & remount-free pane layout (ADR 0091). */
+.fm-viewport-tabs__split-controls {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--fm-space-1);
+  margin-inline-start: auto;
+}
+
+.fm-viewport-tabs__split-btn {
+  width: var(--fm-control-height-compact);
+  height: var(--fm-control-height-compact);
+  min-height: var(--fm-control-height-compact);
+  border-radius: var(--fm-radius-field);
+  color: var(--fm-text-muted);
+}
+
+.fm-viewport-tabs__split-btn[data-active="true"],
+.fm-viewport-tabs__split-btn[aria-pressed="true"] {
+  background: var(--fm-raised-bg);
+  box-shadow:
+    var(--fm-elevation-sm),
+    inset 0 0 0 1px color-mix(in srgb, var(--fm-accent) 38%, transparent);
+  color: var(--fm-accent);
+}
+
+.fm-viewport-tabs__companion-picker {
+  height: var(--fm-control-height-compact);
+  min-height: var(--fm-control-height-compact);
+  max-width: 15ch;
+  gap: var(--fm-space-1);
+  padding-inline: var(--fm-space-2);
+  border-radius: var(--fm-radius-field);
+  color: var(--fm-text-primary);
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-medium);
+}
+
+.fm-viewport-tabs__companion-picker-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-viewport-tabs__split-group {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.fm-viewport-tabs__split-handle {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  pointer-events: auto;
+}
+
+.fm-viewport-tabs__panel {
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.fm-viewport-tabs__pane {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.fm-viewport-tabs__pane-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fm-space-1);
+  height: var(--fm-control-height-compact);
+  min-height: var(--fm-control-height-compact);
+  padding-inline: var(--fm-space-2);
+  border-bottom: 1px solid var(--fm-border-muted);
+  background: var(--fm-bg-chrome);
+  color: var(--fm-text-muted);
+  font-size: var(--fm-font-size-xs);
+}
+
+.fm-viewport-tabs__pane-header[data-pane-focused="true"] {
+  box-shadow: inset 0 2px 0 0 var(--fm-accent);
+  color: var(--fm-text-primary);
+}
+
+.fm-viewport-tabs__pane-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fm-space-1);
+  min-width: 0;
+  height: calc(var(--fm-control-height-compact) - var(--fm-space-1));
+  padding-inline: var(--fm-space-1-5);
+  border: 0;
+  border-radius: var(--fm-radius-sm);
+  background: transparent;
+  color: inherit;
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-medium);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .fm-viewport-tabs__pane-switcher:hover {
+    background: color-mix(in srgb, var(--fm-text-primary) 7%, transparent);
+    color: var(--fm-text-primary);
+  }
+}
+
+.fm-viewport-tabs__pane-switcher:focus-visible {
+  outline: none;
+  box-shadow: var(--fm-focus-ring);
+}
+
+.fm-viewport-tabs__pane-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-viewport-tabs__pane-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--fm-space-1);
+}
+
+.fm-viewport-tabs__pane-action {
+  width: calc(var(--fm-control-height-compact) - var(--fm-space-1));
+  height: calc(var(--fm-control-height-compact) - var(--fm-space-1));
+  min-height: calc(var(--fm-control-height-compact) - var(--fm-space-1));
+  padding: 0;
+  color: var(--fm-text-muted);
+}
+
+.fm-viewport-tabs__pane-body {
+  display: grid;
+  flex: 1;
+  grid-template-rows: minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.fm-viewport-tabs__portal-host,
+.fm-viewport-tabs__portal-inner {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }

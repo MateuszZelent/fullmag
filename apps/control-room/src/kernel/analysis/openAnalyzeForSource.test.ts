@@ -1,0 +1,275 @@
+import { describe, expect, it, vi } from "vitest";
+
+import { EventBus } from "@/kernel/events/EventBus";
+import type { KernelEventMap } from "@/kernel/events/eventTypes";
+import { LayoutController } from "@/kernel/layout/LayoutController";
+
+import { createAnalysisContextStore } from "./analysisContextStore";
+import type {
+  AnalysisSource,
+  AnalyzeModuleManifest,
+  AnalyzeModulePlugin,
+} from "./analysisContextTypes";
+import { createAnalysisSourceAdapterRegistry } from "./analysisSourceAdapters";
+import { createAnalyzeModuleRegistry } from "./analyzeModuleRegistry";
+import {
+  ANALYZE_VIEWPORT_MODULE_ID,
+  createOpenAnalyzeForSourceCommand,
+  OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+  resolveStageAnalyzeTarget,
+} from "./openAnalyzeForSource";
+
+describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module registry", () => {
+  it("maps every study stage kind & config 1:1 to its canonical AnalyzeModuleId", () => {
+    expect(
+      resolveStageAnalyzeTarget("eigenmodes", { calculation_mode: "dispersion_modal" }),
+    ).toEqual({ moduleId: "analysis.dispersion" });
+    expect(resolveStageAnalyzeTarget("eigenmodes", {})).toEqual({
+      moduleId: "analysis.eigensolve",
+    });
+    expect(
+      resolveStageAnalyzeTarget("eigenmodes", { calculation_mode: "field_sweep" }),
+    ).toEqual({ moduleId: "analysis.resonance" });
+    expect(
+      resolveStageAnalyzeTarget("frequency_response", { response_kind: "response_map" }),
+    ).toEqual({ moduleId: "analysis.dispersion" });
+    expect(
+      resolveStageAnalyzeTarget("frequency_response", { response_kind: "fmr_response" }),
+    ).toEqual({ moduleId: "analysis.resonance" });
+    expect(resolveStageAnalyzeTarget("fft_response", { k_mode: "finite_k" })).toEqual({
+      moduleId: "analysis.dispersion",
+    });
+    expect(resolveStageAnalyzeTarget("fft_response", { k_mode: "gamma" })).toEqual({
+      moduleId: "analysis.resonance",
+    });
+    expect(resolveStageAnalyzeTarget("hysteresis")).toEqual({
+      moduleId: "analysis.hysteresis",
+    });
+    expect(resolveStageAnalyzeTarget("run")).toEqual({
+      moduleId: "analysis.postprocess",
+    });
+    expect(resolveStageAnalyzeTarget("antenna_field_solve")).toEqual({
+      moduleId: "analysis.resonance",
+      rightToolId: "antenna",
+    });
+    expect(resolveStageAnalyzeTarget("custom_stage")).toEqual({
+      moduleId: "analysis.runs",
+    });
+  });
+
+  it("executes analyze.openForSource atomically, infers moduleId from capabilities, switches main viewport to analysis-plots, and never touches Live split companion", async () => {
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    layout.setActiveViewportMainModule("viewport-3d");
+    layout.setViewportCompanion({ moduleId: "field-map", placement: "beside" });
+    layout.setActiveTab("study");
+
+    const store = createAnalysisContextStore();
+    const adapters = createAnalysisSourceAdapterRegistry({
+      fetchRunDatasets: async () => ({
+        items: [
+          {
+            dataset_id: "ds-disp-1",
+            dataset_revision: "2",
+            item_count: 16,
+            manifest_resource_key: "res:disp",
+            product_kind: "modal_eigen",
+            run_id: "run-99",
+            sample_count: 32,
+            stage_id: "eigen_dispersion",
+            status: {
+              completeness: "complete",
+              execution: "ready",
+              qualification: "verified",
+              resource: "ready",
+            },
+            title: "Dispersion 1D DE",
+          },
+        ],
+        revision: "2",
+        run_id: "run-99",
+        schema_version: "1",
+        status: "ready",
+        total_count: 1,
+      }),
+    });
+
+    const command = createOpenAnalyzeForSourceCommand({
+      analysisContext: store,
+      adapterRegistry: adapters,
+      layout,
+    });
+    expect(command.id).toBe(OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID);
+
+    const savedSource: AnalysisSource = {
+      kind: "saved-run",
+      id: "saved-run:run-99",
+      runId: "run-99",
+      folderPath: "/data/runs/run-99",
+      label: "Run 99 (FEM)",
+      discretization: "fem",
+    };
+
+    const result = await command.run({
+      source: "explorer",
+      layout,
+      input: {
+        source: savedSource,
+        focus: { stageId: "eigen_dispersion", frequencyHz: 12.4e9 },
+      },
+    });
+
+    expect(result.status).toBe("completed");
+    expect(store.get().activeSource?.id).toBe("saved-run:run-99");
+    expect(store.get().activeModuleId).toBe("analysis.dispersion");
+    expect(store.get().focus?.stageId).toBe("eigen_dispersion");
+
+    // Switches active viewport to analysis-plots WITHOUT mutating Live ribbon tab,
+    // and cleanly suspends the Live split companion (Call A) so zero dual-split exists
+    // while restoring it verbatim when returning to Live.
+    expect(layout.get().activeViewportMainModuleId).toBe(ANALYZE_VIEWPORT_MODULE_ID);
+    expect(layout.get().activeModuleTab).toBe("study");
+    expect(layout.get().viewportCompanion).toBeNull();
+    expect(layout.get().suspendedViewportCompanion).toEqual({
+      moduleId: "field-map",
+      placement: "beside",
+    });
+
+    // Returning to Live restores the suspended Live split companion intact
+    layout.setActiveViewportMainModule("viewport-3d");
+    expect(layout.get().viewportCompanion).toEqual({
+      moduleId: "field-map",
+      placement: "beside",
+    });
+    expect(layout.get().suspendedViewportCompanion).toBeNull();
+  });
+
+  it("pre-registers all 4 built-in source adapters and supports standalone-file & folder-batch capabilities", async () => {
+    const adapters = createAnalysisSourceAdapterRegistry({
+      inspectTrajectory: async (req) => ({
+        format: "zarr_v3",
+        path: req.path,
+        selected_array: "m_t",
+        arrays: [{ name: "m_t", shape: [128, 32, 32, 1, 3], chunks: [32, 32, 32, 1, 3], dtype: "float32", size_bytes: 4096 }],
+        dt_s: 2e-12,
+        uniform_sampling: true,
+        nyquist_hz: 250e9,
+        k_max_rad_per_m: Math.PI / 4e-9,
+        cell_size_m: [4e-9, 4e-9, 5e-9],
+        time_s_preview: [0, 2e-12],
+        mean_m_preview: [[1, 1], [0, 0], [0, 0]],
+      }),
+    });
+
+    expect(adapters.listKinds()).toEqual([
+      "active-study",
+      "saved-run",
+      "folder-batch",
+      "standalone-file",
+    ]);
+
+    const fileCaps = await adapters.inspectCapabilities({
+      kind: "standalone-file",
+      id: "standalone-file:/tmp/traj.zarr",
+      path: "/tmp/traj.zarr",
+      format: "zarr_v3",
+      label: "traj.zarr",
+    });
+    expect(fileCaps.availableDatasets).toContain("time_trajectory");
+    expect(fileCaps.supportedModules).toContain("analysis.postprocess");
+
+    // ActiveStudySourceAdapter must NEVER assign foreign-run trajectories to active run-A
+    const scopedAdapters = createAnalysisSourceAdapterRegistry({
+      fetchRunDatasets: async () => ({
+        items: [],
+        revision: "1",
+        run_id: "run-A",
+        schema_version: "1",
+        status: "ready",
+        total_count: 0,
+      }),
+      listSessionTrajectories: async () => ({
+        trajectories: [
+          {
+            path: "/project/run-A/traj.zarr",
+            name: "traj.zarr",
+            format: "zarr_v3",
+            size_bytes: 1024,
+            source: "project",
+          },
+          {
+            path: "/project/run-B/traj.zarr",
+            name: "traj.zarr",
+            format: "zarr_v3",
+            size_bytes: 1024,
+            source: "project",
+          },
+        ],
+      }),
+    });
+    const activeA = await scopedAdapters.listDatasets({
+      kind: "active-study",
+      id: "active-study:sess-1:run-A",
+      sessionId: "sess-1",
+      runId: "run-A",
+      status: "running",
+      label: "Run A",
+    });
+    expect(activeA.map((d) => d.provenance?.path)).toEqual(["/project/run-A/traj.zarr"]);
+  });
+
+  it("pre-seeds 7 core lazy manifests and supports dynamic optional module registration, toggling, and lazy plugin loading", async () => {
+    const registry = createAnalyzeModuleRegistry();
+    expect(registry.listCoreManifests().map((m) => m.id)).toEqual([
+      "analysis.runs",
+      "analysis.dispersion",
+      "analysis.resonance",
+      "analysis.eigensolve",
+      "analysis.hysteresis",
+      "analysis.time-tables",
+      "analysis.postprocess",
+    ]);
+    expect(registry.listOptionalManifests()).toEqual([]);
+
+    const fakePlugin = {
+      id: "analysis.s21",
+      label: "Transmission S21(f)",
+    } as unknown as AnalyzeModulePlugin;
+    const loader = vi.fn(async () => ({ default: fakePlugin }));
+    const optionalManifest: AnalyzeModuleManifest = {
+      id: "analysis.s21",
+      label: "Transmission S21(f)",
+      icon: registry.listCoreManifests()[0]!.icon,
+      order: 70,
+      core: false,
+      acceptsSources: ["active-study", "saved-run"],
+      acceptsDatasetKinds: ["fmr_spectrum"],
+      supportsBatchFolder: false,
+      spatialCapabilities: {
+        supports2D: false,
+        supports3D: false,
+        supportsCompareAB: false,
+        supportsRoiBrushing: false,
+        defaultSplitMode: "solo",
+      },
+      load: loader,
+    };
+
+    const unregister = registry.registerManifest(optionalManifest);
+    expect(registry.listOptionalManifests()).toHaveLength(1);
+    // Disabled optional module is hidden from default listManifests() until toggled on
+    expect(registry.listManifests().some((m) => m.id === "analysis.s21")).toBe(false);
+    expect(registry.toggleOptionalModule("analysis.s21", true)).toBe(true);
+    expect(registry.listManifests().some((m) => m.id === "analysis.s21")).toBe(true);
+
+    // Lazy loader runs once and memoizes resolved plugin
+    const loaded1 = await registry.loadPlugin("analysis.s21");
+    const loaded2 = await registry.loadPlugin("analysis.s21");
+    expect(loaded1).toBe(fakePlugin);
+    expect(loaded2).toBe(fakePlugin);
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    unregister();
+    expect(registry.getManifest("analysis.s21")).toBeUndefined();
+  });
+});

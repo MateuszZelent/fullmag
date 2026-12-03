@@ -2020,7 +2020,7 @@ fn scene_problem_patch_for_mesh(scene: &SceneDocument) -> Result<serde_json::Val
             cubic_anisotropy_kc1,
             cubic_anisotropy_kc2,
             cubic_anisotropy_kc3,
-            damping: material_asset.properties.alpha,
+            damping: material_asset.properties.alpha.unwrap_or(0.0),
             exchange_stiffness: material.exchange_stiffness,
             kc1_field: None,
             kc2_field: None,
@@ -3660,7 +3660,7 @@ fn validate_initial_state_command(req: &StructuredCommandRequest) -> Result<(), 
     let (kind, intent, accepts_initial_state) = match req {
         StructuredCommandRequest::Run { intent, .. } => ("run", intent, true),
         StructuredCommandRequest::Relax { intent, .. } => ("relax", intent, true),
-        StructuredCommandRequest::Solve { intent } => ("solve", intent, true),
+        StructuredCommandRequest::Solve { intent, .. } => ("solve", intent, true),
         StructuredCommandRequest::Pause { intent } => ("pause", intent, false),
         StructuredCommandRequest::Resume { intent } => ("resume", intent, false),
         StructuredCommandRequest::Stop { intent } => ("stop", intent, false),
@@ -3727,6 +3727,7 @@ pub(crate) fn new_session_command(command_id: String, kind: &str, created_at_uni
         fixed_timestep: None,
         max_error: None,
         solver_policy: None,
+        gpu_override: None,
         relax_algorithm: None,
         relax_alpha: None,
         mesh_options: None,
@@ -3742,6 +3743,7 @@ pub(crate) fn new_session_command(command_id: String, kind: &str, created_at_uni
         profile: None,
         frozen_spins_runtime_plan_binding: None,
         field_materialization_requirements: Vec::new(),
+        allow_canonical_scene_fallback: false,
     }
 }
 
@@ -3864,7 +3866,7 @@ fn snapshot_is_fdm_multilayer(snapshot: &SessionStateResponse) -> bool {
             == Some("fdm_multilayer")
 }
 
-fn command_from_structured(
+pub(crate) fn command_from_structured(
     req: StructuredCommandRequest,
     command_id: String,
     created_at_unix_ms: u128,
@@ -3877,6 +3879,7 @@ fn command_from_structured(
             integrator,
             fixed_timestep,
             solver_policy,
+            gpu_override,
         } => {
             let mut command = new_session_command(command_id, "run", created_at_unix_ms);
             apply_command_intent(
@@ -3889,6 +3892,7 @@ fn command_from_structured(
             command.integrator = integrator;
             command.fixed_timestep = fixed_timestep;
             command.solver_policy = solver_policy;
+            command.gpu_override = gpu_override;
             command
         }
         StructuredCommandRequest::Relax {
@@ -3906,6 +3910,7 @@ fn command_from_structured(
             fixed_timestep,
             max_error,
             solver_policy,
+            gpu_override,
         } => {
             let mut command = new_session_command(command_id, "relax", created_at_unix_ms);
             apply_command_intent(
@@ -3924,6 +3929,7 @@ fn command_from_structured(
             command.fixed_timestep = fixed_timestep;
             command.max_error = max_error;
             command.solver_policy = solver_policy;
+            command.gpu_override = gpu_override;
             command
         }
         StructuredCommandRequest::Pause { intent } => {
@@ -3971,9 +3977,13 @@ fn command_from_structured(
             );
             command
         }
-        StructuredCommandRequest::Solve { intent } => {
+        StructuredCommandRequest::Solve {
+            intent,
+            gpu_override,
+        } => {
             let mut command = new_session_command(command_id, "solve", created_at_unix_ms);
             apply_command_intent(&mut command, intent, RuntimeCommandTarget::Study);
+            command.gpu_override = gpu_override;
             command
         }
         StructuredCommandRequest::ComputeFields { intent } => {
@@ -4041,6 +4051,7 @@ fn apply_command_intent(
     command.client_intent_id = intent.client_intent_id;
     command.requested_at_unix_ms = intent.requested_at_unix_ms;
     command.initial_state = intent.initial_state;
+    command.allow_canonical_scene_fallback = intent.allow_canonical_scene_fallback;
 }
 
 #[cfg(test)]

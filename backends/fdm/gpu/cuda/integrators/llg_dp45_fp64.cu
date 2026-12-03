@@ -11,6 +11,7 @@
  */
 
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "fullmag_time_expression.h"
 #include <algorithm>
 #include "../runtime/adaptive_controller.cuh"
@@ -767,6 +768,468 @@ bool launch_dp45_adaptive_batch_fp64(
     return true;
 }
 
+/* ── Coupled Elastodynamics DP45 + Cubic Hermite + FSAL Kernels & Driver ── */
+
+__global__ void dp45_coupled_stage_unnorm_kernel(
+    const double * __restrict__ m0x, const double * __restrict__ m0y, const double * __restrict__ m0z,
+    const double * __restrict__ k1x, const double * __restrict__ k1y, const double * __restrict__ k1z,
+    const double * __restrict__ k2x, const double * __restrict__ k2y, const double * __restrict__ k2z,
+    const double * __restrict__ k3x, const double * __restrict__ k3y, const double * __restrict__ k3z,
+    const double * __restrict__ k4x, const double * __restrict__ k4y, const double * __restrict__ k4z,
+    const double * __restrict__ k5x, const double * __restrict__ k5y, const double * __restrict__ k5z,
+    double * __restrict__ out_x, double * __restrict__ out_y, double * __restrict__ out_z,
+    int n, double dt, double a1, double a2, double a3, double a4, double a5)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    double dx = a1 * k1x[idx];
+    double dy = a1 * k1y[idx];
+    double dz = a1 * k1z[idx];
+    if (a2 != 0.0) { dx += a2 * k2x[idx]; dy += a2 * k2y[idx]; dz += a2 * k2z[idx]; }
+    if (a3 != 0.0) { dx += a3 * k3x[idx]; dy += a3 * k3y[idx]; dz += a3 * k3z[idx]; }
+    if (a4 != 0.0) { dx += a4 * k4x[idx]; dy += a4 * k4y[idx]; dz += a4 * k4z[idx]; }
+    if (a5 != 0.0) { dx += a5 * k5x[idx]; dy += a5 * k5y[idx]; dz += a5 * k5z[idx]; }
+    out_x[idx] = m0x[idx] + dt * dx;
+    out_y[idx] = m0y[idx] + dt * dy;
+    out_z[idx] = m0z[idx] + dt * dz;
+}
+
+__global__ void dp45_coupled_scale_buf_kernel(double * __restrict__ buf, uint64_t len, double scale) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < len) buf[i] *= scale;
+}
+
+__global__ void dp45_coupled_linear_pred_m_kernel(
+    const double * __restrict__ m0_mech,
+    const double * __restrict__ h_dm0_mech,
+    double theta,
+    uint64_t n_cells,
+    double * __restrict__ out_mech)
+{
+    const uint64_t c = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= n_cells) return;
+    out_mech[3u * c + 0u] = m0_mech[3u * c + 0u] + theta * h_dm0_mech[3u * c + 0u];
+    out_mech[3u * c + 1u] = m0_mech[3u * c + 1u] + theta * h_dm0_mech[3u * c + 1u];
+    out_mech[3u * c + 2u] = m0_mech[3u * c + 2u] + theta * h_dm0_mech[3u * c + 2u];
+}
+
+__device__ inline void dp45_atomic_max_double(double *addr, double val) {
+    unsigned long long *ull = reinterpret_cast<unsigned long long *>(addr);
+    unsigned long long old = *ull, assumed;
+    do {
+        assumed = old;
+        if (__longlong_as_double(assumed) >= val) break;
+        old = atomicCAS(ull, assumed, __double_as_longlong(val));
+    } while (assumed != old);
+}
+
+__global__ void dp45_coupled_error_and_rot_kernel(
+    const double * __restrict__ k1x, const double * __restrict__ k1y, const double * __restrict__ k1z,
+    const double * __restrict__ k3x, const double * __restrict__ k3y, const double * __restrict__ k3z,
+    const double * __restrict__ k4x, const double * __restrict__ k4y, const double * __restrict__ k4z,
+    const double * __restrict__ k5x, const double * __restrict__ k5y, const double * __restrict__ k5z,
+    const double * __restrict__ k6x, const double * __restrict__ k6y, const double * __restrict__ k6z,
+    const double * __restrict__ k7x, const double * __restrict__ k7y, const double * __restrict__ k7z,
+    const double * __restrict__ m0x, const double * __restrict__ m0y, const double * __restrict__ m0z,
+    const double * __restrict__ m1x, const double * __restrict__ m1y, const double * __restrict__ m1z,
+    const uint8_t * __restrict__ active_mask,
+    const uint8_t * __restrict__ frozen_mask,
+    int has_active_mask,
+    int has_frozen_mask,
+    int n, double dt, double atol_m, double rtol_m,
+    double * __restrict__ out_max_eta_m,
+    double * __restrict__ out_max_rot)
+{
+    __shared__ double seta[256];
+    __shared__ double srot[256];
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    double eta_loc = 0.0;
+    double rot_loc = 0.0;
+    if (idx < n &&
+        (!has_active_mask || active_mask[idx] != 0) &&
+        (!has_frozen_mask || frozen_mask[idx] == 0)) {
+        constexpr double E1 = 71.0 / 57600.0;
+        constexpr double E3 = -71.0 / 16695.0;
+        constexpr double E4 = 71.0 / 1920.0;
+        constexpr double E5 = -17253.0 / 339200.0;
+        constexpr double E6 = 22.0 / 525.0;
+        constexpr double E7 = -1.0 / 40.0;
+
+        const double ex = fabs(dt * (E1*k1x[idx] + E3*k3x[idx] + E4*k4x[idx] + E5*k5x[idx] + E6*k6x[idx] + E7*k7x[idx]));
+        const double ey = fabs(dt * (E1*k1y[idx] + E3*k3y[idx] + E4*k4y[idx] + E5*k5y[idx] + E6*k6y[idx] + E7*k7y[idx]));
+        const double ez = fabs(dt * (E1*k1z[idx] + E3*k3z[idx] + E4*k4z[idx] + E5*k5z[idx] + E6*k6z[idx] + E7*k7z[idx]));
+
+        const double sx = fmax(atol_m + rtol_m * fmax(fabs(m0x[idx]), fabs(m1x[idx])), 1.0e-30);
+        const double sy = fmax(atol_m + rtol_m * fmax(fabs(m0y[idx]), fabs(m1y[idx])), 1.0e-30);
+        const double sz = fmax(atol_m + rtol_m * fmax(fabs(m0z[idx]), fabs(m1z[idx])), 1.0e-30);
+        eta_loc = fmax(ex / sx, fmax(ey / sy, ez / sz));
+
+        const double dot = fmin(fmax(m0x[idx]*m1x[idx] + m0y[idx]*m1y[idx] + m0z[idx]*m1z[idx], -1.0), 1.0);
+        rot_loc = acos(dot);
+    }
+    seta[threadIdx.x] = eta_loc;
+    srot[threadIdx.x] = rot_loc;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            seta[threadIdx.x] = fmax(seta[threadIdx.x], seta[threadIdx.x + s]);
+            srot[threadIdx.x] = fmax(srot[threadIdx.x], srot[threadIdx.x + s]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        dp45_atomic_max_double(out_max_eta_m, seta[0]);
+        dp45_atomic_max_double(out_max_rot, srot[0]);
+    }
+}
+
+__global__ void dp45_coupled_record_attempt_kernel(
+    fullmag_fdm_adaptive_attempt_v1 *attempt_trace,
+    uint32_t attempt_idx,
+    fullmag_fdm_adaptive_attempt_decision_v1 decision,
+    fullmag_fdm_adaptive_attempt_reason_v1 reason,
+    double dt_attempt,
+    double normalized_error,
+    double ratio,
+    double dt_next)
+{
+    if (attempt_trace == nullptr || attempt_idx >= FULLMAG_FDM_ADAPTIVE_ATTEMPT_CAPACITY_V1) return;
+    auto &rec = attempt_trace[attempt_idx];
+    rec.abi_version = FULLMAG_FDM_ADAPTIVE_ATTEMPT_ABI_V1;
+    rec.struct_size = sizeof(fullmag_fdm_adaptive_attempt_v1);
+    rec.attempt_index = attempt_idx;
+    rec.decision = decision;
+    rec.reason = reason;
+    rec.reserved0 = 0u;
+    rec.dt_attempt_seconds = dt_attempt;
+    rec.normalized_error = normalized_error;
+    rec.ratio = ratio;
+    rec.dt_next_seconds = dt_next;
+}
+
+static void launch_coupled_dp45_step_fp64(
+    Context &ctx,
+    double dt,
+    fullmag_fdm_step_stats *stats,
+    int n,
+    int grid,
+    double gamma_bar,
+    double alpha,
+    double step_start_time)
+{
+    auto *ws = ctx.elasto_ws;
+    cudaStream_t stream = context_orchestration_stream(ctx);
+    const bool is_quasistatic = (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC);
+    const uint32_t m_blocks = static_cast<uint32_t>((ws->n_cells + 255u) / 256u);
+    const uint32_t m3_blocks = static_cast<uint32_t>((3u * ws->n_cells + 255u) / 256u);
+
+    /* Snapshot initial magnetic & mechanical state before attempt loop */
+    copy_field_d2d(ctx.tmp, ctx.m, ctx.cell_count, stream);
+    if (!elastodynamics::elasto_snapshot_state_to_pre_step(ctx, stream)) return;
+
+    constexpr double C[6] = {0.0, 1.0 / 5.0, 3.0 / 10.0, 4.0 / 5.0, 8.0 / 9.0, 1.0};
+
+    auto advance_stage_mechanics = [&](double c_prev, double c_cur, double h_try) -> bool {
+        if (is_quasistatic) {
+            return elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + c_cur * h_try, false, stream);
+        }
+        const double dt_stage = (c_cur - c_prev) * h_try;
+        if (dt_stage <= 0.0) return true;
+        dp45_coupled_linear_pred_m_kernel<<<m_blocks, 256u, 0, stream>>>(
+            ws->d_hermite_m0, ws->d_hermite_h_dm0, c_prev, ws->n_cells, ws->d_cell_m_stage_a);
+        dp45_coupled_linear_pred_m_kernel<<<m_blocks, 256u, 0, stream>>>(
+            ws->d_hermite_m0, ws->d_hermite_h_dm0, c_cur, ws->n_cells, ws->d_cell_m_stage_b);
+        return elastodynamics::elasto_advance_stage_subcycled(
+            ctx, step_start_time + c_prev * h_try, dt_stage,
+            ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, stream);
+    };
+
+    auto refresh_h_mel_for_current_m = [&](double t_eval) -> bool {
+        if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, stream)) {
+            return false;
+        }
+        return elastodynamics::elasto_compute_h_mel_and_energies(ctx, t_eval, true, stream);
+    };
+
+    const int max_retries = ctx.adaptive_enabled
+        ? static_cast<int>(FULLMAG_FDM_ADAPTIVE_ATTEMPT_CAPACITY_V1)
+        : 1;
+    for (int attempt = 0; attempt < max_retries; ++attempt) {
+        ctx.trial_dt = dt;
+        if (attempt == 0) {
+            const FsalReuseDecision fsal_decision = rhs_allows_coupled_fsal_reuse(ctx);
+            context_note_fsal_decision(ctx, fsal_decision);
+            if (fsal_decision.allowed) {
+                copy_field_d2d(ctx.k1, ctx.k_fsal, ctx.cell_count, stream);
+            } else {
+                if (is_quasistatic) {
+                    if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time, false, stream)) return;
+                } else {
+                    if (!refresh_h_mel_for_current_m(step_start_time)) return;
+                }
+                if (!compute_rhs_into(ctx, ctx.k1, n, grid, gamma_bar, alpha, step_start_time, 1, true, stream)) return;
+            }
+            if (abort_step_from_tmp(ctx)) return;
+        }
+
+        /* Push m0 and h*k1 into non-aliased Hermite endpoint buffers */
+        if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.tmp, ws->d_hermite_m0, stream) ||
+            !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k1, ws->d_hermite_h_dm0, stream)) {
+            return;
+        }
+        dp45_coupled_scale_buf_kernel<<<m3_blocks, 256u, 0, stream>>>(ws->d_hermite_h_dm0, 3u * ws->n_cells, dt);
+
+        /* Stage 2 at c2 = 1/5 (unnormalized intermediate matching Task 7 lin_comb_m!) */
+        dp45_coupled_stage_unnorm_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const double*>(ctx.tmp.x), static_cast<const double*>(ctx.tmp.y), static_cast<const double*>(ctx.tmp.z),
+            static_cast<const double*>(ctx.k1.x), static_cast<const double*>(ctx.k1.y), static_cast<const double*>(ctx.k1.z),
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
+            n, dt, A21, 0.0, 0.0, 0.0, 0.0);
+        if (!advance_stage_mechanics(C[0], C[1], dt)) return;
+        if (!is_quasistatic && !refresh_h_mel_for_current_m(step_start_time + C[1] * dt)) return;
+        if (!compute_rhs_into(ctx, ctx.k2, n, grid, gamma_bar, alpha, step_start_time + C[1] * dt, 2, true, stream)) return;
+        if (abort_step_from_tmp(ctx)) return;
+
+        /* Stage 3 at c3 = 3/10 */
+        dp45_coupled_stage_unnorm_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const double*>(ctx.tmp.x), static_cast<const double*>(ctx.tmp.y), static_cast<const double*>(ctx.tmp.z),
+            static_cast<const double*>(ctx.k1.x), static_cast<const double*>(ctx.k1.y), static_cast<const double*>(ctx.k1.z),
+            static_cast<const double*>(ctx.k2.x), static_cast<const double*>(ctx.k2.y), static_cast<const double*>(ctx.k2.z),
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
+            n, dt, A31, A32, 0.0, 0.0, 0.0);
+        if (!advance_stage_mechanics(C[1], C[2], dt)) return;
+        if (!is_quasistatic && !refresh_h_mel_for_current_m(step_start_time + C[2] * dt)) return;
+        if (!compute_rhs_into(ctx, ctx.k3, n, grid, gamma_bar, alpha, step_start_time + C[2] * dt, 3, true, stream)) return;
+        if (abort_step_from_tmp(ctx)) return;
+
+        /* Stage 4 at c4 = 4/5 */
+        dp45_coupled_stage_unnorm_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const double*>(ctx.tmp.x), static_cast<const double*>(ctx.tmp.y), static_cast<const double*>(ctx.tmp.z),
+            static_cast<const double*>(ctx.k1.x), static_cast<const double*>(ctx.k1.y), static_cast<const double*>(ctx.k1.z),
+            static_cast<const double*>(ctx.k2.x), static_cast<const double*>(ctx.k2.y), static_cast<const double*>(ctx.k2.z),
+            static_cast<const double*>(ctx.k3.x), static_cast<const double*>(ctx.k3.y), static_cast<const double*>(ctx.k3.z),
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
+            n, dt, A41, A42, A43, 0.0, 0.0);
+        if (!advance_stage_mechanics(C[2], C[3], dt)) return;
+        if (!is_quasistatic && !refresh_h_mel_for_current_m(step_start_time + C[3] * dt)) return;
+        if (!compute_rhs_into(ctx, ctx.k4, n, grid, gamma_bar, alpha, step_start_time + C[3] * dt, 4, true, stream)) return;
+        if (abort_step_from_tmp(ctx)) return;
+
+        /* Stage 5 at c5 = 8/9 */
+        dp45_coupled_stage_unnorm_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const double*>(ctx.tmp.x), static_cast<const double*>(ctx.tmp.y), static_cast<const double*>(ctx.tmp.z),
+            static_cast<const double*>(ctx.k1.x), static_cast<const double*>(ctx.k1.y), static_cast<const double*>(ctx.k1.z),
+            static_cast<const double*>(ctx.k2.x), static_cast<const double*>(ctx.k2.y), static_cast<const double*>(ctx.k2.z),
+            static_cast<const double*>(ctx.k3.x), static_cast<const double*>(ctx.k3.y), static_cast<const double*>(ctx.k3.z),
+            static_cast<const double*>(ctx.k4.x), static_cast<const double*>(ctx.k4.y), static_cast<const double*>(ctx.k4.z),
+            nullptr, nullptr, nullptr,
+            static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
+            n, dt, A51, A52, A53, A54, 0.0);
+        if (!advance_stage_mechanics(C[3], C[4], dt)) return;
+        if (!is_quasistatic && !refresh_h_mel_for_current_m(step_start_time + C[4] * dt)) return;
+        if (!compute_rhs_into(ctx, ctx.k5, n, grid, gamma_bar, alpha, step_start_time + C[4] * dt, 5, true, stream)) return;
+        if (abort_step_from_tmp(ctx)) return;
+
+        /* Stage 6 at c6 = 1 (save unnormalized m6 & h*k6 for Cubic Hermite corrector!) */
+        dp45_coupled_stage_unnorm_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const double*>(ctx.tmp.x), static_cast<const double*>(ctx.tmp.y), static_cast<const double*>(ctx.tmp.z),
+            static_cast<const double*>(ctx.k1.x), static_cast<const double*>(ctx.k1.y), static_cast<const double*>(ctx.k1.z),
+            static_cast<const double*>(ctx.k2.x), static_cast<const double*>(ctx.k2.y), static_cast<const double*>(ctx.k2.z),
+            static_cast<const double*>(ctx.k3.x), static_cast<const double*>(ctx.k3.y), static_cast<const double*>(ctx.k3.z),
+            static_cast<const double*>(ctx.k4.x), static_cast<const double*>(ctx.k4.y), static_cast<const double*>(ctx.k4.z),
+            static_cast<const double*>(ctx.k5.x), static_cast<const double*>(ctx.k5.y), static_cast<const double*>(ctx.k5.z),
+            static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
+            n, dt, A61, A62, A63, A64, A65);
+        if (!advance_stage_mechanics(C[4], C[5], dt)) return;
+        if (!is_quasistatic && !refresh_h_mel_for_current_m(step_start_time + dt)) return;
+        if (!compute_rhs_into(ctx, ctx.k6, n, grid, gamma_bar, alpha, step_start_time + dt, 6, true, stream)) return;
+        if (abort_step_from_tmp(ctx)) return;
+
+        if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_hermite_m1, stream) ||
+            !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k6, ws->d_hermite_h_dm1, stream)) {
+            return;
+        }
+        dp45_coupled_scale_buf_kernel<<<m3_blocks, 256u, 0, stream>>>(ws->d_hermite_h_dm1, 3u * ws->n_cells, dt);
+
+        /* 5th-order candidate m_next (normalized!) */
+        dp45_rk_stage_5_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const double*>(ctx.tmp.x), static_cast<const double*>(ctx.tmp.y), static_cast<const double*>(ctx.tmp.z),
+            static_cast<const double*>(ctx.k1.x), static_cast<const double*>(ctx.k1.y), static_cast<const double*>(ctx.k1.z),
+            static_cast<const double*>(ctx.k3.x), static_cast<const double*>(ctx.k3.y), static_cast<const double*>(ctx.k3.z),
+            static_cast<const double*>(ctx.k4.x), static_cast<const double*>(ctx.k4.y), static_cast<const double*>(ctx.k4.z),
+            static_cast<const double*>(ctx.k5.x), static_cast<const double*>(ctx.k5.y), static_cast<const double*>(ctx.k5.z),
+            static_cast<const double*>(ctx.k6.x), static_cast<const double*>(ctx.k6.y), static_cast<const double*>(ctx.k6.z),
+            static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
+            n, dt, B1, B3, B4, B5, B6, nullptr);
+        if (abort_step_from_tmp(ctx)) return;
+
+        /* Mandatory Cubic Hermite Corrector BEFORE Stage 7 FSAL (03:679-685)! */
+        double eta_u = 0.0;
+        const double atol_u = (ws->adaptive_u_atol_m > 0.0) ? ws->adaptive_u_atol_m : 1.0e-18;
+        const double rtol_u = (ws->adaptive_u_rtol > 0.0)
+            ? ws->adaptive_u_rtol
+            : std::max(ctx.adaptive_rtol, std::max(ctx.adaptive_atol, 1.0e-12));
+        if (is_quasistatic) {
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, stream)) return;
+        } else {
+            if (!elastodynamics::elasto_advance_hermite_corrector_on_stages(
+                    ctx, step_start_time, dt, C, 6u,
+                    ws->d_hermite_m0, ws->d_hermite_h_dm0,
+                    ws->d_hermite_m1, ws->d_hermite_h_dm1,
+                    atol_u, rtol_u, eta_u, stream)) {
+                return;
+            }
+            if (!refresh_h_mel_for_current_m(step_start_time + dt)) return;
+        }
+
+        /* Stage 7 (FSAL): k7 = f(t + dt, m_next, mech_corr) */
+        if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha, step_start_time + dt, 7, true, stream)) return;
+        if (abort_step_from_tmp(ctx)) return;
+
+        double dt_next = dt;
+        bool accepted = true;
+        if (ctx.adaptive_enabled) {
+            cudaMemsetAsync(&ws->d_energy_reduce[6], 0, 2u * sizeof(double), stream);
+            const double atol_m = std::max(ctx.adaptive_atol, 1.0e-15);
+            const double rtol_m = std::max(ctx.adaptive_rtol, 0.0);
+            dp45_coupled_error_and_rot_kernel<<<grid, 256, 0, stream>>>(
+                static_cast<const double*>(ctx.k1.x), static_cast<const double*>(ctx.k1.y), static_cast<const double*>(ctx.k1.z),
+                static_cast<const double*>(ctx.k3.x), static_cast<const double*>(ctx.k3.y), static_cast<const double*>(ctx.k3.z),
+                static_cast<const double*>(ctx.k4.x), static_cast<const double*>(ctx.k4.y), static_cast<const double*>(ctx.k4.z),
+                static_cast<const double*>(ctx.k5.x), static_cast<const double*>(ctx.k5.y), static_cast<const double*>(ctx.k5.z),
+                static_cast<const double*>(ctx.k6.x), static_cast<const double*>(ctx.k6.y), static_cast<const double*>(ctx.k6.z),
+                static_cast<const double*>(ctx.k_fsal.x), static_cast<const double*>(ctx.k_fsal.y), static_cast<const double*>(ctx.k_fsal.z),
+                static_cast<const double*>(ctx.tmp.x), static_cast<const double*>(ctx.tmp.y), static_cast<const double*>(ctx.tmp.z),
+                static_cast<const double*>(ctx.m.x), static_cast<const double*>(ctx.m.y), static_cast<const double*>(ctx.m.z),
+                ctx.active_mask, ctx.frozen_mask,
+                ctx.has_active_mask ? 1 : 0, ctx.has_frozen_mask ? 1 : 0,
+                n, dt, atol_m, rtol_m, &ws->d_energy_reduce[6], &ws->d_energy_reduce[7]);
+
+            double host_err[2] = {0.0, 0.0};
+            const cudaError_t merr = fullmag_fdm_receipt_cuda_memcpy_async(
+                ctx, host_err, &ws->d_energy_reduce[6], 2u * sizeof(double), cudaMemcpyDeviceToHost, stream);
+            if (merr != cudaSuccess) { set_cuda_error(ctx, "coupled_dp45.err_d2h", merr); return; }
+            if (stream != nullptr) cudaStreamSynchronize(stream); else cudaDeviceSynchronize();
+            fullmag_fdm_record_control_scalar_d2h(ctx, 2u * sizeof(double));
+            fullmag_fdm_record_control_scalar_host_sync(ctx);
+
+            const double eta_m = host_err[0];
+            const double max_rot = host_err[1];
+            const double eta_total = std::max(eta_m, eta_u);
+            const bool spin_rot_exceeded =
+                (ctx.has_adaptive_max_spin_rotation && ctx.adaptive_max_spin_rotation > 0.0 &&
+                 max_rot > ctx.adaptive_max_spin_rotation);
+            accepted = std::isfinite(eta_total) && eta_total <= 1.0 && !spin_rot_exceeded;
+
+            const double safety = std::min(std::max(ctx.adaptive_safety, 0.1), 0.99);
+            const double growth = (ctx.adaptive_growth_limit > 0.0) ? ctx.adaptive_growth_limit : 5.0;
+            const double shrink = std::min(std::max(ctx.adaptive_shrink_limit, 0.05), 0.95);
+            const double dt_min = (ctx.adaptive_dt_min > 0.0) ? ctx.adaptive_dt_min : 1.0e-18;
+            const double dt_max = (ctx.adaptive_dt_max > 0.0) ? ctx.adaptive_dt_max : 1.0;
+            const double finite_err = std::isfinite(eta_total) ? std::max(eta_total, 0.0) : 1.0e300;
+
+            if (accepted) {
+                const double fac = (eta_total <= 1.0e-16)
+                                   ? growth
+                                   : std::min(std::max(safety * std::pow(eta_total, -0.2), shrink), growth);
+                dt_next = std::min(std::max(dt * fac, dt_min), dt_max);
+                const double ratio = dt_next / std::max(dt, 1.0e-300);
+                dp45_coupled_record_attempt_kernel<<<1, 1, 0, stream>>>(
+                    ctx.adaptive_attempt_trace_device,
+                    static_cast<uint32_t>(attempt),
+                    FULLMAG_FDM_ADAPTIVE_ATTEMPT_ACCEPTED,
+                    FULLMAG_FDM_ADAPTIVE_ATTEMPT_WITHIN_TOLERANCE,
+                    dt, finite_err, ratio, dt_next);
+                ctx.adaptive_attempt_trace_count = static_cast<uint32_t>(attempt + 1);
+                ctx.adaptive_rejected_attempts = static_cast<uint32_t>(attempt);
+                ctx.adaptive_previous_error = eta_total;
+                ctx.adaptive_has_previous_error = true;
+            } else {
+                const double fac = std::min(std::max(safety * std::pow(std::max(eta_total, 1.0), -0.2), shrink), 0.9);
+                const double dt_shrunk = dt * fac;
+                if (dt_shrunk < dt_min && dt <= dt_min * 1.0001) {
+                    dp45_coupled_record_attempt_kernel<<<1, 1, 0, stream>>>(
+                        ctx.adaptive_attempt_trace_device,
+                        static_cast<uint32_t>(attempt),
+                        FULLMAG_FDM_ADAPTIVE_ATTEMPT_FAILED,
+                        FULLMAG_FDM_ADAPTIVE_ATTEMPT_DT_MIN_EXHAUSTED,
+                        dt, finite_err, std::max(fac, 1.0e-12), std::max(dt_shrunk, dt_min));
+                    ctx.adaptive_attempt_trace_count = static_cast<uint32_t>(attempt + 1);
+                    context_invalidate_fsal_cache(ctx, FULLMAG_FDM_FSAL_INVALIDATION_STEP_ERROR);
+                    copy_field_d2d(ctx.m, ctx.tmp, ctx.cell_count, stream);
+                    elastodynamics::elasto_restore_state_from_pre_step(ctx, stream);
+                    ctx.last_error = "dt_min_exhausted";
+                    return;
+                }
+                const double dt_retry = std::max(dt_shrunk, dt_min);
+                const double ratio = dt_retry / std::max(dt, 1.0e-300);
+                dp45_coupled_record_attempt_kernel<<<1, 1, 0, stream>>>(
+                    ctx.adaptive_attempt_trace_device,
+                    static_cast<uint32_t>(attempt),
+                    FULLMAG_FDM_ADAPTIVE_ATTEMPT_RETRY,
+                    FULLMAG_FDM_ADAPTIVE_ATTEMPT_ERROR_ABOVE_TOLERANCE,
+                    dt, finite_err, ratio, dt_retry);
+                ctx.adaptive_attempt_trace_count = static_cast<uint32_t>(attempt + 1);
+                dt = dt_retry;
+                /* Exact transactional rollback of m AND mechanics; k1 stays valid for retry! */
+                copy_field_d2d(ctx.m, ctx.tmp, ctx.cell_count, stream);
+                if (!elastodynamics::elasto_restore_state_from_pre_step(ctx, stream)) return;
+                continue;
+            }
+        }
+
+        if (accepted) {
+            launch_project_frozen_fp64(ctx, stream);
+            context_stage_fsal_accepted_step(ctx, dt);
+            context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);
+            if (!fullmag_fdm_should_fill_step_stats(ctx)) {
+                fullmag_fdm_fill_step_stats_metadata(ctx, stats, dt, dt_next);
+                return;
+            }
+            const double e_ex = ctx.enable_exchange ? launch_exchange_energy_fp64(ctx) : 0.0;
+            const double e_demag = launch_demag_energy_fp64(ctx);
+            const double e_ext = launch_external_energy_fp64(ctx);
+            const double e_aniso = reduce_uniaxial_anisotropy_energy_fp64(ctx);
+            const double e_cubic = reduce_cubic_anisotropy_energy_fp64(ctx);
+            const double e_dmi = reduce_dmi_energy_fp64(ctx);
+            double e_el = 0.0, e_kin_el = 0.0, e_mel = 0.0, res = 0.0, max_u = 0.0, max_eps = 0.0;
+            elastodynamics::elasto_get_scalars(ctx, e_el, e_kin_el, e_mel, res, max_u, max_eps);
+            const double max_h_eff = reduce_max_norm_fp64(ctx, ctx.work.x, ctx.work.y, ctx.work.z, ctx.cell_count);
+            const double max_h_demag = ctx.enable_demag
+                ? reduce_max_norm_fp64(ctx, ctx.h_demag.x, ctx.h_demag.y, ctx.h_demag.z, ctx.cell_count)
+                : 0.0;
+            const double max_torque = reduce_max_cross_norm_fp64(
+                ctx, ctx.m.x, ctx.m.y, ctx.m.z, ctx.work.x, ctx.work.y, ctx.work.z, ctx.cell_count);
+            const double max_dm_dt = reduce_max_norm_fp64(
+                ctx, ctx.k_fsal.x, ctx.k_fsal.y, ctx.k_fsal.z, ctx.cell_count);
+
+            stats->step = ctx.pending_step_count;
+            stats->time_seconds = ctx.pending_time;
+            stats->dt_seconds = dt;
+            stats->exchange_energy_joules = e_ex;
+            stats->demag_energy_joules = e_demag;
+            stats->external_energy_joules = e_ext;
+            stats->anisotropy_energy_joules = e_aniso;
+            stats->cubic_energy_joules = e_cubic;
+            stats->dmi_energy_joules = e_dmi;
+            stats->total_energy_joules = e_ex + e_demag + e_ext + e_aniso + e_cubic + e_dmi + e_mel + e_el + e_kin_el;
+            stats->max_effective_field_amplitude = max_h_eff;
+            stats->max_demag_field_amplitude = max_h_demag;
+            stats->max_rhs_amplitude = max_dm_dt;
+            stats->max_torque_Apm = max_torque;
+            stats->suggested_next_dt = dt_next;
+            return;
+        }
+    }
+    context_invalidate_fsal_cache(ctx, FULLMAG_FDM_FSAL_INVALIDATION_STEP_ERROR);
+    copy_field_d2d(ctx.m, ctx.tmp, ctx.cell_count, stream);
+    elastodynamics::elasto_restore_state_from_pre_step(ctx, stream);
+    ctx.last_error = "coupled_dp45_max_retries_exceeded";
+}
+
 /* ── Full DP45+FSAL step ── */
 
 void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats) {
@@ -776,6 +1239,12 @@ void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     double alpha = ctx.alpha;
     double gamma_bar = ctx.gamma / (1.0 + alpha * alpha);
     const double step_start_time = ctx.current_time;
+
+    if (ctx.elasto_ws != nullptr) {
+        launch_coupled_dp45_step_fp64(
+            ctx, dt, stats, n, grid, gamma_bar, alpha, step_start_time);
+        return;
+    }
 
     if (context_should_use_adaptive_device_graph(ctx)) {
         launch_dp45_adaptive_graph_step_fp64(

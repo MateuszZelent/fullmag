@@ -48,7 +48,7 @@ fn finalize_receipt_result<T>(
     }
 }
 
-const KNOWN_OPERATOR_MASK: u64 = (1_u64 << 19) - 1;
+const KNOWN_OPERATOR_MASK: u64 = (1_u64 << 23) - 1;
 
 #[cfg(test)]
 pub(super) fn known_operator_mask() -> u64 {
@@ -1204,6 +1204,7 @@ pub(super) fn query_execution_receipt(
     requested_mode: fullmag_ir::ExecutionMode,
     device_name: &str,
 ) -> Result<FdmGpuExecutionReceipt, RunError> {
+    let cuda_wait_mode = backend.cuda_wait_mode_provenance()?;
     let mut native = execution_receipt_v2_request();
     let status = unsafe {
         ffi::fullmag_fdm_backend_execution_receipt_v2(backend.handle as *mut _, &mut native)
@@ -1353,6 +1354,26 @@ pub(super) fn query_execution_receipt(
             "gpu_transport",
             "cuda_m1_transport",
         ),
+        (
+            ffi::FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_VERLET,
+            "elastodynamics_verlet",
+            "cuda_elastodynamics_verlet",
+        ),
+        (
+            ffi::FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_IMEX_Z,
+            "elastodynamics_imex_z",
+            "cuda_elastodynamics_imex_z",
+        ),
+        (
+            ffi::FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE,
+            "mech_direct_solve",
+            "cuda_mech_cudss_direct",
+        ),
+        (
+            ffi::FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE,
+            "mech_iterative_solve",
+            "cuda_mech_iterative_solve",
+        ),
     ] {
         push_operator(
             &mut operator_residency,
@@ -1443,6 +1464,7 @@ pub(super) fn query_execution_receipt(
         local_pipeline: Some(local_pipeline),
         gpu_workspace: Some(gpu_workspace),
         precision_policy: Some(precision_policy),
+        cuda_wait_mode: Some(cuda_wait_mode),
         validation_state: "unvalidated".to_string(),
         accounting_valid,
     };
@@ -1470,6 +1492,7 @@ mod tests {
             std::process::id()
         ));
         let context = crate::artifacts::FieldArtifactContext {
+            snapshot_owner: None,
             problem_name: "fdm-gpu-receipt-finalizer".into(),
             ir_version: "v0".into(),
             source_hash: None,

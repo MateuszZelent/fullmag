@@ -3,6 +3,7 @@ import {
   getScalarColorPaletteStops,
   isDivergingScalarPalette,
   normalizeScalarColorPalette,
+  normalizeScalarColorPaletteId,
   scalarColorPaletteGradientCss,
   scalarColorRgb,
   scalarColorSrgb,
@@ -94,6 +95,18 @@ describe("scalarColorSrgb display sampling", () => {
     ]);
     expect(getScalarColorPaletteStops("twilight")[0]).toEqual(
       getScalarColorPaletteStops("twilight")[4],
+    );
+    expect(normalizeScalarColorPaletteId("Twilight")).toBe("twilight");
+    const twilightStart = scalarColorSrgb(0, "twilight");
+    const twilightEnd = scalarColorSrgb(1, "twilight");
+    for (let i = 0; i < 3; i += 1) {
+      expect(twilightStart[i]).toBeCloseTo(twilightEnd[i]!, 12);
+    }
+    expect(twilightStart.map((c) => Math.round(c * 255))).toEqual([
+      47, 20, 54,
+    ]);
+    expect(scalarColorPaletteGradientCss("twilight", "to right")).toBe(
+      "linear-gradient(to right in srgb, rgb(47, 20, 54), rgb(98, 118, 186), rgb(226, 217, 226), rgb(178, 86, 82), rgb(47, 20, 54))",
     );
   });
 });

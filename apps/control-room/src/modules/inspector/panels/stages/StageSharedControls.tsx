@@ -1,6 +1,6 @@
 "use client";
 
-import { Plus, Trash2 } from "lucide-react";
+import { BarChart3, ExternalLink, Plus, Trash2 } from "lucide-react";
 import {
   useCallback,
   useContext,
@@ -9,6 +9,11 @@ import {
   type ReactNode,
 } from "react";
 
+import {
+  OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+  openAnalyzeForSource,
+  type OpenAnalyzeForSourceInput,
+} from "@/kernel/analysis";
 import type {
   JsonValue,
   SceneResource,
@@ -64,6 +69,19 @@ import { StudyProgressBar } from "../StudyProgressBar";
 import { useKernelStudyRuntimeTelemetry } from "../study/useConnectedStudyAuthoring";
 import { stageResultInitialState } from "./StageInitialStateSelector.model";
 import { StageTextureAssignmentsEditor } from "./StageTextureAssignmentsEditor";
+import {
+  buildSavedStageResultAnalyzeInput,
+  buildStageLiveTelemetryAnalyzeAction,
+  openStageResultInAnalyze,
+  stageAnalyzeModuleLabel,
+} from "./stageAnalyzeLinkModel";
+
+export {
+  buildSavedStageResultAnalyzeInput,
+  buildStageLiveTelemetryAnalyzeAction,
+  openStageResultInAnalyze,
+  stageAnalyzeModuleLabel,
+};
 
 export function hasKernelResourceRuntime(
   kernel: KernelApi | null | undefined,
@@ -955,11 +973,22 @@ function formatAdmissionReason(
 
 export function StageLiveTelemetryPanel({
   emptyDescription,
+  onOpenAnalyze,
+  onOpenLiveCharts,
+  runId,
+  sessionId,
+  stageConfig,
   stageModel,
 }: {
   emptyDescription: string;
+  onOpenAnalyze?: (input: OpenAnalyzeForSourceInput) => void;
+  onOpenLiveCharts?: () => void;
+  runId?: string | null;
+  sessionId?: string | null;
+  stageConfig?: Readonly<Record<string, unknown>> | null;
   stageModel: StudyStageModel | null | undefined;
 }) {
+  const kernel = useContext(KernelContext);
   if (
     !stageModel ||
     ((stageModel.status === "draft" || stageModel.status === "not started") &&
@@ -974,6 +1003,47 @@ export function StageLiveTelemetryPanel({
   }
 
   const parallel = stageModel.parallelExecution;
+  const analyzeAction = buildStageLiveTelemetryAnalyzeAction(stageModel, {
+    runId,
+    sessionId,
+    stageConfig,
+  });
+
+  const handleOpenAnalyze = () => {
+    if (onOpenAnalyze) {
+      onOpenAnalyze(analyzeAction.input);
+      return;
+    }
+    if (kernel?.commands?.get?.(OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID)) {
+      void kernel.commands.execute(
+        OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+        createCommandContext("inspector", kernel, { input: analyzeAction.input }),
+      );
+      return;
+    }
+    void openAnalyzeForSource(analyzeAction.input, {
+      analysisContext: kernel?.analysisContext,
+      layout: kernel?.layout,
+    });
+  };
+
+  const handleOpenLiveCharts = () => {
+    if (onOpenLiveCharts) {
+      onOpenLiveCharts();
+      return;
+    }
+    if (kernel?.commands?.get?.("live-charts.open")) {
+      void kernel.commands.execute(
+        "live-charts.open",
+        createCommandContext("inspector", kernel, {
+          sourceDetail: "stage-telemetry-live-charts",
+        }),
+      );
+      return;
+    }
+    kernel?.layout?.setActiveViewportMainModule("live-charts");
+    kernel?.layout?.setFocusedSlot("viewport-main");
+  };
 
   return (
     <div className="grid gap-2 text-xs">
@@ -1086,10 +1156,39 @@ export function StageLiveTelemetryPanel({
           </div>
         </div>
       ) : null}
+      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+        <Button
+          size="sm"
+          type="button"
+          variant="primary"
+          onClick={handleOpenAnalyze}
+        >
+          <ExternalLink size={12} aria-hidden="true" />
+          <span>{`Open in Analyze → ${analyzeAction.moduleLabel}`}</span>
+        </Button>
+        {analyzeAction.isTimeDomain ? (
+          <Button
+            size="sm"
+            type="button"
+            variant="secondary"
+            onClick={handleOpenLiveCharts}
+          >
+            <BarChart3 size={12} aria-hidden="true" />
+            <span>Open Live Charts</span>
+          </Button>
+        ) : null}
+      </div>
       {stageModel.artifactRefs.length > 0 ? (
-        <div className="text-fm-muted font-mono break-all">
-          Artifacts: {stageModel.artifactRefs.join(", ")}
-        </div>
+        <details className="rounded border border-fm-border-subtle px-2 py-1 text-fm-muted">
+          <summary className="cursor-pointer select-none">
+            {`${stageModel.artifactRefs.length} published ${stageModel.artifactRefs.length === 1 ? "output" : "outputs"}`}
+          </summary>
+          <ul className="m-0 mt-1 grid list-none gap-0.5 p-0 font-mono text-[11px] break-all">
+            {stageModel.artifactRefs.map((ref) => (
+              <li key={ref}>{ref}</li>
+            ))}
+          </ul>
+        </details>
       ) : null}
     </div>
   );

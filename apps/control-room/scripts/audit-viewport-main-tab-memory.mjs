@@ -8,11 +8,13 @@ const CENTER_TAB_IDS = Object.freeze([
   "field-map",
   "analysis-plots",
   "live-charts",
+  "script-editor",
 ]);
 const CENTER_TAB_TITLES = Object.freeze({
   "analysis-plots": "Analysis",
   "field-map": "2D View",
   "live-charts": "Live Charts",
+  "script-editor": "Script",
   "viewport-3d": "3D Viewport",
 });
 const THREE_D_RENDER_MEASURE_PREFIX =

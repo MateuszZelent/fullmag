@@ -581,6 +581,10 @@ mod tests {
             solver_policy: None,
             magnetostatic_bc: Default::default(),
             mtj_interfaces: None,
+            include_mechanics: false,
+            mechanical_plan: None,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         }
     }
 

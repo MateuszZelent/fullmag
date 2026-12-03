@@ -117,4 +117,35 @@ describe("ChartSection", () => {
     expect(html).toContain("Main Body");
     expect(html).toContain("Footer Content");
   });
+
+  it("omits null and unknown sourceIdentity metadata fields instead of printing 'unknown'", () => {
+    const html = renderToStaticMarkup(
+      <ChartSection
+        title="Spectrum"
+        status={{
+          primary: "Ready",
+          sourceIdentity: {
+            artifactPath: null,
+            backend: "cuda",
+            contentDigest: null,
+            device: "unknown",
+            precision: "f64",
+            provenance: null,
+            qualification: "unknown",
+            runId: "run-7",
+            schemaVersion: null,
+            stageId: null,
+          },
+        }}
+      >
+        <div>Chart Content</div>
+      </ChartSection>,
+    );
+
+    expect(html).toContain("Run: run-7");
+    expect(html).toContain("Backend: cuda");
+    expect(html).toContain("Precision: f64");
+    expect(html).not.toContain("unknown");
+    expect(html).not.toContain("Artifact:");
+  });
 });

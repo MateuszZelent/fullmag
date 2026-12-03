@@ -1,8 +1,9 @@
 import {
+  ArrowLeftRight,
   BookOpen,
   Box,
-  Braces,
   Check,
+  Columns2,
   Command,
   Cpu,
   Database,
@@ -19,6 +20,7 @@ import {
   Play,
   Redo2,
   RotateCcw,
+  Rows2,
   Save,
   Search,
   Settings,
@@ -59,7 +61,6 @@ const HIDDEN_PLACEHOLDER_COMMAND_IDS = new Set([
   "execution.fem-cpu",
   "workspace.diagnostics",
   "workspace.api-console",
-  "workspace.script-view",
 ]);
 
 function hidePlaceholderMenuNodes(nodes: AppMenuNode[]): AppMenuNode[] {
@@ -114,6 +115,18 @@ const MAIN_MENU_DEFINITIONS: AppMenuNode[] = [
       { id: "workspace.view-3d", label: "3D Workspace", icon: <Box size={14} />, shortcut: "1" },
       { id: "workspace.view-2d", label: "2D Slice Workspace", icon: <LayoutDashboard size={14} />, shortcut: "2" },
       {
+        id: "view.split",
+        label: "Split View",
+        icon: <Columns2 size={14} />,
+        children: [
+          { id: "workspace.split-beside", label: "Split Right", icon: <Columns2 size={14} />, checkable: true },
+          { id: "workspace.split-below", label: "Split Down", icon: <Rows2 size={14} />, checkable: true },
+          { id: "workspace.split-swap", label: "Swap Split Panes", icon: <ArrowLeftRight size={14} />, checkable: true },
+          { id: "workspace.split-flip", label: "Flip Split Orientation", icon: <RotateCcw size={14} /> },
+          { id: "workspace.split-close", label: "Close Split View", icon: <X size={14} /> },
+        ],
+      },
+      {
         id: "workspace.fullscreen-toggle",
         label: "Full Screen Mode",
         icon: <Maximize2 size={14} />,
@@ -165,7 +178,7 @@ const MAIN_MENU_DEFINITIONS: AppMenuNode[] = [
       { id: "diagnostics.toggle-solver-profiler", label: "Solver Profiler", icon: <Timer size={14} />, checkable: true },
       { id: "workspace.diagnostics", label: "Diagnostics", icon: <Gauge size={14} /> },
       { id: "workspace.api-console", label: "API Console", icon: <TerminalSquare size={14} /> },
-      { id: "workspace.script-view", label: "Script View", icon: <Braces size={14} /> },
+      { id: "workspace.script-view", label: "Script View", icon: <FileCode2 size={14} /> },
       { id: "tools.registry-inspector", label: "Visualization Registry", icon: <ListChecks size={14} /> },
     ],
   },

@@ -2472,37 +2472,18 @@ describe("buildModelTree", () => {
       ),
     );
 
+    // Hybrid A+B removes the hidden Model -> Object -> Active Analysis Overlay detour.
     expect(
       flattened.find(
         (node) =>
           node.id === "model:object:film:visualization:mode-visualization",
       ),
-    ).toMatchObject({
-      badge: "Driven",
-      fieldId: "analysis:frequency-response:field-0001",
-      kind: "object.mode_visualization",
-      label: "Active Analysis Overlay",
-      objectId: "film",
-      parentId: "model:object:film:visualization",
-      status: "ready",
-      analysisRunId: "run-response-2",
-      analysisStageId: "response-stage",
-      artifactRevision: 9,
-      equilibriumId: "equilibrium-2",
-      frequencyIndex: 1,
-      kContextKind: "gamma",
-      resourceRef: "data/fields/analysis:frequency-response:field-0001",
-      studyProduct: "driven_response",
-    });
+    ).toBeUndefined();
     expect(
       flattened.filter((node) => node.label === "Active Analysis Overlay"),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
     expect(
-      flattened.some((node) =>
-        node.id.startsWith(
-          "model:object:film:visualization:mode-visualization:",
-        ),
-      ),
+      flattened.some((node) => node.kind === "object.mode_visualization"),
     ).toBe(false);
   });
   it("does not derive resource fields from an untyped manifest payload", () => {

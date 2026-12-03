@@ -6,11 +6,12 @@ use fullmag_fdm_demag::{
 use fullmag_ir::{
     AxisBoundary, BackendPlanIR, BackendTarget, CommonPlanMeta, ConstraintActivationIR,
     DiscretizationHintsIR, EnergyTermIR, ExchangeBoundaryCondition, ExchangeCouplingModeIR,
-    ExecutionPlanIR, ExecutionPrecision, FdmDemagPeriodicityIR, FdmFftPlanIR, FdmGridCertificateIR, FdmLayerPlanIR,
-    FdmMaterialIR, FdmMultilayerPlanIR, FdmMultilayerSummaryIR, FdmPlanIR, FdmPrecisionPolicyIR,
+    ExecutionPlanIR, ExecutionPrecision, FdmDemagPeriodicityIR, FdmEigenPlanIR, FdmFftPlanIR,
+    FdmFrequencyResponsePlanIR, FdmGridCertificateIR, FdmLayerPlanIR, FdmMaterialIR,
+    FdmMultilayerPlanIR, FdmMultilayerSummaryIR, FdmPlanIR, FdmPrecisionPolicyIR,
     FrozenReferencePolicyIR, GeometryEntryIR, GridDimensions, InitialMagnetizationIR,
     IntegratorChoice, OutputPlanIR, ProblemIR, ProvenancePlanIR, RegionFrameIR, RegionShapeIR,
-    RelaxationAlgorithmIR, SeedPolicy, SelectionMembershipPolicyIR, ThermalSeedConfig,
+    RelaxationAlgorithmIR, SeedPolicy, SelectionMembershipPolicyIR, StudyIR, ThermalSeedConfig,
     TimeDependenceIR, IR_VERSION,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,7 +52,8 @@ use crate::util::{
 };
 
 use crate::validate::{
-    planned_study_controls, validate_executable_outputs, validate_executable_outputs_with_mtj,
+    planned_study_controls, validate_eigen_outputs, validate_executable_outputs,
+    validate_executable_outputs_with_mtj, validate_frequency_response_outputs,
     validate_grid_asset_cell_size,
 };
 use crate::{BoundaryMembership, GeometryPredicate};
@@ -2511,10 +2513,388 @@ fn resolve_multilayer_material_dmi_scalar(
     first_authored
 }
 
+struct MembraneSpinGrid<'a> {
+    dims: [u32; 3],
+    origin: [f64; 3],
+    pitch: [f64; 3],
+    active: Option<&'a [bool]>,
+    ms: f64,
+    ms_field: Option<&'a [f64]>,
+    single_grid: bool,
+}
+
+// Transpose the native-to-mechanical overlap along one coordinate. The strict
+// overlap threshold and the nearest periodic images are those used by the
+// reference overlap quadrature. Widening the candidate bounds by one also
+// includes floating-point slivers at otherwise coincident interfaces.
+fn membrane_axis_cells(native_n: usize, native_origin: f64, native_h: f64, mech_n: usize,
+    mech_origin: f64, mech_h: f64, periodic: bool) -> Vec<Vec<usize>> {
+    let span = mech_n as f64 * mech_h;
+    let shifts: &[f64] = if periodic { &[-span, 0.0, span] } else { &[0.0] };
+    (0..native_n).map(|k| {
+        let lo = native_origin + k as f64 * native_h;
+        let hi = lo + native_h;
+        let mut overlaps = Vec::new();
+        for &shift in shifts {
+            let start = (((lo + shift - mech_origin) / mech_h).floor() as isize - 1).max(0) as usize;
+            let end = (((hi + shift - mech_origin) / mech_h).ceil() as isize + 1).max(0) as usize;
+            for i in start..end.min(mech_n) {
+                let mlo = mech_origin + i as f64 * mech_h;
+                let mhi = mlo + mech_h;
+                let overlap: f64 = shifts.iter().map(|&s| (mhi.min(hi+s) - mlo.max(lo+s)).max(0.0)).sum();
+                if overlap > 1e-30 * mech_h { overlaps.push(i); }
+            }
+        }
+        overlaps.sort_unstable();
+        overlaps.dedup();
+        overlaps
+    }).collect()
+}
+
+// A frozen native layer can share a mechanical cell with an evolving layer.
+fn validate_membrane_plan<'a>(
+    mechanics: &mut Option<fullmag_ir::FdmElastodynamicsPlanIR>,
+    grids: impl IntoIterator<Item = MembraneSpinGrid<'a>>,
+    frozen: Option<&[bool]>,
+    periodic: [bool;3],
+) -> Result<(), PlanError> {
+    use fullmag_ir::{FdmMechanicalLayoutIR, FdmMechanicalModeIR, MechanicalDampingIR};
+    let Some(p) = mechanics.as_mut() else { return Ok(()); };
+    if p.layout != FdmMechanicalLayoutIR::PlaneStress2D ||
+        matches!(p.mode, FdmMechanicalModeIR::Quasistatic | FdmMechanicalModeIR::PrescribedStrain) {
+        return Ok(());
+    }
+    let check_spins = p.materials_voigt_lab.iter().any(|row| {
+        row.is_ferromagnet && row.magnetostriction_law.is_some() && match row.damping {
+            MechanicalDampingIR::KelvinVoigt { .. } | MechanicalDampingIR::Combined { .. } => true,
+            MechanicalDampingIR::Rayleigh { beta_r_s, .. } => beta_r_s > 0.0,
+            _ => false,
+        }
+    });
+    if check_spins {
+        let mut mobile = vec![false; p.materials_voigt_lab.len() + 1];
+        let md = p.mech_grid.cells.map(|n| n as usize);
+        let mut offset = 0usize;
+        for grid in grids {
+            let dims = grid.dims.map(|n| n as usize);
+            let count: usize = dims.iter().product();
+            let overlaps: Option<[Vec<Vec<usize>>; 3]> = (!grid.single_grid).then(|| {
+                std::array::from_fn(|a| membrane_axis_cells(dims[a], grid.origin[a], grid.pitch[a],
+                    md[a], p.mech_origin_m[a], p.mech_cell_m[a], periodic[a]))
+            });
+            let shift = p.mag_subgrid_offset.map(|i| i as usize);
+            for cell in 0..count {
+                if grid.active.is_some_and(|mask| !mask[cell]) || frozen.is_some_and(|mask| mask[offset + cell])
+                    || grid.ms_field.map_or(grid.ms, |ms| ms[cell]) <= 0.0 { continue; }
+                let x = cell % dims[0];
+                let y = (cell / dims[0]) % dims[1];
+                let z = cell / (dims[0] * dims[1]);
+                let mut mark = |x, y, z| {
+                    let c: usize = (z * md[1] + y) * md[0] + x;
+                    if let Some(flag) = mobile.get_mut(p.material_id_mask[c] as usize) { *flag = true; }
+                };
+                if let Some(axis) = &overlaps {
+                    for &mz in &axis[2][z] {
+                        for &my in &axis[1][y] {
+                            for &mx in &axis[0][x] { mark(mx, my, mz); }
+                        }
+                    }
+                } else if x+shift[0] < md[0] && y+shift[1] < md[1] && z+shift[2] < md[2] {
+                    mark(x+shift[0], y+shift[1], z+shift[2]);
+                }
+            }
+            offset += count;
+        }
+        p.stationary_magnetic_materials = p.materials_voigt_lab.iter()
+            .filter(|m| m.is_ferromagnet && !mobile[m.material_id as usize])
+            .map(|m| m.material_id).collect();
+    }
+    p.validate_plane_stress_viscosity().map_err(|why| PlanError { reasons: vec![why] })
+}
+
+fn plan_fdm_elastic_only(
+    problem: &ProblemIR,
+    resolved_backend: BackendTarget,
+) -> Result<ExecutionPlanIR, PlanError> {
+    let mut errors = Vec::new();
+    let cell_size = match &problem.backend_policy.discretization_hints {
+        Some(DiscretizationHintsIR { fdm: Some(fdm), .. }) => match fdm_default_cell(fdm) {
+            Ok(cell) => cell,
+            Err(reason) => {
+                errors.push(reason);
+                [1e-9, 1e-9, 1e-9]
+            }
+        },
+        _ => {
+            errors.push(
+                "FDM discretization hints (cell size) are required for elastic_only execution"
+                    .to_string(),
+            );
+            [1e-9, 1e-9, 1e-9]
+        }
+    };
+    if cell_size.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+        errors.push("FDM cell_size components must be finite and positive".to_string());
+    }
+    if problem.backend_policy.execution_precision != ExecutionPrecision::Double
+        && !runtime_requests_cuda(problem)
+    {
+        errors.push(
+            "execution_precision='single' requires a CUDA device; the CPU reference runner supports only 'double'"
+                .to_string(),
+        );
+    }
+    validate_executable_outputs(
+        &problem.study.sampling().outputs,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        crate::validate::MechanicalOutputMode::Bidirectional,
+        false,
+        false,
+        false,
+        false,
+        &mut errors,
+    );
+    let controls = planned_study_controls(problem, resolved_backend, &mut errors);
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+
+    let mechanics_lowering = crate::mechanics::lower_fdm_mechanics(
+        problem,
+        [0.0, 0.0, 0.0],
+        [0, 0, 0],
+        cell_size,
+        controls.fixed_timestep,
+        false,
+    )?;
+    let Some(elasto) = mechanics_lowering.elastodynamics else {
+        return Err(PlanError {
+            reasons: vec![
+                "fdm_elastic_only_missing_elastodynamics: failed to lower FdmElastodynamicsPlanIR"
+                    .to_string(),
+            ],
+        });
+    };
+    elasto.validate_plane_stress_viscosity().map_err(|why| PlanError { reasons: vec![why] })?;
+
+    let grid_cells = elasto.mech_grid.cells;
+    let native_origin = elasto.mech_origin_m;
+    let grid_cost = checked_fdm_grid_cost(grid_cells, FDM_GRID_ESTIMATED_BYTES_PER_CELL)?;
+    let active_mask = elasto
+        .has_air_voids
+        .then(|| elasto.material_id_mask.iter().map(|&id| id > 0).collect::<Vec<bool>>());
+    let active_count = elasto.material_id_mask.iter().filter(|&&id| id > 0).count() as u64;
+    let region_mask: Vec<u32> = elasto.material_id_mask.iter().map(|&id| id as u32).collect();
+    let grid_object_ids: Vec<String> = elasto
+        .materials_voigt_lab
+        .iter()
+        .map(|m| m.object_id.clone())
+        .collect();
+    let grid_legend: Vec<fullmag_ir::FdmRegionLegendEntryIR> = elasto
+        .materials_voigt_lab
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| fullmag_ir::FdmRegionLegendEntryIR {
+            numeric_id: (idx + 1) as u32,
+            object_id: m.object_id.clone(),
+            region_id: m.geometry_name.clone(),
+            priority: idx as i32,
+        })
+        .collect();
+    let grid_certificate = FdmGridCertificateIR::new_with_masks(
+        native_origin,
+        grid_cells,
+        cell_size,
+        active_count,
+        grid_cost.estimated_bytes,
+        active_mask.as_deref(),
+        &region_mask,
+    )
+    .map_err(|message| PlanError {
+        reasons: vec![format!("invalid resolved FDM grid certificate: {message}")],
+    })?
+    .with_object_ids(grid_object_ids)
+    .with_region_legend(grid_legend);
+
+    let time_stage = crate::util::time_stage_context(problem);
+    let realized_size = [
+        grid_cells[0] as f64 * cell_size[0],
+        grid_cells[1] as f64 * cell_size[1],
+        grid_cells[2] as f64 * cell_size[2],
+    ];
+    let projection_policy = problem
+        .backend_policy
+        .discretization_hints
+        .as_ref()
+        .and_then(|hints| hints.fdm.as_ref())
+        .and_then(|hints| hints.projection_policy)
+        .unwrap_or_default();
+    let fdm_plan = FdmPlanIR {
+        origin_m: native_origin,
+        grid: GridDimensions { cells: grid_cells },
+        cell_size,
+        grid_certificate: Some(grid_certificate),
+        region_mask,
+        active_mask,
+        frozen_spins: None,
+        spin_transport_plans: Vec::new(),
+        fdm_gpu_charge_transports: Vec::new(),
+        initial_magnetization: Vec::new(),
+        material: FdmMaterialIR {
+            name: "elastic_only".to_string(),
+            saturation_magnetisation: 0.0,
+            exchange_stiffness: 0.0,
+            damping: 0.0,
+            ms_field: None,
+            a_field: None,
+            alpha_field: None,
+            uniaxial_anisotropy_ku1: None,
+            uniaxial_anisotropy_ku2: None,
+            anisotropy_axis: None,
+            cubic_anisotropy_kc1: None,
+            cubic_anisotropy_kc2: None,
+            cubic_anisotropy_kc3: None,
+            cubic_anisotropy_axis1: None,
+            cubic_anisotropy_axis2: None,
+        },
+        enable_exchange: false,
+        enable_demag: false,
+        fft: None,
+        external_field: None,
+        static_external_field_xyz: None,
+        antenna_zeeman_masks: Vec::new(),
+        field_drives: Vec::new(),
+        regional_field_drive_bases: Vec::new(),
+        mask_field_term_bases: Vec::new(),
+        solved_antenna_drive_bases: Vec::new(),
+        time_stage,
+        inter_region_exchange: Vec::new(),
+        region_owner: Vec::new(),
+        gyromagnetic_ratio: 0.0,
+        precision: problem.backend_policy.execution_precision,
+        precision_policy: resolve_precision_policy(problem)?,
+        exchange_bc: ExchangeBoundaryCondition::Neumann,
+        periodicity: problem.pbc.clone(),
+        resolved_periodic_images: None,
+        integrator: controls.integrator,
+        projection_policy: Some(projection_policy),
+        fixed_timestep: controls.fixed_timestep,
+        adaptive_timestep: controls.adaptive_timestep,
+        field_refresh: controls.field_refresh,
+        relaxation: controls.relaxation,
+        boundary_correction: None,
+        boundary_phi_floor: None,
+        boundary_delta_min: None,
+        boundary_geometry: None,
+        current_density: None,
+        stt_degree: None,
+        stt_beta: None,
+        zhang_li_formula_version: None,
+        zhang_li_operator_version: None,
+        zhang_li_target: None,
+        zhang_li_lande_g: None,
+        stt_spin_polarization: None,
+        stt_lambda: None,
+        stt_epsilon_prime: None,
+        stt_thickness: None,
+        stt_fixed_layer_position: None,
+        slonczewski_formula_version: None,
+        slonczewski_stack_normal: None,
+        slonczewski_target: None,
+        slonczewski_active_mask: None,
+        slonczewski_time_expression: None,
+        has_oersted_cylinder: false,
+        oersted_current: None,
+        oersted_radius: None,
+        oersted_center: None,
+        oersted_axis: None,
+        oersted_field_xyz: None,
+        oersted_time_dep_kind: 0,
+        oersted_time_dep_freq: 0.0,
+        oersted_time_dep_phase: 0.0,
+        oersted_time_dep_offset: 0.0,
+        oersted_time_dep_t_on: 0.0,
+        oersted_time_dep_t_off: 0.0,
+        oersted_realization: None,
+        temperature: None,
+        thermal_seed_config: None,
+        interfacial_dmi: None,
+        rotated_interfacial_dmi: None,
+        bulk_dmi: None,
+        dind_field: None,
+        dbulk_field: None,
+        mel_b1: None,
+        mel_b2: None,
+        mel_uniform_strain: None,
+        elastodynamics: Some(elasto),
+        sot_current_density: None,
+        sot_xi_dl: None,
+        sot_xi_fl: None,
+        sot_sigma: None,
+        sot_thickness: None,
+        sot_formula_version: None,
+        sot_target: None,
+        sot_active_mask: None,
+        sot_envelope: None,
+        sot_drive: None,
+    };
+
+    let study_note = if fdm_plan.relaxation.is_some() {
+        "study: elastic_only quasistatic relaxation".to_string()
+    } else {
+        "study: elastic_only elastodynamics time_evolution".to_string()
+    };
+
+    Ok(ExecutionPlanIR {
+        common: CommonPlanMeta {
+            ir_version: IR_VERSION.to_string(),
+            requested_backend: problem.backend_policy.requested_backend,
+            resolved_backend,
+            execution_mode: problem.validation_profile.execution_mode,
+            material_field_plans: Vec::new(),
+        },
+        backend_plan: BackendPlanIR::Fdm(fdm_plan),
+        output_plan: OutputPlanIR {
+            outputs: crate::sampling::runtime_outputs(problem),
+        },
+        provenance: ProvenancePlanIR {
+            notes: vec![
+                "Pure-phonon elastic_only FDM planner (0 magnets)".to_string(),
+                format!(
+                    "realized mechanical grid: {}x{}x{} cells ([{:.6e}, {:.6e}, {:.6e}] m)",
+                    grid_cells[0],
+                    grid_cells[1],
+                    grid_cells[2],
+                    realized_size[0],
+                    realized_size[1],
+                    realized_size[2]
+                ),
+                study_note,
+            ],
+            integrator_resolution: None,
+            fem_eigen_execution_resolution: None,
+            physics_graph: None,
+            gpu_selection: None,
+        },
+    })
+}
+
 pub(crate) fn plan_fdm(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
 ) -> Result<ExecutionPlanIR, PlanError> {
+    if problem.is_elastic_only() {
+        return plan_fdm_elastic_only(problem, resolved_backend);
+    }
     let mut errors = Vec::new();
     let active_transport_graph =
         crate::spin_transport::resolve_active_transport_graph(problem)?;
@@ -2535,6 +2915,7 @@ pub(crate) fn plan_fdm(
     let mut has_bulk_dmi = material_bulk_dmi.is_some();
     let mut has_rotated_interfacial_dmi = false;
     let mut has_nonzero_rotated_interfacial_dmi = false;
+    let mut has_magnetoelastic = false;
     let mut external_field = None;
     let mut has_thermal_noise = false;
     let mut thermal_temperature = problem.temperature;
@@ -2628,11 +3009,8 @@ pub(crate) fn plan_fdm(
                     seed: *seed,
                 });
             }
-            other => {
-                errors.push(format!(
-                    "energy term '{:?}' is semantic-only in the current FDM executable path",
-                    other
-                ));
+            EnergyTermIR::Magnetoelastic { .. } => {
+                has_magnetoelastic = true;
             }
         }
     }
@@ -2676,11 +3054,13 @@ pub(crate) fn plan_fdm(
             correction = boundary_correction.unwrap_or("?"),
         ));
     }
+    let has_any_mechanics = has_magnetoelastic || crate::mechanics::problem_has_v2_mechanics(problem);
     if !(enable_exchange
         || enable_demag
         || external_field.is_some()
         || has_static_field_map
         || has_rotated_interfacial_dmi
+        || has_any_mechanics
         || has_referenced_material_anisotropy(problem))
     {
         errors.push(
@@ -2825,7 +3205,8 @@ pub(crate) fn plan_fdm(
         has_rotated_interfacial_dmi,
         has_rotated_interfacial_dmi,
         false,
-        false,
+        has_any_mechanics && !problem.study.disables_mechanics(),
+        crate::validate::MechanicalOutputMode::for_problem(problem, resolved_backend),
         problem
             .energy_terms
             .iter()
@@ -3617,6 +3998,59 @@ pub(crate) fn plan_fdm(
         });
     }
 
+    let mechanics_lowering = crate::mechanics::lower_fdm_mechanics(
+        problem,
+        native_origin,
+        grid_cells,
+        cell_size,
+        fixed_timestep,
+        false,
+    )?;
+    let magnet_delta_kc1 = magnet
+        .object_id
+        .as_deref()
+        .and_then(|oid| mechanics_lowering.delta_kc1_by_object.get(oid).copied())
+        .or_else(|| {
+            mechanics_lowering
+                .delta_kc1_by_object
+                .get(magnet.name.as_str())
+                .copied()
+        })
+        .or_else(|| {
+            mechanics_lowering
+                .delta_kc1_by_object
+                .get(geometry_name)
+                .copied()
+        })
+        .unwrap_or(0.0);
+    let resolved_cubic_kc1 = if magnet_delta_kc1 != 0.0 {
+        Some(material.cubic_anisotropy_kc1.unwrap_or(0.0) + magnet_delta_kc1)
+    } else {
+        material.cubic_anisotropy_kc1
+    };
+    let propagated_cubic_axes = magnet
+        .object_id
+        .as_deref()
+        .and_then(|oid| mechanics_lowering.cubic_axes_by_object.get(oid).copied())
+        .or_else(|| {
+            mechanics_lowering
+                .cubic_axes_by_object
+                .get(magnet.name.as_str())
+                .copied()
+        })
+        .or_else(|| {
+            mechanics_lowering
+                .cubic_axes_by_object
+                .get(geometry_name)
+                .copied()
+        });
+    let resolved_cubic_axis1 = material
+        .cubic_anisotropy_axis1
+        .or_else(|| propagated_cubic_axes.map(|axes| axes[0]));
+    let resolved_cubic_axis2 = material
+        .cubic_anisotropy_axis2
+        .or_else(|| propagated_cubic_axes.map(|axes| axes[1]));
+
     let mut fdm_plan = FdmPlanIR {
         origin_m: native_origin,
         grid: GridDimensions { cells: grid_cells },
@@ -3639,11 +4073,11 @@ pub(crate) fn plan_fdm(
             uniaxial_anisotropy_ku1: material.uniaxial_anisotropy,
             uniaxial_anisotropy_ku2: material.uniaxial_anisotropy_k2,
             anisotropy_axis: material.anisotropy_axis,
-            cubic_anisotropy_kc1: material.cubic_anisotropy_kc1,
+            cubic_anisotropy_kc1: resolved_cubic_kc1,
             cubic_anisotropy_kc2: material.cubic_anisotropy_kc2,
             cubic_anisotropy_kc3: material.cubic_anisotropy_kc3,
-            cubic_anisotropy_axis1: material.cubic_anisotropy_axis1,
-            cubic_anisotropy_axis2: material.cubic_anisotropy_axis2,
+            cubic_anisotropy_axis1: resolved_cubic_axis1,
+            cubic_anisotropy_axis2: resolved_cubic_axis2,
         },
         enable_exchange,
         enable_demag,
@@ -3726,9 +4160,10 @@ pub(crate) fn plan_fdm(
         bulk_dmi: None,
         dind_field: None,
         dbulk_field: None,
-        mel_b1: None,
-        mel_b2: None,
-        mel_uniform_strain: None,
+        mel_b1: mechanics_lowering.legacy_mel_b1,
+        mel_b2: mechanics_lowering.legacy_mel_b2,
+        mel_uniform_strain: mechanics_lowering.legacy_mel_uniform_strain,
+        elastodynamics: mechanics_lowering.elastodynamics,
         sot_current_density: sot.current_density,
         sot_xi_dl: sot.xi_dl,
         sot_xi_fl: sot.xi_fl,
@@ -3740,6 +4175,12 @@ pub(crate) fn plan_fdm(
         sot_envelope: sot.envelope,
         sot_drive: sot.drive,
     };
+    let grid = MembraneSpinGrid { single_grid: true, dims: fdm_plan.grid.cells, origin: fdm_plan.origin_m,
+        pitch: fdm_plan.cell_size, active: fdm_plan.active_mask.as_deref(),
+        ms: fdm_plan.material.saturation_magnetisation, ms_field: fdm_plan.material.ms_field.as_deref() };
+    validate_membrane_plan(&mut fdm_plan.elastodynamics, [grid],
+        fdm_plan.frozen_spins.as_ref().map(|f| f.frozen_mask.as_slice()),
+        std::array::from_fn(|a| fdm_plan.periodicity.as_ref().is_some_and(|p| p.is_periodic(a))))?;
 
     for (term_index, term) in problem.energy_terms.iter().enumerate() {
         if let Some(oersted) = resolve_fdm_oersted_term(
@@ -3959,6 +4400,7 @@ pub(crate) fn plan_fdm(
             }),
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
         },
     })
 }
@@ -4616,7 +5058,8 @@ pub(crate) fn plan_fdm_multilayer(
                 .to_string(),
         );
     }
-    if problem.temperature.unwrap_or(0.0) > 0.0 {
+    let has_elastic_thermal_bath = crate::mechanics::problem_has_elastic_thermal_bath(problem);
+    if problem.temperature.unwrap_or(0.0) > 0.0 && !has_elastic_thermal_bath {
         errors.push(
             "thermal_noise is not executable in the current public multilayer FDM path; staged CPU/GPU multilayer RHS coverage is not implemented yet"
                 .to_string(),
@@ -4663,6 +5106,7 @@ pub(crate) fn plan_fdm_multilayer(
     let mut rotated_interfacial_dmi = None;
     let mut rotated_dmi_object_ids: Option<&[String]> = None;
     let mut bulk_dmi = None;
+    let mut has_magnetoelastic = false;
     for term in &problem.energy_terms {
         match term {
             fullmag_ir::EnergyTermIR::Exchange => {
@@ -4731,6 +5175,10 @@ pub(crate) fn plan_fdm_multilayer(
                         .to_string(),
                 );
             }
+            fullmag_ir::EnergyTermIR::Magnetoelastic { .. } => {
+                has_magnetoelastic = true;
+            }
+            fullmag_ir::EnergyTermIR::ThermalNoise { .. } if has_elastic_thermal_bath => {}
             other => {
                 errors.push(format!(
                     "energy term '{:?}' is semantic-only in the current public multilayer FDM path",
@@ -4801,6 +5249,8 @@ pub(crate) fn plan_fdm_multilayer(
             );
         }
     }
+    let has_any_mechanics =
+        has_magnetoelastic || crate::mechanics::problem_has_v2_mechanics(problem);
     let mtj_oersted_active = mtj_transport_active
         && (crate::oersted::problem_has_mtj_oersted_field(problem)?
             || problem.external_circuits.iter().any(|circ| {
@@ -4812,6 +5262,7 @@ pub(crate) fn plan_fdm_multilayer(
         || enable_demag
         || external_field.is_some()
         || rotated_interfacial_dmi.is_some()
+        || has_any_mechanics
         || has_referenced_material_anisotropy(problem)
         || crate::mtj::has_mtj_m1_fdm_interfaces(problem)
         || mtj_transport_active)
@@ -4846,8 +5297,9 @@ pub(crate) fn plan_fdm_multilayer(
         rotated_interfacial_dmi.is_some(),
         rotated_interfacial_dmi.is_some(),
         false,
-        false,
-        false,
+        has_any_mechanics && !problem.study.disables_mechanics(),
+        crate::validate::MechanicalOutputMode::for_problem(problem, resolved_backend),
+        has_elastic_thermal_bath,
         false,
         !problem.field_drives.is_empty(),
         // Keep transport output declarations legal across stages whose
@@ -5771,7 +6223,52 @@ pub(crate) fn plan_fdm_multilayer(
     let frozen_spins =
         resolve_fdm_multilayer_frozen_spins(problem, &layers, &grid_certificate.grid_fingerprint)?;
 
-    let plan = FdmMultilayerPlanIR {
+    let mut layers = layers;
+    let mechanics_lowering = crate::mechanics::lower_fdm_mechanics(
+        problem,
+        common_origin,
+        common_cells,
+        convolution_cell_size,
+        fixed_timestep,
+        false,
+    )?;
+    for layer in &mut layers {
+        let delta_kc1 = mechanics_lowering
+            .delta_kc1_by_object
+            .get(layer.object_id.as_str())
+            .copied()
+            .or_else(|| {
+                mechanics_lowering
+                    .delta_kc1_by_object
+                    .get(layer.magnet_name.as_str())
+                    .copied()
+            })
+            .unwrap_or(0.0);
+        if delta_kc1 != 0.0 {
+            layer.material.cubic_anisotropy_kc1 =
+                Some(layer.material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+            if let Some(axes) = mechanics_lowering
+                .cubic_axes_by_object
+                .get(layer.object_id.as_str())
+                .copied()
+                .or_else(|| {
+                    mechanics_lowering
+                        .cubic_axes_by_object
+                        .get(layer.magnet_name.as_str())
+                        .copied()
+                })
+            {
+                if layer.material.cubic_anisotropy_axis1.is_none() {
+                    layer.material.cubic_anisotropy_axis1 = Some(axes[0]);
+                }
+                if layer.material.cubic_anisotropy_axis2.is_none() {
+                    layer.material.cubic_anisotropy_axis2 = Some(axes[1]);
+                }
+            }
+        }
+    }
+
+    let mut plan = FdmMultilayerPlanIR {
         mode: selected_mode.clone(),
         common_cells,
         requested_common_cell_size: demag_hints.and_then(|hints| hints.common_cell_size),
@@ -5796,6 +6293,7 @@ pub(crate) fn plan_fdm_multilayer(
         fixed_timestep,
         field_refresh,
         relaxation,
+        elastodynamics: mechanics_lowering.elastodynamics,
         interlayer_couplings: resolved_mtj.interlayer_couplings,
         exchange_bias_interfaces: resolved_mtj.exchange_bias_interfaces,
         interfacial_anisotropies: resolved_mtj.interfacial_anisotropies,
@@ -5830,6 +6328,12 @@ pub(crate) fn plan_fdm_multilayer(
             },
         },
     };
+    let grids = plan.layers.iter().map(|l| MembraneSpinGrid { single_grid: false, dims: l.native_grid,
+        origin: l.native_origin, pitch: l.native_cell_size, active: l.native_active_mask.as_deref(),
+        ms: l.material.saturation_magnetisation, ms_field: l.material.ms_field.as_deref() });
+    validate_membrane_plan(&mut plan.elastodynamics, grids,
+        plan.frozen_spins.as_ref().map(|f| f.frozen_mask.as_slice()),
+        std::array::from_fn(|a| plan.periodicity.as_ref().is_some_and(|p| p.is_periodic(a))))?;
 
     if runtime_requests_cuda(problem) {
         if let Some(message) = fdm_multilayer_cuda_aligned_embedding_error(&plan) {
@@ -5913,6 +6417,300 @@ pub(crate) fn plan_fdm_multilayer(
             }),
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
+        },
+    })
+}
+
+fn build_base_fdm_for_coupled_spectral(
+    problem: &ProblemIR,
+    dynamics: &fullmag_ir::DynamicsIR,
+    resolved_backend: BackendTarget,
+) -> Result<(FdmPlanIR, Vec<fullmag_ir::MaterialFieldPlan>, fullmag_ir::FdmElastodynamicsPlanIR), PlanError> {
+    if !crate::mechanics::problem_has_v2_mechanics(problem) {
+        return Err(PlanError {
+            reasons: vec![
+                "fdm_coupled_spectral_requires_elasticity_modules: coupled FDM eigenmodes / frequency_response requires elasticity_modules"
+                    .to_string(),
+            ],
+        });
+    }
+    let is_elastic_only = problem.is_elastic_only();
+    let mut proxy = problem.clone();
+    let mut proxy_dynamics = dynamics.clone();
+    let fullmag_ir::DynamicsIR::Llg {
+        ref mut fixed_timestep,
+        ref mut adaptive_timestep,
+        ref mut mechanics,
+        ..
+    } = proxy_dynamics;
+    if fixed_timestep.is_none() {
+        *fixed_timestep = Some(1e-13);
+    }
+    *adaptive_timestep = None;
+    *mechanics = None;
+    proxy.study = StudyIR::TimeEvolution {
+        dynamics: proxy_dynamics,
+        sampling: fullmag_ir::SamplingIR {
+            table_autosave: None,
+            stage_autosave: None,
+            outputs: vec![fullmag_ir::OutputIR::Field {
+                name: if is_elastic_only {
+                    "u".to_string()
+                } else {
+                    "m".to_string()
+                },
+                every_seconds: 1e-12,
+            }],
+        },
+        mechanics: is_elastic_only.then_some(fullmag_ir::MechanicsIR::QuasistaticElasticity {
+            max_picard_iterations: 50,
+            picard_tolerance: 1e-10,
+        }),
+    };
+    if !is_elastic_only {
+        proxy.elasticity_modules.clear();
+        proxy.magnetoelastic_modules.clear();
+        proxy.acoustic_drives.clear();
+    }
+    proxy.physics_graph = None;
+
+    let base_exec = plan_fdm(&proxy, resolved_backend)?;
+    let BackendPlanIR::Fdm(mut base_fdm) = base_exec.backend_plan else {
+        return Err(PlanError {
+            reasons: vec![
+                "fdm_coupled_spectral_base_plan_error: coupled FDM spectral studies currently require single-grid FDM base lowering"
+                    .to_string(),
+            ],
+        });
+    };
+    let (mag_origin_m, mag_cells) = if is_elastic_only {
+        ([0.0, 0.0, 0.0], [0, 0, 0])
+    } else {
+        (base_fdm.origin_m, base_fdm.grid.cells)
+    };
+    let mechanics_lowering = crate::mechanics::lower_fdm_mechanics(
+        problem,
+        mag_origin_m,
+        mag_cells,
+        base_fdm.cell_size,
+        base_fdm.fixed_timestep,
+        true,
+    )?;
+    if let Some(magnet) = problem.magnets.first() {
+        let delta_kc1 = magnet
+            .object_id
+            .as_deref()
+            .and_then(|oid| mechanics_lowering.delta_kc1_by_object.get(oid).copied())
+            .or_else(|| {
+                mechanics_lowering
+                    .delta_kc1_by_object
+                    .get(magnet.name.as_str())
+                    .copied()
+            })
+            .unwrap_or(0.0);
+        if delta_kc1 != 0.0 {
+            base_fdm.material.cubic_anisotropy_kc1 =
+                Some(base_fdm.material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+            if let Some(axes) = magnet
+                .object_id
+                .as_deref()
+                .and_then(|oid| mechanics_lowering.cubic_axes_by_object.get(oid).copied())
+                .or_else(|| {
+                    mechanics_lowering
+                        .cubic_axes_by_object
+                        .get(magnet.name.as_str())
+                        .copied()
+                })
+            {
+                if base_fdm.material.cubic_anisotropy_axis1.is_none() {
+                    base_fdm.material.cubic_anisotropy_axis1 = Some(axes[0]);
+                }
+                if base_fdm.material.cubic_anisotropy_axis2.is_none() {
+                    base_fdm.material.cubic_anisotropy_axis2 = Some(axes[1]);
+                }
+            }
+        }
+    }
+    let Some(elastodynamics) = mechanics_lowering.elastodynamics else {
+        return Err(PlanError {
+            reasons: vec![
+                "fdm_coupled_spectral_missing_elastodynamics: failed to lower FdmElastodynamicsPlanIR"
+                    .to_string(),
+            ],
+        });
+    };
+    if is_elastic_only {
+        base_fdm.elastodynamics = Some(elastodynamics.clone());
+    }
+    Ok((base_fdm, base_exec.common.material_field_plans, elastodynamics))
+}
+
+pub(crate) fn plan_fdm_eigen(
+    problem: &ProblemIR,
+    resolved_backend: BackendTarget,
+) -> Result<ExecutionPlanIR, PlanError> {
+    let StudyIR::Eigenmodes {
+        dynamics,
+        operator,
+        count,
+        target,
+        equilibrium,
+        k_sampling,
+        normalization,
+        damping_policy,
+        spin_wave_bc,
+        equilibrium_mechanics,
+        mechanical_damping_policy,
+        sampling,
+        ..
+    } = &problem.study
+    else {
+        unreachable!("plan_fdm_eigen is only called for StudyIR::Eigenmodes");
+    };
+
+    crate::mechanics::validate_deferred_v2_1_flags_and_gpu(problem)?;
+    let eq_required = !problem.is_elastic_only() || !problem.mechanical_loads.is_empty();
+    let certified_eq = crate::mechanics::validate_certified_equilibrium_mechanical_state(
+        equilibrium_mechanics.as_ref(),
+        problem.equilibrium_mechanical_state.as_ref(),
+        eq_required,
+    )?;
+
+    let mut errors = Vec::new();
+    validate_eigen_outputs(&sampling.outputs, k_sampling.as_ref(), false, &mut errors);
+    let nonzero_kz = match k_sampling {
+        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => k_vector[2] != 0.0,
+        Some(fullmag_ir::KSamplingIR::Path { points, .. }) => {
+            points.iter().any(|point| point.k_vector[2] != 0.0)
+        }
+        None => false,
+    };
+    if nonzero_kz && !problem.pbc.as_ref().is_some_and(|pbc| pbc.is_periodic(2)) {
+        errors.push("fdm_eigen_kz_requires_periodic_z: nonzero kz requires a periodic z stack".to_string());
+    }
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+
+    let (fdm_base, material_field_plans, elastodynamics) =
+        build_base_fdm_for_coupled_spectral(problem, dynamics, resolved_backend)?;
+
+    Ok(ExecutionPlanIR {
+        common: CommonPlanMeta {
+            ir_version: IR_VERSION.to_string(),
+            requested_backend: problem.backend_policy.requested_backend,
+            resolved_backend,
+            execution_mode: problem.validation_profile.execution_mode,
+            material_field_plans,
+        },
+        backend_plan: BackendPlanIR::FdmEigen(FdmEigenPlanIR {
+            fdm_base,
+            elastodynamics: Some(elastodynamics),
+            operator: operator.clone(),
+            count: *count,
+            target: target.clone(),
+            equilibrium: equilibrium.clone(),
+            equilibrium_mechanics: certified_eq,
+            k_sampling: k_sampling.clone(),
+            normalization: *normalization,
+            damping_policy: *damping_policy,
+            mechanical_damping_policy: *mechanical_damping_policy,
+            spin_wave_bc: spin_wave_bc.clone(),
+        }),
+        output_plan: OutputPlanIR {
+            outputs: crate::sampling::runtime_outputs(problem),
+        },
+        provenance: ProvenancePlanIR {
+            notes: vec![
+                "FDM coupled magnon-phonon eigenmodes plan (coupled spectral execution active)"
+                    .to_string(),
+            ],
+            integrator_resolution: None,
+            fem_eigen_execution_resolution: None,
+            physics_graph: None,
+            gpu_selection: None,
+        },
+    })
+}
+
+pub(crate) fn plan_fdm_frequency_response(
+    problem: &ProblemIR,
+    resolved_backend: BackendTarget,
+) -> Result<ExecutionPlanIR, PlanError> {
+    let StudyIR::FrequencyResponse {
+        dynamics,
+        operator,
+        equilibrium,
+        k_sampling,
+        normalization,
+        damping_policy,
+        spin_wave_bc,
+        excitation,
+        frequencies_hz,
+        solver_policy,
+        equilibrium_mechanics,
+        mechanical_damping_policy,
+        sampling,
+        ..
+    } = &problem.study
+    else {
+        unreachable!("plan_fdm_frequency_response is only called for StudyIR::FrequencyResponse");
+    };
+
+    crate::mechanics::validate_deferred_v2_1_flags_and_gpu(problem)?;
+    let certified_eq = crate::mechanics::validate_certified_equilibrium_mechanical_state(
+        equilibrium_mechanics.as_ref(),
+        problem.equilibrium_mechanical_state.as_ref(),
+        false,
+    )?;
+
+    let mut errors = Vec::new();
+    validate_frequency_response_outputs(&sampling.outputs, &mut errors);
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+
+    let (fdm_base, material_field_plans, elastodynamics) =
+        build_base_fdm_for_coupled_spectral(problem, dynamics, resolved_backend)?;
+    let acoustic_drives = elastodynamics.acoustic_drives.clone();
+
+    Ok(ExecutionPlanIR {
+        common: CommonPlanMeta {
+            ir_version: IR_VERSION.to_string(),
+            requested_backend: problem.backend_policy.requested_backend,
+            resolved_backend,
+            execution_mode: problem.validation_profile.execution_mode,
+            material_field_plans,
+        },
+        backend_plan: BackendPlanIR::FdmFrequencyResponse(FdmFrequencyResponsePlanIR {
+            fdm_base,
+            elastodynamics: Some(elastodynamics),
+            operator: operator.clone(),
+            equilibrium: equilibrium.clone(),
+            equilibrium_mechanics: certified_eq,
+            k_sampling: k_sampling.clone(),
+            normalization: *normalization,
+            damping_policy: *damping_policy,
+            mechanical_damping_policy: *mechanical_damping_policy,
+            spin_wave_bc: spin_wave_bc.clone(),
+            excitation: excitation.clone(),
+            acoustic_drives,
+            frequencies_hz: frequencies_hz.clone(),
+            solver_policy: solver_policy.clone(),
+        }),
+        output_plan: OutputPlanIR {
+            outputs: crate::sampling::runtime_outputs(problem),
+        },
+        provenance: ProvenancePlanIR {
+            notes: vec![
+                "FDM coupled magnon-phonon frequency-response plan (coupled spectral execution active)"
+                    .to_string(),
+            ],
+            integrator_resolution: None,
+            fem_eigen_execution_resolution: None,
+            physics_graph: None,
+            gpu_selection: None,
         },
     })
 }

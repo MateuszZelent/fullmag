@@ -3,7 +3,7 @@ from dataclasses import FrozenInstanceError, replace
 import unittest
 import fullmag as fm
 from test_antenna_surface_policy import surface_stage
-from fullmag.runtime.script_builder import _render_antenna_field_solve_definition_expr
+from fullmag.runtime.script_builder.domains.antennas_fields import _render_antenna_field_solve_definition_expr
 
 
 def source_payload():

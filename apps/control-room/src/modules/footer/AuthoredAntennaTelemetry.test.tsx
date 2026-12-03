@@ -52,4 +52,17 @@ describe("authored antenna telemetry", () => {
   it("supports the flat executable study without inferring physics from objects", () => {
     expect(readAuthoredAntennaStages({ revision: 1, study: { stages: [stage] } }).stages).toHaveLength(1);
   });
+  it("renders compact tokenized cards with stage count pill, copy button without aria-pressed, and live status region", () => {
+    const data: SceneResource = {
+      ...scene([node]),
+      antenna_field_solve_stages: [{ id: "inspect_gsg", source_object_id: "coil", current_transport_id: "tx_1" }],
+    } as SceneResource;
+    const html = markup(data, false, "ready");
+    expect(html).toContain('data-card="antenna-authored-status"');
+    expect(html).toContain('data-card="antenna-authored-stages"');
+    expect(html).toContain("1 stage");
+    expect(html).toContain("Source: coil · Transport: tx_1");
+    expect(html).toContain('role="status"');
+    expect(html).not.toContain("aria-pressed");
+  });
 });

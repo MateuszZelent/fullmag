@@ -6,6 +6,7 @@
  */
 
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "fullmag_time_expression.h"
 
 #include <cuda_runtime.h>
@@ -2543,6 +2544,10 @@ static bool free_multilayer_plan_v2(Context &ctx) {
         free_vector_field(layer.k3);
         free_vector_field(layer.k4);
         free_device_push_map(ctx, layer.push_map);
+        if (layer.prescribed_mel.coefficients) {
+            cudaFree(layer.prescribed_mel.coefficients);
+            layer.prescribed_mel = {};
+        }
         if (layer.active_mask) {
             cudaFree(layer.active_mask);
             layer.active_mask = nullptr;
@@ -2670,7 +2675,7 @@ static void free_region_mask(Context &ctx) {
 
 static void free_exchange_faces_and_material_fields(Context &ctx) {
     for (double **ptr : {&ctx.exchange_face_xp, &ctx.exchange_face_yp,
-                         &ctx.exchange_face_zp, &ctx.ms_field, &ctx.alpha_field}) {
+                         &ctx.exchange_face_zp, &ctx.ms_field, &ctx.alpha_field, &ctx.prescribed_mel.coefficients, &ctx.prescribed_mel_scratch}) {
         if (*ptr) {
             cudaFree(*ptr);
             *ptr = nullptr;
@@ -3626,12 +3631,15 @@ static bool copy_field_d2d_async(
     size_t bytes,
     cudaStream_t stream)
 {
-    return cudaMemcpyAsync(destination.x, source.x, bytes,
-                           cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
-        cudaMemcpyAsync(destination.y, source.y, bytes,
-                        cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
-        cudaMemcpyAsync(destination.z, source.z, bytes,
-                        cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+    return fullmag_fdm_receipt_cuda_memcpy_async(
+               ctx, destination.x, source.x, bytes,
+               cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+        fullmag_fdm_receipt_cuda_memcpy_async(
+            ctx, destination.y, source.y, bytes,
+            cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+        fullmag_fdm_receipt_cuda_memcpy_async(
+            ctx, destination.z, source.z, bytes,
+            cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
 }
 
 static void capture_pre_step_metadata(Context &ctx) {
@@ -3937,6 +3945,7 @@ void context_commit_checkpoint_import_staging(
 }
 
 void context_free_device(Context &ctx) {
+    elastodynamics::elasto_free_workspace(ctx);
     destroy_async_preview_snapshot_pool(ctx);
     destroy_async_field_snapshot_pool(ctx);
     context_destroy_compute_stream(ctx);
@@ -4166,6 +4175,56 @@ bool context_upload_exchange_faces(
     ctx.exchange_faces_host.assign(x_plus, x_plus + len);
     ctx.exchange_faces_host.insert(ctx.exchange_faces_host.end(), y_plus, y_plus + len);
     ctx.exchange_faces_host.insert(ctx.exchange_faces_host.end(), z_plus, z_plus + len);
+    return true;
+}
+
+bool context_upload_prescribed_mel(Context &ctx, uint32_t layer, const double *forms, uint64_t count) {
+    if (!forms || ctx.step_count != 0 || ctx.gpu_workspace_observed_step_count != 0 ||
+        ctx.accepted_step_pending || (layer == UINT32_MAX) == ctx.has_multilayer_plan_v2 ||
+        (layer != UINT32_MAX && layer >= ctx.multilayer_layers.size())) return false;
+    const uint64_t cells = layer == UINT32_MAX ? ctx.cell_count : ctx.multilayer_layers[layer].cell_count;
+    if ((count != 1 && count != cells) || count > SIZE_MAX / (7*sizeof(double))) return false;
+    for (uint64_t k = 0; k < 7*count; ++k)
+        if (!std::isfinite(forms[k])) return false;
+    const bool setup_extension =
+        ctx.gpu_workspace_setup_complete &&
+        !ctx.gpu_workspace_step_active &&
+        ctx.gpu_workspace_observed_step_count == 0;
+    auto &field = layer == UINT32_MAX ? ctx.prescribed_mel : ctx.multilayer_layers[layer].prescribed_mel;
+    // A replacement is published only after the new coefficients arrive intact.
+    double *next = nullptr;
+    if (!upload_f64_array(ctx, next, forms, 7*count, "prescribed magnetoelastic energy")) {
+        if (next) cudaFree(next);
+        if (setup_extension) context_mark_gpu_workspace_setup_complete(ctx);
+        return false;
+    }
+    // A single scratch buffer serves all layers. Allocation happens only during setup.
+    if (cells > (SIZE_MAX / sizeof(double) - 1) / 3) {
+        cudaFree(next);
+        if (setup_extension) context_mark_gpu_workspace_setup_complete(ctx);
+        return false;
+    }
+    const uint64_t capacity = 3*cells + 1;
+    if (capacity > ctx.prescribed_mel_scratch_len) {
+        double *scratch = nullptr;
+        cudaError_t err = cudaMalloc(reinterpret_cast<void **>(&scratch), capacity*sizeof(double));
+        if (err != cudaSuccess) {
+            cudaFree(next);
+            if (setup_extension) context_mark_gpu_workspace_setup_complete(ctx);
+            set_cuda_error(ctx, "prescribed MEL workspace", err);
+            return false;
+        }
+        if (ctx.prescribed_mel_scratch) cudaFree(ctx.prescribed_mel_scratch);
+        ctx.prescribed_mel_scratch = scratch;
+        ctx.prescribed_mel_scratch_len = capacity;
+    }
+    if (field.coefficients) cudaFree(field.coefficients);
+    field.coefficients = next;
+    field.count = count;
+    ctx.has_magnetoelastic = true;
+    if (setup_extension) {
+        context_mark_gpu_workspace_setup_complete(ctx);
+    }
     return true;
 }
 

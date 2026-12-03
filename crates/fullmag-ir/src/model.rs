@@ -814,6 +814,8 @@ pub struct SpatialAbsorbingLayerIR {
     pub total_width_m: f64,
     pub ramp_width_m: f64,
     pub max_damping: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_reflection: Option<f64>,
     pub profile: AbsorbingBoundaryProfileIR,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expression: Option<String>,

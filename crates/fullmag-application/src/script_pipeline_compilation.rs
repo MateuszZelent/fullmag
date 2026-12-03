@@ -184,6 +184,61 @@ pub(crate) fn is_input_configuration_node(node: &StudyPipelineNode) -> bool {
     ).is_ok_and(|kind| kind.is_pipeline_input_configuration())
 }
 
+pub(crate) fn is_save_state_node(node: &StudyPipelineNode) -> bool {
+    matches!(
+        node,
+        StudyPipelineNode::Primitive { stage_kind, .. } if stage_kind == "save_state"
+    )
+}
+
+pub(crate) fn authored_save_state_artifact_name(
+    payload: &BTreeMap<String, serde_json::Value>,
+) -> String {
+    payload
+        .get("artifact_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("state_snapshot")
+        .to_string()
+}
+
+/// Validate a `SaveState` checkpoint port identifier against the portable single-component
+/// repository store-ID rules (`fullmag_session::repository_path::validate_store_id`) and
+/// prevent collisions with the reserved canonical `"final_state"` output port.
+pub(crate) fn validate_save_state_port_id(id: &str) -> Result<&str> {
+    if id.is_empty()
+        || id.len() > 200
+        || !id.is_ascii()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || id == "."
+        || id == ".."
+        || id.ends_with('.')
+    {
+        bail!("invalid save_state artifact_name `{id}`: expected a portable repository identifier");
+    }
+    let stem = id
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+    {
+        bail!("reserved save_state artifact_name `{id}`");
+    }
+    if id == "final_state" {
+        bail!("save_state artifact_name `{id}` collides with reserved `final_state` output port");
+    }
+    Ok(id)
+}
+
 /// Dual representations require complete ordered snapshots with matching authored selections.
 /// The existing explicit materializer owns numerical state; final base IR is never replayed over it.
 fn validate_physical_snapshot_coverage(document:&StudyPipelineDocument,nodes:&[ScriptPipelineNodeBinding],config:&ScriptExecutionConfig)->Result<()> {
@@ -194,7 +249,7 @@ fn validate_physical_snapshot_coverage(document:&StudyPipelineDocument,nodes:&[S
         match authored_node(&document.nodes,&node.authored_step_id) {
             Some(StudyPipelineNode::Group{..})=>{},
             Some(StudyPipelineNode::Primitive{stage_kind,..}) if matches!(stage_kind.as_str(),"relax"|"run"|"antenna_field_solve")=>{},
-            Some(node) if is_input_configuration_node(node)=>{},
+            Some(node) if is_input_configuration_node(node) || is_save_state_node(node)=>{},
             _=>return Err(reject()),
         }
     }
@@ -216,6 +271,21 @@ fn validate_physical_snapshot_coverage(document:&StudyPipelineDocument,nodes:&[S
                 let snapshot_port_id = crate::script_stage_materialization::select_antenna_port_reference(
                     port_mode_id.as_deref(), port_mode_ids)?;
                 if stage_id != &authored_stage_id || snapshot_port_id != authored_port_id { return Err(reject()); }
+            },
+            ("save_state", Some(ScriptExecutionStageAction::SaveState { artifact_name, format, dataset }), _) => {
+                let expected_artifact = authored_save_state_artifact_name(payload);
+                validate_save_state_port_id(artifact_name)?;
+                fn non_empty(value: Option<&str>) -> Option<&str> {
+                    value.map(str::trim).filter(|text| !text.is_empty())
+                }
+                let expected_format = non_empty(payload.get("format").and_then(serde_json::Value::as_str));
+                let expected_dataset = non_empty(payload.get("dataset").and_then(serde_json::Value::as_str));
+                if artifact_name != &expected_artifact
+                    || non_empty(format.as_deref()) != expected_format
+                    || non_empty(dataset.as_deref()) != expected_dataset
+                {
+                    bail!("save_state snapshot for '{}' differs from its authored payload", binding.authored_step_id);
+                }
             },
             (_, Some(action), _) if matches!(action,
                 ScriptExecutionStageAction::TableAutosave { .. }

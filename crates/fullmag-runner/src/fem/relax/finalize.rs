@@ -6,7 +6,7 @@
 
 use fullmag_ir::FemPlanIR;
 
-use crate::artifact_pipeline::ArtifactRecorder;
+use crate::artifact_pipeline::{ArtifactRecorder, FieldSampleTargets};
 use crate::dispatch::{
     apply_native_fem_gpu_demag_linear_solver_provenance, apply_native_fem_runtime_contract,
     fem_poisson_demag_provenance, FemEngine,
@@ -39,36 +39,41 @@ struct NativeEquilibriumEvaluation {
 #[cfg(test)]
 mod tests {
     use super::{run_after_strict_receipt_gate, terminal_scheduled_field_actions};
-    use crate::schedules::OutputSchedule;
-    use crate::types::{FemGpuExecutionClass, FemGpuExecutionReceipt};
-
-    fn schedule(name: &str, last_sampled_time: Option<f64>) -> OutputSchedule {
-        OutputSchedule {
-            name: name.to_string(),
-            every_seconds: 1.0e-14,
-            next_time: 2.0e-14,
-            last_sampled_time,
-        }
-    }
+    use crate::artifact_pipeline::ArtifactRecorder;
+    use crate::types::{
+        ExecutionProvenance, FemGpuExecutionClass, FemGpuExecutionReceipt, FieldSnapshot,
+    };
 
     #[test]
-    fn terminal_actions_deduplicate_payload_but_retain_streaming_demag_diagnostics() {
-        assert_eq!(
-            terminal_scheduled_field_actions(&schedule("m", Some(2.0e-14)), 2.0e-14, true),
-            (false, false)
-        );
-        assert_eq!(
-            terminal_scheduled_field_actions(&schedule("H_demag", Some(2.0e-14)), 2.0e-14, true,),
-            (false, true)
-        );
-        assert_eq!(
-            terminal_scheduled_field_actions(&schedule("demag_phi", None), 2.0e-14, true),
-            (true, true)
-        );
-        assert_eq!(
-            terminal_scheduled_field_actions(&schedule("m", None), 2.0e-14, false),
-            (true, false)
-        );
+    fn terminal_fields_follow_the_accepted_state_when_physical_time_does_not_advance() {
+        let mut recorder = ArtifactRecorder::in_memory(ExecutionProvenance::default());
+        let displacement = |step: u64| FieldSnapshot {
+            name: "u".into(),
+            step,
+            time: 0.0,
+            solver_dt: 0.0,
+            component_count: 3,
+            component_order: "xyz".into(),
+            location: "node".into(),
+            scope: "mech_submesh".into(),
+            revision: step + 1,
+            values: vec![step as f64, 0.0, 0.0],
+        };
+        recorder.record_field_snapshot(displacement(0)).unwrap();
+        assert_eq!(recorder.last_field_sample("u"), None);
+        recorder.track_fem_field_samples(["u", "u"]);
+        recorder.record_field_snapshot(displacement(0)).unwrap();
+        let last = recorder.last_field_sample("u");
+        assert_eq!(terminal_scheduled_field_actions("u", last, 0, 0.0, true), (false, false));
+        assert_eq!(terminal_scheduled_field_actions("u", last, 7, 0.0, true), (true, false));
+        recorder.record_field_snapshot(displacement(7)).unwrap();
+        let last = recorder.last_field_sample("u");
+        assert_eq!(terminal_scheduled_field_actions("u", last, 7, 0.0, true), (false, false));
+        assert_eq!(terminal_scheduled_field_actions("m", None, 7, 0.0, false), (true, false));
+        assert_eq!(terminal_scheduled_field_actions("H_demag", last, 7, 0.0, true), (false, true));
+        assert_eq!(terminal_scheduled_field_actions("demag_phi", None, 7, 0.0, true), (true, true));
+        recorder.track_fem_field_samples(["u"]);
+        assert_eq!(recorder.last_field_sample("u"), None);
     }
 
     #[test]
@@ -95,6 +100,7 @@ mod tests {
             hot_loop_compute_h2d_bytes: 0,
             hot_loop_compute_d2h_bytes: 0,
             hot_loop_compute_host_sync_count: 0,
+            cuda_wait_mode: None,
             accounting_valid: true,
         };
         let mut terminal_side_effects = 0;
@@ -145,15 +151,17 @@ pub(crate) struct NativeFemRelaxationFinalization {
 }
 
 fn terminal_scheduled_field_actions(
-    schedule: &OutputSchedule,
+    name: &str,
+    last_sample: Option<(u64, f64)>,
+    final_step: u64,
     final_time: f64,
     streaming: bool,
 ) -> (bool, bool) {
-    let payload_already_sampled = schedule
-        .last_sampled_time
-        .is_some_and(|time| same_time(time, final_time));
-    let diagnostic_copy = streaming && matches!(schedule.name.as_str(), "H_demag" | "demag_phi");
-    (!payload_already_sampled, diagnostic_copy)
+    // Direct minimizers publish successive accepted states at the same physical time.
+    let sampled = last_sample
+        .is_some_and(|(step, time)| step == final_step && same_time(time, final_time));
+    let diagnostic_copy = streaming && matches!(name, "H_demag" | "demag_phi");
+    (!sampled, diagnostic_copy)
 }
 
 fn copy_native_equilibrium_evaluation(
@@ -484,10 +492,12 @@ pub(crate) fn finalize_native_fem_relaxation(
     if engine == FemEngine::NativeGpu {
         if let Some(receipt_request) = finalization.fem_gpu_receipt_request.as_deref() {
             let native_receipt = backend.gpu_execution_receipt()?;
+            let cuda_wait_mode = backend.cuda_wait_mode_provenance()?;
             if plan.relaxation.as_ref().is_some_and(|control| {
                 super::algorithm::is_direct_minimizer(control.algorithm)
             }) {
-                let receipt = native_receipt.into_minimizer_provenance(receipt_request)?;
+                let mut receipt = native_receipt.into_minimizer_provenance(receipt_request)?;
+                receipt.accounting.cuda_wait_mode = Some(cuda_wait_mode);
                 if receipt_request == "strict_device" {
                     let initial_torque_convergence = final_stats.step == 0
                         && finalization.terminal_stats.as_ref().is_some_and(|stats| stats.step == 0)
@@ -513,7 +523,8 @@ pub(crate) fn finalize_native_fem_relaxation(
                 }
                 final_provenance.fem_gpu_minimizer_execution_receipt = Some(receipt);
             } else {
-                let receipt = native_receipt.into_provenance(receipt_request);
+                let mut receipt = native_receipt.into_provenance(receipt_request);
+                receipt.cuda_wait_mode = Some(cuda_wait_mode);
                 run_after_strict_receipt_gate(&receipt, receipt_request, || {
                     final_provenance.fem_gpu_execution_receipt = Some(receipt.clone())
                 })?;
@@ -803,50 +814,58 @@ pub(crate) fn finalize_native_fem_relaxation(
         .iter()
         .map(|schedule| schedule.name.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    for name in artifacts
+    let separate = artifacts.separates_fem_llg_field_schedules(plan);
+    let accepted: std::collections::BTreeSet<_> = artifacts
         .due_accepted_step_fields(final_stats.step, true)
         .into_iter()
-        .filter(|name| !scheduled_names.contains(name.as_str()))
-    {
-        let copy_start = std::time::Instant::now();
-        if engine == FemEngine::CpuNative && super::snapshots::is_antenna_field_snapshot(&name) {
-            artifacts.record_field_snapshot(super::snapshots::build_antenna_field_snapshot(
-                plan,
-                &name,
-                final_stats.step,
-                final_stats.time,
-                final_stats.dt,
-            )?)?;
-        } else if artifacts.is_streaming() {
-            let snapshot = backend.begin_field_snapshot(
-                &name,
-                final_stats.step,
-                final_stats.time,
-                final_stats.dt,
-            )?;
-            artifacts.record_native_fem_field_snapshot(snapshot)?;
-        } else {
-            let values = copy_native_fem_field_snapshot(backend, &name, node_count)?;
-            artifacts.record_field_snapshot(FieldSnapshot {
+        .collect();
+    for name in &accepted {
+        if scheduled_names.contains(name.as_str()) {
+            let (regular_pending, _) = terminal_scheduled_field_actions(
                 name,
-                step: final_stats.step,
-                time: final_stats.time,
-                solver_dt: final_stats.dt,
-                component_count: 3,
-                component_order: "xyz".into(),
-                location: "sample".into(),
-                scope: "full".into(),
-                revision: final_stats.step.saturating_add(1),
-                values: FieldSnapshot::flatten_vec3(values),
-            })?;
+                artifacts.last_field_sample(name),
+                final_stats.step,
+                final_stats.time,
+                artifacts.is_streaming(),
+            );
+            if separate && !regular_pending {
+                artifacts.autosave_last_regular_fem_field(name, &final_stats)?;
+            }
+            continue;
         }
+        let copy_start = std::time::Instant::now();
+        let targets = if separate {
+            FieldSampleTargets::StageOnly
+        } else {
+            FieldSampleTargets::RegularAndStage
+        };
+        super::snapshots::record_field_sample(
+            backend,
+            engine,
+            plan,
+            &mut artifacts,
+            node_count,
+            name.clone(),
+            &final_stats,
+            targets,
+        )?;
         finalization_field_copy_wall_time_ns =
             finalization_field_copy_wall_time_ns.saturating_add(elapsed_ns(copy_start));
     }
 
     for schedule in &mut field_schedules {
-        let (enqueue_payload, copy_diagnostic) =
-            terminal_scheduled_field_actions(schedule, final_stats.time, artifacts.is_streaming());
+        let targets = if separate && !accepted.contains(&schedule.name) {
+            FieldSampleTargets::RegularOnly
+        } else {
+            FieldSampleTargets::RegularAndStage
+        };
+        let (enqueue_payload, copy_diagnostic) = terminal_scheduled_field_actions(
+            &schedule.name,
+            artifacts.last_field_sample(&schedule.name),
+            final_stats.step,
+            final_stats.time,
+            artifacts.is_streaming(),
+        );
         if !enqueue_payload && !copy_diagnostic {
             continue;
         }
@@ -855,13 +874,29 @@ pub(crate) fn finalize_native_fem_relaxation(
             && super::snapshots::is_antenna_field_snapshot(&schedule.name)
         {
             if enqueue_payload {
-                artifacts.record_field_snapshot(super::snapshots::build_antenna_field_snapshot(
+                artifacts.record_field_sample(super::snapshots::build_antenna_field_snapshot(
                     plan,
                     &schedule.name,
                     final_stats.step,
                     final_stats.time,
                     final_stats.dt,
-                )?)?;
+                )?, targets)?;
+            }
+        } else if backend.has_cpu_mechanics()
+            && super::snapshots::is_mechanics_field_snapshot(&schedule.name)
+        {
+            let snap = super::snapshots::build_mechanics_field_snapshot(
+                backend,
+                &schedule.name,
+                final_stats.step,
+                final_stats.time,
+                final_stats.dt,
+            )?;
+            if copy_diagnostic {
+                diagnostic_field_snapshots.push(snap.clone());
+            }
+            if enqueue_payload {
+                artifacts.record_field_sample(snap, targets)?;
             }
         } else if artifacts.is_streaming() {
             if enqueue_payload {
@@ -871,7 +906,7 @@ pub(crate) fn finalize_native_fem_relaxation(
                     final_stats.time,
                     final_stats.dt,
                 )?;
-                artifacts.record_native_fem_field_snapshot(snapshot)?;
+                artifacts.record_native_fem_field_sample(snapshot, targets)?;
             }
             if copy_diagnostic {
                 let values = copy_native_fem_field_snapshot(backend, &schedule.name, node_count)?;
@@ -986,6 +1021,12 @@ pub(crate) fn finalize_native_fem_relaxation(
         finalization_field_copy_bytes.saturating_add(vector3_f64_bytes(final_magnetization.len()));
     let mut diagnostic_steps = artifacts.take_solver_steps();
     let final_cpu_fixed_coupling = backend.cpu_fixed_coupling_telemetry()?;
+    let final_mech_solver = if backend.has_cpu_mechanics() {
+        backend.mechanics_resolved_linear_solver()?
+    } else {
+        None
+    };
+    let mut replace_provenance = false;
     if final_cpu_fixed_coupling.is_some() {
         final_stats.cpu_fixed_coupling = final_cpu_fixed_coupling.clone();
         if let Some(last) = steps.last_mut() {
@@ -995,6 +1036,13 @@ pub(crate) fn finalize_native_fem_relaxation(
             last.cpu_fixed_coupling = final_cpu_fixed_coupling.clone();
         }
         final_provenance.cpu_fixed_coupling = final_cpu_fixed_coupling;
+        replace_provenance = true;
+    }
+    if final_mech_solver.is_some() && final_provenance.resolved_linear_solver != final_mech_solver {
+        final_provenance.resolved_linear_solver = final_mech_solver;
+        replace_provenance = true;
+    }
+    if replace_provenance {
         artifacts.replace_provenance_synchronously(final_provenance)?;
     }
     let (mut field_snapshots, field_snapshot_count, provenance) = artifacts.finish();

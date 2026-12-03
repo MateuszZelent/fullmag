@@ -1,4 +1,16 @@
-import type { CpuTelemetryResource, SolverProfileResource } from "@/kernel/api/apiTypes";
+import type {
+  CpuTelemetryResource,
+  EngineLogResource,
+  GpuTelemetryResource,
+  RunPerformanceResource,
+  SolverProfileResource,
+} from "@/kernel/api/apiTypes";
+import type { GpuInventoryView } from "@/shared/compute/gpuSelectionModel";
+
+import {
+  buildAutomaticPerformancePanelModel,
+  serializeAutomaticPerformanceSnapshot,
+} from "./automaticPerformanceModel";
 
 interface SolverProfilePhaseBar {
   id: string;
@@ -761,4 +773,513 @@ function clampPercent(value: number) {
 export function titleCase(value: string) {
   if (!value) return "Unknown";
   return `${value.slice(0, 1).toUpperCase()}${value.slice(1)}`;
+}
+
+export type EngineBadgeTone =
+  | "neutral"
+  | "accent"
+  | "success"
+  | "warning"
+  | "danger"
+  | "info"
+  | "live";
+
+export type HardwareMeterTone = "accent" | "success" | "warning" | "danger";
+
+export type EngineLogNormalizedLevel = "debug" | "info" | "warn" | "error";
+
+export type EngineLogLevelFilter = "all" | EngineLogNormalizedLevel;
+
+export interface EngineLogFilterState {
+  level: EngineLogLevelFilter;
+  query: string;
+}
+
+export interface EngineLogRow {
+  commandId: string | null;
+  id: string;
+  index: number;
+  level: EngineLogNormalizedLevel;
+  message: string;
+  phaseId: string | null;
+  rawLevel: string;
+  source: string | null;
+  time: string;
+  timestampUnixMs: number;
+}
+
+export interface EngineLogLevelCounts {
+  debug: number;
+  error: number;
+  info: number;
+  total: number;
+  warn: number;
+}
+
+export interface CpuHardwareCardModel {
+  available: boolean;
+  hostUtilizationLabel: string;
+  hostUtilizationPercent: number;
+  hostUtilizationTone: HardwareMeterTone;
+  loadAverageLabel: string | null;
+  logicalCpus: number;
+  memoryCompactLabel: string;
+  memoryExactLabel: string;
+  memoryPercent: number;
+  memoryTone: HardwareMeterTone;
+  modelName: string;
+  processCpuLabel: string;
+  processRssCompactLabel: string;
+  processRssExactLabel: string;
+  processThreads: number;
+  reason: string | null;
+  status: string;
+  statusTone: EngineBadgeTone;
+  threadsLabel: string;
+}
+
+export interface GpuDeviceCardModel {
+  archCompatible?: boolean;
+  archCompatibilityReason?: string | null;
+  archLabel?: string | null;
+  index: number;
+  memoryCompactLabel: string;
+  memoryControllerLabel: string | null;
+  memoryControllerPercent: number | null;
+  memoryExactLabel: string;
+  memoryPercent: number;
+  memoryTone: HardwareMeterTone;
+  name: string;
+  reservationLabel?: string | null;
+  temperatureC: number | null;
+  temperatureLabel: string | null;
+  utilizationLabel: string;
+  utilizationPercent: number;
+  utilizationTone: HardwareMeterTone;
+}
+
+export interface GpuHardwareCardModel {
+  available: boolean;
+  devices: GpuDeviceCardModel[];
+  reason: string | null;
+  status: string;
+  statusTone: EngineBadgeTone;
+}
+
+export interface EngineSecondaryPanelState {
+  logExpanded: boolean;
+  logHasContent: boolean;
+  openCount: 0 | 1 | 2;
+  profilerExpanded: boolean;
+  profilerHasContent: boolean;
+}
+
+export function resolveUtilizationTone(
+  percent: number | null | undefined,
+): HardwareMeterTone {
+  if (percent == null || !Number.isFinite(percent)) return "accent";
+  if (percent >= 90) return "danger";
+  if (percent >= 75) return "warning";
+  return "accent";
+}
+
+export function resolveHardwareStatusTone(status: string): EngineBadgeTone {
+  const normalized = status.toLowerCase();
+  if (normalized === "available" || normalized === "ready") return "success";
+  if (normalized === "degraded" || normalized === "partial") return "warning";
+  if (normalized === "error" || normalized === "failed") return "danger";
+  if (normalized === "loading" || normalized === "updating") return "info";
+  return "neutral";
+}
+
+export function formatMegabytesCompact(valueMb: number): string {
+  if (!Number.isFinite(valueMb) || valueMb < 0) return "N/A";
+  if (valueMb >= 1024) return `${(valueMb / 1024).toFixed(1)} GiB`;
+  return `${Math.round(valueMb)} MiB`;
+}
+
+export function formatMemoryPairCompact(usedMb: number, totalMb: number): string {
+  if (!Number.isFinite(usedMb) || !Number.isFinite(totalMb) || totalMb <= 0) {
+    return formatMemory(usedMb, totalMb);
+  }
+  if (totalMb >= 1024) {
+    return `${(usedMb / 1024).toFixed(1)} / ${(totalMb / 1024).toFixed(1)} GiB`;
+  }
+  return `${Math.round(usedMb)} / ${Math.round(totalMb)} MiB`;
+}
+
+function clampMeterPercent(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.min(100, Math.round(value));
+}
+
+function computeRatioPercent(used: number, total: number): number {
+  if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0) return 0;
+  return clampMeterPercent((used / total) * 100);
+}
+
+export function buildCpuHardwareCardModel(
+  cpu: CpuTelemetryResource | null | undefined,
+): CpuHardwareCardModel {
+  if (!cpu || cpu.status !== "available") {
+    const status = cpu?.status ?? "pending";
+    return {
+      available: false,
+      hostUtilizationLabel: "N/A",
+      hostUtilizationPercent: 0,
+      hostUtilizationTone: "accent",
+      loadAverageLabel: null,
+      logicalCpus: 0,
+      memoryCompactLabel: "N/A",
+      memoryExactLabel: "N/A",
+      memoryPercent: 0,
+      memoryTone: "accent",
+      modelName: "Host CPU",
+      processCpuLabel: "N/A",
+      processRssCompactLabel: "N/A",
+      processRssExactLabel: "N/A",
+      processThreads: 0,
+      reason: cpu?.reason ?? null,
+      status,
+      statusTone: resolveHardwareStatusTone(status),
+      threadsLabel: "N/A",
+    };
+  }
+
+  const hostUtilizationPercent = clampMeterPercent(cpu.utilization_cpu_percent);
+  const memoryPercent = computeRatioPercent(cpu.memory_used_mb, cpu.memory_total_mb);
+  const loadParts = [
+    cpu.load_average_1m,
+    cpu.load_average_5m,
+    cpu.load_average_15m,
+  ].filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+
+  return {
+    available: true,
+    hostUtilizationLabel: formatPercent(cpu.utilization_cpu_percent),
+    hostUtilizationPercent,
+    hostUtilizationTone: resolveUtilizationTone(hostUtilizationPercent),
+    loadAverageLabel:
+      loadParts.length > 0
+        ? loadParts.map((value) => value.toFixed(2)).join(" / ")
+        : null,
+    logicalCpus: cpu.logical_cpus,
+    memoryCompactLabel: formatMemoryPairCompact(
+      cpu.memory_used_mb,
+      cpu.memory_total_mb,
+    ),
+    memoryExactLabel: formatMemory(cpu.memory_used_mb, cpu.memory_total_mb),
+    memoryPercent,
+    memoryTone: resolveUtilizationTone(memoryPercent),
+    modelName: cpu.model_name?.trim() || "Host CPU",
+    processCpuLabel: formatPercent(cpu.process_cpu_percent),
+    processRssCompactLabel: `${formatMegabytesCompact(cpu.process_rss_mb)} RSS`,
+    processRssExactLabel: `${Math.round(cpu.process_rss_mb)} MB RSS`,
+    processThreads: cpu.process_threads,
+    reason: null,
+    status: cpu.status,
+    statusTone: resolveHardwareStatusTone(cpu.status),
+    threadsLabel: `${cpu.process_threads} / ${cpu.logical_cpus}`,
+  };
+}
+
+export function buildGpuHardwareCardModel(
+  gpu: GpuTelemetryResource | null | undefined,
+  platformGpus?: GpuInventoryView | null,
+): GpuHardwareCardModel {
+  const status = gpu?.status ?? "pending";
+  const rawDevices = gpu?.devices ?? [];
+  const invByIndex = new Map(
+    (platformGpus?.devices ?? []).map((item) => [item.host_index, item]),
+  );
+  const devices: GpuDeviceCardModel[] = rawDevices.map((device) => {
+    const utilizationPercent = clampMeterPercent(device.utilization_gpu_percent);
+    const memoryPercent = computeRatioPercent(
+      device.memory_used_mb,
+      device.memory_total_mb,
+    );
+    const memoryControllerPercent =
+      typeof device.utilization_memory_percent === "number" &&
+      Number.isFinite(device.utilization_memory_percent)
+        ? clampMeterPercent(device.utilization_memory_percent)
+        : null;
+    const temperatureC =
+      typeof device.temperature_c === "number" && Number.isFinite(device.temperature_c)
+        ? Math.round(device.temperature_c)
+        : null;
+    const inv = invByIndex.get(device.index);
+
+    return {
+      ...(inv
+        ? {
+            archCompatible: inv.arch_compatible,
+            archCompatibilityReason: inv.arch_compatibility_reason ?? null,
+            archLabel: `sm_${inv.compute_capability_major}${inv.compute_capability_minor}`,
+            reservationLabel: inv.reservation
+              ? inv.reservation.owner_kind === "compute_run"
+                ? `Busy · ${inv.reservation.owner_label}`
+                : `Reserved · ${inv.reservation.owner_label}`
+              : null,
+          }
+        : {}),
+      index: device.index,
+      memoryCompactLabel: formatMemoryPairCompact(
+        device.memory_used_mb,
+        device.memory_total_mb,
+      ),
+      memoryControllerLabel:
+        memoryControllerPercent === null ? null : `${memoryControllerPercent}%`,
+      memoryControllerPercent,
+      memoryExactLabel: formatMemory(device.memory_used_mb, device.memory_total_mb),
+      memoryPercent,
+      memoryTone: resolveUtilizationTone(memoryPercent),
+      name: device.name,
+      temperatureC,
+      temperatureLabel: temperatureC === null ? null : `${temperatureC} °C`,
+      utilizationLabel: formatPercent(device.utilization_gpu_percent),
+      utilizationPercent,
+      utilizationTone: resolveUtilizationTone(utilizationPercent),
+    };
+  });
+
+  return {
+    available: devices.length > 0,
+    devices,
+    reason: gpu?.reason ?? null,
+    status,
+    statusTone: resolveHardwareStatusTone(status),
+  };
+}
+
+export function normalizeEngineLogLevel(
+  level: string | null | undefined,
+): EngineLogNormalizedLevel {
+  const value = (level ?? "").trim().toLowerCase();
+  if (value === "error" || value === "err" || value === "fatal" || value === "critical") {
+    return "error";
+  }
+  if (value === "warn" || value === "warning") {
+    return "warn";
+  }
+  if (value === "debug" || value === "trace") {
+    return "debug";
+  }
+  return "info";
+}
+
+export function formatEngineLogTime(value: number): string {
+  const timestamp = new Date(value);
+  return Number.isFinite(timestamp.getTime())
+    ? `${timestamp.toISOString().slice(11, 19)} UTC`
+    : "Invalid time";
+}
+
+export function buildEngineLogRows(
+  entries: readonly EngineLogResource["entries"][number][] | null | undefined,
+  clearedBeforeCount = 0,
+): EngineLogRow[] {
+  if (!entries || entries.length === 0) return [];
+  const startIndex =
+    clearedBeforeCount > 0 && clearedBeforeCount <= entries.length
+      ? clearedBeforeCount
+      : 0;
+  return entries.slice(startIndex).map((entry, offset) => {
+    const index = startIndex + offset;
+    return {
+      commandId: entry.command_id ?? null,
+      id: `${index}:${entry.timestamp_unix_ms}:${entry.level}:${entry.source ?? ""}:${entry.phase_id ?? ""}:${entry.message}`,
+      index,
+      level: normalizeEngineLogLevel(entry.level),
+      message: entry.message,
+      phaseId: entry.phase_id ?? null,
+      rawLevel: entry.level,
+      source: entry.source ?? null,
+      time: formatEngineLogTime(entry.timestamp_unix_ms),
+      timestampUnixMs: entry.timestamp_unix_ms,
+    };
+  });
+}
+
+export function countEngineLogLevels(
+  rows: readonly EngineLogRow[],
+): EngineLogLevelCounts {
+  const counts: EngineLogLevelCounts = {
+    debug: 0,
+    error: 0,
+    info: 0,
+    total: rows.length,
+    warn: 0,
+  };
+  for (const row of rows) {
+    counts[row.level] += 1;
+  }
+  return counts;
+}
+
+export function filterEngineLogRows(
+  rows: readonly EngineLogRow[],
+  filters: EngineLogFilterState,
+): EngineLogRow[] {
+  const normalizedQuery = filters.query.trim().toLowerCase();
+  return rows.filter((row) => {
+    if (filters.level !== "all" && row.level !== filters.level) return false;
+    if (!normalizedQuery) return true;
+    const haystack = [
+      row.time,
+      row.rawLevel,
+      row.level,
+      row.source ?? "",
+      row.phaseId ?? "",
+      row.commandId ?? "",
+      row.message,
+    ]
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(normalizedQuery);
+  });
+}
+
+export function serializeEngineLogRows(rows: readonly EngineLogRow[]): string {
+  return rows
+    .map((row) => {
+      const origin = [row.source, row.phaseId].filter(Boolean).join("/");
+      const originPart = origin ? ` (${origin})` : "";
+      return `[${row.time}] ${row.rawLevel.toUpperCase()}${originPart} ${row.message}`;
+    })
+    .join("\n");
+}
+
+export function isEngineLogPinnedToBottom(
+  metrics: { clientHeight: number; scrollHeight: number; scrollTop: number },
+  thresholdPx = 12,
+): boolean {
+  return metrics.scrollHeight - (metrics.scrollTop + metrics.clientHeight) <= thresholdPx;
+}
+
+export function isSolverProfilerActive(
+  profile: SolverProfileResource | null | undefined,
+): boolean {
+  return (
+    profile?.config?.enabled === true ||
+    profile?.state === "active" ||
+    profile?.state === "enabled"
+  );
+}
+
+export function resolveEngineSecondaryPanels({
+  hasTimestepWarning,
+  isTallDock = false,
+  logEntryCount,
+  profilerActive,
+  profilerSampleCount,
+  userLogOverride,
+  userProfilerOverride,
+}: {
+  hasTimestepWarning: boolean;
+  isTallDock?: boolean;
+  logEntryCount: number;
+  profilerActive: boolean;
+  profilerSampleCount: number;
+  userLogOverride: boolean | null;
+  userProfilerOverride: boolean | null;
+}): EngineSecondaryPanelState {
+  const logHasContent = logEntryCount > 0;
+  const profilerHasContent =
+    profilerSampleCount > 0 || profilerActive || hasTimestepWarning;
+  const logExpanded =
+    userLogOverride !== null ? userLogOverride : isTallDock && logHasContent;
+  const profilerExpanded =
+    userProfilerOverride !== null
+      ? userProfilerOverride
+      : isTallDock && profilerHasContent;
+  const openCount = ((logExpanded ? 1 : 0) + (profilerExpanded ? 1 : 0)) as 0 | 1 | 2;
+  return {
+    logExpanded,
+    logHasContent,
+    openCount,
+    profilerExpanded,
+    profilerHasContent,
+  };
+}
+
+export function serializeEngineDiagnosticsSnapshot({
+  cpu,
+  engineLogRows,
+  gpu,
+  performance,
+  performanceStatusLabel,
+  profile,
+}: {
+  cpu: CpuTelemetryResource | null | undefined;
+  engineLogRows: readonly EngineLogRow[];
+  gpu: GpuTelemetryResource | null | undefined;
+  performance: RunPerformanceResource | null | undefined;
+  performanceStatusLabel?: string;
+  profile: SolverProfileResource | null | undefined;
+}): string {
+  const perfModel = buildAutomaticPerformancePanelModel(performance ?? null);
+  const cpuCard = buildCpuHardwareCardModel(cpu);
+  const gpuCard = buildGpuHardwareCardModel(gpu);
+  const profileModel = buildSolverProfilePanelModel(profile);
+  const logCounts = countEngineLogLevels(engineLogRows);
+
+  const sections: string[] = [
+    "=== Fullmag Engine Diagnostics Snapshot ===",
+    serializeAutomaticPerformanceSnapshot(
+      performance,
+      perfModel,
+      performanceStatusLabel,
+    ),
+  ];
+
+  if (cpuCard.available) {
+    const cpuLines = [
+      `CPU (${titleCase(cpuCard.status)}): ${cpuCard.modelName}`,
+      `Host CPU: ${cpuCard.hostUtilizationLabel} | Host RAM: ${cpuCard.memoryCompactLabel} (${cpuCard.memoryExactLabel}, ${cpuCard.memoryPercent}%)`,
+      `Fullmag API: ${cpuCard.processCpuLabel} CPU | ${cpuCard.processRssCompactLabel} (${cpuCard.processRssExactLabel}) | Threads: ${cpuCard.threadsLabel}`,
+    ];
+    if (cpuCard.loadAverageLabel) {
+      cpuLines.push(`Load average (1m/5m/15m): ${cpuCard.loadAverageLabel}`);
+    }
+    sections.push(cpuLines.join("\n"));
+  } else {
+    sections.push(
+      `CPU (${titleCase(cpuCard.status)}): ${cpuCard.reason ?? "Telemetry pending."}`,
+    );
+  }
+
+  if (gpuCard.devices.length > 0) {
+    const gpuLines = [`GPU (${titleCase(gpuCard.status)}):`];
+    for (const device of gpuCard.devices) {
+      const extras = [
+        device.memoryControllerLabel ? `Mem bus ${device.memoryControllerLabel}` : null,
+        device.temperatureLabel ? `Temp ${device.temperatureLabel}` : null,
+      ]
+        .filter(Boolean)
+        .join(" | ");
+      gpuLines.push(
+        `  #${device.index} ${device.name}: ${device.utilizationLabel} load | VRAM ${device.memoryCompactLabel} (${device.memoryExactLabel}, ${device.memoryPercent}%)${extras ? ` | ${extras}` : ""}`,
+      );
+    }
+    sections.push(gpuLines.join("\n"));
+  } else {
+    sections.push(
+      `GPU (${titleCase(gpuCard.status)}): ${gpuCard.reason ?? "Telemetry pending."}`,
+    );
+  }
+
+  const profilerLines = [
+    `Profiler: ${titleCase(profileModel.state)} | ${profileModel.sampleCount} samples`,
+  ];
+  if (profileModel.rows.length > 0) {
+    profilerLines.push(`Threading: ${profileModel.threadSummary}`);
+    profilerLines.push(`Rates: ${profileModel.rateSummary}`);
+  }
+  sections.push(profilerLines.join("\n"));
+
+  sections.push(
+    `Engine Log: ${logCounts.total} entries (${logCounts.error} errors, ${logCounts.warn} warnings, ${logCounts.info} info, ${logCounts.debug} debug)`,
+  );
+
+  return sections.join("\n\n");
 }

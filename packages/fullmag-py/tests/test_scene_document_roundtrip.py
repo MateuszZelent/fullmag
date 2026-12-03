@@ -11,10 +11,12 @@ from fullmag.runtime.scene_document import (
     builder_overrides_from_scene_document,
 )
 from fullmag.runtime.script_builder import (
-    _omit_scene_mesh_editor_defaults,
     export_builder_draft,
     render_scene_document_as_script,
     rewrite_loaded_problem_script,
+)
+from fullmag.runtime.script_builder.domains.mesh_workflow import (
+    _omit_scene_mesh_editor_defaults,
 )
 
 

@@ -1182,21 +1182,25 @@ export function useArtifactsResource({
     DATA_ARTIFACTS_PATH,
   );
   const load = useCallback(
-    ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) => api.data.artifacts.list({ sessionScopeKey, signal }),
+    async ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) => {
+      const response = await api.data.artifacts.list({ sessionScopeKey, signal });
+      return Array.isArray(response) ? response : [];
+    },
     [api],
   );
 
   return useResource<ArtifactResource[]>({
     enabled: enabled && sessionIdentity !== null,
     load,
-    resolveRevision: (artifacts) => artifacts
-      .map((artifact) => {
-        const autosave = artifact.stage_autosave;
-        return autosave
-          ? `${artifact.path}:${autosave.stages.map((stage) => `${stage.stage_id}:${stage.status}:${stage.table_sample_count}:${stage.field_sample_count}`).join(",")}`
-          : `${artifact.path}:${artifact.kind}`;
-      })
-      .join("|"),
+    resolveRevision: (artifacts) =>
+      (Array.isArray(artifacts) ? artifacts : [])
+        .map((artifact) => {
+          const autosave = artifact.stage_autosave;
+          return autosave
+            ? `${artifact.path}:${autosave.stages.map((stage) => `${stage.stage_id}:${stage.status}:${stage.table_sample_count}:${stage.field_sample_count}`).join(",")}`
+            : `${artifact.path}:${artifact.kind}`;
+        })
+        .join("|"),
     resourceKey,
   });
 }

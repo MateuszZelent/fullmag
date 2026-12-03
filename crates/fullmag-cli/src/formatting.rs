@@ -39,6 +39,7 @@ mod origin_tests {
                 integrator_resolution: None,
                 fem_eigen_execution_resolution: None,
                 physics_graph: None,
+                gpu_selection: None,
             },
         };
 
@@ -373,6 +374,48 @@ pub(crate) fn execution_plan_log_lines(
                 fem.frequencies_hz.values_hz.len()
             ));
         }
+        BackendPlanIR::FdmEigen(fdm) => {
+            lines.push("Backend plan: fdm_eigen (virieux_floquet_1d_coupled)".to_string());
+            lines.push(format!(
+                "Magnetic grid: {}x{}x{}",
+                fdm.fdm_base.grid.cells[0],
+                fdm.fdm_base.grid.cells[1],
+                fdm.fdm_base.grid.cells[2]
+            ));
+            if let Some(elasto) = &fdm.elastodynamics {
+                lines.push(format!(
+                    "Mechanical grid: {}x{}x{}",
+                    elasto.mech_grid.cells[0],
+                    elasto.mech_grid.cells[1],
+                    elasto.mech_grid.cells[2]
+                ));
+            }
+            lines.push(format!("Requested modes: {}", fdm.count));
+        }
+        BackendPlanIR::FdmFrequencyResponse(fdm) => {
+            lines.push(
+                "Backend plan: fdm_frequency_response (virieux_3d_harmonic_balance_coupled)"
+                    .to_string(),
+            );
+            lines.push(format!(
+                "Magnetic grid: {}x{}x{}",
+                fdm.fdm_base.grid.cells[0],
+                fdm.fdm_base.grid.cells[1],
+                fdm.fdm_base.grid.cells[2]
+            ));
+            if let Some(elasto) = &fdm.elastodynamics {
+                lines.push(format!(
+                    "Mechanical grid: {}x{}x{}",
+                    elasto.mech_grid.cells[0],
+                    elasto.mech_grid.cells[1],
+                    elasto.mech_grid.cells[2]
+                ));
+            }
+            lines.push(format!(
+                "Frequency points: {}",
+                fdm.frequencies_hz.values_hz.len()
+            ));
+        }
     }
     lines
 }
@@ -605,6 +648,20 @@ pub(crate) fn current_artifact_layout(
                 "frequency_count": fem.frequencies_hz.values_hz.len(),
             })
         }
+        BackendPlanIR::FdmEigen(fdm) => serde_json::json!({
+            "backend": "fdm_eigen",
+            "grid": fdm.fdm_base.grid.cells,
+            "mech_grid": fdm.elastodynamics.as_ref().map(|e| e.mech_grid.cells),
+            "mode_count": fdm.count,
+            "status": "ready",
+        }),
+        BackendPlanIR::FdmFrequencyResponse(fdm) => serde_json::json!({
+            "backend": "fdm_frequency_response",
+            "grid": fdm.fdm_base.grid.cells,
+            "mech_grid": fdm.elastodynamics.as_ref().map(|e| e.mech_grid.cells),
+            "frequency_count": fdm.frequencies_hz.values_hz.len(),
+            "status": "ready",
+        }),
     }
 }
 

@@ -1,0 +1,1314 @@
+"use client";
+
+import {
+  Pause,
+  Play,
+  RotateCcw,
+} from "lucide-react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+
+import { KernelContext } from "@/kernel/KernelContext";
+import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
+import {
+  analysisContextStore,
+  DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
+  derivedDatasetRegistry,
+  hasStudyResultProjectsApi,
+  loadSavedStudyStageResultIntoCache,
+  savedStudyStageResultPayloadLeaseId,
+  useAnalysisContextSelector,
+  type ActiveResultFieldPlane,
+  type ActiveResultFieldRef,
+  type AnalysisContextStore,
+  type DerivedDatasetRegistry,
+} from "@/kernel/analysis";
+import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
+import { StandalonePlanarFieldViewer } from "@/modules/field-map/public";
+import {
+  StandaloneFieldViewport3D,
+  type StandaloneField3DGeometry,
+} from "@/modules/viewport-3d/public";
+import {
+  computeModeScalarField,
+  extractModeChordCut,
+  rotateComplexVectorsByPhasor,
+  sliceComplexMode2D,
+  type ModeComponentSelector,
+  type ModeScalarRepresentation,
+} from "@/shared/domain/analysis/modeDiagnostics";
+import {
+  fetchRunScopedMesh,
+  fetchRunScopedVectorField,
+} from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import { cn } from "@/shared/utils/className";
+import { DIRECTION_COLORMAP } from "@/shared/visualization/directionColor";
+
+import { AnalyzeStateNotice } from "./AnalyzeStateNotice";
+import {
+  computeModeSliceDifference,
+  formatFrequencyGHz,
+  formatPhaseDegrees,
+  isCircularNanodiskGeometry,
+  renderModeChordCutToCanvas,
+  renderModeDifferenceToCanvas,
+  renderSpatialMode2DToCanvas,
+  resolveSpatialFieldDataFromPayload,
+  resolveSpatialThemeColors,
+  spatialFieldFromDecodedComplex,
+  spatialFieldFromDecodedRealVector,
+  toComplexMode3DSource,
+  type SpatialClipAxis,
+  type SpatialModeFieldData,
+  type SpatialModeViewerMode,
+} from "./spatialModeViewerModel";
+
+export {
+  buildSpatialSliceAndChord,
+  computeAspectFittedViewport,
+  computeModeSliceDifference,
+  DEFAULT_SPATIAL_3D_CAMERA,
+  DEFAULT_SPATIAL_THEME_COLORS,
+  extractSurfaceTrianglesFromTopology,
+  formatCssRgb,
+  formatFrequencyGHz,
+  formatPhaseDegrees,
+  formatSignedScientific,
+  isCircularNanodiskGeometry,
+  mapCanvasDragToRoiBox,
+  renderModeChordCutToCanvas,
+  renderModeDifferenceToCanvas,
+  renderSpatialMode2DToCanvas,
+  renderSpatialMode3DToCanvas,
+  resolveSpatialFieldDataFromPayload,
+  resolveSpatialThemeColors,
+  sampleModeColorRgb,
+  spatialFemSurfaceFromTopology,
+  spatialFieldFromDecodedComplex,
+  spatialFieldFromDecodedRealVector,
+  spatialFieldFromSavedStudyResult,
+  spatialRegularGridFromModeSlice2D,
+  toComplexMode3DSource,
+  type AspectViewportBox,
+  type Canvas2DRenderSurfaceLike,
+  type ModeSliceDifferenceResult,
+  type Spatial2DRenderOptions,
+  type Spatial2DRenderSummary,
+  type Spatial3DCameraState,
+  type Spatial3DRenderOptions,
+  type Spatial3DRenderSummary,
+  type SpatialCanvasThemeColors,
+  type SpatialClipAxis,
+  type SpatialFemSurfaceFieldData,
+  type SpatialModeFieldData,
+  type SpatialModeViewerMode,
+  type SpatialRegularGridFieldData,
+} from "./spatialModeViewerModel";
+
+export interface SpatialModeViewerPaneProps {
+  readonly mode: SpatialModeViewerMode;
+  readonly store?: AnalysisContextStore;
+  readonly datasetRegistry?: DerivedDatasetRegistry;
+  readonly phaseClock?: AnalysisFieldOverlayPhaseClock | null;
+  readonly primaryFieldRef?: ActiveResultFieldRef | null;
+  readonly secondaryFieldRef?: ActiveResultFieldRef | null;
+  readonly primaryData?: SpatialModeFieldData | null;
+  readonly secondaryData?: SpatialModeFieldData | null;
+  readonly roiBrushingEnabled?: boolean;
+  readonly onRoiBoxSelect?: (roiBox: [number, number, number, number] | null) => void;
+  readonly className?: string;
+}
+
+const REPRESENTATIONS: readonly {
+  readonly id: ModeScalarRepresentation;
+  readonly label: string;
+}[] = [
+  { id: "amplitude", label: "|m̃|" },
+  { id: "phase", label: "Phase" },
+  { id: "phasor", label: "Phasor" },
+  { id: "chirality", label: "s₃" },
+];
+
+const PLANES: readonly ActiveResultFieldPlane[] = ["xy", "xz", "yz"];
+const CLIP_AXES: readonly SpatialClipAxis[] = ["z", "y", "x"];
+
+function useResolvedSpatialField(
+  ref: ActiveResultFieldRef | null,
+  explicitData: SpatialModeFieldData | null | undefined,
+  datasetRegistry: DerivedDatasetRegistry,
+  api: ControlRoomApi | null | undefined,
+): {
+  readonly data: SpatialModeFieldData | null;
+  readonly loading: boolean;
+  readonly error: string | null;
+} {
+  const [fetched, setFetched] = useState<{
+    readonly key: string;
+    readonly data: SpatialModeFieldData | null;
+    readonly loading: boolean;
+    readonly error: string | null;
+  }>({ key: "", data: null, loading: false, error: null });
+
+  const cachedSync = useMemo(() => {
+    if (explicitData) return explicitData;
+    if (!ref) return null;
+    if (ref.payloadLeaseId) {
+      const leased = datasetRegistry.getPayload(ref.payloadLeaseId);
+      const resolved = resolveSpatialFieldDataFromPayload(leased, ref);
+      if (resolved) return resolved;
+    }
+    return resolveSpatialFieldDataFromPayload(null, ref);
+  }, [datasetRegistry, explicitData, ref]);
+
+  const fetchKey = useMemo(() => {
+    if (!ref || cachedSync) return "";
+    if (ref.studyStageResult && hasStudyResultProjectsApi(api)) {
+      return `study-result:${savedStudyStageResultPayloadLeaseId(ref.studyStageResult)}`;
+    }
+    if (!ref.runId || !ref.quantityId) return "";
+    return `${ref.id}|${ref.runId}|${ref.quantityId}|${ref.folderPath ?? ""}|${ref.snapshotId ?? ""}`;
+  }, [api, cachedSync, ref]);
+
+  useEffect(() => {
+    if (!fetchKey || !ref) return;
+    const controller = new AbortController();
+    let active = true;
+
+    const loadAsync = async () => {
+      try {
+        if (ref.studyStageResult && hasStudyResultProjectsApi(api)) {
+          const loaded = await loadSavedStudyStageResultIntoCache(
+            api,
+            ref.studyStageResult,
+            { datasetRegistry, signal: controller.signal },
+          );
+          if (!active || controller.signal.aborted) return;
+          const resolved = resolveSpatialFieldDataFromPayload(loaded.payload, ref);
+          setFetched({
+            key: fetchKey,
+            data: resolved,
+            loading: false,
+            error: resolved
+              ? null
+              : "Saved Study stage result could not be decoded for spatial display.",
+          });
+          return;
+        }
+        if (!ref.runId || !ref.quantityId) return;
+        const fieldResp = await fetchRunScopedVectorField(
+          {
+            runId: ref.runId,
+            quantityId: ref.quantityId,
+            folderPath: ref.folderPath,
+            projectId: ref.projectId,
+            stageId: ref.stageId,
+            snapshotId: ref.snapshotId,
+            component: ref.component,
+            decode: true,
+          },
+          undefined,
+          { signal: controller.signal },
+        );
+        let topology = null;
+        if (ref.discretization === "fem") {
+          try {
+            const meshResp = await fetchRunScopedMesh(
+              {
+                runId: ref.runId,
+                quantityId: ref.quantityId,
+                folderPath: ref.folderPath,
+                projectId: ref.projectId,
+                stageId: ref.stageId,
+                snapshotId: ref.snapshotId,
+                decode: true,
+              },
+              undefined,
+              { signal: controller.signal },
+            );
+            topology = meshResp.decoded ?? null;
+          } catch (meshErr) {
+            if (!active || controller.signal.aborted) return;
+            const meshMessage =
+              meshErr instanceof Error
+                ? meshErr.message
+                : "FEM mesh topology fetch failed.";
+            setFetched({
+              key: fetchKey,
+              data: null,
+              loading: false,
+              error: `FEM mesh topology unavailable (${meshMessage}) — refusing to substitute a synthetic regular grid.`,
+            });
+            return;
+          }
+          if (!topology || topology.nodeCount <= 0) {
+            if (!active || controller.signal.aborted) return;
+            setFetched({
+              key: fetchKey,
+              data: null,
+              loading: false,
+              error:
+                "FEM mesh topology is missing or empty — refusing to substitute a synthetic regular grid.",
+            });
+            return;
+          }
+        }
+        if (!active || controller.signal.aborted) return;
+        const decoded = fieldResp.decoded;
+        if (decoded) {
+          const isComplex =
+            "dtype" in decoded && (decoded as { dtype?: string }).dtype === "complex128";
+          const resolved = isComplex
+            ? spatialFieldFromDecodedComplex(
+                decoded as unknown as Parameters<typeof spatialFieldFromDecodedComplex>[0],
+                topology,
+                { label: ref.label, frequencyHz: ref.frequencyHz },
+              )
+            : spatialFieldFromDecodedRealVector(decoded, topology, {
+                label: ref.label,
+                frequencyHz: ref.frequencyHz,
+              });
+          if (ref.payloadLeaseId) {
+            datasetRegistry.putPayload(ref.payloadLeaseId, resolved);
+          }
+          setFetched({ key: fetchKey, data: resolved, loading: false, error: null });
+        } else {
+          setFetched({
+            key: fetchKey,
+            data: null,
+            loading: false,
+            error: "Run-scoped field buffer did not contain decodable spatial samples.",
+          });
+        }
+      } catch (err) {
+        if (!active || controller.signal.aborted) return;
+        const message =
+          err instanceof Error ? err.message : "Failed to load spatial field samples.";
+        setFetched({ key: fetchKey, data: null, loading: false, error: message });
+      }
+    };
+
+    void loadAsync();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [api, datasetRegistry, fetchKey, ref]);
+
+  if (cachedSync) {
+    return { data: cachedSync, loading: false, error: null };
+  }
+  if (!fetchKey) {
+    return { data: null, loading: false, error: null };
+  }
+  if (fetched.key === fetchKey) {
+    return { data: fetched.data, loading: fetched.loading, error: fetched.error };
+  }
+  return { data: null, loading: true, error: null };
+}
+
+/**
+ * Shared spatial eigenmode & time-series field viewer for Analyze Studio:
+ *   - `Analyze 2D`: powered by the exact live 2D planar engine (`StandalonePlanarFieldViewer`
+ *     wrapping `PlanarSurface`, `PlanarAxes`, `PlanarColorLegend`, Marching Squares contours,
+ *     vector glyphs, and streamlines) plus a docked 1D chord cut profile.
+ *   - `Analyze 3D`: powered by the exact live 3D Three.js/R3F WebGL engine
+ *     (`StandaloneFieldViewport3D` wrapping `Viewport3DCanvas`, `Viewport3DLightingRig`,
+ *     `ClipPlaneLayer`, Scientific/Presentation PBR shaders, and instanced 3D arrows),
+ *     automatically releasing WebGL when its Analyze tab is hidden.
+ *   - `Mode A vs B`: side-by-side + Diff view enforcing strict `1:1` aspect ratio
+ *     for circular nanodisks.
+ */
+export function SpatialModeViewerPane({
+  mode,
+  store = analysisContextStore,
+  datasetRegistry = derivedDatasetRegistry,
+  phaseClock = null,
+  primaryFieldRef: primaryFieldRefProp,
+  secondaryFieldRef: secondaryFieldRefProp,
+  primaryData: primaryDataProp,
+  secondaryData: secondaryDataProp,
+  className,
+}: SpatialModeViewerPaneProps) {
+  const kernel = useContext(KernelContext);
+  const storePrimaryRef = useAnalysisContextSelector((s) => s.activeResultFieldRef, { store });
+  const storeSecondaryRef = useAnalysisContextSelector((s) => s.secondaryResultFieldRef, { store });
+  const analyticOnlyNotice = useAnalysisContextSelector((s) => s.analyticOnlyNotice, { store });
+  const analyticOnlyNoticeMessage = useAnalysisContextSelector(
+    (s) => s.analyticOnlyNoticeMessage,
+    { store },
+  );
+  const spatialViz = useAnalysisContextSelector((s) => s.spatialVisualization, { store });
+  const availableSpatialQuantities = useAnalysisContextSelector(
+    (s) => s.availableSpatialQuantities,
+    { store },
+  );
+
+  const primaryRef = primaryFieldRefProp !== undefined ? primaryFieldRefProp : storePrimaryRef;
+  const secondaryRef =
+    secondaryFieldRefProp !== undefined ? secondaryFieldRefProp : storeSecondaryRef;
+
+  const primaryResolved = useResolvedSpatialField(
+    primaryRef,
+    primaryDataProp,
+    datasetRegistry,
+    kernel?.api,
+  );
+  const secondaryResolved = useResolvedSpatialField(
+    secondaryRef,
+    secondaryDataProp,
+    datasetRegistry,
+    kernel?.api,
+  );
+
+  const activeQuantity = useMemo(() => {
+    if (availableSpatialQuantities.length === 0) return null;
+    return (
+      availableSpatialQuantities.find((q) => q.id === spatialViz.selectedQuantityId) ??
+      availableSpatialQuantities[0] ??
+      null
+    );
+  }, [availableSpatialQuantities, spatialViz.selectedQuantityId]);
+  const isScalarQuantity = activeQuantity ? !activeQuantity.vector : false;
+
+  const [representation, setRepresentation] = useState<ModeScalarRepresentation>(
+    primaryRef?.representation ?? "amplitude",
+  );
+  const [chordAxis, setChordAxis] = useState<"u" | "v">("u");
+  const [chordFraction, setChordFraction] = useState<number>(0.5);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [phaseSliderRad, setPhaseSliderRad] = useState<number>(0);
+  const [cameraResetNonce, setCameraResetNonce] = useState<number>(0);
+
+  // Sync representation when switching to a newly selected eigenmode / frequency ref
+  // OR when an Analyze right tool panel updates `activeResultFieldRef.representation`,
+  // while preserving shared 2D/3D inspector controls when scrubbing saved time frames.
+  const [prevPrimaryKey, setPrevPrimaryKey] = useState<string | null>(
+    primaryRef ? `${primaryRef.id}:${primaryRef.representation}` : null,
+  );
+  const nextPrimaryKey = primaryRef ? `${primaryRef.id}:${primaryRef.representation}` : null;
+  if (nextPrimaryKey !== prevPrimaryKey) {
+    setPrevPrimaryKey(nextPrimaryKey);
+    if (primaryRef && primaryRef.sourceKind !== "saved-field") {
+      setRepresentation(primaryRef.representation);
+    }
+  }
+
+  // Keep local representation synced when the user switches component in the shared 2D/3D inspector
+  const [prevVizComp, setPrevVizComp] = useState(spatialViz.component);
+  if (spatialViz.component !== prevVizComp) {
+    setPrevVizComp(spatialViz.component);
+    if (spatialViz.component === "magnitude" || spatialViz.component === "direction") {
+      setRepresentation(isScalarQuantity ? "phasor" : "amplitude");
+    } else {
+      setRepresentation("phasor");
+    }
+  }
+
+  const plane = spatialViz.plane;
+  const sliceFraction = spatialViz.sliceFraction;
+  const showNodes = spatialViz.showContours;
+  const showArrows = isScalarQuantity ? false : spatialViz.showArrows;
+  const showWireframe = spatialViz.surfaceRenderStyle3D !== "surface";
+  const clipAxis = spatialViz.clipAxis;
+  const clipEnabled = spatialViz.clipEnabled;
+  const clipFraction = clipEnabled ? spatialViz.clipPositionPercent / 100 : 1.0;
+
+  const effectiveRepresentation: ModeScalarRepresentation =
+    primaryRef?.sourceKind === "saved-field"
+      ? isScalarQuantity
+        ? "phasor"
+        : spatialViz.component === "magnitude" || spatialViz.component === "direction"
+          ? "amplitude"
+          : representation === "phase" || representation === "chirality"
+            ? representation
+            : "phasor"
+      : representation;
+
+  const effectiveComponent: ModeComponentSelector | undefined = isScalarQuantity
+    ? "z"
+    : spatialViz.component === "x" ||
+        spatialViz.component === "y" ||
+        spatialViz.component === "z"
+      ? spatialViz.component
+      : primaryRef?.component;
+
+  const effectiveColormap: string =
+    effectiveRepresentation === "phase"
+      ? "twilight"
+      : !isScalarQuantity && spatialViz.component === "direction"
+        ? DIRECTION_COLORMAP
+        : spatialViz.colormap;
+
+  const explicitRange = useMemo<readonly [number, number] | null>(() => {
+    if (
+      spatialViz.rangeMode === "manual" &&
+      spatialViz.rangeMin != null &&
+      spatialViz.rangeMax != null &&
+      spatialViz.rangeMax > spatialViz.rangeMin
+    ) {
+      return [spatialViz.rangeMin, spatialViz.rangeMax];
+    }
+    return null;
+  }, [spatialViz.rangeMax, spatialViz.rangeMin, spatialViz.rangeMode]);
+
+  const sliceResolution = useMemo(() => {
+    const requested =
+      spatialViz.planarQuality === "export"
+        ? Math.max(spatialViz.resolutionWidth, 96)
+        : spatialViz.resolutionWidth;
+    return Math.max(16, Math.min(160, Math.round(requested)));
+  }, [spatialViz.planarQuality, spatialViz.resolutionWidth]);
+
+  const chordCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const compareACanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const compareBCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const compareDiffCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const phaseRadRef = useRef<number>(phaseClock?.uniform.value ?? phaseSliderRad);
+
+  const primarySlice = useMemo(() => {
+    if (!primaryResolved.data) return null;
+    return sliceComplexMode2D(
+      toComplexMode3DSource(primaryResolved.data),
+      plane,
+      sliceFraction,
+      sliceResolution,
+    );
+  }, [plane, primaryResolved.data, sliceFraction, sliceResolution]);
+
+  const secondarySlice = useMemo(() => {
+    if (!secondaryResolved.data) return null;
+    return sliceComplexMode2D(
+      toComplexMode3DSource(secondaryResolved.data),
+      plane,
+      sliceFraction,
+      sliceResolution,
+    );
+  }, [plane, secondaryResolved.data, sliceFraction, sliceResolution]);
+
+  const isSquareNanodisk = useMemo(
+    () =>
+      isCircularNanodiskGeometry(primaryResolved.data, primarySlice) ||
+      isCircularNanodiskGeometry(secondaryResolved.data, secondarySlice),
+    [primaryResolved.data, primarySlice, secondaryResolved.data, secondarySlice],
+  );
+
+  // Live 2D engine inputs (`StandalonePlanarFieldViewer`)
+  const planar2DInputs = useMemo(() => {
+    if (mode !== "2d" || !primarySlice) return null;
+    const m0Dir = primaryResolved.data?.m0Dir ?? [0, 0, 1];
+    const scalarField = computeModeScalarField(
+      primarySlice.vector,
+      effectiveRepresentation,
+      phaseSliderRad,
+      m0Dir,
+      {
+        component: effectiveComponent ?? "transverse_1",
+        phasorConvention: primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+      },
+    );
+    const pixelCount = primarySlice.nu * primarySlice.nv;
+    const scalar = new Float32Array(pixelCount);
+    for (let i = 0; i < pixelCount; i += 1) {
+      scalar[i] = scalarField.values[i] ?? 0;
+    }
+    const worldVectors = isScalarQuantity
+      ? null
+      : rotateComplexVectorsByPhasor(
+          primarySlice.vector,
+          pixelCount,
+          phaseSliderRad,
+          primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+        );
+    // `modeDiagnostics` uses `1 = occupied, 0 = empty`, whereas `field-map`
+    // (`PLANAR_OCCUPANCY`) uses `0 = occupied, 1 = empty`.
+    const planarMask = Uint8Array.from(primarySlice.occupancyMask, (occ) =>
+      occ === 0 ? 1 : 0,
+    );
+    return {
+      bounds: [
+        primarySlice.uMin,
+        primarySlice.uMax,
+        primarySlice.vMin,
+        primarySlice.vMax,
+      ] as readonly [number, number, number, number],
+      sliceCoordinate: primarySlice.sliceCoordinate,
+      resolution: [primarySlice.nu, primarySlice.nv] as readonly [number, number],
+      scalar,
+      mask: planarMask,
+      worldVectors,
+      sampleIdentity: `${primaryRef?.id ?? "field"}:${plane}:${sliceFraction.toFixed(3)}:${effectiveRepresentation}:${effectiveComponent ?? "auto"}:${Math.round(phaseSliderRad * 100)}`,
+    };
+  }, [
+    effectiveComponent,
+    effectiveRepresentation,
+    isScalarQuantity,
+    mode,
+    phaseSliderRad,
+    plane,
+    primaryRef?.id,
+    primaryRef?.phasorConvention,
+    primaryResolved.data?.m0Dir,
+    primarySlice,
+    sliceFraction,
+  ]);
+
+  // Live 3D engine inputs (`StandaloneFieldViewport3D`)
+  const geometry3D = useMemo<StandaloneField3DGeometry | null>(() => {
+    if (mode !== "3d" || !primaryResolved.data) return null;
+    const field = primaryResolved.data;
+    const m0Dir = field.m0Dir ?? [0, 0, 1];
+    const scalarField = computeModeScalarField(
+      field.vector,
+      effectiveRepresentation,
+      phaseSliderRad,
+      m0Dir,
+      {
+        component: effectiveComponent ?? "transverse_1",
+        phasorConvention: primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+      },
+    );
+    const pointCount = scalarField.values.length;
+    const scalarValues = new Float32Array(pointCount);
+    for (let i = 0; i < pointCount; i += 1) {
+      scalarValues[i] = scalarField.values[i] ?? 0;
+    }
+    const vectorValues = isScalarQuantity
+      ? null
+      : rotateComplexVectorsByPhasor(
+          field.vector,
+          pointCount,
+          phaseSliderRad,
+          primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+        );
+
+    if (field.kind === "fdm-grid") {
+      const bounds: readonly [number, number, number, number, number, number] =
+        field.bounds ?? [0, field.nx * 5e-9, 0, field.ny * 5e-9, 0, field.nz * 5e-9];
+      return {
+        kind: "fdm-grid",
+        nx: field.nx,
+        ny: field.ny,
+        nz: field.nz,
+        bounds,
+        scalarValues,
+        vectorValues,
+      };
+    }
+
+    return {
+      kind: "fem-surface",
+      positions: field.positions,
+      triangles: field.triangles,
+      scalarValues,
+      vectorValues,
+    };
+  }, [
+    effectiveComponent,
+    effectiveRepresentation,
+    isScalarQuantity,
+    mode,
+    phaseSliderRad,
+    primaryRef?.phasorConvention,
+    primaryResolved.data,
+  ]);
+
+  const [chordZeroCrossings, setChordZeroCrossings] = useState<number>(0);
+
+  // Draw docked 1D chord cut (in 2D mode) and Mode A vs B comparison canvases
+  const drawAuxiliaryCanvases = useCallback(
+    (phaseRad: number) => {
+      phaseRadRef.current = phaseRad;
+      const m0Dir = primaryResolved.data?.m0Dir ?? [0, 0, 1];
+      const themeColors = resolveSpatialThemeColors(
+        chordCanvasRef.current ?? compareACanvasRef.current,
+      );
+
+      if (mode === "2d" && primarySlice) {
+        const chordCanvas = chordCanvasRef.current;
+        const chordCtx = chordCanvas?.getContext("2d");
+        if (chordCanvas && chordCtx) {
+          const chord = extractModeChordCut(primarySlice, chordAxis, chordFraction, phaseRad, m0Dir, {
+            component: effectiveComponent ?? "transverse_1",
+            phasorConvention: primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+          });
+          renderModeChordCutToCanvas(
+            chordCtx,
+            chord,
+            chordCanvas.width || 360,
+            chordCanvas.height || 76,
+            themeColors,
+          );
+          setChordZeroCrossings((prev) =>
+            prev === chord.zeroCrossings ? prev : chord.zeroCrossings,
+          );
+        }
+        return;
+      }
+
+      if (mode === "compare-ab" && primarySlice) {
+        const canvasA = compareACanvasRef.current;
+        const ctxA = canvasA?.getContext("2d");
+        if (canvasA && ctxA) {
+          renderSpatialMode2DToCanvas(ctxA, primarySlice, {
+            width: canvasA.width || 220,
+            height: canvasA.height || 220,
+            representation: effectiveRepresentation,
+            phaseRad,
+            component: effectiveComponent,
+            phasorConvention: primaryRef?.phasorConvention,
+            m0Dir,
+            colormap: effectiveColormap,
+            rangeMode: spatialViz.rangeMode,
+            explicitRange,
+            showColor: spatialViz.showColor,
+            rasterOpacity: spatialViz.rasterOpacity,
+            showNodes,
+            showArrows: false,
+            forceSquare: isSquareNanodisk,
+            theme: themeColors,
+          });
+        }
+
+        if (secondarySlice) {
+          const canvasB = compareBCanvasRef.current;
+          const ctxB = canvasB?.getContext("2d");
+          if (canvasB && ctxB) {
+            renderSpatialMode2DToCanvas(ctxB, secondarySlice, {
+              width: canvasB.width || 220,
+              height: canvasB.height || 220,
+              representation: effectiveRepresentation,
+              phaseRad,
+              component: secondaryRef?.component ?? effectiveComponent,
+              phasorConvention: secondaryRef?.phasorConvention,
+              m0Dir: secondaryResolved.data?.m0Dir ?? m0Dir,
+              colormap: effectiveColormap,
+              rangeMode: spatialViz.rangeMode,
+              explicitRange,
+              showColor: spatialViz.showColor,
+              rasterOpacity: spatialViz.rasterOpacity,
+              showNodes,
+              showArrows: false,
+              forceSquare: isSquareNanodisk,
+              theme: themeColors,
+            });
+          }
+
+          const diffCanvas = compareDiffCanvasRef.current;
+          const diffCtx = diffCanvas?.getContext("2d");
+          if (diffCanvas && diffCtx) {
+            const diff = computeModeSliceDifference(
+              primarySlice,
+              secondarySlice,
+              effectiveRepresentation,
+              phaseRad,
+              m0Dir,
+              {
+                component: effectiveComponent ?? "transverse_1",
+                phasorConvention: primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+                m0DirB: secondaryResolved.data?.m0Dir ?? m0Dir,
+                phasorConventionB:
+                  secondaryRef?.phasorConvention ?? primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
+              },
+            );
+            renderModeDifferenceToCanvas(diffCtx, diff, {
+              width: diffCanvas.width || 220,
+              height: diffCanvas.height || 220,
+              domainWidth: primarySlice.uMax - primarySlice.uMin,
+              domainHeight: primarySlice.vMax - primarySlice.vMin,
+              forceSquare: isSquareNanodisk,
+              theme: themeColors,
+            });
+          }
+        }
+      }
+    },
+    [
+      chordAxis,
+      chordFraction,
+      effectiveColormap,
+      effectiveComponent,
+      effectiveRepresentation,
+      explicitRange,
+      isSquareNanodisk,
+      mode,
+      primaryRef?.phasorConvention,
+      primaryResolved.data?.m0Dir,
+      primarySlice,
+      secondaryRef?.component,
+      secondaryRef?.phasorConvention,
+      secondaryResolved.data?.m0Dir,
+      secondarySlice,
+      showNodes,
+      spatialViz.rangeMode,
+      spatialViz.rasterOpacity,
+      spatialViz.showColor,
+    ],
+  );
+
+  useEffect(() => {
+    const initialPhase = phaseClock?.getLivePhaseRad() ?? phaseClock?.uniform.value ?? phaseSliderRad;
+    drawAuxiliaryCanvases(initialPhase);
+  }, [drawAuxiliaryCanvases, phaseClock, phaseSliderRad]);
+
+  useEffect(() => {
+    if (!phaseClock) return;
+    return phaseClock.subscribe(() => {
+      const next = phaseClock.uniform.value;
+      drawAuxiliaryCanvases(next);
+      setPhaseSliderRad(next);
+    });
+  }, [drawAuxiliaryCanvases, phaseClock]);
+
+  useEffect(() => {
+    if (!isPlaying) return;
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+
+    let rafId = 0;
+    let lastTime = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const omegaRadPerSec = Math.PI * 1.4;
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, Math.max(0, (now - lastTime) / 1000));
+      lastTime = now;
+      const nextPhase = (phaseRadRef.current + omegaRadPerSec * dt) % (Math.PI * 2);
+      if (phaseClock) {
+        phaseClock.setLivePhaseRad(nextPhase);
+      } else {
+        phaseRadRef.current = nextPhase;
+        setPhaseSliderRad(nextPhase);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+      phaseClock?.clearLivePhase(phaseRadRef.current);
+    };
+  }, [isPlaying, phaseClock]);
+
+  const handlePhaseSliderChange = useCallback(
+    (nextPhase: number) => {
+      setIsPlaying(false);
+      phaseRadRef.current = nextPhase;
+      setPhaseSliderRad(nextPhase);
+      if (phaseClock) {
+        phaseClock.syncCommittedPhase(nextPhase);
+      } else {
+        drawAuxiliaryCanvases(nextPhase);
+      }
+    },
+    [drawAuxiliaryCanvases, phaseClock],
+  );
+
+  // Review Focus #4: Analytic-only click notice when no simulated spatial eigenmode exists
+  if (primaryRef === null && !primaryResolved.data) {
+    if (analyticOnlyNotice) {
+      return (
+        <section
+          aria-label="Spatial mode viewer"
+          className={cn("fm-spatial-viewer", className)}
+          data-spatial-mode={mode}
+        >
+          <div className="fm-spatial-viewer__body">
+            <AnalyzeStateNotice
+              message={analyticOnlyNoticeMessage ?? DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE}
+              provenance="analytic-model"
+              state="missing"
+              title="Analytic dispersion / spectroscopy point"
+            />
+          </div>
+        </section>
+      );
+    }
+
+    return (
+      <section
+        aria-label="Spatial mode viewer"
+        className={cn("fm-spatial-viewer", className)}
+        data-spatial-mode={mode}
+      >
+        <div className="fm-spatial-viewer__body">
+          <AnalyzeStateNotice
+            message="Select an eigenmode, driven frequency peak, hysteresis field step, or trajectory slice to inspect its 2D/3D spatial profile."
+            state="missing"
+            title="No spatial field selected"
+          />
+        </div>
+      </section>
+    );
+  }
+
+  const titleLabel =
+    primaryRef?.label ??
+    primaryResolved.data?.label ??
+    (mode === "compare-ab" ? "Mode A vs B" : mode === "3d" ? "Analyze 3D" : "Analyze 2D");
+  const freqBadge = formatFrequencyGHz(primaryRef?.frequencyHz ?? primaryResolved.data?.frequencyHz);
+  const discretizationTag =
+    primaryResolved.data?.kind === "fem-surface"
+      ? "FEM surface"
+      : primaryResolved.data?.kind === "fdm-grid"
+        ? "FDM grid"
+        : primaryRef?.discretization?.toUpperCase() ?? "Field";
+
+  const quantityId = activeQuantity?.id ?? primaryRef?.quantityId ?? "m";
+  const canonicalUnit = activeQuantity?.unit ?? "1";
+  const isSavedRealField = primaryRef?.sourceKind === "saved-field";
+
+  return (
+    <section
+      aria-label={`Spatial mode viewer (${mode})`}
+      className={cn("fm-spatial-viewer", className)}
+      data-circular-nanodisk={isSquareNanodisk ? "true" : "false"}
+      data-spatial-engine={mode === "3d" ? "live-viewport-3d" : mode === "2d" ? "live-planar-2d" : "compare-ab"}
+      data-spatial-mode={mode}
+    >
+      <header className="fm-spatial-viewer__header">
+        <div className="fm-spatial-viewer__title-group">
+          <h3 className="fm-spatial-viewer__title" title={titleLabel}>
+            {titleLabel}
+          </h3>
+          {freqBadge ? <span className="fm-spatial-viewer__meta">{freqBadge}</span> : null}
+          <span className="fm-spatial-viewer__meta">{discretizationTag}</span>
+        </div>
+
+        <div className="fm-spatial-viewer__controls">
+          {!isSavedRealField ? (
+            <div aria-label="Scalar representation" className="fm-spatial-viewer__seg" role="group">
+              {REPRESENTATIONS.map((item) => (
+                <button
+                  aria-pressed={effectiveRepresentation === item.id}
+                  className="fm-spatial-viewer__seg-btn"
+                  key={item.id}
+                  onClick={() => {
+                    setRepresentation(item.id);
+                    if (item.id === "amplitude") {
+                      store.patchSpatialVisualization({ component: "magnitude" });
+                    } else if (
+                      item.id === "phasor" &&
+                      (spatialViz.component === "magnitude" || spatialViz.component === "direction")
+                    ) {
+                      store.patchSpatialVisualization({ component: "z" });
+                    }
+                  }}
+                  type="button"
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          {mode !== "3d" ? (
+            <div aria-label="Slice plane" className="fm-spatial-viewer__seg" role="group">
+              {PLANES.map((p) => (
+                <button
+                  aria-pressed={plane === p}
+                  className="fm-spatial-viewer__seg-btn"
+                  key={p}
+                  onClick={() => store.patchSpatialVisualization({ plane: p })}
+                  type="button"
+                >
+                  {p.toUpperCase()}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div aria-label="3D clip axis" className="fm-spatial-viewer__seg" role="group">
+              {CLIP_AXES.map((axis) => (
+                <button
+                  aria-pressed={clipEnabled && clipAxis === axis}
+                  className="fm-spatial-viewer__seg-btn"
+                  key={axis}
+                  onClick={() =>
+                    store.patchSpatialVisualization({
+                      clipAxis: axis,
+                      clipEnabled: !(clipEnabled && clipAxis === axis),
+                      clipPositionPercent:
+                        spatialViz.clipPositionPercent >= 99 ? 50 : spatialViz.clipPositionPercent,
+                    })
+                  }
+                  type="button"
+                >
+                  Clip {axis.toUpperCase()}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {mode !== "3d" ? (
+            <button
+              aria-pressed={showNodes}
+              className="fm-spatial-viewer__seg-btn"
+              onClick={() =>
+                store.patchSpatialVisualization({ showContours: !spatialViz.showContours })
+              }
+              type="button"
+            >
+              Contours
+            </button>
+          ) : (
+            <button
+              aria-pressed={showWireframe}
+              className="fm-spatial-viewer__seg-btn"
+              onClick={() => {
+                const nextStyle =
+                  spatialViz.surfaceRenderStyle3D === "surface" ? "surface+edges" : "surface";
+                store.patchSpatialVisualization({
+                  surfaceRenderStyle3D: nextStyle,
+                  showMesh: nextStyle !== "surface",
+                  showColor: true,
+                });
+              }}
+              type="button"
+            >
+              Mesh
+            </button>
+          )}
+
+          {mode !== "compare-ab" ? (
+            <button
+              aria-pressed={showArrows}
+              className="fm-spatial-viewer__seg-btn"
+              disabled={isScalarQuantity}
+              onClick={() =>
+                store.patchSpatialVisualization({ showArrows: !spatialViz.showArrows })
+              }
+              title={
+                isScalarQuantity
+                  ? "Vector arrows require a 3-component vector quantity"
+                  : "Toggle vector arrows"
+              }
+              type="button"
+            >
+              Arrows
+            </button>
+          ) : null}
+
+          {mode === "3d" ? (
+            <button
+              aria-label="Reset 3D camera"
+              className="fm-spatial-viewer__seg-btn"
+              onClick={() => setCameraResetNonce((n) => n + 1)}
+              title="Reset camera"
+              type="button"
+            >
+              <RotateCcw aria-hidden="true" size={11} />
+            </button>
+          ) : null}
+        </div>
+      </header>
+
+      <div className="fm-spatial-viewer__body">
+        {primaryResolved.loading ? (
+          <AnalyzeStateNotice
+            compact
+            message="Decoding spatial field buffer…"
+            state="loading"
+          />
+        ) : primaryResolved.error ? (
+          <AnalyzeStateNotice compact message={primaryResolved.error} state="error" />
+        ) : !primaryResolved.data ? (
+          <AnalyzeStateNotice
+            compact
+            message="Field reference is active, awaiting spatial sample payload from run data-plane."
+            state="partial"
+          />
+        ) : mode === "compare-ab" ? (
+          <div className="fm-spatial-viewer__compare-grid">
+            <div className="fm-spatial-viewer__compare-cell">
+              <div className="fm-spatial-viewer__compare-label">
+                <span>Mode A: {primaryRef?.label ?? "Primary"}</span>
+                {freqBadge ? <span>{freqBadge}</span> : null}
+              </div>
+              <div
+                className={cn(
+                  "fm-spatial-viewer__canvas-box",
+                  isSquareNanodisk && "fm-spatial-viewer__canvas-box--square",
+                )}
+              >
+                <canvas
+                  aria-label="Mode A spatial map"
+                  className="fm-spatial-viewer__canvas"
+                  height={220}
+                  ref={compareACanvasRef}
+                  width={220}
+                />
+              </div>
+            </div>
+
+            <div className="fm-spatial-viewer__compare-cell">
+              <div className="fm-spatial-viewer__compare-label">
+                <span>Mode B: {secondaryRef?.label ?? "Not selected"}</span>
+                {formatFrequencyGHz(secondaryRef?.frequencyHz ?? secondaryResolved.data?.frequencyHz) ? (
+                  <span>
+                    {formatFrequencyGHz(
+                      secondaryRef?.frequencyHz ?? secondaryResolved.data?.frequencyHz,
+                    )}
+                  </span>
+                ) : null}
+              </div>
+              {secondarySlice ? (
+                <div
+                  className={cn(
+                    "fm-spatial-viewer__canvas-box",
+                    isSquareNanodisk && "fm-spatial-viewer__canvas-box--square",
+                  )}
+                >
+                  <canvas
+                    aria-label="Mode B spatial map"
+                    className="fm-spatial-viewer__canvas"
+                    height={220}
+                    ref={compareBCanvasRef}
+                    width={220}
+                  />
+                </div>
+              ) : (
+                <AnalyzeStateNotice
+                  compact
+                  message="Pin or click a second mode in the overlap matrix to compare A vs B."
+                  state="missing"
+                  title="Select Mode B"
+                />
+              )}
+            </div>
+
+            <div className="fm-spatial-viewer__compare-cell fm-spatial-viewer__compare-cell--diff">
+              <div className="fm-spatial-viewer__compare-label">
+                <span>Diff (A − B)</span>
+                {isSquareNanodisk ? <span>1:1 disk</span> : null}
+              </div>
+              {secondarySlice ? (
+                <div
+                  className={cn(
+                    "fm-spatial-viewer__canvas-box",
+                    isSquareNanodisk && "fm-spatial-viewer__canvas-box--square",
+                  )}
+                >
+                  <canvas
+                    aria-label="Mode A minus B spatial difference"
+                    className="fm-spatial-viewer__canvas"
+                    height={220}
+                    ref={compareDiffCanvasRef}
+                    width={220}
+                  />
+                </div>
+              ) : (
+                <AnalyzeStateNotice
+                  compact
+                  message="Difference field activates once both Mode A and Mode B are loaded."
+                  state="missing"
+                  title="Awaiting Mode B"
+                />
+              )}
+            </div>
+          </div>
+        ) : mode === "2d" && planar2DInputs ? (
+          <>
+            <div className="fm-spatial-viewer__stage">
+              <StandalonePlanarFieldViewer
+                bounds={planar2DInputs.bounds}
+                canonicalUnit={canonicalUnit}
+                colormap={effectiveColormap}
+                component={isScalarQuantity ? "magnitude" : spatialViz.component}
+                mask={planar2DInputs.mask}
+                plane={plane}
+                quantityId={quantityId}
+                rangeMax={spatialViz.rangeMax}
+                rangeMin={spatialViz.rangeMin}
+                rangeMode={spatialViz.rangeMode}
+                rasterOpacity={spatialViz.rasterOpacity}
+                resolution={planar2DInputs.resolution}
+                sampleIdentity={planar2DInputs.sampleIdentity}
+                scalar={planar2DInputs.scalar}
+                showArrows={showArrows}
+                showColor={spatialViz.showColor}
+                showContours={showNodes}
+                showStreamlines={!isScalarQuantity && spatialViz.showStreamlines}
+                sliceCoordinate={planar2DInputs.sliceCoordinate}
+                targetLabel={activeQuantity?.label}
+                vectorBudget={spatialViz.vectorBudget}
+                vectorScale={spatialViz.vectorScale}
+                vectorStyle={{
+                  color: spatialViz.vectorMonochromeColor,
+                  colorMode: spatialViz.vectorColorMode,
+                  lengthMode: spatialViz.vectorLengthMode,
+                  opacity: spatialViz.vectorOpacity,
+                  thickness: spatialViz.vectorThickness,
+                }}
+                worldVectors={planar2DInputs.worldVectors}
+                onColormapChange={(nextColormap) =>
+                  store.patchSpatialVisualization({ colormap: nextColormap })
+                }
+                onRangeChange={(next) =>
+                  store.patchSpatialVisualization({
+                    rangeMode: next.mode,
+                    rangeMin: next.min,
+                    rangeMax: next.max,
+                  })
+                }
+              />
+            </div>
+
+            {primarySlice ? (
+              <div className="fm-spatial-viewer__chord">
+                <div className="fm-spatial-viewer__chord-header">
+                  <span>
+                    1D Chord Cut (<span className="fm-spatial-viewer__sym">Re</span> /{" "}
+                    <span className="fm-spatial-viewer__sym">Im</span> / |m̃|) · Zero crossings:{" "}
+                    <strong>{chordZeroCrossings}</strong>
+                  </span>
+                  <div className="fm-spatial-viewer__controls">
+                    <button
+                      aria-pressed={chordAxis === "u"}
+                      className="fm-spatial-viewer__seg-btn"
+                      onClick={() => setChordAxis("u")}
+                      type="button"
+                    >
+                      Horizontal
+                    </button>
+                    <button
+                      aria-pressed={chordAxis === "v"}
+                      className="fm-spatial-viewer__seg-btn"
+                      onClick={() => setChordAxis("v")}
+                      type="button"
+                    >
+                      Vertical
+                    </button>
+                    <input
+                      aria-label="Chord cut position"
+                      className="fm-spatial-viewer__slider"
+                      max={1}
+                      min={0}
+                      onChange={(e) => setChordFraction(Number(e.target.value))}
+                      step={0.02}
+                      type="range"
+                      value={chordFraction}
+                    />
+                  </div>
+                </div>
+                <canvas
+                  aria-label="1D chord cut profile"
+                  className="fm-spatial-viewer__chord-canvas"
+                  height={76}
+                  ref={chordCanvasRef}
+                  width={380}
+                />
+              </div>
+            ) : null}
+          </>
+        ) : mode === "3d" && geometry3D ? (
+          <div className="fm-spatial-viewer__stage">
+            <StandaloneFieldViewport3D
+              cameraResetNonce={cameraResetNonce}
+              canonicalUnit={canonicalUnit}
+              clipAxis={clipAxis}
+              clipEnabled={clipEnabled}
+              clipFlipped={spatialViz.clipFlipped}
+              clipPositionPercent={spatialViz.clipPositionPercent}
+              colormap={effectiveColormap}
+              component={isScalarQuantity ? "magnitude" : spatialViz.component}
+              geometry={geometry3D}
+              qualityProfile={spatialViz.qualityProfile3D}
+              quantityId={quantityId}
+              rangeMax={spatialViz.rangeMax}
+              rangeMin={spatialViz.rangeMin}
+              rangeMode={spatialViz.rangeMode}
+              rasterOpacity={spatialViz.rasterOpacity}
+              renderMode={spatialViz.renderMode3D}
+              showArrows={showArrows}
+              showColor={spatialViz.showColor}
+              surfaceRenderStyle={spatialViz.surfaceRenderStyle3D}
+              vectorBudget={spatialViz.vectorBudget}
+              vectorColorMode={spatialViz.vectorColorMode}
+              vectorLengthMode={spatialViz.vectorLengthMode}
+              vectorMonochromeColor={spatialViz.vectorMonochromeColor}
+              vectorOpacity={spatialViz.vectorOpacity}
+              vectorScale={spatialViz.vectorScale}
+              vectorThickness={spatialViz.vectorThickness}
+            />
+          </div>
+        ) : null}
+      </div>
+
+      <footer className="fm-spatial-viewer__footer">
+        {!isSavedRealField ? (
+          <div className="fm-spatial-viewer__slider-row">
+            <button
+              aria-label={isPlaying ? "Pause phase animation" : "Play phase animation"}
+              aria-pressed={isPlaying}
+              className="fm-spatial-viewer__seg-btn"
+              onClick={() => setIsPlaying((v) => !v)}
+              type="button"
+            >
+              {isPlaying ? <Pause aria-hidden="true" size={11} /> : <Play aria-hidden="true" size={11} />}
+              <span>φ</span>
+            </button>
+            <input
+              aria-label="Harmonic phase"
+              className="fm-spatial-viewer__slider"
+              max={Math.PI * 2}
+              min={0}
+              onChange={(e) => handlePhaseSliderChange(Number(e.target.value))}
+              step={0.05}
+              type="range"
+              value={phaseSliderRad}
+            />
+            <span>{formatPhaseDegrees(phaseSliderRad)}</span>
+          </div>
+        ) : null}
+
+        {mode === "3d" ? (
+          <div className="fm-spatial-viewer__slider-row">
+            <span>Clip</span>
+            <input
+              aria-label="3D clip plane position"
+              className="fm-spatial-viewer__slider"
+              max={1}
+              min={0.05}
+              onChange={(e) => {
+                const frac = Number(e.target.value);
+                store.patchSpatialVisualization({
+                  clipEnabled: frac < 0.995,
+                  clipPositionPercent: Math.round(frac * 100),
+                });
+              }}
+              step={0.02}
+              type="range"
+              value={clipFraction}
+            />
+            <span>{Math.round(clipFraction * 100)}%</span>
+          </div>
+        ) : (
+          <div className="fm-spatial-viewer__slider-row">
+            <span>Slice</span>
+            <input
+              aria-label="2D slice plane position"
+              className="fm-spatial-viewer__slider"
+              max={1}
+              min={0}
+              onChange={(e) =>
+                store.patchSpatialVisualization({ sliceFraction: Number(e.target.value) })
+              }
+              step={0.02}
+              type="range"
+              value={sliceFraction}
+            />
+            <span>{Math.round(sliceFraction * 100)}%</span>
+          </div>
+        )}
+      </footer>
+    </section>
+  );
+}

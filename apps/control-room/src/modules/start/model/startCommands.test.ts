@@ -96,6 +96,8 @@ describe("start commands", () => {
 
     await registry.execute("start.templates", WITH_PROJECTS);
     expect(startScreenStore.getSnapshot().section).toBe("templates");
+    await registry.execute("start.analyze", WITH_PROJECTS);
+    expect(startScreenStore.getSnapshot().section).toBe("analyze");
     await registry.execute("start.section.home", WITH_PROJECTS);
     expect(startScreenStore.getSnapshot().section).toBe("home");
   });
@@ -211,6 +213,9 @@ describe("start commands", () => {
     expect(pick({ key: "N", shiftKey: true })).toBe("start.new-fem");
     expect(pick({ key: "o" })).toBe("start.browse");
     expect(pick({ key: "3" })).toBe("start.section.import");
+    expect(pick({ key: "4" })).toBe("start.section.analyze");
+    expect(pick({ key: "5" })).toBe("start.section.learn");
+    expect(pick({ key: "A", shiftKey: true })).toBe("start.analyze");
     expect(pick({ key: "," })).toBe("start.section.settings");
 
     detach();

@@ -142,18 +142,46 @@ function auditChartIdleContracts() {
 
 function allowsChartDemandFrameOneShots(relativePath, content) {
   if (
-    relativePath !==
+    relativePath ===
     path.join("src", "shared", "analysis-charts", "EChartsCanvasSurface.tsx")
   ) {
-    return false;
+    return (
+      countOccurrences(content, "requestAnimationFrame(") === 1 &&
+      countOccurrences(content, "cancelAnimationFrame(frame)") === 2 &&
+      content.includes("observer = new ResizeObserver") &&
+      content.includes("observer?.disconnect()") &&
+      content.includes("ownerRef.current?.dispose()")
+    );
   }
-  return (
-    countOccurrences(content, "requestAnimationFrame(") === 1 &&
-    countOccurrences(content, "cancelAnimationFrame(frame)") === 2 &&
-    content.includes("observer = new ResizeObserver") &&
-    content.includes("observer?.disconnect()") &&
-    content.includes("ownerRef.current?.dispose()")
-  );
+  if (
+    relativePath ===
+    path.join("src", "modules", "analysis-plots", "DynamicStructureFactorView.tsx")
+  ) {
+    return (
+      countOccurrences(content, "requestAnimationFrame(") === 1 &&
+      countOccurrences(content, "cancelAnimationFrame(frame)") === 2 &&
+      content.includes("new ResizeObserver") &&
+      content.includes("resizeObserver?.disconnect()")
+    );
+  }
+  if (
+    relativePath ===
+    path.join(
+      "src",
+      "modules",
+      "analysis-plots",
+      "components",
+      "SpatialModeViewerPane.tsx",
+    )
+  ) {
+    return (
+      content.includes("if (!isPlaying) return;") &&
+      content.includes("(prefers-reduced-motion: reduce)") &&
+      countOccurrences(content, "requestAnimationFrame(") === 2 &&
+      countOccurrences(content, "cancelAnimationFrame(rafId)") === 1
+    );
+  }
+  return false;
 }
 
 function allowsViewport3DDemandFrameOneShots(relativePath, content) {

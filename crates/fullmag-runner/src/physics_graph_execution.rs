@@ -82,6 +82,8 @@ impl PhysicsGraphExecutionContext {
                 }
             }
             BackendPlanIR::FdmMultilayer(_)
+            | BackendPlanIR::FdmEigen(_)
+            | BackendPlanIR::FdmFrequencyResponse(_)
             | BackendPlanIR::FemEigen(_)
             | BackendPlanIR::AntennaExternalLeadInspection(_)
             | BackendPlanIR::FemFrequencyResponse(_) => {}

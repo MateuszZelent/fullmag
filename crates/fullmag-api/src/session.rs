@@ -1793,6 +1793,12 @@ pub(crate) fn default_current_live_state(req: &CurrentLiveSnapshotRequest) -> Se
         stage_execution_revision: 0,
         simulation_preparation_revision,
         region_realization_revisions: fullmag_authoring::RegionRealizationRevisions::default(),
+        applied_script: None,
+        scene_history: std::collections::VecDeque::new(),
+        script_restore_history: std::collections::VecDeque::new(),
+        script_revision: 0,
+        script_binding_id: String::new(),
+        binding_revision: 0,
     }
 }
 
@@ -2172,8 +2178,10 @@ fn is_antenna_field_only(current: &SessionStateResponse) -> bool {
 /// Inspection artifacts keep their existing independent, typed owner.
 fn clear_magnetic_carriers_for_field_only(current: &mut SessionStateResponse) {
     let magnetic = |quantity: &str| {
-        fullmag_quantities::quantity_spec(quantity).is_some_and(|spec| {
-            spec.domain == fullmag_quantities::QuantityDomain::MagneticOnly
+        fullmag_quantities::quantity_spec(quantity).is_some_and(|spec| match spec.domain {
+            fullmag_quantities::QuantityDomain::MagneticOnly => true,
+            fullmag_quantities::QuantityDomain::MechanicalDomain => true,
+            fullmag_quantities::QuantityDomain::FullDomain => false,
         })
     };
     let removed_latest: Vec<_> = current.latest_fields.entries()
@@ -7439,6 +7447,7 @@ mod tests {
             fixed_timestep: None,
             max_error: None,
             solver_policy: None,
+            gpu_override: None,
             relax_algorithm: None,
             relax_alpha: None,
             mesh_options: None,
@@ -7454,6 +7463,7 @@ mod tests {
             profile: None,
             frozen_spins_runtime_plan_binding: None,
             field_materialization_requirements: Vec::new(),
+            allow_canonical_scene_fallback: false,
         }
     }
 

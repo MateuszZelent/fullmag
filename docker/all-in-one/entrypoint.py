@@ -307,8 +307,28 @@ class StartupActivationOutcome(Exception):
         super().__init__(diagnostic.get("error", "startup activation outcome is unknown"))
 
 
+def _matches_cuda_arch_target(major, minor, raw_targets):
+    """Return True if a physical GPU (major.minor) matches at least one target."""
+    cap = int(major) * 10 + int(minor)
+    for token in re.split(r"[;,\s]+", raw_targets.strip()):
+        if not token:
+            continue
+        if token.lower() == "all":
+            return True
+        exact = re.fullmatch(r"([1-9][0-9]?)-real", token, re.IGNORECASE)
+        if exact:
+            if cap == int(exact.group(1)):
+                return True
+            continue
+        virtual = re.fullmatch(r"([1-9][0-9]?)(?:-virtual)?", token, re.IGNORECASE)
+        if virtual:
+            if cap >= int(virtual.group(1)):
+                return True
+    return False
+
+
 def _pin_dev_cuda_device():
-    """Scope the group's CUDA processes and physical inventory to one GPU."""
+    """Scope the group's CUDA processes and physical inventory to compatible GPUs."""
     target = os.environ.get("FULLMAG_DEV_CUDA_ARCHITECTURES")
     if not target or os.environ.get("FULLMAG_HOST_LEDGER_PROFILE") != "group-ledger-v1":
         return False
@@ -326,16 +346,21 @@ def _pin_dev_cuda_device():
         if device is None:
             raise RuntimeError("Could not verify the physical NVIDIA GPU inventory")
         device_uuid, major, minor = device.groups()
-        if target == f"{major}{minor}-real":
+        if _matches_cuda_arch_target(major, minor, target):
             matches.append("GPU-" + device_uuid[4:].lower())
-    if len(matches) != 1:
-        raise RuntimeError(f"DEV CUDA target {target} must match exactly one physical GPU, "
-                           f"found {len(matches)}")
+    if not matches:
+        raise RuntimeError(
+            f"DEV CUDA target {target} must match at least one physical GPU, found 0"
+        )
 
     # WSL exposes all GPUs to the container. The runtime's physical inventory
-    # must use the same UUID as the CUDA driver and the child solver processes.
-    os.environ["CUDA_VISIBLE_DEVICES"] = matches[0]
-    os.environ["FULLMAG_DEV_CUDA_DEVICE_UUID"] = matches[0]
+    # must use the same canonical UUID ordering as the CUDA driver and child workers.
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(matches)
+    os.environ["FULLMAG_DEV_CUDA_DEVICE_UUIDS"] = ",".join(matches)
+    if len(matches) == 1:
+        os.environ["FULLMAG_DEV_CUDA_DEVICE_UUID"] = matches[0]
+    else:
+        os.environ.pop("FULLMAG_DEV_CUDA_DEVICE_UUID", None)
     return True
 
 
@@ -347,8 +372,14 @@ def _probe_cuda_devices():
     count = ctypes.c_int()
     if driver.cuDeviceGetCount(ctypes.byref(count)) != 0 or count.value < 1:
         raise RuntimeError("No NVIDIA CUDA GPU available")
-    if pinned and count.value != 1:
-        raise RuntimeError("The CUDA driver did not expose exactly one pinned DEV GPU")
+    if pinned:
+        expected = len(
+            [u for u in os.environ.get("FULLMAG_DEV_CUDA_DEVICE_UUIDS", "").split(",") if u.strip()]
+        )
+        if expected > 0 and count.value != expected:
+            raise RuntimeError(
+                f"The CUDA driver exposed {count.value} DEV GPU(s), expected {expected}"
+            )
 
 
 def preflight():

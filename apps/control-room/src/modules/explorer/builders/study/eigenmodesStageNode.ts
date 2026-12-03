@@ -1,4 +1,5 @@
 import type { ExplorerNode, ModelTreeStudyStageSnapshot } from "../../explorerTypes";
+import type { ModelTreeResources } from "../explorerNodeContract";
 import { buildStudyStageBaseNode } from "./studyStageCommon";
 
 /**
@@ -8,12 +9,14 @@ import { buildStudyStageBaseNode } from "./studyStageCommon";
  */
 export function buildEigenmodesStageNode(
   stage: ModelTreeStudyStageSnapshot,
+  resources?: ModelTreeResources,
 ): ExplorerNode {
   return buildStudyStageBaseNode({
     badge: stage.artifactName ?? "modes",
     icon: "activity",
     kind: "study.stage.eigenmodes",
     label: `Eigenmodes ${stage.index + 1}`,
+    resources,
     stage,
   });
 }

@@ -9,6 +9,7 @@
 #include "cpu/mfem/interactions/interfacial_anisotropy.hpp"
 #include "cpu/mfem/interactions/interlayer_exchange.hpp"
 #include "cpu/mfem/interactions/zeeman_energy.hpp"
+#include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/relaxation/relaxation_math.hpp"
 #include "cpu/mfem/runtime/snapshot.hpp"
 #include "fem_common.hpp"
@@ -89,9 +90,28 @@ relaxation::EnergyDifference direct_energy_difference(
     accumulate_residual(
         current_stats.dmi_energy_joules,
         trial_stats.dmi_energy_joules);
-    accumulate_residual(
-        current_stats.magnetoelastic_energy_joules,
-        trial_stats.magnetoelastic_energy_joules);
+#if FULLMAG_HAS_MFEM_STACK
+    if (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active &&
+        ctx.cpu_mechanics->mode == kFemMechModeQuasistatic) {
+        double delta_mech = 0.0;
+        double operand_mech = 0.0;
+        if (!compute_cpu_mechanics_primal_dual_increment(
+                ctx, previous_m, trial_m, delta_mech, operand_mech, error)) {
+            result.delta_joules = result.absolute_term_sum_joules =
+                result.roundoff_bound_joules = std::numeric_limits<double>::quiet_NaN();
+            return result;
+        }
+        residual_delta += delta_mech;
+        residual_operand_abs += operand_mech +
+            std::abs(current_stats.magnetoelastic_energy_joules) +
+            std::abs(trial_stats.magnetoelastic_energy_joules);
+    } else
+#endif
+    {
+        accumulate_residual(
+            current_stats.magnetoelastic_energy_joules,
+            trial_stats.magnetoelastic_energy_joules);
+    }
     accumulate_residual(current_cubic_energy, trial_cubic_energy);
     if (!std::isfinite(residual_delta) || !std::isfinite(residual_operand_abs)) {
         error = std::string(algorithm_name) +

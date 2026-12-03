@@ -554,9 +554,9 @@ pub fn probe_native_fem_gpu_readiness() -> Result<HostRuntimeReadiness> {
     if !status.cpu_available {
         bail!("native FEM/GPU ABI has no usable FEM CPU lane");
     }
-    if status.visible_cuda_device_count != 1 || status.resolved_gpu_index < 0 {
+    if status.visible_cuda_device_count < 1 || status.resolved_gpu_index < 0 {
         bail!(
-            "native FEM/GPU ABI must expose exactly one resolved CUDA device (visible={}, resolved={})",
+            "native FEM/GPU ABI must expose at least one resolved CUDA device (visible={}, resolved={})",
             status.visible_cuda_device_count,
             status.resolved_gpu_index
         );
@@ -658,9 +658,9 @@ pub fn validate_native_fem_gpu_readiness(readiness: &HostRuntimeReadiness) -> Re
             status.reason_gpu
         );
     }
-    if status.visible_cuda_device_count != 1 || status.resolved_gpu_index < 0 {
+    if status.visible_cuda_device_count < 1 || status.resolved_gpu_index < 0 {
         bail!(
-            "native FEM/GPU ABI no longer exposes exactly one resolved CUDA device"
+            "native FEM/GPU ABI no longer exposes a resolved CUDA device"
         );
     }
     let expected_runtime_identity = native_fem_gpu_runtime_identity(
@@ -2321,14 +2321,46 @@ fn discover_nvidia_gpus(previous_devices: Option<&[GpuDeviceSnapshot]>) -> Resul
     let stdout = String::from_utf8(output).context("nvidia-smi output is not UTF-8")?;
     let mut devices = parse_nvidia_smi_output(&stdout, includes_mig_mode)?;
     if std::env::var("FULLMAG_HOST_LEDGER_PROFILE").as_deref() == Ok("group-ledger-v1") {
-        if let Ok(selected) = std::env::var("FULLMAG_DEV_CUDA_DEVICE_UUID") {
-            devices.retain(|device| selected.eq_ignore_ascii_case(&device.uuid));
-            let [device] = devices.as_mut_slice() else {
-                bail!("the pinned DEV CUDA UUID is missing or ambiguous in the NVIDIA inventory");
-            };
-            device.uuid = selected;
-            // CUDA_VISIBLE_DEVICES exposes this single GPU at ordinal zero.
-            device.local_ordinal = Observation::Available { value: 0 };
+        let selected_uuids: Vec<String> = if let Ok(list) =
+            std::env::var("FULLMAG_DEV_CUDA_DEVICE_UUIDS")
+        {
+            list.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else if let Ok(single) = std::env::var("FULLMAG_DEV_CUDA_DEVICE_UUID") {
+            let trimmed = single.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_string()]
+            }
+        } else {
+            Vec::new()
+        };
+        if !selected_uuids.is_empty() {
+            let mut ordered_devices = Vec::with_capacity(selected_uuids.len());
+            for (ordinal, target_uuid) in selected_uuids.iter().enumerate() {
+                let mut matches: Vec<GpuDeviceSnapshot> = devices
+                    .iter()
+                    .filter(|device| target_uuid.eq_ignore_ascii_case(&device.uuid))
+                    .cloned()
+                    .collect();
+                if matches.len() != 1 {
+                    bail!(
+                        "the pinned DEV CUDA UUID {target_uuid} is missing or ambiguous in the NVIDIA inventory"
+                    );
+                }
+                let mut device = matches.remove(0);
+                device.uuid = target_uuid.clone();
+                // CUDA_VISIBLE_DEVICES exposes the pinned UUID list at ordinals 0..N.
+                device.local_ordinal = Observation::Available {
+                    value: u32::try_from(ordinal).unwrap_or(0),
+                };
+                ordered_devices.push(device);
+            }
+            devices = ordered_devices;
         }
     }
     let mig_enabled = if includes_mig_mode {

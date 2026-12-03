@@ -456,6 +456,56 @@
         "problem_ir": "antenna_spectrum_requests"
       },
       {
+        "python": "Problem.elasticity_modules",
+        "type": "Sequence[ObjectElasticityModule]",
+        "default": "()",
+        "si_unit": "mixed",
+        "validation": "object-scoped multidomain linear elasticity modules (unique IDs and object bindings)",
+        "meaning": "object-scoped multidomain linear elasticity modules (unique IDs and object bindings)",
+        "backend_support": "object-scoped multidomain linear elasticity modules (unique IDs and object bindings)",
+        "problem_ir": "elasticity_modules"
+      },
+      {
+        "python": "Problem.magnetoelastic_modules",
+        "type": "Sequence[ObjectMagnetoelasticModule]",
+        "default": "()",
+        "si_unit": "mixed",
+        "validation": "object-scoped ferromagnet magnetoelastic coupling modules (FM objects only)",
+        "meaning": "object-scoped ferromagnet magnetoelastic coupling modules (FM objects only)",
+        "backend_support": "object-scoped ferromagnet magnetoelastic coupling modules (FM objects only)",
+        "problem_ir": "magnetoelastic_modules"
+      },
+      {
+        "python": "Problem.solids",
+        "type": "Sequence[NonMagneticSolid]",
+        "default": "()",
+        "si_unit": "mixed",
+        "validation": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule",
+        "meaning": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule",
+        "backend_support": "non-magnetic elastic solid domains with optional ElasticMaterial auto-deriving ObjectElasticityModule",
+        "problem_ir": "physics_objects"
+      },
+      {
+        "python": "Problem.acoustic_drives",
+        "type": "Sequence[AcousticDrive]",
+        "default": "()",
+        "si_unit": "mixed",
+        "validation": "IDT, picosecond laser, and harmonic surface acoustic drives",
+        "meaning": "IDT, picosecond laser, and harmonic surface acoustic drives",
+        "backend_support": "IDT, picosecond laser, and harmonic surface acoustic drives",
+        "problem_ir": "acoustic_drives"
+      },
+      {
+        "python": "Problem.equilibrium_mechanical_state",
+        "type": "EquilibriumMechanicalState | None",
+        "default": "None",
+        "si_unit": "mixed",
+        "validation": "optional certified equilibrium mechanical state handoff from quasistatic relaxation",
+        "meaning": "optional certified equilibrium mechanical state handoff from quasistatic relaxation",
+        "backend_support": "optional certified equilibrium mechanical state handoff from quasistatic relaxation",
+        "problem_ir": "equilibrium_mechanical_state"
+      },
+      {
         "python": "Problem.exchange_bias_interfaces",
         "type": "Sequence[ExchangeBiasInterface]",
         "default": "()",

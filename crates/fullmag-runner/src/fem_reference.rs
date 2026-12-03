@@ -81,6 +81,7 @@ pub(crate) fn execute_reference_fem_with_context(
     live: Option<LiveStepConsumer<'_>>,
     artifact_writer: Option<ArtifactPipelineSender>,
 ) -> Result<ExecutedRun, RunError> {
+    crate::validate_fem_plan_mechanics_execution_support(plan)?;
     if !plan.mask_field_term_bases.is_empty() {
         // This path applies no prescribed drive terms; never run without the mask.
         return Err(RunError {

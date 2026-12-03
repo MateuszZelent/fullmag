@@ -772,7 +772,21 @@ pub struct StepStats {
     pub e_dmi: f64,
     #[serde(default, alias = "E_rotated_dmi")]
     pub e_rotated_dmi: f64,
+    #[serde(default, alias = "E_mel")]
+    pub e_mel: f64,
+    #[serde(default, alias = "E_el")]
+    pub e_el: f64,
+    #[serde(default, alias = "E_kin_el")]
+    pub e_kin_el: f64,
     pub e_total: f64,
+    #[serde(default)]
+    pub elastic_residual_norm: f64,
+    #[serde(default)]
+    pub mech_amg_coarse_relax_type: i32,
+    #[serde(default)]
+    pub mech_max_pcg_iters: u32,
+    #[serde(default)]
+    pub mech_dt_refactor_count: u32,
     pub max_dm_dt: f64,
     /// Maximum total dynamic RHS norm in 1/s.
     ///
@@ -1189,7 +1203,14 @@ impl Default for StepStats {
             e_ani: 0.0,
             e_dmi: 0.0,
             e_rotated_dmi: 0.0,
+            e_mel: 0.0,
+            e_el: 0.0,
+            e_kin_el: 0.0,
             e_total: 0.0,
+            elastic_residual_norm: 0.0,
+            mech_amg_coarse_relax_type: 0,
+            mech_max_pcg_iters: 0,
+            mech_dt_refactor_count: 0,
             max_dm_dt: 0.0,
             max_rhs_norm_per_s: 0.0,
             max_rhs_all_norm_per_s: 0.0,
@@ -1900,7 +1921,6 @@ mod all_in_gpu_fem_transfer_audit_tests {
 
 /// Native reducers expose aggregate DMI energy. In a rotated-only plan the
 /// aggregate is also the exact rotated component; it must not be zeroed.
-#[cfg(any(test, feature = "cuda", feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) fn split_rotated_only_dmi_energy(rotated_dmi_only: bool, aggregate: f64) -> (f64, f64) {
     (aggregate, if rotated_dmi_only { aggregate } else { 0.0 })
 }
@@ -2010,10 +2030,11 @@ impl StepStats {
             e_ani: self.e_ani,
             e_dmi: self.e_dmi,
             e_rotated_dmi: self.e_rotated_dmi,
-            e_el: 0.0,
-            e_kin_el: 0.0,
+            e_mel: self.e_mel,
+            e_el: self.e_el,
+            e_kin_el: self.e_kin_el,
             e_total: self.e_total,
-            elastic_residual_norm: 0.0,
+            elastic_residual_norm: self.elastic_residual_norm,
             max_dm_dt: self.max_dm_dt,
             max_h_eff: self.max_h_eff,
             max_h_demag: self.max_h_demag,
@@ -2777,6 +2798,8 @@ impl FemStageExecutionContext {
             }
             fullmag_ir::BackendPlanIR::Fdm(_)
             | fullmag_ir::BackendPlanIR::FdmMultilayer(_)
+            | fullmag_ir::BackendPlanIR::FdmEigen(_)
+            | fullmag_ir::BackendPlanIR::FdmFrequencyResponse(_)
             | fullmag_ir::BackendPlanIR::AntennaExternalLeadInspection(_)
             | fullmag_ir::BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
             | fullmag_ir::BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | fullmag_ir::BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => {
@@ -3067,6 +3090,8 @@ impl StageFemMeshAsset {
             }
             fullmag_ir::BackendPlanIR::Fdm(_)
             | fullmag_ir::BackendPlanIR::FdmMultilayer(_)
+            | fullmag_ir::BackendPlanIR::FdmEigen(_)
+            | fullmag_ir::BackendPlanIR::FdmFrequencyResponse(_)
             | fullmag_ir::BackendPlanIR::AntennaExternalLeadInspection(_)
             | fullmag_ir::BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
             | fullmag_ir::BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | fullmag_ir::BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => None,
@@ -3669,6 +3694,135 @@ pub struct FdmGpuPrecisionPolicyReceipt {
     pub accounting_valid: bool,
 }
 
+/// CUDA's wait scheduling policy captured when a native GPU backend is created.
+/// `effective_mode = auto` reports CUDA's runtime policy, not which heuristic
+/// branch it chooses for any particular synchronization wait.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CudaWaitModeProvenance {
+    pub schema_version: String,
+    pub requested_mode: CudaWaitModeRequest,
+    pub resolution: CudaWaitModeResolution,
+    pub effective_mode: CudaWaitModeEffective,
+    /// Raw `cudaDeviceScheduleMask` bits returned by `cudaGetDeviceFlags`.
+    pub schedule_flags: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CudaWaitModeRequest {
+    Default,
+    Spin,
+    Yield,
+    Blocking,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CudaWaitModeResolution {
+    CudaDefault,
+    Requested,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CudaWaitModeEffective {
+    Auto,
+    Spin,
+    Yield,
+    Blocking,
+    Unknown,
+}
+
+impl CudaWaitModeProvenance {
+    pub(crate) fn from_native_codes(
+        requested_mode: u32,
+        resolution: u32,
+        effective_mode: u32,
+        schedule_flags: u32,
+    ) -> Result<Self, &'static str> {
+        let requested_mode = match requested_mode {
+            0 => CudaWaitModeRequest::Default,
+            1 => CudaWaitModeRequest::Spin,
+            2 => CudaWaitModeRequest::Yield,
+            3 => CudaWaitModeRequest::Blocking,
+            _ => return Err("unknown_requested_mode"),
+        };
+        let resolution = match resolution {
+            0 if requested_mode == CudaWaitModeRequest::Default => {
+                CudaWaitModeResolution::CudaDefault
+            }
+            1 if requested_mode != CudaWaitModeRequest::Default => {
+                CudaWaitModeResolution::Requested
+            }
+            _ => return Err("requested_mode_resolution_mismatch"),
+        };
+        let effective_mode = match (effective_mode, schedule_flags) {
+            (0, 0) => CudaWaitModeEffective::Auto,
+            (1, 1) => CudaWaitModeEffective::Spin,
+            (2, 2) => CudaWaitModeEffective::Yield,
+            (4, 4) => CudaWaitModeEffective::Blocking,
+            (u32::MAX, flags) if !matches!(flags, 0 | 1 | 2 | 4) => {
+                CudaWaitModeEffective::Unknown
+            }
+            _ => return Err("effective_mode_flags_mismatch"),
+        };
+        Ok(Self {
+            schema_version: "fullmag.cuda_wait_mode_provenance.v1".to_string(),
+            requested_mode,
+            resolution,
+            effective_mode,
+            schedule_flags,
+        })
+    }
+}
+
+#[cfg(test)]
+mod cuda_wait_mode_provenance_tests {
+    use super::{
+        CudaWaitModeEffective, CudaWaitModeProvenance, CudaWaitModeRequest,
+        CudaWaitModeResolution,
+    };
+
+    #[test]
+    fn captures_default_resolution_and_cuda_effective_auto() {
+        let provenance = CudaWaitModeProvenance::from_native_codes(0, 0, 0, 0).unwrap();
+
+        assert_eq!(provenance.requested_mode, CudaWaitModeRequest::Default);
+        assert_eq!(provenance.resolution, CudaWaitModeResolution::CudaDefault);
+        assert_eq!(provenance.effective_mode, CudaWaitModeEffective::Auto);
+        assert_eq!(provenance.schedule_flags, 0);
+    }
+
+    #[test]
+    fn captures_explicit_mode_and_retains_unknown_future_schedule_flags() {
+        let explicit = CudaWaitModeProvenance::from_native_codes(3, 1, 4, 4).unwrap();
+        assert_eq!(explicit.requested_mode, CudaWaitModeRequest::Blocking);
+        assert_eq!(explicit.resolution, CudaWaitModeResolution::Requested);
+        assert_eq!(explicit.effective_mode, CudaWaitModeEffective::Blocking);
+
+        let future = CudaWaitModeProvenance::from_native_codes(0, 0, u32::MAX, 3).unwrap();
+        assert_eq!(future.effective_mode, CudaWaitModeEffective::Unknown);
+        assert_eq!(future.schedule_flags, 3);
+    }
+
+    #[test]
+    fn rejects_requested_mode_resolution_mismatch() {
+        assert_eq!(
+            CudaWaitModeProvenance::from_native_codes(0, 1, 0, 0),
+            Err("requested_mode_resolution_mismatch")
+        );
+        assert_eq!(
+            CudaWaitModeProvenance::from_native_codes(1, 0, 1, 1),
+            Err("requested_mode_resolution_mismatch")
+        );
+        assert_eq!(
+            CudaWaitModeProvenance::from_native_codes(0, 0, u32::MAX, 1),
+            Err("effective_mode_flags_mismatch")
+        );
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FdmGpuExecutionReceipt {
     pub requested: String,
@@ -3696,6 +3850,8 @@ pub struct FdmGpuExecutionReceipt {
     pub gpu_workspace: Option<FdmGpuWorkspaceTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precision_policy: Option<FdmGpuPrecisionPolicyReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_wait_mode: Option<CudaWaitModeProvenance>,
     pub validation_state: String,
     pub accounting_valid: bool,
 }
@@ -3880,6 +4036,7 @@ impl FdmGpuExecutionReceipt {
             local_pipeline: None,
             gpu_workspace: None,
             precision_policy: None,
+            cuda_wait_mode: None,
             validation_state: "unvalidated".to_string(),
             accounting_valid: false,
         }
@@ -4121,6 +4278,10 @@ mod fdm_gpu_execution_receipt_contract_tests {
                 },
                 accounting_valid: true,
             }),
+            cuda_wait_mode: Some(
+                CudaWaitModeProvenance::from_native_codes(0, 0, 0, 0)
+                    .expect("valid CUDA default policy"),
+            ),
             validation_state: "unvalidated".into(),
             accounting_valid: true,
         });
@@ -4130,6 +4291,10 @@ mod fdm_gpu_execution_receipt_contract_tests {
         assert_eq!(receipt["requested"], "gpu");
         assert_eq!(receipt["resolved"], "device_resident");
         assert_eq!(receipt["executed"], "cuda_fdm");
+        assert_eq!(receipt["cuda_wait_mode"]["requested_mode"], "default");
+        assert_eq!(receipt["cuda_wait_mode"]["resolution"], "cuda_default");
+        assert_eq!(receipt["cuda_wait_mode"]["effective_mode"], "auto");
+        assert_eq!(receipt["cuda_wait_mode"]["schedule_flags"], 0);
         assert_eq!(receipt["fallback_count"], 0);
         assert_eq!(
             receipt["transfer_counts"]["observation_full_vector_d2h_count"],
@@ -4210,6 +4375,8 @@ pub struct FemGpuExecutionReceipt {
     pub hot_loop_compute_h2d_bytes: u64,
     pub hot_loop_compute_d2h_bytes: u64,
     pub hot_loop_compute_host_sync_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_wait_mode: Option<CudaWaitModeProvenance>,
     pub accounting_valid: bool,
 }
 
@@ -4273,7 +4440,7 @@ impl FemGpuMinimizerExecutionReceipt {
             || receipt.required_operator_mask & time_evolution_bits != 0
             || receipt.requested != "strict_device"
             || receipt.precision != "double"
-            || receipt.device_ordinal != 0
+            || receipt.device_ordinal < 0
         {
             return Err("fem_gpu_minimizer_receipt_identity_mismatch");
         }
@@ -4310,6 +4477,10 @@ mod fem_gpu_execution_receipt_contract_tests {
             hot_loop_compute_h2d_bytes: 24,
             hot_loop_compute_d2h_bytes: 24,
             hot_loop_compute_host_sync_count: 2,
+            cuda_wait_mode: Some(
+                CudaWaitModeProvenance::from_native_codes(3, 1, 4, 4)
+                    .expect("valid explicitly applied CUDA blocking policy"),
+            ),
             accounting_valid: true,
         });
 
@@ -4319,6 +4490,10 @@ mod fem_gpu_execution_receipt_contract_tests {
         assert_eq!(receipt["resolved"], "hybrid_cpu_poisson");
         assert_eq!(receipt["executed"], "cuda_fem_hybrid_cpu_poisson");
         assert_eq!(receipt["execution_class"], "hybrid_cpu_poisson");
+        assert_eq!(receipt["cuda_wait_mode"]["requested_mode"], "blocking");
+        assert_eq!(receipt["cuda_wait_mode"]["resolution"], "requested");
+        assert_eq!(receipt["cuda_wait_mode"]["effective_mode"], "blocking");
+        assert_eq!(receipt["cuda_wait_mode"]["schedule_flags"], 4);
         assert_eq!(receipt["executed_host_operator_mask"], 0x204);
         assert_eq!(receipt["hot_loop_compute_d2h_bytes"], 24);
     }
@@ -4392,6 +4567,7 @@ mod fem_gpu_execution_receipt_contract_tests {
             hot_loop_compute_h2d_bytes: 0,
             hot_loop_compute_d2h_bytes: 0,
             hot_loop_compute_host_sync_count: 0,
+            cuda_wait_mode: None,
             accounting_valid: true,
         }
     }
@@ -4648,6 +4824,9 @@ pub struct FdmFftExecutionProvenance {
     pub plan_mode: String,
     pub thread_count: Option<u32>,
     pub workspace_layout: String,
+    /// Dimensions of the FFT actually used by the native single-grid backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padded_counts: Option<[u32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_telemetry: Option<FdmFftRuntimeTelemetry>,
 }
@@ -4747,6 +4926,10 @@ pub struct ExecutionProvenance {
     /// Native accounting for accepted PG-BB/NCG steps, without RK operators.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_gpu_minimizer_execution_receipt: Option<FemGpuMinimizerExecutionReceipt>,
+    /// Parent-mesh vertex indices corresponding 1:1 with FEM mechanical SubMesh vertices
+    /// (used for `scope: "mech_submesh"` snapshot metadata and FMVP v5 ExplicitNodeIndices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_mech_submesh_node_indices: Option<Vec<u32>>,
     /// Legacy compatibility observations retained for historical artifacts.
     /// Physics-graph realization must never infer an executed module from a
     /// kind-only observation.
@@ -4963,6 +5146,46 @@ pub struct ExecutionProvenance {
     /// Measured body-only Fredkin-Koehler FEM/BEM operator provenance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_bem_demag: Option<FemBemDemagProvenance>,
+    /// ADR-0032 explicit execution realization identifier (e.g. "fdm_cpu_native_hpc").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_realization: Option<String>,
+    /// Resolved sparse direct/iterative linear solver identifier
+    /// (e.g. "mkl_pardiso_incore" | "mkl_pardiso_ooc").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_linear_solver: Option<String>,
+    /// Native CPU HPC (`fdm_cpu_native_hpc`) SIMD/OpenMP/MKL/OpenMPI provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fdm_cpu_native_hpc: Option<FdmCpuNativeHpcProvenance>,
+    /// Multi-GPU selection, reservation, and device resolution provenance (ADR 0090).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_selection: Option<fullmag_ir::GpuSelectionProvenanceIR>,
+}
+
+/// Runtime provenance emitted by the explicit ADR-0032 `fdm_cpu_native_hpc` engine.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FdmCpuNativeHpcProvenance {
+    pub simd_isa: String,
+    pub avx512_supported: bool,
+    pub brick_tile: [u32; 3],
+    pub omp_max_threads: u32,
+    pub proc_maps_has_libgomp: bool,
+    pub proc_maps_has_libiomp5: bool,
+    pub mkl_mtype: i64,
+    pub mkl_ooc_mode: i64,
+    pub mkl_iparm_23: i64,
+    pub mkl_iparm_24: i64,
+    pub mkl_iparm_59: i64,
+    pub mkl_csr_storage: String,
+    pub n_dof: u32,
+    pub rbm_modes: u32,
+    pub mpi_world_size: i32,
+    pub mpi_rank: i32,
+    pub mpi_grid: [i32; 3],
+    pub mpi_halo_width: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpi_parity_rel_u_diff: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpi_parity_rel_e_el_diff: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -5160,7 +5383,16 @@ pub(crate) struct FieldSnapshot {
 }
 
 impl FieldSnapshot {
+    pub(crate) fn component_major_values(values: &[f64], components: usize) -> impl Iterator<Item = f64> + '_ {
+        let values = &values[..values.len() / components * components];
+        (0..components).flat_map(move |axis| values.iter().skip(axis).step_by(components).copied())
+    }
+
     pub(crate) fn flatten_vec3(values: Vec<[f64; 3]>) -> Vec<f64> {
+        values.into_iter().flatten().collect()
+    }
+
+    pub(crate) fn flatten_vec6(values: Vec<[f64; 6]>) -> Vec<f64> {
         values.into_iter().flatten().collect()
     }
 
@@ -5688,6 +5920,10 @@ mod tests {
             solver_policy: None,
             magnetostatic_bc: Default::default(),
             mtj_interfaces: None,
+            include_mechanics: false,
+            mechanical_plan: None,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         }
     }
 
@@ -5741,6 +5977,10 @@ mod tests {
             demag_solver_policy: None,
             periodic_constraint_sets: Vec::new(),
             equilibrium_provenance: None,
+            include_mechanics: false,
+            mechanical_plan: None,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         }
     }
 

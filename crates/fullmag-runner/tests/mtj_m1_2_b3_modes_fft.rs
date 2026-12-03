@@ -579,6 +579,7 @@ fn b3_gyrotropic_ringdown_problem(dt_s: f64, sample_period_s: f64) -> ProblemIR 
                 },
             ],
         },
+        mechanics: None,
     };
     ir
 }
@@ -769,6 +770,7 @@ fn benchmark_b3_ghz_pulse_and_spatial_fft_mode_map() {
                 },
             ],
         },
+        mechanics: None,
     };
     let pulse_ir = with_runtime_device(pulse_ir, "cpu");
     let pulse_dir = TempDirGuard::new("ghz-pulse-cpu");

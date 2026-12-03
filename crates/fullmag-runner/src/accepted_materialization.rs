@@ -770,9 +770,15 @@ pub fn validate_accepted_state_execution_provenance(
         (BackendPlanIR::Fdm(plan), RuntimeEngineId::FdmCpuReference) => {
             ("fdm_cpu_reference", plan.precision)
         }
+        (BackendPlanIR::Fdm(plan), RuntimeEngineId::FdmCpuNativeHpc) => {
+            ("fdm_cpu_native_hpc", plan.precision)
+        }
         (BackendPlanIR::Fdm(plan), RuntimeEngineId::FdmCuda) => ("fdm_cuda", plan.precision),
         (BackendPlanIR::FdmMultilayer(plan), RuntimeEngineId::FdmCpuReference) => {
             ("cpu_reference_multilayer", plan.precision)
+        }
+        (BackendPlanIR::FdmMultilayer(plan), RuntimeEngineId::FdmCpuNativeHpc) => {
+            ("fdm_cpu_native_hpc", plan.precision)
         }
         (BackendPlanIR::FdmMultilayer(plan), RuntimeEngineId::FdmCuda) => {
             ("fdm_multilayer_cuda", plan.precision)
@@ -815,6 +821,9 @@ fn validate_execution_engine_provenance(
         .unwrap_or_default();
     let matches_lane = match expected_engine {
         "fdm_cpu_reference" => matches!(actual, "cpu_reference" | "fdm_cpu_reference"),
+        "fdm_cpu_native_hpc" => {
+            matches!(actual, "fdm_cpu_native_hpc" | "fdm_multilayer_cpu_native_hpc")
+        }
         "fdm_cuda" => matches!(actual, "cuda_fdm" | "fdm_cuda"),
         "fdm_multilayer_cuda" => matches!(
             actual,

@@ -239,7 +239,7 @@ function makeFieldVectorV5Buffer({
   view.setUint8(6, 6);
   view.setUint32(8, metadataLength, true);
   view.setUint32(12, values.length, true);
-  view.setUint32(16, 1, true);
+  view.setUint32(16, Math.max(1, Math.floor(values.length / 6)), true);
   view.setUint32(20, 1, true);
   view.setUint32(24, 1, true);
   new Uint8Array(buffer, 28, 16).set(quantityIdBytes.subarray(0, 16));
@@ -745,5 +745,28 @@ describe("decodeFieldVector", () => {
     expect(() => decodeFieldVector(buffer)).toThrow(
       /Unsupported FMVP value kind: expected 1 or 2, got 3/,
     );
+  });
+
+  it("decodes FMVP v5 mechanical_domain payloads with explicit node indices", () => {
+    const buffer = makeFieldVectorV5Buffer({
+      indexing: 1,
+      nodeIndices: [0, 1, 4, 5],
+      quantityId: "sigma",
+      scopeKind: "mechanical_domain",
+      values: [
+        10, 20, 30, 1, 2, 3,
+        11, 21, 31, 4, 5, 6,
+        12, 22, 32, 7, 8, 9,
+        13, 23, 33, 10, 11, 12,
+      ],
+    });
+    const decoded = decodeFieldVector(buffer);
+    expect(decoded.quantityId).toBe("sigma");
+    expect(decoded.nComp).toBe(6);
+    expect(decoded.pointCount).toBe(4);
+    expect(decoded.scopeKind).toBe("mechanical_domain");
+    expect(decoded.indexing).toBe("explicit_node_indices");
+    expect(Array.from(decoded.nodeIndices ?? [])).toEqual([0, 1, 4, 5]);
+    expect(decoded.valueCount).toBe(24);
   });
 });

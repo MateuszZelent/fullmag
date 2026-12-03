@@ -1,0 +1,204 @@
+#pragma once
+
+/*
+ * FEM CPU elastodynamics time integrators:
+ *   - Explicit Central Difference with centered-velocity damping -D_L V^{n+1/2}
+ *     (O(dt^2) accuracy vs exp(-d t / m), spectral CFL power-iteration guard),
+ *   - Implicit Generalized-alpha in mass-scaled [kg] Chung-Hulbert form
+ *     (1 - alpha_m = (2 - rho_inf) / (1 + rho_inf), lossless energy drift <= 1e-13
+ *      at rho_inf = 1.0, D = 0),
+ *   - Stiffness filter phi_stiff(dt / dt_CFL) for RK predictor sub-stages and
+ *     cubic Hermite U(s) interpolation for 1-iteration Defect-Correction coupled RK4/RK45,
+ *   - Full transaction snapshot/rollback for adaptive RK step rejection.
+ */
+
+#include "core/fem_mechanical_mesh.hpp"
+#include "core/fem_mechanical_solver_policy.hpp"
+#include "cpu/mfem/mechanics/absorbers_drives_fdt.hpp"
+#include "cpu/mfem/mechanics/elastic_operators.hpp"
+#include "cpu/mfem/mechanics/mkl_pardiso_solver.hpp"
+#include "cpu/mfem/mechanics/mumps_elastic_solver.hpp"
+#include "cpu/mfem/mechanics/quasistatic_mechanics.hpp"
+#include "fullmag_fem.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#if FULLMAG_HAS_MFEM_STACK
+#include <mfem.hpp>
+#endif
+
+namespace fullmag::fem {
+
+#if FULLMAG_HAS_MFEM_STACK
+
+struct ElastodynamicsStepDiagnostics {
+    double dt_s = 0.0;
+    double dt_cfl_s = 0.0;
+    double linear_rel_residual = 0.0;
+    int linear_iterations = 0;
+    double e_el_j = 0.0;
+    double e_kin_el_j = 0.0;
+    std::string resolved_linear_solver;
+};
+
+struct ElastodynamicsStateBackup {
+    mfem::Vector u;
+    mfem::Vector v;
+    mfem::Vector a;
+    mfem::Vector f_prev;
+    bool initialized_accel = false;
+    double current_time_s = 0.0;
+    AdeCfsPmlState::Backup pml_backup;
+    uint64_t fdt_rng_state = 0u;
+};
+
+class GeneralizedAlphaStepper {
+public:
+    bool initialize(
+        const MechanicalSubMeshSpace &mesh_space,
+        FemElasticOperators &ops,
+        const MechanicalConstraintSet &constraints,
+        const FemMechanicalSolverPolicy &policy,
+        uint32_t time_scheme,
+        double rho_inf,
+        const AcousticDriveAssembler *drives,
+        AdeCfsPmlState *pml_state,
+        QuadratureFdtLangevin *fdt_noise,
+        std::string &error);
+
+    /// Compute exact initial acceleration A^0 from M A^0 = f^0 - K U^0 - D V^0.
+    bool initialize_acceleration(
+        double t0_s,
+        const double *m_parent_soa,
+        uint32_t n_parent_nodes,
+        const mfem::Vector *f_ext_opt,
+        std::string &error);
+
+    /// Advance mechanical state (U^n, V^n, A^n) -> (U^{n+1}, V^{n+1}, A^{n+1}) over [t_n, t_n + dt]
+    /// given end-of-step magnetization m_next_soa (or nullptr for pure elastic test).
+    bool advance_step(
+        double t_next_s,
+        double dt_s,
+        const double *m_next_soa,
+        uint32_t n_parent_nodes,
+        const mfem::Vector *f_ext_next_opt,
+        ElastodynamicsStepDiagnostics &out_diag,
+        std::string &error);
+
+    /// Stiffness-filtered Taylor predictor U_pred(t_n + c * dt) for magnetic RK sub-stage evaluation.
+    void predict_displacement_at_stage(
+        double stage_fraction_c,
+        double dt_s,
+        mfem::Vector &out_u_stage) const;
+
+    /// Cubic Hermite interpolation U(s) on [t_n, t_n + dt] between (u0, v0) and (u1, v1)
+    /// for 1-iteration Defect-Correction coupled RK4 / RK45.
+    static void hermite_interpolate_displacement(
+        const mfem::Vector &u0,
+        const mfem::Vector &v0,
+        const mfem::Vector &u1,
+        const mfem::Vector &v1,
+        double stage_fraction_s,
+        double dt_s,
+        mfem::Vector &out_u_stage);
+
+    /// Stiffness filter phi_stiff(dt / dt_CFL) = 1 / (1 + (dt / dt_CFL)^2).
+    double stiffness_filter(double dt_s) const noexcept;
+
+
+    /// Characteristic step for the implicit scheme's kinematic predictor.
+    double estimate_spectral_cfl_dt() const;
+
+    /// Save / restore full mechanical state for adaptive RK transaction rollback or Defect-Correction.
+    ElastodynamicsStateBackup save_state() const;
+    void restore_state(const ElastodynamicsStateBackup &backup);
+
+    void set_initial_state(const mfem::Vector &u0, const mfem::Vector &v0);
+
+    const mfem::Vector &u() const { return u_; }
+    const mfem::Vector &v() const { return v_; }
+    const mfem::Vector &a() const { return a_; }
+    const mfem::Vector &f_prev() const { return f_prev_; }
+    mfem::Vector &u_mut() { return u_; }
+    mfem::Vector &v_mut() { return v_; }
+    uint32_t time_scheme() const noexcept { return time_scheme_; }
+    double dt_cfl_s() const noexcept { return dt_cfl_s_; }
+    double rho_inf() const noexcept { return rho_inf_; }
+    uint32_t dt_refactor_count() const noexcept { return dt_refactor_count_; }
+    uint32_t max_pcg_iters() const noexcept { return max_pcg_iters_; }
+    const std::string &resolved_linear_solver() const noexcept { return resolved_solver_label_; }
+    bool is_explicit() const noexcept {
+        return time_scheme_ == kFemMechSchemeCentralDifference;
+    }
+
+private:
+    bool assemble_base_rhs(
+        double t_s,
+        double dt_for_fdt_s,
+        const double *m_parent_soa,
+        uint32_t n_parent_nodes,
+        const mfem::Vector *f_ext_opt,
+        mfem::Vector &out_f,
+        std::string &error) const;
+
+    bool assemble_total_rhs(
+        double t_s,
+        double dt_for_fdt_s,
+        const double *m_parent_soa,
+        uint32_t n_parent_nodes,
+        const mfem::Vector *f_ext_opt,
+        const mfem::Vector &u_for_pml,
+        mfem::Vector &out_f,
+        std::string &error) const;
+
+    void enforce_essential_bcs_on_state();
+
+    const MechanicalSubMeshSpace *mesh_space_ = nullptr;
+    FemElasticOperators *ops_ = nullptr;
+    MechanicalConstraintSet constraints_{};
+    NodalRotationConstraintPlan roller_plan_{};
+    FemMechanicalSolverPolicy policy_{};
+    const AcousticDriveAssembler *drives_ = nullptr;
+    AdeCfsPmlState *pml_state_ = nullptr;
+    QuadratureFdtLangevin *fdt_noise_ = nullptr;
+
+    uint32_t time_scheme_ = kFemMechSchemeGeneralizedAlpha;
+    double rho_inf_ = 1.0;
+    double alpha_m_ = 0.5;
+    double alpha_f_ = 0.5;
+    double gamma_ = 0.5;
+    double beta_ = 0.25;
+    double dt_cfl_s_ = 0.0;
+    bool has_damping_remainder_ = false;
+
+    mfem::Vector u_;
+    mfem::Vector v_;
+    mfem::Vector a_;
+    mfem::Vector f_prev_;
+    bool initialized_accel_ = false;
+    double current_time_s_ = 0.0;
+
+    // Cached K_eff (already rotated into roller_plan_ frame when oblique rollers exist).
+    double cached_keff_dt_ = -1.0;
+    uint32_t dt_refactor_count_ = 0u;
+    uint32_t max_pcg_iters_ = 0u;
+    std::unique_ptr<mfem::SparseMatrix> cached_keff_;
+    std::unique_ptr<mfem::SparseMatrix> cached_keff_elim_;
+
+    // Persistent HPC direct/Frozen-Factor PCG solvers for Generalized-alpha.
+    std::unique_ptr<CpuMklPardisoSolver> mkl_dyn_solver_;
+    bool mkl_dyn_initialized_ = false;
+    std::vector<uint8_t> mkl_ess_mask_;
+    std::vector<int64_t> mkl_union_ia_;
+    std::vector<int64_t> mkl_union_ja_;
+    std::unique_ptr<MpiMumpsElasticSolver> mumps_dyn_solver_;
+    bool mumps_dyn_valid_ = false;
+    std::string resolved_solver_label_;
+};
+
+#endif // FULLMAG_HAS_MFEM_STACK
+
+} // namespace fullmag::fem

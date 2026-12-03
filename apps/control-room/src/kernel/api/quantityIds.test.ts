@@ -2,12 +2,17 @@ import { describe, expect, it } from "vitest";
 
 import type { QuantityCatalogResource } from "./apiTypes";
 import {
+  classifyQuantityPhysicsGroup,
+  DEFAULT_ELASTIC_SOLID_QUANTITY_ID,
+  isMagnetoelasticQuantityId,
+  isMechanicalQuantityId,
   isScalarSpatialQuantityId,
   quantityCatalogEntryHasAdoptableSpatialCarrier,
   quantityCatalogEntrySupportsAirbox,
   quantityCatalogEntrySupportsSpatialVisualization,
   quantityUnitForColorbar,
   resolveCanonicalQuantityId,
+  resolveDefaultQuantityForObjectRole,
 } from "./quantityIds";
 
 describe("quantity catalog visualization selector", () => {
@@ -245,5 +250,35 @@ describe("quantity catalog visualization selector", () => {
         },
       }),
     ).toBe(false);
+  });
+
+  it("classifies physics groups and resolves role/class default visualization quantities", () => {
+    expect(DEFAULT_ELASTIC_SOLID_QUANTITY_ID).toBe("u");
+    expect(isMechanicalQuantityId("u")).toBe(true);
+    expect(isMechanicalQuantityId("sigma")).toBe(true);
+    expect(isMechanicalQuantityId("eden_el")).toBe(true);
+    expect(isMechanicalQuantityId("m")).toBe(false);
+
+    expect(isMagnetoelasticQuantityId("H_mel")).toBe(true);
+    expect(isMagnetoelasticQuantityId("h_mel")).toBe(true);
+    expect(isMagnetoelasticQuantityId("eden_mel")).toBe(true);
+    expect(isMagnetoelasticQuantityId("u")).toBe(false);
+
+    expect(classifyQuantityPhysicsGroup("m")).toBe("magnetic");
+    expect(classifyQuantityPhysicsGroup("H_mel")).toBe("magnetoelastic");
+    expect(classifyQuantityPhysicsGroup("H_rotated_dmi")).toBe("magnetic");
+    expect(classifyQuantityPhysicsGroup("eden_rotated_dmi")).toBe("magnetic");
+    expect(classifyQuantityPhysicsGroup("u")).toBe("mechanical");
+    expect(classifyQuantityPhysicsGroup("custom_mech", { domain: "mechanical_domain" })).toBe(
+      "mechanical",
+    );
+    expect(classifyQuantityPhysicsGroup("J_charge")).toBe("transport");
+    expect(classifyQuantityPhysicsGroup("custom_unknown")).toBe("other");
+
+    expect(resolveDefaultQuantityForObjectRole("solid")).toBe("u");
+    expect(resolveDefaultQuantityForObjectRole("solid", null, ["m", "sigma", "eps"])).toBe("sigma");
+    expect(resolveDefaultQuantityForObjectRole("magnetic", "elastic_solid")).toBe("u");
+    expect(resolveDefaultQuantityForObjectRole("magnetic", "magnetoelastic")).toBe("m");
+    expect(resolveDefaultQuantityForObjectRole("magnetic", "ferromagnet")).toBe("m");
   });
 });

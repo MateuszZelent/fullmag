@@ -2,6 +2,7 @@ import { openApiV2Path } from "./generated/openapi-v2-paths";
 
 export const API_CONTRACT_VERSION_HEADER = "x-api-contract-version";
 export const EXPECTED_API_CONTRACT_VERSION = "1.0.0";
+export const SCRIPT_AUTHORING_PIN_HEADER = "x-fullmag-authoring-pin";
 
 export const PLATFORM_INDEX_PATH = openApiV2Path(
   "/v2/",
@@ -17,6 +18,18 @@ export const PLATFORM_ASYNCAPI_DOCS_PATH = openApiV2Path(
 
 export const PLATFORM_CAPABILITIES_PATH = openApiV2Path(
   "/v2/platform/capabilities",
+);
+
+export const PLATFORM_DSL_SCHEMA_PATH = openApiV2Path(
+  "/v2/platform/dsl-schema",
+);
+
+export const PLATFORM_GPUS_PATH = openApiV2Path(
+  "/v2/platform/gpus",
+);
+
+export const PLATFORM_GPUS_RECOMMEND_PATH = openApiV2Path(
+  "/v2/platform/gpus/recommend",
 );
 
 export const PLATFORM_HEALTH_PATH = openApiV2Path(
@@ -53,6 +66,10 @@ export const SESSION_CURRENT_PATH = openApiV2Path(
 
 export const SESSION_STATUS_PATH = openApiV2Path(
   "/v2/sessions/current/status",
+);
+
+export const SESSION_GPU_RESERVATION_PATH = openApiV2Path(
+  "/v2/sessions/current/gpu-reservation",
 );
 
 /** External clients (e.g. Python live scripts) present in the current session. */
@@ -806,6 +823,30 @@ export const MODEL_SCRIPT_PATH = openApiV2Path(
   "/v2/sessions/current/model/script",
 );
 
+export const MODEL_SCRIPT_ANALYZE_PATH = openApiV2Path(
+  "/v2/sessions/current/model/script/analyze",
+);
+
+export const MODEL_SCRIPT_APPLY_PATH = openApiV2Path(
+  "/v2/sessions/current/model/script/apply",
+);
+
+export const MODEL_SCRIPT_BIND_PATH = openApiV2Path(
+  "/v2/sessions/current/model/script/bind",
+);
+
+export const MODEL_SCRIPT_PATCH_PATH = openApiV2Path(
+  "/v2/sessions/current/model/script/patch",
+);
+
+export const MODEL_SCRIPT_RESTORE_PATH = openApiV2Path(
+  "/v2/sessions/current/model/script/restore",
+);
+
+export const MODEL_SCRIPT_SAVE_PATH = openApiV2Path(
+  "/v2/sessions/current/model/script/save",
+);
+
 export const MODEL_PLANAR_MONITORS_PATH = openApiV2Path(
   "/v2/sessions/current/model/planar-monitors",
 );
@@ -1171,6 +1212,13 @@ export const PROJECT_STUDY_RESULT_MAGNETIZATION_PATH = `${PROJECT_STUDY_RESULT_S
 export const PROJECT_STUDY_RESULT_TOPOLOGY_PATH = `${PROJECT_STUDY_RESULT_STATE_PATH}/topology` as const;
 export const PROJECT_STUDY_RESULT_SUPPORT_PATH = `${PROJECT_STUDY_RESULT_STATE_PATH}/support` as const;
 export const PROJECT_STUDY_RESULT_SCALARS_PATH = `${PROJECT_STUDY_RESULT_STATE_PATH}/scalars` as const;
+
+// Sessionless Analyze Studio data-plane, workspace directory browsing, and sidecar persistence routes
+// (registered in crates/fullmag-api and awaiting managed OpenAPI export).
+export const WORKSPACE_BROWSE_PATH = "/v2/workspace/browse";
+export const ANALYSIS_SESSIONLESS_TRAJECTORIES_BASE_PATH = "/v2/analysis/postprocessing/trajectories";
+export const ANALYSIS_SESSIONLESS_RUNS_BASE_PATH = "/v2/analysis/runs";
+export const ANALYSIS_SIDECAR_PERSISTENCE_PATH = "/v2/analysis/persistence/sidecar";
 
 export const PROJECT_SOLUTION_SET_DISCOVERY_PATH = openApiV2Path(
   "/v2/persistence/projects/{project_id}/runs/{run_id}/solution-sets",

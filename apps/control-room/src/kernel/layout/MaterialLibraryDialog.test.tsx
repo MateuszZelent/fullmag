@@ -447,6 +447,145 @@ describe("MaterialLibraryDialog mounted catalog", () => {
       expect(model().createMaterial).not.toHaveBeenCalled();
     } finally { await mounted.dispose(); }
   });
+
+  it("filters entries by material class and renders magnetoelastic and elastic solid cards cleanly", async () => {
+    const yig = {
+      id: "builtin:yig", name: "YIG", revision: 1, kind: "builtin", material_class: "magnetoelastic",
+      summary: "YIG magnetoelastic", source: null,
+      properties: {
+        Ms: 140000, Aex: 3.7e-12, alpha: 0.0001, Dind: null, Dbulk: null,
+        density_kg_m3: 5170, elastic_symmetry: "cubic",
+        c11_pa: 269e9, c12_pa: 107.7e9, c44_pa: 76.4e9,
+        magnetoelastic_kind: "cubic", b1_j_m3: 0.348e6, b2_j_m3: 0.696e6,
+        anisotropy_reference: "stress_free", include_lattice_rotation: true,
+      },
+      references: [],
+    } as MaterialLibraryEntryResource;
+    const ggg = {
+      id: "custom:ggg", name: "GGG Substrate", revision: 2, kind: "custom", material_class: "elastic_solid",
+      summary: "Non-magnetic garnet substrate", source: null,
+      properties: {
+        Ms: null, Aex: null, Dind: null, Dbulk: null,
+        density_kg_m3: 7080, elastic_symmetry: "cubic",
+        c11_pa: 285.7e9, c12_pa: 114.9e9, c44_pa: 90.2e9,
+      },
+      references: [],
+    } as MaterialLibraryEntryResource;
+    mocks.library.data = { revision: 10, entries: [builtin, yig, ggg], versions: [] };
+    const mounted = await mount();
+    try {
+      // Filter to Magnetoelastic -> shows YIG with Mechanical & Magnetoelastic cards (incl. MJ/m³)
+      await act(async () => radio(mounted.body, "Magnetoelastic").click());
+      expect(findElements(mounted.body, (el) => el.getAttribute("data-material-id") === yig.id)).toHaveLength(1);
+      expect(findElements(mounted.body, (el) => el.getAttribute("data-material-id") === builtin.id)).toHaveLength(0);
+      expect(findElements(mounted.body, (el) => el.getAttribute("data-material-id") === ggg.id)).toHaveLength(0);
+      expect(mounted.body.textContent).toContain("Mechanical & elasticity");
+      expect(mounted.body.textContent).toContain("Magnetoelastic coupling");
+      expect(mounted.body.textContent).toContain("MJ/m³");
+
+      // Filter to Elastic Solid -> shows GGG without magnetic parameters or Ms/Aex warnings, and Publish is enabled!
+      await act(async () => radio(mounted.body, "Elastic Solid").click());
+      expect(findElements(mounted.body, (el) => el.getAttribute("data-material-id") === ggg.id)).toHaveLength(1);
+      expect(mounted.body.textContent).toContain("7080");
+      expect(mounted.body.textContent).not.toContain("Micromagnetic parameters");
+      expect(mounted.body.textContent).not.toContain("Incomplete parameters: Ms");
+      expect(button(mounted.body, "Publish version").hasAttribute("disabled")).toBe(false);
+    } finally { await mounted.dispose(); }
+  });
+
+  it("creates an elastic_solid entry with symmetry switching and surfaces inline Born stability errors", async () => {
+    const mounted = await mount();
+    try {
+      await act(async () => button(mounted.body, "New material").click());
+      await act(async () => change(input(mounted.body, "Material name"), "Custom Quartz"));
+      await act(async () => selectOption(input(mounted.body, "Material class"), "elastic_solid"));
+      // Magnetic inputs hidden for elastic_solid
+      expect(findElements(mounted.body, (el) => el.tagName === "LABEL" && el.textContent.trim() === "Ms (A/m)")).toHaveLength(0);
+      await act(async () => change(input(mounted.body, "Density ρ (kg/m³)"), "2650"));
+      // Trigger cubic Born failure (C11 < C12)
+      await act(async () => change(input(mounted.body, "C11 (Pa)"), "100e9"));
+      await act(async () => change(input(mounted.body, "C12 (Pa)"), "120e9"));
+      await act(async () => change(input(mounted.body, "C44 (Pa)"), "50e9"));
+      expect(mounted.body.textContent).toContain("C11 - C12 > 0");
+      await act(async () => submit(mounted.body));
+      expect(workspace().createMaterial).not.toHaveBeenCalled();
+
+      // Switch to isotropic valid moduli and save
+      await act(async () => selectOption(input(mounted.body, "Elastic symmetry"), "isotropic"));
+      await act(async () => change(input(mounted.body, "Young's modulus E (Pa)"), "73e9"));
+      await act(async () => change(input(mounted.body, "Poisson's ratio ν (1)"), "0.17"));
+      await act(async () => submit(mounted.body));
+      expect(workspace().createMaterial).toHaveBeenCalledWith(expect.objectContaining({
+        material_class: "elastic_solid",
+        name: "Custom Quartz",
+        properties: {
+          Ms: null,
+          Aex: null,
+          Dind: null,
+          Dbulk: null,
+          density_kg_m3: 2650,
+          elastic_symmetry: "isotropic",
+          youngs_modulus_pa: 73e9,
+          poissons_ratio: 0.17,
+        },
+      }));
+    } finally { await mounted.dispose(); }
+  });
+
+  it("enforces targetObjectRole compatibility guard on Use in model", async () => {
+    const ggg = {
+      id: "builtin:ggg", name: "GGG", revision: 1, kind: "builtin", material_class: "elastic_solid",
+      summary: "Elastic substrate", source: null,
+      properties: {
+        Ms: null, Aex: null, Dind: null, Dbulk: null,
+        density_kg_m3: 7080, elastic_symmetry: "cubic",
+        c11_pa: 285.7e9, c12_pa: 114.9e9, c44_pa: 90.2e9,
+      },
+      references: [],
+    } as MaterialLibraryEntryResource;
+    const yigMel = {
+      id: "builtin:yig", name: "YIG", revision: 1, kind: "builtin", material_class: "magnetoelastic",
+      summary: "Magnetoelastic garnet", source: null,
+      properties: {
+        Ms: 140000, Aex: 3.7e-12, alpha: 0.0001, Dind: null, Dbulk: null,
+        density_kg_m3: 5170, elastic_symmetry: "cubic",
+        c11_pa: 269e9, c12_pa: 107.7e9, c44_pa: 76.4e9,
+        magnetoelastic_kind: "cubic", b1_j_m3: 0.348e6, b2_j_m3: 0.696e6,
+      },
+      references: [],
+    } as MaterialLibraryEntryResource;
+    mocks.library.data = { revision: 10, entries: [builtin, ggg, yigMel], versions: [] };
+
+    const solidMounted = await mount({ onUseMaterial: vi.fn(async () => {}), targetObjectRole: "solid" });
+    try {
+      // builtin ferromagnet selected first -> blocked for solid
+      expect(button(solidMounted.body, "Use in model").hasAttribute("disabled")).toBe(true);
+      expect(solidMounted.body.textContent).toContain("Requires an elastic_solid material for NonMagneticSolid objects");
+      await act(async () => selectEntry(solidMounted.body, ggg.id));
+      expect(button(solidMounted.body, "Use in model").hasAttribute("disabled")).toBe(false);
+    } finally { await solidMounted.dispose(); }
+
+    const magnetMounted = await mount({ onUseMaterial: vi.fn(async () => {}), targetObjectRole: "magnet" });
+    try {
+      await act(async () => selectEntry(magnetMounted.body, ggg.id));
+      expect(button(magnetMounted.body, "Use in model").hasAttribute("disabled")).toBe(true);
+      expect(magnetMounted.body.textContent).toContain("Elastic solid materials apply to NonMagneticSolid objects");
+      await act(async () => selectEntry(magnetMounted.body, yigMel.id));
+      expect(button(magnetMounted.body, "Use in model").hasAttribute("disabled")).toBe(false);
+    } finally { await magnetMounted.dispose(); }
+
+    // Non-magnetic non-solid roles (conductor/electrode/antenna) allow ferromagnet, block elastic_solid & magnetoelastic
+    const conductorMounted = await mount({ onUseMaterial: vi.fn(async () => {}), targetObjectRole: "conductor" });
+    try {
+      expect(button(conductorMounted.body, "Use in model").hasAttribute("disabled")).toBe(false);
+      await act(async () => selectEntry(conductorMounted.body, ggg.id));
+      expect(button(conductorMounted.body, "Use in model").hasAttribute("disabled")).toBe(true);
+      expect(conductorMounted.body.textContent).toContain("Elastic solid materials apply to NonMagneticSolid objects");
+      await act(async () => selectEntry(conductorMounted.body, yigMel.id));
+      expect(button(conductorMounted.body, "Use in model").hasAttribute("disabled")).toBe(true);
+      expect(conductorMounted.body.textContent).toContain("Magnetoelastic materials require a magnetic object");
+    } finally { await conductorMounted.dispose(); }
+  });
 });
 
 function workspace() {
@@ -505,6 +644,10 @@ function change(control: TestElement, value: string) {
   if (!setter) throw new Error("Missing test input value setter");
   setter.call(control, value);
   control.dispatchEvent(new TestEvent("input", { bubbles: true }));
+}
+function selectOption(control: TestElement, value: string) {
+  control.value = value;
+  control.dispatchEvent(new TestEvent("change", { bubbles: true }));
 }
 function submit(body: TestElement) {
   findElement(body, (element) => element.tagName === "FORM", "material form").dispatchEvent(new TestEvent("submit", { bubbles: true }));

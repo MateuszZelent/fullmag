@@ -32,6 +32,7 @@ class PublicDocumentationInformationArchitectureTests(unittest.TestCase):
                 "frontend/index.md",
                 "backend/index.md",
                 "python-api/index.md",
+                "examples/index.md",
                 "validation/index.md",
                 "acknowledgements/index.md",
             ),

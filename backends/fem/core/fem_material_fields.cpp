@@ -298,8 +298,13 @@ bool validate_material_fields(const Context &ctx, std::string &error) {
             error)) {
         return false;
     }
+    const bool has_magnetic_element = std::any_of(
+        ctx.mesh.magnetic_element_mask.begin(),
+        ctx.mesh.magnetic_element_mask.end(),
+        [](uint8_t value) { return value != 0u; });
     if (!std::isfinite(ctx.material_fields.material.saturation_magnetisation) ||
-        ctx.material_fields.material.saturation_magnetisation <= 0.0) {
+        (has_magnetic_element && ctx.material_fields.material.saturation_magnetisation <= 0.0) ||
+        ctx.material_fields.material.saturation_magnetisation < 0.0) {
         error = "material.saturation_magnetisation must be finite and > 0";
         return false;
     }
@@ -313,7 +318,8 @@ bool validate_material_fields(const Context &ctx, std::string &error) {
         return false;
     }
     if (!std::isfinite(ctx.material_fields.material.gyromagnetic_ratio) ||
-        ctx.material_fields.material.gyromagnetic_ratio <= 0.0) {
+        (has_magnetic_element && ctx.material_fields.material.gyromagnetic_ratio <= 0.0) ||
+        ctx.material_fields.material.gyromagnetic_ratio < 0.0) {
         error = "material.gyromagnetic_ratio must be finite and > 0; native FEM expects gamma_mu0 in m/(A s), not gamma in rad/(T s)";
         return false;
     }

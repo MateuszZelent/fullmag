@@ -1,6 +1,6 @@
 //! Runtime selection helpers for user/env policy, registry lookup, and device hints.
 
-use fullmag_ir::{ExecutionDevice, FdmPlanIR, FemPlanIR, ProblemIR};
+use fullmag_ir::{ExecutionDevice, FdmPlanIR, FemPlanIR, MechanicsIR, ProblemIR};
 use serde_json::Value;
 
 use crate::fdm::gpu::cuda::native as native_fdm;
@@ -52,16 +52,68 @@ pub(crate) fn runtime_precision(problem: &ProblemIR) -> &str {
         })
 }
 
+pub(crate) fn explicit_fdm_cpu_native_hpc_requested(problem: &ProblemIR) -> bool {
+    if let Ok(env_val) = std::env::var("FULLMAG_FDM_EXECUTION") {
+        let trimmed = env_val.trim();
+        if matches!(
+            trimmed,
+            "fdm_cpu_native_hpc" | "cpu_native_hpc" | "native_hpc"
+        ) {
+            return true;
+        }
+        if matches!(trimmed, "cpu" | "cuda" | "gpu") {
+            return false;
+        }
+    }
+    let metadata_requests_hpc = problem
+        .problem_meta
+        .runtime_metadata
+        .get("fdm_cpu_realization")
+        .and_then(Value::as_str)
+        .is_some_and(|v| matches!(v, "fdm_cpu_native_hpc" | "cpu_native_hpc" | "native_hpc"))
+        || runtime_selection(problem)
+            .and_then(|sel| {
+                sel.get("realization")
+                    .or_else(|| sel.get("fdm_cpu_realization"))
+            })
+            .and_then(Value::as_str)
+            .is_some_and(|v| matches!(v, "fdm_cpu_native_hpc" | "cpu_native_hpc" | "native_hpc"));
+    if metadata_requests_hpc {
+        return true;
+    }
+    let mpi_batch = env_flag_enabled(std::env::var("FULLMAG_MPI_BATCH").ok().as_deref());
+    let has_bidirectional_mechanics = matches!(
+        problem.study.mechanics(),
+        Some(MechanicsIR::QuasistaticElasticity { .. } | MechanicsIR::Elastodynamics { .. })
+    );
+    mpi_batch && has_bidirectional_mechanics && runtime_fdm_policy(problem) != "cuda"
+}
+
 pub(crate) fn requested_registry_device_for_fdm(problem: &ProblemIR) -> String {
     match std::env::var("FULLMAG_FDM_EXECUTION").ok().as_deref() {
-        Some("cpu") => "cpu".to_string(),
+        Some("cpu")
+        | Some("fdm_cpu_native_hpc")
+        | Some("cpu_native_hpc")
+        | Some("native_hpc") => "cpu".to_string(),
         Some("cuda") => "gpu".to_string(),
-        Some("auto") => runtime_device(problem)
-            .unwrap_or("auto")
-            .replace("cuda", "gpu"),
-        None => effective_fdm_runtime_device(problem)
-            .unwrap_or("auto")
-            .replace("cuda", "gpu"),
+        Some("auto") => {
+            if explicit_fdm_cpu_native_hpc_requested(problem) {
+                "cpu".to_string()
+            } else {
+                runtime_device(problem)
+                    .unwrap_or("auto")
+                    .replace("cuda", "gpu")
+            }
+        }
+        None => {
+            if explicit_fdm_cpu_native_hpc_requested(problem) {
+                "cpu".to_string()
+            } else {
+                effective_fdm_runtime_device(problem)
+                    .unwrap_or("auto")
+                    .replace("cuda", "gpu")
+            }
+        }
         Some(other) => other.replace("cuda", "gpu"),
     }
 }
@@ -90,6 +142,9 @@ pub(super) fn public_fdm_gpu_charge_device_request_from_sources(
 ) -> String {
     match execution_env {
         Some("gpu") | Some("cuda") => "gpu".to_string(),
+        Some("fdm_cpu_native_hpc") | Some("cpu_native_hpc") | Some("native_hpc") => {
+            "cpu".to_string()
+        }
         Some(other) => other.to_string(),
         None => script_device.unwrap_or("auto").replace("cuda", "gpu"),
     }
@@ -265,14 +320,15 @@ pub(crate) fn runtime_fdm_policy(problem: &ProblemIR) -> &'static str {
     }
 }
 
-fn normalize_fdm_execution_policy(value: &str) -> Result<&str, RunError> {
+fn normalize_fdm_execution_policy(value: &str) -> Result<&'static str, RunError> {
     match value {
         "cpu" => Ok("cpu"),
+        "fdm_cpu_native_hpc" | "cpu_native_hpc" | "native_hpc" => Ok("fdm_cpu_native_hpc"),
         "gpu" | "cuda" => Ok("cuda"),
         "auto" => Ok("auto"),
         other => Err(RunError {
             message: format!(
-                "unsupported FULLMAG_FDM_EXECUTION={other}; expected cpu, gpu, cuda, or auto"
+                "unsupported FULLMAG_FDM_EXECUTION={other}; expected cpu, fdm_cpu_native_hpc, gpu, cuda, or auto"
             ),
         }),
     }
@@ -365,26 +421,53 @@ pub(crate) fn runtime_fem_policy(problem: &ProblemIR) -> &'static str {
     }
 }
 
+fn resolve_requested_fdm_policy(
+    problem: &ProblemIR,
+    env_val: Option<&str>,
+) -> Result<(&'static str, Option<String>), RunError> {
+    let ir_policy = runtime_fdm_policy(problem);
+    let authored_policy = match runtime_device(problem) {
+        Some("cpu") => "cpu",
+        Some("cuda") | Some("gpu") => "cuda",
+        _ => "auto",
+    };
+    match env_val {
+        Some(env_raw) => {
+            let normalized_env = normalize_fdm_execution_policy(env_raw)?;
+            let warning = (authored_policy != "auto" && normalized_env != authored_policy)
+                .then(|| {
+                    format!(
+                        "FULLMAG_FDM_EXECUTION={} overrides script runtime_selection.device={}",
+                        env_raw, authored_policy
+                    )
+                });
+            Ok((normalized_env, warning))
+        }
+        None => Ok((ir_policy, None)),
+    }
+}
+
 /// Resolve which FDM engine to use based on environment and availability.
 pub(crate) fn resolve_fdm_engine_with_trail(
     problem: &ProblemIR,
 ) -> Result<EngineResolution<FdmEngine>, RunError> {
     apply_runtime_gpu_index(problem, "fdm");
-    let ir_policy = runtime_fdm_policy(problem);
-    let requested_policy = match std::env::var("FULLMAG_FDM_EXECUTION") {
-        Ok(env_val) => {
-            if env_val != ir_policy {
-                let message = format!(
-                    "FULLMAG_FDM_EXECUTION={} overrides script runtime_selection.device={}",
-                    env_val, ir_policy
-                );
-                runtime_warn_once(&message);
-            }
-            env_val
-        }
-        Err(_) => ir_policy.to_string(),
-    };
-    let policy = normalize_fdm_execution_policy(&requested_policy)?;
+    let env_val = std::env::var("FULLMAG_FDM_EXECUTION").ok();
+    let (policy, override_warning) = resolve_requested_fdm_policy(problem, env_val.as_deref())?;
+    if let Some(message) = override_warning {
+        runtime_warn_once(&message);
+    }
+
+    // Explicit ADR-0032 realization selection: never silently switches default
+    // `device="cpu"` runs away from `fdm_cpu_reference`.
+    if policy == "fdm_cpu_native_hpc"
+        || (policy != "cuda" && explicit_fdm_cpu_native_hpc_requested(problem))
+    {
+        return Ok(EngineResolution {
+            engine: FdmEngine::CpuNativeHpc,
+            fallback: None,
+        });
+    }
 
     let availability_route = crate::fdm::gpu::cuda::route::resolve_fdm_gpu_availability_route(
         policy,
@@ -551,6 +634,345 @@ pub(crate) fn fallback_runtime_gpu_index(backend: &str) -> Option<u32> {
         "fem" => THREAD_FEM_GPU_INDEX.with(|slot| slot.get()),
         _ => None,
     }
+}
+
+fn set_thread_gpu_index(backend: &str, index: Option<u32>) -> Option<u32> {
+    match backend {
+        "fdm" => {
+            let prev = THREAD_FDM_GPU_INDEX.with(|slot| slot.replace(index));
+            sync_native_fdm_thread_cuda_device(index);
+            prev
+        }
+        "fem" => THREAD_FEM_GPU_INDEX.with(|slot| slot.replace(index)),
+        _ => None,
+    }
+}
+
+/// Active GPU device binding and optional transient compute lease held for the
+/// lifetime of a single GPU solver invocation (ADR 0090).
+pub(crate) struct BoundProblemGpu {
+    pub(crate) provenance: fullmag_ir::GpuSelectionProvenanceIR,
+    backend: &'static str,
+    prev_thread_index: Option<u32>,
+    changed_thread_index: bool,
+    _reservation: Option<crate::gpu_reservations::ScopedGpuReservation>,
+}
+
+impl Drop for BoundProblemGpu {
+    fn drop(&mut self) {
+        if self.changed_thread_index {
+            set_thread_gpu_index(self.backend, self.prev_thread_index);
+        }
+    }
+}
+
+fn env_pinned_gpu_ordinal(backend: &str) -> Option<u32> {
+    let specific = match backend {
+        "fdm" => "FULLMAG_FDM_GPU_INDEX",
+        "fem" => "FULLMAG_FEM_GPU_INDEX",
+        _ => return None,
+    };
+    std::env::var(specific)
+        .ok()
+        .or_else(|| std::env::var("FULLMAG_CUDA_DEVICE_INDEX").ok())
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+}
+
+fn env_single_pinned_gpu_uuid() -> Option<String> {
+    let raw = std::env::var("CUDA_VISIBLE_DEVICES").ok()?;
+    let parts: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() == 1 {
+        crate::gpu_reservations::normalize_gpu_uuid(parts[0])
+    } else {
+        None
+    }
+}
+
+/// Resolve and bind the physical GPU for a GPU solver invocation, enforcing
+/// `ComputeResourcesIR.gpu`, architecture compatibility, and cross-process
+/// reservations while recording full provenance (ADR 0090).
+pub(crate) fn resolve_and_bind_problem_gpu(
+    problem: &ProblemIR,
+    backend: &'static str,
+    explicit_owner_id: Option<&str>,
+) -> Result<Option<BoundProblemGpu>, RunError> {
+    use crate::gpu_inventory::{discover_host_gpus, GpuInventoryOptions};
+    use crate::gpu_reservations::{
+        normalize_gpu_uuid, now_unix_ms, GpuReservationError, GpuReservationOwnerKind,
+        GpuReservationRegistry, GpuReservationRequest, ScopedGpuReservation,
+        DEFAULT_COMPUTE_RESERVATION_TTL_MS,
+    };
+    use crate::gpu_selector::{select_gpu, GpuSelectionRequest};
+    use fullmag_ir::{
+        ComputeResourcesIR, GpuAllocationModeIR, GpuSelectionPolicyIR, GpuSelectionProvenanceIR,
+        GpuSelectorIR,
+    };
+
+    let gpu_resources = ComputeResourcesIR::from_problem(problem)
+        .map_err(|reason| RunError { message: reason })?
+        .and_then(|res| res.gpu);
+    let requested_index = runtime_device_index(problem);
+    let owner_id = explicit_owner_id
+        .map(str::to_string)
+        .or_else(|| {
+            problem
+                .problem_meta
+                .runtime_metadata
+                .get("gpu_reservation_owner_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            std::env::var("FULLMAG_GPU_RESERVATION_OWNER_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let registry = GpuReservationRegistry::open_default();
+    let pinned_ordinal = env_pinned_gpu_ordinal(backend);
+    let pinned_uuid = env_single_pinned_gpu_uuid();
+
+    // If supervisor or explicit process env already pinned this process to a
+    // single GPU, validate requested constraints against that pinned GPU and
+    // record provenance without clobbering env precedence.
+    if pinned_ordinal.is_some() || pinned_uuid.is_some() {
+        let snapshot = discover_host_gpus(&registry, &GpuInventoryOptions::default());
+        let matched = snapshot.devices.iter().find(|dev| {
+            if let Some(ref target_uuid) = pinned_uuid {
+                dev.uuid == *target_uuid
+            } else if let Some(ord) = pinned_ordinal {
+                dev.cuda_ordinal == Some(ord) || dev.host_index == ord
+            } else {
+                false
+            }
+        });
+        if let Some(dev) = matched {
+            if let Some(ref req) = gpu_resources {
+                if matches!(req.selector, GpuSelectorIR::AllowList | GpuSelectorIR::Required)
+                    && !req.device_uuids.is_empty()
+                {
+                    let allowed: Vec<String> = req
+                        .device_uuids
+                        .iter()
+                        .filter_map(|u| normalize_gpu_uuid(u))
+                        .collect();
+                    if !allowed.iter().any(|u| u == &dev.uuid) {
+                        return Err(RunError {
+                            message: format!(
+                                "gpu_selection_mismatch: process is pinned to {} ({}), which is outside requested {:?} ({})",
+                                dev.uuid,
+                                dev.name,
+                                req.selector,
+                                allowed.join(", ")
+                            ),
+                        });
+                    }
+                }
+                if let Some(min_vram) = req.vram_per_device_bytes {
+                    if dev.memory_total_bytes < min_vram {
+                        return Err(RunError {
+                            message: format!(
+                                "gpu_insufficient_vram: pinned GPU {} ({}) has {} bytes total VRAM, below requested {} bytes",
+                                dev.uuid, dev.name, dev.memory_total_bytes, min_vram
+                            ),
+                        });
+                    }
+                }
+                if !dev.arch_compatible {
+                    return Err(RunError {
+                        message: format!(
+                            "gpu_arch_incompatible: pinned GPU {} ({}, sm_{}{}) is incompatible with compiled CUDA targets ({})",
+                            dev.uuid,
+                            dev.name,
+                            dev.compute_capability_major,
+                            dev.compute_capability_minor,
+                            dev.arch_compatibility_reason
+                                .as_deref()
+                                .unwrap_or("compiled architecture mismatch")
+                        ),
+                    });
+                }
+            }
+            let provenance = GpuSelectionProvenanceIR {
+                requested_selector: gpu_resources
+                    .as_ref()
+                    .map(|g| g.selector)
+                    .unwrap_or(GpuSelectorIR::AnyCompatible),
+                requested_device_uuids: gpu_resources
+                    .as_ref()
+                    .map(|g| g.device_uuids.clone())
+                    .unwrap_or_default(),
+                requested_device_index: requested_index.map(|i| i as i32),
+                selection_policy: gpu_resources
+                    .as_ref()
+                    .map(|g| g.selection_policy)
+                    .unwrap_or(GpuSelectionPolicyIR::Auto),
+                allocation_mode: gpu_resources
+                    .as_ref()
+                    .map(|g| g.allocation_mode)
+                    .unwrap_or(GpuAllocationModeIR::OnCompute),
+                min_vram_bytes: gpu_resources
+                    .as_ref()
+                    .and_then(|g| g.vram_per_device_bytes),
+                resolved_gpu_uuid: Some(dev.uuid.clone()),
+                resolved_gpu_ordinal: dev.cuda_ordinal.or(pinned_ordinal).map(|o| o as i32),
+                resolved_gpu_name: Some(dev.name.clone()),
+                resolved_compute_capability: Some(dev.compute_capability.clone()),
+                selection_reason: Some(if dev.reservation.as_ref().is_some_and(|r| {
+                    owner_id.as_deref() == Some(r.owner_id.as_str())
+                }) {
+                    "Pinned to session-reserved GPU".to_string()
+                } else {
+                    "Pinned by worker environment".to_string()
+                }),
+                reservation_id: dev.reservation.as_ref().map(|r| r.reservation_id.clone()),
+            };
+            return Ok(Some(BoundProblemGpu {
+                provenance,
+                backend,
+                prev_thread_index: None,
+                changed_thread_index: false,
+                _reservation: None,
+            }));
+        }
+        return Ok(None);
+    }
+
+    let request = GpuSelectionRequest {
+        selector: gpu_resources
+            .as_ref()
+            .map(|g| g.selector)
+            .unwrap_or(GpuSelectorIR::AnyCompatible),
+        device_uuids: gpu_resources
+            .as_ref()
+            .map(|g| g.device_uuids.clone())
+            .unwrap_or_default(),
+        requested_device_index: requested_index,
+        selection_policy: gpu_resources
+            .as_ref()
+            .map(|g| g.selection_policy)
+            .unwrap_or(GpuSelectionPolicyIR::Auto),
+        allocation_mode: gpu_resources
+            .as_ref()
+            .map(|g| g.allocation_mode)
+            .unwrap_or(GpuAllocationModeIR::OnCompute),
+        min_vram_bytes: gpu_resources
+            .as_ref()
+            .and_then(|g| g.vram_per_device_bytes),
+        current_owner_id: owner_id.clone(),
+        require_process_cuda_visibility: true,
+    };
+
+    let explicit_gpu_constraints = gpu_resources.is_some() || requested_index.is_some();
+
+    for attempt in 0..3 {
+        let snapshot = discover_host_gpus(&registry, &GpuInventoryOptions::default());
+        if snapshot.devices.is_empty() && !explicit_gpu_constraints {
+            return Ok(None);
+        }
+        let decision = select_gpu(&snapshot, &request).map_err(|err| RunError {
+            message: err.to_string(),
+        })?;
+        let resolved_ordinal = decision.selected.cuda_ordinal.unwrap_or(0);
+        let reservation = if decision.promoted_existing_reservation {
+            None
+        } else {
+            let run_owner = owner_id.clone().unwrap_or_else(|| {
+                format!("compute-{}-{}-{}", backend, std::process::id(), now_unix_ms())
+            });
+            match ScopedGpuReservation::acquire(
+                registry.clone(),
+                GpuReservationRequest {
+                    gpu_uuid: decision.selected.uuid.clone(),
+                    gpu_name: decision.selected.name.clone(),
+                    gpu_ordinal_hint: decision.selected.cuda_ordinal,
+                    owner_kind: GpuReservationOwnerKind::ComputeRun,
+                    owner_id: run_owner,
+                    owner_label: format!("{} compute ({})", backend.to_uppercase(), problem.problem_meta.name),
+                    api_instance_id: None,
+                    ttl_ms: Some(DEFAULT_COMPUTE_RESERVATION_TTL_MS),
+                    replace_owner_reservations: false,
+                },
+            ) {
+                Ok(scoped) => Some(scoped),
+                Err(GpuReservationError::Conflict { .. })
+                    if attempt < 2
+                        && matches!(
+                            request.selector,
+                            GpuSelectorIR::AnyCompatible | GpuSelectorIR::AllowList
+                        ) =>
+                {
+                    continue;
+                }
+                Err(GpuReservationError::Storage(_)) => {
+                    // If the reservation ledger path is read-only in a sandboxed
+                    // run, proceed with the selected GPU without failing storage.
+                    None
+                }
+                Err(err) => {
+                    return Err(RunError {
+                        message: format!("gpu_reservation_conflict: {err}"),
+                    });
+                }
+            }
+        };
+
+        let reservation_id = reservation
+            .as_ref()
+            .map(|r| r.record().reservation_id.clone())
+            .or_else(|| {
+                decision
+                    .selected
+                    .reservation
+                    .as_ref()
+                    .map(|r| r.reservation_id.clone())
+            });
+        let prev_thread_index = set_thread_gpu_index(backend, Some(resolved_ordinal));
+        let provenance = GpuSelectionProvenanceIR {
+            requested_selector: gpu_resources
+                .as_ref()
+                .map(|g| g.selector)
+                .unwrap_or(GpuSelectorIR::AnyCompatible),
+            requested_device_uuids: gpu_resources
+                .as_ref()
+                .map(|g| g.device_uuids.clone())
+                .unwrap_or_default(),
+            requested_device_index: requested_index.map(|i| i as i32),
+            selection_policy: gpu_resources
+                .as_ref()
+                .map(|g| g.selection_policy)
+                .unwrap_or(GpuSelectionPolicyIR::Auto),
+            allocation_mode: gpu_resources
+                .as_ref()
+                .map(|g| g.allocation_mode)
+                .unwrap_or(GpuAllocationModeIR::OnCompute),
+            min_vram_bytes: gpu_resources
+                .as_ref()
+                .and_then(|g| g.vram_per_device_bytes),
+            resolved_gpu_uuid: Some(decision.selected.uuid.clone()),
+            resolved_gpu_ordinal: Some(resolved_ordinal as i32),
+            resolved_gpu_name: Some(decision.selected.name.clone()),
+            resolved_compute_capability: Some(decision.selected.compute_capability.clone()),
+            selection_reason: Some(decision.selection_reason),
+            reservation_id,
+        };
+        return Ok(Some(BoundProblemGpu {
+            provenance,
+            backend,
+            prev_thread_index,
+            changed_thread_index: true,
+            _reservation: reservation,
+        }));
+    }
+
+    Err(RunError {
+        message: "gpu_reservation_conflict: unable to acquire a free compatible GPU after contention retries".to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -966,5 +1388,52 @@ mod tests {
                 std::env::set_var("FULLMAG_CUDA_DEVICE_INDEX", value);
             }
         }
+    }
+
+    #[test]
+    fn fdm_env_override_suppresses_warning_for_auto_and_alias_match_but_warns_on_authored_conflict(
+    ) {
+        let mut auto_with_gpu_override = ProblemIR::bootstrap_example();
+        auto_with_gpu_override.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "auto"}),
+        );
+        auto_with_gpu_override
+            .problem_meta
+            .runtime_metadata
+            .insert(
+                "runtime_device_override".to_string(),
+                serde_json::json!({"device": "gpu", "source": "managed_launcher"}),
+            );
+        assert_eq!(
+            super::resolve_requested_fdm_policy(&auto_with_gpu_override, Some("gpu"))
+                .expect("auto + gpu resolves cleanly"),
+            ("cuda", None),
+        );
+
+        let mut authored_cuda = ProblemIR::bootstrap_example();
+        authored_cuda.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cuda"}),
+        );
+        assert_eq!(
+            super::resolve_requested_fdm_policy(&authored_cuda, Some("gpu"))
+                .expect("gpu alias matches authored cuda"),
+            ("cuda", None),
+        );
+
+        let mut authored_cpu = ProblemIR::bootstrap_example();
+        authored_cpu.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cpu"}),
+        );
+        let (policy, warning) =
+            super::resolve_requested_fdm_policy(&authored_cpu, Some("gpu"))
+                .expect("explicit gpu overrides authored cpu");
+        assert_eq!(policy, "cuda");
+        assert_eq!(
+            warning.as_deref(),
+            Some("FULLMAG_FDM_EXECUTION=gpu overrides script runtime_selection.device=cpu"),
+        );
     }
 }

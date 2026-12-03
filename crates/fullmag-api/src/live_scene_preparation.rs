@@ -575,6 +575,8 @@ fn prepared_fem_mesh(
         | fullmag_ir::BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | fullmag_ir::BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)
         | fullmag_ir::BackendPlanIR::Fdm(_)
         | fullmag_ir::BackendPlanIR::FdmMultilayer(_)
+        | fullmag_ir::BackendPlanIR::FdmEigen(_)
+        | fullmag_ir::BackendPlanIR::FdmFrequencyResponse(_)
         | fullmag_ir::BackendPlanIR::AntennaExternalLeadInspection(_) => None,
     }
 }
@@ -4890,6 +4892,7 @@ mod tests {
                     integrator_resolution: None,
                     fem_eigen_execution_resolution: None,
                     physics_graph: None,
+                    gpu_selection: None,
                 },
             },
         }
@@ -5469,6 +5472,7 @@ mod tests {
                 estimated_kernel_bytes: 0,
                 warnings: Vec::new(),
             },
+            elastodynamics: None,
         };
         let mut model = prepared_fem_read_model(true);
         model.requested_execution.backend = "fdm".into();

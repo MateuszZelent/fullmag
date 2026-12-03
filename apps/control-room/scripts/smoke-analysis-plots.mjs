@@ -372,9 +372,9 @@ function countResourceFamilies(requests) {
 }
 
 async function openAnalysisPlots(page) {
-  const analysisTab = page
-    .locator(".fm-viewport-tabs__trigger")
-    .filter({ hasText: /^Analysis$/ });
+  const analysisTab = page.locator(
+    '.fm-viewport-tabs__trigger[data-viewport-tab-id="analysis-plots"]',
+  );
   await analysisTab
     .first()
     .waitFor({ state: "visible", timeout: timeoutMs })
@@ -991,12 +991,16 @@ async function verifyReferenceImportResultInspector(browser, workspaceUrl, baseU
     await page.locator("main.fm-workspace-shell").waitFor({ state: "visible", timeout: timeoutMs });
     await openAnalysisPlots(page);
 
-    const resultsTab = page.locator('.fm-side-rail[data-side="left"] [data-rail-item="results"]')
-      .first();
-    await resultsTab.waitFor({ state: "visible", timeout: timeoutMs });
-    if (await resultsTab.getAttribute("data-active") !== "true") {
-      await resultsTab.click({ timeout: timeoutMs });
-    }
+    const resultsRibbonTab = page.locator("#fm-ribbon-tab-results");
+    await resultsRibbonTab.waitFor({ state: "visible", timeout: timeoutMs });
+    await resultsRibbonTab.click({ timeout: timeoutMs });
+    await page.waitForFunction(
+      () =>
+        document.querySelector(".fm-explorer .fm-explorer-tabs__title")?.textContent?.trim() ===
+        "Results",
+      undefined,
+      { timeout: timeoutMs },
+    );
 
     async function expandResultsNode(nodeId) {
       const selector = ".fm-explorer [role=\"treeitem\"][data-node-id=\"" + nodeId + "\"]";
@@ -2280,6 +2284,70 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
     });
   });
 
+  await page.route("**/v2/workspace/items*", async (route) => {
+    const cors = {
+      "access-control-expose-headers": "x-api-contract-version",
+      "access-control-allow-origin": "*",
+      "x-api-contract-version": "1.0.0",
+    };
+    await route.fulfill({
+      body: JSON.stringify({ items: [], outcome: { state: "ready" } }),
+      contentType: "application/json",
+      headers: cors,
+      status: 200,
+    });
+  });
+
+  await page.route("**/v2/analysis/postprocessing/trajectories/list*", async (route) => {
+    const cors = {
+      "access-control-expose-headers": "x-api-contract-version",
+      "access-control-allow-origin": "*",
+      "x-api-contract-version": "1.0.0",
+    };
+    await route.fulfill({
+      body: JSON.stringify({ trajectories: [], scanned_roots: [] }),
+      contentType: "application/json",
+      headers: cors,
+      status: 200,
+    });
+  });
+
+  await page.route("**/v2/sessions/*/analysis/postprocessing/trajectories/list*", async (route) => {
+    const cors = {
+      "access-control-expose-headers": "x-api-contract-version",
+      "access-control-allow-origin": "*",
+      "x-api-contract-version": "1.0.0",
+    };
+    await route.fulfill({
+      body: JSON.stringify({ trajectories: [], scanned_roots: [] }),
+      contentType: "application/json",
+      headers: cors,
+      status: 200,
+    });
+  });
+
+  await page.route("**/v2/platform/dsl-schema", async (route) => {
+    const cors = {
+      "access-control-expose-headers": "x-api-contract-version",
+      "access-control-allow-origin": "*",
+      "x-api-contract-version": "1.0.0",
+    };
+    await route.fulfill({
+      body: JSON.stringify({
+        attributes: {},
+        commands: {},
+        enums: {},
+        param_groups: {},
+        quantities: [],
+        schema_sha256: "fixture-dsl-schema-sha256",
+        schema_version: "dsl_schema.v1",
+      }),
+      contentType: "application/json",
+      headers: cors,
+      status: 200,
+    });
+  });
+
   await page.route("**/v2/sessions/current/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -2340,8 +2408,111 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
       });
       return;
     }
+    if (request.method() === "POST" && url.pathname === "/v2/sessions/current/model/script/analyze") {
+      const body = request.postDataJSON() ?? {};
+      const source = typeof body?.source === "string"
+        ? body.source
+        : "import fullmag as fm\nstudy = fm.study(\"analysis-plots-fixture\")\n";
+      await route.fulfill({
+        body: JSON.stringify({
+          analysis: {
+            bindings: [],
+            cells: [],
+            commands: [],
+            constants: [],
+            cursor_context: {
+              cursor_byte: typeof body?.cursor_byte === "number" ? body.cursor_byte : 0,
+              kind: "document",
+              position: { col: 0, line: 1 },
+              span: { end: 0, start: 0 },
+            },
+            diagnostics: [],
+            has_syntax_errors: false,
+            line_count: source.split("\n").length,
+            style: {
+              fm_alias: "fm",
+              has_bom: false,
+              indent_width: 4,
+              line_ending: "lf",
+              quote_style: "double",
+              study_var: "study",
+              trailing_comma: false,
+              uses_tabs: false,
+            },
+            surface: "study_builder",
+          },
+          matches_applied: true,
+          scene_revision: 0,
+          script_revision: 1,
+          source_sha256: "fixture-script-source-sha256",
+        }),
+        contentType: "application/json",
+        headers: cors,
+        status: 200,
+      });
+      return;
+    }
+    if (request.method() === "POST" && url.pathname === "/v2/sessions/current/model/script/patch") {
+      const body = request.postDataJSON() ?? {};
+      const source = typeof body?.source === "string"
+        ? body.source
+        : "import fullmag as fm\nstudy = fm.study(\"analysis-plots-fixture\")\n";
+      await route.fulfill({
+        body: JSON.stringify({
+          base_scene_revision: body?.base_scene_revision ?? 0,
+          committed: Boolean(body?.commit),
+          derived_ops: [],
+          patched_source_sha256: "fixture-script-source-sha256",
+          result: {
+            applied_ops: 0,
+            edits: [],
+            patched_source: source,
+            rebase_conflicts: [],
+            rebase_safe: true,
+            unpatchable: [],
+          },
+          script_revision: 1,
+          source_sha256: "fixture-script-source-sha256",
+          target_scene_revision: body?.target_scene_revision ?? 0,
+          unpatched_scene_drift: false,
+        }),
+        contentType: "application/json",
+        headers: cors,
+        status: 200,
+      });
+      return;
+    }
     if (request.method() !== "GET") {
       await route.fulfill({ body: "", headers: cors, status: 204 });
+      return;
+    }
+    if (url.pathname === "/v2/sessions/current/model/script") {
+      const source = "import fullmag as fm\nstudy = fm.study(\"analysis-plots-fixture\")\n";
+      await route.fulfill({
+        body: JSON.stringify({
+          binding_revision: 1,
+          bindings: [],
+          bytes: Buffer.byteLength(source),
+          canonical: true,
+          disk_drift: false,
+          disk_sha256: null,
+          disk_source: null,
+          disk_write_policy: "host_dialog_required",
+          managed_copy_path: null,
+          origin: "generated",
+          scene_revision: 0,
+          script_binding_id: "analysis-plots-fixture-binding",
+          script_path: "/tmp/analysis-plots-fixture.py",
+          script_revision: 1,
+          source,
+          source_sha256: "fixture-script-source-sha256",
+          unpatched_scene_drift: false,
+          unsaved_to_disk: true,
+        }),
+        contentType: "application/json",
+        headers: cors,
+        status: 200,
+      });
       return;
     }
     if (referenceImportEnabled && url.pathname === CURRENT_RUN_FIXTURE_PATH) {
@@ -2405,11 +2576,11 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
       });
       return;
     }
-    if (referenceImportEnabled && url.pathname === DATA_ARTIFACTS_FIXTURE_PATH) {
+    if ((referenceImportEnabled || frequencyDomainFixture) && url.pathname === DATA_ARTIFACTS_FIXTURE_PATH) {
       await route.fulfill({ body: "[]", contentType: "application/json", headers: cors, status: 200 });
       return;
     }
-    if (referenceImportEnabled && url.pathname === DATA_OBSERVATION_FRAMES_FIXTURE_PATH) {
+    if ((referenceImportEnabled || frequencyDomainFixture) && url.pathname === DATA_OBSERVATION_FRAMES_FIXTURE_PATH) {
       await route.fulfill({
         body: JSON.stringify({ frames: [], next_cursor: null, run_id: REFERENCE_FIXTURE_RUN_ID }),
         contentType: "application/json",

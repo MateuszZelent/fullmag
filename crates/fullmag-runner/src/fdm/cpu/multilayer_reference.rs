@@ -8,9 +8,11 @@
 
 use fullmag_engine::{
     multilayer::{collapse_kernel_z_plane, FdmLayerRuntime, KernelPair, MultilayerDemagRuntime},
-    AxisBoundary, CellSize, CubicAnisotropyConfig, EffectiveFieldTerms, ExchangeLlgProblem,
-    ExchangeLlgState, FdmBoundaryPolicy, GridShape, LlgConfig, MaterialParameters,
-    UniaxialAnisotropyConfig, MU0,
+    step_dp45_hermite_coupled, step_rk23_hermite_coupled, AxisBoundary, CellSize,
+    CoupledMechanicsTarget, CoupledMultirateStepConfig, CubicAnisotropyConfig,
+    EffectiveFieldTerms, EngineError, ExchangeLlgProblem, ExchangeLlgState, FdmBoundaryPolicy,
+    FdmCpuElastodynamicsEngine, GridShape, LlgConfig, MaterialParameters, MechanicalEnergySummary,
+    MultilayerMagneticMapping, StaggeredMechanicalState, UniaxialAnisotropyConfig, MU0,
 };
 #[cfg(test)]
 use fullmag_fdm_demag::compute_shifted_kernel;
@@ -183,6 +185,27 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     checkpoint: Option<serde_json::Value>,
 ) -> Result<ExecutedRun, RunError> {
     let direct_multilayer_bb = is_multilayer_projected_gradient_bb(plan);
+    let has_bidirectional_mech = plan
+        .elastodynamics
+        .as_ref()
+        .is_some_and(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain);
+    if has_bidirectional_mech {
+        if live.is_some() || checkpoint.is_some() {
+            return Err(RunError {
+                message: "bidirectional multilayer FDM CPU elastodynamics does not support live preview/callbacks or checkpoints yet".to_string(),
+            });
+        }
+        if direct_multilayer_bb {
+            return Err(RunError {
+                message: "bidirectional multilayer FDM CPU elastodynamics does not support direct PG-BB minimization yet; use LLG overdamped relaxation or single-grid PG-BB".to_string(),
+            });
+        }
+        if plan.integrator == IntegratorChoice::Abm3 {
+            return Err(RunError {
+                message: "IntegratorChoice::Abm3 is not supported for bidirectional multilayer FDM CPU elastodynamics; select Heun, Rk4, Rk23, or Rk45".to_string(),
+            });
+        }
+    }
     if direct_multilayer_bb {
         validate_multilayer_bb_scope(plan)?;
         if checkpoint.is_some() {
@@ -335,6 +358,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         fdm_fft_execution,
         fem_gpu_execution_receipt: None,
         fem_gpu_minimizer_execution_receipt: None,
+        fem_mech_submesh_node_indices: None,
         executed_physics_kinds: Vec::new(),
         executed_physics_module_ids: Vec::new(),
         execution_engine: "cpu_reference_multilayer".to_string(),
@@ -410,6 +434,10 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         effective_fem_omp_threads: None,
         fem_poisson_demag: None,
         fem_bem_demag: None,
+        resolved_realization: None,
+        resolved_linear_solver: None,
+        fdm_cpu_native_hpc: None,
+        gpu_selection: None,
     };
     if direct_multilayer_bb {
         crate::relaxation::apply_energy_minimizer_provenance(
@@ -449,7 +477,11 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     })?;
 
     let mut scalar_schedules = collect_scalar_schedules(outputs)?;
-    let mut field_schedules = collect_field_schedules(outputs)?;
+    let all_field_schedules = collect_field_schedules(outputs)?;
+    let (mut mech_field_schedules, mut field_schedules): (Vec<_>, Vec<_>) = all_field_schedules
+        .into_iter()
+        .partition(|s| super::elastodynamics_driver::is_mechanical_field_name(&s.name) ||
+            (s.name == "eden_total" && plan.elastodynamics.is_some()));
     let default_scalar_trace = scalar_schedules.is_empty();
     let track_vortex =
         crate::fdm::multilayer::outputs_request_vortex_core(outputs) || artifacts.requests_vortex_core();
@@ -457,6 +489,202 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         .vortex_tracker_params()
         .cloned()
         .unwrap_or_else(|| crate::fdm::multilayer::resolve_vortex_tracker_params(plan, None));
+
+    let mut mech_coupled: Option<(
+        FdmCpuElastodynamicsEngine,
+        StaggeredMechanicalState,
+        MultilayerMagneticMapping,
+    )> = if let Some(elasto_plan) = plan
+        .elastodynamics
+        .as_ref()
+        .filter(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
+    {
+        let periodic_axes = plan.periodicity.as_ref().map_or([false; 3], |p| {
+            [
+                p.axes[0] == fullmag_ir::AxisBoundary::Periodic,
+                p.axes[1] == fullmag_ir::AxisBoundary::Periodic,
+                p.axes[2] == fullmag_ir::AxisBoundary::Periodic,
+            ]
+        });
+        let mut engine = FdmCpuElastodynamicsEngine::new(elasto_plan, periodic_axes)
+            .map_err(|e| RunError {
+                message: format!("initializing multilayer FDM CPU elastodynamics engine: {e}"),
+            })?;
+        let mut mech_state = engine.initial_state();
+        let mapping =
+            MultilayerMagneticMapping::from_multilayer_plan(plan, &engine.grid).map_err(|e| {
+                RunError {
+                    message: format!("building multilayer overlap mapping: {e}"),
+                }
+            })?;
+        if elasto_plan.mode == fullmag_ir::FdmMechanicalModeIR::Quasistatic {
+            let layer_ms: Vec<&[[f64; 3]]> = states.iter().map(|s| s.magnetization()).collect();
+            engine
+                .solve_quasistatic_multilayer(
+                    &mut mech_state,
+                    &mapping,
+                    &layer_ms,
+                    current_time(&states),
+                )
+                .map_err(|e| RunError {
+                    message: format!("multilayer initial quasistatic solve failed: {e}"),
+                })?;
+        }
+        Some((engine, mech_state, mapping))
+    } else {
+        None
+    };
+
+    let eval_ml_mech_summary_and_h_mel = |mech: &mut Option<(
+        FdmCpuElastodynamicsEngine,
+        StaggeredMechanicalState,
+        MultilayerMagneticMapping,
+    )>,
+                                          cur_states: &[ExchangeLlgState]|
+     -> Result<Option<(MechanicalEnergySummary, Vec<Vec<[f64; 3]>>)>, RunError> {
+        let Some((eng, mst, map)) = mech.as_mut() else {
+            return Ok(None);
+        };
+        let layer_ms: Vec<&[[f64; 3]]> = cur_states.iter().map(|s| s.magnetization()).collect();
+        let mut layer_h_mel: Vec<Vec<[f64; 3]>> = cur_states
+            .iter()
+            .map(|s| vec![[0.0; 3]; s.magnetization().len()])
+            .collect();
+        let summary = {
+            let mut refs: Vec<&mut [[f64; 3]]> =
+                layer_h_mel.iter_mut().map(|v| v.as_mut_slice()).collect();
+            eng.add_h_mel_and_energies_multilayer(
+                mst,
+                map,
+                &layer_ms,
+                current_time(cur_states),
+                &mut refs,
+            )
+            .map_err(|e| RunError {
+                message: format!("multilayer mechanical energy & H_mel eval failed: {e}"),
+            })?
+        };
+        Ok(Some((summary, layer_h_mel)))
+    };
+
+    let apply_mech_to_stats = |stats: &mut StepStats, summary: Option<MechanicalEnergySummary>| {
+        if let Some(m) = summary {
+            stats.e_mel = m.e_mel;
+            stats.e_el = m.e_el;
+            stats.e_kin_el = m.e_kin_el;
+            stats.elastic_residual_norm = m.elastic_residual_norm;
+            stats.e_total += m.e_el + m.e_mel + m.e_kin_el;
+        }
+    };
+
+    let record_ml_mech_fields = |mech: &mut Option<(
+        FdmCpuElastodynamicsEngine,
+        StaggeredMechanicalState,
+        MultilayerMagneticMapping,
+    )>,
+                                 cur_states: &[ExchangeLlgState],
+                                 observables: &StateObservables,
+                                 mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
+                                 step: u64,
+                                 time: f64,
+                                 solver_dt: f64,
+                                 schedules: &mut [crate::schedules::OutputSchedule],
+                                 force_all: bool,
+                                 artifacts: &mut ArtifactRecorder|
+     -> Result<(), RunError> {
+        if schedules.is_empty() {
+            return Ok(());
+        }
+        let due_indices: Vec<usize> = schedules
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                if force_all {
+                    s.last_sampled_time != Some(time)
+                } else {
+                    is_due(time, s.next_time)
+                }
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if due_indices.is_empty() {
+            return Ok(());
+        }
+        let Some((eng, mst, map)) = mech.as_mut() else {
+            if plan.elastodynamics.as_ref().is_some_and(|p| p.mode == fullmag_ir::FdmMechanicalModeIR::PrescribedStrain) {
+                for &idx in &due_indices {
+                    let name = schedules[idx].name.as_str();
+                    let vector = name == "H_mel";
+                    if name == "eden_total" {
+                        let mut fields = build_multilayer_scalar_fields(plan, &contexts, cur_states, observables, &["eden_total"])?;
+                        artifacts.record_field_snapshot(FieldSnapshot { name: name.into(), step, time, solver_dt,
+                            component_count: 1, component_order: "scalar".into(), location: "sample".into(), scope: "full".into(),
+                            revision: step.saturating_add(1), values: fields.remove("eden_total").unwrap_or_default() })?;
+                        schedules[idx].last_sampled_time = Some(time);
+                        continue;
+                    }
+                    if !vector && name != "eden_mel" {
+                        return Err(RunError { message: format!("prescribed strain does not evolve '{name}'") });
+                    }
+                    let mut values = Vec::new();
+                    for (context, state) in contexts.iter().zip(cur_states) {
+                        if vector {
+                            values.extend(context.problem.magnetoelastic_field(state.magnetization()).into_iter().flatten());
+                        } else {
+                            values.extend(context.problem.magnetoelastic_energy_density_from_vectors(state.magnetization()));
+                        }
+                    }
+                    artifacts.record_field_snapshot(FieldSnapshot { name: name.into(), step, time, solver_dt,
+                        component_count: if vector { 3 } else { 1 }, component_order: if vector { "xyz" } else { "scalar" }.into(),
+                        location: "sample".into(), scope: "full".into(), revision: step.saturating_add(1), values })?;
+                    schedules[idx].last_sampled_time = Some(time);
+                }
+                if !force_all { advance_due_schedules(schedules, time); }
+            }
+            return Ok(());
+        };
+        let layer_ms: Vec<&[[f64; 3]]> = cur_states.iter().map(|s| s.magnetization()).collect();
+        // Non-mutating clone for P0.1 save-list invariance!
+        let mut mst_clone = mst.clone();
+        let mut native_mel = due_indices.iter().any(|&i| schedules[i].name == "eden_total")
+            .then(|| layer_ms.iter().map(|m| vec![0.0; m.len()]).collect::<Vec<_>>());
+        let rec = eng
+            .reconstruct_multilayer_observables_with_densities(
+                &mut mst_clone, map, &layer_ms, time, native_mel.as_deref_mut(),
+            )
+            .map_err(|e| RunError {
+                message: format!("multilayer mechanical observable reconstruction failed: {e}"),
+            })?;
+        let mut native_total = native_mel.map(|mel| coupled_multilayer_total_density(
+            &contexts, cur_states, observables, mtj_driver, mel,
+        )).transpose()?;
+        for &idx in &due_indices {
+            let name = &schedules[idx].name;
+            let snap = if name == "eden_total" {
+                // All schedules due at this accepted state share its native-layer payload.
+                let Some(values) = native_total.take() else { continue };
+                FieldSnapshot {
+                    name: name.clone(), step, time, solver_dt, component_count: 1,
+                    component_order: "scalar".into(), location: "sample".into(), scope: "full".into(),
+                    revision: step.saturating_add(1),
+                    values,
+                }
+            } else {
+                super::elastodynamics_driver::build_mechanical_field_snapshot(
+                    name, &rec, Some(&observables.magnetoelastic_field), step, time, solver_dt,
+                )?
+            };
+            artifacts.record_field_snapshot(snap)?;
+        }
+        if force_all {
+            for &idx in &due_indices {
+                schedules[idx].last_sampled_time = Some(time);
+            }
+        } else {
+            advance_due_schedules(schedules, time);
+        }
+        Ok(())
+    };
 
     if let Some(ref mut driver) = mtj_driver {
         let layer_m_refs = states
@@ -467,8 +695,15 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         driver.initialize_consistent_state(&views, current_time(&states))?;
     }
 
-    let initial_observables =
-        observe_multilayer_with_mtj(&contexts, &states, demag_runtime.as_ref(), mtj_driver.as_ref())?;
+    let initial_mech = eval_ml_mech_summary_and_h_mel(&mut mech_coupled, &states)?;
+    let initial_mech_summary = initial_mech.as_ref().map(|(s, _)| *s);
+    let initial_observables = observe_multilayer_with_extra_and_mtj(
+        &contexts,
+        &states,
+        demag_runtime.as_ref(),
+        initial_mech.as_ref().map(|(_, h)| h.as_slice()),
+        mtj_driver.as_ref(),
+    )?;
     let all_active_dofs_frozen = frozen_spins
         .as_ref()
         .is_some_and(fullmag_engine::FrozenSpinsState::all_active_dofs_frozen);
@@ -480,6 +715,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             0,
             &initial_observables,
         );
+        apply_mech_to_stats(&mut stats, initial_mech_summary);
         attach_cpu_mtj_and_vortex_observables(
             &mut stats,
             plan,
@@ -501,16 +737,31 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         &mut field_schedules,
         &mut artifacts,
     )?;
+    record_ml_mech_fields(
+        &mut mech_coupled,
+        &states,
+        &initial_observables,
+        mtj_driver.as_ref(),
+        step_count,
+        current_time(&states),
+        0.0,
+        &mut mech_field_schedules,
+        false,
+        &mut artifacts,
+    )?;
 
     let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
     let mut torque_confirmation = RelaxationTorqueConfirmation::default();
     let mut completion_metrics = crate::relaxation::RelaxationCompletionMetrics::default();
     let mut cancelled = false;
     let mut paused = false;
+    let mut last_accepted_dt = 0.0;
     if !all_active_dofs_frozen {
         while current_time(&states) < until_seconds {
-            let dt_step = dt.min(until_seconds - current_time(&states));
+            let t_step_start = current_time(&states);
+            let dt_step = dt.min(until_seconds - t_step_start);
             let wall_start = Instant::now();
+            // Stage-synchronized multilayer magnetic + mechanical stepping happens INSIDE step_multilayer!
             step_multilayer(
                 &contexts,
                 &mut states,
@@ -519,9 +770,11 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 plan.integrator,
                 frozen_spins.as_ref(),
                 abm3_history.as_mut(),
+                mech_coupled.as_mut(),
                 mtj_driver.as_mut(),
             )?;
             let wall_time_ns = wall_start.elapsed().as_nanos() as u64;
+            last_accepted_dt = dt_step;
             step_count += 1;
 
             let final_abm3_checkpoint = if let Some(history) = abm3_history.as_ref() {
@@ -537,10 +790,13 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 None
             };
 
-            let observables = observe_multilayer_with_mtj(
+            let step_mech = eval_ml_mech_summary_and_h_mel(&mut mech_coupled, &states)?;
+            let step_mech_summary = step_mech.as_ref().map(|(s, _)| *s);
+            let observables = observe_multilayer_with_extra_and_mtj(
                 &contexts,
                 &states,
                 demag_runtime.as_ref(),
+                step_mech.as_ref().map(|(_, h)| h.as_slice()),
                 mtj_driver.as_ref(),
             )?;
             let mut latest_stats = make_step_stats(
@@ -550,6 +806,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 wall_time_ns,
                 &observables,
             );
+            apply_mech_to_stats(&mut latest_stats, step_mech_summary);
             attach_cpu_mtj_and_vortex_observables(
                 &mut latest_stats,
                 plan,
@@ -579,6 +836,18 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 &mut field_schedules,
                 &mut artifacts,
             )?;
+            record_ml_mech_fields(
+                &mut mech_coupled,
+                &states,
+                &observables,
+                mtj_driver.as_ref(),
+                latest_stats.step,
+                latest_stats.time,
+                latest_stats.dt,
+                &mut mech_field_schedules,
+                false,
+                &mut artifacts,
+            )?;
 
             if let Some((grid, field_cadence, layout, on_step)) = live.as_mut() {
                 let magnetization = field_cadence
@@ -593,7 +862,8 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 let cached_preview_fields = if magnetization.is_some()
                     && field_cadence.publishes_full_catalog()
                 {
-                    match live_fields_from_observables(plan, &contexts, &states, &observables, &latest_stats) {
+                    match live_fields_from_observables(plan, &contexts, &states, &observables,
+                        mech_coupled.as_mut(), mtj_driver.as_ref(), &latest_stats) {
                         Ok(fields) => {
                             latest_stats.field_materialization_states = fields.iter().map(|field| crate::types::LiveFieldMaterializationStatus {
                                 quantity: field.quantity.clone(), source_step: latest_stats.step,
@@ -789,23 +1059,23 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     } else {
         None
     };
-    let final_observables = observe_multilayer_with_mtj(
+    let final_mech = eval_ml_mech_summary_and_h_mel(&mut mech_coupled, &states)?;
+    let final_mech_summary = final_mech.as_ref().map(|(s, _)| *s);
+    let final_observables = observe_multilayer_with_extra_and_mtj(
         &contexts,
         &states,
         demag_runtime.as_ref(),
+        final_mech.as_ref().map(|(_, h)| h.as_slice()),
         mtj_driver.as_ref(),
     )?;
     let mut final_stats = make_step_stats(
         step_count,
         current_time(&states),
-        if all_active_dofs_frozen {
-            0.0
-        } else {
-            dt.min(until_seconds.max(dt))
-        },
+        last_accepted_dt,
         0,
         &final_observables,
     );
+    apply_mech_to_stats(&mut final_stats, final_mech_summary);
     attach_cpu_mtj_and_vortex_observables(
         &mut final_stats,
         plan,
@@ -824,11 +1094,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         steps.push(final_stats.clone());
     }
     for schedule in &mut field_schedules {
-        if schedule
-            .last_sampled_time
-            .map(|time| same_time(time, final_stats.time))
-            .unwrap_or(false)
-        {
+        if schedule.last_sampled_time == Some(final_stats.time) {
             continue;
         }
         let values = select_state_observable_field(
@@ -849,6 +1115,18 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             values: FieldSnapshot::flatten_vec3(values),
         })?;
     }
+    record_ml_mech_fields(
+        &mut mech_coupled,
+        &states,
+        &final_observables,
+        mtj_driver.as_ref(),
+        final_stats.step,
+        final_stats.time,
+        final_stats.dt,
+        &mut mech_field_schedules,
+        true,
+        &mut artifacts,
+    )?;
 
     // Multilayer fields are concatenated in native-layer order, so they cannot
     // use the ordinary `grid` preview contract (the common FFT grid is not a
@@ -885,6 +1163,8 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                     &contexts,
                     &states,
                     &final_observables,
+                    mech_coupled.as_mut(),
+                    mtj_driver.as_ref(),
                     &final_stats,
                     quantity,
                 ) {
@@ -1401,6 +1681,7 @@ impl PersistentCpuMultilayerMtjSession {
             dt_s,
             integrator,
             self.frozen_spins.as_ref(),
+            None,
             None,
             self.mtj_driver.as_mut(),
         )?;
@@ -2166,14 +2447,18 @@ fn snapshot_fields(
         demag_runtime.as_ref(),
         mtj_driver.as_ref(),
     )?;
-    snapshot_fields_from_observables(plan, &contexts, &states, &observables, quantities, request)
+    snapshot_fields_from_observables(plan, &contexts, &states, &observables, None, mtj_driver.as_ref(), quantities, request)
 }
+
+type CoupledMechanicalState = (FdmCpuElastodynamicsEngine, StaggeredMechanicalState, MultilayerMagneticMapping);
 
 fn live_fields_from_observables(
     plan: &FdmMultilayerPlanIR,
     contexts: &[LayerContext],
     states: &[ExchangeLlgState],
     observables: &StateObservables,
+    mechanical: Option<&mut CoupledMechanicalState>,
+    mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
     stats: &StepStats,
 ) -> Result<Vec<LivePreviewField>, RunError> {
     let quantities = crate::quantities::field_materialization_quantity_ids();
@@ -2184,7 +2469,7 @@ fn live_fields_from_observables(
         all_layers: true, every_n: 1, auto_scale_enabled: false, max_points: u32::MAX,
         ..crate::types::LivePreviewRequest::default()
     };
-    let mut fields = snapshot_fields_from_observables(plan, contexts, states, observables, &active, &request)?;
+    let mut fields = snapshot_fields_from_observables(plan, contexts, states, observables, mechanical, mtj_driver, &active, &request)?;
     for field in &mut fields {
         field.source_step = stats.step;
         field.source_time_seconds = Some(stats.time);
@@ -2198,6 +2483,8 @@ fn live_field_from_observables(
     contexts: &[LayerContext],
     states: &[ExchangeLlgState],
     observables: &StateObservables,
+    mechanical: Option<&mut CoupledMechanicalState>,
+    mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
     stats: &StepStats,
     quantity: &str,
 ) -> Result<LivePreviewField, RunError> {
@@ -2213,6 +2500,8 @@ fn live_field_from_observables(
         contexts,
         states,
         observables,
+        mechanical,
+        mtj_driver,
         &[quantity],
         &request,
     )?;
@@ -2235,14 +2524,40 @@ fn snapshot_fields_from_observables(
     contexts: &[LayerContext],
     states: &[ExchangeLlgState],
     observables: &StateObservables,
+    mechanical: Option<&mut CoupledMechanicalState>,
+    mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
     quantities: &[&str],
     request: &crate::types::LivePreviewRequest,
 ) -> Result<Vec<LivePreviewField>, RunError> {
     let native_point_count = observables.magnetization.len();
     let active_mask = multilayer_active_mask(plan);
     let active_quantities = active_fdm_multilayer_preview_quantities(plan, quantities);
-    let scalar_fields =
-        build_multilayer_scalar_fields(plan, contexts, states, observables, &active_quantities)?;
+    let mut regular = active_quantities.clone();
+    let mut energies = std::collections::HashMap::new();
+    if plan.elastodynamics.as_ref().is_some_and(|p| p.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
+        && regular.iter().any(|q| matches!(*q, "eden_mel" | "eden_total")) {
+        let (engine, state, mapping) = mechanical.ok_or_else(|| RunError {
+            message: "bidirectional multilayer energy density requires the accepted mechanical state".into(),
+        })?;
+        let ms: Vec<_> = states.iter().map(ExchangeLlgState::magnetization).collect();
+        let mut native: Vec<_> = ms.iter().map(|m| vec![0.0; m.len()]).collect();
+        let mut snapshot_state = state.clone();
+        engine.reconstruct_multilayer_observables_with_densities(&mut snapshot_state, mapping, &ms,
+            current_time(states), Some(&mut native)).map_err(|e| RunError {
+                message: format!("multilayer accepted MEL density: {e}"),
+            })?;
+        if regular.contains(&"eden_mel") {
+            energies.insert("eden_mel", native.iter().flatten().copied().collect());
+        }
+        if regular.contains(&"eden_total") {
+            energies.insert("eden_total", coupled_multilayer_total_density(
+                contexts, states, observables, mtj_driver, native,
+            )?);
+        }
+        regular.retain(|q| !matches!(*q, "eden_mel" | "eden_total"));
+    }
+    let mut scalar_fields = build_multilayer_scalar_fields(plan, contexts, states, observables, &regular)?;
+    scalar_fields.extend(energies);
     let mut result = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for requested in quantities {
@@ -2287,8 +2602,7 @@ fn snapshot_fields_from_observables(
             fullmag_quantities::QuantityShape::SpatialScalar => {
                 field.vector_field_values =
                     scalar_fields
-                        .get(quantity)
-                        .cloned()
+                        .remove(quantity)
                         .ok_or_else(|| RunError {
                             message: format!(
                             "multilayer scalar quantity '{}' is unavailable for the current plan",
@@ -2363,6 +2677,47 @@ fn multilayer_carrier_grid(plan: &FdmMultilayerPlanIR) -> [u32; 3] {
         })
         .sum::<u64>();
     [native_cell_count.min(u32::MAX as u64) as u32, 1, 1]
+}
+
+/// Add the accepted magnetic energy to the per-native-cell MEL density.
+/// Cross-layer demag uses the field returned by the global convolution.
+fn coupled_multilayer_total_density(
+    contexts: &[LayerContext],
+    states: &[ExchangeLlgState],
+    observed: &StateObservables,
+    mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
+    mut densities: Vec<Vec<f64>>,
+) -> Result<Vec<f64>, RunError> {
+    let samples = states.iter().map(|s| s.magnetization().len()).sum::<usize>();
+    if contexts.len() != states.len() || densities.len() != states.len()
+        || observed.exchange_field.len() != samples || observed.demag_field.len() != samples {
+        return Err(RunError { message: "coupled energy fields do not match the native magnetic layers".into() });
+    }
+    let mut offset = 0;
+    for ((context, state), density) in contexts.iter().zip(states).zip(&mut densities) {
+        let end = offset + state.magnetization().len();
+        if density.len() != end - offset {
+            return Err(RunError { message: "MEL density does not match the native magnetic layer".into() });
+        }
+        let fields = (&observed.exchange_field[offset..end], &observed.demag_field[offset..end]);
+        let base = context.problem.total_energy_density_with_observed_fields(state, Some(fields))
+            .map_err(|e| RunError { message: format!("multilayer magnetic energy density: {e}") })?;
+        for (total, magnetic) in density.iter_mut().zip(base) { *total += magnetic; }
+        offset = end;
+    }
+    if let Some(terms) = contexts.first().map(|c| &c.mtj_terms).filter(|t| !t.is_empty()) {
+        let magnetizations: Vec<_> = states.iter().map(ExchangeLlgState::magnetization).collect();
+        let views = build_mtj_layer_views(contexts, &magnetizations);
+        let coupling = mtj_driver.and_then(|d| d.latest_observation_coupling(&views));
+        let vcma = coupling.as_ref().map(|c| c.vcma_modulations.iter()
+            .map(super::multilayer_mtj_driver::OwnedVcmaBindingModulation::as_view).collect::<Vec<_>>());
+        fullmag_engine::multilayer_mtj::visit_multilayer_mtj_face_energies(
+            &views, &terms.interlayer_couplings, &terms.exchange_bias_interfaces,
+            &terms.interfacial_anisotropies, vcma.as_deref(),
+            |layer, cell, joules| densities[layer][cell] += joules / views[layer].cell_volume_m3,
+        );
+    }
+    Ok(densities.into_iter().flatten().collect())
 }
 
 fn build_multilayer_scalar_fields(
@@ -2445,6 +2800,13 @@ fn build_multilayer_scalar_fields(
             };
             if let Some(field) = fields.get_mut("eden_ex") {
                 field.extend_from_slice(&values);
+            }
+        }
+        if fields.contains_key("eden_mel") || (need_total && context.problem.terms.magnetoelastic.is_some()) {
+            let values = context.problem.magnetoelastic_energy_density_from_vectors(m);
+            if let Some(field) = fields.get_mut("eden_mel") { field.extend_from_slice(&values); }
+            if let Some(total) = total.as_mut() {
+                for (sum, value) in total.iter_mut().zip(values) { *sum += value; }
             }
         }
         if fields.contains_key("eden_demag") || need_total {
@@ -2544,6 +2906,9 @@ fn build_contexts_and_states(
         exchange_bias_interfaces: plan.exchange_bias_interfaces.clone(),
         interfacial_anisotropies: plan.interfacial_anisotropies.clone(),
     });
+    let fixed_forms = fullmag_engine::fdm::cpu::elastodynamics::prescribed::multilayer_forms(plan)
+        .map_err(|e| RunError { message: format!("FDM multilayer prescribed magnetoelasticity: {e}") })?;
+    let mut fixed_forms = fixed_forms.map(Vec::into_iter);
     for layer in &plan.layers {
         let grid = GridShape::new(
             layer.native_grid[0] as usize,
@@ -2584,7 +2949,13 @@ fn build_contexts_and_states(
                 demag: false,
                 external_field: plan.external_field,
                 per_node_field: None,
-                magnetoelastic: None,
+                magnetoelastic: fixed_forms.as_mut().and_then(Iterator::next).map(|forms|
+                    fullmag_engine::MagnetoelasticTermConfig {
+                        params: fullmag_engine::magnetoelastic::MagnetoelasticParams {
+                            b1: 0.0, b2: 0.0, ms: layer.material.saturation_magnetisation,
+                        },
+                        strain: fullmag_engine::magnetoelastic::PrescribedStrainField::Quadratic(forms),
+                    }),
                 uniaxial_anisotropy: (layer.material.uniaxial_anisotropy_ku1.is_some()
                     || layer.material.uniaxial_anisotropy_ku2.is_some())
                 .then(|| UniaxialAnisotropyConfig {
@@ -2963,13 +3334,23 @@ fn observe_multilayer(
     states: &[ExchangeLlgState],
     demag_runtime: Option<&MultilayerDemagRuntime>,
 ) -> Result<StateObservables, RunError> {
-    observe_multilayer_with_mtj(contexts, states, demag_runtime, None)
+    observe_multilayer_with_extra_and_mtj(contexts, states, demag_runtime, None, None)
 }
 
 fn observe_multilayer_with_mtj(
     contexts: &[LayerContext],
     states: &[ExchangeLlgState],
     demag_runtime: Option<&MultilayerDemagRuntime>,
+    mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
+) -> Result<StateObservables, RunError> {
+    observe_multilayer_with_extra_and_mtj(contexts, states, demag_runtime, None, mtj_driver)
+}
+
+fn observe_multilayer_with_extra_and_mtj(
+    contexts: &[LayerContext],
+    states: &[ExchangeLlgState],
+    demag_runtime: Option<&MultilayerDemagRuntime>,
+    extra_h_mel: Option<&[Vec<[f64; 3]>]>,
     mtj_driver: Option<&super::multilayer_mtj_driver::MultilayerMtjDriver>,
 ) -> Result<StateObservables, RunError> {
     let mut layer_demag = compute_demag_fields(contexts, states, demag_runtime)?;
@@ -2997,12 +3378,14 @@ fn observe_multilayer_with_mtj(
     let mut bulk_dmi_field = Vec::new();
     let mut oersted_field = Vec::new();
     let mut effective_field = Vec::new();
+    let mut magnetoelastic_field = Vec::new();
     let mut exchange_energy = 0.0;
     let mut demag_energy = 0.0;
     let mut external_energy = 0.0;
     let mut anisotropy_energy = 0.0;
     let mut dmi_energy = 0.0;
     let mut rotated_dmi_energy = 0.0;
+    let mut prescribed_energy = 0.0;
     let mut max_dm_dt: f64 = 0.0;
     let mut max_h_eff: f64 = 0.0;
     let mut max_h_demag: f64 = 0.0;
@@ -3069,6 +3452,14 @@ fn observe_multilayer_with_mtj(
                 local_effective[cell] = add(local_effective[cell], h_oe[cell]);
             }
         }
+        if let Some(h_mel_layers) = extra_h_mel {
+            if let Some(local_h_mel) = h_mel_layers.get(index) {
+                for cell in 0..local_effective.len().min(local_h_mel.len()) {
+                    local_effective[cell] = add(local_effective[cell], local_h_mel[cell]);
+                }
+                magnetoelastic_field.extend_from_slice(local_h_mel);
+            }
+        }
         zero_outside_active(&mut local_effective, context.problem.active_mask.as_deref());
         let mut rhs = llg_rhs_for_layer(context, state.magnetization(), &local_effective);
         if let Some(ref coupling) = mtj_coupling {
@@ -3083,6 +3474,11 @@ fn observe_multilayer_with_mtj(
             }
         }
 
+        let local_mel = context.problem.magnetoelastic_energy(state.magnetization());
+        prescribed_energy += local_mel;
+        if context.problem.terms.magnetoelastic.is_some() {
+            magnetoelastic_field.extend(context.problem.magnetoelastic_field(state.magnetization()));
+        }
         let layer_cell_volume = context.problem.cell_size.volume();
         let local_exchange_energy = local_observables.exchange_energy_joules
             + mtj_acc
@@ -3157,13 +3553,14 @@ fn observe_multilayer_with_mtj(
                 ("e_ani".to_string(), local_anisotropy_energy),
                 ("e_dmi".to_string(), local_dmi_energy),
                 ("e_rotated_dmi".to_string(), local_rotated_dmi_energy),
+                ("e_mel".to_string(), local_mel),
                 (
                     "e_total".to_string(),
                     local_exchange_energy
                         + local_demag_energy
                         + local_external_energy
                         + local_anisotropy_energy
-                        + local_dmi_energy,
+                        + local_dmi_energy + local_mel,
                 ),
                 ("mx".to_string(), mx),
                 ("my".to_string(), my),
@@ -3211,7 +3608,7 @@ fn observe_multilayer_with_mtj(
         anisotropy_field,
         dmi_field,
         rotated_dmi_field,
-        magnetoelastic_field: Vec::new(),
+        magnetoelastic_field,
         cubic_anisotropy_field,
         bulk_dmi_field,
         oersted_field,
@@ -3227,7 +3624,7 @@ fn observe_multilayer_with_mtj(
             + demag_energy
             + external_energy
             + anisotropy_energy
-            + dmi_energy,
+            + dmi_energy + prescribed_energy,
         max_dm_dt,
         max_rhs_all_norm_per_s: max_dm_dt,
         max_h_eff,
@@ -3246,9 +3643,19 @@ fn step_multilayer(
     integrator: IntegratorChoice,
     frozen_spins: Option<&fullmag_engine::FrozenSpinsState>,
     abm3_history: Option<&mut MultilayerAbm3History>,
+    mut mech_coupled: Option<&mut (
+        FdmCpuElastodynamicsEngine,
+        StaggeredMechanicalState,
+        MultilayerMagneticMapping,
+    )>,
     mtj_driver: Option<&mut super::multilayer_mtj_driver::MultilayerMtjDriver>,
 ) -> Result<(), RunError> {
     if integrator == IntegratorChoice::Abm3 {
+        if mech_coupled.is_some() {
+            return Err(RunError {
+                message: "IntegratorChoice::Abm3 is not supported for bidirectional multilayer FDM CPU elastodynamics".to_string(),
+            });
+        }
         if mtj_driver.is_some() {
             return Err(RunError {
                 message: "multilayer MTJ transport/circuit requires fixed-step heun, rk4, or rk23 (abm3 is unsupported)".to_string(),
@@ -3264,11 +3671,256 @@ fn step_multilayer(
             message: "multilayer ABM3 history was supplied for a non-ABM3 integrator".to_string(),
         });
     }
+    let t_now = current_time(states);
     let m0 = states
         .iter()
         .map(|state| state.magnetization().to_vec())
         .collect::<Vec<_>>();
-    let t0 = current_time(states);
+    // When bidirectional elastodynamics is active, synchronize mechanical stages directly inside
+    // every magnetic RK stage (Heun, RK4, RK23+Hermite, DP45+Hermite)!
+    if let Some((eng, mst, map)) = mech_coupled.as_deref_mut() {
+        if mtj_driver.is_some() {
+            return Err(RunError {
+                message: "combined multilayer elastodynamics + MTJ transport/circuit is unsupported in v1".to_string(),
+            });
+        }
+        let eval_ml_rhs = |eng_in: &mut FdmCpuElastodynamicsEngine,
+                           mst_in: &mut StaggeredMechanicalState,
+                           m_layers: &[Vec<[f64; 3]>],
+                           t_eval: f64|
+         -> Result<Vec<Vec<[f64; 3]>>, RunError> {
+            let mut constrained = m_layers.to_vec();
+            if let Some(frozen) = frozen_spins {
+                restore_frozen_reference_by_layer_offsets(frozen, &mut constrained)?;
+            }
+            let layer_ms: Vec<&[[f64; 3]]> = constrained.iter().map(|v| v.as_slice()).collect();
+            let mut layer_h_mel: Vec<Vec<[f64; 3]>> = constrained
+                .iter()
+                .map(|v| vec![[0.0; 3]; v.len()])
+                .collect();
+            {
+                let mut refs: Vec<&mut [[f64; 3]]> =
+                    layer_h_mel.iter_mut().map(|v| v.as_mut_slice()).collect();
+                eng_in
+                    .add_h_mel_and_energies_multilayer(mst_in, map, &layer_ms, t_eval, &mut refs)
+                    .map_err(|e| RunError {
+                        message: format!("multilayer H_mel stage evaluation failed: {e}"),
+                    })?;
+            }
+            let mut rhs = llg_rhs_multilayer_with_extra_and_mtj(
+                contexts,
+                &constrained,
+                demag_runtime,
+                Some(&layer_h_mel),
+                None,
+            )?;
+            if let Some(frozen) = frozen_spins {
+                zero_frozen_rhs_by_layer_offsets(frozen, &mut rhs)?;
+            }
+            Ok(rhs)
+        };
+
+        let mut corrected: Vec<Vec<[f64; 3]>> = match integrator {
+            IntegratorChoice::Heun => {
+                let k1 = eval_ml_rhs(eng, mst, &m0, t_now)?;
+                let mut m_pred = combine_abm3_normalized(&m0, &[(&k1, 1.0)], dt)?;
+                if let Some(frozen) = frozen_spins {
+                    restore_frozen_reference_by_layer_offsets(frozen, &mut m_pred)?;
+                }
+                let mech_pre = mst.clone();
+                let refs0: Vec<&[[f64; 3]]> = m0.iter().map(|v| v.as_slice()).collect();
+                let refs_p: Vec<&[[f64; 3]]> = m_pred.iter().map(|v| v.as_slice()).collect();
+                eng.advance_stage_subcycled_multilayer(mst, map, t_now, dt, &refs0, &refs_p)
+                    .map_err(|e| RunError {
+                        message: format!("multilayer Heun stage mechanics failed: {e}"),
+                    })?;
+                let k2 = eval_ml_rhs(eng, mst, &m_pred, t_now + dt)?;
+                let mut m_next = combine_abm3_normalized(&m0, &[(&k1, 0.5), (&k2, 0.5)], dt)?;
+                if let Some(frozen) = frozen_spins {
+                    restore_frozen_reference_by_layer_offsets(frozen, &mut m_next)?;
+                }
+                let h_dm0: Vec<Vec<[f64; 3]>> = k1
+                    .iter()
+                    .map(|l| l.iter().map(|v| [dt * v[0], dt * v[1], dt * v[2]]).collect())
+                    .collect();
+                let h_dm1: Vec<Vec<[f64; 3]>> = k2
+                    .iter()
+                    .map(|l| l.iter().map(|v| [dt * v[0], dt * v[1], dt * v[2]]).collect())
+                    .collect();
+                let refs_n: Vec<&[[f64; 3]]> = m_next.iter().map(|v| v.as_slice()).collect();
+                let r_dm0: Vec<&[[f64; 3]]> = h_dm0.iter().map(|v| v.as_slice()).collect();
+                let r_dm1: Vec<&[[f64; 3]]> = h_dm1.iter().map(|v| v.as_slice()).collect();
+                let mech_pred = mst.clone();
+                let _ = eng
+                    .advance_hermite_corrector_multilayer(
+                        &mech_pre, &mech_pred, mst, map, t_now, dt, &refs0, &r_dm0, &refs_n,
+                        &r_dm1, 1.0e-18, 1.0e-6,
+                    )
+                    .map_err(|e| RunError {
+                        message: format!("multilayer Heun Hermite corrector failed: {e}"),
+                    })?;
+                m_next
+            }
+            IntegratorChoice::Rk4 => {
+                let mech_pre = mst.clone();
+                let mut mech_work = mech_pre.clone();
+                let k1 = eval_ml_rhs(eng, &mut mech_work, &m0, t_now)?;
+                let mut m2 = combine_abm3_normalized(&m0, &[(&k1, 0.5)], dt)?;
+                if let Some(frozen) = frozen_spins {
+                    restore_frozen_reference_by_layer_offsets(frozen, &mut m2)?;
+                }
+                {
+                    let r0: Vec<&[[f64; 3]]> = m0.iter().map(|v| v.as_slice()).collect();
+                    let r2: Vec<&[[f64; 3]]> = m2.iter().map(|v| v.as_slice()).collect();
+                    eng.advance_stage_subcycled_multilayer(
+                        &mut mech_work,
+                        map,
+                        t_now,
+                        0.5 * dt,
+                        &r0,
+                        &r2,
+                    )
+                    .map_err(|e| RunError {
+                        message: format!("multilayer RK4 stage 2 mechanics failed: {e}"),
+                    })?;
+                }
+                let k2 = eval_ml_rhs(eng, &mut mech_work, &m2, t_now + 0.5 * dt)?;
+                let mut m3 = combine_abm3_normalized(&m0, &[(&k2, 0.5)], dt)?;
+                if let Some(frozen) = frozen_spins {
+                    restore_frozen_reference_by_layer_offsets(frozen, &mut m3)?;
+                }
+                let k3 = eval_ml_rhs(eng, &mut mech_work, &m3, t_now + 0.5 * dt)?;
+                let mut m4 = combine_abm3_normalized(&m0, &[(&k3, 1.0)], dt)?;
+                if let Some(frozen) = frozen_spins {
+                    restore_frozen_reference_by_layer_offsets(frozen, &mut m4)?;
+                }
+                {
+                    let r3: Vec<&[[f64; 3]]> = m3.iter().map(|v| v.as_slice()).collect();
+                    let r4: Vec<&[[f64; 3]]> = m4.iter().map(|v| v.as_slice()).collect();
+                    eng.advance_stage_subcycled_multilayer(
+                        &mut mech_work,
+                        map,
+                        t_now + 0.5 * dt,
+                        0.5 * dt,
+                        &r3,
+                        &r4,
+                    )
+                    .map_err(|e| RunError {
+                        message: format!("multilayer RK4 stage 4 mechanics failed: {e}"),
+                    })?;
+                }
+                let k4 = eval_ml_rhs(eng, &mut mech_work, &m4, t_now + dt)?;
+                let mut m_next = combine_abm3_normalized(
+                    &m0,
+                    &[
+                        (&k1, 1.0 / 6.0),
+                        (&k2, 2.0 / 6.0),
+                        (&k3, 2.0 / 6.0),
+                        (&k4, 1.0 / 6.0),
+                    ],
+                    dt,
+                )?;
+                if let Some(frozen) = frozen_spins {
+                    restore_frozen_reference_by_layer_offsets(frozen, &mut m_next)?;
+                }
+                let h_dm0: Vec<Vec<[f64; 3]>> = k1
+                    .iter()
+                    .map(|l| l.iter().map(|v| [dt * v[0], dt * v[1], dt * v[2]]).collect())
+                    .collect();
+                let h_dm1: Vec<Vec<[f64; 3]>> = k4
+                    .iter()
+                    .map(|l| l.iter().map(|v| [dt * v[0], dt * v[1], dt * v[2]]).collect())
+                    .collect();
+                let r0: Vec<&[[f64; 3]]> = m0.iter().map(|v| v.as_slice()).collect();
+                let rn: Vec<&[[f64; 3]]> = m_next.iter().map(|v| v.as_slice()).collect();
+                let rd0: Vec<&[[f64; 3]]> = h_dm0.iter().map(|v| v.as_slice()).collect();
+                let rd1: Vec<&[[f64; 3]]> = h_dm1.iter().map(|v| v.as_slice()).collect();
+                let _ = eng
+                    .advance_hermite_corrector_multilayer(
+                        &mech_pre, &mech_work, mst, map, t_now, dt, &r0, &rd0, &rn, &rd1, 1.0e-18,
+                        1.0e-6,
+                    )
+                    .map_err(|e| RunError {
+                        message: format!("multilayer RK4 Hermite corrector failed: {e}"),
+                    })?;
+                m_next
+            }
+            IntegratorChoice::Rk23 | IntegratorChoice::Rk45 => {
+                // Flatten layers for production step_dp45_hermite_coupled / step_rk23_hermite_coupled!
+                let mut offsets = Vec::with_capacity(m0.len() + 1);
+                offsets.push(0usize);
+                let mut flat_m = Vec::new();
+                for l in &m0 {
+                    flat_m.extend_from_slice(l);
+                    offsets.push(flat_m.len());
+                }
+                let target = CoupledMechanicsTarget::Multilayer {
+                    mapping: map,
+                    layer_offsets: &offsets,
+                };
+                let mut fsal_k1 = None;
+                let cfg = CoupledMultirateStepConfig {
+                    force_accept: true,
+                    renormalize_final_m: true,
+                    ..CoupledMultirateStepConfig::default()
+                };
+                let rhs_flat = |eng_in: &mut FdmCpuElastodynamicsEngine,
+                                mst_in: &mut StaggeredMechanicalState,
+                                m_flat: &[[f64; 3]],
+                                t_eval: f64,
+                                dm_flat: &mut [[f64; 3]]|
+                 -> Result<(), EngineError> {
+                    let layers_in: Vec<Vec<[f64; 3]>> = (0..m0.len())
+                        .map(|l| m_flat[offsets[l]..offsets[l + 1]].to_vec())
+                        .collect();
+                    let rhs_l = eval_ml_rhs(eng_in, mst_in, &layers_in, t_eval)
+                        .map_err(|e| EngineError::new(e.message))?;
+                    let mut pos = 0;
+                    for l in rhs_l {
+                        let len = l.len();
+                        dm_flat[pos..(pos + len)].copy_from_slice(&l);
+                        pos += len;
+                    }
+                    Ok(())
+                };
+                if integrator == IntegratorChoice::Rk45 {
+                    let _ = step_dp45_hermite_coupled(
+                        eng, mst, &mut flat_m, None, &mut fsal_k1, &target, t_now, dt, cfg,
+                        rhs_flat,
+                    )
+                    .map_err(|e| RunError {
+                        message: format!("multilayer DP45+Hermite step failed: {e}"),
+                    })?;
+                } else {
+                    let _ = step_rk23_hermite_coupled(
+                        eng, mst, &mut flat_m, None, &mut fsal_k1, &target, t_now, dt, cfg,
+                        rhs_flat,
+                    )
+                    .map_err(|e| RunError {
+                        message: format!("multilayer RK23+Hermite step failed: {e}"),
+                    })?;
+                }
+                (0..m0.len())
+                    .map(|l| flat_m[offsets[l]..offsets[l + 1]].to_vec())
+                    .collect()
+            }
+            IntegratorChoice::Abm3 => unreachable!(),
+        };
+        if let Some(frozen) = frozen_spins {
+            restore_frozen_reference_by_layer_offsets(frozen, &mut corrected)?;
+        }
+        for (state, new_layer) in states.iter_mut().zip(corrected.into_iter()) {
+            state
+                .set_magnetization(new_layer)
+                .map_err(|error| RunError {
+                    message: format!("setting multilayer magnetization: {}", error),
+                })?;
+            state.time_seconds += dt;
+        }
+        return Ok(());
+    }
+
+    let t0 = t_now;
 
     let mut corrected = if let Some(driver) = mtj_driver {
         let mtj_snap = driver.begin_step_snapshot();
@@ -3291,10 +3943,11 @@ fn step_multilayer(
                 let coupling = driver
                     .evaluate_stage(&views, t_stage, dt_stage)
                     .map_err(|error| error.message)?;
-                let mut rhs = llg_rhs_multilayer_with_mtj(
+                let mut rhs = llg_rhs_multilayer_with_extra_and_mtj(
                     contexts,
                     &constrained,
                     demag_runtime,
+                    None,
                     Some(&coupling),
                 )
                 .map_err(|error| error.message)?;
@@ -3794,13 +4447,14 @@ fn llg_rhs_multilayer(
     magnetizations: &[Vec<[f64; 3]>],
     demag_runtime: Option<&MultilayerDemagRuntime>,
 ) -> Result<Vec<Vec<[f64; 3]>>, RunError> {
-    llg_rhs_multilayer_with_mtj(contexts, magnetizations, demag_runtime, None)
+    llg_rhs_multilayer_with_extra_and_mtj(contexts, magnetizations, demag_runtime, None, None)
 }
 
-fn llg_rhs_multilayer_with_mtj(
+fn llg_rhs_multilayer_with_extra_and_mtj(
     contexts: &[LayerContext],
     magnetizations: &[Vec<[f64; 3]>],
     demag_runtime: Option<&MultilayerDemagRuntime>,
+    extra_layer_fields: Option<&[Vec<[f64; 3]>]>,
     mtj_coupling: Option<&super::multilayer_mtj_driver::MtjStageCoupling>,
 ) -> Result<Vec<Vec<[f64; 3]>>, RunError> {
     let mut states = Vec::with_capacity(contexts.len());
@@ -3847,6 +4501,9 @@ fn llg_rhs_multilayer_with_mtj(
             .and_then(|layers| layers.get(index));
         for cell in 0..local_effective.len() {
             local_effective[cell] = add(local_effective[cell], local_demag[cell]);
+            if let Some(extra) = extra_layer_fields.and_then(|layers| layers.get(index)) {
+                local_effective[cell] = add(local_effective[cell], extra[cell]);
+            }
             if let Some(ref mtj) = mtj_acc {
                 local_effective[cell] = add(local_effective[cell], mtj.fields[index][cell]);
             }
@@ -4297,6 +4954,7 @@ mod tests {
                 estimated_kernel_bytes: 0,
                 warnings: Vec::new(),
             },
+            elastodynamics: None,
         };
         let topology_tokens = fullmag_ir::fdm_multilayer_topology_tokens(&plan.mode, &plan.layers);
         plan.grid_certificate = Some(

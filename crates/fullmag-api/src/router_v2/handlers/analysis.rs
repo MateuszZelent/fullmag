@@ -6,7 +6,9 @@ pub mod hysteresis;
 pub mod postprocessing;
 pub mod response;
 pub mod results;
+pub mod sessionless_data;
 pub mod spin_wave_response;
+pub mod trajectory_postprocessing;
 
 pub use analytic_references::*;
 pub use eigen::*;
@@ -16,4 +18,6 @@ pub use hysteresis::*;
 pub use postprocessing::*;
 pub use response::*;
 pub use results::*;
+pub use sessionless_data::*;
 pub use spin_wave_response::*;
+pub use trajectory_postprocessing::*;

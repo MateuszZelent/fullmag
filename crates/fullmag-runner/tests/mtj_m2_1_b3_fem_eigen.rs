@@ -801,6 +801,7 @@ fn build_b3_problem_ir(
                     every_seconds: 1.0e-12,
                 }],
             },
+            mechanics: None,
         };
         ir.backend_policy.requested_backend = BackendTarget::Fem;
         ir.backend_policy.discretization_hints = Some(DiscretizationHintsIR {
@@ -1362,6 +1363,7 @@ fn relax_and_kick_fdm_200nm_cyl(
             stage_autosave: None,
             outputs: Vec::new(),
         },
+        mechanics: None,
     };
     ir_relax.problem_meta.runtime_metadata.insert(
         "runtime_selection".to_string(),
@@ -1508,6 +1510,7 @@ fn run_fdm_b3_td_mx_series(
                 every_seconds: sample_dt_s,
             }],
         },
+        mechanics: None,
     };
     ir_td.problem_meta.runtime_metadata.insert(
         "runtime_selection".to_string(),
@@ -3848,6 +3851,7 @@ mod native_b3_fem_eigen_tests {
                     every_seconds: 1.0e-12,
                 }],
             },
+            mechanics: None,
         };
         ir.problem_meta.runtime_metadata.insert(
             "runtime_selection".to_string(),
@@ -3885,6 +3889,7 @@ mod native_b3_fem_eigen_tests {
                 table_autosave: None,
                 stage_autosave: None,
             },
+            mechanics: None,
         };
         ir_relax.problem_meta.runtime_metadata.insert(
             "runtime_selection".to_string(),
@@ -4404,6 +4409,9 @@ st.stages.add_eigenmodes(
                 table_autosave: None,
                 stage_autosave: None,
             },
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         ir_eigen.problem_meta.runtime_metadata.insert(
             "runtime_selection".to_string(),

@@ -3,10 +3,12 @@ import type { ArtifactFieldSelection } from "./artifactFieldSelection";
 import { validAntennaColorRange, type AntennaColorRange } from "./antennaColorRange";
 import {
   hasEmptyObjectMagneticModel,
+  isElasticSolidRole,
   isTransportConductorRole,
 } from "@/shared/domain/physics/objectMagneticModel";
 import { normalizeTensorProjection, type TensorProjectionToken } from "../api/tensorFieldProjection";
 import type {
+  MaterialClass,
   QuantityCatalogResource,
   SceneResource,
   VisualizationStatePatch,
@@ -14,12 +16,16 @@ import type {
 } from "../api/apiTypes";
 import type { AntennaFieldIntent, AntennaFieldDisplayStatus } from "./antennaFieldIntent";
 import {
+  DEFAULT_ELASTIC_SOLID_QUANTITY_ID,
   isAnalysisFieldQuantityId,
   isConductorTransportQuantityId,
+  isMagnetoelasticQuantityId,
+  isMechanicalQuantityId,
   isScalarSpatialQuantityId,
   normalizeQuantityIdOrDefault,
   quantityCatalogEntrySupportsSpatialVisualization,
   resolveCanonicalQuantityId,
+  resolveDefaultQuantityForObjectRole,
 } from "../api/quantityIds";
 import {
   canonicalVisualizationSceneObjectId,
@@ -77,20 +83,104 @@ export interface VisualizationTargetRef {
 export interface VisualizationObjectContext {
   object: NonNullable<SceneResource["objects"]>[number] | null;
   quantityCatalog: QuantityCatalogResource | null;
+  materialClass?: MaterialClass | null;
+  hasElasticityModule?: boolean;
+  hasMagnetoelasticModule?: boolean;
+  elasticOnlyScene?: boolean;
+}
+
+export interface ObjectVisualizationQuantityCatalogOptions {
+  readonly materialClass?: MaterialClass | null;
+  readonly hasElasticityModule?: boolean;
+  readonly hasMagnetoelasticModule?: boolean;
+  readonly elasticOnlyScene?: boolean;
+}
+
+function objectHasMechanicsInStack(object: VisualizationObjectContext["object"]): {
+  elasticity: boolean;
+  magnetoelastic: boolean;
+} {
+  const stack = object?.physics_stack;
+  if (!Array.isArray(stack)) return { elasticity: false, magnetoelastic: false };
+  let elasticity = false;
+  let magnetoelastic = false;
+  for (const raw of stack) {
+    if (!raw || typeof raw !== "object") continue;
+    const entry = raw as { kind?: unknown; enabled?: unknown };
+    if (entry.enabled === false) continue;
+    const kind = typeof entry.kind === "string" ? entry.kind.trim().toLowerCase() : "";
+    if (kind === "elasticity") elasticity = true;
+    if (kind === "magnetoelastic") magnetoelastic = true;
+  }
+  return { elasticity, magnetoelastic };
+}
+
+function isMechanicalCatalogEntry(entry: QuantityCatalogResource["quantities"][number]): boolean {
+  const domain = entry.domain?.trim().toLowerCase() ?? "";
+  return (
+    domain === "mechanical_domain" ||
+    domain === "mechanical" ||
+    isMechanicalQuantityId(entry.id)
+  );
 }
 
 /** Presentation roles never grant field capabilities or activate magnetic physics. */
 export function resolveObjectVisualizationQuantityCatalog(
   catalog: QuantityCatalogResource | null,
   object: VisualizationObjectContext["object"],
+  options?: ObjectVisualizationQuantityCatalogOptions,
 ): QuantityCatalogResource | null {
   if (!catalog || !object) return null;
+  const elasticSolid =
+    isElasticSolidRole(object.role) ||
+    options?.materialClass === "elastic_solid" ||
+    options?.elasticOnlyScene === true;
+  if (elasticSolid) {
+    const quantities = catalog.quantities.filter(isMechanicalCatalogEntry);
+    return quantities.length === catalog.quantities.length ? catalog : { ...catalog, quantities };
+  }
   const conductor = isTransportConductorRole(object.role);
-  if (!conductor && !hasEmptyObjectMagneticModel(object)) return catalog;
-  const quantities = catalog.quantities.filter((entry) =>
-    conductor ? isConductorTransportQuantityId(entry.id) : entry.domain !== "magnetic_only",
+  if (conductor) {
+    const quantities = catalog.quantities.filter((entry) =>
+      isConductorTransportQuantityId(entry.id),
+    );
+    return quantities.length === catalog.quantities.length ? catalog : { ...catalog, quantities };
+  }
+  if (hasEmptyObjectMagneticModel(object)) {
+    const quantities = catalog.quantities.filter((entry) => entry.domain !== "magnetic_only");
+    return quantities.length === catalog.quantities.length ? catalog : { ...catalog, quantities };
+  }
+
+  // Pure ferromagnet without elasticity or magnetoelastic modules hides unavailable
+  // mechanical / magnetoelastic quantities unless explicitly present & available in dataset.
+  if (options) {
+    const stack = objectHasMechanicsInStack(object);
+    const hasMechanics =
+      options.hasElasticityModule === true ||
+      options.hasMagnetoelasticModule === true ||
+      options.materialClass === "magnetoelastic" ||
+      stack.elasticity ||
+      stack.magnetoelastic;
+    if (!hasMechanics) {
+      const quantities = catalog.quantities.filter((entry) => {
+        if (!isMechanicalCatalogEntry(entry) && !isMagnetoelasticQuantityId(entry.id)) {
+          return true;
+        }
+        return entry.resolved_capability?.provider === "available";
+      });
+      return quantities.length === catalog.quantities.length ? catalog : { ...catalog, quantities };
+    }
+  }
+  return catalog;
+}
+
+function isElasticSolidObjectContext(context: VisualizationObjectContext | undefined): boolean {
+  if (!context) return false;
+  return (
+    isElasticSolidRole(context.object?.role) ||
+    context.materialClass === "elastic_solid" ||
+    context.elasticOnlyScene === true
   );
-  return quantities.length === catalog.quantities.length ? catalog : { ...catalog, quantities };
 }
 
 function resolveObjectContextVisualizationSettings(
@@ -98,13 +188,66 @@ function resolveObjectContextVisualizationSettings(
   context: VisualizationObjectContext | undefined,
 ): VisualizationTargetSettings {
   if (!context) return settings;
-  const catalog = resolveObjectVisualizationQuantityCatalog(context.quantityCatalog, context.object);
+  const catalog = resolveObjectVisualizationQuantityCatalog(
+    context.quantityCatalog,
+    context.object,
+    {
+      materialClass: context.materialClass,
+      hasElasticityModule: context.hasElasticityModule,
+      hasMagnetoelasticModule: context.hasMagnetoelasticModule,
+      elasticOnlyScene: context.elasticOnlyScene,
+    },
+  );
   const quantity = catalog?.quantities.find(
     (entry) => resolveCanonicalQuantityId(entry.id) === resolveCanonicalQuantityId(settings.activeQuantityId),
   );
-  return quantity && quantityCatalogEntrySupportsSpatialVisualization(quantity, settings.tensorProjection)
-    ? settings
-    : { ...settings, activeQuantityId: "" };
+  if (quantity && quantityCatalogEntrySupportsSpatialVisualization(quantity, settings.tensorProjection)) {
+    if (
+      isElasticSolidObjectContext(context) &&
+      isMechanicalQuantityId(quantity.id) &&
+      settings.surfaceColorSource === "orientation"
+    ) {
+      return {
+        ...settings,
+        surfaceColorSource: isScalarSpatialQuantityId(quantity.id) ? "colormap" : "magnitude",
+        shaderColorMode: "magnitude",
+      };
+    }
+    return settings;
+  }
+
+  if (isElasticSolidObjectContext(context) && catalog) {
+    const supportedIds = catalog.quantities
+      .filter((entry) => quantityCatalogEntrySupportsSpatialVisualization(entry, settings.tensorProjection))
+      .map((entry) => entry.id);
+    if (supportedIds.length > 0) {
+      const defaultId = resolveDefaultQuantityForObjectRole(
+        context.object?.role,
+        context.materialClass ?? "elastic_solid",
+        supportedIds,
+      );
+      const matched = catalog.quantities.find(
+        (entry) => resolveCanonicalQuantityId(entry.id) === resolveCanonicalQuantityId(defaultId),
+      );
+      if (matched && quantityCatalogEntrySupportsSpatialVisualization(matched, settings.tensorProjection)) {
+        const nextColorSource: SurfaceColorSource =
+          settings.surfaceColorSource === "solid"
+            ? "solid"
+            : isScalarSpatialQuantityId(matched.id)
+              ? "colormap"
+              : "magnitude";
+        return {
+          ...settings,
+          activeQuantityId: matched.id,
+          surfaceColorSource: nextColorSource,
+          shaderColorMode: settings.shaderColorMode === "orientation" ? "magnitude" : settings.shaderColorMode,
+          vectorColorMode: settings.vectorColorMode === "orientation" ? "magnitude" : settings.vectorColorMode,
+        };
+      }
+    }
+  }
+
+  return { ...settings, activeQuantityId: "" };
 }
 
 export interface VisualizationTargetSettings {
@@ -588,6 +731,14 @@ export const DEFAULT_OBJECT_VISUALIZATION: VisualizationTargetSettings = {
   wireframeColor: "var(--fm-border-strong)",
   wireframeOpacityPercent: 100,
   wireframeVisible: false,
+};
+
+export const DEFAULT_ELASTIC_SOLID_VISUALIZATION: VisualizationTargetSettings = {
+  ...DEFAULT_OBJECT_VISUALIZATION,
+  activeQuantityId: DEFAULT_ELASTIC_SOLID_QUANTITY_ID,
+  shaderColorMode: "magnitude",
+  surfaceColorSource: "magnitude",
+  vectorColorMode: "magnitude",
 };
 
 export const DEFAULT_FDM_UNIVERSE_OUTSIDE_SUPPORT_VISUALIZATION: VisualizationTargetSettings = {
@@ -1476,14 +1627,27 @@ export function resolveTargetVisualization({
     visualizationState,
     target,
   );
+  const elasticContext = isElasticSolidObjectContext(objectContext);
+  const defaultTargetSettings =
+    elasticContext && target.kind !== "airbox"
+      ? DEFAULT_ELASTIC_SOLID_VISUALIZATION
+      : defaultVisualizationSettings(target.kind, target.id);
   const resolvedBaseSettings =
     (registryEntry
       ? visualizationSettingsFromResolvedTarget(
           registryEntry.settings,
-          defaultVisualizationSettings(target.kind, target.id),
+          defaultTargetSettings,
         )
       : null) ??
-      resolveVisualizationBaseSettings(target.kind, target.id, visualizationState);
+      (elasticContext && target.kind !== "airbox"
+        ? normalizeVisualizationSettings({
+            ...resolveVisualizationBaseSettings(target.kind, target.id, visualizationState),
+            activeQuantityId: DEFAULT_ELASTIC_SOLID_QUANTITY_ID,
+            shaderColorMode: "magnitude",
+            surfaceColorSource: "magnitude",
+            vectorColorMode: "magnitude",
+          })
+        : resolveVisualizationBaseSettings(target.kind, target.id, visualizationState));
   const quantityAwareBaseSettings = isScalarSpatialQuantityId(
     resolvedBaseSettings.activeQuantityId,
   )

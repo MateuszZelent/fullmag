@@ -121,9 +121,27 @@ from .model import (
     Demag,
     Difference,
     DiscretizationHints,
+    AcousticDrive,
+    CombinedMechanicalDamping,
+    CrystalOrientation,
     ElasticBody,
     ElasticMaterial,
+    Elasticity,
     Elastodynamics,
+    EquilibriumMechanicalState,
+    HarmonicSurfaceTraction,
+    IdtSurfaceTraction,
+    KelvinVoigtDamping,
+    MagnetoelasticCoupling,
+    MagnetoelasticMaterial,
+    MassProportionalDamping,
+    MechanicalDampingSpec,
+    NoMechanicalDamping,
+    NonMagneticSolid,
+    ObjectElasticityModule,
+    ObjectMagnetoelasticModule,
+    PicosecondLaserStrain,
+    RayleighDamping,
     Ellipse,
     Ellipsoid,
     Eigenmodes,
@@ -320,6 +338,15 @@ from .model.compute_resources import (
     GpuResources,
     MemoryReservation,
 )
+from .gpu_selection import (
+    GpuCandidateInfo,
+    GpuDeviceInfo,
+    GpuRecommendation,
+    GpuReservationLease,
+    list_gpus,
+    recommend_gpu,
+    reserve_gpu,
+)
 from .shapes import affine, disk, rotate, scale
 from .analysis import (
     CoreLocalEnergyResult,
@@ -355,6 +382,9 @@ from .world import (
     H_ex,
     H_ext,
     MagnetHandle,
+    MechanicalBoundaryHandle,
+    SolidHandle,
+    StudyAcousticDriveRegistry,
     QuantityCondition,
     QuantityHandle,
     QuantityRegionView,
@@ -372,6 +402,7 @@ from .world import (
     E_total,
     antenna_object,
     geometry_object,
+    solid,
     antenna_field_source,
     field_drive,
     current_transport,
@@ -392,6 +423,7 @@ from .world import (
     demag,
     disable_demag,
     device,
+    gpu,
     mode,
     threads,
     parallel_execution,
@@ -470,12 +502,15 @@ from .live import (
     transaction,
 )
 from .live import _hooks as _live_hooks
+from .model.geometry import _GeometryOps as _GeometryOps
+from .model.structure import ObjectRegionMaterialProxy as _ObjectRegionMaterialProxy
+from .runtime import provenance as _provenance
 
 # Live mode (ADR 0068): every scene-defining DSL call synchronises with the
 # connected session once its outermost call returns.  Outside live mode the
 # wrapper only checks for an active session.
 _LIVE_SYNCED_FUNCTIONS = (
-    "antenna_object", "geometry_object", "antenna_field_source", "field_drive",
+    "antenna_object", "geometry_object", "solid", "antenna_field_source", "field_drive",
     "current_transport", "oersted", "spin_transport", "spin_torque", "build_domain_mesh",
     "build_mesh", "boundary_correction", "domain_mesh", "frozen_magnetic_submesh", "name",
     "parameter", "engine", "exchange", "disable_exchange", "thermal_noise", "demag",
@@ -492,12 +527,20 @@ del _live_name
 _live_hooks.install_handle_hooks(
     (
         _world.MagnetHandle,
+        _world.SolidHandle,
+        _world.MechanicalBoundaryHandle,
+        _world.StudyAcousticDriveRegistry,
         _world.MagnetizationHandle,
         _world.AlphaControl,
         _world.GeometryMeshHandle,
         _world.RegionRegistry,
         _world.StudyRegionRegistry,
         _world.StudyBuilder,
+        _world.StudyStagesBuilder,
+        _world.RelaxStageBuilder,
+        _world.RunStageBuilder,
+        _world.StudySimpleAntennaFactory,
+        _world.ScopedSimpleAntennaFactory,
         _world.StudyAirboxHandle,
         _world.StudyAirboxVisualizationHandle,
         _world.StudyUniverseHandle,
@@ -508,6 +551,97 @@ _live_hooks.install_handle_hooks(
         _world.StudyCouplingsHandle,
         _world.StudyFieldDriveRegistry,
         _world.StudyEnergyTermRegistry,
+        ObjectRegion,
+        _ObjectRegionMaterialProxy,
+    )
+)
+
+# Opt-in provenance tracing (Plan C Task 2, ADR 0091): zero live-mode side effects,
+# ~30ns no-op when capture_provenance(...) is not active.
+for _prov_fn_name in (
+    "Sphere",
+    "relax",
+    "run",
+    "run_while",
+    "minimize",
+    "Minimize",
+    "eigenmodes",
+    "frequency_response",
+    "save",
+    "save_response",
+    "snapshot",
+):
+    globals()[_prov_fn_name] = _provenance.provenance_traced_function(
+        globals()[_prov_fn_name],
+        callee_name=_prov_fn_name,
+        field_path="geometry" if _prov_fn_name == "Sphere" else _prov_fn_name,
+    )
+del _prov_fn_name
+
+for _tex_name, _tex_member in list(texture.__dict__.items()):
+    if _tex_name.startswith("_") or not isinstance(_tex_member, staticmethod):
+        continue
+    _tex_fn = _tex_member.__func__
+    if not getattr(_tex_fn, "__fullmag_provenance_traced__", False):
+        setattr(
+            texture,
+            _tex_name,
+            staticmethod(
+                _provenance.provenance_traced_function(
+                    _tex_fn,
+                    callee_name=_tex_name,
+                    field_path=f"texture.{_tex_name}",
+                )
+            ),
+        )
+del _tex_name, _tex_member
+
+_provenance.install_geometry_ops_provenance_hooks(_GeometryOps)
+_provenance.install_provenance_constructor_hooks(
+    (
+        (Box, "geometry"),
+        (Cylinder, "geometry"),
+        (Cone, "geometry"),
+        (Torus, "geometry"),
+        (Ellipse, "geometry"),
+        (Ellipsoid, "geometry"),
+        (PolygonPrism, "geometry"),
+        (SinWaveguide, "geometry"),
+        (ArchWaveguide, "geometry"),
+        (ImportedGeometry, "geometry"),
+        (Translate, "geometry.translate"),
+        (Transform, "geometry.transform"),
+        (SlicePlane, "geometry.slice_plane"),
+        (Union, "geometry.union"),
+        (Difference, "geometry.subtract"),
+        (Intersection, "geometry.intersect"),
+        (Xor, "geometry.xor"),
+        (Array3D, "geometry.array_3d"),
+        (Material, "material"),
+        (Ferromagnet, "object"),
+        (ObjectRegion, "region"),
+        (Exchange, "energy.exchange"),
+        (Demag, "energy.demag"),
+        (Zeeman, "energy.zeeman"),
+        (UniaxialAnisotropy, "energy.uniaxial_anisotropy"),
+        (CubicAnisotropy, "energy.cubic_anisotropy"),
+        (InterfacialDMI, "energy.interfacial_dmi"),
+        (RotatedInterfacialDMI, "energy.rotated_interfacial_dmi"),
+        (BulkDMI, "energy.bulk_dmi"),
+        (ThermalNoise, "energy.thermal_noise"),
+        (TimeEvolution, "study.time_evolution"),
+        (Relaxation, "study.relaxation"),
+        (Eigenmodes, "study.eigenmodes"),
+        (FrequencyResponse, "study.frequency_response"),
+        (Hysteresis, "study.hysteresis"),
+        (FieldOnly, "study.field_only"),
+        (AntennaFieldSolve, "study.antenna_field_solve"),
+        (LLG, "dynamics.llg"),
+        (AdaptiveTimestep, "dynamics.adaptive_timestep"),
+        (FDM, "discretization.fdm"),
+        (FEM, "discretization.fem"),
+        (DiscretizationHints, "discretization"),
+        (Problem, "problem"),
     )
 )
 
@@ -674,7 +808,29 @@ __all__ = [
     "Eigenmodes",
     "ElasticBody",
     "ElasticMaterial",
+    "Elasticity",
     "Elastodynamics",
+    "AcousticDrive",
+    "CombinedMechanicalDamping",
+    "CrystalOrientation",
+    "EquilibriumMechanicalState",
+    "HarmonicSurfaceTraction",
+    "IdtSurfaceTraction",
+    "KelvinVoigtDamping",
+    "MagnetoelasticCoupling",
+    "MagnetoelasticMaterial",
+    "MassProportionalDamping",
+    "MechanicalBoundaryHandle",
+    "MechanicalDampingSpec",
+    "NoMechanicalDamping",
+    "NonMagneticSolid",
+    "ObjectElasticityModule",
+    "ObjectMagnetoelasticModule",
+    "PicosecondLaserStrain",
+    "RayleighDamping",
+    "SolidHandle",
+    "StudyAcousticDriveRegistry",
+    "solid",
     "Ellipse",
     "Ellipsoid",
     "Exchange",
@@ -895,6 +1051,14 @@ __all__ = [
     "device",
     "mode",
     "threads",
+    "gpu",
+    "list_gpus",
+    "recommend_gpu",
+    "reserve_gpu",
+    "GpuDeviceInfo",
+    "GpuCandidateInfo",
+    "GpuRecommendation",
+    "GpuReservationLease",
     "fem_demag_solver",
     "fem_bb_preconditioner",
     "cell",

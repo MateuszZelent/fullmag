@@ -311,8 +311,10 @@
   width: 48px;
   min-height: 0;
   padding: var(--fm-space-2) 0;
-  /* Rails never scroll; their items are few and fixed. */
-  overflow: hidden;
+  /* Allow vertical scrolling on compact viewports so lower rail items remain reachable. */
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
   border: 1px solid var(--fm-glass-line);
   border-radius: 20px;
   background: var(--fm-glass-strong);

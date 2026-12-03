@@ -26,7 +26,12 @@ export type ProjectStatus =
 export interface GpuInfo {
   readonly name: string;
   readonly index?: number;
+  readonly uuid?: string;
   readonly cudaVersion?: string;
+  readonly computeCapability?: string;
+  readonly archCompatible?: boolean;
+  readonly archCompatibilityReason?: string;
+  readonly reservationLabel?: string;
   readonly vramTotalBytes: number;
   readonly vramFreeBytes: number;
   readonly busyWithRun?: string;

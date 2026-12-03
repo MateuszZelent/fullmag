@@ -2,10 +2,12 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 
+import { analysisContextStore } from "@/kernel/analysis";
 import { CommandRegistry } from "@/kernel/commands/CommandRegistry";
 import { KernelContext } from "@/kernel/KernelContext";
 import { EventBus } from "@/kernel/events/EventBus";
 import type { KernelEventMap } from "@/kernel/events/eventTypes";
+import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
 import { LayoutController } from "@/kernel/layout/LayoutController";
 import {
   findElement,
@@ -218,29 +220,47 @@ describe("RibbonModule layout-driven active actions", () => {
       ).getAttribute("data-active");
 
     try {
+      analysisContextStore.reset();
       await act(async () => root.render(renderRibbon()));
+      // Live 3D viewport is active — Analyze Studio layout buttons remain inactive (Live vs Analyze isolation).
       expect([
         activeState("analysis-show-chart"),
         activeState("analysis-show-field"),
         activeState("analysis-show-chart-and-field"),
-      ]).toEqual(["false", "true", "false"]);
+      ]).toEqual(["false", "false", "false"]);
 
-      await act(async () => layout.setActiveViewportMainModule("analysis-plots"));
+      await act(async () => {
+        layout.setActiveViewportMainModule("analysis-plots");
+        analysisContextStore.setViewSurface("charts");
+        analysisContextStore.setSplitMode("solo");
+      });
       expect([
         activeState("analysis-show-chart"),
         activeState("analysis-show-field"),
         activeState("analysis-show-chart-and-field"),
       ]).toEqual(["true", "false", "false"]);
 
-      await act(async () =>
-        layout.setViewportCompanion({ moduleId: "viewport-3d", placement: "beside" }),
-      );
+      await act(async () => {
+        analysisContextStore.setViewSurface("analyze-3d");
+        analysisContextStore.setSplitMode("solo");
+      });
+      expect([
+        activeState("analysis-show-chart"),
+        activeState("analysis-show-field"),
+        activeState("analysis-show-chart-and-field"),
+      ]).toEqual(["false", "true", "false"]);
+
+      await act(async () => {
+        analysisContextStore.setViewSurface("charts");
+        analysisContextStore.setSplitMode("split-3d");
+      });
       expect([
         activeState("analysis-show-chart"),
         activeState("analysis-show-field"),
         activeState("analysis-show-chart-and-field"),
       ]).toEqual(["false", "false", "true"]);
     } finally {
+      analysisContextStore.reset();
       await act(async () => root.unmount());
       restoreToolbarQuerySelectorAll();
       dom.restore();
@@ -406,6 +426,166 @@ describe("RibbonModule layout-driven active actions", () => {
       expect(multiTargetBars[0]?.getAttribute("data-target-kind")).toBe("multi");
       expect(multiTargetBars[0]?.textContent).toContain("TopLayer · BottomLayer");
     } finally {
+      await act(async () => root.unmount());
+      restoreToolbarQuerySelectorAll();
+      dom.restore();
+    }
+  });
+
+  it("opens Explorer Results tab when clicking the Results ribbon tab", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const restoreToolbarQuerySelectorAll =
+      installRibbonToolbarQuerySelectorAll();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    layout.setActiveTab("geometry");
+    layout.setPanelVisible("left", false);
+    analyzeShellState.setLeftDrawerView("module");
+
+    const activateTabSpy = vi.fn();
+    const commands = new CommandRegistry();
+    commands.register({
+      category: "navigation",
+      id: "explorer.activate-tab",
+      run: (context) => {
+        activateTabSpy(context.input);
+        return { status: "completed" };
+      },
+      scope: "workspace",
+      title: "Activate Explorer tab",
+    });
+
+    const selection = new SelectionController(bus);
+    const kernel = {
+      api: { visualization: {} },
+      analysisFieldOverlay: {},
+      bus,
+      commands,
+      layout,
+      objectMoveTool: {
+        getSnapshot: () => null,
+        subscribe: () => () => undefined,
+      },
+      resources: {},
+      selection,
+      visualization: {},
+    } as unknown as KernelApi;
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <RibbonModule
+              config={{}}
+              kernel={kernel}
+              moduleId="ribbon"
+              setConfig={() => undefined}
+              slotId="ribbon"
+            />
+          </KernelContext.Provider>,
+        );
+      });
+
+      const resultsTab = findElement(
+        container,
+        (element) => element.getAttribute("id") === "fm-ribbon-tab-results",
+        "Results ribbon tab",
+      );
+      await act(async () => {
+        resultsTab.click();
+      });
+
+      expect(layout.get().activeModuleTab).toBe("results");
+      expect(layout.get().panelVisible.left).toBe(true);
+      expect(analyzeShellState.getSnapshot().leftDrawerView).toBe("explorer");
+      expect(activateTabSpy).toHaveBeenCalledWith({ tab: "results" });
+    } finally {
+      analyzeShellState.setLeftDrawerView("explorer");
+      await act(async () => root.unmount());
+      restoreToolbarQuerySelectorAll();
+      dom.restore();
+    }
+  });
+
+  it("activates the selection contextual tab in live-session Analyze Runs after clicking Results", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const restoreToolbarQuerySelectorAll =
+      installRibbonToolbarQuerySelectorAll();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    layout.setActiveViewportMainModule("analysis-plots");
+    const selection = new SelectionController(bus);
+    const commands = new CommandRegistry();
+    const kernel = {
+      api: { visualization: {} },
+      analysisFieldOverlay: {},
+      bus,
+      commands,
+      layout,
+      objectMoveTool: {
+        getSnapshot: () => null,
+        subscribe: () => () => undefined,
+      },
+      resources: {},
+      selection,
+      visualization: {},
+    } as unknown as KernelApi;
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      analysisContextStore.reset();
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <RibbonModule
+              config={{}}
+              kernel={kernel}
+              moduleId="ribbon"
+              setConfig={() => undefined}
+              slotId="ribbon"
+            />
+          </KernelContext.Provider>,
+        );
+      });
+
+      const resultsTab = findElement(
+        container,
+        (element) => element.getAttribute("id") === "fm-ribbon-tab-results",
+        "Results ribbon tab",
+      );
+      await act(async () => {
+        resultsTab.click();
+      });
+
+      await act(async () => {
+        selection.set(
+          {
+            kind: "results.resonance.modal.mode",
+            label: "Mode 3",
+            nodeId: "results:run:r1:resonance:stage:s1:modal_eigen:modes:modal:mode-3",
+            ref: null,
+          },
+          "ribbon-layout-test",
+        );
+      });
+
+      const contextTab = findElement(
+        container,
+        (element) => element.getAttribute("id") === "fm-ribbon-tab-analysis-context",
+        "Analysis contextual ribbon tab",
+      );
+      expect(contextTab.getAttribute("data-contextual")).toBe("true");
+      expect(contextTab.getAttribute("aria-selected")).toBe("true");
+      expect(contextTab.textContent?.trim()).toBe("FMR & Resonance");
+    } finally {
+      analysisContextStore.reset();
       await act(async () => root.unmount());
       restoreToolbarQuerySelectorAll();
       dom.restore();

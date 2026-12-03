@@ -228,7 +228,8 @@ bool initialize_context_gpu_state(Context &ctx, std::string &error) {
             return gpu_bootstrap_failed(ctx, error);
         }
     }
-    if (ctx.magnetoelastic.enabled && !ctx.magnetoelastic.uniform_strain) {
+    if (ctx.magnetoelastic.enabled && !ctx.magnetoelastic.uniform_strain &&
+        !ctx.magnetoelastic.strain_voigt.empty()) {
         if (!gpu_state_upload_magnetoelastic_strain(
                 ctx.gpu_state.device,
                 ctx.magnetoelastic.strain_voigt.data(),

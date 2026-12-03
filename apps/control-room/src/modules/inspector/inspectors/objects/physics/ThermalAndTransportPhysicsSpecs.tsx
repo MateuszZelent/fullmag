@@ -6,14 +6,173 @@ import type {
 } from "@/kernel/api/apiTypes";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 
-import { validateBornCubicStability } from "../material";
 import {
-  ELASTIC_MODULUS_UNITS,
-  MAGNETOELASTIC_B_UNITS,
   TEMPERATURE_UNITS,
 } from "../../../panels/model-roots/SpecInspectorHost";
 import type { InspectorRowSpec } from "../../../template";
+import { ElasticityModuleCard } from "./ElasticityModuleCard";
+import { MagnetoelasticModuleCard } from "./MagnetoelasticModuleCard";
 import { asJsonRecord, type PhysicsModuleDraft } from "./physicsShared";
+
+function buildStiffnessFromDraft(draft: PhysicsModuleDraft): JsonObject {
+  switch (draft.elasticSymmetry) {
+    case "isotropic":
+      return {
+        symmetry: "isotropic",
+        lambda_pa: draft.elasticLambdaPa,
+        mu_pa: draft.elasticMuPa,
+      };
+    case "cubic":
+      return {
+        symmetry: "cubic",
+        c11_pa: draft.c11,
+        c12_pa: draft.c12,
+        c44_pa: draft.c44,
+      };
+    case "hexagonal":
+      return {
+        symmetry: "hexagonal",
+        c11_pa: draft.c11,
+        c12_pa: draft.c12,
+        c13_pa: draft.c13,
+        c33_pa: draft.c33,
+        c44_pa: draft.c44,
+      };
+    case "trigonal_3m":
+      return {
+        symmetry: "trigonal_3m",
+        c11_pa: draft.c11,
+        c12_pa: draft.c12,
+        c13_pa: draft.c13,
+        c14_pa: draft.c14,
+        c33_pa: draft.c33,
+        c44_pa: draft.c44,
+      };
+    case "tetragonal_4mmm":
+      return {
+        symmetry: "tetragonal_4mmm",
+        c11_pa: draft.c11,
+        c12_pa: draft.c12,
+        c13_pa: draft.c13,
+        c33_pa: draft.c33,
+        c44_pa: draft.c44,
+        c66_pa: draft.c66,
+      };
+    case "orthorhombic":
+      return {
+        symmetry: "orthorhombic",
+        c11_pa: draft.c11,
+        c12_pa: draft.c12,
+        c13_pa: draft.c13,
+        c22_pa: draft.c22,
+        c23_pa: draft.c23,
+        c33_pa: draft.c33,
+        c44_pa: draft.c44,
+        c55_pa: draft.c55,
+        c66_pa: draft.c66,
+      };
+    case "anisotropic_voigt_21":
+      return {
+        symmetry: "anisotropic_voigt_21",
+        upper_triangle_pa: [...draft.elasticUpperTrianglePa],
+      };
+  }
+}
+
+function buildDampingFromDraft(draft: PhysicsModuleDraft): JsonObject {
+  switch (draft.elasticDampingKind) {
+    case "none":
+      return { kind: "none" };
+    case "rayleigh":
+      return {
+        kind: "rayleigh",
+        alpha_r_per_s: draft.elasticRayleighAlphaPerS,
+        beta_r_s: draft.elasticRayleighBetaS,
+      };
+    case "mass_proportional":
+      return {
+        kind: "mass_proportional",
+        eta_m_per_s: draft.elasticMassProportionalEtaPerS,
+      };
+    case "kelvin_voigt":
+      return {
+        kind: "kelvin_voigt",
+        viscosity_voigt_pa_s: [...draft.elasticKelvinVoigtViscosityPaS],
+      };
+    case "combined":
+      return {
+        kind: "combined",
+        eta_m_per_s: draft.elasticMassProportionalEtaPerS,
+        viscosity_voigt_pa_s: [...draft.elasticKelvinVoigtViscosityPaS],
+      };
+  }
+}
+
+export function buildElasticityAndMagnetoelasticObjectParams(
+  draft: PhysicsModuleDraft,
+): JsonObject | null {
+  if (draft.moduleKind === "elasticity") {
+    const preserved = draft.rawElasticityParams
+      ? (JSON.parse(JSON.stringify(draft.rawElasticityParams)) as JsonObject)
+      : {};
+    return {
+      ...preserved,
+      density_kg_m3: draft.elasticDensityKgM3,
+      stiffness: buildStiffnessFromDraft(draft),
+      damping: buildDampingFromDraft(draft),
+      thermal_bath_enabled: draft.elasticThermalBathEnabled,
+    };
+  }
+  if (draft.moduleKind === "magnetoelastic") {
+    const preserved = draft.rawMagnetoelasticParams
+      ? (JSON.parse(JSON.stringify(draft.rawMagnetoelasticParams)) as JsonObject)
+      : {};
+    const existingLaw = asJsonRecord(preserved.law);
+    const lawName =
+      typeof existingLaw?.name === "string" && existingLaw.name.trim()
+        ? existingLaw.name
+        : `${draft.objectId ?? "object"}_mel`;
+    let law: JsonObject;
+    if (draft.melLawKind === "isotropic") {
+      law = {
+        kind: "isotropic",
+        name: lawName,
+        lambda_s: draft.melLambdaS,
+      };
+    } else if (draft.melLawKind === "hexagonal") {
+      law = {
+        kind: "hexagonal",
+        name: lawName,
+        b1_pa: draft.b1,
+        b2_pa: draft.b2,
+        b3_pa: draft.melB3Pa,
+        b4_pa: draft.melB4Pa,
+      };
+    } else {
+      law = {
+        kind: "cubic",
+        name: lawName,
+        b1: draft.b1,
+        b2: draft.b2,
+      };
+    }
+    return {
+      ...preserved,
+      law,
+      include_lattice_rotation: draft.melIncludeLatticeRotation,
+      include_shape_rotation:
+        typeof preserved.include_shape_rotation === "boolean"
+          ? preserved.include_shape_rotation
+          : false,
+      include_barnett_gyromagnetic:
+        typeof preserved.include_barnett_gyromagnetic === "boolean"
+          ? preserved.include_barnett_gyromagnetic
+          : false,
+      anisotropy_reference: draft.melAnisotropyReference,
+    };
+  }
+  return null;
+}
 
 export interface ScopedModuleLink {
   id: string;
@@ -112,149 +271,112 @@ export function buildThermalElasticAndPbcRows(
   sceneStudy: unknown,
 ): InspectorRowSpec<PhysicsModuleDraft>[] {
   return [
-    /* Magnetoelastic (with all 6 Voigt strain components!) */
+    /* Continuum Elasticity interactive module card */
     {
-      key: "b1",
-      type: "quantity",
-      label: "Longitudinal magnetoelastic constant",
-      symbol: (
-        <>
-          B<sub>1</sub>
-        </>
+      type: "custom",
+      wide: true,
+      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "elasticity",
+      render: ({ draft: d, setField }) => (
+        <ElasticityModuleCard
+          value={{
+            symmetry: d.elasticSymmetry,
+            densityKgM3: d.elasticDensityKgM3,
+            lambdaPa: d.elasticLambdaPa,
+            muPa: d.elasticMuPa,
+            c11: d.c11,
+            c12: d.c12,
+            c13: d.c13,
+            c14: d.c14,
+            c22: d.c22,
+            c23: d.c23,
+            c33: d.c33,
+            c44: d.c44,
+            c55: d.c55,
+            c66: d.c66,
+            upperTrianglePa: d.elasticUpperTrianglePa,
+            dampingKind: d.elasticDampingKind,
+            rayleighAlphaPerS: d.elasticRayleighAlphaPerS,
+            rayleighBetaS: d.elasticRayleighBetaS,
+            massProportionalEtaPerS: d.elasticMassProportionalEtaPerS,
+            kelvinVoigtViscosityPaS: d.elasticKelvinVoigtViscosityPaS,
+            thermalBathEnabled: d.elasticThermalBathEnabled,
+            hasCrystalRotation: d.rawElasticityParams?.crystal_rotation_so3 != null,
+            hasAbsorbingBoundary: d.rawElasticityParams?.absorbing_boundary != null,
+          }}
+          onChange={(patch) => {
+            if (patch.symmetry !== undefined) setField("elasticSymmetry", patch.symmetry);
+            if (patch.densityKgM3 !== undefined) setField("elasticDensityKgM3", patch.densityKgM3);
+            if (patch.lambdaPa !== undefined) setField("elasticLambdaPa", patch.lambdaPa);
+            if (patch.muPa !== undefined) setField("elasticMuPa", patch.muPa);
+            if (patch.c11 !== undefined) setField("c11", patch.c11);
+            if (patch.c12 !== undefined) setField("c12", patch.c12);
+            if (patch.c13 !== undefined) setField("c13", patch.c13);
+            if (patch.c14 !== undefined) setField("c14", patch.c14);
+            if (patch.c22 !== undefined) setField("c22", patch.c22);
+            if (patch.c23 !== undefined) setField("c23", patch.c23);
+            if (patch.c33 !== undefined) setField("c33", patch.c33);
+            if (patch.c44 !== undefined) setField("c44", patch.c44);
+            if (patch.c55 !== undefined) setField("c55", patch.c55);
+            if (patch.c66 !== undefined) setField("c66", patch.c66);
+            if (patch.upperTrianglePa !== undefined) {
+              setField("elasticUpperTrianglePa", patch.upperTrianglePa);
+            }
+            if (patch.dampingKind !== undefined) setField("elasticDampingKind", patch.dampingKind);
+            if (patch.rayleighAlphaPerS !== undefined) {
+              setField("elasticRayleighAlphaPerS", patch.rayleighAlphaPerS);
+            }
+            if (patch.rayleighBetaS !== undefined) {
+              setField("elasticRayleighBetaS", patch.rayleighBetaS);
+            }
+            if (patch.massProportionalEtaPerS !== undefined) {
+              setField("elasticMassProportionalEtaPerS", patch.massProportionalEtaPerS);
+            }
+            if (patch.kelvinVoigtViscosityPaS !== undefined) {
+              setField("elasticKelvinVoigtViscosityPaS", patch.kelvinVoigtViscosityPaS);
+            }
+            if (patch.thermalBathEnabled !== undefined) {
+              setField("elasticThermalBathEnabled", patch.thermalBathEnabled);
+            }
+          }}
+        />
       ),
-      units: MAGNETOELASTIC_B_UNITS,
-      defaultDisplayUnit: "MJ/m\u00b3",
-      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "magnetoelastic",
     },
+    /* Magnetoelastic interactive module card */
     {
-      key: "b2",
-      type: "quantity",
-      label: "Shear magnetoelastic constant",
-      symbol: (
-        <>
-          B<sub>2</sub>
-        </>
-      ),
-      units: MAGNETOELASTIC_B_UNITS,
-      defaultDisplayUnit: "MJ/m\u00b3",
+      type: "custom",
+      wide: true,
       showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "magnetoelastic",
-    },
-    {
-      key: "c11",
-      type: "quantity",
-      label: "Cubic stiffness C11",
-      symbol: (
-        <>
-          C<sub>11</sub>
-        </>
+      render: ({ draft: d, setField }) => (
+        <MagnetoelasticModuleCard
+          value={{
+            lawKind: d.melLawKind,
+            b1: d.b1,
+            b2: d.b2,
+            b3Pa: d.melB3Pa,
+            b4Pa: d.melB4Pa,
+            lambdaS: d.melLambdaS,
+            includeLatticeRotation: d.melIncludeLatticeRotation,
+            anisotropyReference: d.melAnisotropyReference,
+            hasPreservedV21Flags:
+              d.rawMagnetoelasticParams?.include_shape_rotation === true ||
+              d.rawMagnetoelasticParams?.include_barnett_gyromagnetic === true,
+          }}
+          onChange={(patch) => {
+            if (patch.lawKind !== undefined) setField("melLawKind", patch.lawKind);
+            if (patch.b1 !== undefined) setField("b1", patch.b1);
+            if (patch.b2 !== undefined) setField("b2", patch.b2);
+            if (patch.b3Pa !== undefined) setField("melB3Pa", patch.b3Pa);
+            if (patch.b4Pa !== undefined) setField("melB4Pa", patch.b4Pa);
+            if (patch.lambdaS !== undefined) setField("melLambdaS", patch.lambdaS);
+            if (patch.includeLatticeRotation !== undefined) {
+              setField("melIncludeLatticeRotation", patch.includeLatticeRotation);
+            }
+            if (patch.anisotropyReference !== undefined) {
+              setField("melAnisotropyReference", patch.anisotropyReference);
+            }
+          }}
+        />
       ),
-      units: ELASTIC_MODULUS_UNITS,
-      defaultDisplayUnit: "GPa",
-      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "magnetoelastic",
-      validate: (v: number, d: PhysicsModuleDraft) =>
-        validateBornCubicStability(v, d.c12, d.c44),
-    },
-    {
-      key: "c12",
-      type: "quantity",
-      label: "Cubic stiffness C12",
-      symbol: (
-        <>
-          C<sub>12</sub>
-        </>
-      ),
-      units: ELASTIC_MODULUS_UNITS,
-      defaultDisplayUnit: "GPa",
-      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "magnetoelastic",
-      validate: (v: number, d: PhysicsModuleDraft) =>
-        validateBornCubicStability(d.c11, v, d.c44),
-    },
-    {
-      key: "c44",
-      type: "quantity",
-      label: "Shear stiffness C44",
-      symbol: (
-        <>
-          C<sub>44</sub>
-        </>
-      ),
-      units: ELASTIC_MODULUS_UNITS,
-      defaultDisplayUnit: "GPa",
-      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "magnetoelastic",
-      validate: (v: number, d: PhysicsModuleDraft) =>
-        validateBornCubicStability(d.c11, d.c12, v),
-    },
-    {
-      key: "voigtExx",
-      type: "number",
-      label: "Prescribed normal strain ε_xx",
-      symbol: (
-        <>
-          &epsilon;<sub>xx</sub>
-        </>
-      ),
-      step: 0.0001,
-      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "magnetoelastic",
-    },
-    {
-      key: "voigtEyy",
-      type: "number",
-      label: "Prescribed normal strain ε_yy",
-      symbol: (
-        <>
-          &epsilon;<sub>yy</sub>
-        </>
-      ),
-      step: 0.0001,
-      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "magnetoelastic",
-    },
-    {
-      key: "voigtEzz",
-      type: "number",
-      label: "Prescribed normal strain ε_zz",
-      symbol: (
-        <>
-          &epsilon;<sub>zz</sub>
-        </>
-      ),
-      step: 0.0001,
-      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "magnetoelastic",
-    },
-    {
-      key: "voigtEyz",
-      type: "number",
-      label: "Prescribed shear strain ε_yz",
-      symbol: (
-        <>
-          &epsilon;<sub>yz</sub>
-        </>
-      ),
-      step: 0.0001,
-      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "magnetoelastic",
-    },
-    {
-      key: "voigtExz",
-      type: "number",
-      label: "Prescribed shear strain ε_xz",
-      symbol: (
-        <>
-          &epsilon;<sub>xz</sub>
-        </>
-      ),
-      step: 0.0001,
-      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "magnetoelastic",
-    },
-    {
-      key: "voigtExy",
-      type: "number",
-      label: "Prescribed shear strain ε_xy",
-      symbol: (
-        <>
-          &epsilon;<sub>xy</sub>
-        </>
-      ),
-      step: 0.0001,
-      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "magnetoelastic",
     },
     /* Thermal Noise (`study.thermal_noise`) */
     {

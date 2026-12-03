@@ -456,6 +456,7 @@ fn b4_chirality_write_problem(i_write_a: f64) -> ProblemIR {
                 },
             ],
         },
+        mechanics: None,
     };
     ir
 }

@@ -49,6 +49,10 @@ pub struct LiveStatus {
     pub solver_energy_current_available: bool,
     /// Lightweight runtime metrics for status surfaces. Detailed logs/diagnostics live under `diagnostics/*`.
     pub metrics: MetricsSummary,
+    /// Thin session GPU reservation summary (ADR 0090). Full reservation details
+    /// live at `GET /v2/sessions/current/gpu-reservation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_reservation: Option<crate::schemas::gpu::SessionGpuReservationSummary>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
@@ -119,6 +123,12 @@ pub struct RunSummary {
     pub calibration_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_gpu_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_gpu_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_gpu_ordinal: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -187,6 +197,8 @@ pub struct ResourceRevisionMap {
     pub simulation_preparation_revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scene_revision: Option<u64>,
+    #[serde(default)]
+    pub script_revision: u64,
     pub visualization_state_revision: u64,
     /// Independent revision of the lightweight per-object modal visualization composition.
     pub mode_composition_revision: u64,
@@ -216,6 +228,8 @@ pub struct CapabilityMap {
     pub active_lane: ActiveLaneCapabilitySnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport_authoring: Option<TransportAuthoringCapabilityMap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_authoring: Option<ScriptAuthoringCapabilityMap>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +329,13 @@ pub struct TransportAuthoringCapabilityMap {
     pub gpu: TransportAuthoringCapability,
     pub single_precision: TransportAuthoringCapability,
     pub hybrid: TransportAuthoringCapability,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ScriptAuthoringCapabilityMap {
+    pub dsl_schema_version: String,
+    pub surgical_sync: bool,
+    pub scene_history_capacity: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

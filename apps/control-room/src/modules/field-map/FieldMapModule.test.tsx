@@ -15,8 +15,13 @@ import { fieldMapSurfaceStore } from "@/kernel/visualization/fieldMapSurfaceStor
 
 import FieldMapModule from "./FieldMapModule";
 import { getRegisteredFieldMapCapture } from "./fieldMapCaptureRegistry";
+import { fieldMapDisplayStore } from "./model/fieldMapDisplayStore";
 
 const mocks = vi.hoisted(() => ({
+  layoutState: {
+    activeViewportMainModuleId: "field-map",
+    viewportCompanion: null as { moduleId: string; placement: "beside" | "below" } | null,
+  },
   meta: vi.fn(),
   metaData: new Map<boolean, unknown>(),
   scalarData: { data: new ArrayBuffer(8), etag: "scalar-authoritative" },
@@ -36,6 +41,7 @@ const mocks = vi.hoisted(() => ({
   sourceDefinitionHash: null as string | null,
   selection: null as unknown as Selection,
   surface: vi.fn(),
+  visualizationResource: vi.fn(),
   visualization: {
     data: null as Record<string, unknown> | null,
     error: null as Error | null,
@@ -51,7 +57,10 @@ vi.mock("@/kernel/KernelContext", async (importOriginal) => {
     ...(await importOriginal<typeof import("@/kernel/KernelContext")>()),
     useKernel: () => ({
       api: { resourceCacheScope: "field-map-test" },
-      layout: { get: () => ({ activeViewportMainModuleId: "field-map" }) },
+      layout: {
+        get: () => mocks.layoutState,
+        subscribe: () => () => {},
+      },
       visualization,
       visualizationSync: { queuePatch: mocks.queuePatch },
     }),
@@ -258,13 +267,21 @@ vi.mock("@/kernel/selection/useSelection", () => ({
 }));
 
 vi.mock("@/kernel/visualization/useVisualizationStateResource", () => ({
-  useVisualizationStateResource: () => mocks.visualization,
+  useVisualizationStateResource: (options?: { enabled?: boolean }) => {
+    mocks.visualizationResource(options);
+    return mocks.visualization;
+  },
 }));
 
 describe("FieldMapModule planar state ownership", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     fieldMapSurfaceStore.reset();
+    mocks.layoutState = {
+      activeViewportMainModuleId: "field-map",
+      viewportCompanion: null,
+    };
+    fieldMapDisplayStore.reset();
     mocks.metaData.clear();
     mocks.renderModel.mockReset();
     mocks.visualization.data = null;
@@ -1132,6 +1149,66 @@ describe("FieldMapModule planar state ownership", () => {
       await act(async () => root.unmount());
       dom.restore();
     }
+  });
+
+  it("actively fetches visualization and planar resources when mounted as a split companion (3D | 2D)", () => {
+    const defaultSlice = {
+      operator: { kind: "plane_sample" },
+      plane: "xy",
+      position_fraction: 0.5,
+    };
+    mocks.layoutState = {
+      activeViewportMainModuleId: "viewport-3d",
+      viewportCompanion: { moduleId: "field-map", placement: "beside" },
+    };
+    mocks.visualization.data = {
+      planar: {
+        component: "magnitude",
+        colormap: "viridis",
+        default_slice: defaultSlice,
+        interaction: { pan_u_m: 0, pan_v_m: 0, zoom: 1 },
+        layers: { contours: false, mesh: false, raster: true, vectors: false },
+        quantity_id: "m",
+        range: { mode: "auto" },
+        resolution: { height: 128, width: 256 },
+        source: { kind: "default" },
+        vector_style: {
+          color_mode: "orientation",
+          length_mode: "uniform",
+          scale: 1,
+        },
+        view_scope: { kind: "monitor_target" },
+        visible: true,
+      },
+    };
+    mocks.visualization.status = "ready";
+
+    renderToStaticMarkup(<FieldMapModule />);
+
+    expect(mocks.visualizationResource).toHaveBeenCalledWith({ enabled: true });
+    expect(mocks.meta).toHaveBeenCalledWith(
+      "m",
+      { kind: "default", sliceKey: JSON.stringify(defaultSlice) },
+      expect.any(Object),
+      { enabled: true },
+    );
+
+    mocks.visualizationResource.mockClear();
+    mocks.meta.mockClear();
+    mocks.layoutState = {
+      activeViewportMainModuleId: "viewport-3d",
+      viewportCompanion: null,
+    };
+
+    renderToStaticMarkup(<FieldMapModule />);
+
+    expect(mocks.visualizationResource).toHaveBeenCalledWith({ enabled: false });
+    expect(mocks.meta).toHaveBeenCalledWith(
+      "m",
+      { kind: "default", sliceKey: JSON.stringify(defaultSlice) },
+      expect.any(Object),
+      { enabled: false },
+    );
   });
 });
 function emptySelection(): Selection {

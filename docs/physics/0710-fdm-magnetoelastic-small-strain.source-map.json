@@ -1,0 +1,359 @@
+{
+  "document": {
+    "path": "docs/physics/0710-fdm-magnetoelastic-small-strain.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "implemented",
+      "reason": "Reference Rust FDM CPU engine (crates/fullmag-engine/src/fdm/cpu/elastodynamics/) plus explicit ADR-0032 native CPU HPC realization fdm_cpu_native_hpc (backends/fdm/cpu/elastodynamics/ and crates/fullmag-runner/src/fdm/cpu/native_hpc.rs: AVX-512F/DQ 64x8x8 brick-blocked Virieux stencils with runtime CPUID dispatch, OpenMP NUMA First-Touch + deterministic Kahan-Babuska tree reductions < 1e-15 across thread counts, Intel oneMKL PARDISO Fullmag::MklGnuThread In-Core mtype=2/13/-2 and NVMe OOC iparm[59]=2 with multi-component 3-2-1 RBM pinning and live /proc/self/maps libgomp.so-only hygiene, and OpenMPI (Px x Py x 1) column halo g in {1, 2} with 8-neighbor overlap parity < 1e-13)."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "implemented",
+      "reason": "Native CUDA FDM GPU engine implemented in backends/fdm/gpu/cuda/elastodynamics/ (race-free 3.5D ping-pong FP64/FP32 Verlet, L-stable BDF2 Schur closure, adaptive DP45+Hermite+FSAL with CUDA graph rollback and v4 checkpointing, 3-scalar batched IMEX-z HEVI PC2 Thomas/cyclic-Thomas, matrix-free ImplicitHht PCG, ADE-CFS-PML/SpongeAbl/drives/Philox FDT, cuDSS SPD Cholesky with VRAM budget fail-closed guard, matrix-free GeometricMG, SpectralZThomasPCG, and single-layer/multilayer Danskin PG-BB)."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "FEM small-strain magnetoelasticity is owned by docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "FEM small-strain magnetoelasticity is owned by docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-fdm-transient-plane-stress",
+      "symbols": ["e_membrane", "p_membrane", "eta_membrane"],
+      "sources": ["source-fdm-membrane-admission", "source-fdm-membrane-native", "source-fdm-virieux-grid"]
+    },
+    {
+      "id": "eq-fdm-virieux-adjoint",
+      "symbols": ["u_f", "v_f", "m_c", "H_mel_c", "U_elim", "theta_c", "V_c"],
+      "sources": [
+        "source-fdm-hmel",
+        "source-fdm-coupled-sample-energy",
+        "source-fdm-soa",
+        "source-fdm-virieux-grid",
+        "source-fdm-lebedev4",
+        "source-fdm-bdf2-schur",
+        "source-fdm-quasistatic-rbm",
+        "source-fdm-cpu-engine",
+        "source-fdm-gpu-workspace",
+        "source-fdm-gpu-cudss",
+        "source-fdm-gpu-gmg-spectral",
+        "source-fdm-cpu-hpc-avx512",
+        "source-fdm-cpu-hpc-workspace",
+        "source-fdm-cpu-hpc-mkl-pardiso",
+        "source-fdm-cpu-hpc-mpi-halo",
+        "source-fdm-cpu-hpc-runner"
+      ]
+    },
+    {
+      "id": "eq-fdm-imex-z-hevi",
+      "symbols": ["C_KM", "eta_KM", "alpha_z", "alpha_kv_z", "T_z", "dt_imex_hyp", "c_safety"],
+      "sources": [
+        "source-fdm-imex-z-hevi",
+        "source-fdm-verlet-hermite",
+        "source-fdm-implicit-hht",
+        "source-fdm-pml-drives-fdt",
+        "source-fdm-gpu-verlet-fp64",
+        "source-fdm-gpu-subcycle-regression",
+        "source-fdm-gpu-verlet-fp32",
+        "source-fdm-gpu-imex-z",
+        "source-fdm-gpu-implicit-hht",
+        "source-fdm-gpu-pml-drives-fdt",
+        "source-fdm-cpu-hpc-imex-z-avx512",
+        "source-fdm-cpu-hpc-workspace"
+      ]
+    }
+  ],
+  "symbols": [
+    {"id": "e_membrane", "latex": "$e_a,e_b$", "meaning": "retained and eliminated engineering strains", "si_unit": "$1$"},
+    {"id": "p_membrane", "latex": "$p_b$", "meaning": "transverse eigenstress supplied by each cell source", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "eta_membrane", "latex": "$\\eta$", "meaning": "laboratory-frame Kelvin–Voigt viscosity tensor", "si_unit": "$\\mathrm{Pa\\,s}$"},
+    {"id": "u_f", "latex": "$\\mathbf{u}_f$", "meaning": "face-staggered mechanical displacement", "si_unit": "$\\mathrm{m}$"},
+    {"id": "v_f", "latex": "$\\mathbf{v}_f$", "meaning": "face-staggered mechanical velocity", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "m_c", "latex": "$\\mathbf{m}_c$", "meaning": "cell-centered reduced magnetization", "si_unit": "$1$"},
+    {"id": "H_mel_c", "latex": "$\\mathbf{H}_{\\text{mel},c}$", "meaning": "cell-centered magnetoelastic effective field", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "U_elim", "latex": "$\\mathcal{U}_{\\text{mech+mel},h}^{\\text{elim}}$", "meaning": "Schur-eliminated discrete mechanical and coupling potential", "si_unit": "$\\mathrm{J}$"},
+    {"id": "theta_c", "latex": "$\\theta_c$", "meaning": "interface-only anisotropic stiffness stabilizer", "si_unit": "$1$"},
+    {"id": "C_KM", "latex": "$\\mathbf{C}_{\\text{KM},c}$", "meaning": "Kelvin–Mandel orthonormal stiffness matrix", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "eta_KM", "latex": "$\\boldsymbol{\\eta}_{\\text{KM},c}$", "meaning": "Kelvin–Mandel orthonormal viscosity matrix", "si_unit": "$\\mathrm{Pa\\,s}$"},
+    {"id": "alpha_z", "latex": "$\\alpha_{z,c}$", "meaning": "IMEX-$z$ vertical elastic stabilization factor", "si_unit": "$1$"},
+    {"id": "alpha_kv_z", "latex": "$\\alpha_{\\text{KV},z,c}$", "meaning": "IMEX-$z$ adaptive vertical viscous stabilization factor", "si_unit": "$1$"},
+    {"id": "T_z", "latex": "$\\mathbf{T}_z$", "meaning": "column scalar tridiagonal Thomas operator", "si_unit": "$\\mathrm{kg}$"},
+    {"id": "dt_imex_hyp", "latex": "$\\Delta t_{\\text{IMEX-}z}^{\\text{hyp}}$", "meaning": "horizontal hyperbolic CFL limit for IMEX-$z$", "si_unit": "$\\mathrm{s}$"},
+    {"id": "V_c", "latex": "$V_c$", "meaning": "FDM cell volume $\\Delta x \\Delta y \\Delta z$", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "c_safety", "latex": "$c_{\\text{safety}}$", "meaning": "CFL safety factor", "si_unit": "$1$"}
+  ],
+  "sources": [
+    {
+      "id": "source-fdm-membrane-admission",
+      "path": "crates/fullmag-ir/src/fdm_plane_stress.rs",
+      "symbol": "validate_plane_stress_viscosity",
+      "responsibility": "Admission of instantaneous transverse strain recovery for transient FDM, including the spatial support and stress directions of time-dependent sources."
+    },
+    {
+      "id": "source-fdm-membrane-native",
+      "path": "backends/fdm/core/plane_stress_viscosity.hpp",
+      "symbol": "plane_stress_traction_error",
+      "responsibility": "CPU and CUDA descriptor admission based on the resolved transverse viscous traction, magnetic sample support and compiled laser loads."
+    },
+    {
+      "id": "source-fdm-coupled-sample-energy",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "materialize_coupled_magnetic_field_snapshot",
+      "responsibility": "Combines the magnetic energy density with the magnetoelastic density transferred onto the same magnetic samples."
+    },
+    {
+      "id": "source-fdm-hmel",
+      "path": "crates/fullmag-engine/src/magnetoelastic.rs",
+      "symbol": "h_mel_single_with_ms",
+      "responsibility": "Mode 1 prescribed-strain single-cell effective field evaluator (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-soa",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fields/magnetoelastic.rs",
+      "symbol": "magnetoelastic_field_add_into_soa",
+      "responsibility": "Mode 1 FDM CPU SoA hot-path field accumulator."
+    },
+    {
+      "id": "source-fdm-virieux-grid",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs",
+      "symbol": "StaggeredVirieuxGrid",
+      "responsibility": "Staggered 3D Virieux grid, localized interface theta_c stabilizer, PlaneStress2D 3-equation anisotropic Schur condensation, and exact Theorem 1.1 Melcher O(omega^2) adjoint operators (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-lebedev4",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/lebedev4.rs",
+      "symbol": "Lebedev4Grid",
+      "responsibility": "Full 4-subgrid Lisitsa-Vishnevskiy Lebedev staggered elastodynamics grid with harmonic 6x6 compliance averaging (theta_c == 1.0) and exact 3x3/5x5 Schur free-surface elimination (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-bdf2-schur",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/boundary_closure.rs",
+      "symbol": "solve_boundary_ghost_closure",
+      "responsibility": "Variational Schur ghost-cell elimination on 6 faces and 12 corner edges with L-stable viscoelastic BDF2/BDF1 closure and Variant A -> Variant B fallback (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-verlet-hermite",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/verlet_multirate.rs",
+      "symbol": "step_verlet_substep",
+      "responsibility": "Symplectic Velocity-Verlet substep, Kelvin-Mandel explicit CFL bound, and FSAL-preserving Hermite multirate coupling (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-imex-z-hevi",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/imex_z_hevi.rs",
+      "symbol": "step_imex_z_hevi",
+      "responsibility": "Viscous IMEX-z HEVI (beta_z = 1/2, PC2) integrator with adaptive alpha_z / alpha_kv_z and scalar per-column Thomas solves (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-implicit-hht",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/implicit_hht.rs",
+      "symbol": "step_implicit_hht",
+      "responsibility": "Unconditionally stable 3D Implicit HHT-alpha elastodynamics integrator solved via matrix-free Jacobi-PCG (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-quasistatic-rbm",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/quasistatic.rs",
+      "symbol": "solve_quasistatic_equilibrium",
+      "responsibility": "Per-component geometric rigid modes, spin-dependent condensed curvature, quasistatic PCG, 3-2-1 gauge pins, and Fredholm compatibility (FDM CPU reference)."
+    },
+    {
+      "id": "source-fdm-pml-drives-fdt",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs",
+      "symbol": "AdeCfsPmlEngine",
+      "responsibility": "Displacement-form ADE-CFS-PML, per-object SpongeAbl, IDT/Thomsen/Harmonic acoustic drives, and FDT Langevin thermal bath (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-cpu-engine",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/mod.rs",
+      "symbol": "FdmCpuElastodynamicsEngine",
+      "responsibility": "Reference Rust FDM CPU elastodynamics engine facade supporting single-grid and VolumeWeightedTransfer multilayer execution."
+    },
+    {
+      "id": "source-fdm-gpu-workspace",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/workspace.cu",
+      "symbol": "elasto_bind_workspace",
+      "responsibility": "Setup-only CUDA ElastodynamicsDeviceWorkspace allocation with 128-byte guard bands, exact partial-fill multilayer Push/Pull maps, H_mel/energy kernels, non-mutating observable readback, and checkpoint serialization (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-verlet-fp64",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/verlet_3p5d_fp64.cu",
+      "symbol": "elasto_verlet_substep_fp64",
+      "responsibility": "Race-free 2-kernel 3.5D ping-pong FP64 Velocity-Verlet, localized theta_c, PlaneStress2D, Melcher O(omega^2), L-stable viscoelastic BDF2 ghost closure, and Cubic Hermite multirate corrector (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-subcycle-regression",
+      "path": "backends/fdm/tests/p0_audit_regression_cuda_runtime.cpp",
+      "symbol": "main",
+      "responsibility": "Check the final cubic magnetostress using orthogonal magnetic stage endpoints over two CUDA Verlet substeps and verify that displacement readback preserves the stage inputs."
+    },
+    {
+      "id": "source-fdm-gpu-verlet-fp32",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/verlet_3p5d_fp32.cu",
+      "symbol": "elasto_verlet_substep_fp32",
+      "responsibility": "Incremental-perturbation (u_ref_fp64 + du_fp32) 3.5D ping-pong FP32 Velocity-Verlet kernel (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-imex-z",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/imex_z_thomas.cu",
+      "symbol": "elasto_imex_z_substep_fp64",
+      "responsibility": "3-scalar batched Thomas and cyclic Sherman-Morrison Thomas along z with adaptive alpha_KV_z and 2-stage trapezoidal PC2 + decoupled BDF2 closure (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-implicit-hht",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/implicit_hht_gpu.cu",
+      "symbol": "elasto_hht_substep_fp64",
+      "responsibility": "Matrix-free GPU Jacobi-PCG solver for 3D ImplicitHht with rotational stiffness K_rot(m) and Kelvin-Voigt damping (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-pml-drives-fdt",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/absorbers_drives_fdt.cu",
+      "symbol": "elasto_apply_pml_strain_stretch",
+      "responsibility": "Displacement-form ADE-CFS-PML, per-object SpongeAbl, Lysmer-Kuhlemeyer impedance, device-evaluated AcousticDriveIR (IDT/Thomsen/Harmonic/Tabulated), and Philox FDT Langevin thermostat (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-cudss",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/elastic_cudss_solver.cu",
+      "symbol": "elasto_cudss_solve",
+      "responsibility": "FdmElasticCudssSolver (CUDSS_MTYPE_SPD, CUDSS_MVIEW_LOWER) with spin-dependent rigid curvature, per-component Fredholm projection, 3-2-1 pinning, Morton Z-order, and fail-closed VRAM budget guard (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-gmg-spectral",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/geometric_mg_and_spectral_pcg.cu",
+      "symbol": "elasto_solve_quasistatic",
+      "responsibility": "Matrix-free SPD GeometricMG (with Omega_air voids), pre-allocated cuFFT + Z-Thomas SpectralZThomasPCG (PBC without voids), and unified quasistatic dispatcher (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-cpu-hpc-avx512",
+      "path": "backends/fdm/cpu/elastodynamics/staggered_operators_avx512.cpp",
+      "symbol": "verlet_half_kick1_drift_brick_avx512",
+      "responsibility": "Pure AVX-512F/DQ (_mm512_alignr_epi64 + +64 B padding) 64x8x8 brick-blocked Virieux staggered strain and Velocity-Verlet kernels (FDM CPU HPC)."
+    },
+    {
+      "id": "source-fdm-cpu-hpc-imex-z-avx512",
+      "path": "backends/fdm/cpu/elastodynamics/imex_z_thomas_avx512.cpp",
+      "symbol": "imex_z_solve_cyclic_tridiag_8cols_avx512",
+      "responsibility": "Pure AVX-512 8-column vectorized vertical Thomas and Sherman-Morrison cyclic-Thomas solvers for viscous IMEX-z HEVI PC2 (FDM CPU HPC)."
+    },
+    {
+      "id": "source-fdm-prescribed-v2-quadrature",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/prescribed.rs",
+      "symbol": "material_form",
+      "responsibility": "Resolve each fixed-strain or fixed-stress v2 constitutive tensor and volume-weight the lab-frame magnetic quadratic form."
+    },
+    {
+      "id": "source-fdm-prescribed-v2-cuda",
+      "path": "backends/fdm/gpu/cuda/interactions/prescribed_mel.cuh",
+      "symbol": "add_prescribed_mel_field",
+      "responsibility": "Evaluate the native-device fixed-deformation quadratic and its magnetization derivative in single- and double-precision loops."
+    },
+    {
+      "id": "source-fdm-gpu-layer-energy-reduction",
+      "path": "backends/fdm/gpu/cuda/runtime/multilayer_bb.cu",
+      "symbol": "multilayer_layer_scalars_kernel",
+      "responsibility": "Integrates prescribed magnetoelastic energy in J for each native magnetic layer on the existing CUDA scalar reduction stream."
+    },
+    {
+      "id": "source-fdm-magnetic-overlap",
+      "path": "backends/fdm/core/magnetic_overlap.hpp",
+      "symbol": "evaluate_magnetic_cell",
+      "responsibility": "Intersection-weighted symmetric and rotational energy and stress, and the per-sample magnetic derivative used by the native CPU and CUDA lanes."
+    },
+    {
+      "id": "source-fdm-reference-native-mel-density",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs",
+      "symbol": "accumulate_multilayer_mel_outputs",
+      "responsibility": "Partition each signed magnetoelastic overlap energy between the mechanical volume and the native magnetic sample volume."
+    },
+    {
+      "id": "source-fdm-reference-coupled-layer-density",
+      "path": "crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs",
+      "symbol": "coupled_multilayer_total_density",
+      "responsibility": "Add native magnetic and interface energies to the magnetoelastic density on each layer, using accepted exchange and cross-layer demagnetizing fields."
+    },
+    {
+      "id": "source-fdm-magnetic-overlap-contract",
+      "path": "backends/fdm/tests/magnetic_overlap_quadrature.cpp",
+      "symbol": "main",
+      "responsibility": "Antiparallel spins, partial fill, local Ms, rotation and central-difference field check."
+    },
+    {
+      "id": "source-fdm-cpu-hpc-workspace",
+      "path": "backends/fdm/cpu/elastodynamics/cpu_hpc_workspace.cpp",
+      "symbol": "cpu_hpc_advance_hermite_corrector",
+      "responsibility": "Runtime CPUID-dispatched CPU HPC elastodynamics workspace with OpenMP NUMA First-Touch, deterministic Kahan-Babuska tree reductions (OMP_NUM_THREADS=1 vs 4 < 1e-15), PlaneStress2D, BDF2 closure, ADE-CFS-PML, AcousticDriveIR, Verlet/Hermite, and IMEX-z (FDM CPU HPC)."
+    },
+    {
+      "id": "source-fdm-cpu-hpc-mkl-pardiso",
+      "path": "backends/fdm/cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp",
+      "symbol": "MklPardisoElasticSolver",
+      "responsibility": "Intel oneMKL PARDISO (Fullmag::MklGnuThread, GNU libgomp.so only) sparse direct solver supporting SPD mtype=2 (iparm[23]=1, iparm[24]=2), symmetric indefinite mtype=-2/6/-4, complex general mtype=13 (iparm[23]=10), NVMe OOC iparm[59]=2 (iparm[23]=iparm[24]=0), component-local rotational curvature, 3-2-1 RBM pinning, and live /proc/self/maps hygiene verification (FDM CPU HPC)."
+    },
+    {
+      "id": "source-fdm-cpu-hpc-mpi-halo",
+      "path": "backends/fdm/cpu/elastodynamics/mpi_halo_exchange.cpp",
+      "symbol": "MpiCartesianColumnHalo",
+      "responsibility": "OpenMPI 2D column decomposition (Px x Py x 1) with halo width g in {1, 2}, simultaneous 8-neighbor non-blocking MPI_Isend/MPI_Irecv overlapped with interior [2g, n_loc - 2g) stencils, and deterministic global reductions (FDM CPU HPC)."
+    },
+    {
+      "id": "source-fdm-cpu-hpc-runner",
+      "path": "crates/fullmag-runner/src/fdm/cpu/native_hpc.rs",
+      "symbol": "execute_native_hpc_fdm",
+      "responsibility": "Explicit ADR-0032 fdm_cpu_native_hpc runner realization (strictly separate from reference.rs), recording resolved_realization/resolved_linear_solver provenance, enforcing fail-closed capability guards and P0.1 save-list invariance, and executing single-grid/multilayer/MPI workloads (FDM CPU HPC)."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "study.stages.add_run.mechanics",
+        "type": "str",
+        "default": "\"none\"",
+        "si_unit": "$1$",
+        "validation": "none, prescribed_strain, quasistatic, or elastodynamics",
+        "meaning": "mechanical execution mode for the FDM run stage",
+        "backend_support": "FDM CPU/GPU (planned v2)",
+        "problem_ir": "FdmPlanIR.elastodynamics.mode"
+      },
+      {
+        "python": "study.stages.add_run.mechanical_scheme",
+        "type": "str",
+        "default": "\"auto\"",
+        "si_unit": "$1$",
+        "validation": "auto, verlet, imex_z, or implicit_hht",
+        "meaning": "FDM elastodynamics time-integration scheme",
+        "backend_support": "FDM CPU/GPU (planned v2)",
+        "problem_ir": "FdmPlanIR.elastodynamics.mode"
+      },
+      {
+        "python": "study.stages.add_run.mechanical_solver",
+        "type": "str",
+        "default": "\"auto\"",
+        "si_unit": "$1$",
+        "validation": "auto, direct, or iterative",
+        "meaning": "requested mechanical linear solver policy for quasistatic/implicit FDM",
+        "backend_support": "FDM CPU/GPU (planned v2)",
+        "problem_ir": "FdmPlanIR.elastodynamics.requested_linear_solver"
+      },
+      {
+        "python": "study.stages.add_relax.elastic_rtol",
+        "type": "float",
+        "default": "1e-10",
+        "si_unit": "$1$",
+        "validation": "finite elastic_rtol > 0",
+        "meaning": "relative residual tolerance for quasistatic mechanical equilibrium",
+        "backend_support": "FDM CPU/GPU (planned v2)",
+        "problem_ir": "studies[].relax.elastic_rtol"
+      }
+    ]
+  }
+}

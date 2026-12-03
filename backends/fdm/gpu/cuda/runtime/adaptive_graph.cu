@@ -1,4 +1,5 @@
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "adaptive_controller.cuh"
 #include "../integrators/fsal_policy.hpp"
 
@@ -44,6 +45,18 @@ __global__ void copy_vector_field_graph_kernel(
     dst_x[idx] = src_x[idx];
     dst_y[idx] = src_y[idx];
     dst_z[idx] = src_z[idx];
+}
+
+__global__ void initialize_adaptive_batch_state_kernel(
+    AdaptiveDeviceControl *control_out,
+    AdaptiveDeviceControl initial_control,
+    AdaptiveDeviceBatchState *batch_out,
+    AdaptiveDeviceBatchState initial_batch)
+{
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *control_out = initial_control;
+        *batch_out = initial_batch;
+    }
 }
 
 __device__ __forceinline__ bool prepare_adaptive_step_device(
@@ -531,6 +544,10 @@ bool context_adaptive_step_graph_key_matches(
 }
 
 bool context_adaptive_step_graph_configuration_supported(Context &ctx) {
+    if (ctx.elasto_ws != nullptr || ctx.has_elastodynamics_v1) {
+        ctx.last_error = "adaptive_device_loop_elastodynamics_unsupported";
+        return false;
+    }
     if (ctx.temperature > 0.0) {
         ctx.last_error = "adaptive_device_loop_thermal_unsupported";
         return false;
@@ -823,22 +840,13 @@ bool context_launch_adaptive_step_graph_batch(
     initial_batch.max_steps = max_steps;
     initial_batch.reserved0 = adaptive_batch_pack_fsal_state(
         initial_fsal.allowed, 0U, 0U);
-    cudaError_t error = cudaMemcpyAsync(
+    initialize_adaptive_batch_state_kernel<<<1, 1, 0, nullptr>>>(
         ctx.adaptive_policy_scratch,
-        &initial_control,
-        sizeof(initial_control),
-        cudaMemcpyHostToDevice,
-        nullptr);
-    if (!graph_ok(ctx, "cudaMemcpyAsync(adaptive_control H2D)", error)) {
-        return false;
-    }
-    error = cudaMemcpyAsync(
+        initial_control,
         ctx.adaptive_batch_state,
-        &initial_batch,
-        sizeof(initial_batch),
-        cudaMemcpyHostToDevice,
-        nullptr);
-    if (!graph_ok(ctx, "cudaMemcpyAsync(adaptive_batch H2D)", error)) {
+        initial_batch);
+    cudaError_t error = cudaGetLastError();
+    if (!graph_ok(ctx, "initialize_adaptive_batch_state_kernel", error)) {
         return false;
     }
     const bool needs_host_snapshot = !ctx.adaptive_graph_has_k1_stage &&
@@ -850,17 +858,17 @@ bool context_launch_adaptive_step_graph_batch(
             ? sizeof(double) : sizeof(float));
     for (uint32_t step = 0; step < max_steps; ++step) {
         if (needs_host_snapshot) {
-            error = cudaMemcpyAsync(
-                ctx.tmp.x, ctx.m.x, snapshot_bytes,
+            error = fullmag_fdm_receipt_cuda_memcpy_async(
+                ctx, ctx.tmp.x, ctx.m.x, snapshot_bytes,
                 cudaMemcpyDeviceToDevice, nullptr);
             if (error == cudaSuccess) {
-                error = cudaMemcpyAsync(
-                    ctx.tmp.y, ctx.m.y, snapshot_bytes,
+                error = fullmag_fdm_receipt_cuda_memcpy_async(
+                    ctx, ctx.tmp.y, ctx.m.y, snapshot_bytes,
                     cudaMemcpyDeviceToDevice, nullptr);
             }
             if (error == cudaSuccess) {
-                error = cudaMemcpyAsync(
-                    ctx.tmp.z, ctx.m.z, snapshot_bytes,
+                error = fullmag_fdm_receipt_cuda_memcpy_async(
+                    ctx, ctx.tmp.z, ctx.m.z, snapshot_bytes,
                     cudaMemcpyDeviceToDevice, nullptr);
             }
             if (!graph_ok(
@@ -878,7 +886,8 @@ bool context_launch_adaptive_step_graph_batch(
             ctx, ctx.adaptive_graph_launch_count);
     }
     AdaptiveDeviceBatchState terminal_batch{};
-    error = cudaMemcpyAsync(
+    error = fullmag_fdm_receipt_cuda_memcpy_async(
+        ctx,
         &terminal_batch,
         ctx.adaptive_batch_state,
         sizeof(terminal_batch),
@@ -887,7 +896,8 @@ bool context_launch_adaptive_step_graph_batch(
     if (!graph_ok(ctx, "cudaMemcpyAsync(adaptive_batch_state D2H)", error)) {
         return false;
     }
-    error = cudaMemcpyAsync(
+    error = fullmag_fdm_receipt_cuda_memcpy_async(
+        ctx,
         accepted_steps,
         ctx.adaptive_accepted_batch,
         max_steps * sizeof(AdaptiveDeviceControl),
@@ -963,6 +973,86 @@ bool context_launch_adaptive_step_graph_batch(
     }
     return true;
 }
+
+namespace elastodynamics {
+
+/* Coupled elastodynamics transactional rollback graph (cudaGraphAddNode / zero hot-loop allocs).
+ * Captures the D2D mechanical rollback (u_pre_step -> u, v_pre_step -> v) into an instantiated
+ * CUDA graph during setup so rejected coupled adaptive DP45 steps can replay rollback atomically! */
+bool context_ensure_coupled_elasto_rollback_graph(Context &ctx) {
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) return true;
+    if (ws->coupled_graph_valid && ws->coupled_verlet_step_exec != nullptr) return true;
+
+    if (ws->coupled_verlet_step_exec != nullptr) {
+        cudaGraphExecDestroy(ws->coupled_verlet_step_exec);
+        ws->coupled_verlet_step_exec = nullptr;
+    }
+    if (ws->coupled_verlet_step_graph != nullptr) {
+        cudaGraphDestroy(ws->coupled_verlet_step_graph);
+        ws->coupled_verlet_step_graph = nullptr;
+    }
+
+    cudaError_t err = cudaGraphCreate(&ws->coupled_verlet_step_graph, 0);
+    if (!graph_ok(ctx, "cudaGraphCreate(coupled_elasto_rollback)", err)) return false;
+
+    auto add_d2d_node = [&](void *dst, const void *src, size_t bytes, cudaGraphNode_t *node_out) -> bool {
+        if (bytes == 0 || dst == nullptr || src == nullptr) return true;
+        cudaGraphNodeParams params{};
+        params.type = cudaGraphNodeTypeMemcpy;
+        params.memcpy.copyParams.srcPtr = make_cudaPitchedPtr(const_cast<void *>(src), bytes, bytes, 1);
+        params.memcpy.copyParams.dstPtr = make_cudaPitchedPtr(dst, bytes, bytes, 1);
+        params.memcpy.copyParams.extent = make_cudaExtent(bytes, 1, 1);
+        params.memcpy.copyParams.kind = cudaMemcpyDeviceToDevice;
+        const cudaError_t e = add_graph_node_compat(
+            node_out, ws->coupled_verlet_step_graph, nullptr, 0, &params);
+        return graph_ok(ctx, "cudaGraphAddNode(coupled_elasto_rollback_d2d)", e);
+    };
+
+    cudaGraphNode_t n_ux = nullptr, n_uy = nullptr, n_uz = nullptr;
+    cudaGraphNode_t n_vx = nullptr, n_vy = nullptr, n_vz = nullptr;
+    if (!add_d2d_node(ws->u.x, ws->u_pre_step.x, ws->padded_fx_count * sizeof(double), &n_ux) ||
+        !add_d2d_node(ws->u.y, ws->u_pre_step.y, ws->padded_fy_count * sizeof(double), &n_uy) ||
+        !add_d2d_node(ws->u.z, ws->u_pre_step.z, ws->padded_fz_count * sizeof(double), &n_uz) ||
+        !add_d2d_node(ws->v.x, ws->v_pre_step.x, ws->padded_fx_count * sizeof(double), &n_vx) ||
+        !add_d2d_node(ws->v.y, ws->v_pre_step.y, ws->padded_fy_count * sizeof(double), &n_vy) ||
+        !add_d2d_node(ws->v.z, ws->v_pre_step.z, ws->padded_fz_count * sizeof(double), &n_vz)) {
+        cudaGraphDestroy(ws->coupled_verlet_step_graph);
+        ws->coupled_verlet_step_graph = nullptr;
+        return false;
+    }
+
+    err = cudaGraphInstantiate(&ws->coupled_verlet_step_exec, ws->coupled_verlet_step_graph, 0);
+    if (!graph_ok(ctx, "cudaGraphInstantiate(coupled_elasto_rollback)", err)) {
+        cudaGraphDestroy(ws->coupled_verlet_step_graph);
+        ws->coupled_verlet_step_graph = nullptr;
+        return false;
+    }
+    ws->coupled_graph_bound_ux = ws->u.x;
+    ws->coupled_graph_bound_vx = ws->v.x;
+    ws->coupled_graph_valid = true;
+    return true;
+}
+
+bool context_launch_coupled_elasto_rollback_graph(Context &ctx, cudaStream_t stream) {
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr || !ws->coupled_graph_valid || ws->coupled_verlet_step_exec == nullptr) {
+        return false;
+    }
+    /* Realign ping-pong parity before overwriting u/v from pre-step snapshot */
+    if (ws->u.x != ws->coupled_graph_bound_ux) {
+        std::swap(ws->u, ws->u_next);
+    }
+    if (ws->v.x != ws->coupled_graph_bound_vx) {
+        std::swap(ws->v, ws->v_next);
+    }
+    const cudaError_t err = cudaGraphLaunch(ws->coupled_verlet_step_exec, stream);
+    if (!graph_ok(ctx, "cudaGraphLaunch(coupled_elasto_rollback)", err)) return false;
+    ++ws->coupled_graph_launch_count;
+    return true;
+}
+
+} // namespace elastodynamics
 
 } // namespace fdm
 } // namespace fullmag

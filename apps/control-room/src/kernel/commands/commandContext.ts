@@ -23,6 +23,7 @@ export function createCommandContext(
     input: patch.input,
     source,
     layout: kernel.layout,
+    modules: patch.modules ?? kernel.modules,
     objectMoveTool: kernel.objectMoveTool,
     projectDocument: kernel.projectDocument,
     resourceData: patch.resourceData,

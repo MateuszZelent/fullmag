@@ -84,4 +84,45 @@ describe("shared material library facade", () => {
       material_id: "mat:copy", source, assign_to_object_id: "object:first", references: write.references });
     expect(new Headers(calls[0].init?.headers).get("x-fullmag-session-scope")).toBe("session=one&epoch=one%401");
   });
+
+  it("forwards material_class through workspace and model createMaterial requests", async () => {
+    const { api, calls } = harness(201);
+    const elasticProps = {
+      Ms: null,
+      Aex: null,
+      Dind: null,
+      Dbulk: null,
+      density_kg_m3: 7080,
+      elastic_symmetry: "cubic" as const,
+      c11_pa: 285.7e9,
+      c12_pa: 114.9e9,
+      c44_pa: 90.2e9,
+    };
+    await api.workspace.createMaterial({
+      material_class: "elastic_solid",
+      name: "GGG",
+      properties: elasticProps,
+      references: [],
+    });
+    expect(await body(calls[0].init)).toMatchObject({
+      material_class: "elastic_solid",
+      name: "GGG",
+      properties: elasticProps,
+    });
+
+    await api.model.createMaterial(
+      "mat:ggg",
+      "GGG",
+      elasticProps,
+      [],
+      { baseRevision: 4 },
+      { assignToObjectId: "solid:sub", materialClass: "elastic_solid" },
+    );
+    expect(await body(calls[1].init)).toMatchObject({
+      kind: "create_material",
+      material_class: "elastic_solid",
+      material_id: "mat:ggg",
+      assign_to_object_id: "solid:sub",
+    });
+  });
 });

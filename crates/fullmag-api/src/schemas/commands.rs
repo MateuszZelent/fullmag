@@ -22,6 +22,11 @@ pub struct RuntimeCommandIntent {
     pub requested_at_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_state: Option<RuntimeInitialStateRequest>,
+    /// Explicit opt-in to compute from canonical `SceneDocument` when `S2_applied`
+    /// has unpatched UI drift (`SCENE_AHEAD_UNPATCHED`). Defaults to `false`,
+    /// failing closed with `409 script_scene_unpatched_conflict`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_canonical_scene_fallback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -155,6 +160,8 @@ pub enum StructuredCommandRequest {
         fixed_timestep: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         solver_policy: Option<SolverPolicyRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu_override: Option<crate::schemas::gpu::GpuSelectionRequestSchema>,
     },
     Relax {
         #[serde(default, flatten)]
@@ -185,6 +192,8 @@ pub enum StructuredCommandRequest {
         max_error: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         solver_policy: Option<SolverPolicyRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu_override: Option<crate::schemas::gpu::GpuSelectionRequestSchema>,
     },
     Pause {
         #[serde(default, flatten)]
@@ -209,6 +218,8 @@ pub enum StructuredCommandRequest {
     Solve {
         #[serde(default, flatten)]
         intent: RuntimeCommandIntent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu_override: Option<crate::schemas::gpu::GpuSelectionRequestSchema>,
     },
     ComputeFields {
         #[serde(default, flatten)]

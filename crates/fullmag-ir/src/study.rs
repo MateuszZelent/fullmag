@@ -1,11 +1,11 @@
 #![allow(non_snake_case)]
 #[allow(unused_imports)]
 use crate::{
-    BackendTarget, DiscretizationHintsIR, EigenSpectrumScopeIR, ExecutionPrecision, FrequencyExcitationIR,
-    FrequencyResponseOutputIR, FrequencySweepIR, IntegratorChoice, KPointIR,
-    MagnetostaticBoundaryConditionIR, MechanicsIR, ModeTrackingIR, RelaxationAlgorithmIR,
-    RelaxationControlIR, RequestedFemDemagIR, ResolvedFemDemagIR, SampleSelectorIR,
-    SpinWaveBoundaryConditionIR, TimeDependenceIR,
+    BackendTarget, DiscretizationHintsIR, EigenSpectrumScopeIR, EquilibriumMechanicalStateIR,
+    ExecutionPrecision, FrequencyExcitationIR, FrequencyResponseOutputIR, FrequencySweepIR,
+    IntegratorChoice, KPointIR, MagnetostaticBoundaryConditionIR, MechanicsIR, ModeTrackingIR,
+    RelaxationAlgorithmIR, RelaxationControlIR, RequestedFemDemagIR, ResolvedFemDemagIR,
+    SampleSelectorIR, SpinWaveBoundaryConditionIR, TimeDependenceIR,
 };
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 
@@ -1794,6 +1794,8 @@ pub enum StudyIR {
     TimeEvolution {
         dynamics: DynamicsIR,
         sampling: SamplingIR,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mechanics: Option<MechanicsIR>,
     },
     Relaxation {
         algorithm: RelaxationAlgorithmIR,
@@ -1801,6 +1803,8 @@ pub enum StudyIR {
         dynamics: Option<DynamicsIR>,
         stop: RelaxStopIR,
         sampling: SamplingIR,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mechanics: Option<MechanicsIR>,
     },
     Eigenmodes {
         dynamics: DynamicsIR,
@@ -1821,6 +1825,12 @@ pub enum StudyIR {
         magnetostatic_bc: MagnetostaticBoundaryConditionIR,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode_tracking: Option<ModeTrackingIR>,
+        #[serde(default, skip_serializing_if = "study_flag_is_false")]
+        include_mechanics: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        equilibrium_mechanics: Option<EquilibriumMechanicalStateIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mechanical_damping_policy: Option<EigenDampingPolicyIR>,
         sampling: SamplingIR,
     },
     FrequencyResponse {
@@ -1839,6 +1849,12 @@ pub enum StudyIR {
         frequencies_hz: FrequencySweepIR,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         solver_policy: Option<FrequencyResponseSolverPolicyIR>,
+        #[serde(default, skip_serializing_if = "study_flag_is_false")]
+        include_mechanics: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        equilibrium_mechanics: Option<EquilibriumMechanicalStateIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mechanical_damping_policy: Option<EigenDampingPolicyIR>,
         sampling: SamplingIR,
     },
     Hysteresis {
@@ -2061,6 +2077,74 @@ impl StudyIR {
             }),
         }
     }
+
+    pub fn mechanics(&self) -> Option<&MechanicsIR> {
+        match self {
+            StudyIR::TimeEvolution {
+                dynamics,
+                mechanics,
+                ..
+            } => mechanics.as_ref().or_else(|| {
+                let DynamicsIR::Llg { mechanics, .. } = dynamics;
+                mechanics.as_ref()
+            }),
+            StudyIR::Relaxation {
+                dynamics,
+                mechanics,
+                ..
+            } => mechanics.as_ref().or_else(|| {
+                dynamics.as_ref().and_then(|dynamics| {
+                    let DynamicsIR::Llg { mechanics, .. } = dynamics;
+                    mechanics.as_ref()
+                })
+            }),
+            StudyIR::Eigenmodes { dynamics, .. }
+            | StudyIR::FrequencyResponse { dynamics, .. } => {
+                let DynamicsIR::Llg { mechanics, .. } = dynamics;
+                mechanics.as_ref()
+            }
+            StudyIR::FieldOnly { .. }
+            | StudyIR::AntennaFieldSolve { .. }
+            | StudyIR::Hysteresis { .. }
+            | StudyIR::IvSweep { .. }
+            | StudyIR::BiasCurrentSweep { .. }
+            | StudyIR::RfFrequencySweep { .. } => None,
+        }
+    }
+
+    pub fn disables_mechanics(&self) -> bool {
+        matches!(self.mechanics(), Some(MechanicsIR::Disabled))
+    }
+
+    pub fn has_conflicting_mechanics(&self) -> bool {
+        match self {
+            StudyIR::TimeEvolution {
+                dynamics,
+                mechanics: Some(study_mechanics),
+                ..
+            } => {
+                let DynamicsIR::Llg { mechanics, .. } = dynamics;
+                mechanics
+                    .as_ref()
+                    .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics)
+            }
+            StudyIR::Relaxation {
+                dynamics: Some(dynamics),
+                mechanics: Some(study_mechanics),
+                ..
+            } => {
+                let DynamicsIR::Llg { mechanics, .. } = dynamics;
+                mechanics
+                    .as_ref()
+                    .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics)
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(crate) fn study_flag_is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

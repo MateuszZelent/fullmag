@@ -43,6 +43,13 @@ pub enum NullableParallelExecutionPatchValue {
     Null,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NullableGpuSelectionPatchValue {
+    Value(crate::schemas::gpu::GpuSelectionRequestSchema),
+    Null,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ParallelExecutionModeResource {
@@ -104,6 +111,8 @@ pub struct StudyRuntimeResource {
     pub requested_mode: String,
     pub requested_cpu_threads: Option<u32>,
     pub parallel_execution: ParallelExecutionResource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_selection: Option<crate::schemas::gpu::GpuSelectionRequestSchema>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -117,6 +126,9 @@ pub struct StudyRuntimePatchRequest {
     #[serde(default, deserialize_with = "deserialize_nullable_parallel_execution_patch_field")]
     #[schema(value_type = Option<ParallelExecutionResource>)]
     pub parallel_execution: Option<NullableParallelExecutionPatchValue>,
+    #[serde(default, deserialize_with = "deserialize_nullable_gpu_selection_patch_field")]
+    #[schema(value_type = Option<crate::schemas::gpu::GpuSelectionRequestSchema>)]
+    pub gpu_selection: Option<NullableGpuSelectionPatchValue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -309,6 +321,8 @@ pub struct SceneObjectResource {
 pub struct SceneMaterialResource {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "MaterialClass::is_default")]
+    pub material_class: MaterialClass,
     #[schema(additional_properties)]
     pub properties: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -621,6 +635,18 @@ pub struct SceneResource {
     pub spin_torques: Vec<fullmag_authoring::SceneSpinTorque>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oersted_fields: Vec<fullmag_authoring::SceneOerstedField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub elasticity_modules: Vec<fullmag_ir::ObjectElasticityModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub magnetoelastic_modules: Vec<fullmag_ir::ObjectMagnetoelasticModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub acoustic_drives: Vec<fullmag_ir::AcousticDriveIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub mechanical_bcs: Vec<fullmag_ir::MechanicalBoundaryConditionIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(additional_properties, nullable)]
     pub study: Option<BTreeMap<String, Value>>,
@@ -1508,7 +1534,10 @@ pub struct ObjectRegionReorderRequest {
     pub region_ids: Vec<String>,
 }
 
-pub use fullmag_workspace::material_catalog::{MaterialPropertiesResource, MaterialReferenceResource};
+pub use fullmag_workspace::material_catalog::{
+    MaterialAnisotropyReference, MaterialClass, MaterialElasticSymmetry,
+    MaterialMagnetoelasticKind, MaterialPropertiesResource, MaterialReferenceResource,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct MaterialResource {
@@ -1516,6 +1545,8 @@ pub struct MaterialResource {
     pub region_coefficients_revision: Option<u64>,
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "MaterialClass::is_default")]
+    pub material_class: MaterialClass,
     pub properties: MaterialPropertiesResource,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<MaterialReferenceResource>,
@@ -1539,26 +1570,175 @@ pub struct MagnetizationAssetPatchRequest {
     pub asset: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct MaterialPropertiesPatchRequest {
     #[serde(rename = "Ms")]
-    #[serde(default, deserialize_with = "deserialize_nullable_f64_patch_field")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
     pub ms: Option<NullableF64PatchValue>,
     #[serde(rename = "Aex")]
-    #[serde(default, deserialize_with = "deserialize_nullable_f64_patch_field")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
     pub aex: Option<NullableF64PatchValue>,
-    pub alpha: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub alpha: Option<NullableF64PatchValue>,
     #[serde(rename = "Dind")]
-    #[serde(default, deserialize_with = "deserialize_nullable_f64_patch_field")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
     pub dind: Option<NullableF64PatchValue>,
     #[serde(rename = "Dbulk")]
-    #[serde(default, deserialize_with = "deserialize_nullable_f64_patch_field")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
     pub dbulk: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub density_kg_m3: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_option_patch_field"
+    )]
+    pub elastic_symmetry: Option<Option<MaterialElasticSymmetry>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub youngs_modulus_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub poissons_ratio: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub c11_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub c12_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub c44_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub c13_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub c33_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub c14_pa: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub mechanical_damping_eta_m_per_s: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_option_patch_field"
+    )]
+    pub magnetoelastic_kind: Option<Option<MaterialMagnetoelasticKind>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub b1_j_m3: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub b2_j_m3: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub b3_j_m3: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub b4_j_m3: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub lambda_s: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub lambda_100: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub lambda_111: Option<NullableF64PatchValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_option_patch_field"
+    )]
+    pub anisotropy_reference: Option<Option<MaterialAnisotropyReference>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_option_patch_field"
+    )]
+    pub include_lattice_rotation: Option<Option<bool>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct MaterialPatchRequest {
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_class: Option<MaterialClass>,
     pub properties: Option<MaterialPropertiesPatchRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<Vec<MaterialReferenceResource>>,
@@ -1959,6 +2139,15 @@ where
     NullableParallelExecutionPatchValue::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_nullable_gpu_selection_patch_field<'de, D>(
+    deserializer: D,
+) -> Result<Option<NullableGpuSelectionPatchValue>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    NullableGpuSelectionPatchValue::deserialize(deserializer).map(Some)
+}
+
 fn deserialize_nullable_u32_patch_field<'de, D>(
     deserializer: D,
 ) -> Result<Option<NullableU32PatchValue>, D::Error>
@@ -1998,6 +2187,16 @@ where
             "expected nullable f64 patch field",
         )),
     }
+}
+
+fn deserialize_nullable_option_patch_field<'de, T, D>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_nullable_string_patch_field<'de, D>(
@@ -2183,6 +2382,8 @@ pub enum AuthoringTransactionRequest {
         base_revision: Option<u64>,
         material_id: String,
         name: String,
+        #[serde(default)]
+        material_class: MaterialClass,
         properties: MaterialPropertiesResource,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         references: Vec<MaterialReferenceResource>,

@@ -79,6 +79,9 @@ export function ChartSection({
   className,
 }: ChartSectionProps) {
   const displayedStatus = presentationStatus(status);
+  const sourceIdentityParts = status?.sourceIdentity
+    ? formatKnownSourceIdentity(status.sourceIdentity)
+    : [];
   const normalizedPrimary = displayedStatus?.primary.toLowerCase() ?? "";
   const statusClass = displayedStatus?.isAlert
     ? "fm-chart-section__status--error"
@@ -139,18 +142,9 @@ export function ChartSection({
                 {displayedStatus.detail}
               </span>
             ) : null}
-            {status?.sourceIdentity ? (
+            {sourceIdentityParts.length > 0 ? (
               <span className="fm-chart-section__source-identity">
-                Artifact: {status.sourceIdentity.artifactPath ?? "unknown"}
-                {" · "}Schema: {status.sourceIdentity.schemaVersion ?? "unknown"}
-                {" · "}Digest: {status.sourceIdentity.contentDigest ?? "unknown"}
-                {" · "}Run: {status.sourceIdentity.runId ?? "unknown"}
-                {" · "}Stage: {status.sourceIdentity.stageId ?? "unknown"}
-                {" · "}Backend: {status.sourceIdentity.backend ?? "unknown"}
-                {" · "}Device: {status.sourceIdentity.device ?? "unknown"}
-                {" · "}Precision: {status.sourceIdentity.precision ?? "unknown"}
-                {" · "}Qualification: {status.sourceIdentity.qualification}
-                {" · "}Provenance: {status.sourceIdentity.provenance ?? "unknown"}
+                {sourceIdentityParts.join(" · ")}
               </span>
             ) : null}
           </div>
@@ -174,4 +168,32 @@ function presentationStatus(status: ChartSectionStatus | undefined) {
   const presentation = status?.presentation;
   if (!presentation) return status;
   return { ...status, ...chartPresentationStatusDisplay(presentation) };
+}
+
+function isKnownMetadataValue(value: string | null | undefined): value is string {
+  if (!value) return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.toLowerCase() !== "unknown";
+}
+
+function formatKnownSourceIdentity(identity: ChartSeriesSourceIdentity): string[] {
+  const entries: Array<[string, string | null | undefined]> = [
+    ["Artifact", identity.artifactPath],
+    ["Schema", identity.schemaVersion],
+    ["Digest", identity.contentDigest],
+    ["Run", identity.runId],
+    ["Stage", identity.stageId],
+    ["Backend", identity.backend],
+    ["Device", identity.device],
+    ["Precision", identity.precision],
+    ["Qualification", identity.qualification],
+    ["Provenance", identity.provenance],
+  ];
+  const parts: string[] = [];
+  for (const [label, value] of entries) {
+    if (isKnownMetadataValue(value)) {
+      parts.push(`${label}: ${value.trim()}`);
+    }
+  }
+  return parts;
 }

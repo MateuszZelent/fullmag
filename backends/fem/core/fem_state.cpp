@@ -21,6 +21,19 @@ bool initialize_state_plan_fields(
     const fullmag_fem_plan_desc &plan,
     std::string &error)
 {
+    bool has_magnetic_element = false;
+    for (uint8_t flag : ctx.mesh.magnetic_element_mask) {
+        if (flag != 0u) {
+            has_magnetic_element = true;
+            break;
+        }
+    }
+    if (!has_magnetic_element && plan.initial_magnetization_len == 0u) {
+        ctx.state.step_count = 0;
+        ctx.state.current_time = 0.0;
+        ctx.state.m_xyz.assign(static_cast<size_t>(ctx.mesh.n_nodes) * 3u, 0.0);
+        return true;
+    }
     if (plan.initial_magnetization_xyz == nullptr) {
         error = "initial magnetization pointer is null";
         return false;

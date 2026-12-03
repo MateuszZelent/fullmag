@@ -1,9 +1,17 @@
 import type {
   FieldCatalogResource,
+  MaterialClass,
   QuantityCatalogResource,
 } from "./apiTypes";
+import { isElasticSolidRole } from "@/shared/domain/physics/objectMagneticModel";
 
-import { isFlowMajorTensorDescriptor, normalizeTensorProjection, tensorProjectionOptions, tensorProjectionOutputKind } from "./tensorFieldProjection";
+import {
+  isFlowMajorTensorDescriptor,
+  isSymmetricVoigt6TensorDescriptor,
+  normalizeTensorProjection,
+  tensorProjectionOptions,
+  tensorProjectionOutputKind,
+} from "./tensorFieldProjection";
 
 export type FieldCatalogQuantity = FieldCatalogResource["quantities"][number];
 export type QuantityCatalogEntry = QuantityCatalogResource["quantities"][number];
@@ -13,10 +21,13 @@ export function quantityCatalogEntrySupportsSpatialVisualization(
   projection?: unknown,
 ): boolean {
   const resolved = quantity.resolved_capability;
-  const tensor = quantity.shape === "tensor_field" || quantity.tensor != null || quantity.n_comp === 9;
+  const tensor = quantity.shape === "tensor_field" || quantity.tensor != null || quantity.n_comp === 9 || quantity.n_comp === 6;
   if (tensor || normalizeTensorProjection(projection) !== null) {
     const token = normalizeTensorProjection(projection);
-    if (!tensor || !isFlowMajorTensorDescriptor(quantity.tensor) || !token ||
+    const validDescriptor =
+      isFlowMajorTensorDescriptor(quantity.tensor) ||
+      isSymmetricVoigt6TensorDescriptor(quantity.tensor);
+    if (!tensor || !validDescriptor || !token ||
       resolved?.provider !== "available" || resolved.request !== "field_vector" ||
       resolveCanonicalQuantityId(resolved.quantity_id) !== resolveCanonicalQuantityId(quantity.id) ||
       !["materialized", "pending", "unmaterialized"].includes(resolved.materialization)) return false;
@@ -188,6 +199,9 @@ const CANONICAL_QUANTITY_IDS: Record<string, string> = {
   eden_demag: "eden_demag",
   eden_dmi: "eden_dmi",
   eden_drive: "eden_drive",
+  eden_el: "eden_el",
+  eden_kin_el: "eden_kin_el",
+  eden_mel: "eden_mel",
   eden_rotated_dmi: "eden_rotated_dmi",
   eden_ex: "eden_ex",
   eden_ext: "eden_ext",
@@ -195,8 +209,17 @@ const CANONICAL_QUANTITY_IDS: Record<string, string> = {
   e_ani: "E_ani",
   e_demag: "E_demag",
   e_dmi: "E_dmi",
+  e_el: "E_el",
+  e_kin_el: "E_kin_el",
+  e_mel: "E_mel",
   e_rotated_dmi: "E_rotated_dmi",
   e_ex: "E_ex",
+  eps: "eps",
+  sigma: "sigma",
+  u: "u",
+  u_dot: "u_dot",
+  omega_rot: "omega_rot",
+  sigma_rot: "sigma_rot",
   frozen_mask: "frozen_spins",
   frozen_spins: "frozen_spins",
   h_ani: "H_ani",
@@ -236,12 +259,197 @@ export function isConductorTransportQuantityId(id: string): boolean {
   return CONDUCTOR_TRANSPORT_QUANTITIES.has(resolveCanonicalQuantityId(id));
 }
 
+export const DEFAULT_ELASTIC_SOLID_QUANTITY_ID = "u" as const;
+
+export type QuantityPhysicsGroup =
+  | "magnetic"
+  | "magnetoelastic"
+  | "mechanical"
+  | "transport"
+  | "other";
+
+export const QUANTITY_PHYSICS_GROUP_ORDER: readonly QuantityPhysicsGroup[] = [
+  "magnetic",
+  "magnetoelastic",
+  "mechanical",
+  "transport",
+  "other",
+];
+
+export const QUANTITY_PHYSICS_GROUP_LABELS: Record<QuantityPhysicsGroup, string> = {
+  magnetic: "Magnetic",
+  magnetoelastic: "Magnetoelastic",
+  mechanical: "Mechanical",
+  transport: "Transport",
+  other: "Other",
+};
+
+export const MECHANICAL_QUANTITY_IDS = new Set([
+  "u",
+  "u_dot",
+  "eps",
+  "sigma",
+  "eden_el",
+  "eden_kin_el",
+  "omega_rot",
+]);
+
+export const MAGNETOELASTIC_QUANTITY_IDS = new Set([
+  "H_mel",
+  "sigma_rot",
+  "eden_mel",
+]);
+
+const TRANSPORT_QUANTITY_IDS = new Set([
+  ...CONDUCTOR_TRANSPORT_QUANTITIES,
+  "H_oe",
+  "torque_stt",
+  "torque_sot",
+]);
+
+const MAGNETIC_QUANTITY_IDS = new Set([
+  "m",
+  "M",
+  "B",
+  "B_demag",
+  "B_eff",
+  "B_drive",
+  "H_eff",
+  "H_demag",
+  "H_ex",
+  "H_exch",
+  "H_ani",
+  "H_anis",
+  "H_ani_cubic",
+  "H_dmi",
+  "H_dmi_bulk",
+  "H_rotated_dmi",
+  "H_ext",
+  "H_drive",
+  "H_ant",
+  "H_therm",
+  "dm_dt",
+  "torque",
+  "tau",
+  "Q_top",
+  "frozen_spins",
+  "eden_total",
+  "eden_ex",
+  "eden_demag",
+  "eden_ani",
+  "eden_dmi",
+  "eden_rotated_dmi",
+  "eden_ext",
+  "eden_drive",
+  "e_tot",
+  "e_exch",
+  "e_demag",
+  "e_anis",
+  "e_zeeman",
+  "e_dmi",
+  "mat_ms",
+  "mat_aex",
+  "mat_alpha",
+  "mat_dind",
+  "mat_dbulk",
+]);
+
+const ELASTIC_SOLID_PREFERRED_QUANTITIES = [
+  "u",
+  "sigma",
+  "eps",
+  "u_dot",
+  "eden_el",
+  "omega_rot",
+  "eden_kin_el",
+] as const;
+
+export function isMechanicalQuantityId(quantityId: string): boolean {
+  return MECHANICAL_QUANTITY_IDS.has(resolveCanonicalQuantityId(quantityId));
+}
+
+export function isMagnetoelasticQuantityId(quantityId: string): boolean {
+  const canonical = resolveCanonicalQuantityId(quantityId);
+  return MAGNETOELASTIC_QUANTITY_IDS.has(canonical);
+}
+
+export function classifyQuantityPhysicsGroup(
+  quantityId: string,
+  descriptor?: { readonly domain?: string | null; readonly category?: string | null } | null,
+): QuantityPhysicsGroup {
+  const canonical = resolveCanonicalQuantityId(quantityId);
+  const domain = descriptor?.domain?.trim().toLowerCase() ?? "";
+  const category = descriptor?.category?.trim().toLowerCase() ?? "";
+
+  if (
+    isMechanicalQuantityId(canonical) ||
+    domain === "mechanical_domain" ||
+    domain === "mechanical" ||
+    category === "mechanical" ||
+    category === "elasticity"
+  ) {
+    return "mechanical";
+  }
+
+  if (
+    isMagnetoelasticQuantityId(canonical) ||
+    category === "magnetoelastic"
+  ) {
+    return "magnetoelastic";
+  }
+
+  if (
+    TRANSPORT_QUANTITY_IDS.has(canonical) ||
+    category === "transport"
+  ) {
+    return "transport";
+  }
+
+  if (
+    MAGNETIC_QUANTITY_IDS.has(canonical) ||
+    domain === "magnetic_only" ||
+    domain === "magnetic" ||
+    category === "magnetic" ||
+    isAnalysisFieldQuantityId(canonical)
+  ) {
+    return "magnetic";
+  }
+
+  return "other";
+}
+
+export function resolveDefaultQuantityForObjectRole(
+  role: string | null | undefined,
+  materialClass?: MaterialClass | null,
+  availableIds?: readonly string[],
+): string {
+  if (isElasticSolidRole(role) || materialClass === "elastic_solid") {
+    if (availableIds && availableIds.length > 0) {
+      const canonicalMap = new Map<string, string>();
+      for (const id of availableIds) {
+        canonicalMap.set(resolveCanonicalQuantityId(id), id);
+      }
+      for (const preferred of ELASTIC_SOLID_PREFERRED_QUANTITIES) {
+        const match = canonicalMap.get(preferred);
+        if (match) return match;
+      }
+      const anyMechanical = availableIds.find((id) => isMechanicalQuantityId(id));
+      if (anyMechanical) return anyMechanical;
+    }
+    return DEFAULT_ELASTIC_SOLID_QUANTITY_ID;
+  }
+  return "m";
+}
+
 const SCALAR_SPATIAL_QUANTITY_IDS = new Set([
   "V_electric",
   "eden_ani",
   "eden_demag",
   "eden_dmi",
   "eden_drive",
+  "eden_el",
+  "eden_kin_el",
+  "eden_mel",
   "eden_rotated_dmi",
   "eden_ex",
   "eden_ext",
@@ -259,6 +467,9 @@ const QUANTITY_UNITS: Record<string, string> = {
   E_ani: "J",
   E_demag: "J",
   E_dmi: "J",
+  E_el: "J",
+  E_kin_el: "J",
+  E_mel: "J",
   E_rotated_dmi: "J",
   E_ex: "J",
   E_ext: "J",
@@ -284,10 +495,14 @@ const QUANTITY_UNITS: Record<string, string> = {
   eden_demag: "J/m³",
   eden_dmi: "J/m³",
   eden_drive: "J/m³",
+  eden_el: "J/m³",
+  eden_kin_el: "J/m³",
+  eden_mel: "J/m³",
   eden_rotated_dmi: "J/m³",
   eden_ex: "J/m³",
   eden_ext: "J/m³",
   eden_total: "J/m³",
+  eps: "1",
   frozen_spins: "1",
   m: "1",
   mat_aex: "J/m",
@@ -295,7 +510,13 @@ const QUANTITY_UNITS: Record<string, string> = {
   mat_dbulk: "J/m²",
   mat_dind: "J/m²",
   mat_ms: "A/m",
+  mode_hybridization_index: "1",
+  omega_rot: "1",
+  sigma: "Pa",
+  sigma_rot: "Pa",
   torque: "T",
+  u: "m",
+  u_dot: "m/s",
 };
 
 const QUANTITY_DISPLAY_NAMES: Record<string, string> = {
@@ -303,8 +524,11 @@ const QUANTITY_DISPLAY_NAMES: Record<string, string> = {
   E_ani: "Anisotropy energy",
   E_demag: "Demagnetization energy",
   E_dmi: "DMI energy",
+  E_el: "Elastic energy",
   E_ex: "Exchange energy",
   E_ext: "Zeeman energy",
+  E_kin_el: "Elastic kinetic energy",
+  E_mel: "Magnetoelastic energy",
   E_total: "Total energy",
   H_ani: "Anisotropy field",
   H_demag: "Demagnetizing field",
@@ -313,16 +537,26 @@ const QUANTITY_DISPLAY_NAMES: Record<string, string> = {
   H_eff: "Effective field",
   H_ex: "Exchange field",
   H_ext: "External field",
+  H_mel: "Magnetoelastic field",
   H_oe: "Oersted field",
   H_therm: "Thermal field",
   dm_dt: "Magnetization rate dm/dt",
   eden_ani: "Anisotropy energy density",
   eden_demag: "Demagnetization energy density",
   eden_dmi: "DMI energy density",
+  eden_el: "Elastic energy density",
   eden_ex: "Exchange energy density",
   eden_ext: "Zeeman energy density",
+  eden_kin_el: "Elastic kinetic energy density",
+  eden_mel: "Magnetoelastic energy density",
   eden_total: "Total energy density",
+  eps: "Strain tensor ε",
   m: "Magnetization m",
+  omega_rot: "Lattice rotation ω_rot",
+  sigma: "Cauchy stress tensor σ",
+  sigma_rot: "Magnetorotational stress σ_rot",
+  u: "Displacement u",
+  u_dot: "Mechanical velocity u_dot",
 };
 
 /**

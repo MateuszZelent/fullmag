@@ -1,7 +1,11 @@
 "use client";
 
-import { Activity, Pin, Play, RotateCw } from "lucide-react";
+import { ExternalLink, Pin } from "lucide-react";
 
+import {
+  OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+  type ActiveResultFieldRef,
+} from "@/kernel/analysis";
 import { PIN_MODE_VISUALIZATION_COMMAND } from "@/kernel/analysis-modules/postprocessingCommandContributions";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
@@ -36,75 +40,14 @@ import { FieldRow } from "../../primitives/FieldRow";
 import { InspectorGroup } from "../../primitives/InspectorGroup";
 import {
   canPlotSelectedFieldIn3D,
-  modeFieldComponentOptions,
   selectedField3DPlotStatus,
 } from "./FrequencyDomainHelpers";
-import { FrequencyDomainModeDisplayControls, useFrequencyDomainModeDisplaySettings } from "../FrequencyDomainModeDisplayControls";
-import { analysisFieldViewLabel, isActiveAnalysisFieldView, normalizeAnalysisFieldView } from "../FrequencyDomainModeDisplayControls.model";
 import { buildEigenModeIdentityViewModel } from "./EigenModeInspectorPanel.model";
-
-const EIGEN_MODE_3D_ACTIONS = [
-  {
-    icon: RotateCw,
-    label: "Rotated",
-    title: "Plot selected eigen mode with phase-rotated real display",
-    variant: "secondary" as const,
-    view: "phase_rotated_real" as const,
-  },
-  {
-    icon: Activity,
-    label: "Real",
-    title: "Plot selected eigen mode real component",
-    variant: "secondary" as const,
-    view: "real" as const,
-  },
-  {
-    icon: Activity,
-    label: "Imag",
-    title: "Plot selected eigen mode imaginary component",
-    variant: "secondary" as const,
-    view: "imag" as const,
-  },
-  {
-    icon: Activity,
-    label: "Abs",
-    title: "Plot selected eigen mode complex magnitude",
-    variant: "secondary" as const,
-    view: "abs" as const,
-  },
-  {
-    icon: RotateCw,
-    label: "Phase",
-    title: "Plot selected eigen mode phase",
-    variant: "secondary" as const,
-    view: "phase" as const,
-  },
-  {
-    icon: Play,
-    label: "Animate",
-    title: "Animate selected eigen mode phase in 3D",
-    variant: "secondary" as const,
-    view: "animate" as const,
-  },
-];
 
 export function EigenModeInspectorPanel({
   selection,
 }: InspectorPanelProps) {
   const summary = useEigenModeSummary(selection);
-  const modeDisplaySettings = useFrequencyDomainModeDisplaySettings({
-    activation: {
-      commandId: "analysis.eigen.plot-mode-3d",
-      componentBasis: summary.componentBasis,
-      componentCount: summary.componentCount,
-      defaultPhaseRad: 0,
-      fieldId: summary.fieldId,
-      label: summary.modeIdentity,
-      source: "eigen-mode",
-      valueKind: summary.valueKind,
-    },
-    sourceDetail: "results.eigen.mode",
-  });
 
   return (
     <div
@@ -113,17 +56,7 @@ export function EigenModeInspectorPanel({
     >
       <InspectorGroup title={summary.modeIdentity} summary={summary.frequencyDisplay}>
         <FieldRow label="Mode field" value={summary.fieldStatus} />
-        <EigenMode3DActions settings={modeDisplaySettings} summary={summary} />
-      </InspectorGroup>
-      <InspectorGroup collapsible title="Display">
-        <FrequencyDomainModeDisplayControls
-          componentOptions={summary.componentOptions}
-          disabled={!summary.field3DReady}
-          labelPrefix="Eigen mode"
-          settings={modeDisplaySettings}
-          viewDefaultValue={summary.defaultView}
-          viewOptions={summary.availableViewValues}
-        />
+        <EigenModeAnalyzeActions selection={selection} summary={summary} />
       </InspectorGroup>
       <InspectorGroup collapsible defaultOpen={false} title="Mode details">
         <FieldRow label="Imaginary frequency" value={summary.imaginaryFrequency} />
@@ -214,105 +147,99 @@ export function EigenModeDampingFields({
   );
 }
 
-function EigenMode3DActions({
-  settings,
+function EigenModeAnalyzeActions({
+  selection,
   summary,
 }: {
-  settings: ReturnType<typeof useFrequencyDomainModeDisplaySettings>;
+  selection: InspectorPanelProps["selection"];
   summary: ReturnType<typeof useEigenModeSummary>;
 }) {
   const kernel = useKernel();
-  const plot = (
-    view:
-      | "phase_rotated_real"
-      | "real"
-      | "imag"
-      | "abs"
-      | "phase"
-      | "animate",
-  ): void => {
-    if (!summary.field3DReady) return;
-    const animate = view === "animate";
-    void kernel.commands.execute(
-      animate
-        ? "analysis.frequency-domain.set-3d-animation"
-        : "analysis.eigen.plot-mode-3d",
-      createCommandContext("inspector", kernel, {
-        sourceDetail: "results.eigen.mode",
-      }),
-      {
-        animatePhase: animate ? true : undefined,
-        animationRateHz: animate ? 1 : undefined,
-        fieldId: summary.fieldId,
+  const ref = selection.ref?.type === "frequency-domain" ? selection.ref : null;
+
+  const openInAnalyzeEigensolve = (): void => {
+    const source = kernel.analysisContext?.get().activeSource ?? {
+      kind: "active-study" as const,
+      id: `active-study:${ref?.analysisRunId ?? "current"}`,
+      sessionId: "current",
+      runId: ref?.analysisRunId ?? "current",
+      stageId: ref?.analysisStageId,
+      status: "completed" as const,
+      label: summary.modeIdentity,
+    };
+
+    if (summary.fieldId && kernel.analysisContext) {
+      const nextRef: ActiveResultFieldRef = {
+        id: `eigen-mode:${summary.fieldId}`,
+        sourceId: source.id,
+        sourceKind: "eigen-mode",
+        discretization:
+          "discretization" in source && source.discretization === "fem"
+            ? "fem"
+            : "fdm",
         label: summary.modeIdentity,
-        phaseRad: 0,
-        source: "eigen-mode",
-        view: animate ? "phase_rotated_real" : view,
-      },
-    );
+        runId: ref?.analysisRunId,
+        stageId: ref?.analysisStageId,
+        fieldId: summary.fieldId,
+        sampleIndex: ref?.sampleIndex ?? undefined,
+        modeIndex: ref?.modeIndex ?? undefined,
+        modeId: ref?.modeId ?? undefined,
+        frequencyHz: summary.frequencyHz ?? undefined,
+        representation: "phasor",
+        showNodes: true,
+        showArrows: false,
+        plane: "xy",
+        sliceFraction: 0.5,
+      };
+      kernel.analysisContext.setActiveResultFieldRef(nextRef);
+    }
+
+    if (kernel.commands.get(OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID)) {
+      void kernel.commands.execute(
+        OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+        createCommandContext("inspector", kernel, {
+          input: {
+            source,
+            moduleId: "analysis.eigensolve",
+            focus: {
+              stageId: ref?.analysisStageId,
+              modeId: ref?.modeId,
+              frequencyHz: summary.frequencyHz ?? undefined,
+            },
+            splitMode: "split-3d",
+          },
+          sourceDetail: "results.eigen.mode",
+        }),
+      );
+      return;
+    }
+
+    kernel.layout.setActiveViewportMainModule("analysis-plots");
+    kernel.layout.setFocusedSlot("viewport-main");
   };
-  const stopAnimation = (): void => {
-    if (!summary.field3DReady) return;
-    void kernel.commands.execute(
-      "analysis.frequency-domain.stop-3d-animation",
-      createCommandContext("inspector", kernel, {
-        sourceDetail: "results.eigen.mode",
-      }),
-    );
-  };
-  const disabled = !summary.field3DReady;
 
   return (
-    <div role="group"
-      aria-label="Selected eigen mode 3D visualization controls"
+    <div
+      role="group"
+      aria-label="Selected eigen mode Analyze Studio controls"
       className="fm-frequency-domain-visualization-actions"
     >
-      {EIGEN_MODE_3D_ACTIONS.map((entry) => {
-        const Icon = entry.icon;
-        const isActive =
-          entry.view !== "animate" &&
-          isActiveAnalysisFieldView(
-            settings,
-            summary.fieldId,
-            "eigen-mode",
-            entry.view,
-          );
-        return (
-          <Button
-            aria-label={entry.title}
-            aria-pressed={isActive}
-            className="fm-inspector-action-button"
-            disabled={disabled}
-            disabledReason={summary.field3DStatus}
-            key={entry.view}
-            size="sm"
-            type="button"
-            variant={isActive ? "primary" : entry.variant}
-            onClick={() => plot(entry.view)}
-          >
-            <Icon aria-hidden="true" size={13} />
-            <span>{entry.label}</span>
-          </Button>
-        );
-      })}
       <Button
-        aria-label="Stop selected eigen mode animation"
+        aria-label="Open selected eigenmode in Analyze Studio"
         className="fm-inspector-action-button"
-        disabled={disabled}
-        disabledReason={summary.field3DStatus}
         size="sm"
         type="button"
-        variant="secondary"
-        onClick={stopAnimation}
+        variant="primary"
+        onClick={openInAnalyzeEigensolve}
       >
-        <RotateCw aria-hidden="true" size={13} />
-        <span>Stop animate</span>
+        <ExternalLink aria-hidden="true" size={13} />
+        <span>Open in Analyze → Eigensolve</span>
       </Button>
       <Button
         aria-label="Pin Mode Visualization"
         className="fm-inspector-action-button"
         disabled={!summary.fieldId}
-        disabledReason="Mode field payload is required to pin a 3D visualization"
+        disabledReason="Mode field payload is required to pin a mode visualization"
         size="sm"
         type="button"
         variant="secondary"
@@ -342,16 +269,20 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
     sampleIndex,
     modeIndex,
   );
-  const modePublication = eigenMode.status === "ready" && eigenMode.data?.status === "ready"
-    ? eigenMode.data
-    : null;
-  const spectrumPublication = spectrum.status === "ready" && spectrum.data?.status === "ready"
-    ? spectrum.data
-    : null;
+  const modePublication =
+    eigenMode.status === "ready" && eigenMode.data?.status === "ready"
+      ? eigenMode.data
+      : null;
+  const spectrumPublication =
+    spectrum.status === "ready" && spectrum.data?.status === "ready"
+      ? spectrum.data
+      : null;
   const publication = modePublication ?? spectrumPublication;
   const publicationMatches = modalSpectrumMatchesSelection(publication, ref);
   const spectrumModel = buildEigenSpectrumChartModel(
-    modalSpectrumMatchesSelection(spectrumPublication, ref) ? spectrumPublication : null,
+    modalSpectrumMatchesSelection(spectrumPublication, ref)
+      ? spectrumPublication
+      : null,
   );
   const spectrumPoint = spectrumModel.points.find(
     (point) =>
@@ -360,7 +291,6 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
   const modePayload = modalSpectrumMatchesSelection(modePublication, ref)
     ? readEigenModeResourcePayload(modePublication, sampleIndex, modeIndex)
     : null;
-  const componentSummary = record(modePayload?.component_summary);
   const frequencyHz =
     finiteNumber(modePayload?.frequency_real_hz) ??
     spectrumPoint?.frequencyHz ??
@@ -369,7 +299,9 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
     finiteNumber(modePayload?.frequency_imag_hz) ??
     spectrumPoint?.imaginaryFrequencyHz ??
     null;
-  const angularFrequency = finiteNumber(modePayload?.angular_frequency_rad_per_s);
+  const angularFrequency = finiteNumber(
+    modePayload?.angular_frequency_rad_per_s,
+  );
   const residual = buildEigenResidualSummary(
     modePayload,
     spectrumPoint?.residualNorm,
@@ -382,13 +314,16 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
   const spectrumFieldAvailable =
     spectrumPoint == null || eigenModeFieldAvailable(spectrumPoint);
   const fieldId = spectrumFieldAvailable
-    ? ref?.fieldId ?? fieldMeta.data?.field_id ?? spectrumPoint?.modeFieldId ?? null
+    ? (ref?.fieldId ??
+      fieldMeta.data?.field_id ??
+      spectrumPoint?.modeFieldId ??
+      null)
     : null;
   const fieldResource = spectrumFieldAvailable
-    ? ref?.resourceRef ??
+    ? (ref?.resourceRef ??
       fieldMeta.data?.resource_key ??
       spectrumPoint?.modeFieldResourceKey ??
-      null
+      null)
     : null;
   const identity = buildEigenModeIdentityViewModel({
     branchId: ref?.branchId,
@@ -397,11 +332,7 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
     resourceRef: fieldResource,
     sampleIndex,
   });
-  const availableViews = fieldMeta.data?.available_views ?? [];
-  const defaultView = fieldMeta.data?.default_view ?? availableViews[0] ?? null;
   const dominantPolarization = stringValue(modePayload?.dominant_polarization);
-  const realSamples = finiteNumber(componentSummary?.real_sample_count);
-  const imagSamples = finiteNumber(componentSummary?.imag_sample_count);
   const fieldMetaRecord = record(fieldMeta.data);
   const phaseConvention =
     stringValue(record(fieldMetaRecord?.field_units)?.phase_convention) ??
@@ -418,74 +349,39 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
     rawPhasorConvention,
   );
   const generationId = publication?.generation_id ?? null;
-  const field3DReady = publicationMatches && fieldMeta.status === "ready" &&
+  const field3DReady =
+    publicationMatches &&
+    fieldMeta.status === "ready" &&
     (!generationId || fieldMeta.data?.generation_id === generationId) &&
     canPlotSelectedFieldIn3D(fieldMeta.data);
-  const field3DStatus =
-    fieldMeta.status === "ready"
-      ? selectedField3DPlotStatus(fieldMeta.data)
-      : fieldMeta.status === "loading"
-        ? "mode field metadata loading"
-        : fieldMeta.status === "error"
-          ? "mode field metadata unavailable"
-          : "mode field metadata not available";
 
   return {
-    actionBadge: field3DReady ? "3D field ready" : "3D unavailable",
     angularFrequency:
       angularFrequency == null
         ? "not available"
         : `${formatNumber(angularFrequency)} rad/s`,
-    availableViews: availableViews.length
-      ? availableViews.join(", ")
-      : "not available",
-    availableViewValues: normalizedAnalysisFieldViewOptions(
-      availableViews,
-      defaultView,
-    ),
-    badge:
-      sampleIndex == null || modeIndex == null
-        ? "unselected"
-        : eigenMode.status === "ready"
-          ? `sample ${sampleIndex}, mode ${modeIndex}`
-          : eigenMode.status,
-    componentBasis: stringValue(fieldMetaRecord?.component_basis),
-    componentCount: finiteNumber(fieldMetaRecord?.component_count),
-    componentOptions:
-      fieldMeta.status === "ready"
-        ? modeFieldComponentOptions(fieldMeta.data)
-        : [],
+    damping,
     dominantPolarization: dominantPolarization ?? "not available",
-    defaultView: normalizeAnalysisFieldView(defaultView),
-    defaultViewLabel: defaultView
-      ? analysisFieldViewLabel(defaultView)
-      : "not available",
+    field3DReady,
     fieldId,
     fieldIdLabel: fieldId ?? "not available",
     fieldResource: fieldResource ?? "not available",
-    field3DReady,
-    field3DStatus,
     fieldStatus: !publicationMatches
       ? "Mode field unavailable for this run and stage"
       : fieldId
-      ? `${fieldId}; ${
-          fieldMeta.status === "ready"
-            ? selectedField3DPlotStatus(fieldMeta.data)
-            : "metadata unavailable"
-        }`
-      : "mode field missing",
+        ? `${fieldId}; ${
+            fieldMeta.status === "ready"
+              ? selectedField3DPlotStatus(fieldMeta.data)
+              : "metadata unavailable"
+          }`
+        : "mode field missing",
     frequencyDisplay: formatFrequency(frequencyHz),
+    frequencyHz,
     imaginaryFrequency: formatFrequency(imaginaryFrequencyHz),
-    damping,
     modeIdentity: identity.label,
     phaseConvention,
     residual,
     tangentLeakageMax: formatNumberOrUnavailable(tangentLeakage),
-    valueKind: stringValue(fieldMetaRecord?.value_kind),
-    workflow:
-      field3DReady && availableViews.length
-        ? `phasor reconstruction; ${realSamples ?? "?"} real samples, ${imagSamples ?? "?"} imag samples`
-        : field3DStatus,
   };
 }
 
@@ -515,19 +411,4 @@ function formatNumberOrUnavailable(value: number | null | undefined): string {
 
 function formatFrequency(valueHz: number | null | undefined): string {
   return formatFrequencyHz(valueHz);
-}
-
-function normalizedAnalysisFieldViewOptions(
-  availableViews: readonly string[] | null | undefined,
-  defaultView: string | null | undefined,
-): readonly string[] {
-  const defaultValue = normalizeAnalysisFieldView(defaultView);
-  const normalized = new Set<string>();
-  for (const view of availableViews?.length
-    ? availableViews
-    : ["phase_rotated_real", "real", "imag", "abs", "phase"]) {
-    const normalizedView = normalizeAnalysisFieldView(view);
-    if (normalizedView !== defaultValue) normalized.add(normalizedView);
-  }
-  return [defaultValue, ...normalized];
 }

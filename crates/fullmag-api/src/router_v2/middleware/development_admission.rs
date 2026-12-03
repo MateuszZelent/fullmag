@@ -443,6 +443,7 @@ pub(crate) async fn mutation_admission_middleware(
             request.uri().path(),
             "/healthz"
                 | "/v2/platform/openapi.json"
+                | "/v2/platform/dsl-schema"
                 // These bounded read-only process/catalog observations are
                 // also used by the supervisor during a normal workspace
                 // freeze. A temporary mutation fence is not a failed API.

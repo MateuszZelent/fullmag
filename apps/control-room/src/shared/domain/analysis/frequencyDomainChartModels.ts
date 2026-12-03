@@ -1,3 +1,4 @@
+import { susceptibilityTensorEntries } from "./susceptibilityTensorEntries";
 import { finiteModalScalar } from "./modalDampingObservables";
 import { fieldVectorResourceKey as canonicalFieldVectorResourceKey } from "@/kernel/api/fieldQueryIdentity";
 import type { AnalysisChartResourceRef } from "./chartCursorPoint";
@@ -352,6 +353,7 @@ export interface FrequencyDomainChartPoint {
   breakBefore?: boolean;
   label?: string | null;
   linewidthHz?: number | null;
+  modeHybridizationIndex?: number | null;
   rowIndex: number;
   x: number;
   y: number;
@@ -384,6 +386,7 @@ export interface EigenSpectrumPoint {
    */
   modeFieldAvailable?: boolean;
   modeFieldResourceKey: string | null;
+  modeHybridizationIndex?: number | null;
   modeId: string | null;
   rawModeIndex: number;
   residualNorm: number | null;
@@ -402,6 +405,7 @@ export interface EigenSpectrumPayloadMode {
   modeFieldId: string | null;
   modeFieldAvailable?: boolean;
   modeFieldResourceKey: string | null;
+  modeHybridizationIndex?: number | null;
   modeId: string | null;
   rawModeIndex: number;
   residualNorm: number | null;
@@ -423,6 +427,7 @@ export interface EigenDispersionPoint {
   modeFieldId: string | null;
   modeFieldAvailable?: boolean;
   modeFieldResourceKey: string | null;
+  modeHybridizationIndex?: number | null;
   overlap: number | null;
   pathS: number;
   rawModeIndex: number;
@@ -443,6 +448,7 @@ export interface EigenBranchPoint {
   modeFieldId: string | null;
   modeFieldAvailable?: boolean;
   modeFieldResourceKey: string | null;
+  modeHybridizationIndex?: number | null;
   overlapPrev: number | null;
   pathS?: number | null;
   rawModeIndex: number;
@@ -511,6 +517,12 @@ export interface FrequencyResponsePoint {
   residualAbsoluteL2?: number | null;
   residualRelativeL2?: number | null;
   susceptibility: readonly number[] | null;
+  /** Separated real susceptibility chi'(f) components when published or extractable from complex pairs. */
+  susceptibilityReal?: readonly number[] | null;
+  /** Separated imaginary susceptibility chi''(f) components when published or extractable from complex pairs. */
+  susceptibilityImag?: readonly number[] | null;
+  /** Magnitude |chi(f)| components alongside chi'(f) and chi''(f). */
+  susceptibilityAbs?: readonly number[] | null;
   overlap?: number | null;
 }
 
@@ -633,19 +645,80 @@ function fieldVectorResourceKey(fieldId: string): string {
   return canonicalFieldVectorResourceKey(fieldId, { view: "phase_rotated_real", phase_rad: 0 });
 }
 
-function susceptibilityValues(value: unknown): number[] {
-  const direct = finiteNumberList(value);
-  if (direct.length > 0) return direct;
-  const values: number[] = [];
-  for (const pair of array(value)) {
-    const pairValues = finiteNumberList(pair);
-    if (pairValues.length >= 2) {
-      values.push(Math.hypot(pairValues[0] ?? 0, pairValues[1] ?? 0));
-    } else {
-      values.push(...pairValues);
+export interface SeparatedSusceptibilityValues {
+  abs: number[];
+  real: number[];
+  imag: number[];
+}
+
+export function susceptibilityValues(value: unknown): SeparatedSusceptibilityValues {
+  const abs: number[] = [];
+  const real: number[] = [];
+  const imag: number[] = [];
+
+  const rec = record(value);
+  if (rec) {
+    const directRe = finiteNumberList(rec.real ?? rec.re ?? rec.chi_real);
+    const directIm = finiteNumberList(rec.imag ?? rec.im ?? rec.chi_imag);
+    if (directRe.length > 0 || directIm.length > 0) {
+      const len = Math.max(directRe.length, directIm.length);
+      for (let i = 0; i < len; i += 1) {
+        const re = directRe[i] ?? 0;
+        const im = directIm[i] ?? 0;
+        real.push(re);
+        imag.push(im);
+        abs.push(Math.hypot(re, im));
+      }
+      return { abs, real, imag };
+    }
+    const scalarRe = finiteNumber(rec.real ?? rec.re);
+    const scalarIm = finiteNumber(rec.imag ?? rec.im);
+    if (scalarRe != null || scalarIm != null) {
+      const re = scalarRe ?? 0;
+      const im = scalarIm ?? 0;
+      return { abs: [Math.hypot(re, im)], real: [re], imag: [im] };
     }
   }
-  return values;
+
+  const direct = finiteNumberList(value);
+  if (direct.length > 0) {
+    for (const entry of direct) {
+      abs.push(Math.abs(entry));
+      real.push(entry);
+      imag.push(0);
+    }
+    return { abs, real, imag };
+  }
+
+  for (const pair of susceptibilityTensorEntries(array(value))) {
+    const pairRec = record(pair);
+    if (pairRec) {
+      const re = finiteNumber(pairRec.real ?? pairRec.re);
+      const im = finiteNumber(pairRec.imag ?? pairRec.im);
+      if (re != null || im != null) {
+        const r = re ?? 0;
+        const imv = im ?? 0;
+        real.push(r);
+        imag.push(imv);
+        abs.push(Math.hypot(r, imv));
+        continue;
+      }
+    }
+    const pairValues = finiteNumberList(pair);
+    if (pairValues.length >= 2) {
+      const re = pairValues[0] ?? 0;
+      const im = pairValues[1] ?? 0;
+      real.push(re);
+      imag.push(im);
+      abs.push(Math.hypot(re, im));
+    } else if (pairValues.length === 1) {
+      const entry = pairValues[0]!;
+      real.push(entry);
+      imag.push(0);
+      abs.push(Math.abs(entry));
+    }
+  }
+  return { abs, real, imag };
 }
 
 function finiteInteger(value: unknown, fallback = 0): number {
@@ -729,12 +802,21 @@ export function routeFrequencyDomainCalculationMode(
   }
   if (mode === "fmr_response" || mode === "frequency_response" || mode === "response_map") {
     if (mode === "response_map") {
+      const resources = record(manifest?.resources);
+      const hasMapArtifact =
+        stringValue(artifacts?.response_map_v2_path) != null ||
+        stringValue(artifacts?.response_map_v1_path) != null ||
+        stringValue(artifacts?.dynamic_structure_factor_v1_path) != null ||
+        stringValue(artifacts?.dynamic_structure_factor_path) != null ||
+        stringValue(resources?.response_map_resource_key) != null;
       return {
         mode,
         primaryChart: "response-map",
-        supportingCharts: [],
-        status: "unavailable",
-        unavailableReason: "Typed response-map resource is not available in the current Analysis contract.",
+        supportingCharts: hasMapArtifact ? ["slice-1d", "ifc-2d"] : [],
+        status: hasMapArtifact ? "available" : "unavailable",
+        unavailableReason: hasMapArtifact
+          ? null
+          : "response map artifact is missing",
       };
     }
     const hasSweep =
@@ -750,7 +832,9 @@ export function routeFrequencyDomainCalculationMode(
     };
   }
   if (mode === "fmr_modal_driven") {
-    const hasModalArtifact = stringValue(artifacts?.spectrum_v2_path) != null;
+    const hasModalArtifact =
+      stringValue(artifacts?.spectrum_v3_path) != null ||
+      stringValue(artifacts?.spectrum_v2_path) != null;
     const hasDrivenArtifact =
       stringValue(artifacts?.response_sweep_v2_path) != null ||
       stringValue(artifacts?.response_sweep_v1_path) != null;
@@ -764,13 +848,16 @@ export function routeFrequencyDomainCalculationMode(
         : "modal and driven artifacts are required for comparison",
     };
   }
+  const hasModalSpectrum =
+    stringValue(artifacts?.spectrum_v3_path) != null ||
+    stringValue(artifacts?.spectrum_v2_path) != null;
   return {
     mode,
     primaryChart: "modal-spectrum",
     supportingCharts:
       ["mode-table", "selected-mode-overlay"],
-    status: stringValue(artifacts?.spectrum_v2_path) ? "available" : "unavailable",
-    unavailableReason: stringValue(artifacts?.spectrum_v2_path)
+    status: hasModalSpectrum ? "available" : "unavailable",
+    unavailableReason: hasModalSpectrum
       ? null
       : `${physics?.analysis_family === "magnetic_frequency_domain" ? "modal" : "spectrum"} artifact is missing`,
   };
@@ -793,7 +880,9 @@ export function frequencyDomainManifestSupportsChartRoute(
   const manifest = record(manifestPayload);
   const artifacts = record(manifest?.artifacts);
   const context = frequencyDomainResultContextFromManifest(manifestPayload);
-  const hasModalArtifact = stringValue(artifacts?.spectrum_v2_path) != null;
+  const hasModalArtifact =
+    stringValue(artifacts?.spectrum_v3_path) != null ||
+    stringValue(artifacts?.spectrum_v2_path) != null;
   const hasDrivenArtifact =
     stringValue(artifacts?.response_sweep_v2_path) != null ||
     stringValue(artifacts?.response_sweep_v1_path) != null;
@@ -934,6 +1023,11 @@ export function readEigenSpectrumPayload(
     const residualRelativeL2 = nonnegativeFiniteNumber(
       item.residual_relative_l2 ?? item.residualRelativeL2,
     );
+    const modeHybridizationIndex = finiteNumber(
+      item.mode_hybridization_index ??
+        item.modeHybridizationIndex ??
+        item.chi_ph,
+    );
     return [{
       branchId: stringValue(item.branch_id ?? item.branchId),
       dampingRateHz: finiteModalScalar(item.damping_rate_hz ?? item.dampingRateHz),
@@ -954,6 +1048,7 @@ export function readEigenSpectrumPayload(
       modeFieldId,
       modeFieldAvailable,
       modeFieldResourceKey: modeFieldAvailable ? rawModeFieldResourceKey : null,
+      ...(modeHybridizationIndex != null ? { modeHybridizationIndex } : {}),
       modeId,
       rawModeIndex,
       residualNorm: finiteNumber(item.residual_norm ?? item.relative_residual_norm),
@@ -1083,6 +1178,9 @@ function computeEigenSpectrumChartModel(
       modeFieldId: mode.modeFieldId,
       modeFieldAvailable: mode.modeFieldAvailable,
       modeFieldResourceKey: mode.modeFieldResourceKey,
+      ...(mode.modeHybridizationIndex !== undefined
+        ? { modeHybridizationIndex: mode.modeHybridizationIndex }
+        : {}),
       modeId: mode.modeId,
       rawModeIndex: mode.rawModeIndex,
       residualNorm: mode.residualNorm,
@@ -1241,6 +1339,9 @@ function computeEigenDispersionChartModel(
             : {}),
           ...(point.sampleLabel ? { label: point.sampleLabel } : {}),
           ...(point.linewidthHz != null ? { linewidthHz: point.linewidthHz } : {}),
+          ...(point.modeHybridizationIndex != null
+            ? { modeHybridizationIndex: point.modeHybridizationIndex }
+            : {}),
           rowIndex,
           x: point.pathS,
           y: point.frequencyHz / frequencyScale.divisor,
@@ -1565,6 +1666,12 @@ function computeEigenBranchesModel(
       const pathS = finiteNumber(
         point?.path_s_rad_per_m ?? point?.pathS ?? point?.path_s,
       ) ?? dispersionPoint?.pathS;
+      const modeHybridizationIndex =
+        finiteNumber(
+          point?.mode_hybridization_index ??
+            point?.modeHybridizationIndex ??
+            point?.chi_ph,
+        ) ?? dispersionPoint?.modeHybridizationIndex;
       points.push({
         frequencyImagHz: finiteNumber(
           point?.frequency_imag_hz ?? point?.frequencyImagHz,
@@ -1574,6 +1681,7 @@ function computeEigenBranchesModel(
         modeFieldId,
         modeFieldAvailable,
         modeFieldResourceKey: modeFieldAvailable ? rawModeFieldResourceKey : null,
+        ...(modeHybridizationIndex != null ? { modeHybridizationIndex } : {}),
         overlapPrev: finiteNumber(point?.overlap_prev ?? point?.overlapPrev),
         ...(pathS != null ? { pathS } : {}),
         rawModeIndex,
@@ -1638,9 +1746,15 @@ function computeEigenBranchesModel(
   };
 }
 
+export interface BuildFrequencyResponseChartOptions {
+  /** Include separate chi'(f) (`susceptibility-real`) and chi''(f) (`susceptibility-imag`) series alongside `susceptibility-max-abs`. */
+  includeComplexSusceptibilitySeries?: boolean;
+}
+
 export function buildFrequencyResponseChartModel(
   resource: FrequencyDomainJsonArtifactLike | null | undefined,
   manifestPayload?: unknown,
+  options: BuildFrequencyResponseChartOptions = {},
 ): FrequencyDomainChartBuildResult<FrequencyResponsePoint> {
   const dataSourceVersion = responseDataSourceVersion(resource);
   const diagnostics: string[] = [];
@@ -1668,9 +1782,11 @@ export function buildFrequencyResponseChartModel(
     const frequencyIndex =
       finiteNumber(item?.frequency_index ?? item?.frequencyIndex) ??
       (dataSourceVersion === "response.v2" ? rowIndex : null);
-    const susceptibility = susceptibilityValues(
-      item?.susceptibility ?? item?.susceptibility_tensor ?? item?.susceptibilityTensor,
-    );
+    const rawSusceptibility =
+      item?.susceptibility_real != null || item?.susceptibility_imag != null
+        ? { real: item.susceptibility_real, imag: item.susceptibility_imag }
+        : item?.susceptibility ?? item?.susceptibility_tensor ?? item?.susceptibilityTensor;
+    const parsedSusceptibility = susceptibilityValues(rawSusceptibility);
     const residualAbsoluteL2 = nonnegativeFiniteNumber(
       item?.residual_l2_norm ?? item?.residualAbsoluteL2,
     );
@@ -1696,7 +1812,14 @@ export function buildFrequencyResponseChartModel(
       residualNorm: finiteNumber(item?.residual_norm ?? item?.relative_residual_norm),
       ...(residualAbsoluteL2 != null ? { residualAbsoluteL2 } : {}),
       ...(residualRelativeL2 != null ? { residualRelativeL2 } : {}),
-      susceptibility: susceptibility.length ? susceptibility : null,
+      susceptibility: parsedSusceptibility.abs.length ? parsedSusceptibility.abs : null,
+      ...(parsedSusceptibility.real.length
+        ? {
+            susceptibilityReal: parsedSusceptibility.real,
+            susceptibilityImag: parsedSusceptibility.imag,
+            susceptibilityAbs: parsedSusceptibility.abs,
+          }
+        : {}),
       overlap: finiteNumber(item?.overlap_score ?? item?.overlapScore ?? item?.overlap),
     });
   });
@@ -1730,50 +1853,96 @@ export function buildFrequencyResponseChartModel(
     diagnostics,
   );
 
+  const seriesList: FrequencyDomainChartSeries[] = [
+    responseSeries(
+      points,
+      resource,
+      frequencyScale,
+      "amplitude",
+      "Amplitude",
+      amplitudeUnit,
+      (point) => point.amplitude,
+    ),
+    responseSeries(
+      points,
+      resource,
+      frequencyScale,
+      "phase",
+      "Phase",
+      "rad",
+      (point) => point.phaseRad,
+    ),
+    responseSeries(
+      points,
+      resource,
+      frequencyScale,
+      "absorbed-power-density",
+      "Absorbed power density",
+      absorbedPowerDensityUnit,
+      (point) => point.absorbedPowerDensity,
+    ),
+    responseSeries(
+      points,
+      resource,
+      frequencyScale,
+      "susceptibility-max-abs",
+      "Max |susceptibility|",
+      susceptibilityUnit,
+      (point) => maxAbsSusceptibility(point.susceptibility),
+    ),
+  ];
+
+  if (options.includeComplexSusceptibilitySeries) {
+    seriesList.push(
+      responseSeries(
+        points,
+        resource,
+        frequencyScale,
+        "susceptibility-real",
+        "Susceptibility χ′ (Re)",
+        susceptibilityUnit,
+        (point) => dominantComponentByAbs(point.susceptibilityReal, point.susceptibilityAbs),
+      ),
+      responseSeries(
+        points,
+        resource,
+        frequencyScale,
+        "susceptibility-imag",
+        "Susceptibility χ″ (Im)",
+        susceptibilityUnit,
+        (point) => dominantComponentByAbs(point.susceptibilityImag, point.susceptibilityAbs),
+      ),
+    );
+  }
+
   return {
     dataSourceVersion,
     diagnostics,
     droppedPointCount,
     points,
-    series: [
-      responseSeries(
-        points,
-        resource,
-        frequencyScale,
-        "amplitude",
-        "Amplitude",
-        amplitudeUnit,
-        (point) => point.amplitude,
-      ),
-      responseSeries(
-        points,
-        resource,
-        frequencyScale,
-        "phase",
-        "Phase",
-        "rad",
-        (point) => point.phaseRad,
-      ),
-      responseSeries(
-        points,
-        resource,
-        frequencyScale,
-        "absorbed-power-density",
-        "Absorbed power density",
-        absorbedPowerDensityUnit,
-        (point) => point.absorbedPowerDensity,
-      ),
-      responseSeries(
-        points,
-        resource,
-        frequencyScale,
-        "susceptibility-max-abs",
-        "Max |susceptibility|",
-        susceptibilityUnit,
-        (point) => maxAbsSusceptibility(point.susceptibility),
-      ),
-    ].filter((series) => series.points.length > 0),
+    series: seriesList.filter((series) => series.points.length > 0),
   };
+}
+
+function dominantComponentByAbs(
+  values: readonly number[] | null | undefined,
+  absValues: readonly number[] | null | undefined,
+): number | null {
+  if (!values || values.length === 0) return null;
+  let bestIdx = -1;
+  let bestAbs = -1;
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i]!;
+    if (!Number.isFinite(v)) continue;
+    const mag = absValues && i < absValues.length && Number.isFinite(absValues[i]!)
+      ? absValues[i]!
+      : Math.abs(v);
+    if (mag > bestAbs) {
+      bestAbs = mag;
+      bestIdx = i;
+    }
+  }
+  return bestIdx >= 0 ? values[bestIdx]! : null;
 }
 
 type ResponseObservableKind =
@@ -2238,21 +2407,42 @@ function applyBranchIdentityFromBranches(
   branches: readonly EigenBranch[],
 ): EigenDispersionPoint[] {
   if (branches.length === 0) return [...points];
-  const branchIdByPoint = new Map<string, string>();
+  const branchInfoByPoint = new Map<
+    string,
+    { branchId: string; modeHybridizationIndex?: number | null }
+  >();
   for (const branch of branches) {
     for (const point of branch.points) {
-      branchIdByPoint.set(
+      branchInfoByPoint.set(
         dispersionPointIdentityKey(point.sampleIndex, point.rawModeIndex),
-        branch.branchId,
+        {
+          branchId: branch.branchId,
+          ...(point.modeHybridizationIndex != null
+            ? { modeHybridizationIndex: point.modeHybridizationIndex }
+            : {}),
+        },
       );
     }
   }
   return points.map((point) => {
-    if (point.branchId) return point;
-    const branchId = branchIdByPoint.get(
+    const info = branchInfoByPoint.get(
       dispersionPointIdentityKey(point.sampleIndex, point.rawModeIndex),
     );
-    return branchId ? { ...point, branchId } : point;
+    if (!info) return point;
+    const branchId = point.branchId ?? info.branchId;
+    const modeHybridizationIndex =
+      point.modeHybridizationIndex ?? info.modeHybridizationIndex;
+    if (
+      branchId === point.branchId &&
+      modeHybridizationIndex === point.modeHybridizationIndex
+    ) {
+      return point;
+    }
+    return {
+      ...point,
+      branchId,
+      ...(modeHybridizationIndex != null ? { modeHybridizationIndex } : {}),
+    };
   });
 }
 
@@ -2339,6 +2529,9 @@ function parseDispersionCsvUncached(csv: string): {
     const kx = finiteCsvNumber(row.kx_rad_per_m);
     const ky = finiteCsvNumber(row.ky_rad_per_m);
     const kz = finiteCsvNumber(row.kz_rad_per_m);
+    const modeHybridizationIndex = finiteCsvNumber(
+      row.mode_hybridization_index ?? row.modeHybridizationIndex ?? row.chi_ph,
+    );
     points.push({
       ...(sampleId ? { sampleId } : {}),
       ...(modeId ? { modeId } : {}),
@@ -2356,6 +2549,7 @@ function parseDispersionCsvUncached(csv: string): {
       modeFieldId,
       modeFieldAvailable,
       modeFieldResourceKey: modeFieldAvailable ? rawModeFieldResourceKey : null,
+      ...(modeHybridizationIndex != null ? { modeHybridizationIndex } : {}),
       overlap: finiteCsvNumber(row.overlap_score ?? row.overlapScore ?? row.overlap),
       pathS,
       rawModeIndex,

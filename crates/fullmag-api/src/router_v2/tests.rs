@@ -52,7 +52,7 @@ use fullmag_runner::{FemMeshObjectSegment, FemMeshPartPayload, FemMeshPayload, R
 use super::build_v2_router;
 // ─── helpers ────────────────────────────────────────────────────────────────
 
-fn sample_scene_document() -> fullmag_authoring::SceneDocument {
+pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
     let builder = fullmag_authoring::ScriptBuilderState {
         shared_domain_mesh_source: None,
         interactive_session_requested: None,
@@ -156,14 +156,8 @@ fn sample_scene_document() -> fullmag_authoring::SceneDocument {
             material: fullmag_authoring::ScriptBuilderMaterialState {
                 ms: Some(800e3),
                 aex: Some(13e-12),
-                alpha: 0.02,
-                dind: None,
-                dbulk: None,
-                ku1: None,
-                ku2: None,
-                kc1: None,
-                kc2: None,
-                kc3: None,
+                alpha: Some(0.02),
+                ..Default::default()
             },
             magnetization: fullmag_authoring::ScriptBuilderMagnetizationState {
                 kind: "preset_texture".to_string(),
@@ -202,6 +196,8 @@ fn sample_scene_document() -> fullmag_authoring::SceneDocument {
         antenna_target_projections: Vec::new(),
         solved_antenna_drives: Vec::new(),
         antenna_spectrum_requests: Vec::new(),
+        elasticity_modules: Vec::new(),
+        magnetoelastic_modules: Vec::new(),
         excitation_analysis: None,
     };
     fullmag_authoring::scene_document_from_script_builder(&builder)
@@ -687,6 +683,9 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         development_restart_transport: Default::default(),
         development_consumer_readiness: Default::default(),
         local_compute_operator_token: None,
+        script_authoring_pin: None,
+        docker_dev_browser_script_authoring: false,
+        gpu_reservations: fullmag_runner::gpu_reservations::GpuReservationRegistry::in_memory(),
         repo_root: PathBuf::from("."),
         submit_store_root: None,
         readonly_result_archive: None,
@@ -695,6 +694,8 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         )
         .unwrap(),
         current_workspace_root: PathBuf::from("."),
+        script_save_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        workspace_db_path_override: None,
         current_command_journal_store_root: None,
         current_command_journal_revision: Arc::new(AtomicU64::new(0)),
         current_live_state: Arc::new(RwLock::new(None)),
@@ -835,6 +836,12 @@ pub(crate) async fn test_app_state_with_live_session() -> Arc<AppState> {
         stage_execution_revision: 0,
         simulation_preparation_revision: 0,
         region_realization_revisions: fullmag_authoring::RegionRealizationRevisions::default(),
+        applied_script: None,
+        scene_history: std::collections::VecDeque::new(),
+        script_restore_history: std::collections::VecDeque::new(),
+        script_revision: 0,
+        script_binding_id: String::new(),
+        binding_revision: 0,
     };
 
     *state.current_live_state.write().await = Some(snapshot);
@@ -1241,6 +1248,7 @@ async fn session_previews_coexist_with_live_run_and_close_independently() {
                 precision: "double".into(),
                 replace_current: false,
                 output_storage: None,
+                gpu_selection: None,
             },
         )
         .unwrap();
@@ -1429,6 +1437,7 @@ async fn model_readiness_reports_all_empty_scene_blockers_in_stable_order() {
                     precision: "double".into(),
                     replace_current: false,
                     output_storage: None,
+                    gpu_selection: None,
                 },
             )
             .expect("empty scratch scene"),
@@ -2012,8 +2021,8 @@ async fn create_scratch_session_preserves_fdm_gpu_precision_without_runtime_clai
 async fn create_scratch_session_rejects_unsupported_precision_lanes_without_state() {
     for (backend, device, precision) in [
         ("fdm", "cpu", "single"), ("fem", "cpu", "single"),
-        ("fem", "gpu", "single"), ("fem", "gpu", "double"),
-        ("fdm", "gpu", "mixed"), ("fdm", "auto", "single"),
+        ("fem", "gpu", "single"), ("fem", "auto", "single"),
+        ("fdm", "gpu", "mixed"),
     ] {
         let state = test_app_state();
         let app = build_v2_router().with_state(state.clone());
@@ -2155,6 +2164,7 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
                 precision: "double".to_string(),
                 replace_current: false,
                 output_storage: None,
+                gpu_selection: None,
             }),
         )
         .await
@@ -2174,6 +2184,7 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
                 precision: "double".to_string(),
                 replace_current: true,
                 output_storage: None,
+                gpu_selection: None,
             }),
         )
         .await
@@ -2904,7 +2915,7 @@ async fn physics_graph_resource_exposes_thin_normalized_graph_for_supported_scen
     }
 }
 
-async fn test_router_with_scene_document_and_script_file() -> (axum::Router, PathBuf) {
+pub(crate) async fn test_router_with_scene_document_and_script_file() -> (axum::Router, PathBuf) {
     let state = test_app_state_with_live_session().await;
     let script_dir = std::env::temp_dir().join(format!(
         "fullmag-api-router-v1-scene-script-{}-{}",
@@ -3219,6 +3230,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 fixed_timestep: Some(1.0e-13),
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: None,
                 relax_alpha: None,
                 mesh_options: None,
@@ -3234,6 +3246,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 profile: None,
                 frozen_spins_runtime_plan_binding: None,
                 field_materialization_requirements: Vec::new(),
+                allow_canonical_scene_fallback: false,
             },
             request_id: Some("req-cmd-1".into()),
             status: CommandLifecycleState::Queued,
@@ -3263,6 +3276,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 fixed_timestep: None,
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: None,
                 relax_alpha: None,
                 mesh_options: None,
@@ -3278,6 +3292,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 profile: None,
                 frozen_spins_runtime_plan_binding: None,
                 field_materialization_requirements: Vec::new(),
+                allow_canonical_scene_fallback: false,
             },
             request_id: Some("req-cmd-2".into()),
             status: CommandLifecycleState::Dispatched,
@@ -3307,6 +3322,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 fixed_timestep: None,
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: None,
                 relax_alpha: None,
                 mesh_options: None,
@@ -3322,6 +3338,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 profile: None,
                 frozen_spins_runtime_plan_binding: None,
                 field_materialization_requirements: Vec::new(),
+                allow_canonical_scene_fallback: false,
             },
             request_id: Some("req-cmd-3".into()),
             status: CommandLifecycleState::Completed,
@@ -3433,6 +3450,12 @@ async fn test_router_with_session_state_and_artifact_dir() -> (axum::Router, Arc
         stage_execution_revision: 0,
         simulation_preparation_revision: 0,
         region_realization_revisions: fullmag_authoring::RegionRealizationRevisions::default(),
+        applied_script: None,
+        scene_history: std::collections::VecDeque::new(),
+        script_restore_history: std::collections::VecDeque::new(),
+        script_revision: 0,
+        script_binding_id: String::new(),
+        binding_revision: 0,
     };
 
     *state.current_live_state.write().await = Some(snapshot);
@@ -3473,6 +3496,9 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         development_restart_transport: Default::default(),
         development_consumer_readiness: Default::default(),
         local_compute_operator_token: None,
+        script_authoring_pin: None,
+        docker_dev_browser_script_authoring: false,
+        gpu_reservations: fullmag_runner::gpu_reservations::GpuReservationRegistry::in_memory(),
         repo_root: repo_root.clone(),
         submit_store_root: Some(repo_root.join("submit-store")),
         readonly_result_archive: None,
@@ -3481,6 +3507,8 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         )
         .unwrap(),
         current_workspace_root: repo_root.clone(),
+        script_save_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        workspace_db_path_override: None,
         current_command_journal_store_root: None,
         current_command_journal_revision: Arc::new(AtomicU64::new(0)),
         current_live_state: Arc::new(RwLock::new(None)),
@@ -3652,6 +3680,12 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         stage_execution_revision: 0,
         simulation_preparation_revision: 0,
         region_realization_revisions: fullmag_authoring::RegionRealizationRevisions::default(),
+        applied_script: None,
+        scene_history: std::collections::VecDeque::new(),
+        script_restore_history: std::collections::VecDeque::new(),
+        script_revision: 0,
+        script_binding_id: String::new(),
+        binding_revision: 0,
     };
 
     *state.current_live_state.write().await = Some(snapshot);
@@ -3664,7 +3698,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
 }
 
 /// Read the response body into bytes.
-async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
+pub(crate) async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
     axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
         .expect("failed to read response body")
@@ -9823,6 +9857,7 @@ async fn completed_rotated_dmi_scalar_preview_uses_plan_gated_manifest_fallback(
             integrator_resolution: None,
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
         },
     };
     snapshot.metadata = Some(serde_json::json!({ "execution_plan": plan }).into());
@@ -18503,9 +18538,24 @@ fn script_origin_classifies_managed_and_user_scripts() {
         ),
         "generated"
     );
-    assert_eq!(
-        crate::script::managed_export_copy_path(&workspace, &user),
-        workspace.join("exports").join("model.canonical.py")
+    let copy_a = crate::script::managed_export_copy_path(&workspace, &user);
+    assert_eq!(copy_a.parent(), Some(workspace.join("exports").as_path()));
+    let copy_a_name = copy_a
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("utf8 filename");
+    assert!(
+        copy_a_name.starts_with("model-") && copy_a_name.ends_with(".canonical.py"),
+        "expected binding-hashed export copy name, got {copy_a_name}"
+    );
+    let other_dir = root.join("other");
+    fs::create_dir_all(&other_dir).expect("other dir");
+    let other_user = other_dir.join("model.py");
+    fs::write(&other_user, "x = 2\n").expect("other user script");
+    assert_ne!(
+        copy_a,
+        crate::script::managed_export_copy_path(&workspace, &other_user),
+        "distinct user files with identical basename must never collide in exports/"
     );
     let _ = fs::remove_dir_all(&root);
 }
@@ -18570,7 +18620,7 @@ study.run(1e-12)
     let status = response.status();
     let json = body_json(response).await;
     assert_eq!(status, StatusCode::OK, "user file sync response: {json:?}");
-    let copy_path = workspace_dir.join("exports").join("my model.canonical.py");
+    let copy_path = crate::script::managed_export_copy_path(&workspace_dir, &script_path);
     assert_eq!(json["written"], true);
     assert_eq!(json["written_to"], "export_copy");
     assert_eq!(json["source_script_modified"], false);
@@ -18603,8 +18653,9 @@ study.run(1e-12)
     assert_eq!(response.status(), StatusCode::OK);
     let json = body_json(response).await;
     assert_eq!(json["origin"], "user_file");
-    assert_eq!(json["script_path"], copy_path.display().to_string());
-    assert!(!json["source"]
+    assert_eq!(json["script_path"], script_path.display().to_string());
+    assert_eq!(json["managed_copy_path"], copy_path.display().to_string());
+    assert!(json["source"]
         .as_str()
         .expect("source string")
         .contains("user comment"));
@@ -24373,7 +24424,7 @@ async fn authoring_material_patch_commits_requested_material() {
     assert_eq!(material.name, "Body Material");
     assert_eq!(material.properties.ms, None);
     assert_eq!(material.properties.aex, Some(15e-12));
-    assert_eq!(material.properties.alpha, 0.05);
+    assert_eq!(material.properties.alpha, Some(0.05));
 }
 
 #[tokio::test]
@@ -26474,6 +26525,7 @@ async fn commands_endpoint_rejects_resource_revision_precondition_mismatches() {
                 fixed_timestep: None,
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: None,
                 relax_alpha: None,
                 mesh_options: None,
@@ -26489,6 +26541,7 @@ async fn commands_endpoint_rejects_resource_revision_precondition_mismatches() {
                 profile: None,
                 frozen_spins_runtime_plan_binding: None,
                 field_materialization_requirements: Vec::new(),
+                allow_canonical_scene_fallback: false,
             },
             request_id: None,
             status: CommandLifecycleState::Queued,
@@ -27017,6 +27070,7 @@ async fn command_detail_endpoint_exposes_stage_state_linkage() {
                 fixed_timestep: None,
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: Some("llg_overdamped".into()),
                 relax_alpha: None,
                 mesh_options: None,
@@ -27032,6 +27086,7 @@ async fn command_detail_endpoint_exposes_stage_state_linkage() {
                 profile: None,
                 frozen_spins_runtime_plan_binding: None,
                 field_materialization_requirements: Vec::new(),
+                allow_canonical_scene_fallback: false,
             },
             request_id: None,
             status: CommandLifecycleState::Completed,
@@ -38100,6 +38155,7 @@ async fn asyncapi_document_matches_realtime_rust_schema_names() {
         stages_revision: 1,
         simulation_preparation_revision: 1,
         scene_revision: Some(1),
+        script_revision: 1,
         visualization_state_revision: 1,
     })
     .expect("revision map should serialize")
@@ -38137,6 +38193,10 @@ async fn asyncapi_document_matches_realtime_rust_schema_names() {
         RealtimeResourceName::Stages,
         RealtimeResourceName::Simulation,
         RealtimeResourceName::SceneDocument,
+        RealtimeResourceName::PlanarMonitors,
+        RealtimeResourceName::PlanarFields,
+        RealtimeResourceName::Events,
+        RealtimeResourceName::Script,
         RealtimeResourceName::VisualizationState,
         RealtimeResourceName::VisualizationClientAcks,
     ]
@@ -49294,7 +49354,7 @@ fn openapi_session_creation_declares_typed_request_and_outcomes() {
     );
     assert_eq!(
         schemas["ScratchSessionDevice"]["enum"],
-        serde_json::json!(["cpu", "gpu"])
+        serde_json::json!(["auto", "cpu", "gpu"])
     );
     assert_eq!(
         schemas["ScratchSessionPrecision"]["enum"],
@@ -50275,6 +50335,7 @@ fn openapi_status_schema_remains_thin_and_owned() {
         "energies".to_string(),
         "metrics".to_string(),
         "solver_energy_current_available".to_string(),
+        "gpu_reservation".to_string(),
     ]);
     assert_eq!(
         status_props, expected,
@@ -57781,3 +57842,6 @@ fn stl_upload_receipt_pins_the_exact_original_bytes() {
     assert_eq!(response.summary.triangle_count, Some(1));
     assert!(response.summary.element_count.is_none());
 }
+
+#[path = "tests_multi_gpu.rs"]
+mod multi_gpu_tests;

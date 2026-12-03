@@ -95,6 +95,9 @@ fn main() -> Result<()> {
         return launch_ui(UiCli {
             script: None,
             backend: None,
+            device: None,
+            gpu: None,
+            gpu_policy: None,
             mode: None,
             precision: None,
             dev: false,
@@ -415,6 +418,93 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::Runtime(RuntimeCommand::Gpus { json }) => {
+            let registry = fullmag_runner::gpu_reservations::GpuReservationRegistry::open_default();
+            let snapshot = fullmag_runner::gpu_inventory::discover_host_gpus(
+                &registry,
+                &fullmag_runner::gpu_inventory::GpuInventoryOptions::default(),
+            );
+            let req = fullmag_runner::gpu_selector::GpuSelectionRequest::default();
+            let recommendation = fullmag_runner::gpu_selector::select_gpu(&snapshot, &req);
+            if json {
+                let payload = serde_json::json!({
+                    "status": snapshot.status,
+                    "reason": snapshot.reason,
+                    "sample_time_unix_ms": snapshot.sample_time_unix_ms,
+                    "compiled_cuda_architectures": snapshot.compiled_cuda_architectures,
+                    "cuda_visible_devices_mask": snapshot.cuda_visible_devices_mask,
+                    "devices": snapshot.devices,
+                    "active_reservations": snapshot.active_reservations,
+                    "recommendation": match &recommendation {
+                        Ok(dec) => serde_json::json!({
+                            "eligible": true,
+                            "recommended_gpu_uuid": dec.selected.uuid,
+                            "recommended_gpu_name": dec.selected.name,
+                            "selection_reason": dec.selection_reason,
+                            "candidates": dec.candidates,
+                        }),
+                        Err(err) => serde_json::json!({
+                            "eligible": false,
+                            "error_code": err.code,
+                            "error_message": err.message,
+                            "candidates": err.candidates,
+                        }),
+                    }
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("Fullmag Host GPUs (status={})", snapshot.status);
+                if !snapshot.compiled_cuda_architectures.is_empty() {
+                    println!(
+                        "Compiled CUDA targets: {}",
+                        snapshot.compiled_cuda_architectures.join(", ")
+                    );
+                }
+                if snapshot.devices.is_empty() {
+                    println!(
+                        "No GPUs detected{}",
+                        snapshot
+                            .reason
+                            .as_deref()
+                            .map(|r| format!(": {r}"))
+                            .unwrap_or_default()
+                    );
+                } else {
+                    for dev in &snapshot.devices {
+                        let free_gib = dev.memory_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let total_gib = dev.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let arch_tag = if dev.arch_compatible {
+                            format!("sm_{}{} compatible", dev.compute_capability_major, dev.compute_capability_minor)
+                        } else {
+                            format!("sm_{}{} INCOMPATIBLE", dev.compute_capability_major, dev.compute_capability_minor)
+                        };
+                        let res_tag = dev
+                            .reservation
+                            .as_ref()
+                            .map(|r| format!(" [reserved by {}: {}]", r.owner_kind.as_str(), r.owner_label))
+                            .unwrap_or_default();
+                        println!(
+                            "  [{}] {} | {} | {:.1}/{:.1} GiB free | load {:.0}% | {}{}",
+                            dev.host_index,
+                            dev.name,
+                            dev.uuid,
+                            free_gib,
+                            total_gib,
+                            dev.utilization_gpu_percent,
+                            arch_tag,
+                            res_tag
+                        );
+                    }
+                }
+                match recommendation {
+                    Ok(dec) => println!(
+                        "Recommended: {} ({}) — {}",
+                        dec.selected.name, dec.selected.uuid, dec.selection_reason
+                    ),
+                    Err(err) => println!("Recommended: none ({})", err.message),
+                }
+            }
+        }
         Command::ExampleIr => {
             let example = ProblemIR::bootstrap_example();
             println!("{}", serde_json::to_string_pretty(&example)?);
@@ -435,10 +525,27 @@ fn main() -> Result<()> {
                 }))?
             );
         }
-        Command::ValidateJson { path } => {
-            let ir = read_ir(&path)?;
-            validate_ir(&ir)?;
-            println!("IR validation passed for {}", path.display());
+        Command::ValidateJson { path, migrate_v04 } => {
+            if migrate_v04 {
+                let raw = std::fs::read_to_string(&path)?;
+                let mut value: serde_json::Value = serde_json::from_str(&raw)?;
+                fullmag_ir::migrate_v0_3_problem_ir_to_v0_4(&mut value).map_err(|err| {
+                    anyhow::anyhow!("V03 -> V04 migration failed for {}: {err}", path.display())
+                })?;
+                let v04: fullmag_ir::ProblemIRV04 = serde_json::from_value(value.clone())?;
+                v04.validate().map_err(|reasons| {
+                    anyhow::anyhow!(
+                        "V04 validation failed for {}:\n  - {}",
+                        path.display(),
+                        reasons.join("\n  - ")
+                    )
+                })?;
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                let ir = read_ir(&path)?;
+                validate_ir(&ir)?;
+                println!("IR validation passed for {}", path.display());
+            }
         }
         Command::PlanJson {
             path,
@@ -492,12 +599,76 @@ fn main() -> Result<()> {
             let execution_plan =
                 fullmag_plan::plan(&ir).map_err(|error| anyhow!(error.to_string()))?;
             emit_initial_state_warnings(None, &ir, &execution_plan)?;
-            let result = fullmag_runner::run_problem(&ir, until, &output_dir)
-                .map_err(|e| anyhow!("{}", e))?;
+            let result = if std::env::var_os("FULLMAG_DIRECT_LIVE_PREVIEW").is_some() {
+                let selection = fullmag_runner::DisplaySelectionState::default();
+                fullmag_runner::run_problem_with_live_preview(
+                    &ir,
+                    until,
+                    &output_dir,
+                    1,
+                    &move || selection.clone(),
+                    |_| fullmag_runner::StepAction::Continue,
+                )
+            } else {
+                fullmag_runner::run_problem(&ir, until, &output_dir)
+            }
+            .map_err(|e| anyhow!("{}", e))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&direct_run_summary(&result, &output_dir))?
             );
+        }
+        Command::FdmCpuMechanicsProbe { case } => {
+            let payload = fullmag_engine::fdm::cpu::elastodynamics::probes::run_probe(&case)
+                .map_err(|e| anyhow!("{}", e))?;
+            println!("{payload}");
+        }
+        Command::FdmGpuMechanicsProbe { case } => {
+            let payload = fullmag_runner::run_fdm_gpu_mechanics_probe(&case)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            println!("{payload}");
+        }
+        Command::FdmCpuHpcProbe { case } => {
+            let payload = fullmag_runner::run_fdm_cpu_hpc_probe(&case)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            if !payload.is_empty() {
+                println!("{payload}");
+            }
+        }
+        Command::FemCpuMechanicsProbe { case } => {
+            let payload = fullmag_runner::run_fem_cpu_mechanics_probe(&case)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            if !payload.is_empty() {
+                println!("{payload}");
+            }
+        }
+        Command::FemGpuMechanicsProbe { case } => {
+            let payload = fullmag_runner::run_fem_gpu_mechanics_probe(&case)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            if !payload.is_empty() {
+                println!("{payload}");
+            }
+        }
+        Command::FemCpuHpcProbe { case } => {
+            let payload = fullmag_runner::run_fem_cpu_hpc_probe(&case)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            if !payload.is_empty() {
+                println!("{payload}");
+            }
+        }
+        Command::FemMagnonPolaronProbe { case } => {
+            let payload = fullmag_runner::run_fem_magnon_polaron_probe(&case)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            if !payload.is_empty() {
+                println!("{payload}");
+            }
+        }
+        Command::FdmSpectralProbe { case } => {
+            let payload = fullmag_runner::run_fdm_spectral_probe(&case)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            if !payload.is_empty() {
+                println!("{payload}");
+            }
         }
         Command::RunScriptAccepted { script, project, execution_profile, resources, idempotency_key, api_url, submit_only, prepare_only } => {
             let result=accepted_script_run::submit_script(&script,&project,&execution_profile,&resources,&idempotency_key,api_url.as_deref(),submit_only,prepare_only)?;
@@ -1051,8 +1222,20 @@ fn direct_run_summary(
     serde_json::json!({
         "status": result.status,
         "total_steps": result.steps.len(),
+        "final_mx": result.steps.last().map(|step| step.mx),
+        "final_my": result.steps.last().map(|step| step.my),
+        "final_mz": result.steps.last().map(|step| step.mz),
         "final_energy": result.steps.last().map(|step| step.e_ex),
         "final_total_energy": result.steps.last().map(|step| step.e_total),
+        "final_e_mel": result.steps.last().map(|step| step.e_mel),
+        "final_per_object_scalars": result.steps.last().map(|step| &step.per_object_scalars),
+        "final_e_el": result.steps.last().map(|step| step.e_el),
+        "final_e_kin_el": result.steps.last().map(|step| step.e_kin_el),
+        "final_step": result.steps.last().map(|step| step.step),
+        "final_elastic_residual_norm": result.steps.last().map(|step| step.elastic_residual_norm),
+        "mech_amg_coarse_relax_type": result.steps.last().map(|step| step.mech_amg_coarse_relax_type),
+        "mech_max_pcg_iters": result.steps.last().map(|step| step.mech_max_pcg_iters),
+        "mech_dt_refactor_count": result.steps.last().map(|step| step.mech_dt_refactor_count),
         "backend_create_wall_time_ns": result
             .steps
             .iter()
@@ -1099,6 +1282,11 @@ fn direct_run_summary(
             .iter()
             .map(|step| u64::from(step.rhs_evals))
             .sum::<u64>(),
+        "fsal_reused_steps": result
+            .steps
+            .iter()
+            .filter(|step| step.fsal_reused)
+            .count(),
         "output_dir": output_dir.display().to_string(),
     })
 }
@@ -1118,6 +1306,14 @@ fn is_script_mode(raw_args: &[OsString]) -> bool {
         "run-script-accepted",
         "submit-run-json",
         "run-problem-json-direct",
+        "fdm-cpu-mechanics-probe",
+        "fdm-gpu-mechanics-probe",
+        "fdm-cpu-hpc-probe",
+        "fem-cpu-mechanics-probe",
+        "fem-gpu-mechanics-probe",
+        "fem-cpu-hpc-probe",
+        "fem-magnon-polaron-probe",
+        "fdm-spectral-probe",
         "resume-json",
         "resolve-runtime-invocation",
         "__eigen-k-worker",
@@ -2404,6 +2600,9 @@ mod tests {
                     scope: None,
                 }],
             },
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         assert_eq!(
             preferred_runtime_family_for_problem(&eigen, BackendTarget::Fem, "auto"),

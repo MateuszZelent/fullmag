@@ -26,7 +26,7 @@ export type ScalarColorPaletteStop = readonly [number, number, number];
 export type ScalarColorPaletteStops = readonly ScalarColorPaletteStop[];
 
 type Rgb = [number, number, number];
-type ScalarColorPaletteId = ScalarColorPalette | "twilight";
+export type ScalarColorPaletteId = ScalarColorPalette | "twilight";
 
 const COLOR_PALETTES = new Set<ScalarColorPalette>(
   SCALAR_COLOR_PALETTE_ITEMS.map(({ value }) => value),
@@ -146,6 +146,21 @@ export function normalizeScalarColorPalette(
 }
 
 /**
+ * Normalizes any supported scalar or cyclic (`twilight`) palette identifier for
+ * shared CPU raster sampling, 3D coloring, and CSS colorbar legends.
+ */
+export function normalizeScalarColorPaletteId(
+  value: string | null | undefined,
+  fallback: ScalarColorPaletteId = "viridis",
+): ScalarColorPaletteId {
+  const normalized = value?.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (normalized === "twilight") return "twilight";
+  return COLOR_PALETTES.has(normalized as ScalarColorPalette)
+    ? (normalized as ScalarColorPalette)
+    : fallback;
+}
+
+/**
  * Converts a single sRGB channel value [0..1] to linear-sRGB, using the
  * standard sRGB EOTF (same piecewise formula as three.js's internal
  * `sRGBTransferEOTF` GLSL chunk).
@@ -162,7 +177,7 @@ export function scalarColorSrgb(
   palette: string | null | undefined = "viridis",
 ): Rgb {
   const clamped = Math.min(Math.max(t, 0), 1);
-  const stops = PALETTE_STOPS[normalizeScalarColorPalette(palette)];
+  const stops = PALETTE_STOPS[normalizeScalarColorPaletteId(palette)];
   const scaled = clamped * (stops.length - 1);
   const index = Math.min(Math.floor(scaled), stops.length - 2);
   const fraction = scaled - index;
@@ -192,7 +207,7 @@ export function scalarColorPaletteGradientCss(
   palette: string | null | undefined = "viridis",
   direction = "90deg",
 ): string {
-  const stops = PALETTE_STOPS[normalizeScalarColorPalette(palette)];
+  const stops = PALETTE_STOPS[normalizeScalarColorPaletteId(palette)];
   return `linear-gradient(${direction} in srgb, ${stops
     .map(
       ([red, green, blue]) =>

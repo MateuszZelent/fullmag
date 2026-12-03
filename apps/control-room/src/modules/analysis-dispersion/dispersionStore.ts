@@ -1,0 +1,257 @@
+"use client";
+
+import { useCallback, useRef, useSyncExternalStore } from "react";
+
+import type {
+  DispersionModelId,
+  DispersionPathKind,
+  SafBilayerParams,
+} from "@/shared/domain/analysis/magnonicsPhysics";
+import {
+  DEFAULT_DISPERSION_MATERIAL,
+  DISPERSION_MATERIAL_PRESETS,
+  type DispersionMaterialConfig,
+  type DispersionMaterialPresetId,
+  type DispersionSelectedPoint,
+  type DispersionUiRegime,
+} from "./dispersionModel";
+
+export interface DispersionModuleState {
+  readonly uiRegime: DispersionUiRegime;
+  readonly material: DispersionMaterialConfig;
+  readonly showPssw: boolean;
+  readonly showBaseIfcs: boolean;
+  readonly showVgArrows: boolean;
+  readonly showSignedVg: boolean;
+  readonly showCaustics: boolean;
+  readonly showDmiGhost: boolean;
+  readonly f0GHz: number | null;
+  readonly pathKind: DispersionPathKind;
+  readonly angleDeg: number;
+  readonly azimuthDeg: number;
+  readonly elevationDeg: number;
+  readonly zoom: number;
+  readonly selectedPoint: DispersionSelectedPoint | null;
+}
+
+export const DEFAULT_DISPERSION_MODULE_STATE: DispersionModuleState = {
+  uiRegime: "dipolar_de_bv",
+  material: {
+    ...DEFAULT_DISPERSION_MATERIAL,
+    saf: { ...DEFAULT_DISPERSION_MATERIAL.saf },
+  },
+  showPssw: false,
+  showBaseIfcs: true,
+  showVgArrows: true,
+  showSignedVg: true,
+  showCaustics: true,
+  showDmiGhost: true,
+  f0GHz: null,
+  pathKind: "de",
+  angleDeg: 45,
+  azimuthDeg: -38,
+  elevationDeg: 28,
+  zoom: 1.0,
+  selectedPoint: null,
+};
+
+type Listener = () => void;
+
+export class DispersionModuleStore {
+  private state: DispersionModuleState;
+  private readonly initialState: DispersionModuleState;
+  private readonly listeners = new Set<Listener>();
+
+  constructor(initialPatch?: Partial<DispersionModuleState>) {
+    const mergedMaterial: DispersionMaterialConfig = {
+      ...DEFAULT_DISPERSION_MATERIAL,
+      ...(initialPatch?.material ?? {}),
+      saf: {
+        ...DEFAULT_DISPERSION_MATERIAL.saf,
+        ...(initialPatch?.material?.saf ?? {}),
+      },
+    };
+    this.initialState = {
+      ...DEFAULT_DISPERSION_MODULE_STATE,
+      ...initialPatch,
+      material: mergedMaterial,
+    };
+    this.state = this.initialState;
+  }
+
+  get(): DispersionModuleState {
+    return this.state;
+  }
+
+  subscribe(listener: Listener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  reset(): void {
+    this.commit({
+      ...this.initialState,
+      material: {
+        ...this.initialState.material,
+        saf: { ...this.initialState.material.saf },
+      },
+    });
+  }
+
+  clearTransientSelection(): void {
+    if (this.state.selectedPoint === null && this.state.f0GHz === null) return;
+    this.commit({
+      ...this.state,
+      selectedPoint: null,
+      f0GHz: null,
+    });
+  }
+
+  setModel(model: DispersionModelId): void {
+    if (this.state.material.model === model) return;
+    const nextShowPssw =
+      model === "ks_matrix" || model === "saf_bilayer" ? true : this.state.showPssw;
+    const nextRegime =
+      model === "saf_bilayer" && this.state.uiRegime === "oop_fvmsw"
+        ? "dipolar_de_bv"
+        : this.state.uiRegime;
+    this.commit({
+      ...this.state,
+      uiRegime: nextRegime,
+      showPssw: nextShowPssw,
+      f0GHz: null,
+      selectedPoint: null,
+      material: {
+        ...this.state.material,
+        model,
+        theta_H_deg: model === "saf_bilayer" ? 0 : this.state.material.theta_H_deg,
+      },
+    });
+  }
+
+  applyPreset(presetId: DispersionMaterialPresetId): void {
+    const preset = DISPERSION_MATERIAL_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    const nextMaterial: DispersionMaterialConfig = {
+      ...this.state.material,
+      ...preset.patch,
+      saf: {
+        ...this.state.material.saf,
+        ...(preset.patch.saf ?? {}),
+      },
+    };
+    const nextRegime =
+      nextMaterial.model === "saf_bilayer" && this.state.uiRegime === "oop_fvmsw"
+        ? "dipolar_de_bv"
+        : this.state.uiRegime;
+    this.commit({
+      ...this.state,
+      uiRegime: nextRegime,
+      showPssw: nextMaterial.model === "saf_bilayer" ? true : this.state.showPssw,
+      f0GHz: null,
+      selectedPoint: null,
+      material: nextMaterial,
+    });
+  }
+
+  setUiRegime(uiRegime: DispersionUiRegime): void {
+    if (this.state.uiRegime === uiRegime) return;
+    const theta =
+      uiRegime === "oop_fvmsw"
+        ? 90
+        : this.state.material.theta_H_deg >= 89.5
+          ? 0
+          : this.state.material.theta_H_deg;
+    this.commit({
+      ...this.state,
+      uiRegime,
+      f0GHz: null,
+      selectedPoint: null,
+      material: { ...this.state.material, theta_H_deg: theta },
+    });
+  }
+
+  patchMaterial(patch: Partial<DispersionMaterialConfig>): void {
+    const nextMaterial: DispersionMaterialConfig = {
+      ...this.state.material,
+      ...patch,
+      saf: {
+        ...this.state.material.saf,
+        ...(patch.saf ?? {}),
+      },
+    };
+    const nextRegime =
+      patch.theta_H_deg != null && patch.theta_H_deg >= 89.5
+        ? "oop_fvmsw"
+        : patch.theta_H_deg != null &&
+            patch.theta_H_deg < 89.5 &&
+            this.state.uiRegime === "oop_fvmsw"
+          ? "dipolar_de_bv"
+          : this.state.uiRegime;
+    this.commit({
+      ...this.state,
+      uiRegime: nextRegime,
+      material: nextMaterial,
+    });
+  }
+
+  patchSaf(patch: Partial<SafBilayerParams>): void {
+    this.commit({
+      ...this.state,
+      f0GHz: null,
+      material: {
+        ...this.state.material,
+        saf: {
+          ...this.state.material.saf,
+          ...patch,
+        },
+      },
+    });
+  }
+
+  patchState(patch: Partial<DispersionModuleState>): void {
+    this.commit({ ...this.state, ...patch });
+  }
+
+  setSelectedPoint(selectedPoint: DispersionSelectedPoint | null): void {
+    this.commit({ ...this.state, selectedPoint });
+  }
+
+  private commit(next: DispersionModuleState): void {
+    this.state = next;
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+}
+
+export function createDispersionModuleStore(
+  initialPatch?: Partial<DispersionModuleState>,
+): DispersionModuleStore {
+  return new DispersionModuleStore(initialPatch);
+}
+
+export const dispersionModuleStore = new DispersionModuleStore();
+
+export function useDispersionSelector<T>(
+  selector: (state: DispersionModuleState) => T,
+  store: DispersionModuleStore = dispersionModuleStore,
+): T {
+  const cachedRef = useRef<{ value: T } | null>(null);
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => store.subscribe(onStoreChange),
+    [store],
+  );
+  const getSnapshot = useCallback(() => {
+    const next = selector(store.get());
+    if (cachedRef.current && Object.is(cachedRef.current.value, next)) {
+      return cachedRef.current.value;
+    }
+    cachedRef.current = { value: next };
+    return next;
+  }, [selector, store]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}

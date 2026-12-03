@@ -43,6 +43,7 @@ export function createPlanarColorizer(
         directionVectors?: Float32Array | Float64Array | null;
         height: number;
         level: number;
+        levels?: readonly number[];
         opacity: number;
         width: number;
       },
@@ -55,7 +56,11 @@ export function createPlanarColorizer(
         : undefined;
       const request: PlanarColorizeRequest = {
         colormap: options.colormap,
-        contours: { enabled: options.contours, level: options.level },
+        contours: {
+          enabled: options.contours,
+          level: options.level,
+          ...(options.levels?.length ? { levels: [...options.levels] } : {}),
+        },
         directionVectors: workerDirection,
         height: options.height,
         id: latestId,

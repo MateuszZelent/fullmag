@@ -70,8 +70,20 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route("/v2/", get(get_v2_index))
         .route("/v2/platform/openapi.json", get(get_openapi_json))
         .route(
+            "/v2/platform/dsl-schema",
+            get(handlers::model::get_dsl_schema),
+        )
+        .route(
             "/v2/platform/capabilities",
             get(handlers::platform::get_capabilities),
+        )
+        .route(
+            "/v2/platform/gpus",
+            get(handlers::platform::gpus::get_platform_gpus),
+        )
+        .route(
+            "/v2/platform/gpus/recommend",
+            post(handlers::platform::gpus::post_recommend_gpu),
         )
         .route(
             "/v2/platform/instances",
@@ -111,6 +123,12 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/current/status",
             get(handlers::sessions::get_status),
+        )
+        .route(
+            "/v2/sessions/current/gpu-reservation",
+            get(handlers::sessions::get_session_gpu_reservation)
+                .put(handlers::sessions::put_session_gpu_reservation)
+                .delete(handlers::sessions::delete_session_gpu_reservation),
         )
         .route(
             "/v2/sessions/current/clients",
@@ -173,6 +191,112 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             get(handlers::analysis::get_postprocessing_definition)
                 .patch(handlers::analysis::patch_postprocessing_definition)
                 .delete(handlers::analysis::delete_postprocessing_definition),
+        )
+        .route(
+            "/v2/sessions/current/analysis/postprocessing/trajectories/list",
+            get(handlers::analysis::list_postprocessing_trajectories),
+        )
+        .route(
+            "/v2/sessions/current/analysis/postprocessing/trajectories/inspect",
+            post(handlers::analysis::inspect_postprocessing_trajectory),
+        )
+        .route(
+            "/v2/sessions/current/analysis/postprocessing/trajectories/run",
+            post(handlers::analysis::run_postprocessing_trajectory),
+        )
+        .route(
+            "/v2/sessions/current/analysis/postprocessing/trajectories/scan-folder",
+            post(handlers::analysis::scan_postprocessing_folder),
+        )
+        .route(
+            "/v2/sessions/current/analysis/postprocessing/trajectories/frame",
+            post(handlers::analysis::get_postprocessing_trajectory_frame),
+        )
+        // Sessionless Analysis Data-Plane routes (Decision 1B)
+        .route(
+            "/v2/analysis/postprocessing/trajectories/list",
+            get(handlers::analysis::list_postprocessing_trajectories),
+        )
+        .route(
+            "/v2/analysis/postprocessing/trajectories/inspect",
+            post(handlers::analysis::inspect_postprocessing_trajectory),
+        )
+        .route(
+            "/v2/analysis/postprocessing/trajectories/run",
+            post(handlers::analysis::run_postprocessing_trajectory),
+        )
+        .route(
+            "/v2/analysis/postprocessing/trajectories/scan-folder",
+            post(handlers::analysis::scan_postprocessing_folder),
+        )
+        .route(
+            "/v2/analysis/postprocessing/trajectories/frame",
+            post(handlers::analysis::get_postprocessing_trajectory_frame),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/tables",
+            get(handlers::analysis::list_sessionless_run_tables),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/tables/:table_id/rows",
+            get(handlers::analysis::get_sessionless_run_table_rows),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/datasets",
+            get(handlers::analysis::get_sessionless_run_datasets),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/datasets/:dataset_id",
+            get(handlers::analysis::get_sessionless_run_dataset_manifest),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/datasets/:dataset_id/axes/:axis_id/values",
+            get(handlers::analysis::get_analysis_result_axis_values),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/datasets/:dataset_id/samples",
+            get(handlers::analysis::get_analysis_result_samples),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/datasets/:dataset_id/items",
+            get(handlers::analysis::get_analysis_result_items),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/datasets/:dataset_id/branches",
+            get(handlers::analysis::get_analysis_result_branches),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/fields/:quantity_id/samples/vector",
+            get(handlers::analysis::get_sessionless_run_field_vector),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/fields/:quantity_id/mesh",
+            get(handlers::analysis::get_sessionless_run_field_mesh),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/hysteresis/:stage_id/points",
+            get(handlers::analysis::get_sessionless_hysteresis_points),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/hysteresis/:stage_id/metrics",
+            get(handlers::analysis::get_sessionless_hysteresis_metrics),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/hysteresis/:stage_id/branches",
+            get(handlers::analysis::get_sessionless_hysteresis_branches),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/hysteresis/:stage_id/minor-loops",
+            get(handlers::analysis::get_sessionless_hysteresis_minor_loops),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/hysteresis/:stage_id/steps/:point_id",
+            get(handlers::analysis::get_sessionless_hysteresis_point_by_id),
+        )
+        .route(
+            "/v2/analysis/persistence/sidecar",
+            get(handlers::analysis::get_analysis_sidecar)
+                .put(handlers::analysis::put_analysis_sidecar),
         )
         .route(
             "/v2/sessions/current/model/frozen-spins",
@@ -342,8 +466,51 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         )
         .route(
             "/v2/sessions/current/model/script",
-            get(handlers::model::get_authoring_script_source)
-                .put(handlers::model::sync_authoring_script),
+            get(handlers::model::get_authoring_script_source),
+        )
+        .route(
+            "/v2/sessions/current/model/script/analyze",
+            post(handlers::model::analyze_authoring_script).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    handlers::model::script_authoring::MAX_SCRIPT_REQUEST_BYTES,
+                ),
+            ),
+        )
+        .route(
+            "/v2/sessions/current/model/script/patch",
+            post(handlers::model::patch_authoring_script).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    handlers::model::script_authoring::MAX_SCRIPT_REQUEST_BYTES,
+                ),
+            ),
+        )
+        .route(
+            "/v2/sessions/current/model/script/apply",
+            post(handlers::model::apply_authoring_script).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    handlers::model::script_authoring::MAX_SCRIPT_REQUEST_BYTES,
+                ),
+            ),
+        )
+        .route(
+            "/v2/sessions/current/model/script/save",
+            post(handlers::model::save_authoring_script).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    handlers::model::script_authoring::MAX_SCRIPT_REQUEST_BYTES,
+                ),
+            ),
+        )
+        .route(
+            "/v2/sessions/current/model/script/restore",
+            post(handlers::model::restore_authoring_script).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    handlers::model::script_authoring::MAX_SCRIPT_RESTORE_REQUEST_BYTES,
+                ),
+            ),
+        )
+        .route(
+            "/v2/sessions/current/model/script/bind",
+            post(handlers::model::bind_authoring_script),
         )
         .route(
             "/v2/sessions/current/model/syncs",
@@ -1034,6 +1201,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route(
             "/v2/workspace/scan",
             post(handlers::workspace_items::post_scan),
+        )
+        .route(
+            "/v2/workspace/browse",
+            get(handlers::workspace_items::browse_directory),
         )
         .route(
             "/v2/sessions/current/analysis/eigenmodes/spectrum",

@@ -16,6 +16,7 @@
 #include "gpu/cuda/integrators/rk/rk_oersted_field.hpp"
 #include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 #include "gpu/cuda/interactions/zeeman/regional_field_kernels.cuh"
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
 
 #include <cuda_runtime.h>
 
@@ -105,7 +106,7 @@ bool gpu_rk_accumulate_effective_field(
     if (!gpu_rk_prepare_oersted_heff_term(ctx, evaluation_time_s, terms, reason)) {
         return false;
     }
-    if (ctx.magnetoelastic.enabled) {
+    if (ctx.magnetoelastic.enabled || gpu_mechanics_is_active(ctx)) {
         terms.h_mel_x = gpu.fields.h_mel.x;
         terms.h_mel_y = gpu.fields.h_mel.y;
         terms.h_mel_z = gpu.fields.h_mel.z;

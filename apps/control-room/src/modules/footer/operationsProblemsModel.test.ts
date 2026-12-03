@@ -8,7 +8,12 @@ import type {
   SimulationPreparationResource,
 } from "@/kernel/api/apiTypes";
 
-import { buildProblemsProjection } from "./operationsProblemsModel";
+import {
+  buildProblemsProjection,
+  filterProblemRows,
+  serializeProblemRow,
+  serializeProblemsReport,
+} from "./operationsProblemsModel";
 
 const commandQueue: CommandQueueStatusResource = {
   accepted_count: 0,
@@ -160,5 +165,63 @@ describe("operationsProblemsModel", () => {
 
     expect(model.rows).toEqual([]);
     expect(model.gaps).toEqual(["Geometry diagnostics: request failed"]);
+  });
+
+  it("attaches jump target metadata, filters by severity/source/query, and serializes reports", () => {
+    const model = buildProblemsProjection({
+      commandQueue,
+      geometryDiagnostics,
+      latestSuccessfulMesh,
+      meshBuild,
+      preparation,
+      resources: [
+        {
+          label: "Commands",
+          status: "stale",
+        },
+      ],
+    });
+
+    const geometryRow = model.rows.find((row) => row.code === "GEOMETRY_SELF_INTERSECTION");
+    expect(geometryRow).toMatchObject({
+      geometryPath: "features/union-1",
+      objectId: "body",
+      targetAction: {
+        kind: "focus-object",
+        label: "Focus object",
+        objectId: "body",
+      },
+    });
+
+    const commandRow = model.rows.find((row) => row.code === "COMMAND_FAILED");
+    expect(commandRow).toMatchObject({
+      commandId: "mesh-13",
+      commandKind: "mesh_build",
+      targetAction: {
+        kind: "open-operations",
+        label: "View in Operations",
+        reason: "mesh-13",
+      },
+    });
+
+    expect(
+      filterProblemRows(model.rows, { query: "", severity: "warning", source: "all" }),
+    ).toHaveLength(1);
+    expect(
+      filterProblemRows(model.rows, { query: "", severity: "all", source: "Mesh" }),
+    ).toHaveLength(1);
+    expect(
+      filterProblemRows(model.rows, { query: "union-1", severity: "error", source: "Geometry" }),
+    ).toHaveLength(1);
+
+    const singleReport = serializeProblemRow(geometryRow!);
+    expect(singleReport).toContain("[ERROR] Geometry · GEOMETRY_SELF_INTERSECTION");
+    expect(singleReport).toContain("Object: body");
+    expect(singleReport).toContain("Geometry path: features/union-1");
+
+    const fullReport = serializeProblemsReport(model.rows, model.gaps);
+    expect(fullReport).toContain("Projection gaps:");
+    expect(fullReport).toContain("Commands: showing stale published data");
+    expect(fullReport).toContain("MESH_BUILD_FAILED");
   });
 });

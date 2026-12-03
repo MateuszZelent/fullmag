@@ -1161,6 +1161,7 @@ fn fem_b1_saf_cpu_vcma_and_fail_closed_gates() {
                 every_seconds: 1.0e-13,
             }],
         },
+        mechanics: None,
     };
     let dir = TempDirGuard::new("b1-cpu-vcma-rk4");
     let res = run_problem(&cpu_rk, 2.0e-12, dir.path()).expect("FEM CPU B1+VCMA RK4 must succeed");
@@ -1302,6 +1303,7 @@ mod cuda_fem_b1_tests {
                     },
                 ],
             },
+            mechanics: None,
         };
 
         // Execute all CPU MFEM/HYPRE solves before any CUDA call flips process-global hypre_memory=device.
@@ -1336,6 +1338,7 @@ mod cuda_fem_b1_tests {
                     every_seconds: 1.0e-12,
                 }],
             },
+            mechanics: None,
         };
         let cpu_rel_dir = TempDirGuard::new("b1-fem-pgbb-cpu");
         let gpu_rel_dir = TempDirGuard::new("b1-fem-pgbb-gpu");

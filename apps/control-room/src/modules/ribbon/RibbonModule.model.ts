@@ -1,4 +1,5 @@
 import { type Selection } from "@/kernel/selection/selectionTypes";
+import { ANALYZE_MODULE_REGISTRY, type AnalyzeModuleId } from "@/kernel/analysis";
 import { ANALYSIS_FEATURE_MANIFESTS } from "@/kernel/analysis-modules/analysisModuleManifests";
 import { analysisModuleIdForNodeKind } from "@/kernel/analysis-modules/analysisSurfaceRouting";
 import type { LiveStatusResource } from "@/kernel/api/apiTypes";
@@ -100,9 +101,19 @@ export function contextualAnalysisModuleIdForSelection(
 ): string | null {
   const ref = selection.ref;
   if (ref?.type === "analysis-pinned-group") {
+    if (ANALYZE_MODULE_REGISTRY.getManifest(ref.moduleId as AnalyzeModuleId)) {
+      return ref.moduleId;
+    }
     return ANALYSIS_FEATURE_MANIFESTS.find((manifest) => manifest.id === ref.moduleId)?.id ?? null;
   }
   return analysisModuleIdForNodeKind(selection.kind ?? "");
+}
+
+export function resolveContextualAnalyzeModuleTitle(moduleId: string | null): string | null {
+  if (!moduleId) return null;
+  const manifest = ANALYZE_MODULE_REGISTRY.getManifest(moduleId as AnalyzeModuleId);
+  if (manifest) return manifest.label;
+  return ANALYSIS_FEATURE_MANIFESTS.find((entry) => entry.id === moduleId)?.title ?? null;
 }
 
 export function contextualTabDismissalForModuleChange(

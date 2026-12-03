@@ -25,6 +25,7 @@
 @import "../src/design/styles/simulation-preparation-log.css" layer(fm-primitives);
 @import "../src/design/styles/dialog-communication-policy.css" layer(fm-primitives);
 @import "../src/design/styles/dialog-notifications.css" layer(fm-primitives);
+@import "../src/design/styles/gpu-selector.css" layer(fm-primitives);
 @import "../src/design/styles/instance-tabs.css" layer(fm-components);
 @import "../src/design/styles/header.css" layer(fm-components);
 @import "../src/design/styles/ribbon.css" layer(fm-components);
@@ -53,12 +54,14 @@
 @import "../src/design/styles/results-dataset-browser.css" layer(fm-modules);
 @import "../src/design/styles/saved-results-playback.css" layer(fm-modules);
 @import "../src/design/styles/live-charts.css" layer(fm-modules);
+@import "../src/design/styles/script-editor.css" layer(fm-modules);
 @import "../src/design/styles/footer.css" layer(fm-modules);
 @import "../src/design/styles/footer-command-audit.css" layer(fm-modules);
 @import "../src/design/styles/footer-transport-log.css" layer(fm-modules);
 @import "../src/design/styles/footer-diagnostics.css" layer(fm-modules);
 @import "../src/design/styles/footer-telemetry.css" layer(fm-modules);
 @import "../src/design/styles/footer-run-progress.css" layer(fm-modules);
+@import "../src/design/styles/footer-problems.css" layer(fm-modules);
 @import "../src/design/styles/footer-recorder.css" layer(fm-modules);
 @import "../src/design/styles/command-palette.css" layer(fm-modules);
 @import "../src/design/styles/registry-inspector.css" layer(fm-modules);

@@ -1,5 +1,10 @@
 import type { SceneObjectPresentationRole } from "@/shared/domain/physics/objectMagneticModel";
 import type { AnalysisModuleId } from "@/kernel/analysis-modules/analysisModuleContract";
+import type {
+  AnalyzeModuleId,
+  AnalyzeSplitMode,
+  AnalyzeViewSurface,
+} from "@/kernel/analysis";
 import type { CommandId } from "@/kernel/commands/commandTypes";
 import type {
   ResourceAvailability,
@@ -30,10 +35,12 @@ export type ExplorerTabId =
   | "model"
   | "resources"
   | "results"
+  | "live-charts"
   | "jobs"
   | "diagnostics"
   | "helper"
-  | "errors";
+  | "errors"
+  | "script-outline";
 
 export type ExplorerNodeKind =
   | "session.root"
@@ -175,6 +182,8 @@ export type ExplorerNodeKind =
   | "study.stage.table_autosave"
   | "study.stage.change_device"
   | "study.stage.save_state"
+  | "model.results.shortcuts"
+  | "model.results.shortcut"
   | "results.root"
   | "results.dynamics.root"
   | "results.resonance.root"
@@ -332,6 +341,18 @@ export type ExplorerIconToken =
   | "triangle"
   | "wave";
 
+export interface StageResultLink {
+  readonly moduleId: AnalyzeModuleId;
+  readonly moduleLabel: string;
+  readonly badgeLabel: string;
+  readonly status: "ready" | "partial" | "analytic";
+  readonly stageId?: string;
+  readonly stageKind?: string;
+  readonly rightToolId?: string;
+  readonly viewSurface?: AnalyzeViewSurface;
+  readonly splitMode?: AnalyzeSplitMode;
+}
+
 export interface ExplorerNode {
   id: string;
   kind: ExplorerNodeKind;
@@ -346,11 +367,15 @@ export interface ExplorerNode {
   normalization?: string;
   observationFrame?: ObservationFrameResource;
   badge?: string;
+  /** Clickable COMSOL-style living link into Mauve Analyze Studio (Hybrid A+B). */
+  stageResultLink?: StageResultLink;
   /** Plain-language reason derived from the owning resource or validator. */
   statusReason?: string;
   children?: ExplorerNode[];
   contextCommands?: CommandId[];
   contextCommandInputs?: Partial<Record<CommandId, unknown>>;
+  /** Optional per-node menu label overrides for generic context commands (e.g. "Open in Analyze → Eigensolve"). */
+  contextCommandLabels?: Partial<Record<CommandId, string>>;
   analysisRunId?: string;
   analysisStageId?: string;
   artifactRevision?: number | string;
@@ -659,6 +684,10 @@ export interface ModelTreeStudyStageSnapshot {
   artifactName?: string | null;
   boundaryCondition?: string | null;
   calculationMode?: string | null;
+  fftAnalysis?: string | null;
+  hasAutosaveTrajectory?: boolean;
+  hasPartialOutputs?: boolean;
+  resultOutputCount?: number | null;
   device?: string | null;
   energyTolerance?: string | number | null;
   index: number;

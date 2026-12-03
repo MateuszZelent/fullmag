@@ -1,24 +1,21 @@
-export { default as ResultsNavigatorModule } from "./ResultsNavigatorModule";
-export { ResultsNavigatorTree } from "./ResultsNavigatorTree";
-export { resultsNavigatorManifest } from "./manifest";
+/**
+ * @deprecated Legacy `results-navigator` browser UI is superseded by
+ * `@/modules/analysis-runs` (`id: "analysis.runs"` in `ANALYZE_MODULE_REGISTRY`).
+ *
+ * This public barrel retains only the minimal backward-compatible helper and
+ * type re-exports still consumed by legacy inspector specs and tests.
+ */
+export const RESULTS_NAVIGATOR_SUPERSEDED_BY = "analysis.runs" as const;
+
 export {
-  RESULTS_NAVIGATOR_TAB_ID,
-  resultsNavigatorIsActiveForTab,
-} from "./activation";
-export {
-  buildFrequencyDomainResultsTree,
-  mapNavigatorArtifactState,
-  mapResourceResultState,
-  paginateNavigatorItems,
-} from "./resultsNavigatorModel";
-export {
+  formatFieldSweepSampleLabel,
   navigatorBranchesFromResource,
   navigatorFieldSweepFromResource,
   navigatorFmrFromResource,
   navigatorResponseFromResource,
   navigatorSpectrumFromResource,
-  formatFieldSweepSampleLabel,
 } from "./resultsNavigatorTypes";
+
 export {
   buildModalNodeId,
   buildResponsePointNodeId,
@@ -30,9 +27,11 @@ export {
   toKernelFrequencyDomainNodeSelectionRef,
   toKernelFrequencyDomainSelectionRef,
 } from "./resultsNavigatorSelection";
+
 export type {
   ModalSelectionRef,
   ResponseSelectionRef,
   ResultsSelectionRef,
 } from "./resultsNavigatorSelection";
+
 export type * from "./resultsNavigatorTypes";

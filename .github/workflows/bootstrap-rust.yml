@@ -57,6 +57,11 @@ jobs:
                   f"FULLMAG_PROJECT_STORAGE_ROOT={layout['storage_root']}\n"
               )
           PY
+      - name: Check native harmonic susceptibility ABI
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fdm-sys --features build-native-cpu --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fem-sys --features build-native --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact
+
       - name: Run RT0 center refusal diagnostic contracts
         run: |
           cargo test --locked -p fullmag-runner --lib antenna_field_solution::closed_loop_identity_v2::affinity_tests
@@ -148,6 +153,17 @@ jobs:
 
       - name: Check FEM demag solver policy resolution
         run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib dispatch::tests::fem_demag_solver_policy_preserves_gpu_fem_bem -- --exact
+
+      - name: Verify Gamma FFT sampling during adaptive FEM runs
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::gamma_table_clock_selects_observed_adaptive_fem_states_in_half_open_run -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::gamma_table_clock_follows_native_fem_steps_at_distinct_nearby_events -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::gamma_table_clock_rejects_missing_observation_between_adaptive_steps -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::gamma_table_clock_preserves_unfinished_run_status_and_observations -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib tests::gamma_table_clock_preserves_solver_trace_when_no_table_is_requested -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib time_events::tests::native_fem_events_use_run_start_for_outputs_and_waveform_origin_for_drives -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib spin_wave_response::tests::p1_lumped_volume_excludes_air_elements -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib spin_wave_response::tests::gamma_table_clock_coalesces_two_native_cadences_and_preserves_run_end -- --exact
 
       - name: Check FEM CPU runner contracts
         # Type-check the CPU native lane independently of fem-gpu, including
@@ -358,6 +374,9 @@ jobs:
       - name: Run CPU periodic Newell kernel cache regressions
         run: cargo test -p fullmag-engine periodic_newell_kernel_cache_tests --lib
 
+      - name: Run the Gruszecki Figure 2a CPU dispersion regression
+        run: cargo test --locked -p fullmag-engine --test gruszecki_periodic_dispersion -- --nocapture
+
       - name: Run field_expr.v1 mask function and time bytecode contracts
         run: cargo test --locked -p fullmag-expr
 
@@ -422,6 +441,24 @@ jobs:
           cargo test --locked -p fullmag-runner --lib scalar_metrics::tests::fdm_average_m_
           cargo test --locked -p fullmag-engine --lib fem::tests::periodic_dmi_class_field_divides_class_residual_by_class_mass
           cargo test --locked -p fullmag-engine --lib fem::tests::observe_evaluates_time_dependent_external_field_at_state_time
+
+      - name: Check magnetoelastic equilibrium handoff and plane stress
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib multilayer_mtj::tests::mtj_multilayer_energy_gradient -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib multilayer_mtj::tests::mtj_multilayer_vcma_energy_gradient_and_zero_ks_modulation -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib fdm::cpu::elastodynamics::probes::rigid_curvature_tests::weak_physical_rotation_and_true_nullspace_are_distinct -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib fdm::cpu::elastodynamics::probes::plane_stress_relaxation_tests::exact_dynamic_schur_detects_a_missing_plane_stress_state -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib fdm::cpu::elastodynamics::probes::plane_stress_relaxation_tests::memoryless_sources_are_tested_on_their_traction_directions -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::explicit_stage_mechanics_none_disables_v1_and_v2_then_the_next_stage_can_couple -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib schedules::tests::dmi_energy_and_rotated_component_can_be_scheduled_together -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib fdm::cpu::reference::tests::mixed_prescribed_energy_fields_keep_each_initial_scheduled_and_terminal_state -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib fdm::cpu::reference::tests::coupled_total_density_counts_each_dmi_face_and_mapped_mel_once -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib fdm::cpu::reference::tests::default_final_scalar_trace_uses_last_step_report_without_reobserving_state -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-native --lib fem::relax::finalize::tests::terminal_fields_follow_the_accepted_state_when_physical_time_does_not_advance -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-native --lib artifact_pipeline::tests::fem_llg_regular_and_accepted_step_displacements_have_independent_samples -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-native --lib artifact_pipeline::tests::compact_fem_scalar_and_tensor_autosave_preserve_the_native_layout -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-cli --bin fullmag orchestrator::tests::previous_mechanical_relax_preserves_the_requested_pin -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-cli --bin fullmag orchestrator::tests::adaptive_quasistatic_handoff_uses_last_pass_directory_step_and_completion -- --exact
 
       - name: Run canonical FEM marker and artifact contracts
         run: |
@@ -672,6 +709,9 @@ jobs:
           cargo test -p fullmag-runtime-control --lib worker_inbox::tests
           cargo test -p fullmag-api --bin fullmag-runtime-service orphan_teardown_
           python3 -B scripts/ci/run_exact_cargo_test.py -p fullmag-runtime-control --lib claim::host_binding_tests::fresh_v2_host_claim_receives_the_canonical_runtime_generation_binding -- --exact
+          python3 -B scripts/test_cuda_wait_mode_provenance_source.py
+          cargo test --locked -p fullmag-runner --lib cuda_wait_mode_provenance_tests -- --nocapture
+          cargo test --locked -p fullmag-runner --lib fdm_gpu_execution_receipt_contract_tests -- --nocapture
           cargo test -p fullmag-runner --lib fem_gpu_execution_receipt_contract_tests
           cargo test -p fullmag-session --lib host_resource_ledger
           cargo test -p fullmag-runtime-control --lib compute_node_probe

@@ -38,13 +38,15 @@ import asyncio
 import math
 import threading
 import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from contextvars import ContextVar, Token
 from pathlib import Path
-from typing import Any, Callable, Generic, Literal, Mapping, Sequence, TypeVar, cast
+from typing import Annotated, Any, Callable, Generic, Iterator, Literal, Mapping, Sequence, TypeVar, cast
 
 from fullmag._material_versions import PublishedMaterialVersion
 from fullmag._progress import emit_progress
+from fullmag._schema_meta import ParamMeta, inherit_doc
 from fullmag._validation import (
     SamplingPeriod,
     as_vector3,
@@ -134,6 +136,26 @@ from fullmag.model.dynamics import (
     FieldRefreshPolicy,
     LLG,
 )
+from fullmag.model.mechanics import (
+    AcousticDrive,
+    CrystalOrientation,
+    ElasticMaterial,
+    Elasticity,
+    EquilibriumMechanicalState,
+    HarmonicSurfaceTraction,
+    IdtSurfaceTraction,
+    KelvinVoigtDamping,
+    MagnetoelasticCoupling,
+    MagnetoelasticMaterial,
+    MassProportionalDamping,
+    MechanicalBoundaryCondition,
+    ObjectElasticityModule,
+    ObjectMagnetoelasticModule,
+    PicosecondLaserStrain,
+    RayleighDamping,
+    coupling_to_catalog_properties,
+    elasticity_to_catalog_properties,
+)
 from fullmag.model.outputs import SaveEigenDiagnostics, SaveField, SaveScalar, SaveSpectrum, SaveMode, SaveDispersion, SaveResponse, Snapshot, parse_snapshot_quantity
 from fullmag.model.planar_monitor import (
     PlanarMonitor,
@@ -209,6 +231,43 @@ from fullmag.model.discretization import (
 )
 from fullmag.model.geometry import Box, Translate
 from fullmag.model.eigen import BiasFieldSweep, serialize_dispersion_validation, serialize_k0_kittel_validation
+
+VISUALIZATION_MODE = ("surface", "vectors", "wireframe", "surface+edges", "points")
+SURFACE_COLOR_SOURCE = (
+    "solid",
+    "orientation",
+    "component_x",
+    "component_y",
+    "component_z",
+    "magnitude",
+    "colormap",
+)
+GEOMETRY_SCOPE = ("surface", "full")
+VECTOR_DOMAIN = ("auto", "magnetic_only", "full_domain", "airbox_only")
+VECTOR_COLOR_MODE = ("orientation", "x", "y", "z", "magnitude", "monochrome")
+FIELD_COMPONENT = ("x", "y", "z", "magnitude")
+
+VisualizationModeLiteral = Literal["surface", "vectors", "wireframe", "surface+edges", "points"]
+SurfaceColorSourceLiteral = Literal[
+    "solid",
+    "orientation",
+    "component_x",
+    "component_y",
+    "component_z",
+    "magnitude",
+    "colormap",
+]
+GeometryScopeLiteral = Literal["surface", "full"]
+VectorDomainLiteral = Literal["auto", "magnetic_only", "full_domain", "airbox_only"]
+VectorColorModeLiteral = Literal["orientation", "x", "y", "z", "magnitude", "monochrome"]
+FieldComponentLiteral = Literal["x", "y", "z", "magnitude"]
+IntegratorLiteral = Literal["heun", "rk4", "rk23", "rk45", "abm3", "coupled_imex_ark2", "auto"]
+RelaxationAlgorithmLiteral = Literal[
+    "llg_overdamped",
+    "projected_gradient_bb",
+    "nonlinear_cg",
+    "tangent_plane_implicit",
+]
 
 _MESH_SIZE_CALIBRATIONS = (
     "general_physics",
@@ -579,6 +638,408 @@ class AlphaControl:
         return format(self.value, spec)
 
 
+class MechanicalBoundaryHandle:
+    """Object-scoped mechanical boundary condition authoring facade."""
+
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner: "MagnetHandle | SolidHandle") -> None:
+        self._owner = owner
+
+    def _owner_object_id(self) -> str:
+        oid = getattr(self._owner, "_object_id", None)
+        return oid if oid is not None else self._owner._name
+
+    def _qualify_surface(self, face: str) -> str:
+        cleaned = require_non_empty(str(face), "face").strip()
+        if ":" in cleaned:
+            return cleaned
+        return f"{self._owner_object_id()}:{cleaned}"
+
+    def _normalize_faces(self, faces: Sequence[str] | str) -> tuple[str, ...]:
+        if isinstance(faces, str):
+            raw = (faces,)
+        else:
+            raw = tuple(faces)
+        if not raw:
+            raise ValueError("faces must contain at least one boundary surface name")
+        return tuple(self._qualify_surface(face) for face in raw)
+
+    def _append(self, bcs: Sequence[MechanicalBoundaryCondition]) -> list[MechanicalBoundaryCondition]:
+        self._owner._assert_active_context()
+        result = list(bcs)
+        _state._mechanical_bcs.extend(result)
+        return result
+
+    def clamped(self, faces: Sequence[str] | str) -> list[MechanicalBoundaryCondition]:
+        return self._append(
+            [MechanicalBoundaryCondition("clamped", surface) for surface in self._normalize_faces(faces)]
+        )
+
+    def traction_free(self, faces: Sequence[str] | str) -> list[MechanicalBoundaryCondition]:
+        return self._append(
+            [
+                MechanicalBoundaryCondition("traction_free", surface)
+                for surface in self._normalize_faces(faces)
+            ]
+        )
+
+    def prescribed_displacement(
+        self,
+        faces: Sequence[str] | str,
+        *,
+        u: Sequence[float],
+    ) -> list[MechanicalBoundaryCondition]:
+        return self._append(
+            [
+                MechanicalBoundaryCondition("prescribed_displacement", surface, u=u)
+                for surface in self._normalize_faces(faces)
+            ]
+        )
+
+    def prescribed_traction(
+        self,
+        faces: Sequence[str] | str,
+        *,
+        t: Sequence[float],
+    ) -> list[MechanicalBoundaryCondition]:
+        return self._append(
+            [
+                MechanicalBoundaryCondition("prescribed_traction", surface, t=t)
+                for surface in self._normalize_faces(faces)
+            ]
+        )
+
+    def roller_symmetry(self, faces: Sequence[str] | str) -> list[MechanicalBoundaryCondition]:
+        return self._append(
+            [
+                MechanicalBoundaryCondition("roller_symmetry", surface)
+                for surface in self._normalize_faces(faces)
+            ]
+        )
+
+    def lysmer_kuhlemeyer(self, faces: Sequence[str] | str) -> list[MechanicalBoundaryCondition]:
+        return self._append(
+            [
+                MechanicalBoundaryCondition("lysmer_kuhlemeyer", surface)
+                for surface in self._normalize_faces(faces)
+            ]
+        )
+
+    def periodic(self, *, pair_id: str) -> MechanicalBoundaryCondition:
+        bc = MechanicalBoundaryCondition("periodic", pair_id=pair_id)
+        self._append([bc])
+        return bc
+
+    def ade_cfs_pml(
+        self,
+        *,
+        faces: Sequence[str],
+        width_m: float,
+        target_reflection: float,
+        f0_hz: float,
+    ) -> MechanicalBoundaryCondition:
+        bc = MechanicalBoundaryCondition(
+            "ade_cfs_pml",
+            faces=self._normalize_faces(faces),
+            width_m=width_m,
+            target_reflection=target_reflection,
+            f0_hz=f0_hz,
+        )
+        self._append([bc])
+        return bc
+
+
+class SolidHandle:
+    """Handle for a non-magnetic elastic solid domain (``Omega_NM``).
+
+    Returned by ``study.solid(...)``. Supports ``.elasticity``, ``.mechanical_bc``,
+    and ``.mesh``, and strictly rejects magnetic and magnetoelastic assignments.
+    """
+
+    _PUBLIC_ATTRIBUTES = frozenset({"mesh", "mechanical_bc"})
+    _FORBIDDEN_MAGNETIC_ATTRIBUTES = frozenset({
+        "magnetoelastic",
+        "Ms",
+        "Aex",
+        "alpha",
+        "m",
+        "Ku1",
+        "Ku2",
+        "anisU",
+        "Kc1",
+        "Kc2",
+        "Kc3",
+        "anisC1",
+        "anisC2",
+        "Dind",
+        "Dbulk",
+        "dmi_interface_normal",
+    })
+
+    def __init__(
+        self,
+        *,
+        shape: object,
+        name: str,
+        object_id: str,
+        geometry_name: str,
+        mesh_owner: "_AuxiliaryMeshOwner",
+    ) -> None:
+        object.__setattr__(self, "_owner_state", _state.current())
+        object.__setattr__(self, "_shape", shape)
+        object.__setattr__(self, "_name", name)
+        object.__setattr__(self, "_object_id", object_id)
+        object.__setattr__(self, "_geometry_name", geometry_name)
+        object.__setattr__(self, "_mesh_owner", mesh_owner)
+        object.__setattr__(self, "_elasticity", None)
+        object.__setattr__(self, "_material", None)
+        object.__setattr__(self, "_material_version", None)
+        object.__setattr__(self, "mesh", mesh_owner.mesh)
+        object.__setattr__(self, "mechanical_bc", MechanicalBoundaryHandle(self))
+
+    def _assert_active_context(self) -> None:
+        if _state.current() is not self._owner_state:
+            raise RuntimeError(
+                f"solid handle '{self._name}' belongs to a different authoring context"
+            )
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if not name.startswith("_"):
+            owner_state = self.__dict__.get("_owner_state")
+            if owner_state is not None:
+                self._assert_active_context()
+            if name in self._FORBIDDEN_MAGNETIC_ATTRIBUTES:
+                raise TypeError(
+                    f"SolidHandle '{self._name}' represents a non-magnetic solid domain (Omega_NM) "
+                    f"and cannot accept {name!r}; attach magnetic/magnetoelastic properties only to a MagnetHandle"
+                )
+            if name not in self._PUBLIC_ATTRIBUTES and not isinstance(
+                getattr(type(self), name, None), property
+            ):
+                raise AttributeError(
+                    f"SolidHandle does not support attribute {name!r}"
+                )
+        object.__setattr__(self, name, value)
+
+    @property
+    def name(self) -> str:
+        self._assert_active_context()
+        return self._name
+
+    @property
+    def object_id(self) -> str:
+        self._assert_active_context()
+        return self._object_id
+
+    @property
+    def geometry_name(self) -> str:
+        self._assert_active_context()
+        return self._geometry_name
+
+    @property
+    def elasticity(self) -> Elasticity | None:
+        self._assert_active_context()
+        return self._elasticity
+
+    @elasticity.setter
+    def elasticity(self, value: Elasticity | None) -> None:
+        self._assert_active_context()
+        if value is not None and not isinstance(value, Elasticity):
+            raise TypeError("solid.elasticity must be an Elasticity instance or None")
+        object.__setattr__(self, "_elasticity", value)
+
+    @property
+    def material(self) -> ElasticMaterial | PublishedMaterialVersion | None:
+        """Return the elastic material or published elastic_solid version assigned to this solid."""
+        self._assert_active_context()
+        if self._material_version is not None:
+            return self._material_version
+        return self._material
+
+    @material.setter
+    def material(self, value: ElasticMaterial | PublishedMaterialVersion | None) -> None:
+        self._assert_active_context()
+        if value is None:
+            object.__setattr__(self, "_material", None)
+            object.__setattr__(self, "_material_version", None)
+            return
+        if isinstance(value, ElasticMaterial):
+            object.__setattr__(self, "_material", value)
+            object.__setattr__(self, "_material_version", None)
+            object.__setattr__(self, "_elasticity", value.to_elasticity())
+            return
+        if isinstance(value, PublishedMaterialVersion):
+            if value.material_class != "elastic_solid":
+                raise ValueError(
+                    f"Cannot assign {value.material_class!r} material {value.display_name!r} to "
+                    f"SolidHandle '{self._name}'; only elastic_solid materials are allowed on NonMagneticSolid"
+                )
+            object.__setattr__(self, "_material", value.to_material())
+            object.__setattr__(self, "_material_version", value)
+            object.__setattr__(self, "_elasticity", value.to_elasticity())
+            return
+        if isinstance(value, (Material, MagnetoelasticMaterial)):
+            raise TypeError(
+                f"Cannot assign {type(value).__name__} to SolidHandle '{self._name}'; "
+                "only ElasticMaterial or an elastic_solid PublishedMaterialVersion is allowed on a solid"
+            )
+        raise TypeError(
+            "solid.material must be an ElasticMaterial, an elastic_solid PublishedMaterialVersion, or None"
+        )
+
+    def __repr__(self) -> str:
+        return f"SolidHandle({self._name!r}, object_id={self._object_id!r})"
+
+
+class StudyAcousticDriveRegistry:
+    """Study-scoped registry for IDT, picosecond laser, and harmonic acoustic drives."""
+
+    def _resolve_target_object_id(
+        self,
+        *,
+        target: "MagnetHandle | SolidHandle | str | None",
+        object_id: str | None,
+        method: str,
+    ) -> str:
+        if target is not None and object_id is not None:
+            raise TypeError(f"{method}() accepts either target or object_id, not both")
+        if target is None and object_id is None:
+            raise TypeError(f"{method}() requires target")
+        if target is not None:
+            if isinstance(target, MagnetHandle):
+                target._assert_active_context()
+                return target._object_id if target._object_id is not None else target._name
+            if isinstance(target, SolidHandle):
+                target._assert_active_context()
+                return target._object_id
+            if isinstance(target, str):
+                resolved = require_non_empty(target, "target")
+            else:
+                raise TypeError(f"{method}(target=...) expects MagnetHandle or SolidHandle")
+        else:
+            resolved = require_non_empty(object_id, "object_id")
+        known_ids = {
+            *(m._object_id if m._object_id is not None else m._name for m in _state._magnets),
+            *_state._auxiliary_geometry_object_ids.values(),
+        }
+        if resolved not in known_ids:
+            raise ValueError(f"{method}() references unknown object_id {resolved!r}")
+        return resolved
+
+    def _register(self, drive: AcousticDrive) -> AcousticDrive:
+        if any(existing.drive_id == drive.drive_id for existing in _state._acoustic_drives):
+            raise ValueError(f"duplicate acoustic drive id {drive.drive_id!r}")
+        _state._acoustic_drives.append(drive)
+        return drive
+
+    def add_idt(
+        self,
+        *,
+        drive_id: str,
+        target: "MagnetHandle | SolidHandle | str | None" = None,
+        object_id: str | None = None,
+        surface: str,
+        center_m: Sequence[float] | None = None,
+        center: Sequence[float] | None = None,
+        direction: Sequence[float],
+        pitch_m: float,
+        finger_pairs: int,
+        metallization_ratio: float = 0.5,
+        aperture_m: float,
+        traction_amplitude_pa: Sequence[float],
+        frequency_hz: float,
+        phase_rad: float = 0.0,
+        envelope: TimeEnvelope | Mapping[str, object] | None = None,
+    ) -> IdtSurfaceTraction:
+        resolved_oid = self._resolve_target_object_id(
+            target=target, object_id=object_id, method="add_idt"
+        )
+        if center_m is not None and center is not None:
+            raise TypeError("add_idt() accepts either center_m or center, not both")
+        resolved_center = center_m if center_m is not None else center
+        if resolved_center is None:
+            raise TypeError("add_idt() requires center_m")
+        drive = IdtSurfaceTraction(
+            drive_id=drive_id,
+            object_id=resolved_oid,
+            surface=surface,
+            center_m=resolved_center,
+            direction=direction,
+            pitch_m=pitch_m,
+            finger_pairs=finger_pairs,
+            metallization_ratio=metallization_ratio,
+            aperture_m=aperture_m,
+            traction_amplitude_pa=traction_amplitude_pa,
+            frequency_hz=frequency_hz,
+            phase_rad=phase_rad,
+            envelope=envelope,
+        )
+        self._register(drive)
+        return drive
+
+    def add_picosecond_strain(
+        self,
+        *,
+        drive_id: str,
+        target: "MagnetHandle | SolidHandle | str | None" = None,
+        object_id: str | None = None,
+        surface: str,
+        sigma_peak_pa: float,
+        absorption_depth_m: float,
+        spot_radius_m: float | None = None,
+        t0_s: float,
+        tau_rise_s: float,
+        tau_cool_s: float,
+    ) -> PicosecondLaserStrain:
+        resolved_oid = self._resolve_target_object_id(
+            target=target, object_id=object_id, method="add_picosecond_strain"
+        )
+        drive = PicosecondLaserStrain(
+            drive_id=drive_id,
+            object_id=resolved_oid,
+            surface=surface,
+            sigma_peak_pa=sigma_peak_pa,
+            absorption_depth_m=absorption_depth_m,
+            spot_radius_m=spot_radius_m,
+            t0_s=t0_s,
+            tau_rise_s=tau_rise_s,
+            tau_cool_s=tau_cool_s,
+        )
+        self._register(drive)
+        return drive
+
+    def add_harmonic_traction(
+        self,
+        *,
+        drive_id: str,
+        target: "MagnetHandle | SolidHandle | str | None" = None,
+        object_id: str | None = None,
+        surface: str,
+        traction_phasor_pa: Sequence[Sequence[float]],
+    ) -> HarmonicSurfaceTraction:
+        resolved_oid = self._resolve_target_object_id(
+            target=target, object_id=object_id, method="add_harmonic_traction"
+        )
+        drive = HarmonicSurfaceTraction(
+            drive_id=drive_id,
+            object_id=resolved_oid,
+            surface=surface,
+            traction_phasor_pa=traction_phasor_pa,
+        )
+        self._register(drive)
+        return drive
+
+    def __len__(self) -> int:
+        return len(_state._acoustic_drives)
+
+    def __iter__(self):
+        return iter(_state._acoustic_drives)
+
+    def __getitem__(self, index: int) -> AcousticDrive:
+        return _state._acoustic_drives[index]
+
+
 class MagnetHandle:
     """Per-magnet configuration handle.
 
@@ -597,7 +1058,7 @@ class MagnetHandle:
         "region_name", "Ms", "Aex", "Ku1", "Ku2", "anisU",
         "Kc1", "Kc2", "Kc3", "anisC1", "anisC2",
         "dmi_interface_normal",
-        "mesh", "regions",
+        "mesh", "regions", "mechanical_bc",
     })
 
     def __init__(
@@ -622,6 +1083,8 @@ class MagnetHandle:
         self._alpha_control = AlphaControl(self)
         self._absorbing_boundary: AbsorbingBoundaryLayer | AbsorbingBoundaryLayers | None = None
         self._material_version: PublishedMaterialVersion | None = None
+        self._material_object: Material | MagnetoelasticMaterial | None = None
+        self._material_class: str = "ferromagnet"
         self._dind_value: float | None = None
         self._dbulk_value: float | None = None
         self._active_material_dmi: set[str] = set()
@@ -647,6 +1110,9 @@ class MagnetHandle:
         self._next_region_id_index = 1
         self._material_parameter_assignments: list[MaterialParameterAssignment] = []
         self.regions = RegionRegistry(self)
+        self._elasticity: Elasticity | None = None
+        self._magnetoelastic: MagnetoelasticCoupling | None = None
+        self.mechanical_bc = MechanicalBoundaryHandle(self)
 
     def __setattr__(self, name: str, value: object) -> None:
         """Fence public mutations to the context that created this handle."""
@@ -676,6 +1142,32 @@ class MagnetHandle:
     def object_id(self) -> str | None:
         self._assert_active_context()
         return self._object_id
+
+    @property
+    def elasticity(self) -> Elasticity | None:
+        self._assert_active_context()
+        return self._elasticity
+
+    @elasticity.setter
+    def elasticity(self, value: Elasticity | None) -> None:
+        self._assert_active_context()
+        if value is not None and not isinstance(value, Elasticity):
+            raise TypeError("magnet.elasticity must be an Elasticity instance or None")
+        self._elasticity = value
+
+    @property
+    def magnetoelastic(self) -> MagnetoelasticCoupling | None:
+        self._assert_active_context()
+        return self._magnetoelastic
+
+    @magnetoelastic.setter
+    def magnetoelastic(self, value: MagnetoelasticCoupling | None) -> None:
+        self._assert_active_context()
+        if value is not None and not isinstance(value, MagnetoelasticCoupling):
+            raise TypeError(
+                "magnet.magnetoelastic must be a MagnetoelasticCoupling instance or None"
+            )
+        self._magnetoelastic = value
 
     @property
     def add_simpleantenna(self) -> "ScopedSimpleAntennaFactory":
@@ -725,24 +1217,88 @@ class MagnetHandle:
         self._alpha_value = numeric
 
     @property
-    def material(self) -> PublishedMaterialVersion | None:
-        """Return the published version last copied to this magnet, if any."""
+    def material(self) -> PublishedMaterialVersion | Material | MagnetoelasticMaterial | None:
+        """Return the published version or Material/MagnetoelasticMaterial last assigned to this magnet."""
         self._assert_active_context()
-        return self._material_version
+        if self._material_version is not None:
+            return self._material_version
+        return self._material_object
 
     @material.setter
-    def material(self, value: PublishedMaterialVersion) -> None:
+    def material(self, value: Material | MagnetoelasticMaterial | PublishedMaterialVersion) -> None:
         self._assert_active_context()
-        if not isinstance(value, PublishedMaterialVersion):
-            raise TypeError("material must be a published version selected through fm.materials")
-        properties = value._source["properties"]
-        self.Ms = properties["Ms"]
-        self.Aex = properties["Aex"]
-        self.alpha = properties["alpha"]
-        # Copy DMI coefficients without changing the explicitly authored activation.
-        self._dind_value = properties["Dind"]
-        self._dbulk_value = properties["Dbulk"]
-        self._material_version = value
+        if isinstance(value, ElasticMaterial):
+            raise TypeError(
+                "Cannot assign an elastic_solid material to a magnetic body; "
+                "use a NonMagneticSolid / study.solid()."
+            )
+        if isinstance(value, PublishedMaterialVersion):
+            if value.material_class == "elastic_solid":
+                raise ValueError(
+                    "Cannot assign an elastic_solid material to a magnetic body; "
+                    "use a NonMagneticSolid / study.solid()."
+                )
+            properties = value._source["properties"]
+            self.Ms = properties["Ms"]
+            self.Aex = properties["Aex"]
+            self.alpha = properties["alpha"]
+            # Copy DMI coefficients without changing the explicitly authored activation.
+            self._dind_value = properties.get("Dind")
+            self._dbulk_value = properties.get("Dbulk")
+            self._material_version = value
+            self._material_object = None
+            self._material_class = value.material_class
+            if value.material_class == "magnetoelastic":
+                self._elasticity = value.to_elasticity()
+                self._magnetoelastic = value.to_coupling()
+            return
+        if isinstance(value, MagnetoelasticMaterial):
+            mag = value.to_magnetic_material()
+            self.Ms = mag.Ms
+            self.Aex = mag.A
+            self.alpha = mag.alpha
+            self.Ku1 = mag.Ku1
+            self.Ku2 = mag.Ku2
+            self.anisU = mag.anisU
+            self.Kc1 = mag.Kc1
+            self.Kc2 = mag.Kc2
+            self.Kc3 = mag.Kc3
+            self.anisC1 = mag.anisC1
+            self.anisC2 = mag.anisC2
+            if mag.Dind is not None:
+                self.Dind = mag.Dind
+            if mag.Dbulk is not None:
+                self.Dbulk = mag.Dbulk
+            self._elasticity = value.to_elasticity()
+            self._magnetoelastic = value.to_coupling()
+            self._material_version = None
+            self._material_object = value
+            self._material_class = "magnetoelastic"
+            return
+        if isinstance(value, Material):
+            self.Ms = value.Ms
+            self.Aex = value.A
+            self.alpha = value.alpha
+            self.Ku1 = value.Ku1
+            self.Ku2 = value.Ku2
+            self.anisU = value.anisU
+            self.Kc1 = value.Kc1
+            self.Kc2 = value.Kc2
+            self.Kc3 = value.Kc3
+            self.anisC1 = value.anisC1
+            self.anisC2 = value.anisC2
+            if value.Dind is not None:
+                self.Dind = value.Dind
+            if value.Dbulk is not None:
+                self.Dbulk = value.Dbulk
+            self._material_version = None
+            self._material_object = value
+            self._material_class = "ferromagnet"
+            return
+        raise TypeError(
+            "material must be a Material, MagnetoelasticMaterial, or PublishedMaterialVersion "
+            "selected through fm.materials"
+        )
 
     @property
     def Dind(self) -> float | None:
@@ -1010,21 +1566,48 @@ class MagnetHandle:
         self,
         *,
         show: bool = True,
-        mode: str | None = None,
+        mode: Annotated[
+            VisualizationModeLiteral | str | None,
+            ParamMeta(choices_ref="VISUALIZATION_MODE"),
+        ] = None,
         active_quantity_id: str | None = None,
         wireframe: bool | None = None,
         bounds: bool | None = None,
         points: bool | None = None,
-        opacity: float | None = None,
-        surface_color_source: str | None = None,
-        geometry_scope: str | None = None,
-        vector_density: int | None = None,
-        vector_domain: str | None = None,
+        opacity: Annotated[
+            float | None,
+            ParamMeta(unit="%", min=0.0, max=100.0, control="slider"),
+        ] = None,
+        surface_color_source: Annotated[
+            SurfaceColorSourceLiteral | None,
+            ParamMeta(choices_ref="SURFACE_COLOR_SOURCE"),
+        ] = None,
+        geometry_scope: Annotated[
+            GeometryScopeLiteral | None,
+            ParamMeta(choices_ref="GEOMETRY_SCOPE"),
+        ] = None,
+        vector_density: Annotated[
+            int | None,
+            ParamMeta(min=1.0, control="integer"),
+        ] = None,
+        vector_domain: Annotated[
+            VectorDomainLiteral | None,
+            ParamMeta(choices_ref="VECTOR_DOMAIN"),
+        ] = None,
         vector_length_scale: float | None = None,
         vector_thickness: float | None = None,
-        vector_alpha: float | None = None,
-        vector_color_mode: str | None = None,
-        field_component: str | None = None,
+        vector_alpha: Annotated[
+            float | None,
+            ParamMeta(min=0.0, max=1.0, control="slider"),
+        ] = None,
+        vector_color_mode: Annotated[
+            VectorColorModeLiteral | None,
+            ParamMeta(choices_ref="VECTOR_COLOR_MODE"),
+        ] = None,
+        field_component: Annotated[
+            FieldComponentLiteral | None,
+            ParamMeta(choices_ref="FIELD_COMPONENT"),
+        ] = None,
     ) -> "MagnetHandle":
         """Declare an initial viewport display hint for this geometry.
 
@@ -1068,14 +1651,11 @@ class MagnetHandle:
             Field component to display: ``"x"``, ``"y"``, ``"z"``, ``"magnitude"``.
         """
         self._assert_active_context()
-        _VALID_SURFACE_COLOR_SOURCE = {
-            "solid", "orientation", "component_x", "component_y",
-            "component_z", "magnitude", "colormap",
-        }
-        _VALID_GEOMETRY_SCOPE = {"surface", "full"}
-        _VALID_VECTOR_DOMAIN = {"auto", "magnetic_only", "full_domain", "airbox_only"}
-        _VALID_VECTOR_COLOR_MODE = {"orientation", "x", "y", "z", "magnitude", "monochrome"}
-        _VALID_FIELD_COMPONENT = {"x", "y", "z", "magnitude"}
+        _VALID_SURFACE_COLOR_SOURCE = SURFACE_COLOR_SOURCE
+        _VALID_GEOMETRY_SCOPE = GEOMETRY_SCOPE
+        _VALID_VECTOR_DOMAIN = VECTOR_DOMAIN
+        _VALID_VECTOR_COLOR_MODE = VECTOR_COLOR_MODE
+        _VALID_FIELD_COMPONENT = FIELD_COMPONENT
 
         hint: dict[str, object] = {"show": bool(show)}
         if mode is not None:
@@ -1823,12 +2403,12 @@ class GeometryMeshHandle:
     def configure(
         self,
         *,
-        cell_size: Sequence[float] | None = None,
-        hmax: float | str | None = None,
-        hmin: float | None = None,
-        maximum_element_size: float | str | None = None,
-        minimum_element_size: float | None = None,
-        order: int | None = None,
+        cell_size: Annotated[Sequence[float] | None, ParamMeta(unit="m", min=0.0, exclusive_min=True)] = None,
+        hmax: Annotated[float | str | None, ParamMeta(unit="m", min=0.0, exclusive_min=True, alias_of="maximum_element_size", group="hmax_alias")] = None,
+        hmin: Annotated[float | None, ParamMeta(unit="m", min=0.0, exclusive_min=True, alias_of="minimum_element_size", group="hmin_alias")] = None,
+        maximum_element_size: Annotated[float | str | None, ParamMeta(unit="m", min=0.0, exclusive_min=True, group="hmax_alias")] = None,
+        minimum_element_size: Annotated[float | None, ParamMeta(unit="m", min=0.0, exclusive_min=True, group="hmin_alias")] = None,
+        order: Annotated[int | None, ParamMeta(unit="1", min=1.0, control="integer")] = None,
         source: str | None = None,
         calibrate_for: str | None = None,
         size_preset: str | None = None,
@@ -1837,11 +2417,11 @@ class GeometryMeshHandle:
         optimize: str | None = None,
         optimize_iterations: int | None = None,
         smoothing_steps: int | None = None,
-        size_factor: float | None = None,
+        size_factor: Annotated[float | None, ParamMeta(unit="1", min=0.0, exclusive_min=True)] = None,
         size_from_curvature: int | None = None,
-        curvature_factor: float | None = None,
-        growth_rate: float | None = None,
-        maximum_element_growth_rate: float | None = None,
+        curvature_factor: Annotated[float | None, ParamMeta(unit="1", min=0.0, exclusive_min=True)] = None,
+        growth_rate: Annotated[float | None, ParamMeta(unit="1", min=1.0, alias_of="maximum_element_growth_rate", group="growth_rate_alias")] = None,
+        maximum_element_growth_rate: Annotated[float | None, ParamMeta(unit="1", min=1.0, group="growth_rate_alias")] = None,
         narrow_regions: int | None = None,
         narrow_region_resolution: float | None = None,
         interface_maximum_element_size: float | None = None,
@@ -2736,11 +3316,14 @@ class _WorldState:
 
     # Magnets (ordered)
     _magnets: list[MagnetHandle] = field(default_factory=list)
+    _solids: list[SolidHandle] = field(default_factory=list)
     _auxiliary_geometries: list[object] = field(default_factory=list)
     _auxiliary_mesh_owners: dict[str, _AuxiliaryMeshOwner] = field(default_factory=dict)
     _auxiliary_geometry_roles: dict[str, str] = field(default_factory=dict)
     _auxiliary_geometry_names: dict[str, str] = field(default_factory=dict)
     _auxiliary_geometry_object_ids: dict[str, str] = field(default_factory=dict)
+    _acoustic_drives: list[AcousticDrive] = field(default_factory=list)
+    _mechanical_bcs: list[MechanicalBoundaryCondition] = field(default_factory=list)
     _couplings: CouplingRegistry = field(default_factory=CouplingRegistry)
     _exchange_bias_interfaces: list[ExchangeBiasInterface] = field(default_factory=list)
     _interfacial_anisotropies: list[InterfacialAnisotropy] = field(default_factory=list)
@@ -2974,6 +3557,43 @@ _state = _WorldStateBinding()
 _capture_binding = _ContextBinding("fullmag_capture_state", _CaptureState)
 
 
+@contextmanager
+def scoped_world_state(
+    source_root: str | Path | None = None,
+    *,
+    lightweight_assets: bool = False,
+) -> Iterator[_WorldState]:
+    """Bind an isolated ``_WorldState`` and capture state with live hooks suspended.
+
+    Restores the caller's ``_state``, ``_capture_binding``, and
+    ``fullmag.live._hooks._depth`` ContextVars unconditionally inside
+    ``try/finally`` even when materialization raises an exception.
+    """
+    from fullmag.live import _hooks as live_hooks
+
+    resolved_root = Path(source_root).resolve() if source_root is not None else None
+    isolated_state = _WorldState(_script_source_root=resolved_root)
+    isolated_capture = _CaptureState(
+        enabled=True,
+        skip_geometry_assets=bool(lightweight_assets),
+    )
+    depth_token: Token[int] | None = None
+    state_token: Token[_ContextSlot[_WorldState] | None] | None = None
+    capture_token: Token[_ContextSlot[_CaptureState] | None] | None = None
+    try:
+        depth_token = live_hooks._depth.set(live_hooks._depth.get() + 1)
+        state_token = _state.bind(isolated_state)
+        capture_token = _capture_binding.bind(isolated_capture)
+        yield isolated_state
+    finally:
+        if capture_token is not None:
+            _capture_binding.reset(capture_token)
+        if state_token is not None:
+            _state.reset(state_token)
+        if depth_token is not None:
+            live_hooks._depth.reset(depth_token)
+
+
 def _live_session_or_none() -> Any | None:
     """The fullmag.live session of this context, or ``None`` outside live mode (ADR 0068)."""
     if _capture_binding.current().enabled:
@@ -3086,11 +3706,26 @@ class RelaxStageSpec:
     adaptive_timestep: AdaptiveTimestep | None = None
     field_refresh: FieldRefreshPolicy | None = None
     stop: RelaxStop | None = None
+    mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None
+    elastic_rtol: float = 1e-10
+    mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
 
 
 @dataclass(frozen=True, slots=True)
 class RunStageSpec:
     until: float
+    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None
+    mechanical_scheme: Literal[
+        "auto",
+        "verlet",
+        "imex_z",
+        "implicit_hht",
+        "central_difference",
+        "generalized_alpha",
+    ] = "auto"
+    mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
+    elastic_rtol: float = 1e-10
+    mechanical_dt: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3101,7 +3736,7 @@ class EigenmodesStageSpec:
     frequency_min: float | None = None
     frequency_max: float | None = None
     operator: str = "linearized_llg"
-    include_demag: bool = True
+    include_demag: bool | None = None
     equilibrium_source: str = "relax"
     equilibrium_artifact: str | None = None
     normalization: str = "unit_l2"
@@ -3113,15 +3748,18 @@ class EigenmodesStageSpec:
     magnetostatic_bc: str = "open"
     solver_policy: FemEigenSolverPolicy | None = None
     equilibrium_acceptance: str = "certified"
+    include_mechanics: bool | None = None
+    equilibrium_mechanics: EquilibriumMechanicalState | None = None
+    mechanical_damping_policy: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class FrequencyResponseStageSpec:
     frequencies_hz: Sequence[float]
-    excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    excitation_field_au_per_m: tuple[float, float, float] | None = None
     excitation_phase_rad: float = 0.0
-    observable: str = "susceptibility_tensor"
-    include_demag: bool = True
+    observable: str | None = None
+    include_demag: bool | None = None
     equilibrium_source: str = "provided"
     equilibrium_artifact: str | None = None
     normalization: str = "unit_l2"
@@ -3131,6 +3769,9 @@ class FrequencyResponseStageSpec:
     bc: str | dict[str, object] = "free"
     magnetostatic_bc: str = "open"
     solver_policy: FrequencyResponseSolverPolicy | None = None
+    include_mechanics: bool | None = None
+    equilibrium_mechanics: EquilibriumMechanicalState | None = None
+    mechanical_damping_policy: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3454,6 +4095,9 @@ def relax_stage(
     adaptive_timestep: AdaptiveTimestep | None = None,
     field_refresh: FieldRefreshPolicy | None = None,
     stop: RelaxStop | None = None,
+    mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
+    elastic_rtol: float = 1e-10,
+    mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
 ) -> RelaxStageSpec:
     (
         resolved_stop,
@@ -3520,16 +4164,39 @@ def relax_stage(
         field_refresh=field_refresh,
         stop=resolved_stop,
         tol_unit=tol_unit,
+        mechanics=mechanics,
+        elastic_rtol=elastic_rtol,
+        mechanical_solver=mechanical_solver,
     )
 
 
 @_not_in_live_mode('declared stages belong to `fullmag script.py`; in live mode call fm.relax()/fm.run() directly')
 def run_stage(
     until: float,
+    *,
+    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None,
+    mechanical_scheme: Literal[
+        "auto",
+        "verlet",
+        "imex_z",
+        "implicit_hht",
+        "central_difference",
+        "generalized_alpha",
+    ] = "auto",
+    mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
+    elastic_rtol: float = 1e-10,
+    mechanical_dt: float | None = None,
 ) -> RunStageSpec:
     if until <= 0.0:
         raise ValueError("run_stage(until) requires a positive stop time")
-    return RunStageSpec(until=until)
+    return RunStageSpec(
+        until=until,
+        mechanics=mechanics,
+        mechanical_scheme=mechanical_scheme,
+        mechanical_solver=mechanical_solver,
+        elastic_rtol=elastic_rtol,
+        mechanical_dt=mechanical_dt,
+    )
 
 
 @_not_in_live_mode('declared stages belong to `fullmag script.py`; in live mode call fm.relax()/fm.run() directly')
@@ -3541,7 +4208,7 @@ def eigenmodes_stage(
     frequency_min: float | None = None,
     frequency_max: float | None = None,
     operator: str = "linearized_llg",
-    include_demag: bool = True,
+    include_demag: bool | None = None,
     equilibrium_source: str = "relax",
     equilibrium_artifact: str | None = None,
     normalization: str = "unit_l2",
@@ -3555,6 +4222,9 @@ def eigenmodes_stage(
     solver_max_outer_iterations: int | None = None,
     solver_max_linear_iterations: int | None = None,
     equilibrium_acceptance: str = "certified",
+    include_mechanics: bool | None = None,
+    equilibrium_mechanics: EquilibriumMechanicalState | None = None,
+    mechanical_damping_policy: str | None = None,
 ) -> EigenmodesStageSpec:
     solver_policy = _fem_eigen_solver_policy(
         solver_rtol=solver_rtol,
@@ -3580,6 +4250,9 @@ def eigenmodes_stage(
         magnetostatic_bc=magnetostatic_bc,
         solver_policy=solver_policy,
         equilibrium_acceptance=equilibrium_acceptance,
+        include_mechanics=include_mechanics,
+        equilibrium_mechanics=equilibrium_mechanics,
+        mechanical_damping_policy=mechanical_damping_policy,
     )
 
 
@@ -3587,10 +4260,10 @@ def eigenmodes_stage(
 def frequency_response_stage(
     *,
     frequencies_hz: Sequence[float],
-    excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0),
+    excitation_field_au_per_m: tuple[float, float, float] | None = None,
     excitation_phase_rad: float = 0.0,
-    observable: str = "susceptibility_tensor",
-    include_demag: bool = True,
+    observable: str | None = None,
+    include_demag: bool | None = None,
     equilibrium_source: str = "provided",
     equilibrium_artifact: str | None = None,
     normalization: str = "unit_l2",
@@ -3605,6 +4278,9 @@ def frequency_response_stage(
     solver_max_iterations: int | None = None,
     solver_restart_iterations: int | None = None,
     MAX_ITERATIONS: int | None = None,
+    include_mechanics: bool | None = None,
+    equilibrium_mechanics: EquilibriumMechanicalState | None = None,
+    mechanical_damping_policy: str | None = None,
 ) -> FrequencyResponseStageSpec:
     solver_policy = _frequency_response_solver_policy(
         solver_method=solver_method,
@@ -3629,6 +4305,9 @@ def frequency_response_stage(
         bc=bc,
         magnetostatic_bc=magnetostatic_bc,
         solver_policy=solver_policy,
+        include_mechanics=include_mechanics,
+        equilibrium_mechanics=equilibrium_mechanics,
+        mechanical_damping_policy=mechanical_damping_policy,
     )
 
 
@@ -3735,6 +4414,9 @@ def _relax_problem_from_spec(spec: RelaxStageSpec) -> Problem:
         relax_max_physical_time_s=spec.max_physical_time_s,
         relax_stop=spec.stop,
         relax_dynamics=relax_dynamics,
+        relax_mechanics=spec.mechanics,
+        relax_elastic_rtol=spec.elastic_rtol,
+        relax_mechanical_solver=spec.mechanical_solver,
     )
     if spec.algorithm != "llg_overdamped" or spec.relax_alpha is None:
         return problem
@@ -3751,7 +4433,32 @@ def _relax_problem_from_spec(spec: RelaxStageSpec) -> Problem:
     return dataclasses.replace(problem, magnets=new_magnets)
 
 
-def _capture_stage(stage_spec: object) -> CapturedStage:
+def _notify_provenance_stage_committed(
+    stage_id: str | None,
+    *,
+    fallback_kind: str,
+) -> None:
+    """Bind pending inter-stage provenance events onto ``stage:<id>`` when recording."""
+    from .live._hooks import _provenance_recorder
+
+    recorder = _provenance_recorder.get()
+    if recorder is None:
+        return
+    resolved = stage_id or recorder.allocate_fallback_stage_id(fallback_kind)
+    recorder.commit_stage(resolved)
+
+
+def _capture_stage(
+    stage_spec: object,
+    *,
+    stage_id: str | None = None,
+) -> CapturedStage:
+    from .live._hooks import _provenance_recorder
+
+    recorder = _provenance_recorder.get()
+    if recorder is not None and stage_id:
+        with recorder.stage_scope(stage_id):
+            return _capture_stage(stage_spec, stage_id=None)
     if isinstance(stage_spec, RelaxStageSpec):
         return CapturedStage(
             problem=_relax_problem_from_spec(stage_spec),
@@ -3760,7 +4467,14 @@ def _capture_stage(stage_spec: object) -> CapturedStage:
         )
     if isinstance(stage_spec, RunStageSpec):
         _require_magnets_for_run()
-        problem = _build_problem(study_kind="time_evolution")
+        problem = _build_problem(
+            study_kind="time_evolution",
+            run_mechanics=stage_spec.mechanics,
+            run_mechanical_scheme=stage_spec.mechanical_scheme,
+            run_mechanical_solver=stage_spec.mechanical_solver,
+            run_elastic_rtol=stage_spec.elastic_rtol,
+            run_mechanical_dt=stage_spec.mechanical_dt,
+        )
         if not isinstance(problem.study, TimeEvolution):
             raise TypeError("run stage requires a time-evolution study")
         return CapturedStage(
@@ -3790,6 +4504,9 @@ def _capture_stage(stage_spec: object) -> CapturedStage:
                 eigen_magnetostatic_bc=stage_spec.magnetostatic_bc,
                 eigen_solver_policy=stage_spec.solver_policy,
                 eigen_equilibrium_acceptance=stage_spec.equilibrium_acceptance,
+                eigen_include_mechanics=stage_spec.include_mechanics,
+                eigen_equilibrium_mechanics=stage_spec.equilibrium_mechanics,
+                eigen_mechanical_damping_policy=stage_spec.mechanical_damping_policy,
             ),
             entrypoint_kind="flat_eigenmodes",
             default_until_seconds=None,
@@ -3812,6 +4529,9 @@ def _capture_stage(stage_spec: object) -> CapturedStage:
                 frequency_spin_wave_bc=stage_spec.bc,
                 frequency_magnetostatic_bc=stage_spec.magnetostatic_bc,
                 frequency_solver_policy=stage_spec.solver_policy,
+                frequency_include_mechanics=stage_spec.include_mechanics,
+                frequency_equilibrium_mechanics=stage_spec.equilibrium_mechanics,
+                frequency_mechanical_damping_policy=stage_spec.mechanical_damping_policy,
             ),
             entrypoint_kind="flat_frequency_response",
             default_until_seconds=None,
@@ -4283,6 +5003,12 @@ def capture_workspace_problem() -> Problem | None:
         _state._magnets or _state._auxiliary_geometries or has_antenna_stage
     ):
         return None
+    is_elastic_only_workspace = (
+        not _state._magnets
+        and any(solid._elasticity is not None for solid in _state._solids)
+    )
+    if is_elastic_only_workspace:
+        return _build_problem(run_mechanics="elastodynamics")
     return _build_problem()
 
 
@@ -4357,6 +5083,33 @@ def _attach_stage_autosave(
     if not isinstance(policy, StageAutosave):
         raise TypeError("autosave policy must be StageAutosave")
     _validate_stage_autosave_clock(stage_kind, policy)
+    if not _state._magnets and any(solid._elasticity is not None for solid in _state._solids):
+        _allowed_fields = {"u", "u_dot", "eps", "sigma", "eden_el", "eden_kin_el", "omega_rot"}
+        _allowed_scalars = {
+            "E_el",
+            "E_kin_el",
+            "E_total",
+            "e_el",
+            "e_kin_el",
+            "e_total",
+            "elastic_residual_norm",
+            "time",
+            "t",
+            "step",
+            "dt",
+            "solver_dt",
+        }
+        if policy.table is not None:
+            for q in (*(policy.table.quantities or ()), *policy.table.extra_quantities):
+                if q not in _allowed_scalars:
+                    raise ValueError(
+                        f"elastic_only forbids magnetic stage_autosave.table quantity {q!r}"
+                    )
+        for fld in policy.fields:
+            if fld.quantity not in _allowed_fields:
+                raise ValueError(
+                    f"elastic_only forbids magnetic stage_autosave field {fld.quantity!r}"
+                )
     expected_entrypoint = f"flat_{stage_kind}"
     for index, stage in enumerate(_state._declared_stages):
         if stage.stage_id != stage_id:
@@ -4466,6 +5219,10 @@ class StudyStagesBuilder:
     ) -> None:
         _state._magnetization_constraints = merged_constraints
         _state._declared_stages.append(_capture_magnetization_assignments(captured_stage))
+        _notify_provenance_stage_committed(
+            captured_stage.stage_id,
+            fallback_kind=captured_stage.entrypoint_kind.removeprefix("flat_"),
+        )
 
     def add_stage(
         self,
@@ -4498,36 +5255,66 @@ class StudyStagesBuilder:
         self,
         *,
         stage_id: str | None = None,
-        tol: object = _RELAX_UNSET,
-        tolA: object = _RELAX_UNSET,
-        tolT: object = _RELAX_UNSET,
-        max_steps: object = _RELAX_UNSET,
-        algorithm: str = "llg_overdamped",
-        energy_tolerance: object = _RELAX_UNSET,
-        max_relaxation_time_s: object = _RELAX_UNSET,
-        max_pseudotime_s: object = _RELAX_UNSET,
-        max_physical_time_s: object = _RELAX_UNSET,
-        relax_alpha: object = _RELAX_UNSET,
-        solver: str | None = None,
-        dt: float | Literal["auto"] | None = None,
-        max_error: float | None = None,
-        dt_min: float | None = None,
-        dt_max: float | None = None,
-        dt_initial: float | None = None,
-        max_err: float | None = None,
-        adaptive_timestep: AdaptiveTimestep | None = None,
+        tol: Annotated[object, ParamMeta(unit="A/m", group="tolerance_controls")] = _RELAX_UNSET,
+        tolA: Annotated[object, ParamMeta(unit="A/m", alias_of="tolT", group="tolerance_alias")] = _RELAX_UNSET,
+        tolT: Annotated[object, ParamMeta(unit="T", group="tolerance_alias")] = _RELAX_UNSET,
+        max_steps: Annotated[object, ParamMeta(unit="1", min=1.0, control="integer")] = _RELAX_UNSET,
+        algorithm: Annotated[
+            RelaxationAlgorithmLiteral | str,
+            ParamMeta(choices_ref="SUPPORTED_RELAXATION_ALGORITHMS"),
+        ] = "llg_overdamped",
+        energy_tolerance: Annotated[object, ParamMeta(unit="J", min=0.0, group="tolerance_controls")] = _RELAX_UNSET,
+        max_relaxation_time_s: Annotated[object, ParamMeta(unit="s", min=0.0, exclusive_min=True)] = _RELAX_UNSET,
+        max_pseudotime_s: Annotated[object, ParamMeta(unit="s", min=0.0, exclusive_min=True)] = _RELAX_UNSET,
+        max_physical_time_s: Annotated[object, ParamMeta(unit="s", min=0.0, exclusive_min=True)] = _RELAX_UNSET,
+        relax_alpha: Annotated[object, ParamMeta(unit="1", min=0.0, exclusive_min=True)] = _RELAX_UNSET,
+        solver: Annotated[IntegratorLiteral | str | None, ParamMeta(choices_ref="SUPPORTED_INTEGRATORS")] = None,
+        dt: Annotated[float | Literal["auto"] | None, ParamMeta(unit="s", min=0.0, exclusive_min=True, group="timestep_mode")] = None,
+        max_error: Annotated[float | None, ParamMeta(unit="1", min=0.0, exclusive_min=True, alias_of="max_err", group="timestep_mode")] = None,
+        dt_min: Annotated[float | None, ParamMeta(unit="s", min=0.0, exclusive_min=True, group="timestep_mode")] = None,
+        dt_max: Annotated[float | None, ParamMeta(unit="s", min=0.0, exclusive_min=True, group="timestep_mode")] = None,
+        dt_initial: Annotated[float | None, ParamMeta(unit="s", min=0.0, exclusive_min=True, group="timestep_mode")] = None,
+        max_err: Annotated[float | None, ParamMeta(unit="1", min=0.0, exclusive_min=True, group="timestep_mode")] = None,
+        adaptive_timestep: Annotated[AdaptiveTimestep | None, ParamMeta(group="timestep_mode")] = None,
         field_refresh: FieldRefreshPolicy | None = None,
-        stop: RelaxStop | None = None,
+        stop: Annotated[RelaxStop | None, ParamMeta(group="tolerance_controls")] = None,
         constraints: Sequence[FrozenSpins] = (),
+        mechanics: Annotated[
+            Literal["none", "prescribed_strain", "quasistatic"] | None,
+            ParamMeta(choices_ref="SUPPORTED_RELAX_MECHANICS"),
+        ] = None,
+        elastic_rtol: Annotated[float, ParamMeta(unit="1", min=0.0, exclusive_min=True)] = 1e-10,
+        mechanical_solver: Annotated[
+            Literal["auto", "direct", "iterative"],
+            ParamMeta(choices_ref="SUPPORTED_MECHANICAL_SOLVERS"),
+        ] = "auto",
     ) -> RelaxStageBuilder:
         resolved_id = self._allocate_stage_id("relax", stage_id)
+        is_elastic_only = (
+            not _state._magnets
+            and any(solid._elasticity is not None for solid in _state._solids)
+        )
+        resolved_algorithm = algorithm
+        resolved_mechanics = mechanics
+        if is_elastic_only:
+            if resolved_mechanics is None:
+                resolved_mechanics = "quasistatic"
+            if (
+                resolved_algorithm == "llg_overdamped"
+                and solver is None
+                and dt is None
+                and max_error is None
+                and max_err is None
+                and adaptive_timestep is None
+            ):
+                resolved_algorithm = "projected_gradient_bb"
         captured_stage = _capture_stage(
             relax_stage(
                 tol=tol,
                 tolA=tolA,
                 tolT=tolT,
                 max_steps=max_steps,
-                algorithm=algorithm,
+                algorithm=resolved_algorithm,
                 energy_tolerance=energy_tolerance,
                 max_relaxation_time_s=max_relaxation_time_s,
                 max_pseudotime_s=max_pseudotime_s,
@@ -4543,6 +5330,9 @@ class StudyStagesBuilder:
                 adaptive_timestep=adaptive_timestep,
                 field_refresh=field_refresh,
                 stop=stop,
+                mechanics=resolved_mechanics,
+                elastic_rtol=elastic_rtol,
+                mechanical_solver=mechanical_solver,
             )
         )
         captured_stage, merged_constraints = self._capture_with_constraints(
@@ -4565,7 +5355,19 @@ class StudyStagesBuilder:
         if until is None:
             raise TypeError("add_run() requires until")
         constraints = legacy_run_configuration.pop("constraints", ())
-        stage_spec = run_stage(until)
+        mechanics = legacy_run_configuration.pop("mechanics", None)
+        mechanical_scheme = legacy_run_configuration.pop("mechanical_scheme", "auto")
+        mechanical_solver = legacy_run_configuration.pop("mechanical_solver", "auto")
+        elastic_rtol = legacy_run_configuration.pop("elastic_rtol", 1e-10)
+        mechanical_dt = legacy_run_configuration.pop("mechanical_dt", None)
+        stage_spec = run_stage(
+            until,
+            mechanics=mechanics,  # type: ignore[arg-type]
+            mechanical_scheme=mechanical_scheme,  # type: ignore[arg-type]
+            mechanical_solver=mechanical_solver,  # type: ignore[arg-type]
+            elastic_rtol=elastic_rtol,  # type: ignore[arg-type]
+            mechanical_dt=mechanical_dt,  # type: ignore[arg-type]
+        )
         resolved_id = self._allocate_stage_id("run", stage_id)
         merged_constraints = self._merge_constraints(constraints, resolved_id)
         captured_stage = self._capture_with_merged_constraints(
@@ -5123,7 +5925,7 @@ class StudyStagesBuilder:
         frequency_min: float | None = None,
         frequency_max: float | None = None,
         operator: str = "linearized_llg",
-        include_demag: bool = True,
+        include_demag: bool | None = None,
         equilibrium_source: str = "relax",
         equilibrium_artifact: str | None = None,
         normalization: str = "unit_l2",
@@ -5137,6 +5939,9 @@ class StudyStagesBuilder:
         solver_max_outer_iterations: int | None = None,
         solver_max_linear_iterations: int | None = None,
         equilibrium_acceptance: str = "certified",
+        include_mechanics: bool | None = None,
+        equilibrium_mechanics: EquilibriumMechanicalState | None = None,
+        mechanical_damping_policy: str | None = None,
     ) -> "StudyStagesBuilder":
         return self.add_stage(
             eigenmodes_stage(
@@ -5160,6 +5965,9 @@ class StudyStagesBuilder:
                 solver_max_outer_iterations=solver_max_outer_iterations,
                 solver_max_linear_iterations=solver_max_linear_iterations,
                 equilibrium_acceptance=equilibrium_acceptance,
+                include_mechanics=include_mechanics,
+                equilibrium_mechanics=equilibrium_mechanics,
+                mechanical_damping_policy=mechanical_damping_policy,
             ),
             stage_id=stage_id,
             id_kind="eigenmodes",
@@ -5169,10 +5977,10 @@ class StudyStagesBuilder:
         self,
         *,
         frequencies_hz: Sequence[float],
-        excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0),
+        excitation_field_au_per_m: tuple[float, float, float] | None = None,
         excitation_phase_rad: float = 0.0,
-        observable: str = "susceptibility_tensor",
-        include_demag: bool = True,
+        observable: str | None = None,
+        include_demag: bool | None = None,
         equilibrium_source: str = "provided",
         equilibrium_artifact: str | None = None,
         normalization: str = "unit_l2",
@@ -5187,6 +5995,9 @@ class StudyStagesBuilder:
         solver_max_iterations: int | None = None,
         solver_restart_iterations: int | None = None,
         MAX_ITERATIONS: int | None = None,
+        include_mechanics: bool | None = None,
+        equilibrium_mechanics: EquilibriumMechanicalState | None = None,
+        mechanical_damping_policy: str | None = None,
     ) -> "StudyStagesBuilder":
         return self.add_stage(
             frequency_response_stage(
@@ -5209,6 +6020,9 @@ class StudyStagesBuilder:
                 solver_max_iterations=solver_max_iterations,
                 solver_restart_iterations=solver_restart_iterations,
                 MAX_ITERATIONS=MAX_ITERATIONS,
+                include_mechanics=include_mechanics,
+                equilibrium_mechanics=equilibrium_mechanics,
+                mechanical_damping_policy=mechanical_damping_policy,
             )
         )
 
@@ -6602,6 +7416,7 @@ class StudyBuilder:
         _state._api_surface = "study"
         self.stages = StudyStagesBuilder()
         self.field_drives = StudyFieldDriveRegistry()
+        self.acoustic_drives = StudyAcousticDriveRegistry()
         self.add_simpleantenna = StudySimpleAntennaFactory()
         self.terms = StudyEnergyTermRegistry()
         self.monitors = StudyMonitorRegistry(_state._planar_monitors)
@@ -6646,9 +7461,15 @@ class StudyBuilder:
                 raise ValueError(f"duplicate coupling_id {coupling.coupling_id!r}")
             _state._couplings._items.append(coupling)
             return component
+        if isinstance(component, FrozenSpins):
+            if any(existing.id == component.id for existing in _state._magnetization_constraints):
+                raise ValueError(f"duplicate magnetization constraint id {component.id!r}")
+            _state._magnetization_constraints.append(component)
+            return component
         raise TypeError(
             "study.add(...) expects ExchangeBiasInterface, InterfacialAnisotropy, "
-            f"TunnelBarrierInterface, ExternalCircuit, or InterlayerExchangeCoupling, got {type(component).__name__}"
+            "TunnelBarrierInterface, ExternalCircuit, InterlayerExchangeCoupling, "
+            f"or FrozenSpins, got {type(component).__name__}"
         )
 
     def new_vector_mask(
@@ -7005,6 +7826,25 @@ class StudyBuilder:
         _record_legacy_execution_selection("resources")
         return self
 
+    def gpu(
+        self,
+        target: object = "auto",
+        *,
+        policy: str = "auto",
+        allocation: str | None = None,
+        min_vram_gib: float | None = None,
+        min_vram_bytes: int | None = None,
+    ) -> "StudyBuilder":
+        """Configure smart GPU selection and allocation policy in canonical ProblemIR."""
+        gpu(
+            target,
+            policy=policy,
+            allocation=allocation,
+            min_vram_gib=min_vram_gib,
+            min_vram_bytes=min_vram_bytes,
+        )
+        return self
+
     def parallel_execution(
         self,
         policy: ParallelExecutionPolicy | Mapping[str, object] | None = None,
@@ -7313,6 +8153,41 @@ class StudyBuilder:
     ) -> object:
         return geometry_object(shape, name=name, type=type, object_id=object_id, geometry_name=geometry_name)
 
+    def solid(
+        self,
+        shape: object,
+        *,
+        name: str,
+        object_id: str | None = None,
+        geometry_name: str | None = None,
+    ) -> SolidHandle:
+        return solid(shape, name=name, object_id=object_id, geometry_name=geometry_name)
+
+    def add_mechanical_bc(self, bc: MechanicalBoundaryCondition) -> MechanicalBoundaryCondition:
+        """Append a pre-built MechanicalBoundaryCondition (e.g., periodic or unscoped)."""
+        if not isinstance(bc, MechanicalBoundaryCondition):
+            raise TypeError("bc must be a MechanicalBoundaryCondition instance")
+        _state._mechanical_bcs.append(bc)
+        return bc
+
+    def to_problem(self, *, stage_index: int | None = None) -> Problem:
+        """Materialize the current study world (or one declared stage) as a Problem."""
+        if stage_index is not None:
+            if stage_index < 0 or stage_index >= len(_state._declared_stages):
+                raise IndexError(
+                    f"stage_index {stage_index} out of range for {len(_state._declared_stages)} declared stage(s)"
+                )
+            return _state._declared_stages[stage_index].problem
+        base = _build_problem()
+        solver_stages = [stage for stage in _state._declared_stages if stage.action is None]
+        if solver_stages:
+            return replace(base, study=solver_stages[-1].problem.study)
+        return base
+
+    def to_ir(self, *, stage_index: int | None = None, **kwargs: Any) -> dict[str, object]:
+        """Lower the study (including lazy magnetoelastic conversion) to ProblemIR JSON."""
+        return self.to_problem(stage_index=stage_index).to_ir(**kwargs)
+
     def conductor(
         self, shape: object, name: str = "conductor", *, object_id: str | None = None, geometry_name: str | None = None
     ) -> object:
@@ -7326,18 +8201,18 @@ class StudyBuilder:
     def solver(
         self,
         *,
-        fix_dt: float | None = None,
-        dt_initial: float | None = None,
-        dt_max: float | None = None,
-        max_err: float | None = None,
-        adaptive_timestep: AdaptiveTimestep | None = None,
-        dt: float | None = None,
-        max_error: float | None = None,
-        dt_min: float | None = None,
-        integrator: str | None = None,
-        gamma: float | None = None,
-        g: float | None = None,
-        demag_interval_s: float | None = None,
+        fix_dt: Annotated[float | None, ParamMeta(unit="s", min=0.0, exclusive_min=True, control="scientific_number", group="timestep_mode", scene_field="solver.fixed_timestep")] = None,
+        dt_initial: Annotated[float | None, ParamMeta(unit="s", min=0.0, exclusive_min=True, control="scientific_number", group="timestep_mode", scene_field="solver.dt_initial")] = None,
+        dt_max: Annotated[float | None, ParamMeta(unit="s", min=0.0, exclusive_min=True, control="scientific_number", group="timestep_mode", scene_field="solver.dt_max")] = None,
+        max_err: Annotated[float | None, ParamMeta(unit="1", min=0.0, exclusive_min=True, control="scientific_number", group="timestep_mode", scene_field="solver.max_err")] = None,
+        adaptive_timestep: Annotated[AdaptiveTimestep | None, ParamMeta(group="timestep_mode", scene_field="solver.adaptive_timestep")] = None,
+        dt: Annotated[float | None, ParamMeta(unit="s", min=0.0, exclusive_min=True, control="scientific_number", group="timestep_mode", alias_of="fix_dt")] = None,
+        max_error: Annotated[float | None, ParamMeta(unit="1", min=0.0, exclusive_min=True, control="scientific_number", group="timestep_mode", alias_of="max_err")] = None,
+        dt_min: Annotated[float | None, ParamMeta(unit="s", min=0.0, exclusive_min=True, control="scientific_number", group="timestep_mode", scene_field="solver.dt_min")] = None,
+        integrator: Annotated[IntegratorLiteral | str | None, ParamMeta(choices_ref="SUPPORTED_INTEGRATORS", scene_field="solver.integrator")] = None,
+        gamma: Annotated[float | None, ParamMeta(unit="m/(A*s)", min=0.0, exclusive_min=True, group="gyromagnetic", scene_field="solver.gamma")] = None,
+        g: Annotated[float | None, ParamMeta(unit="1", min=0.0, exclusive_min=True, group="gyromagnetic", scene_field="solver.g")] = None,
+        demag_interval_s: Annotated[float | None, ParamMeta(unit="s", min=0.0, scene_field="solver.demag_interval_s")] = None,
     ) -> "StudyBuilder":
         solver(
             fix_dt=fix_dt,
@@ -7357,12 +8232,12 @@ class StudyBuilder:
 
     def b_ext(
         self,
-        magnitude: float,
-        by: float | None = None,
-        bz: float | None = None,
+        magnitude: Annotated[float, ParamMeta(unit="T", control="scientific_number", group="representation", scene_field="external_field")],
+        by: Annotated[float | None, ParamMeta(unit="T", control="scientific_number", group="representation")] = None,
+        bz: Annotated[float | None, ParamMeta(unit="T", control="scientific_number", group="representation")] = None,
         *,
-        theta: float | None = None,
-        phi: float | None = None,
+        theta: Annotated[float | None, ParamMeta(unit="deg", group="representation")] = None,
+        phi: Annotated[float | None, ParamMeta(unit="deg", group="representation")] = None,
     ) -> "StudyBuilder":
         b_ext(magnitude, by, bz, theta=theta, phi=phi)
         return self
@@ -7657,7 +8532,7 @@ class StudyBuilder:
         frequency_min: float | None = None,
         frequency_max: float | None = None,
         operator: str = "linearized_llg",
-        include_demag: bool = True,
+        include_demag: bool | None = None,
         equilibrium_source: str = "relax",
         equilibrium_artifact: str | None = None,
         normalization: str = "unit_l2",
@@ -7667,6 +8542,7 @@ class StudyBuilder:
         bias_field_sweep: BiasFieldSweep | None = None,
         bc: str = "free",
         magnetostatic_bc: str = "open",
+        include_mechanics: bool | None = None,
     ) -> Any:
         return eigenmodes(
             count=count,
@@ -7685,16 +8561,17 @@ class StudyBuilder:
             bias_field_sweep=bias_field_sweep,
             bc=bc,
             magnetostatic_bc=magnetostatic_bc,
+            include_mechanics=include_mechanics,
         )
 
     def frequency_response(
         self,
         *,
         frequencies_hz: Sequence[float],
-        excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0),
+        excitation_field_au_per_m: tuple[float, float, float] | None = None,
         excitation_phase_rad: float = 0.0,
-        observable: str = "susceptibility_tensor",
-        include_demag: bool = True,
+        observable: str | None = None,
+        include_demag: bool | None = None,
         equilibrium_source: str = "provided",
         equilibrium_artifact: str | None = None,
         normalization: str = "unit_l2",
@@ -7709,6 +8586,7 @@ class StudyBuilder:
         solver_max_iterations: int | None = None,
         solver_restart_iterations: int | None = None,
         MAX_ITERATIONS: int | None = None,
+        include_mechanics: bool | None = None,
     ) -> Any:
         return frequency_response(
             frequencies_hz=frequencies_hz,
@@ -7730,6 +8608,7 @@ class StudyBuilder:
             solver_max_iterations=solver_max_iterations,
             solver_restart_iterations=solver_restart_iterations,
             MAX_ITERATIONS=MAX_ITERATIONS,
+            include_mechanics=include_mechanics,
         )
 
 
@@ -7737,10 +8616,10 @@ class StudyBuilder:
 def frequency_response(
     *,
     frequencies_hz: Sequence[float],
-    excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0),
+    excitation_field_au_per_m: tuple[float, float, float] | None = None,
     excitation_phase_rad: float = 0.0,
-    observable: str = "susceptibility_tensor",
-    include_demag: bool = True,
+    observable: str | None = None,
+    include_demag: bool | None = None,
     equilibrium_source: str = "provided",
     equilibrium_artifact: str | None = None,
     normalization: str = "unit_l2",
@@ -7755,6 +8634,7 @@ def frequency_response(
     solver_max_iterations: int | None = None,
     solver_restart_iterations: int | None = None,
     MAX_ITERATIONS: int | None = None,
+    include_mechanics: bool | None = None,
 ) -> Any:
     """Build the problem and queue/run a driven frequency-response analysis."""
     from fullmag.runtime import Simulation
@@ -7783,6 +8663,7 @@ def frequency_response(
         frequency_spin_wave_bc=bc,
         frequency_magnetostatic_bc=magnetostatic_bc,
         frequency_solver_policy=solver_policy,
+        frequency_include_mechanics=include_mechanics,
     )
 
     if _capture_binding.current().enabled:
@@ -7793,6 +8674,7 @@ def frequency_response(
                 default_until_seconds=None,
             )
         )
+        _notify_provenance_stage_committed(None, fallback_kind="frequency_response")
         return problem
 
     _guard_profile_direct_execution()
@@ -7931,6 +8813,64 @@ def device(spec: str, *, precision: str | None = None) -> None:
     _record_legacy_execution_selection("device")
     if precision is not None:
         _record_legacy_execution_selection("precision")
+
+
+def gpu(
+    target: object = "auto",
+    *,
+    policy: str = "auto",
+    allocation: str | None = None,
+    min_vram_gib: float | None = None,
+    min_vram_bytes: int | None = None,
+) -> None:
+    """Configure GPU target, smart selection policy, and allocation mode (ADR 0090).
+
+    Lowers directly to canonical ``ComputeResources(gpu=GpuResources(...))``.
+    Examples::
+
+        fm.gpu("auto", policy="most_free_vram")
+        fm.gpu("GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f")
+        fm.gpu(["GPU-...", "GPU-..."], policy="least_utilized")
+        fm.gpu(0)  # resolves local CUDA ordinal to canonical physical UUID
+        with fm.reserve_gpu() as lease:
+            fm.gpu(lease)
+    """
+    from fullmag.gpu_selection import GpuReservationLease, build_gpu_resources_from_target
+
+    if _state._device == "cpu":
+        raise ValueError(
+            "execution_intent_conflict: GPU selection contradicts runtime_selection.device=cpu"
+        )
+    gpu_res = build_gpu_resources_from_target(
+        target,  # type: ignore[arg-type]
+        policy=policy,
+        allocation=allocation,
+        min_vram_gib=min_vram_gib,
+        min_vram_bytes=min_vram_bytes,
+    )
+    existing_raw = _state._extra_runtime_metadata.get("compute_resources")
+    if isinstance(existing_raw, dict):
+        base = ComputeResources.from_ir(existing_raw)
+        updated = ComputeResources(
+            target=base.target,
+            cpu=base.cpu,
+            gpu=gpu_res,
+            ram=base.ram,
+            scratch=base.scratch,
+            parallelism=base.parallelism,
+            placement=base.placement,
+        )
+    else:
+        updated = ComputeResources(gpu=gpu_res)
+
+    if _state._device == "auto":
+        _state._device = "gpu"
+        _state._gpu_count = 1
+    _state._device_index = None
+    _state._extra_runtime_metadata["compute_resources"] = updated.to_ir()
+    if isinstance(target, GpuReservationLease):
+        _state._extra_runtime_metadata["gpu_reservation_owner_id"] = target.owner_id
+    _record_legacy_execution_selection("resources")
 
 
 def mode(execution_mode: str) -> None:
@@ -8157,7 +9097,7 @@ def _configure_object_mesh_defaults(
         if any(
             value is not None
             for value in (hmax, hmin, maximum_element_size, minimum_element_size)
-        ) or _state._default_mesh_spec.is_configured():
+        ) or replace(_state._default_mesh_spec, periodic_pair_ids=[]).is_configured():
             raise ValueError(
                 "cell_size cannot be combined with maximum_element_size, "
                 "minimum_element_size, hmax, hmin, or other FEM mesh controls"
@@ -8761,6 +9701,25 @@ def _resolve_flat_fem_hint() -> FEM | None:
 
     fem_backend_requested = s._backend in {"fem", "hybrid"}
     explicit_mesh_api = _mesh_api_explicitly_declared()
+    if s._backend == "fdm" and (
+        s._domain_mesh_source is None
+        and s._frozen_magnetic_submesh_source is None
+        and s._hmax is None
+        and s._fem_order is None
+        and s._mesh_source is None
+        and s._default_mesh_spec.hmax is None
+        and s._default_mesh_spec.order is None
+        and s._default_mesh_spec.source is None
+        and not s._default_mesh_spec.build_requested
+        and not any(
+            h._mesh_spec.hmax is not None
+            or h._mesh_spec.order is not None
+            or h._mesh_spec.source is not None
+            or h._mesh_spec.build_requested
+            for h in [*s._magnets, *s._auxiliary_mesh_owners.values()]
+        )
+    ):
+        return None
     if not fem_backend_requested and not explicit_mesh_api:
         # Pure FDM/auto paths with no FEM mesh declarations should not be
         # forced through FEM maximum-element-size validation.
@@ -8921,11 +9880,17 @@ def _resolve_flat_fem_hint() -> FEM | None:
             "No explicit FEM mesh maximum_element_size configured; falling back to implicit auto mesh-size heuristic"
         )
 
-    # Resolve "auto" sentinel → exchange-length-based float
+    # Resolve "auto" sentinel → exchange-length-based float (or elastic-solid default when elastic_only)
     if resolved_hmax == "auto":
-        resolved_hmax = _estimate_auto_hmax()
+        if not s._magnets and any(h._elasticity is not None for h in s._solids):
+            resolved_hmax = 5e-9
+        else:
+            resolved_hmax = _estimate_auto_hmax()
     if resolved_fem_hint_hmax == "auto":
-        resolved_fem_hint_hmax = _estimate_auto_hmax()
+        if not s._magnets and any(h._elasticity is not None for h in s._solids):
+            resolved_fem_hint_hmax = 5e-9
+        else:
+            resolved_fem_hint_hmax = _estimate_auto_hmax()
 
     return FEM(
         order=shared_order or 1,
@@ -9692,9 +10657,9 @@ def geometry_object(
     :func:`antenna_object` and are deliberately kept a separate role.
     """
     normalized_type = require_non_empty(type, "type").strip().lower()
-    if normalized_type not in {"geometry", "conductor", "electrode", "antenna"}:
+    if normalized_type not in {"geometry", "conductor", "electrode", "antenna", "solid"}:
         raise ValueError(
-            "geometry_object(type=...) must be one of: geometry, conductor, electrode, antenna"
+            "geometry_object(type=...) must be one of: geometry, conductor, electrode, antenna, solid"
         )
     key = _validate_geometry_key(geometry_name)
     resolved = shape
@@ -9738,6 +10703,35 @@ def antenna_object(
 ) -> object:
     """Register a non-magnetic geometry object for prescribed antenna masks."""
     return geometry_object(shape, name=name, type="antenna", object_id=object_id, geometry_name=geometry_name)
+
+
+def solid(
+    shape: object,
+    *,
+    name: str,
+    object_id: str | None = None,
+    geometry_name: str | None = None,
+) -> SolidHandle:
+    """Register a non-magnetic elastic solid object (``Omega_NM``) and return its handle."""
+    resolved_shape = geometry_object(
+        shape,
+        name=name,
+        type="solid",
+        object_id=object_id,
+        geometry_name=geometry_name,
+    )
+    geom_key = getattr(resolved_shape, "geometry_name")
+    resolved_id = _state._auxiliary_geometry_object_ids[geom_key]
+    mesh_owner = _state._auxiliary_mesh_owners[geom_key]
+    handle = SolidHandle(
+        shape=resolved_shape,
+        name=require_non_empty(name, "name"),
+        object_id=resolved_id,
+        geometry_name=geom_key,
+        mesh_owner=mesh_owner,
+    )
+    _state._solids.append(handle)
+    return handle
 
 
 # ---------------------------------------------------------------------------
@@ -9947,12 +10941,12 @@ def solver(
 # ---------------------------------------------------------------------------
 
 def b_ext(
-    magnitude: float,
-    by: float | None = None,
-    bz: float | None = None,
+    magnitude: Annotated[float, ParamMeta(unit="T", control="scientific_number", group="representation", scene_field="external_field")],
+    by: Annotated[float | None, ParamMeta(unit="T", control="scientific_number", group="representation")] = None,
+    bz: Annotated[float | None, ParamMeta(unit="T", control="scientific_number", group="representation")] = None,
     *,
-    theta: float | None = None,
-    phi: float | None = None,
+    theta: Annotated[float | None, ParamMeta(unit="deg", group="representation")] = None,
+    phi: Annotated[float | None, ParamMeta(unit="deg", group="representation")] = None,
 ) -> None:
     """Set uniform external field **B** in Tesla.
 
@@ -10558,13 +11552,28 @@ def _build_problem(
     relax_max_physical_time_s: float | None = None,
     relax_stop: RelaxStop | None = None,
     relax_dynamics: LLG | None = None,
+    relax_mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
+    relax_elastic_rtol: float = 1e-10,
+    relax_mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
+    run_mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None,
+    run_mechanical_scheme: Literal[
+        "auto",
+        "verlet",
+        "imex_z",
+        "implicit_hht",
+        "central_difference",
+        "generalized_alpha",
+    ] = "auto",
+    run_mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
+    run_elastic_rtol: float = 1e-10,
+    run_mechanical_dt: float | None = None,
     eigen_count: int = 10,
     eigen_target: str = "lowest",
     eigen_target_frequency: float | None = None,
     eigen_frequency_min: float | None = None,
     eigen_frequency_max: float | None = None,
     eigen_operator: str = "linearized_llg",
-    eigen_include_demag: bool = True,
+    eigen_include_demag: bool | None = None,
     eigen_equilibrium_source: str = "relax",
     eigen_equilibrium_artifact: str | None = None,
     eigen_normalization: str = "unit_l2",
@@ -10576,11 +11585,14 @@ def _build_problem(
     eigen_magnetostatic_bc: str = "open",
     eigen_solver_policy: FemEigenSolverPolicy | None = None,
     eigen_equilibrium_acceptance: str = "certified",
+    eigen_include_mechanics: bool | None = None,
+    eigen_equilibrium_mechanics: EquilibriumMechanicalState | None = None,
+    eigen_mechanical_damping_policy: str | None = None,
     frequency_frequencies_hz: Sequence[float] = (1.0e9,),
-    frequency_excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0),
+    frequency_excitation_field_au_per_m: tuple[float, float, float] | None = None,
     frequency_excitation_phase_rad: float = 0.0,
-    frequency_observable: str = "susceptibility_tensor",
-    frequency_include_demag: bool = True,
+    frequency_observable: str | None = None,
+    frequency_include_demag: bool | None = None,
     frequency_equilibrium_source: str = "provided",
     frequency_equilibrium_artifact: str | None = None,
     frequency_normalization: str = "unit_l2",
@@ -10590,6 +11602,9 @@ def _build_problem(
     frequency_spin_wave_bc: str | dict[str, object] = "free",
     frequency_magnetostatic_bc: str = "open",
     frequency_solver_policy: FrequencyResponseSolverPolicy | None = None,
+    frequency_include_mechanics: bool | None = None,
+    frequency_equilibrium_mechanics: EquilibriumMechanicalState | None = None,
+    frequency_mechanical_damping_policy: str | None = None,
     hysteresis_spec: Any = None,
     mtj_stage_spec: Any = None,
 ) -> Problem:
@@ -10608,8 +11623,22 @@ def _build_problem(
     _validate_current_compute_resources_runtime_intent()
 
     # ── Validate ──
-    field_only = study_kind == "field_only" or (not s._magnets and study_kind == "time_evolution")
-    if not s._magnets and study_kind != "antenna_field_solve" and not (field_only and s._auxiliary_geometries):
+    has_solid_elasticity = any(solid_handle._elasticity is not None for solid_handle in s._solids)
+    elastic_only = (
+        not s._magnets
+        and study_kind not in ("field_only", "antenna_field_solve")
+        and has_solid_elasticity
+    )
+    field_only = (
+        study_kind == "field_only"
+        or (not s._magnets and not elastic_only and study_kind == "time_evolution")
+    )
+    if (
+        not s._magnets
+        and not elastic_only
+        and study_kind != "antenna_field_solve"
+        and not (field_only and s._auxiliary_geometries)
+    ):
         raise ValueError("No magnets defined — call fm.geometry(...) first")
 
     dind = _uniform_material_dmi_coefficient(s._magnets, "Dind")
@@ -10640,10 +11669,17 @@ def _build_problem(
 
     # Study pipelines start with autosave disabled. Flat scripts retain the
     # historical default unless they explicitly configure or clear outputs.
-    default_outputs = [
-        SaveField(field="m", every=1e-12),
-        SaveScalar(scalar="E_total", every=1e-12),
-    ]
+    default_outputs = (
+        [
+            SaveField(field="u", every=1e-12),
+            SaveScalar(scalar="E_el", every=1e-12),
+        ]
+        if elastic_only
+        else [
+            SaveField(field="m", every=1e-12),
+            SaveScalar(scalar="E_total", every=1e-12),
+        ]
+    )
     outputs = (
         list(s._outputs)
         if s._outputs_explicit
@@ -10783,7 +11819,11 @@ def _build_problem(
     if mesh_workflow is not None:
         runtime_metadata["mesh_workflow"] = mesh_workflow
     runtime_metadata.update(copy.deepcopy(s._extra_runtime_metadata))
-    published_assets = _collect_published_material_assets(s._magnets, runtime_metadata.get("material_assets"))
+    published_assets = _collect_published_material_assets(
+        s._magnets,
+        runtime_metadata.get("material_assets"),
+        solids=s._solids,
+    )
     if published_assets is not None:
         runtime_metadata["material_assets"] = published_assets
 
@@ -10823,11 +11863,24 @@ def _build_problem(
             stop=relax_stop,
             dynamics=relax_dynamics,
             table_autosave=s._table_autosave,
+            mechanics=relax_mechanics,
+            elastic_rtol=relax_elastic_rtol,
+            mechanical_solver=relax_mechanical_solver,
             **relax_kwargs,
         )
     elif study_kind == "eigenmodes":
         if not eigen_outputs:
             eigen_outputs = [SaveSpectrum()]
+        resolved_eigen_include_demag = (
+            (False if elastic_only else True)
+            if eigen_include_demag is None
+            else eigen_include_demag
+        )
+        resolved_eigen_include_mechanics = (
+            (True if elastic_only else False)
+            if eigen_include_mechanics is None
+            else eigen_include_mechanics
+        )
         study = Eigenmodes(
             outputs=eigen_outputs,
             count=eigen_count,
@@ -10836,7 +11889,7 @@ def _build_problem(
             frequency_min=eigen_frequency_min,
             frequency_max=eigen_frequency_max,
             operator=eigen_operator,
-            include_demag=eigen_include_demag,
+            include_demag=resolved_eigen_include_demag,
             equilibrium_source=eigen_equilibrium_source,
             equilibrium_artifact=eigen_equilibrium_artifact,
             normalization=eigen_normalization,
@@ -10848,18 +11901,41 @@ def _build_problem(
             bias_field_sweep=eigen_bias_field_sweep,
             solver_policy=eigen_solver_policy,
             equilibrium_acceptance=eigen_equilibrium_acceptance,
+            include_mechanics=resolved_eigen_include_mechanics,
+            equilibrium_mechanics=eigen_equilibrium_mechanics,
+            mechanical_damping_policy=eigen_mechanical_damping_policy,
             dynamics=dynamics,
         )
     elif study_kind == "frequency_response":
+        resolved_fr_observable = (
+            ("u_complex" if elastic_only else "susceptibility_tensor")
+            if frequency_observable is None
+            else frequency_observable
+        )
+        resolved_fr_excitation = (
+            ((0.0, 0.0, 0.0) if elastic_only else (0.0, 0.0, 1.0))
+            if frequency_excitation_field_au_per_m is None
+            else frequency_excitation_field_au_per_m
+        )
+        resolved_fr_include_demag = (
+            (False if elastic_only else True)
+            if frequency_include_demag is None
+            else frequency_include_demag
+        )
+        resolved_fr_include_mechanics = (
+            (True if elastic_only else False)
+            if frequency_include_mechanics is None
+            else frequency_include_mechanics
+        )
         frequency_outputs = [*response_outputs, *eigen_outputs]
         if not frequency_outputs:
-            frequency_outputs = [SaveResponse(frequency_observable)]
+            frequency_outputs = [SaveResponse(resolved_fr_observable)]
         study = FrequencyResponse(
             outputs=frequency_outputs,
             frequencies_hz=frequency_frequencies_hz,
-            excitation_field_au_per_m=frequency_excitation_field_au_per_m,
+            excitation_field_au_per_m=resolved_fr_excitation,
             excitation_phase_rad=frequency_excitation_phase_rad,
-            include_demag=frequency_include_demag,
+            include_demag=resolved_fr_include_demag,
             equilibrium_source=frequency_equilibrium_source,
             equilibrium_artifact=frequency_equilibrium_artifact,
             normalization=frequency_normalization,
@@ -10869,6 +11945,9 @@ def _build_problem(
             solver_policy=frequency_solver_policy,
             k_sampling=frequency_k_sampling,
             k_vector=frequency_k_vector,
+            include_mechanics=resolved_fr_include_mechanics,
+            equilibrium_mechanics=frequency_equilibrium_mechanics,
+            mechanical_damping_policy=frequency_mechanical_damping_policy,
             dynamics=dynamics,
         )
     elif study_kind == "antenna_field_solve":
@@ -10878,11 +11957,63 @@ def _build_problem(
     elif study_kind in {"iv_sweep", "bias_current_sweep", "rf_frequency_sweep"}:
         study = mtj_stage_spec
     else:
+        resolved_run_mechanics = (
+            ("elastodynamics" if elastic_only else None)
+            if run_mechanics is None
+            else run_mechanics
+        )
         study = TimeEvolution(
             dynamics=dynamics,
             outputs=td_outputs,
             table_autosave=s._table_autosave,
+            mechanics=resolved_run_mechanics,
+            mechanical_scheme=run_mechanical_scheme,
+            mechanical_solver=run_mechanical_solver,
+            elastic_rtol=run_elastic_rtol,
+            mechanical_dt=run_mechanical_dt,
         )
+
+    elasticity_modules: list[ObjectElasticityModule] = []
+    elasticity_by_object_id: dict[str, Elasticity] = {}
+    for handle in s._magnets:
+        if handle._elasticity is not None:
+            oid = handle._object_id if handle._object_id is not None else handle._name
+            elasticity_modules.append(
+                ObjectElasticityModule(
+                    id=f"{oid}:elasticity",
+                    object_id=oid,
+                    elasticity=handle._elasticity,
+                )
+            )
+            elasticity_by_object_id[oid] = handle._elasticity
+    for solid_handle in s._solids:
+        if solid_handle._elasticity is not None:
+            oid = solid_handle._object_id
+            elasticity_modules.append(
+                ObjectElasticityModule(
+                    id=f"{oid}:elasticity",
+                    object_id=oid,
+                    elasticity=solid_handle._elasticity,
+                )
+            )
+            elasticity_by_object_id[oid] = solid_handle._elasticity
+
+    magnetoelastic_modules: list[ObjectMagnetoelasticModule] = []
+    for handle in s._magnets:
+        if handle._magnetoelastic is not None:
+            oid = handle._object_id if handle._object_id is not None else handle._name
+            resolved_law = handle._magnetoelastic.resolve_law_ir(
+                elasticity_by_object_id.get(oid),
+                default_name=f"{oid}_mel",
+            )
+            magnetoelastic_modules.append(
+                ObjectMagnetoelasticModule(
+                    id=f"{oid}:magnetoelastic",
+                    object_id=oid,
+                    coupling=handle._magnetoelastic,
+                    resolved_law=resolved_law,
+                )
+            )
 
     problem = Problem(
         name=s._name,
@@ -10916,6 +12047,10 @@ def _build_problem(
         temperature=s._thermal_noise.temperature if s._thermal_noise is not None else None,
         excitation_analysis=s._excitation_analysis,
         geometry_asset_cache=s._geometry_asset_cache,
+        mechanical_bcs=tuple(s._mechanical_bcs),
+        elasticity_modules=tuple(elasticity_modules),
+        magnetoelastic_modules=tuple(magnetoelastic_modules),
+        acoustic_drives=tuple(s._acoustic_drives),
         magnetization_constraints=tuple(s._magnetization_constraints),
         pbc=s._pbc,
         parameters=s._parameters if s._parameters.names else None,
@@ -10927,14 +12062,28 @@ def _build_problem(
 
 
 def _collect_published_material_assets(
-    magnets: Sequence[MagnetHandle], current: object,
+    magnets: Sequence[MagnetHandle],
+    current: object,
+    *,
+    solids: Sequence[SolidHandle] = (),
 ) -> dict[str, Any] | None:
-    selected = [(magnet, version) for magnet in magnets if (version := magnet.material) is not None]
-    if not selected:
+    selected_magnets = [
+        (magnet, version)
+        for magnet in magnets
+        if (version := magnet._material_version) is not None
+    ]
+    selected_solids = [
+        (solid_handle, version)
+        for solid_handle in solids
+        if (version := solid_handle._material_version) is not None
+    ]
+    if not selected_magnets and not selected_solids:
         return None
 
     from fullmag.runtime.material_assets import (
         MATERIAL_ASSETS_VERSION,
+        _MAGNETOELASTIC_PROPERTY_KEYS,
+        _MECHANICAL_PROPERTY_KEYS,
         add_published_material_asset,
         canonical_material_assets,
     )
@@ -10945,21 +12094,68 @@ def _collect_published_material_assets(
         "assignments": {},
         "object_ids": {},
     }
-    for magnet, version in selected:
+    for magnet, version in selected_magnets:
+        mat_class = version.material_class
+        props: dict[str, Any] = {
+            "Ms": magnet.Ms,
+            "Aex": magnet.Aex,
+            "alpha": magnet._alpha_value,
+            "Dind": magnet.Dind,
+            "Dbulk": magnet.Dbulk,
+        }
+        if mat_class == "magnetoelastic":
+            saved = version._source["properties"]
+            for key in (*_MECHANICAL_PROPERTY_KEYS, *_MAGNETOELASTIC_PROPERTY_KEYS):
+                if key in saved:
+                    props[key] = saved[key]
+            if magnet._elasticity is not None:
+                try:
+                    mech = elasticity_to_catalog_properties(magnet._elasticity)
+                except ValueError:
+                    mech = None
+                if mech is not None:
+                    for key in _MECHANICAL_PROPERTY_KEYS:
+                        props.pop(key, None)
+                    props.update(mech)
+            if magnet._magnetoelastic is not None:
+                mel = coupling_to_catalog_properties(magnet._magnetoelastic)
+                for key in _MAGNETOELASTIC_PROPERTY_KEYS:
+                    props.pop(key, None)
+                props.update(mel)
         add_published_material_asset(
             metadata,
             name=magnet._name,
             object_id=magnet._object_id or magnet._name,
             display_name=version.display_name,
             source=version._copy_source(),
-            properties={
-                "Ms": magnet.Ms,
-                "Aex": magnet.Aex,
-                "alpha": magnet._alpha_value,
-                "Dind": magnet.Dind,
-                "Dbulk": magnet.Dbulk,
-            },
+            properties=props,
             active_dmi=magnet._active_material_dmi,
+            material_class=mat_class,
+        )
+    for solid_handle, version in selected_solids:
+        props = dict(version._source["properties"])
+        if solid_handle._elasticity is not None:
+            try:
+                mech = elasticity_to_catalog_properties(solid_handle._elasticity)
+            except ValueError:
+                mech = None
+            if mech is not None:
+                props = {
+                    "Ms": None,
+                    "Aex": None,
+                    "Dind": None,
+                    "Dbulk": None,
+                    **mech,
+                }
+        add_published_material_asset(
+            metadata,
+            name=solid_handle._name,
+            object_id=solid_handle._object_id,
+            display_name=version.display_name,
+            source=version._copy_source(),
+            properties=props,
+            active_dmi=set(),
+            material_class="elastic_solid",
         )
     return metadata
 
@@ -11048,7 +12244,7 @@ def _guard_profile_direct_execution() -> None:
 
 
 def _require_magnets_for_run() -> None:
-    if not _state._magnets:
+    if not _state._magnets and not any(h._elasticity is not None for h in _state._solids):
         raise ValueError("No magnets defined. Run requires explicitly authored magnetic state.")
 
 
@@ -11076,6 +12272,7 @@ def run(until: float) -> Any:
                 )
             )
         )
+        _notify_provenance_stage_committed(None, fallback_kind="run")
         return problem
     _guard_profile_direct_execution()
     result = Simulation(problem).run(until=until)
@@ -11462,6 +12659,7 @@ def relax(
                 )
             )
         )
+        _notify_provenance_stage_committed(None, fallback_kind="relax")
         return problem
 
     _guard_profile_direct_execution()
@@ -11544,7 +12742,7 @@ def eigenmodes(
     frequency_min: float | None = None,
     frequency_max: float | None = None,
     operator: str = "linearized_llg",
-    include_demag: bool = True,
+    include_demag: bool | None = None,
     equilibrium_source: str = "relax",
     equilibrium_artifact: str | None = None,
     normalization: str = "unit_l2",
@@ -11554,6 +12752,7 @@ def eigenmodes(
     bias_field_sweep: BiasFieldSweep | None = None,
     bc: str | dict[str, object] = "free",
     magnetostatic_bc: str = "open",
+    include_mechanics: bool | None = None,
 ) -> Any:
     """Build the problem and queue/run an eigenmodes analysis.
 
@@ -11601,6 +12800,7 @@ def eigenmodes(
         eigen_k_vector=k_vector,
         eigen_spin_wave_bc=bc,
         eigen_magnetostatic_bc=magnetostatic_bc,
+        eigen_include_mechanics=include_mechanics,
     )
 
     if _capture_binding.current().enabled:
@@ -11611,9 +12811,83 @@ def eigenmodes(
                 default_until_seconds=None,
             )
         )
+        _notify_provenance_stage_committed(None, fallback_kind="eigenmodes")
         return problem
 
     _guard_profile_direct_execution()
     result = Simulation(problem).run()
     _record_result(result)
     return result
+
+
+# Inherit flat-API docstrings onto delegating StudyBuilder / StudyStagesBuilder methods
+# so runtime help() and dsl_schema.v1 share one authoritative docstring source.
+_STUDY_BUILDER_DOC_DELEGATES: tuple[tuple[str, Callable[..., Any]], ...] = (
+    ("engine", engine),
+    ("device", device),
+    ("mode", mode),
+    ("threads", threads),
+    ("parallel_execution", parallel_execution),
+    ("fem_demag_solver", fem_demag_solver),
+    ("cell", cell),
+    ("fdm", fdm),
+    ("boundary_correction", boundary_correction),
+    ("pbc", pbc),
+    ("hmax", hmax),
+    ("fem_order", fem_order),
+    ("build_mesh", build_mesh),
+    ("build_domain_mesh", build_domain_mesh),
+    ("interactive", interactive),
+    ("wait_for_solve", wait_for_solve),
+    ("adaptive_mesh", adaptive_mesh),
+    ("runtime_metadata", runtime_metadata),
+    ("dispersion_validation", dispersion_validation),
+    ("k0_kittel_validation", k0_kittel_validation),
+    ("visualization", visualization),
+    ("demag", demag),
+    ("exchange", exchange),
+    ("disable_exchange", disable_exchange),
+    ("disable_demag", disable_demag),
+    ("thermal_noise", thermal_noise),
+    ("domain_mesh", domain_mesh),
+    ("frozen_magnetic_submesh", frozen_magnetic_submesh),
+    ("geometry", geometry),
+    ("geometry_object", geometry_object),
+    ("solid", solid),
+    ("antenna_object", antenna_object),
+    ("solver", solver),
+    ("b_ext", b_ext),
+    ("save", save),
+    ("save_response", save_response),
+    ("clear_outputs", clear_outputs),
+    ("snapshot", snapshot),
+    ("tableautosave", tableautosave),
+    ("tableadd", tableadd),
+    ("spin_transport", spin_transport),
+    ("run", run),
+    ("run_while", run_while),
+    ("relax", relax),
+    ("minimize", minimize),
+    ("eigenmodes", eigenmodes),
+    ("frequency_response", frequency_response),
+)
+
+for _sb_method_name, _sb_source_fn in _STUDY_BUILDER_DOC_DELEGATES:
+    _sb_method = getattr(StudyBuilder, _sb_method_name, None)
+    if _sb_method is not None:
+        inherit_doc(_sb_source_fn)(_sb_method)
+
+_STUDY_STAGES_DOC_DELEGATES: tuple[tuple[str, Callable[..., Any]], ...] = (
+    ("add_relax", relax),
+    ("add_run", run),
+    ("add_minimize", minimize),
+    ("add_eigenmodes", eigenmodes),
+    ("add_frequency_response", frequency_response),
+    ("add_frequency_response_stage", frequency_response),
+    ("add_save_state", save_state_stage),
+)
+
+for _st_method_name, _st_source_fn in _STUDY_STAGES_DOC_DELEGATES:
+    _st_method = getattr(StudyStagesBuilder, _st_method_name, None)
+    if _st_method is not None:
+        inherit_doc(_st_source_fn)(_st_method)

@@ -16,10 +16,12 @@ const VALID_EXPLORER_TABS = new Set<ExplorerTabId>([
   "model",
   "resources",
   "results",
+  "live-charts",
   "jobs",
   "diagnostics",
   "helper",
   "errors",
+  "script-outline",
 ]);
 
 function currentTabNodeIds(): string[] {

@@ -294,6 +294,7 @@ fn mtj_m12_three_layer_problem(
                 every_seconds: 2.0 * dt_s,
             }],
         },
+        mechanics: None,
     };
     ir.mtj_schema_version = Some("1.0.0".to_string());
 
@@ -614,6 +615,7 @@ fn mtj_m12_planner_legality_and_fail_closed_gates() {
             stage_autosave: None,
             outputs: vec![],
         },
+        mechanics: None,
     };
     let err = plan(&relax).expect_err("Relaxation + STT must remain fail-closed");
     assert!(

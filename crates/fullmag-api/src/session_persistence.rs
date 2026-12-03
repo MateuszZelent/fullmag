@@ -401,6 +401,12 @@ impl From<PersistedCurrentLiveSnapshot> for SessionStateResponse {
             stage_execution_revision: 0,
             simulation_preparation_revision: 0,
             region_realization_revisions: value.region_realization_revisions,
+            applied_script: None,
+            scene_history: std::collections::VecDeque::new(),
+            script_restore_history: std::collections::VecDeque::new(),
+            script_revision: 0,
+            script_binding_id: String::new(),
+            binding_revision: 0,
         }
     }
 }
@@ -544,6 +550,127 @@ fn resolve_session_output_target_for_mapping(
     canonical_directory(parent, "session target parent")?;
     validate_path_components(&target, "session target path")?;
     Ok(target)
+}
+
+/// Resolve the writable target path for `POST /v2/sessions/current/model/script/save`
+/// under Docker DEV read-only source checkout / `FULLMAG_SCRIPT_OUTPUT_ROOT` rules
+/// (Review Focus #4). Rejects `..` traversal, symlink escapes, and read-only container
+/// paths outside the configured writable alias with `403 script_path_read_only_in_container`.
+pub(crate) fn resolve_script_save_target(script_path: &Path) -> Result<PathBuf, ApiError> {
+    let output_root = std::env::var_os(SESSION_OUTPUT_ROOT_ENV).map(PathBuf::from);
+    let source_root = output_root.as_ref().map(|_| {
+        std::env::var_os(SESSION_OUTPUT_SOURCE_DIR_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CONTAINER_SOURCE_ROOT))
+    });
+    let container_ro_source = Path::new(DEFAULT_CONTAINER_SOURCE_ROOT);
+    let ro_source = container_ro_source
+        .is_dir()
+        .then_some(container_ro_source);
+    resolve_script_save_target_for_mapping(
+        script_path,
+        output_root.as_deref().zip(source_root.as_deref()),
+        ro_source,
+    )
+}
+
+pub(crate) fn resolve_script_save_target_for_mapping(
+    script_path: &Path,
+    output_mapping: Option<(&Path, &Path)>,
+    container_ro_source: Option<&Path>,
+) -> Result<PathBuf, ApiError> {
+    let forbidden = |msg: String| {
+        ApiError::with_status_and_code(
+            axum::http::StatusCode::FORBIDDEN,
+            "script_path_read_only_in_container",
+            msg,
+        )
+    };
+    if !script_path.is_absolute() {
+        return Err(forbidden(format!(
+            "script path must be absolute: {}",
+            script_path.display()
+        )));
+    }
+    if script_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(forbidden(format!(
+            "script path contains forbidden parent traversal (`..`): {}",
+            script_path.display()
+        )));
+    }
+    validate_path_components(script_path, "session script")
+        .map_err(|error| forbidden(error.message))?;
+
+    let canonical_script = if script_path.exists() {
+        canonical_regular_file(script_path, "session script")
+            .map_err(|error| forbidden(error.message))?
+    } else {
+        let parent = script_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or_else(|| forbidden("session script has no parent directory".to_string()))?;
+        let file_name = script_path
+            .file_name()
+            .ok_or_else(|| forbidden("session script has no file name".to_string()))?;
+        canonical_directory(parent, "session script parent")
+            .map_err(|error| forbidden(error.message))?
+            .join(file_name)
+    };
+
+    if let Some((output_root, source_root)) = output_mapping {
+        require_absolute_path(output_root, SESSION_OUTPUT_ROOT_ENV)
+            .map_err(|error| forbidden(error.message))?;
+        require_absolute_path(source_root, SESSION_OUTPUT_SOURCE_DIR_ENV)
+            .map_err(|error| forbidden(error.message))?;
+        let canonical_output = canonical_directory(output_root, SESSION_OUTPUT_ROOT_ENV)
+            .map_err(|error| forbidden(error.message))?;
+        let canonical_source = canonical_directory(source_root, SESSION_OUTPUT_SOURCE_DIR_ENV)
+            .map_err(|error| forbidden(error.message))?;
+
+        let target = if canonical_script.starts_with(&canonical_output) {
+            canonical_script
+        } else if let Ok(relative) = canonical_script.strip_prefix(&canonical_source) {
+            if relative
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            {
+                return Err(forbidden(format!(
+                    "mapped script relative path contains traversal: {}",
+                    relative.display()
+                )));
+            }
+            canonical_output.join(relative)
+        } else {
+            return Err(forbidden(format!(
+                "session script `{}` lies outside writable container output mapping `{}`",
+                canonical_script.display(),
+                canonical_source.display()
+            )));
+        };
+
+        validate_target_within_root(&target, &canonical_output, SESSION_OUTPUT_ROOT_ENV)
+            .map_err(|error| forbidden(error.message))?;
+        validate_path_components(&target, "mapped script target")
+            .map_err(|error| forbidden(error.message))?;
+        return Ok(target);
+    }
+
+    if let Some(ro_root) = container_ro_source {
+        if let Ok(canonical_ro) = fs::canonicalize(ro_root) {
+            if canonical_script.starts_with(&canonical_ro) {
+                return Err(forbidden(format!(
+                    "session script `{}` is inside read-only container source checkout `{}` without a writable FULLMAG_SCRIPT_OUTPUT_ROOT alias",
+                    canonical_script.display(),
+                    canonical_ro.display()
+                )));
+            }
+        }
+    }
+
+    Ok(canonical_script)
 }
 
 fn validate_session_output_request(
@@ -4447,24 +4574,90 @@ pub(crate) async fn export_field_state_with_context(
         .as_ref()
         .map(|state| &state.latest_step)
         .ok_or_else(|| ApiError::bad_request("field-state export requires live state"))?;
-    let values = latest
-        .magnetization
-        .as_deref()
-        .ok_or_else(|| ApiError::bad_request("field-state export requires live magnetization"))?;
-    if values.len() % 3 != 0 {
-        return Err(ApiError::bad_request(
-            "live magnetization length must be divisible by 3",
-        ));
-    }
-    let vectors = values
-        .chunks_exact(3)
-        .map(|chunk| [chunk[0], chunk[1], chunk[2]])
-        .collect::<Vec<_>>();
-    if vectors.is_empty() {
-        return Err(ApiError::bad_request(
-            "field-state export requires at least one magnetization vector",
-        ));
-    }
+    let vectors: Vec<[f64; 3]> = if req.quantity_id == "m" {
+        let values = latest
+            .magnetization
+            .as_deref()
+            .ok_or_else(|| ApiError::bad_request("field-state export requires live magnetization"))?;
+        if values.len() % 3 != 0 {
+            return Err(ApiError::bad_request(
+                "live magnetization length must be divisible by 3",
+            ));
+        }
+        let vecs = values
+            .chunks_exact(3)
+            .map(|chunk| [chunk[0], chunk[1], chunk[2]])
+            .collect::<Vec<_>>();
+        if vecs.is_empty() {
+            return Err(ApiError::bad_request(
+                "field-state export requires at least one magnetization vector",
+            ));
+        }
+        vecs
+    } else {
+        // Pure-phonon / mechanical vector field export (e.g. `u`, `u_dot`): zero magnetization required.
+        let field_doc = snapshot.latest_fields.get(&req.quantity_id).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "field-state export requires live field '{}'",
+                req.quantity_id
+            ))
+        })?;
+        let raw_values = field_doc
+            .get("values")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "live field '{}' is missing numeric values array",
+                    req.quantity_id
+                ))
+            })?;
+        let mut vecs = Vec::new();
+        if raw_values.first().is_some_and(serde_json::Value::is_array) {
+            for row in raw_values {
+                let Some(arr) = row.as_array() else {
+                    return Err(ApiError::bad_request("malformed mechanical vector entry"));
+                };
+                if arr.len() != 3 {
+                    return Err(ApiError::bad_request(
+                        "mechanical field-state vector entry must have 3 components",
+                    ));
+                }
+                let x = arr[0]
+                    .as_f64()
+                    .ok_or_else(|| ApiError::bad_request("non-numeric vector component"))?;
+                let y = arr[1]
+                    .as_f64()
+                    .ok_or_else(|| ApiError::bad_request("non-numeric vector component"))?;
+                let z = arr[2]
+                    .as_f64()
+                    .ok_or_else(|| ApiError::bad_request("non-numeric vector component"))?;
+                vecs.push([x, y, z]);
+            }
+        } else {
+            if raw_values.len() % 3 != 0 {
+                return Err(ApiError::bad_request(
+                    "flat mechanical vector field length must be divisible by 3",
+                ));
+            }
+            let mut flat = Vec::with_capacity(raw_values.len());
+            for elem in raw_values {
+                flat.push(
+                    elem.as_f64()
+                        .ok_or_else(|| ApiError::bad_request("non-numeric vector component"))?,
+                );
+            }
+            for chunk in flat.chunks_exact(3) {
+                vecs.push([chunk[0], chunk[1], chunk[2]]);
+            }
+        }
+        if vecs.is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "field-state export for '{}' requires at least one mechanical vector",
+                req.quantity_id
+            )));
+        }
+        vecs
+    };
     let artifact_dir = std::path::PathBuf::from(&snapshot.session.artifact_dir);
     let field_revision = field_revision(snapshot);
     let export_grid_shape = active_domain_grid(snapshot).filter(|dims| {
@@ -5796,9 +5989,14 @@ fn checkpoint_compatibility(snapshot: &SessionStateResponse) -> CheckpointCompat
 
 fn validate_supported_field_state_export(req: &FieldStateExportRequest) -> Result<(), ApiError> {
     normalize_field_state_export_format(&req.format)?;
-    if req.quantity_id != "m" || req.target.kind != "object" {
+    let supported_qty = matches!(req.quantity_id.as_str(), "m" | "u" | "u_dot");
+    let supported_target = matches!(
+        req.target.kind.as_str(),
+        "object" | "mechanical_domain" | "domain"
+    );
+    if !supported_qty || !supported_target {
         return Err(ApiError::bad_request(
-            "field-state export currently supports object quantity 'm'",
+            "field-state export supports quantities 'm', 'u', or 'u_dot' on target kind 'object', 'mechanical_domain', or 'domain'",
         ));
     }
     Ok(())

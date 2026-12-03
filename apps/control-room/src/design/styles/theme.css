@@ -44,6 +44,15 @@
   --fm-accent-strong: #b4befe;
   --fm-accent-soft: #2a2d52;
 
+  /* Analyze Studio domain accent (Catppuccin Mocha Mauve; WCAG AA text via --fm-mauve-text) */
+  --fm-analyze-accent: var(--fm-chart-mauve);
+  --fm-analyze-accent-text: var(--fm-mauve-text);
+  --fm-analyze-accent-soft: #2f2445;
+  --fm-workspace-surface: live;
+  --fm-surface-accent: var(--fm-accent);
+  --fm-surface-accent-text: var(--fm-accent-text);
+  --fm-surface-accent-soft: var(--fm-accent-soft);
+
   --fm-chart-blue:    #89b4fa;
   --fm-surface-magnetic: var(--fm-chart-blue);
   --fm-chart-green:   #a6e3a1;
@@ -124,7 +133,27 @@
   --fm-viewport-thumb-bg: #11111b;
   --fm-viewport-thumb-text: #a6adc8; /* 7.9:1 on the thumbnail frame */
 
+  /* CodeMirror 6 script editor & syntax palette (WCAG 1.4.3 >= 4.50:1 across bg, active line, selection, diff). */
+  --fm-editor-bg: #11111b;
+  --fm-editor-gutter: #181825;
+  --fm-editor-gutter-text: #9399b2;
+  --fm-editor-active-line: rgb(137 180 250 / 0.08);
+  --fm-editor-selection: rgb(137 180 250 / 0.22);
+  --fm-editor-diff-add: rgb(166 227 161 / 0.14);
+  --fm-editor-diff-mod: rgb(249 226 175 / 0.14);
+  --fm-editor-diff-del: rgb(243 139 168 / 0.14);
+  --fm-editor-flash: rgb(137 180 250 / 0.26);
+  --fm-syntax-keyword: #cba6f7;
+  --fm-syntax-function: #89b4fa;
   --fm-syntax-string: #a6e3a1;
+  --fm-syntax-number: #fab387;
+  --fm-syntax-constant: #f9e2af;
+  --fm-syntax-property: #89dceb;
+  --fm-syntax-comment: #a6adc8;
+  --fm-syntax-cell: #b4befe;
+  --fm-syntax-operator: #94e2d5;
+  --fm-syntax-decorator: #f5c2e7;
+
   --fm-surface-3: #313244;
 
   --fm-shadow-panel: 0 12px 34px rgb(0 0 0 / 40%);
@@ -226,6 +255,15 @@
   --fm-accent-strong: #7287fd;
   --fm-accent-soft: #d3e5fd;
 
+  /* Analyze Studio domain accent (Catppuccin Latte Mauve; WCAG AA text via --fm-mauve-text #7218df) */
+  --fm-analyze-accent: var(--fm-chart-mauve);
+  --fm-analyze-accent-text: var(--fm-mauve-text);
+  --fm-analyze-accent-soft: #ede0fe;
+  --fm-workspace-surface: live;
+  --fm-surface-accent: var(--fm-accent);
+  --fm-surface-accent-text: var(--fm-accent-text);
+  --fm-surface-accent-soft: var(--fm-accent-soft);
+
   --fm-chart-blue:    #1e66f5;
   --fm-surface-magnetic: var(--fm-chart-blue);
   --fm-chart-green:   #40a02b;
@@ -305,7 +343,27 @@
   --fm-viewport-thumb-bg: #11111b;
   --fm-viewport-thumb-text: #a6adc8;
 
+  /* CodeMirror 6 script editor & syntax palette (WCAG 1.4.3 >= 4.50:1 across bg, active line, selection, diff). */
+  --fm-editor-bg: #f9fafc;
+  --fm-editor-gutter: #eef0f6;
+  --fm-editor-gutter-text: #585c71;
+  --fm-editor-active-line: rgb(30 102 245 / 0.07);
+  --fm-editor-selection: rgb(30 102 245 / 0.16);
+  --fm-editor-diff-add: rgb(52 134 34 / 0.12);
+  --fm-editor-diff-mod: rgb(168 104 8 / 0.12);
+  --fm-editor-diff-del: rgb(210 15 57 / 0.12);
+  --fm-editor-flash: rgb(30 102 245 / 0.22);
+  --fm-syntax-keyword: #7218df;
+  --fm-syntax-function: #044ee0;
   --fm-syntax-string: #256b15;
+  --fm-syntax-number: #a13b00;
+  --fm-syntax-constant: #865006;
+  --fm-syntax-property: #036397;
+  --fm-syntax-comment: #585c71;
+  --fm-syntax-cell: #3644bd;
+  --fm-syntax-operator: #09676c;
+  --fm-syntax-decorator: #9d1d78;
+
   --fm-surface-3: #e6e9ef;
 
   --fm-shadow-panel: 0 14px 40px rgb(76 79 105 / 10%);

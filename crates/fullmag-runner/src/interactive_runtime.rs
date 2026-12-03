@@ -1992,6 +1992,7 @@ impl InteractiveFdmPreviewRuntime {
                         .to_string(),
             });
         };
+        crate::validate_fdm_plan_mechanics_execution_support(fdm)?;
         let resolution = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, fdm)?;
         Self::from_fdm_plan(
             fdm,
@@ -2006,6 +2007,7 @@ impl InteractiveFdmPreviewRuntime {
         problem: &ProblemIR,
         plan: &FdmPlanIR,
     ) -> Result<Self, RunError> {
+        crate::validate_fdm_plan_mechanics_execution_support(plan)?;
         let resolution = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, plan)?;
         Self::from_fdm_plan(
             plan,
@@ -2023,6 +2025,7 @@ impl InteractiveFdmPreviewRuntime {
         requested_device: &str,
         execution_mode: fullmag_ir::ExecutionMode,
     ) -> Result<Self, RunError> {
+        crate::validate_fdm_plan_mechanics_execution_support(plan)?;
         let _ = (requested_device, execution_mode);
         let inner = match engine {
             FdmEngine::CpuReference => {
@@ -2032,7 +2035,9 @@ impl InteractiveFdmPreviewRuntime {
                 } else {
                     None
                 };
-                let fft_workspace = problem.create_workspace();
+                let fft_workspace = problem.try_create_workspace().map_err(|error| RunError {
+                    message: error.to_string(),
+                })?;
                 let integrator_buffers = problem.create_integrator_buffers();
                 let mut provenance = cpu_execution_provenance(plan)?;
                 provenance.fdm_cpu_state_layout = Some(FdmCpuStateLayoutProvenance::from_problem(
@@ -2055,6 +2060,11 @@ impl InteractiveFdmPreviewRuntime {
                     total_steps: 0,
                 })
             }
+            FdmEngine::CpuNativeHpc => {
+                return Err(RunError {
+                    message: "interactive live preview is not supported on fdm_cpu_native_hpc; use batch execution or fdm_cpu_reference".to_string(),
+                });
+            }
             FdmEngine::CudaFdm => {
                 #[cfg(feature = "cuda")]
                 {
@@ -2076,7 +2086,7 @@ impl InteractiveFdmPreviewRuntime {
                         .transpose()?;
                     let backend = NativeFdmBackend::create(plan)?;
                     let device_info = backend.device_info()?;
-                    let mut provenance = cuda_execution_provenance(plan, &device_info)?;
+                    let mut provenance = cuda_execution_provenance(plan, &device_info, &backend)?;
                     let (receipt_lifecycle, initial_receipt) =
                         FdmGpuReceiptLifecycle::begin(&backend, requested_device, execution_mode)?;
                     provenance.fdm_gpu_execution_receipt = Some(initial_receipt);
@@ -2262,6 +2272,7 @@ impl InteractiveFdmPreviewRuntime {
         interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
         on_step: &mut dyn FnMut(StepUpdate) -> StepAction,
     ) -> Result<RunResult, RunError> {
+        crate::validate_fdm_plan_mechanics_execution_support(plan)?;
         match &mut self.inner {
             InteractiveFdmPreviewRuntimeInner::Cpu(runtime) => runtime.execute_with_live_preview(
                 plan,
@@ -2297,6 +2308,7 @@ impl InteractiveFdmPreviewRuntime {
         artifact_writer: Option<ArtifactPipelineSender>,
         on_step: &mut dyn FnMut(StepUpdate) -> StepAction,
     ) -> Result<ExecutedRun, RunError> {
+        crate::validate_fdm_plan_mechanics_execution_support(plan)?;
         match &mut self.inner {
             InteractiveFdmPreviewRuntimeInner::Cpu(runtime) => runtime
                 .execute_with_live_preview_streaming(
@@ -2347,6 +2359,7 @@ impl InteractiveFemPreviewRuntime {
                         .to_string(),
             });
         };
+        crate::validate_fem_plan_mechanics_execution_support(fem)?;
         let resolution = dispatch::resolve_fem_engine_for_plan_with_trail(problem, fem, false)?;
         eprintln!(
             "[fullmag-runner] interactive FEM engine: resolved_engine_id={} fallback={:?}",
@@ -2369,6 +2382,7 @@ impl InteractiveFemPreviewRuntime {
         stage_asset: Option<&crate::types::StageFemMeshAsset>,
         preview_enabled: bool,
     ) -> Result<Self, RunError> {
+        crate::validate_fem_plan_mechanics_execution_support(plan)?;
         let resolution =
             dispatch::resolve_fem_engine_for_plan_with_trail(problem, plan, preview_enabled)?;
         eprintln!(
@@ -2394,6 +2408,7 @@ impl InteractiveFemPreviewRuntime {
         stage_asset: Option<&crate::types::StageFemMeshAsset>,
         execution_mode: fullmag_ir::ExecutionMode,
     ) -> Result<Self, RunError> {
+        crate::validate_fem_plan_mechanics_execution_support(plan)?;
         #[cfg(not(feature = "fem-gpu"))]
         {
             let _ = (
@@ -2593,6 +2608,7 @@ impl InteractiveFemPreviewRuntime {
         interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
         on_step: &mut dyn FnMut(StepUpdate) -> StepAction,
     ) -> Result<RunResult, RunError> {
+        crate::validate_fem_plan_mechanics_execution_support(plan)?;
         match &mut self.inner {
             InteractiveFemPreviewRuntimeInner::Cpu(runtime) => runtime.execute_with_live_preview(
                 plan,
@@ -2625,6 +2641,7 @@ impl InteractiveFemPreviewRuntime {
         interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
         on_step: &mut dyn FnMut(StepUpdate) -> StepAction,
     ) -> Result<ExecutedRun, RunError> {
+        crate::validate_fem_plan_mechanics_execution_support(plan)?;
         match &mut self.inner {
             InteractiveFemPreviewRuntimeInner::Cpu(runtime) => runtime
                 .execute_with_live_preview_streaming(
@@ -6446,6 +6463,7 @@ fn cpu_execution_provenance(plan: &FdmPlanIR) -> Result<ExecutionProvenance, Run
         fdm_fft_execution,
         fem_gpu_execution_receipt: None,
         fem_gpu_minimizer_execution_receipt: None,
+        fem_mech_submesh_node_indices: None,
         executed_physics_kinds: if timestep_policy.is_some()
             && (plan.zhang_li_formula_version.is_some()
                 || plan.slonczewski_formula_version.is_some()
@@ -6532,6 +6550,10 @@ fn cpu_execution_provenance(plan: &FdmPlanIR) -> Result<ExecutionProvenance, Run
         effective_fem_omp_threads: None,
         fem_poisson_demag: None,
         fem_bem_demag: None,
+        resolved_realization: None,
+        resolved_linear_solver: None,
+        fdm_cpu_native_hpc: None,
+        gpu_selection: None,
     })
 }
 
@@ -6539,9 +6561,9 @@ fn cpu_execution_provenance(plan: &FdmPlanIR) -> Result<ExecutionProvenance, Run
 fn cuda_execution_provenance(
     plan: &FdmPlanIR,
     device_info: &crate::fdm::gpu::cuda::native::DeviceInfo,
+    backend: &NativeFdmBackend,
 ) -> Result<ExecutionProvenance, RunError> {
-    let fdm_fft_execution =
-        crate::fdm::resolve_cuda_fft_execution_for_demag(plan.enable_demag, plan.fft.as_ref())?;
+    let fdm_fft_execution = backend.fft_execution_provenance(plan)?;
     let timestep_policy =
         if crate::fem::relax::algorithm::native_step_control(plan.relaxation.as_ref()).is_some() {
             None
@@ -6560,6 +6582,7 @@ fn cuda_execution_provenance(
         fdm_cpu_state_layout: None,
         fem_gpu_execution_receipt: None,
         fem_gpu_minimizer_execution_receipt: None,
+        fem_mech_submesh_node_indices: None,
         fdm_gpu_execution_receipt: None,
         fdm_gpu_step_transaction_telemetry: None,
         fdm_gpu_observation_policy: None,
@@ -6666,6 +6689,10 @@ fn cuda_execution_provenance(
         effective_fem_omp_threads: None,
         fem_poisson_demag: None,
         fem_bem_demag: None,
+        resolved_realization: None,
+        resolved_linear_solver: None,
+        fdm_cpu_native_hpc: None,
+        gpu_selection: None,
     })
 }
 
@@ -6706,6 +6733,7 @@ fn fem_gpu_execution_provenance(
         fdm_fft_execution: None,
         fem_gpu_execution_receipt: None,
         fem_gpu_minimizer_execution_receipt: None,
+        fem_mech_submesh_node_indices: None,
         fem_eigen_execution_resolution: None,
         fem_eigen_native_execution_attestation: None,
         executed_physics_kinds: if timestep_policy.is_some() && plan.spin_torque_contract.is_some()
@@ -6843,6 +6871,10 @@ fn fem_gpu_execution_provenance(
         effective_fem_omp_threads: None,
         fem_poisson_demag: None,
         fem_bem_demag: None,
+        resolved_realization: None,
+        resolved_linear_solver: None,
+        fdm_cpu_native_hpc: None,
+        gpu_selection: None,
     };
     crate::relaxation::apply_energy_minimizer_provenance(&mut provenance, plan.relaxation.as_ref());
     crate::relaxation::apply_fem_direct_minimizer_policy_provenance(

@@ -1,14 +1,18 @@
 import { act, type ComponentProps, type ReactNode } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   MODEL_READINESS_PATH,
   MODEL_SCENE_PATH,
+  PLATFORM_GPUS_PATH,
   SESSIONS_PATH,
   SESSION_CURRENT_PATH,
   PLATFORM_OUTPUT_STORAGE_PATH,
 } from "../api/apiPaths";
+import type {
+  PlatformCapabilitiesResource,
+  PlatformGpuInventoryResource,
+} from "../api/apiTypes";
 import { PendingFormRegistry } from "../authoring/PendingFormRegistry";
 import { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
@@ -19,14 +23,30 @@ import {
   findElement,
   findElements,
   installSimulationPreparationTestDom,
+  TestElement,
   TestEvent,
-  type TestElement,
 } from "./simulationPreparationTestDom.test-support";
 
 import { cancelDomainSetupNavigation, pendingDomainSetupNavigation } from "./domainSetupNavigation";
 import { NewProblemDialog } from "./NewProblemDialog";
 
-const sessionReadbackState = vi.hoisted(() => ({
+const DEFAULT_STORAGE_RESOURCE = {
+  data: {
+    output_parent: "C:/simulations",
+    temp_parent: "C:/simulations/.fullmag-tmp",
+    data_format: "zarr" as const,
+    cleanup: "on_success" as const,
+    existing_output: "timestamp" as const,
+    supported_formats: ["zarr"] as ("zarr" | "hdf5")[],
+    hdf5_unavailable_reason: "HDF5 unavailable in this runtime",
+  },
+  status: "ready" as "ready" | "loading" | "error" | "idle",
+  error: null as { message: string } | null,
+  refetch: vi.fn(),
+  revision: null as string | null,
+};
+
+const testMockState = vi.hoisted(() => ({
   identity: null as {
     requestScopeEpoch: string;
     sessionEpoch: string;
@@ -41,6 +61,7 @@ const sessionReadbackState = vi.hoisted(() => ({
       status: string;
     }>;
   } | null,
+  storageDefaults: null as typeof DEFAULT_STORAGE_RESOURCE | null,
 }));
 
 vi.mock("@/shared/ui/Dialog", () => ({
@@ -56,29 +77,24 @@ vi.mock("@/shared/ui/Dialog", () => ({
 }));
 
 vi.mock("../resources/useOutputStorageDefaults", () => ({
-  useOutputStorageDefaults: () => ({
-    data: { output_parent: "C:/simulations", temp_parent: "C:/simulations/.fullmag-tmp",
-      data_format: "zarr", cleanup: "on_success", existing_output: "timestamp",
-      supported_formats: ["zarr"], hdf5_unavailable_reason: "HDF5 unavailable in this runtime" },
-    status: "ready", error: null, refetch: vi.fn(), revision: null,
-  }),
+  useOutputStorageDefaults: () => testMockState.storageDefaults ?? DEFAULT_STORAGE_RESOURCE,
 }));
 
 vi.mock("../resources/useSessionStatus", () => ({
   SESSION_STATUS_RESOURCE_KEY: "session:status",
-  useSessionResourceIdentity: () => sessionReadbackState.identity,
+  useSessionResourceIdentity: () => testMockState.identity,
 }));
 
 vi.mock("../resources/useSessionCollection", () => ({
   useSessionCollection: () => ({
     resource: {
-      data: sessionReadbackState.sessions,
+      data: testMockState.sessions,
       error: null,
       refetch: vi.fn(),
       revision: null,
-      status: sessionReadbackState.sessions ? "ready" : "loading",
+      status: testMockState.sessions ? "ready" : "loading",
     },
-    state: sessionReadbackState.sessions ? "ready" : "loading",
+    state: testMockState.sessions ? "ready" : "loading",
   }),
 }));
 
@@ -92,8 +108,9 @@ vi.mock("@/shared/ui/Select", () => ({
 
 afterEach(() => {
   vi.restoreAllMocks();
-  sessionReadbackState.identity = null;
-  sessionReadbackState.sessions = null;
+  testMockState.identity = null;
+  testMockState.sessions = null;
+  testMockState.storageDefaults = null;
 });
 
 describe("NewProblemDialog", () => {
@@ -129,6 +146,167 @@ describe("NewProblemDialog", () => {
       );
       expect(findRadio(body, "Configure later").getAttribute("aria-checked")).toBe("true");
       expect(findRadio(body, "Configure now").getAttribute("aria-checked")).toBe("false");
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("allows selecting Single (f32) for FDM, displays CPU/GPU availability, and submits GPU/single", async () => {
+    const create = vi.fn(async () => createResponse(3));
+    const { body, dispose } = await mountDialog({ create });
+
+    try {
+      expect(findRadio(body, "Double (f64)").getAttribute("aria-checked")).toBe("true");
+      expect(findRadio(body, "Single (f32)").getAttribute("aria-checked")).toBe("false");
+
+      await act(async () => findRadio(body, "Single (f32)").click());
+
+      expect(body.textContent).toContain("Preparation preview · GPU · Single precision");
+      expect(body.textContent).toContain("CPU solver supports Double (f64) only.");
+      expect(body.textContent).toContain("Available · initial");
+
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          backend: "fdm",
+          device: "gpu",
+          precision: "single",
+        }),
+      );
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("blocks FEM Single (f32) with an explicit explanation and one-click switch back to Double (f64)", async () => {
+    const create = vi.fn(async () => createResponse(3));
+    const { body, dispose } = await mountDialog({ create });
+
+    try {
+      await act(async () => findRadio(body, "FEM").click());
+      await act(async () => findRadio(body, "Single (f32)").click());
+
+      const createButton = findButton(body, "Create simulation");
+      expect(createButton.disabled).toBe(true);
+      const describedById = createButton.getAttribute("aria-describedby");
+      expect(describedById).toBeTruthy();
+
+      const blockerCopy = findElement(
+        body,
+        (element) => element.getAttribute("id") === describedById,
+        "blocking reason summary",
+      );
+      expect(blockerCopy.textContent).toContain("Cannot create simulation yet");
+      expect(blockerCopy.textContent).toContain("Single precision (f32) is not available for FEM yet.");
+
+      const switchButton = findButton(body, "Switch to Double (f64)");
+      await act(async () => switchButton.click());
+
+      expect(findRadio(body, "Double (f64)").getAttribute("aria-checked")).toBe("true");
+      expect(findButton(body, "Create simulation").disabled).toBe(false);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("surfaces live runtime GPU unavailability when FDM Single (f32) is unavailable", async () => {
+    const create = vi.fn(async () => createResponse(3));
+    const capabilities: PlatformCapabilitiesResource = {
+      profile_version: "2026-04-06",
+      engines: [
+        {
+          backend: "fdm",
+          device: "cpu",
+          mode: "strict",
+          precision: "double",
+          public: true,
+          runtime_family: "cpu-reference",
+          runtime_version: "0.2.0",
+          stability: "production",
+          status: "available",
+          status_reason: null,
+          worker: "fdm-cpu",
+        },
+        {
+          backend: "fdm",
+          device: "gpu",
+          mode: "strict",
+          precision: "single",
+          public: false,
+          runtime_family: "fdm-cuda",
+          runtime_version: "0.2.0",
+          stability: "production",
+          status: "unavailable",
+          status_reason: "CUDA runtime driver not detected.",
+          worker: "fdm-gpu",
+        },
+      ],
+    };
+
+    const { body, dispose } = await mountDialog({ capabilities, create });
+
+    try {
+      await act(async () => findRadio(body, "Single (f32)").click());
+
+      expect(findButton(body, "Create simulation").disabled).toBe(true);
+      expect(body.textContent).toContain("CUDA runtime driver not detected.");
+      expect(findButton(body, "Switch to Double (f64)")).toBeTruthy();
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("explains storage load failure clearly and unblocks creation when manual paths are entered", async () => {
+    const refetch = vi.fn();
+    testMockState.storageDefaults = {
+      data: null as unknown as typeof DEFAULT_STORAGE_RESOURCE.data,
+      status: "error",
+      error: { message: "unable to open database file: /user-data/workspace.db" },
+      refetch,
+      revision: null,
+    };
+    const create = vi.fn(async () => createResponse(5));
+    const { body, dispose } = await mountDialog({ create });
+
+    try {
+      const createButton = findButton(body, "Create simulation");
+      expect(createButton.disabled).toBe(true);
+      expect(body.textContent).toContain("Saved storage defaults could not be loaded.");
+      expect(body.textContent).toContain("unable to open database file: /user-data/workspace.db");
+      expect(body.textContent).toContain("Cannot create simulation yet");
+      expect(body.textContent).toContain("Results directory is empty and saved storage defaults failed to load.");
+
+      const outputInput = findElement(
+        body,
+        (element) => element.getAttribute("id") === "fm-new-problem-output",
+        "Results directory input",
+      );
+      expect(outputInput.getAttribute("aria-invalid")).toBe("true");
+
+      await act(async () => {
+        setInputValue(outputInput, "/state/runs/projects");
+      });
+
+      expect(outputInput.getAttribute("aria-invalid")).toBe("false");
+      expect(findButton(body, "Create simulation").disabled).toBe(false);
+
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          backend: "fdm",
+          device: "cpu",
+          precision: "double",
+          output_storage: expect.objectContaining({
+            data_format: "zarr",
+            output_dir: expect.stringMatching(/^\/state\/runs\/projects\/.*\/results\.zarr$/),
+            temp_dir: "/state/runs/projects/.fullmag-tmp",
+          }),
+        }),
+      );
     } finally {
       await dispose();
     }
@@ -260,7 +438,7 @@ describe("NewProblemDialog", () => {
     }
   });
 
-  it("requires explicit shared-checkbox confirmation before replacement", async () => {
+  it("requires explicit shared-checkbox confirmation before replacement and explains why", async () => {
     const create = vi.fn(async () => createResponse(9));
     const { body, dispose } = await mountDialog({ create, hasActiveSession: true });
 
@@ -272,6 +450,9 @@ describe("NewProblemDialog", () => {
       ).at(-1)!;
       expect(checkbox).toBeTruthy();
       expect(createButton.disabled).toBe(true);
+      expect(createButton.getAttribute("aria-describedby")).toBeTruthy();
+      expect(body.textContent).toContain("Cannot create simulation yet");
+      expect(body.textContent).toContain("Confirm replacing the active simulation to continue.");
 
       Object.assign(checkbox!, { checked: true });
       await act(async () => {
@@ -339,6 +520,98 @@ describe("NewProblemDialog", () => {
       await dispose();
     }
   });
+
+  it("surfaces multi-GPU hardware banner and submits session_reserved GPU selection when reserved", async () => {
+    const create = vi.fn(async () => createResponse(3, "session-gpu-reserved"));
+    const gpus: PlatformGpuInventoryResource = {
+      schema_version: "fullmag.platform_gpus.v1",
+      status: "available",
+      sample_time_unix_ms: 1_700_000_000_000,
+      compiled_cuda_architectures: ["86-real"],
+      devices: [
+        {
+          uuid: "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f",
+          host_index: 0,
+          cuda_ordinal: 0,
+          name: "NVIDIA GeForce RTX 3080",
+          pci_bus_id: "0000:09:00.0",
+          compute_capability: "8.6",
+          compute_capability_major: 8,
+          compute_capability_minor: 6,
+          memory_total_bytes: 10 * 1024 ** 3,
+          memory_free_bytes: 9 * 1024 ** 3,
+          memory_used_bytes: 1 * 1024 ** 3,
+          utilization_gpu_percent: 2,
+          utilization_memory_percent: 1,
+          temperature_c: 42,
+          arch_compatible: true,
+          policy_allowed: true,
+          eligibility: "available",
+          eligibility_reason: "Eligible",
+          score: 85,
+        },
+        {
+          uuid: "GPU-29800bbf-865d-2464-c143-8caef386f74a",
+          host_index: 1,
+          cuda_ordinal: null,
+          name: "NVIDIA GeForce RTX 2080 Ti",
+          pci_bus_id: "0000:41:00.0",
+          compute_capability: "7.5",
+          compute_capability_major: 7,
+          compute_capability_minor: 5,
+          memory_total_bytes: 11 * 1024 ** 3,
+          memory_free_bytes: 11 * 1024 ** 3,
+          memory_used_bytes: 0,
+          utilization_gpu_percent: 0,
+          utilization_memory_percent: 0,
+          temperature_c: 32,
+          arch_compatible: false,
+          arch_compatibility_reason: "sm_75 is incompatible with 86-real",
+          policy_allowed: true,
+          eligibility: "incompatible_architecture",
+          eligibility_reason: "sm_75 is incompatible with 86-real",
+          score: 0,
+        },
+      ],
+      active_reservations: [],
+      recommended_gpu_uuid: "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f",
+      recommendation_reason: "Selected GPU 0 (RTX 3080)",
+    };
+
+    const { body, dispose, invalidations } = await mountDialog({ create, gpus });
+
+    try {
+      expect(body.textContent).toContain("2 NVIDIA GPUs detected (recommended: RTX 3080)");
+
+      await act(async () => findButton(body, "Reserve GPU for session").click());
+
+      expect(body.textContent).toContain("Preparation preview · GPU · Double precision");
+      expect(body.textContent).toContain("RTX 3080");
+      expect(body.textContent).toContain("sm_75 incompatible");
+
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          backend: "fdm",
+          device: "gpu",
+          precision: "double",
+          gpu_selection: expect.objectContaining({
+            selector: "any_compatible",
+            selection_policy: "auto",
+            allocation_mode: "session_reserved",
+          }),
+        }),
+      );
+      expect(invalidations.invalidate).toHaveBeenCalledWith(
+        PLATFORM_GPUS_PATH,
+        "session:session-gpu-reserved",
+      );
+    } finally {
+      await dispose();
+    }
+  });
 });
 
 interface CreateResponse {
@@ -382,15 +655,24 @@ function createResponse(
 }
 
 async function mountDialog({
+  capabilities,
   create,
+  gpus,
   hasActiveSession = false,
 }: {
+  capabilities?: PlatformCapabilitiesResource;
   create: (input: unknown) => Promise<CreateResponse>;
+  gpus?: PlatformGpuInventoryResource;
   hasActiveSession?: boolean;
 }) {
   const dom = installSimulationPreparationTestDom();
   const container = dom.document.createElement("div");
   dom.document.body.appendChild(container);
+  Object.assign(dom.document, {
+    getElementById: (id: string) =>
+      findElements(dom.document.body, (element) => element.getAttribute("id") === id)[0] ?? null,
+  });
+  const { createRoot } = await import("react-dom/client");
   const root = createRoot(container as unknown as Element);
   const bus = new EventBus<KernelEventMap>();
   const invalidations = {
@@ -399,8 +681,17 @@ async function mountDialog({
   };
   const layout = { setPanelVisible: vi.fn() };
   const selection = { set: vi.fn() };
+  const platformApi: Record<string, unknown> = {
+    saveOutputStorageDefaults: vi.fn(async () => ({})),
+  };
+  if (capabilities) {
+    platformApi.capabilities = vi.fn(async () => capabilities);
+  }
+  if (gpus) {
+    platformApi.gpus = vi.fn(async () => gpus);
+  }
   const kernel = {
-    api: { sessions: { create }, platform: { saveOutputStorageDefaults: vi.fn(async () => ({})) } },
+    api: { sessions: { create }, platform: platformApi },
     bus,
     layout,
     // Creation goes through the pending-form guard, which needs the real registry.
@@ -456,6 +747,16 @@ function findRadio(body: TestElement, name: string): TestElement {
 
 function findBySlot(body: TestElement, slot: string): TestElement | null {
   return findElements(body, (element) => element.getAttribute("data-slot") === slot)[0] ?? null;
+}
+
+function setInputValue(input: TestElement, value: string): void {
+  const typedInput = input as TestElement & { type?: string };
+  typedInput.type ??= input.getAttribute("type") ?? "text";
+  const setter = Object.getOwnPropertyDescriptor(TestElement.prototype, "value")?.set;
+  if (!setter) throw new Error("Missing test input value setter");
+  setter.call(input, value);
+  input.dispatchEvent(new TestEvent("input", { bubbles: true }));
+  input.dispatchEvent(new TestEvent("change", { bubbles: true }));
 }
 
 async function settle(): Promise<void> {

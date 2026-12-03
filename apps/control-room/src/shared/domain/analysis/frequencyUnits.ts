@@ -8,9 +8,14 @@ export function formatFrequencyHz(valueHz: number | null | undefined): string {
 
 export function formatFrequencyRangeHz(valuesHz: readonly number[]): string {
   if (!valuesHz.length) return "not available";
-  return `${formatFrequencyHz(Math.min(...valuesHz))}-${formatFrequencyHz(
-    Math.max(...valuesHz),
-  )}`;
+  let minHz = Number.POSITIVE_INFINITY;
+  let maxHz = Number.NEGATIVE_INFINITY;
+  for (const value of valuesHz) {
+    if (!Number.isFinite(value)) return `${formatFrequencyHz(Number.NaN)}-${formatFrequencyHz(Number.NaN)}`;
+    if (value < minHz) minHz = value;
+    if (value > maxHz) maxHz = value;
+  }
+  return `${formatFrequencyHz(minHz)}-${formatFrequencyHz(maxHz)}`;
 }
 
 export function formatFrequencyRangeBoundsHz(

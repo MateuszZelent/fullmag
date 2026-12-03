@@ -86,28 +86,33 @@ study.objects.mesh.defaults(
 )
 study.build_domain_mesh()
 study.solver(dt=1e-13, g=2.115)
-study.tableautosave(
-    1e-12,
-    quantities=[
-        "time",
-        "step",
-        "mx",
-        "my",
-        "mz",
-        "e_ex",
-        "e_demag",
-        "E_total",
-        "max_h_demag",
-        "max_torque",
-    ],
-)
-study.save("m", every=10e-12)
-study.save("H_demag", every=10e-12)
-study.save("H_eff", every=10e-12)
-study.save("demag_phi", every=10e-12)
 
 study.stages.add_relax(
     algorithm="projected_gradient_bb",
     max_steps=120,
     tolA=5.0e2,  # A/m
+).autosave(
+    fm.StageAutosave(
+        table=fm.TableAutosave(
+            every_steps=10,
+            quantities=[
+                "time",
+                "step",
+                "mx",
+                "my",
+                "mz",
+                "e_ex",
+                "e_demag",
+                "E_total",
+                "max_h_demag",
+                "max_torque",
+            ],
+        ),
+        fields=[
+            fm.FieldAutosave("m", every_steps=10),
+            fm.FieldAutosave("H_demag", every_steps=10),
+            fm.FieldAutosave("H_eff", every_steps=10),
+            fm.FieldAutosave("demag_phi", every_steps=10),
+        ],
+    )
 )

@@ -331,6 +331,56 @@ function kSamplingForFrequencyContext(
   };
 }
 
+const UNICODE_MINUS = "\u2212";
+const THIN_SPACE = "\u2009";
+
+export function formatPhysicalFrequencySi(frequencyHz: number): string {
+  if (!Number.isFinite(frequencyHz)) return "";
+  const sign = frequencyHz < 0 ? UNICODE_MINUS : "";
+  const absHz = Math.abs(frequencyHz);
+  if (absHz >= 1e12) return `${sign}${(absHz / 1e12).toFixed(2)}${THIN_SPACE}THz`;
+  if (absHz >= 1e9) return `${sign}${(absHz / 1e9).toFixed(2)}${THIN_SPACE}GHz`;
+  if (absHz >= 1e6) return `${sign}${(absHz / 1e6).toFixed(2)}${THIN_SPACE}MHz`;
+  if (absHz >= 1e3) return `${sign}${(absHz / 1e3).toFixed(2)}${THIN_SPACE}kHz`;
+  return `${sign}${absHz.toFixed(1)}${THIN_SPACE}Hz`;
+}
+
+export function formatPhysicalModeLeafLabel(
+  rawModeIndex: number,
+  frequencyHz: number,
+  kPathCoordinateRadPerM?: number,
+): string {
+  const modeNumber =
+    Number.isFinite(rawModeIndex) && rawModeIndex >= 0
+      ? Math.floor(rawModeIndex) + 1
+      : 1;
+  const freqLabel = formatPhysicalFrequencySi(frequencyHz);
+  const base = freqLabel ? `Mode ${modeNumber} · ${freqLabel}` : `Mode ${modeNumber}`;
+  if (
+    typeof kPathCoordinateRadPerM === "number" &&
+    Number.isFinite(kPathCoordinateRadPerM) &&
+    Math.abs(kPathCoordinateRadPerM) > 1e-6
+  ) {
+    const kRadPerUm = kPathCoordinateRadPerM / 1e6;
+    const sign = kRadPerUm < 0 ? UNICODE_MINUS : "";
+    return `${base} · k = ${sign}${Math.abs(kRadPerUm).toFixed(1)}${THIN_SPACE}rad/µm`;
+  }
+  return base;
+}
+
+export function formatPhysicalResponseLeafLabel(
+  frequencyHz: number,
+  frequencyIndex?: number,
+): string {
+  const freqLabel = formatPhysicalFrequencySi(frequencyHz);
+  if (freqLabel) return `Response · ${freqLabel}`;
+  const oneBased =
+    typeof frequencyIndex === "number" && Number.isFinite(frequencyIndex) && frequencyIndex >= 0
+      ? Math.floor(frequencyIndex) + 1
+      : 1;
+  return `Response ${oneBased}`;
+}
+
 function modalFieldTargets({
   dispersion,
   kSampling,
@@ -354,7 +404,7 @@ function modalFieldTargets({
         fieldId: point.modeFieldId,
         frequencyHz: point.frequencyHz,
         kPathCoordinateRadPerM: point.pathS,
-        label: `Sample ${point.sampleIndex} · Mode ${point.rawModeIndex}`,
+        label: formatPhysicalModeLeafLabel(point.rawModeIndex, point.frequencyHz, point.pathS),
         ...(point.modeId ? { modeId: point.modeId } : {}),
         modeIndex: point.rawModeIndex,
         representation: "complex-vector-xyz" as const,
@@ -375,7 +425,7 @@ function modalFieldTargets({
       ? [{
           fieldId: point.modeFieldId,
           frequencyHz: point.frequencyHz,
-          label: `Sample ${point.sampleIndex} · Mode ${point.rawModeIndex}`,
+          label: formatPhysicalModeLeafLabel(point.rawModeIndex, point.frequencyHz),
           ...(point.modeId ? { modeId: point.modeId } : {}),
           modeIndex: point.rawModeIndex,
           representation: "complex-vector-xyz" as const,
@@ -422,7 +472,7 @@ function responseFieldTargets(
       fieldId,
       frequencyHz: point.frequencyHz,
       frequencyIndex: point.frequencyIndex,
-      label: `Frequency ${point.frequencyIndex}`,
+      label: formatPhysicalResponseLeafLabel(point.frequencyHz, point.frequencyIndex),
       observableId: point.observableId,
       representation: "complex-vector-xyz" as const,
       resourceRef: fieldVectorResourceKey(fieldId),
@@ -554,7 +604,7 @@ export function physicsFirstResultsSnapshotFromResources(
   const artifactRevision =
     nonEmptyString(payload.revision) ??
     (!manifestStageId ? resultManifest?.revision : null) ??
-    input.currentRun?.revision ?? "unknown";
+    input.currentRun?.revision ?? 0;
   const products: PhysicsFirstResultProducts =
     studyProduct === "modal_eigen"
       ? {
@@ -1399,15 +1449,7 @@ function postprocessingDefinitions(
       definePostprocessing(definition),
     ),
   ];
-  if (!snapshot?.analysisViews?.length) {
-    definitions.push(unavailableDefinition("analysis_view"));
-  }
-  if (!snapshot?.derivedValues?.length) {
-    definitions.push(unavailableDefinition("derived_value"));
-  }
-  if (tableCatalog === undefined) {
-    definitions.push(unavailableDefinition("table"));
-  } else if (!resourceHasDisplayableData(tableCatalog)) {
+  if (tableCatalog !== undefined && !resourceHasDisplayableData(tableCatalog)) {
     definitions.push(
       unavailableDefinition(
         "table",
@@ -1415,9 +1457,7 @@ function postprocessingDefinitions(
       ),
     );
   }
-  if (artifactCatalog === undefined) {
-    definitions.push(unavailableDefinition("export"));
-  } else if (!resourceHasDisplayableData(artifactCatalog)) {
+  if (artifactCatalog !== undefined && !resourceHasDisplayableData(artifactCatalog)) {
     definitions.push(
       unavailableDefinition(
         "export",
@@ -1444,6 +1484,26 @@ export function buildPhysicsFirstResultsTree(snapshot: PhysicsFirstResultsSnapsh
   const resonanceStages = snapshot.entries.map((entry) => resonanceStage(resonanceId, entry));
   const dispersionStages = snapshot.entries.map((entry) => kResolvedStage(dispersionId, entry));
   const definitions = postprocessingDefinitions(snapshot.postprocessing);
+  const analysisViewChildren = postprocessingChildren(
+    `${resultsId}:analysis-views`,
+    "analysis_view",
+    definitions,
+  );
+  const derivedValueChildren = postprocessingChildren(
+    `${resultsId}:derived-values`,
+    "derived_value",
+    definitions,
+  );
+  const tableChildren = postprocessingChildren(
+    `${resultsId}:tables`,
+    "table",
+    definitions,
+  );
+  const exportChildren = postprocessingChildren(
+    `${resultsId}:exports`,
+    "export",
+    definitions,
+  );
   const contractGap = snapshot.contractGaps?.filter(Boolean).join("; ") ?? "";
   const resultHasPublishedProducts = snapshot.entries.some((entry) =>
     hasPublishedProduct(entry.products),
@@ -1501,42 +1561,58 @@ export function buildPhysicsFirstResultsTree(snapshot: PhysicsFirstResultsSnapsh
             },
           ),
         ),
-        postprocessingRootWithChildren(
-          `${resultsId}:analysis-views`,
-          "results.analysis_views.root",
-          "Analysis Views",
-          resultsId,
-          "analysis_view",
-          undefined,
-          postprocessingChildren(`${resultsId}:analysis-views`, "analysis_view", definitions),
-        ),
-        postprocessingRootWithChildren(
-          `${resultsId}:derived-values`,
-          "results.derived_values.root",
-          "Derived Values",
-          resultsId,
-          "derived_value",
-          undefined,
-          postprocessingChildren(`${resultsId}:derived-values`, "derived_value", definitions),
-        ),
-        postprocessingRootWithChildren(
-          `${resultsId}:tables`,
-          "results.tables.root",
-          "Tables",
-          resultsId,
-          "table",
-          snapshot.postprocessing?.tableCatalog,
-          postprocessingChildren(`${resultsId}:tables`, "table", definitions),
-        ),
-        postprocessingRootWithChildren(
-          `${resultsId}:exports`,
-          "results.exports.root",
-          "Exports",
-          resultsId,
-          "export",
-          snapshot.postprocessing?.artifactCatalog,
-          postprocessingChildren(`${resultsId}:exports`, "export", definitions),
-        ),
+        ...(analysisViewChildren.length > 0
+          ? [
+              postprocessingRootWithChildren(
+                `${resultsId}:analysis-views`,
+                "results.analysis_views.root",
+                "Analysis Views",
+                resultsId,
+                "analysis_view",
+                undefined,
+                analysisViewChildren,
+              ),
+            ]
+          : []),
+        ...(derivedValueChildren.length > 0
+          ? [
+              postprocessingRootWithChildren(
+                `${resultsId}:derived-values`,
+                "results.derived_values.root",
+                "Derived Values",
+                resultsId,
+                "derived_value",
+                undefined,
+                derivedValueChildren,
+              ),
+            ]
+          : []),
+        ...(snapshot.postprocessing?.tableCatalog !== undefined || tableChildren.length > 0
+          ? [
+              postprocessingRootWithChildren(
+                `${resultsId}:tables`,
+                "results.tables.root",
+                "Tables",
+                resultsId,
+                "table",
+                snapshot.postprocessing?.tableCatalog,
+                tableChildren,
+              ),
+            ]
+          : []),
+        ...(snapshot.postprocessing?.artifactCatalog !== undefined || exportChildren.length > 0
+          ? [
+              postprocessingRootWithChildren(
+                `${resultsId}:exports`,
+                "results.exports.root",
+                "Exports",
+                resultsId,
+                "export",
+                snapshot.postprocessing?.artifactCatalog,
+                exportChildren,
+              ),
+            ]
+          : []),
       ],
     }),
   ];

@@ -1,4 +1,5 @@
 pub mod analysis_extensions;
+pub mod analysis_sessionless;
 pub mod authoring;
 pub mod commands;
 pub mod common;
@@ -15,6 +16,7 @@ pub mod domain;
 pub mod fields;
 #[allow(dead_code)]
 pub mod frozen_spins;
+pub mod gpu;
 pub mod hysteresis;
 pub mod instances;
 pub mod logs;
@@ -44,6 +46,7 @@ pub mod sessions;
 pub mod solutions;
 pub mod status;
 pub mod tables;
+pub mod trajectory_postprocessing;
 pub mod visualization_state;
 pub mod workspace;
 pub mod workspace_items;

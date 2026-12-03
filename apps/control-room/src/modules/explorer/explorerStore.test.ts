@@ -132,8 +132,27 @@ describe("explorerStore", () => {
     expect(state.expandedIds.model.has("model:mesh:unassigned")).toBe(true);
   });
 
-  it("does not force the Model tab when the user changes tabs without changing selection", () => {
+  it("does not force the Model tab when the user changes tabs without changing selection or focuses analysis nodes", () => {
     expect(shouldAutoRevealModelTab("model:physics", "model:physics", "results")).toBe(false);
     expect(shouldAutoRevealModelTab("results:field:m", "model:physics", "results")).toBe(true);
+    expect(
+      shouldAutoRevealModelTab(
+        "results:run:1",
+        "model:results:shortcuts:eigensolve",
+        "results",
+      ),
+    ).toBe(false);
+    expect(
+      shouldAutoRevealModelTab(
+        "results:run:1",
+        "model:object:film:visualization:mode-visualization",
+        "results",
+      ),
+    ).toBe(false);
+    expect(
+      shouldAutoRevealModelTab("results:run:1", "model:object:film", "results", {
+        activeViewportMainModuleId: "analysis-plots",
+      }),
+    ).toBe(false);
   });
 });

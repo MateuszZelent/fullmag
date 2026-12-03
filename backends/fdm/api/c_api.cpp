@@ -9,15 +9,21 @@
 #include "fullmag_time_expression.h"
 #include "fullmag_adaptive_step_decision.hpp"
 #include "context.hpp"
+#include "cuda_wait_mode_policy.hpp"
 #include "plan_ingestion_v2.hpp"
 #include "../gpu/cuda/integrators/fsal_policy.hpp"
 #include "../gpu/cuda/runtime/step_transaction_controller.hpp"
+#include "../cpu/elastodynamics/elastodynamics_cpu.hpp"
+#include "../cpu/elastodynamics/floquet_dispersion_1d.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
 #include <new>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <algorithm>
 #include <random>
 #include <array>
@@ -65,6 +71,54 @@ extern bool launch_multilayer_effective_field_fp64(Context &ctx);
 extern bool launch_multilayer_effective_field_fp32(Context &ctx);
 extern void launch_multilayer_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats);
 extern void launch_multilayer_heun_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stats);
+namespace elastodynamics {
+extern bool elasto_bind_workspace_ext_c(
+    Context &ctx,
+    const fullmag_fdm_elastodynamics_desc_v1 &desc,
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *ext_c);
+extern int elasto_get_mech_checkpoint_v1_struct(
+    Context &ctx,
+    fullmag_fdm_mech_checkpoint_v1 *out_ckpt);
+extern int elasto_set_mech_checkpoint_v1_struct(
+    Context &ctx,
+    const fullmag_fdm_mech_checkpoint_v1 *ckpt);
+extern bool elasto_get_scalars(
+    Context &ctx,
+    double &e_el,
+    double &e_kin_el,
+    double &e_mel,
+    double &residual_norm,
+    double &max_disp_m,
+    double &max_strain);
+extern bool elasto_reconstruct_and_copy_field_f64(
+    Context &ctx,
+    uint32_t field_id,
+    double *host_out,
+    uint64_t host_len);
+#if FULLMAG_HAS_CUDA
+extern bool elasto_solve_quasistatic(
+    Context &ctx,
+    double time_s,
+    bool is_multilayer,
+    cudaStream_t stream);
+extern bool elasto_advance_stage_subcycled(
+    Context &ctx,
+    double t_start,
+    double dt_stage,
+    const double *d_m_start,
+    const double *d_m_end,
+    cudaStream_t stream);
+extern bool elasto_compute_h_mel_and_energies(
+    Context &ctx,
+    double time_s,
+    bool write_mag_h_mel,
+    cudaStream_t stream);
+#endif
+extern bool elasto_run_gpu_mechanics_probe(
+    const char *case_name,
+    std::string &out_json,
+    std::string &err_out);
+} // namespace elastodynamics
 extern void launch_multilayer_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats);
 extern void launch_multilayer_rk4_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stats);
 extern void launch_multilayer_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats);
@@ -268,6 +322,7 @@ private:
 };
 
 thread_local std::optional<int> g_thread_cuda_device_override = std::nullopt;
+thread_local std::string g_thread_last_create_error;
 
 std::optional<int> selected_cuda_device_from_env() {
     const char *specific = std::getenv("FULLMAG_FDM_GPU_INDEX");
@@ -285,15 +340,91 @@ std::optional<int> selected_cuda_device_from_env() {
 
 #if FULLMAG_HAS_CUDA
 bool select_cuda_device_if_requested(Context &ctx) {
+    int device = -1;
     auto selected = selected_cuda_device_from_env();
-    if (!selected.has_value()) {
-        return true;
+    if (selected.has_value()) {
+        device = *selected;
+    } else {
+        cudaError_t get_err = cudaGetDevice(&device);
+        if (get_err != cudaSuccess) {
+            set_cuda_error(ctx, "cudaGetDevice", get_err);
+            return false;
+        }
     }
-    cudaError_t err = cudaSetDevice(*selected);
+    cudaError_t err = cudaSetDevice(device);
     if (err != cudaSuccess) {
         set_cuda_error(ctx, "cudaSetDevice", err);
         return false;
     }
+    return true;
+}
+
+// Capture the requested policy and the schedule flags CUDA reports after
+// applying it. CUDA's auto policy is a runtime heuristic, not a fixed wait mode.
+bool apply_cuda_wait_mode_if_requested(Context &ctx) {
+    const char *raw = std::getenv("FULLMAG_CUDA_WAIT_MODE");
+    constexpr unsigned int kWritableNonScheduleFlags =
+        static_cast<unsigned int>(cudaDeviceLmemResizeToMax)
+#ifdef cudaDeviceSyncMemops
+        | static_cast<unsigned int>(cudaDeviceSyncMemops)
+#endif
+        ;
+    const CudaWaitModeMaskConfig mask_cfg{
+        static_cast<unsigned int>(cudaDeviceScheduleMask),
+        static_cast<unsigned int>(cudaDeviceScheduleAuto),
+        static_cast<unsigned int>(cudaDeviceScheduleSpin),
+        static_cast<unsigned int>(cudaDeviceScheduleYield),
+        static_cast<unsigned int>(cudaDeviceScheduleBlockingSync),
+        kWritableNonScheduleFlags};
+    const CudaWaitModePolicyOps ops{
+        nullptr,
+        +[](void *, int *dev) -> int {
+            return static_cast<int>(cudaGetDevice(dev));
+        },
+        +[](void *, int dev) -> int {
+            return static_cast<int>(cudaSetDevice(dev));
+        },
+        +[](void *, unsigned int *flags) -> int {
+            return static_cast<int>(cudaGetDeviceFlags(flags));
+        },
+        +[](void *, unsigned int flags) -> int {
+            return static_cast<int>(cudaSetDeviceFlags(flags));
+        },
+        +[](void *, int code) -> const char * {
+            return cudaGetErrorString(static_cast<cudaError_t>(code));
+        }};
+    int device = -1;
+    fullmag_cuda_wait_mode_provenance_v1 provenance{
+        FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1,
+        static_cast<uint32_t>(sizeof(fullmag_cuda_wait_mode_provenance_v1)),
+        FULLMAG_CUDA_WAIT_MODE_REQUEST_DEFAULT,
+        FULLMAG_CUDA_WAIT_MODE_RESOLUTION_CUDA_DEFAULT,
+        FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_UNKNOWN,
+        0};
+    std::string error;
+    if (!resolve_and_apply_cuda_wait_mode(
+            selected_cuda_device_from_env(),
+            raw,
+            mask_cfg,
+            ops,
+            device,
+            provenance,
+            error)) {
+        ctx.last_error = error;
+        return false;
+    }
+    ctx.cuda_wait_mode_provenance = provenance;
+    ctx.cuda_wait_mode_provenance_valid = true;
+    const char *requested_name = raw == nullptr || *raw == '\0' ? "default" : raw;
+    const char *resolution_name = provenance.resolution == FULLMAG_CUDA_WAIT_MODE_RESOLUTION_CUDA_DEFAULT
+        ? "cuda_default" : "requested";
+    const char *effective_name = provenance.effective_mode == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_AUTO ? "auto"
+        : provenance.effective_mode == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_SPIN ? "spin"
+        : provenance.effective_mode == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_YIELD ? "yield"
+        : provenance.effective_mode == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_BLOCKING ? "blocking" : "unknown";
+    std::fprintf(stderr,
+                 "[fullmag] FDM CUDA wait mode: requested=%s resolution=%s effective=%s schedule_flags=0x%x\n",
+                 requested_name, resolution_name, effective_name, provenance.effective_schedule_flags);
     return true;
 }
 
@@ -562,6 +693,14 @@ int execute_single_grid_step_transaction(
             return FULLMAG_FDM_OK;
         },
         [&]() {
+            if (ctx.elasto_ws != nullptr &&
+                (ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3 ||
+                 (ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK4 &&
+                  ctx.precision == FULLMAG_FDM_PRECISION_SINGLE))) {
+                ctx.last_error =
+                    "fdm_gpu_integrator_elastodynamics_unsupported: bound elastodynamics is not supported for ABM3 or RK4+SINGLE on fdm_gpu_cuda";
+                return FULLMAG_FDM_ERR_UNSUPPORTED;
+            }
             if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
                 switch (ctx.integrator) {
                     case FULLMAG_FDM_INTEGRATOR_DP45:
@@ -684,6 +823,11 @@ int execute_multilayer_step_transaction(
             return FULLMAG_FDM_OK;
         },
         [&]() {
+            if (ctx.elasto_ws != nullptr) {
+                ctx.last_error =
+                    "fdm_gpu_multilayer_elastodynamics_lane_unsupported: multilayer dynamic time-stepping with bound elastodynamics is not supported on fdm_gpu_cuda (use ProjectedGradientBb quasistatic relaxation or CPU reference)";
+                return FULLMAG_FDM_ERR_UNSUPPORTED;
+            }
             if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
                 if (ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK23) {
                     launch_multilayer_rk23_step_fp64(ctx, dt_seconds, &trial_stats);
@@ -1063,7 +1207,7 @@ bool validate_multilayer_plan_v2(
 
 #if FULLMAG_HAS_CUDA
 bool validate_rotated_dmi_multilayer_boundary_exchange_stiffness(
-    const Context &ctx,
+    Context &ctx,
     const std::vector<RotatedDmiMutationSnapshot::LayerState> &candidate_layers,
     std::string &error)
 {
@@ -1123,7 +1267,8 @@ bool validate_rotated_dmi_multilayer_boundary_exchange_stiffness(
         std::vector<uint8_t> active_mask;
         try {
             active_mask.assign(static_cast<std::size_t>(cell_count), 1);
-            const cudaError_t mask_status = cudaMemcpy(
+            const cudaError_t mask_status = fullmag_fdm_receipt_cuda_memcpy(
+                ctx,
                 active_mask.data(),
                 layer.active_mask,
                 static_cast<std::size_t>(cell_count) * sizeof(uint8_t),
@@ -1221,9 +1366,13 @@ uint64_t fullmag_fdm_capability_bits_v1(void) {
     // mask after all physical RHS sources are assembled. Multilayer plans are
     // still rejected by the planner and do not advertise this lane.
     // Regional field drives accept HOST_MULTIPLIER terms through descriptor v3.
-    return FULLMAG_FDM_CAPABILITY_FROZEN_SPINS_V1 |
-           FULLMAG_FDM_CAPABILITY_HOST_MULTIPLIER_DRIVES_V1 |
-           FULLMAG_FDM_CAPABILITY_MTJ_TRANSPORT_CIRCUIT_V1;
+    uint64_t bits = FULLMAG_FDM_CAPABILITY_FROZEN_SPINS_V1 |
+                    FULLMAG_FDM_CAPABILITY_HOST_MULTIPLIER_DRIVES_V1 |
+                    FULLMAG_FDM_CAPABILITY_MTJ_TRANSPORT_CIRCUIT_V1;
+#if FULLMAG_HAS_CUDA
+    bits |= FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1;
+#endif
+    return bits;
 }
 
 /* ── Create ── */
@@ -1323,7 +1472,7 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
             "FDM CUDA demag requires validated Newell tensor spectra; automatic native spectrum construction is unavailable";
         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
     }
-    if (!select_cuda_device_if_requested(*ctx)) {
+    if (!select_cuda_device_if_requested(*ctx) || !apply_cuda_wait_mode_if_requested(*ctx)) {
         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
     }
     int device_ordinal = -1;
@@ -2274,7 +2423,7 @@ fullmag_fdm_backend *fullmag_fdm_backend_create_v2(
 
     auto *ctx = new (std::nothrow) Context();
     if (!ctx) return nullptr;
-    if (!select_cuda_device_if_requested(*ctx)) {
+    if (!select_cuda_device_if_requested(*ctx) || !apply_cuda_wait_mode_if_requested(*ctx)) {
         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
     }
     int device_ordinal = -1;
@@ -4057,10 +4206,11 @@ int fullmag_fdm_backend_refresh_multilayer_demag(
 #endif
 }
 
-int fullmag_fdm_multilayer_snapshot_scalars_v1(
+static int snapshot_multilayer_scalars(
     fullmag_fdm_backend *handle,
     fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
-    uint32_t layer_count)
+    uint32_t layer_count,
+    double *out_e_mel)
 {
 #if FULLMAG_HAS_CUDA
     if (!handle || !out_layers || layer_count == 0) {
@@ -4111,7 +4261,7 @@ int fullmag_fdm_multilayer_snapshot_scalars_v1(
         }
     }
 
-    if (!context_snapshot_multilayer_scalars_v1(*ctx, out_layers, layer_count)) {
+    if (!context_snapshot_multilayer_scalars_v1(*ctx, out_layers, layer_count, out_e_mel)) {
         return FULLMAG_FDM_ERR_CUDA;
     }
     snapshot_guard.commit();
@@ -4119,9 +4269,27 @@ int fullmag_fdm_multilayer_snapshot_scalars_v1(
 #else
     (void)handle;
     (void)out_layers;
+    (void)out_e_mel;
     (void)layer_count;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
+}
+
+int fullmag_fdm_multilayer_snapshot_scalars_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
+    uint32_t layer_count)
+{
+    return snapshot_multilayer_scalars(handle, out_layers, layer_count, nullptr);
+}
+
+int fullmag_fdm_multilayer_snapshot_scalars_v2(
+    fullmag_fdm_backend *handle,
+    fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
+    uint32_t layer_count, double *out_e_mel)
+{
+    if (!out_e_mel) return FULLMAG_FDM_ERR_INVALID;
+    return snapshot_multilayer_scalars(handle, out_layers, layer_count, out_e_mel);
 }
 
 int fullmag_fdm_backend_refresh_observables(
@@ -4463,7 +4631,8 @@ int fullmag_fdm_backend_copy_adaptive_attempts_v1(
         return FULLMAG_FDM_ERR_INVALID;
     }
     if (count != 0) {
-        const cudaError_t err = cudaMemcpy(
+        const cudaError_t err = fullmag_fdm_receipt_cuda_memcpy(
+            *ctx,
             out_attempts,
             ctx->adaptive_attempt_trace_device,
             static_cast<size_t>(count) * sizeof(*out_attempts),
@@ -4662,6 +4831,27 @@ int fullmag_fdm_backend_execution_receipt_v2(
 #else
     (void)handle;
     (void)out_receipt;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_get_cuda_wait_mode_provenance_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_cuda_wait_mode_provenance_v1 *out_provenance)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle || !out_provenance) return FULLMAG_FDM_ERR_INVALID;
+    if (out_provenance->abi_version != FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1
+        || out_provenance->struct_size != sizeof(fullmag_cuda_wait_mode_provenance_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (!ctx->cuda_wait_mode_provenance_valid) return FULLMAG_FDM_ERR_CUDA;
+    *out_provenance = ctx->cuda_wait_mode_provenance;
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)out_provenance;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
 }
@@ -5140,7 +5330,11 @@ int fullmag_fdm_backend_set_slonczewski_time_expression_v1(
 /* ── Error ── */
 
 const char *fullmag_fdm_backend_last_error(fullmag_fdm_backend *handle) {
-    if (!handle) return "null handle";
+    if (!handle) {
+        return g_thread_last_create_error.empty()
+            ? "null handle"
+            : g_thread_last_create_error.c_str();
+    }
 #if FULLMAG_HAS_CUDA
     auto *ctx = reinterpret_cast<Context *>(handle);
     return ctx->last_error.empty() ? nullptr : ctx->last_error.c_str();
@@ -5164,4 +5358,988 @@ void fullmag_fdm_backend_destroy(fullmag_fdm_backend *handle) {
     context_free_device(*ctx);
     delete ctx;
 #endif
+}
+
+/* ── Append-only FDM Elastodynamics, Floquet 1D & CPU HPC ABI v1 ── */
+
+namespace {
+
+int validate_elastodynamics_desc_v1(
+    const fullmag_fdm_elastodynamics_desc_v1 *desc)
+{
+    if (desc == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (desc->abi_version != FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 ||
+        desc->struct_size != sizeof(fullmag_fdm_elastodynamics_desc_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    if ((desc->material_count > 0 && desc->materials == nullptr) ||
+        (desc->cell_count > 0 &&
+         (desc->domain_mask == nullptr || desc->material_id == nullptr)) ||
+        (desc->boundary_condition_count > 0 &&
+         desc->boundary_conditions == nullptr) ||
+        (desc->acoustic_drive_count > 0 &&
+         desc->acoustic_drives == nullptr)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+}
+
+int validate_mech_checkpoint_v1(
+    const fullmag_fdm_mech_checkpoint_v1 *ckpt)
+{
+    if (ckpt == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ckpt->abi_version != FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 ||
+        ckpt->struct_size != sizeof(fullmag_fdm_mech_checkpoint_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    if ((ckpt->pitched_element_count > 0 &&
+         (ckpt->u_xyz_host == nullptr || ckpt->v_xyz_host == nullptr)) ||
+        (ckpt->pml_psi_bytes > 0 && ckpt->pml_psi_host == nullptr)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+}
+
+} // namespace
+
+static bool native_stochastic_stress_required(const fullmag_fdm_elastodynamics_desc_v1 &desc,
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *ext) {
+    const double temperature = ext && ext->temperature_k > 0 ? ext->temperature_k : desc.thermal_temperature_k;
+    if (!(temperature > 0) || desc.mode == FULLMAG_FDM_MECH_MODE_PRESCRIBED ||
+        desc.mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC || !desc.materials) return false;
+    const uint16_t *ids = ext ? ext->material_id_u16 : nullptr;
+    if (!ids && !desc.material_id) return false;
+    std::vector<uint8_t> stress_bath(desc.material_count, 0);
+    bool any = false;
+    for (uint32_t j=0; j<desc.material_count; ++j) {
+        const bool bath = ext && ext->mat_thermal_bath ? ext->mat_thermal_bath[j] != 0 :
+            ((ext && ext->thermal_bath) || desc.thermal_temperature_k > 0);
+        if (!bath) continue;
+        bool viscous = ext && ext->mat_beta_k && ext->mat_beta_k[j] > 0;
+        for (const double value : desc.materials[j].eta_voigt_upper_pas) viscous |= (value != 0.0);
+        stress_bath[j] = viscous;
+        any |= viscous;
+    }
+    if (!any) return false;
+    for (uint64_t c=0; c<desc.cell_count; ++c) {
+        const uint32_t id=ids ? ids[c] : desc.material_id[c];
+        if (id && id<=desc.material_count && stress_bath[id-1]) return true;
+    }
+    return false;
+}
+
+static bool valid_magnetic_quadrature(
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *ext, uint64_t cells)
+{
+    const auto *q = fullmag::fdm::mel::magnetic_extension(ext);
+    if (!q) return true;
+    if (!q->cell_offsets || (q->sample_count && !q->samples) || q->sample_count > UINT32_MAX ||
+        q->cell_offsets[0] != 0 || q->cell_offsets[cells] != q->sample_count) return false;
+    for (uint64_t c = 0; c < cells; ++c)
+        if (q->cell_offsets[c] > q->cell_offsets[c+1]) return false;
+    for (uint64_t k = 0; k < q->sample_count; ++k) {
+        const auto &s = q->samples[k];
+        if (!std::isfinite(s.ms) || s.ms < 0 || !std::isfinite(s.cell_weight) ||
+            s.cell_weight <= 0 || !std::isfinite(s.ku1) || !std::isfinite(s.kc1)) return false;
+        for (int j = 0; j < 3; ++j)
+            if (!std::isfinite(s.u_axis[j]) || !std::isfinite(s.c1[j]) ||
+                !std::isfinite(s.c2[j]) || !std::isfinite(s.c3[j])) return false;
+    }
+    return true;
+}
+
+int fullmag_fdm_context_set_prescribed_mel_v2(fullmag_fdm_backend *handle,
+    uint32_t layer, const double *coefficients, uint64_t count)
+{
+    if (!handle || !coefficients) return FULLMAG_FDM_ERR_INVALID;
+#if FULLMAG_HAS_CUDA
+    auto &ctx = *reinterpret_cast<Context *>(handle);
+    if (!context_upload_prescribed_mel(ctx, layer, coefficients, count)) {
+        ctx.last_error = "invalid fixed-deformation coefficient field or CUDA upload failure";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+#else
+    (void)layer; (void)count;
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
+int fullmag_fdm_context_bind_elastodynamics_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_elastodynamics_desc_v1 *desc)
+{
+    return fullmag_fdm_context_bind_elastodynamics_ext_v1(handle, desc, nullptr);
+}
+
+int fullmag_fdm_context_bind_elastodynamics_ext_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_elastodynamics_desc_v1 *desc,
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *ext)
+{
+    if (handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int desc_status = validate_elastodynamics_desc_v1(desc);
+    if (desc_status != FULLMAG_FDM_OK) {
+#if FULLMAG_HAS_CUDA
+        auto *ctx = reinterpret_cast<Context *>(handle);
+        ctx->last_error = desc_status == FULLMAG_FDM_ERR_ABI
+            ? "fullmag_fdm_context_bind_elastodynamics_v1 ABI version/size mismatch"
+            : "fullmag_fdm_context_bind_elastodynamics_v1 invalid descriptor";
+#endif
+        return desc_status;
+    }
+    if (ext != nullptr) {
+        if (!valid_magnetic_quadrature(ext, desc->cell_count)) return FULLMAG_FDM_ERR_INVALID;
+        if (ext->abi_version != FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 ||
+            (ext->struct_size != sizeof(fullmag_fdm_elastodynamics_ext_desc_v1) &&
+             ext->struct_size != sizeof(fullmag_fdm_elastodynamics_magnetic_ext_v2))) {
+#if FULLMAG_HAS_CUDA
+            auto *ctx = reinterpret_cast<Context *>(handle);
+            ctx->last_error = "fullmag_fdm_context_bind_elastodynamics_ext_v1 ABI version/size mismatch";
+#endif
+            return FULLMAG_FDM_ERR_ABI;
+        }
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (native_stochastic_stress_required(*desc, ext)) {
+        ctx->last_error = "fdm_native_kelvin_voigt_thermal_noise_unsupported: native FDM lacks stochastic material stress";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (desc->layout == FULLMAG_FDM_MECH_LAYOUT_LEBEDEV_4GRID) {
+        ctx->last_error =
+            "fdm_gpu_lebedev4_unsupported: Lebedev4Grid mechanical layout is not supported on fdm_gpu_cuda";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (!ctx->has_multilayer_plan_v2 &&
+        (ctx->integrator == FULLMAG_FDM_INTEGRATOR_ABM3 ||
+         (ctx->integrator == FULLMAG_FDM_INTEGRATOR_RK4 &&
+          ctx->precision == FULLMAG_FDM_PRECISION_SINGLE))) {
+        ctx->last_error =
+            "fdm_gpu_integrator_elastodynamics_unsupported: bound elastodynamics is not supported for ABM3 or RK4+SINGLE on fdm_gpu_cuda";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (ctx->has_multilayer_plan_v2 &&
+        (ctx->precision == FULLMAG_FDM_PRECISION_SINGLE ||
+         desc->mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC)) {
+        ctx->last_error =
+            "fdm_gpu_multilayer_elastodynamics_lane_unsupported: multilayer GPU elastodynamics supports FP64 quasistatic relaxation only";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (!elastodynamics::elasto_bind_workspace_ext_c(*ctx, *desc, ext)) {
+        if (ctx->last_error.empty()) {
+            ctx->last_error = "fullmag_fdm_context_bind_elastodynamics_v1 workspace setup failed";
+        }
+        if (ctx->last_error.find("unsupported") != std::string::npos) {
+            return FULLMAG_FDM_ERR_UNSUPPORTED;
+        }
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    return FULLMAG_FDM_OK;
+#else
+    (void)ext;
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
+int fullmag_fdm_get_mech_checkpoint_v1(
+    const fullmag_fdm_backend *handle,
+    fullmag_fdm_mech_checkpoint_v1 *out_ckpt)
+{
+    if (handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int ckpt_status = validate_mech_checkpoint_v1(out_ckpt);
+    if (ckpt_status != FULLMAG_FDM_OK) {
+        return ckpt_status;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = const_cast<Context *>(reinterpret_cast<const Context *>(handle));
+    return elastodynamics::elasto_get_mech_checkpoint_v1_struct(*ctx, out_ckpt);
+#else
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
+int fullmag_fdm_set_mech_checkpoint_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mech_checkpoint_v1 *ckpt)
+{
+    if (handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int ckpt_status = validate_mech_checkpoint_v1(ckpt);
+    if (ckpt_status != FULLMAG_FDM_OK) {
+#if FULLMAG_HAS_CUDA
+        auto *ctx = reinterpret_cast<Context *>(handle);
+        ctx->last_error = ckpt_status == FULLMAG_FDM_ERR_ABI
+            ? "fullmag_fdm_set_mech_checkpoint_v1 ABI version/size mismatch"
+            : "fullmag_fdm_set_mech_checkpoint_v1 invalid checkpoint descriptor";
+#endif
+        return ckpt_status;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    const int status = elastodynamics::elasto_set_mech_checkpoint_v1_struct(*ctx, ckpt);
+    if (status == FULLMAG_FDM_OK) {
+        context_invalidate_observables(*ctx);
+    }
+    return status;
+#else
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
+int fullmag_fdm_backend_get_mech_scalars_v1(
+    const fullmag_fdm_backend *handle,
+    double *out_e_el,
+    double *out_e_kin_el,
+    double *out_e_mel,
+    double *out_residual_norm,
+    double *out_max_disp_m,
+    double *out_max_strain)
+{
+    if (handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = const_cast<Context *>(reinterpret_cast<const Context *>(handle));
+    double e_el = 0.0, e_kin = 0.0, e_mel = 0.0, res = 0.0, max_u = 0.0, max_e = 0.0;
+    const bool success = ctx->prescribed_mel_scratch && !ctx->elasto_ws
+        ? context_prescribed_mel_observables(*ctx, 0, nullptr, 0, e_mel)
+        : elastodynamics::elasto_get_scalars(*ctx, e_el, e_kin, e_mel, res, max_u, max_e);
+    if (!success) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    if (out_e_el) *out_e_el = e_el;
+    if (out_e_kin_el) *out_e_kin_el = e_kin;
+    if (out_e_mel) *out_e_mel = e_mel;
+    if (out_residual_norm) *out_residual_norm = res;
+    if (out_max_disp_m) *out_max_disp_m = max_u;
+    if (out_max_strain) *out_max_strain = max_e;
+    return FULLMAG_FDM_OK;
+#else
+    (void)out_e_el; (void)out_e_kin_el; (void)out_e_mel;
+    (void)out_residual_norm; (void)out_max_disp_m; (void)out_max_strain;
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
+int fullmag_fdm_backend_copy_mech_field_f64_v1(
+    const fullmag_fdm_backend *handle,
+    uint32_t field_id,
+    double *out_host,
+    uint64_t out_len)
+{
+    if (handle == nullptr || out_host == nullptr || out_len == 0u) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = const_cast<Context *>(reinterpret_cast<const Context *>(handle));
+    double ignored = 0.0;
+    const bool success = ctx->prescribed_mel_scratch && !ctx->elasto_ws
+        ? context_prescribed_mel_observables(*ctx, field_id, out_host, out_len, ignored)
+        : elastodynamics::elasto_reconstruct_and_copy_field_f64(*ctx, field_id, out_host, out_len);
+    if (!success) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    return FULLMAG_FDM_OK;
+#else
+    (void)field_id;
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
+int fullmag_fdm_backend_solve_mech_quasistatic_v1(
+    fullmag_fdm_backend *handle,
+    double time_s)
+{
+    if (handle == nullptr || !std::isfinite(time_s)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    ReceiptSolverPhaseGuard receipt_solver_phase(*ctx);
+    if (ctx->has_multilayer_plan_v2) {
+        if (!context_begin_compute_stream_work(*ctx, "fullmag_fdm_backend_solve_mech_quasistatic_v1")) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+        const bool ok = elastodynamics::elasto_solve_quasistatic(
+            *ctx, time_s, true, context_compute_stream(*ctx));
+        if (!context_end_compute_stream_work(*ctx, "fullmag_fdm_backend_solve_mech_quasistatic_v1") || !ok) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+        if (cudaStreamSynchronize(context_compute_stream(*ctx)) != cudaSuccess) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+        receipt_solver_phase.commit();
+        return FULLMAG_FDM_OK;
+    }
+    if (!elastodynamics::elasto_solve_quasistatic(*ctx, time_s, false, nullptr)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    receipt_solver_phase.commit();
+    return FULLMAG_FDM_OK;
+#else
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
+int fullmag_fdm_context_create_elastic_only_v1(
+    uint32_t precision,
+    fullmag_fdm_backend **out_handle)
+{
+    g_thread_last_create_error.clear();
+    if (out_handle == nullptr) {
+        g_thread_last_create_error = "out_handle must not be null";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    *out_handle = nullptr;
+    if (precision != FULLMAG_FDM_PRECISION_SINGLE &&
+        precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+        g_thread_last_create_error = "invalid FDM precision";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = new (std::nothrow) Context();
+    if (!ctx) {
+        g_thread_last_create_error = "failed to allocate FDM CUDA context";
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    if (!select_cuda_device_if_requested(*ctx) || !apply_cuda_wait_mode_if_requested(*ctx)) {
+        g_thread_last_create_error = ctx->last_error.empty()
+            ? "failed to select CUDA device or apply wait mode"
+            : ctx->last_error;
+        delete ctx;
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    int device_ordinal = -1;
+    cudaError_t dev_err = cudaGetDevice(&device_ordinal);
+    if (dev_err != cudaSuccess) {
+        set_cuda_error(*ctx, "cudaGetDevice", dev_err);
+        g_thread_last_create_error = ctx->last_error;
+        delete ctx;
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    fullmag_fdm_set_device_ordinal(*ctx->execution_receipt, device_ordinal);
+    ctx->precision = static_cast<fullmag_fdm_precision>(precision);
+    ctx->integrator = FULLMAG_FDM_INTEGRATOR_HEUN;
+    ctx->stats_mode = FULLMAG_FDM_STATS_NONE;
+    ctx->nx = 0;
+    ctx->ny = 0;
+    ctx->nz = 0;
+    ctx->cell_count = 0;
+    ctx->has_multilayer_plan_v2 = false;
+    ctx->enable_exchange = false;
+    ctx->enable_demag = false;
+    ctx->has_external_field = false;
+    ctx->current_time = 0.0;
+    *out_handle = reinterpret_cast<fullmag_fdm_backend *>(ctx);
+    return FULLMAG_FDM_OK;
+#else
+    g_thread_last_create_error = "CUDA backend not compiled";
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
+int fullmag_fdm_backend_step_mech_only_v1(
+    fullmag_fdm_backend *handle,
+    double start_time_s,
+    double dt_s)
+{
+    if (handle == nullptr || !std::isfinite(start_time_s) || !std::isfinite(dt_s) || dt_s <= 0.0) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->elasto_ws == nullptr) {
+        ctx->last_error = "fullmag_fdm_backend_step_mech_only_v1 requires bound elastodynamics workspace";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    ReceiptSolverPhaseGuard receipt_solver_phase(*ctx);
+    if (!elastodynamics::elasto_advance_stage_subcycled(*ctx, start_time_s, dt_s, nullptr, nullptr, nullptr)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    ctx->current_time = start_time_s + dt_s;
+    if (!elastodynamics::elasto_compute_h_mel_and_energies(*ctx, ctx->current_time, false, nullptr)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    receipt_solver_phase.commit();
+    return FULLMAG_FDM_OK;
+#else
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
+int fullmag_fdm_gpu_mechanics_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_cap)
+{
+    if (case_name == nullptr || out_json == nullptr || out_cap == 0u) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_CUDA
+    std::string json_str;
+    std::string err_str;
+    if (!elastodynamics::elasto_run_gpu_mechanics_probe(case_name, json_str, err_str)) {
+        const size_t n = std::min<size_t>(err_str.size(), static_cast<size_t>(out_cap - 1u));
+        std::memcpy(out_json, err_str.data(), n);
+        out_json[n] = '\0';
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    if (json_str.size() + 1u > out_cap) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    std::memcpy(out_json, json_str.data(), json_str.size() + 1u);
+    return FULLMAG_FDM_OK;
+#else
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
+int fullmag_fdm_solve_floquet_1d_v1(
+    const fullmag_fdm_floquet_1d_desc_v1 *desc,
+    fullmag_fdm_floquet_1d_result_v1 *out)
+{
+    if (desc == nullptr || out == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (desc->abi_version != FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 ||
+        desc->struct_size != sizeof(fullmag_fdm_floquet_1d_desc_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    const int desc_status = validate_elastodynamics_desc_v1(desc->elastodynamics);
+    if (desc_status != FULLMAG_FDM_OK) {
+        return desc_status;
+    }
+    if ((desc->nz_mag > 0 && desc->m0_layers_xyz == nullptr) ||
+        (desc->nz_mech > 0 && desc->u0_layers_xyz == nullptr) ||
+        (desc->k_point_count > 0 && desc->k_xy_rad_per_m == nullptr)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (out->out_omega_re_rad_s == nullptr ||
+        out->out_omega_im_rad_s == nullptr ||
+        out->out_hybridization_chi_ph == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+struct fullmag_fdm_cpu_hpc_backend {
+    fullmag::fdm::cpu::CpuHpcWorkspace ws;
+};
+
+int fullmag_fdm_cpu_hpc_backend_create_ext_v1(
+    const fullmag_fdm_elastodynamics_desc_v1 *desc,
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *ext,
+    fullmag_fdm_cpu_hpc_backend **out_handle)
+{
+    if (out_handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    *out_handle = nullptr;
+    const int desc_status = validate_elastodynamics_desc_v1(desc);
+    if (desc_status != FULLMAG_FDM_OK) {
+        return desc_status;
+    }
+    if (ext != nullptr) {
+        if (!valid_magnetic_quadrature(ext, desc->cell_count)) return FULLMAG_FDM_ERR_INVALID;
+        if (ext->abi_version != FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 ||
+            (ext->struct_size != sizeof(fullmag_fdm_elastodynamics_ext_desc_v1) &&
+             ext->struct_size != sizeof(fullmag_fdm_elastodynamics_magnetic_ext_v2))) {
+            return FULLMAG_FDM_ERR_ABI;
+        }
+    }
+    if (native_stochastic_stress_required(*desc, ext)) return FULLMAG_FDM_ERR_UNSUPPORTED;
+    std::unique_ptr<fullmag_fdm_cpu_hpc_backend> h(new (std::nothrow) fullmag_fdm_cpu_hpc_backend());
+    if (!h) {
+        return FULLMAG_FDM_ERR_INTERNAL;
+    }
+    std::string err;
+    if (!fullmag::fdm::cpu::cpu_hpc_workspace_init(h->ws, *desc, ext, err)) {
+        if (err.find("unsupported") != std::string::npos) {
+            return FULLMAG_FDM_ERR_UNSUPPORTED;
+        }
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    *out_handle = h.release();
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_cpu_hpc_backend_create_v1(
+    const fullmag_fdm_elastodynamics_desc_v1 *desc,
+    fullmag_fdm_cpu_hpc_backend **out_handle)
+{
+    return fullmag_fdm_cpu_hpc_backend_create_ext_v1(desc, nullptr, out_handle);
+}
+
+int fullmag_fdm_cpu_hpc_solve_quasistatic_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_soa,
+    double *out_u_soa,
+    double *out_rel_residual)
+{
+    if (handle == nullptr || m_soa == nullptr ||
+        out_u_soa == nullptr || out_rel_residual == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    auto &ws = handle->ws;
+    const uint64_t nc = ws.n_cells;
+    if (ws.magnetic_sample_count != nc) return FULLMAG_FDM_ERR_INVALID;
+    if (!ws.magnetic_offsets.empty())
+        for (uint64_t c = 0; c < nc; ++c)
+            if (ws.magnetic_offsets[c] != c) return FULLMAG_FDM_ERR_INVALID;
+    ws.m_mech_work.resize(3u * nc);
+    for (uint64_t c = 0; c < nc; ++c) {
+        ws.m_mech_work[3u * c + 0u] = m_soa[0u * nc + c];
+        ws.m_mech_work[3u * c + 1u] = m_soa[1u * nc + c];
+        ws.m_mech_work[3u * c + 2u] = m_soa[2u * nc + c];
+    }
+    double rel_res = 0.0;
+    std::string err;
+    if (!ws.mkl_solver || !ws.mkl_solver->solve_elastic(ws, ws.m_mech_work.data(), 0.0, rel_res, err)) {
+        ws.last_error = err;
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    auto &u_aos = ws.c_api_u_aos;
+    if (u_aos.size() != 3u * nc) u_aos.resize(3u * nc, 0.0);
+    if (!fullmag::fdm::cpu::cpu_hpc_reconstruct_and_copy_field_f64(
+            ws, FULLMAG_FDM_MECH_FIELD_U, u_aos.data(), u_aos.size())) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    for (uint64_t c = 0; c < nc; ++c) {
+        out_u_soa[0u * nc + c] = u_aos[3u * c + 0u];
+        out_u_soa[1u * nc + c] = u_aos[3u * c + 1u];
+        out_u_soa[2u * nc + c] = u_aos[3u * c + 2u];
+    }
+    *out_rel_residual = rel_res;
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_cpu_hpc_step_elastodynamics_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_start_soa,
+    const double *dm_dt_soa,
+    double t0_s,
+    double dt_stage_s,
+    double *out_h_mel_soa,
+    double *out_eta_u)
+{
+    if (handle == nullptr || m_start_soa == nullptr || dm_dt_soa == nullptr ||
+        out_h_mel_soa == nullptr || out_eta_u == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (!std::isfinite(t0_s) || !std::isfinite(dt_stage_s) || dt_stage_s <= 0.0) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    auto &ws = handle->ws;
+    const uint64_t nc = ws.n_cells;
+    if (ws.magnetic_sample_count != nc) return FULLMAG_FDM_ERR_INVALID;
+    if (!ws.magnetic_offsets.empty())
+        for (uint64_t c = 0; c < nc; ++c)
+            if (ws.magnetic_offsets[c] != c) return FULLMAG_FDM_ERR_INVALID;
+    auto &m0 = ws.c_api_m0;
+    auto &m1 = ws.c_api_m1;
+    auto &h_dm0 = ws.c_api_h_dm0;
+    auto &h_dm1 = ws.c_api_h_dm1;
+    if (m0.size() != 3u * nc) m0.resize(3u * nc, 0.0);
+    if (m1.size() != 3u * nc) m1.resize(3u * nc, 0.0);
+    if (h_dm0.size() != 3u * nc) h_dm0.resize(3u * nc, 0.0);
+    if (h_dm1.size() != 3u * nc) h_dm1.resize(3u * nc, 0.0);
+    for (uint64_t c = 0; c < nc; ++c) {
+        const double mx = m_start_soa[0u * nc + c];
+        const double my = m_start_soa[1u * nc + c];
+        const double mz = m_start_soa[2u * nc + c];
+        const double hdx = dt_stage_s * dm_dt_soa[0u * nc + c];
+        const double hdy = dt_stage_s * dm_dt_soa[1u * nc + c];
+        const double hdz = dt_stage_s * dm_dt_soa[2u * nc + c];
+        m0[3u * c + 0u] = mx;
+        m0[3u * c + 1u] = my;
+        m0[3u * c + 2u] = mz;
+        h_dm0[3u * c + 0u] = hdx;
+        h_dm0[3u * c + 1u] = hdy;
+        h_dm0[3u * c + 2u] = hdz;
+        double nx_ = mx + hdx;
+        double ny_ = my + hdy;
+        double nz_ = mz + hdz;
+        const double nrm = std::sqrt(nx_ * nx_ + ny_ * ny_ + nz_ * nz_);
+        if (nrm > 1.0e-30) { nx_ /= nrm; ny_ /= nrm; nz_ /= nrm; }
+        m1[3u * c + 0u] = nx_;
+        m1[3u * c + 1u] = ny_;
+        m1[3u * c + 2u] = nz_;
+        const double dot1 = hdx * nx_ + hdy * ny_ + hdz * nz_;
+        h_dm1[3u * c + 0u] = hdx - dot1 * nx_;
+        h_dm1[3u * c + 1u] = hdy - dot1 * ny_;
+        h_dm1[3u * c + 2u] = hdz - dot1 * nz_;
+    }
+
+    /* Save pre-step snapshot -> run frozen-m0 predictor -> run Hermite corrector to measure true eta_u! */
+    fullmag::fdm::cpu::cpu_hpc_snapshot_save(ws, ws.snapshot_slot);
+    ws.has_snapshot = true;
+    if (!fullmag::fdm::cpu::cpu_hpc_advance_stage_subcycled(ws, t0_s, dt_stage_s, m0.data(), m0.data())) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    double eta_u = 0.0;
+    if (!fullmag::fdm::cpu::cpu_hpc_advance_hermite_corrector(
+            ws, t0_s, dt_stage_s, m0.data(), h_dm0.data(), m1.data(), h_dm1.data(),
+            ws.adaptive_u_atol_m, ws.adaptive_u_rtol, eta_u)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (!fullmag::fdm::cpu::cpu_hpc_eval_h_mel_and_energies(ws, m1.data(), t0_s + dt_stage_s, out_h_mel_soa, true)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    *out_eta_u = eta_u;
+    return FULLMAG_FDM_OK;
+}
+
+void fullmag_fdm_cpu_hpc_backend_destroy_v1(
+    fullmag_fdm_cpu_hpc_backend *handle)
+{
+    delete handle;
+}
+
+int fullmag_fdm_cpu_hpc_solve_quasistatic_at_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_mech_aos,
+    double time_s,
+    double *out_rel_residual)
+{
+    return fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2(
+        handle, m_mech_aos, time_s, out_rel_residual, nullptr);
+}
+
+int fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_mech_aos,
+    double time_s,
+    double *out_rel_residual,
+    const char **out_error)
+{
+    if (out_error != nullptr) *out_error = nullptr;
+    if (handle == nullptr || m_mech_aos == nullptr || !std::isfinite(time_s)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    handle->ws.last_error.clear();
+    double rel_res = 0.0;
+    std::string err;
+    if (!handle->ws.mkl_solver ||
+        !handle->ws.mkl_solver->solve_elastic(handle->ws, m_mech_aos, time_s, rel_res, err)) {
+        handle->ws.last_error = handle->ws.mkl_solver ? err : "MKL PARDISO solver is unavailable";
+        if (out_error != nullptr && !handle->ws.last_error.empty()) {
+            *out_error = handle->ws.last_error.c_str();
+        }
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (out_rel_residual != nullptr) *out_rel_residual = rel_res;
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_cpu_hpc_advance_stage_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    double t_start_s,
+    double dt_stage_s,
+    const double *m_start_aos,
+    const double *m_end_aos)
+{
+    if (handle == nullptr || m_start_aos == nullptr || m_end_aos == nullptr ||
+        !std::isfinite(t_start_s) || !std::isfinite(dt_stage_s)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return fullmag::fdm::cpu::cpu_hpc_advance_stage_subcycled(
+               handle->ws, t_start_s, dt_stage_s, m_start_aos, m_end_aos)
+               ? FULLMAG_FDM_OK
+               : FULLMAG_FDM_ERR_INVALID;
+}
+
+int fullmag_fdm_cpu_hpc_advance_hermite_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    double t_start_s,
+    double h_step_s,
+    const double *m0_aos,
+    const double *h_dm0_aos,
+    const double *m1_aos,
+    const double *h_dm1_aos,
+    double atol_u,
+    double rtol_u,
+    double *out_eta_u)
+{
+    if (handle == nullptr || m0_aos == nullptr || h_dm0_aos == nullptr ||
+        m1_aos == nullptr || h_dm1_aos == nullptr || out_eta_u == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return fullmag::fdm::cpu::cpu_hpc_advance_hermite_corrector(
+               handle->ws, t_start_s, h_step_s, m0_aos, h_dm0_aos, m1_aos, h_dm1_aos,
+               atol_u, rtol_u, *out_eta_u)
+               ? FULLMAG_FDM_OK
+               : FULLMAG_FDM_ERR_INVALID;
+}
+
+int fullmag_fdm_cpu_hpc_advance_hermite_stages_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    double t_start_s,
+    double h_step_s,
+    const double *stage_nodes,
+    uint32_t stage_node_count,
+    const double *m0_aos,
+    const double *h_dm0_aos,
+    const double *m1_aos,
+    const double *h_dm1_aos,
+    double atol_u,
+    double rtol_u,
+    double *out_eta_u)
+{
+    if (handle == nullptr || stage_nodes == nullptr || stage_node_count < 2u ||
+        m0_aos == nullptr || h_dm0_aos == nullptr ||
+        m1_aos == nullptr || h_dm1_aos == nullptr || out_eta_u == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return fullmag::fdm::cpu::cpu_hpc_advance_hermite_corrector_on_stages(
+               handle->ws, t_start_s, h_step_s, stage_nodes, stage_node_count,
+               m0_aos, h_dm0_aos, m1_aos, h_dm1_aos, atol_u, rtol_u, *out_eta_u)
+               ? FULLMAG_FDM_OK
+               : FULLMAG_FDM_ERR_INVALID;
+}
+
+int fullmag_fdm_cpu_hpc_eval_h_mel_and_energies_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_mech_aos,
+    double time_s,
+    double *out_h_mel_aos,
+    double *out_e_el,
+    double *out_e_kin_el,
+    double *out_e_mel,
+    double *out_residual_norm,
+    double *out_max_disp_m,
+    double *out_max_strain)
+{
+    if (handle == nullptr || m_mech_aos == nullptr || !std::isfinite(time_s)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    auto &ws = handle->ws;
+    if (!fullmag::fdm::cpu::cpu_hpc_eval_h_mel_and_energies(ws, m_mech_aos, time_s, nullptr, true)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (out_h_mel_aos != nullptr) {
+        std::memcpy(out_h_mel_aos, ws.cell_h_mel_mech.data(),
+                    ws.cell_h_mel_mech.size() * sizeof(double));
+    }
+    if (out_e_el != nullptr) *out_e_el = ws.last_e_el;
+    if (out_e_kin_el != nullptr) *out_e_kin_el = ws.last_e_kin_el;
+    if (out_e_mel != nullptr) *out_e_mel = ws.last_e_mel;
+    if (out_residual_norm != nullptr) *out_residual_norm = ws.last_residual_norm;
+    if (out_max_disp_m != nullptr) *out_max_disp_m = ws.last_max_disp_m;
+    if (out_max_strain != nullptr) *out_max_strain = ws.last_max_strain;
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_cpu_hpc_snapshot_save_v1(
+    fullmag_fdm_cpu_hpc_backend *handle)
+{
+    if (handle == nullptr) return FULLMAG_FDM_ERR_INVALID;
+    fullmag::fdm::cpu::cpu_hpc_snapshot_save(handle->ws, handle->ws.snapshot_slot);
+    handle->ws.has_snapshot = true;
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_cpu_hpc_snapshot_restore_v1(
+    fullmag_fdm_cpu_hpc_backend *handle)
+{
+    if (handle == nullptr || !handle->ws.has_snapshot) return FULLMAG_FDM_ERR_INVALID;
+    fullmag::fdm::cpu::cpu_hpc_snapshot_restore(handle->ws, handle->ws.snapshot_slot);
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_cpu_hpc_copy_mech_field_f64_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle,
+    uint32_t field_id,
+    double *out_host,
+    uint64_t out_len)
+{
+    if (handle == nullptr || out_host == nullptr) return FULLMAG_FDM_ERR_INVALID;
+    return fullmag::fdm::cpu::cpu_hpc_reconstruct_and_copy_field_f64(
+               handle->ws, field_id, out_host, out_len)
+               ? FULLMAG_FDM_OK
+               : FULLMAG_FDM_ERR_INVALID;
+}
+
+int fullmag_fdm_cpu_hpc_get_runtime_info_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle,
+    char *out_json,
+    uint64_t out_cap)
+{
+    if (handle == nullptr || out_json == nullptr || out_cap == 0u) return FULLMAG_FDM_ERR_INVALID;
+    const std::string info = fullmag::fdm::cpu::cpu_hpc_format_runtime_info_json(handle->ws);
+    if (info.size() + 1u > out_cap) return FULLMAG_FDM_ERR_INVALID;
+    std::memcpy(out_json, info.data(), info.size() + 1u);
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_cpu_hpc_run_mpi_parity_check_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_mech_aos,
+    uint32_t n_steps,
+    double dt_sub_s,
+    char *out_json,
+    uint64_t out_cap)
+{
+    if (handle == nullptr || m_mech_aos == nullptr || out_json == nullptr || out_cap == 0u) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const auto &ws = handle->ws;
+    std::vector<double> m_vec(m_mech_aos, m_mech_aos + static_cast<size_t>(3u * ws.magnetic_sample_count));
+    fullmag::fdm::cpu::MpiHaloParityMetrics pm{};
+    std::string err;
+    const double dt = (dt_sub_s > 0.0) ? dt_sub_s : (0.5 * ws.dt_mech_s);
+    if (!fullmag::fdm::cpu::MpiCartesianColumnHalo::run_distributed_parity_check(
+            ws, m_vec, static_cast<int>(std::max(n_steps, 1u)), dt, pm, err)) {
+        const size_t n = std::min<size_t>(err.size(), static_cast<size_t>(out_cap - 1u));
+        std::memcpy(out_json, err.data(), n);
+        out_json[n] = '\0';
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    std::ostringstream oss;
+    oss << std::setprecision(16)
+        << "{\"mpi_ranks\":" << pm.mpi_ranks
+        << ",\"mpi_grid\":[" << pm.mpi_grid[0] << "," << pm.mpi_grid[1] << "," << pm.mpi_grid[2] << "]"
+        << ",\"halo_width\":" << pm.halo_width
+        << ",\"global_n_dof\":" << pm.global_n_dof
+        << ",\"sum_owned_dofs\":" << pm.sum_owned_dofs
+        << ",\"global_active_cells\":" << pm.global_active_cells
+        << ",\"sum_owned_cells\":" << pm.sum_owned_cells
+        << ",\"min_interior_cells_per_rank\":" << pm.min_interior_cells_per_rank
+        << ",\"min_theta_c_interface\":" << pm.min_theta_c_interface
+        << ",\"rel_u_diff\":" << pm.rel_u_diff
+        << ",\"rel_v_diff\":" << pm.rel_v_diff
+        << ",\"rel_e_el_diff\":" << pm.rel_e_el_diff
+        << ",\"rel_e_kin_diff\":" << pm.rel_e_kin_diff
+        << ",\"rel_e_mel_diff\":" << pm.rel_e_mel_diff
+        << ",\"rel_residual_diff\":" << pm.rel_residual_diff
+        << ",\"rel_force_balance_diff\":" << pm.rel_force_balance_diff
+        << "}";
+    const std::string s = oss.str();
+    if (s.size() + 1u > out_cap) return FULLMAG_FDM_ERR_INVALID;
+    std::memcpy(out_json, s.data(), s.size() + 1u);
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_cpu_hpc_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_cap)
+{
+    if (case_name == nullptr || out_json == nullptr || out_cap == 0u) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    std::string json_str, err_str;
+    if (!fullmag::fdm::cpu::cpu_hpc_run_probe(case_name, json_str, err_str)) {
+        const size_t n = std::min<size_t>(err_str.size(), static_cast<size_t>(out_cap - 1u));
+        std::memcpy(out_json, err_str.data(), n);
+        out_json[n] = '\0';
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (json_str.size() + 1u > out_cap) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    std::memcpy(out_json, json_str.data(), json_str.size() + 1u);
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_solve_floquet_1d_ext_v1(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 *desc,
+    fullmag_fdm_floquet_1d_ext_result_v1 *out,
+    char *err_buf,
+    uint64_t err_cap)
+{
+    if (desc == nullptr || out == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    std::string err_str;
+    if (!fullmag::fdm::spectral::solve_floquet_1d_ext(*desc, *out, err_str)) {
+        if (err_buf != nullptr && err_cap > 0u) {
+            const size_t n = std::min<size_t>(err_str.size(), static_cast<size_t>(err_cap - 1u));
+            std::memcpy(err_buf, err_str.data(), n);
+            err_buf[n] = '\0';
+        }
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_solve_harmonic_balance_3d_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    char *err_buf,
+    uint64_t err_cap)
+{
+    return fullmag_fdm_solve_harmonic_balance_3d_fields_v1(desc, out, nullptr, 0, err_buf, err_cap);
+}
+
+int fullmag_fdm_solve_harmonic_balance_3d_fields_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    double *out_u_cell_re_im,
+    uint64_t u_double_count,
+    char *err_buf,
+    uint64_t err_cap)
+{
+    return fullmag_fdm_solve_harmonic_balance_3d_tensors_v1(desc, out, out_u_cell_re_im, u_double_count,
+                                                          nullptr, nullptr, 0, err_buf, err_cap);
+}
+
+int fullmag_fdm_solve_harmonic_balance_3d_tensors_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    double *out_u_cell_re_im, uint64_t u_double_count,
+    double *out_strain, double *out_stress, uint64_t tensor_double_count,
+    char *err_buf, uint64_t err_cap)
+{
+    if (desc == nullptr || out == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    std::string err_str;
+    if (!fullmag::fdm::spectral::solve_harmonic_balance_3d(*desc, *out, err_str, out_u_cell_re_im, u_double_count,
+            out_strain, out_stress, tensor_double_count)) {
+        if (err_buf != nullptr && err_cap > 0u) {
+            const size_t n = std::min<size_t>(err_str.size(), static_cast<size_t>(err_cap - 1u));
+            std::memcpy(err_buf, err_str.data(), n);
+            err_buf[n] = '\0';
+        }
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_spectral_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_cap)
+{
+    if (case_name == nullptr || out_json == nullptr || out_cap == 0u) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    std::string json_str, err_str;
+    if (!fullmag::fdm::spectral::run_fdm_spectral_probe(case_name, json_str, err_str)) {
+        const size_t n = std::min<size_t>(err_str.size(), static_cast<size_t>(out_cap - 1u));
+        std::memcpy(out_json, err_str.data(), n);
+        out_json[n] = '\0';
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (json_str.size() + 1u > out_cap) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    std::memcpy(out_json, json_str.data(), json_str.size() + 1u);
+    return FULLMAG_FDM_OK;
 }

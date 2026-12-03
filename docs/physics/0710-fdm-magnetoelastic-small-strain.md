@@ -1,202 +1,580 @@
 # FDM magnetoelastic small-strain
 
-- Status: draft
+- Status: reference contract (v2 staggered Virieux + IMEX-$z$ HEVI)
 - Owners: fullmag-core
-- Last updated: 2026-03-31
+- Last updated: 2026-11-26
 - Parent note: `docs/physics/0700-shared-magnetoelastic-semantics.md`
-- Related specs: `docs/specs/mechanical-bc-policy-v0.md`
+- Related specs: `docs/specs/problem-ir-magnetoelastic-v1.md`, `docs/specs/mechanical-bc-policy-v0.md`, `docs/specs/output-naming-policy-magnetoelastic-v1.md`
 
+---
+
+(fdm-mel-problem-statement)=
 ## 1. Problem statement
 
-This note specifies the FDM discretization of small-strain magnetoelastic interactions on a
-regular Cartesian grid. It covers both the prescribed-strain inverse mode and the full
-quasistatic bidirectional coupling. Full elastodynamics is also described but deferred to a
-later execution phase.
+This note defines the finite-difference (FDM) spatial and temporal discretization of bidirectional
+small-strain magnetoelasticity and elastodynamics on regular Cartesian grids across `FDM CPU` and
+`FDM GPU`. Replacing the earlier V1 collocated draft (which suffers from 21 Nyquist checkerboard
+zero modes and negative group velocities), the production FDM architecture uses a **staggered
+Virieux grid** storing primary displacement and velocity variables $(\mathbf{u}, \mathbf{v})$ on
+cell faces, coupled to cell-centered magnetization $\mathbf{m}$ through a strictly adjoint discrete
+energy functional, an interface-only anisotropic stabilizer $\theta_c$, an L-stable viscoelastic
+`BDF2` Schur ghost-cell closure on all 6 faces and 12 corner edges, a Kelvin–Mandel CFL bound, an
+FSAL-preserving `Velocity-Verlet` + Hermite multirate integrator, and a vertically implicit viscous
+`IMEX-z HEVI` (`PC2`) solver for thin films ($\Delta z \ll \Delta x, \Delta y$).
 
-## 2. Physical model
+### Support and qualification matrix
 
-See parent note `0700-shared-magnetoelastic-semantics.md` for the continuum formulation.
+| Solver | Device | Status | Scope and evidence summary |
+|---|---|---|---|
+| FDM | CPU | `implemented` | Mode 1 `prescribed_strain` (AoS + SoA), reference Rust `fdm_cpu_reference` Modes 2–3 engine (`crates/fullmag-engine/src/fdm/cpu/elastodynamics/`), and explicit ADR-0032 native CPU HPC `fdm_cpu_native_hpc` realization (`backends/fdm/cpu/elastodynamics/` + `crates/fullmag-runner/src/fdm/cpu/native_hpc.rs`: AVX-512F/DQ `64x8x8` brick-blocked Virieux stencils with runtime CPUID dispatch & portable fallback, OpenMP NUMA First-Touch + deterministic Kahan–Babuška tree reductions `< 1e-15` across thread counts, Intel oneMKL PARDISO `Fullmag::MklGnuThread` In-Core `mtype=2/13/-2` & NVMe OOC `iparm[59]=2` with multi-component 3-2-1 RBM pinning and live `/proc/self/maps` `libgomp.so`-only hygiene, and OpenMPI $(P_x \times P_y \times 1)$ column halo $g \in \{1, 2\}$ with 8-neighbor overlap parity `< 1e-13`). |
+| FDM | GPU | `implemented` | Native CUDA `fdm_gpu_cuda` engine in `backends/fdm/gpu/cuda/elastodynamics/`: race-free 2-kernel 3.5D ping-pong FP64/FP32 Verlet (`verlet_3p5d_fp64.cu`, `verlet_3p5d_fp32.cu`), L-stable viscoelastic `BDF2` Schur ghost closure, adaptive `DP45`+Hermite+FSAL with CUDA graph rollback (`adaptive_graph.cu`) and `llg_checkpoint.cpp` persistence, 3-scalar batched `IMEX-z HEVI` (`PC2`) Thomas/cyclic-Thomas (`imex_z_thomas.cu`), matrix-free `ImplicitHht` PCG (`implicit_hht_gpu.cu`), `ADE-CFS-PML` / `SpongeAbl` / IDT / Thomsen / Philox FDT (`absorbers_drives_fdt.cu`), `cuDSS` SPD Cholesky (`elastic_cudss_solver.cu`), matrix-free `GeometricMG` and `SpectralZThomasPCG` (`geometric_mg_and_spectral_pcg.cu`), and single-layer/multilayer Danskin `PG-BB` (`single_layer_bb.cu`, `multilayer_bb.cu`) with zero step allocations (`step_device_allocation_count == 0`) and FP64 parity `< 1e-11` vs `fdm_cpu_reference`. |
+| FEM | CPU | `not-applicable` | FEM small-strain magnetoelasticity is owned by `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md`. |
+| FEM | GPU | `not-applicable` | FEM small-strain magnetoelasticity is owned by `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md`. |
 
-This note adds only FDM-specific discretization choices.
+---
 
-## 3. Numerical interpretation — FDM
+(fdm-mel-governing-equations)=
+## 2. Governing discrete equations
 
-### 3.1 Grid layout
+Shared continuum equations, Voigt index ordering `[11, 22, 33, 23, 13, 12]`, Bond crystal rotation,
+and Melcher $\mathcal{O}(\omega^2)$ rotational coupling are owned by `0700-shared-magnetoelastic-semantics.md`.
 
-**V1 (collocated)**:
+### 2.1 Staggered Virieux layout, discrete adjointness, and interface-only stabilizer $\theta_c$
 
-Displacement $\mathbf{u}$ is stored at cell centers, collocated with $\mathbf{m}$.
-This is the simplest choice and avoids interpolation between staggered grids.
+On an $N_x \times N_y \times N_z$ mechanical sub-box ($\Omega_{\text{mech}} = \Omega_{\text{FM}} \cup \Omega_{\text{NM}}$,
+excluding $\Omega_{\text{air}}$ via 3-state `domain_mask` and Sub-Box embedding), variables reside on:
 
-Mechanical DOFs per cell: 3 (displacement components $u_x, u_y, u_z$).
+- **Cell centers $\mathcal{G}_c$:** $\mathbf{m}, \mathbf{H}_{\text{mel}}, \varepsilon_{xx}, \varepsilon_{yy}, \varepsilon_{zz}, \sigma^{\text{tot}}_{xx}, \sigma^{\text{tot}}_{yy}, \sigma^{\text{tot}}_{zz}$ and cell parameters.
+- **Faces $\mathcal{G}_{fx}, \mathcal{G}_{fy}, \mathcal{G}_{fz}$:** $u_\alpha, v_\alpha, (\nabla_h \cdot \boldsymbol{\sigma}^{\text{tot}})_\alpha$, and arithmetic effective density $\rho^{\text{eff}}_\alpha$ (with SBP half-cell mass $M_{f,f} = \frac{1}{2}V_c \rho_{c_{\text{in}}}$ on outer free faces).
+- **Edges $\mathcal{G}_{exy}, \mathcal{G}_{exz}, \mathcal{G}_{eyz}$:** collocated shear strain $\varepsilon_{ab}$ and lattice rotation $\omega_{ab}$, symmetric/antisymmetric shear stresses $\sigma_{(ab)}^{\text{tot}}, \sigma_{[ab]}^{\text{mel}}$, and harmonic shear moduli $C_{44,55,66}^{\text{eff}}$ (Moczo–Graves–Kristek).
 
-**V2 (deferred — staggered)**:
+Normal strains use forward differences $\varepsilon_{\alpha\alpha,c} = (D_\alpha^+ u_\alpha)_c$, while
+interior edge shears and rotations use backward differences
+$\varepsilon_{ab} = \frac{1}{2}(D_b^- u_a + D_a^- u_b)$ and
+$\omega_{ab} = \frac{1}{2}(D_b^- u_a - D_a^- u_b)$.
+3D Virieux strictly requires $N_\alpha^{\text{mech}} \ge 2$ on every non-periodic axis (eliminating
+$N_x N_y + 3$ monolayer zero modes); monolayers with $N_z^{\text{mech}} = 1$ switch automatically to
+the dedicated **`PLANE_STRESS_2D`** reduced membrane model enforcing the 3-equation traction-free
+plane-stress closure $\sigma_{zz}^{\text{tot}} = \sigma_{yz}^{\text{tot}} = \sigma_{xz}^{\text{tot}} = 0$
+via exact static Schur condensation of the out-of-plane engineering strains
+$\mathbf{e}_b = (\varepsilon_{zz}, 2\varepsilon_{yz}, 2\varepsilon_{xz})^{\mathsf{T}}$ onto the
+in-plane strains $\mathbf{e}_a = (\varepsilon_{xx}, \varepsilon_{yy}, 2\varepsilon_{xy})^{\mathsf{T}}$:
+$\mathbf{e}_b = -\mathbf{C}_{bb}^{-1}(\mathbf{C}_{ba}\mathbf{e}_a + \mathbf{p}_b)$
+with $\mathbf{p}_b=(p_{zz},p_{yz},p_{xz})^{\mathsf T}$ the sum of magnetic, imposed and drive eigenstresses
+and condensed in-plane stiffness $\widetilde{\mathbf{C}}_{aa} = \mathbf{C}_{aa} - \mathbf{C}_{ab}\mathbf{C}_{bb}^{-1}\mathbf{C}_{ba}$
+(which reduces in orthotropic/cubic symmetry where $\mathbf{C}_{ab}^{\text{shear}} = \mathbf{0}$ to
+the scalar closure $\varepsilon_{zz}^* = -(C_{13}\varepsilon_{xx} + C_{23}\varepsilon_{yy} + \sigma_{zz}^{\text{mel}})/C_{33}$).
 
-Face-staggered layout with $u_x$ on $x$-faces, $u_y$ on $y$-faces, $u_z$ on $z$-faces.
-Better avoids odd-even decoupling in the stress-equilibrium system but increases implementation
-complexity. Planned as a hidden `FdmPlanIR` switch:
+For dynamic Kelvin–Voigt response the out-of-plane equation and the residual
+traction from instantaneous reconstruction, with $S=C_{bb}^{-1}C_{ba}$, are
 
-```
-mechanical_layout = "collocated" | "staggered"
-```
-
-### 3.2 Strain operator
-
-For collocated layout, strain components are computed via central differences:
-
-$$
-\varepsilon_{xx,i} = \frac{u_{x,i+1} - u_{x,i-1}}{2 \Delta x}
-$$
-
-$$
-\varepsilon_{xy,i} = \frac{1}{2}\left(\frac{u_{x,j+1} - u_{x,j-1}}{2 \Delta y} + \frac{u_{y,i+1} - u_{y,i-1}}{2 \Delta x}\right)
-$$
-
-where index $i$ varies along $x$ and $j$ along $y$. All six independent Voigt components
-($\varepsilon_{11}, \varepsilon_{22}, \varepsilon_{33}, \varepsilon_{23}, \varepsilon_{13}, \varepsilon_{12}$)
-are computed this way.
-
-### 3.3 Mechanical boundary conditions
-
-Default: **traction-free** (Neumann) on all free surfaces.
-
-FDM realization via ghost cells:
-
-- For $\nabla \cdot \boldsymbol{\sigma} = 0$ solve: ghost displacement values are set
-  such that the outward traction vanishes:
-  $\sigma_{ij} n_j = 0$ on $\partial\Omega$.
-- For axis-aligned box geometry, this reduces to:
-  - $\sigma_{xx} = 0$ at $x$-boundaries: $u_{x,-1} = u_{x,1}$ (symmetric extension when no
-    shear coupling), or computed from the constitutive law closure.
-  - Analogous for other faces.
-
-Clamped (Dirichlet): $\mathbf{u} = \mathbf{u}_0$ enforced directly at boundary cells.
-
-See `docs/specs/mechanical-bc-policy-v0.md` for the full BC policy.
-
-### 3.4 Mode 1 — Prescribed strain/stress
-
-No mechanical solve. User provides $\boldsymbol{\varepsilon}$ or $\boldsymbol{\sigma}$ directly.
-
-Algorithm per step:
-
-1. Compute $\boldsymbol{\varepsilon}^{\text{mag}}(\mathbf{m})$ from magnetostriction law.
-2. Compute $E_{\text{mel}}$ from prescribed $\boldsymbol{\varepsilon}$ and $\boldsymbol{\varepsilon}^{\text{mag}}$.
-3. Compute $\mathbf{H}_{\text{mel}}$ as variational derivative.
-4. Add $\mathbf{H}_{\text{mel}}$ to $\mathbf{H}_{\text{eff}}$.
-5. Proceed with LLG step.
-
-Published observables: $\mathbf{H}_{\text{mel}}$, $E_{\text{mel}}$.
-
-Current FDM implementation status for Mode 1:
-
-- CPU AoS reference path evaluates uniform and per-cell prescribed strain through the shared
-  magnetoelastic single-cell formula.
-- CPU SoA hot path produces bitwise-equivalent effective-field contributions for the same
-  prescribed-strain configurations while preserving the public AoS state boundary.
-- This slice does not add new Python API, ProblemIR, planner, runtime resource, or workspace
-  semantics; it only changes the CPU FDM execution layout for an already lowered term.
-
-### 3.5 Mode 2 — Quasistatic bidirectional coupling
-
-State: $(\mathbf{m}, \mathbf{u})$.
-
-Algorithm per LLG step:
-
-1. From $\mathbf{m}$: compute $\boldsymbol{\varepsilon}^{\text{mag}}(\mathbf{m})$.
-2. Solve quasistatic equilibrium $\nabla \cdot \boldsymbol{\sigma} = 0$ for $\mathbf{u}$:
-   - Build RHS from divergence of $\mathbf{C} : \boldsymbol{\varepsilon}^{\text{mag}}$.
-   - Solve with CG (preconditioned with diagonal or Jacobi).
-   - BC: traction-free on free surfaces (default).
-3. Compute $\boldsymbol{\varepsilon}(\mathbf{u})$ via central differences.
-4. Compute $\boldsymbol{\sigma} = \mathbf{C}:(\boldsymbol{\varepsilon} - \boldsymbol{\varepsilon}^{\text{mag}})$.
-5. Compute $E_{\text{mel}}$, $E_{\text{el}}$.
-6. Compute $\mathbf{H}_{\text{mel}}$ from $\boldsymbol{\varepsilon}$ and $\mathbf{m}$.
-7. Add $\mathbf{H}_{\text{mel}}$ to $\mathbf{H}_{\text{eff}}$.
-8. Perform LLG step for $\mathbf{m}$.
-9. (Optional) Picard sweep: repeat steps 1–8 for $N_{\text{picard}} \leq 3$ iterations
-   if $|\mathbf{u}^{(k)} - \mathbf{u}^{(k-1)}| > \text{tol}$.
-
-Published observables: $\mathbf{u}$, $\boldsymbol{\varepsilon}$, $\boldsymbol{\sigma}$,
-$\mathbf{H}_{\text{mel}}$, $E_{\text{mel}}$, $E_{\text{el}}$, `elastic_residual_norm`.
-
-### 3.6 Mode 3 — Full elastodynamics (deferred)
-
-State: $(\mathbf{m}, \mathbf{u}, \mathbf{v})$.
-
-Equations:
-- LLG for $\mathbf{m}$,
-- $\dot{\mathbf{u}} = \mathbf{v}$,
-- $\rho \dot{\mathbf{v}} = \nabla \cdot \boldsymbol{\sigma} + \mathbf{f}$.
-
-Time integration: explicit (Verlet or Newmark-β) for mechanics, with CFL constraint:
-
-$$
-\Delta t_{\text{mech}} \leq \frac{\Delta x}{\sqrt{C_{11}/\rho}}
-$$
-
-Additional observables: $\dot{\mathbf{u}}$, $E_{\text{kin,el}}$.
-
-**Not implemented in Phase C/D.** Deferred to Phase E.
-
-## 4. API, IR, and planner impact
-
-### 4.1 FdmPlanIR extensions
-
-```rust
-pub struct FdmMechanicalPlanIR {
-    pub mechanical_layout: String,          // "collocated" | "staggered"
-    pub elastic_material: ElasticMaterialIR,
-    pub magnetostriction_law: MagnetostrictionLawIR,
-    pub mechanical_bcs: Vec<MechanicalBoundaryConditionIR>,
-    pub solver: MechanicalSolverIR,         // CG tolerance, max iter
-}
+```{math}
+:label: eq-fdm-transient-plane-stress
+\begin{aligned}
+ C_{bb} e_b + \eta_{bb} \dot e_b &= -C_{ba}e_a-\eta_{ba}\dot e_a-p_b(t),\\
+ r_b &= (\eta_{ba}-\eta_{bb}S)\dot e_a-\eta_{bb}C_{bb}^{-1}\dot p_b .
+\end{aligned}
 ```
 
-### 4.2 Capability matrix impact
+A time-domain membrane without an internal strain state therefore requires
+$\eta_{ba}=\eta_{bb}S$ and $\eta_{bb}C_{bb}^{-1}\dot p_b=0$ on every variable
+source direction of each material. Constant eigenstress contributes only to the
+static recovery. Surface forces enter the in-plane balance; a Thomsen pulse produces
+isotropic cell stress and can excite $p_{zz}$. The check uses each discretized pulse profile and sums signed co-timed pulses of identical shape per cell. Magnetostriction is tested in the
+laboratory frame on the five independent variations of the unit-spin quadratic
+tensor. Frozen moments supply constant eigenstress. Static relaxation and a
+prescribed strain have no rate condition. A transient film that needs the omitted
+state is rejected at setup. A 3D calculation with resolved thickness retains that
+response. The 3D harmonic solver already requires a 3D layout.
 
-| Phase | Status |
-|-------|--------|
-| Prescribed strain (Mode 1) | internal-reference |
-| Quasistatic (Mode 2) | public-executable (FDM) |
-| Elastodynamics (Mode 3) | semantic-only |
+For harmonic excitation the eliminated stiffness is the Schur complement of
+$C+i\omega\eta$. For $C=\left(\begin{smallmatrix}2&1\\1&2\end{smallmatrix}\right)$ Pa,
+$\eta=I$ Pa s and $\omega=1$ rad/s it equals $1.6+1.2i$ Pa. The static
+projection gives $1.5+1.25i$ Pa and leaves traction $-0.5i$ Pa at unit in-plane strain.
 
-## 5. Validation strategy
+Cell-center shear reconstruction $\overline{\varepsilon}_{ab,c} = (\mathcal{I}_{c \leftarrow e_{ab}} \varepsilon_{ab})_c$
+and $\overline{\omega}_{ab,c} = (\mathcal{I}_{c \leftarrow e_{ab}} \omega_{ab})_c$ averages the 4
+bounding edges, with boundary ghost shear derivatives $\boldsymbol{\gamma}_{\text{ghost}}$ eliminated
+by stationarity $\partial E_{\text{pot},h} / \partial \boldsymbol{\gamma}_{\text{ghost}} = \mathbf{0}$
+to form the reduced potential $\mathcal{U}_{\text{mech+mel},h}^{\text{elim}}(\mathbf{m}, \mathbf{u})$.
+By Danskin's envelope theorem, exact discrete variational adjointness and power balance hold:
 
-### 5.1 Analytical checks
+```{math}
+:label: eq-fdm-virieux-adjoint
+\begin{aligned}
+\mathbf{H}_{\text{mel},c} &= -\frac{1}{\mu_0 M_{s,c} V_c}\frac{\partial \mathcal{U}_{\text{mech+mel},h}^{\text{elim}}}{\partial \mathbf{m}_c}, \qquad
+f_{\text{tot},f} = -\frac{\partial \mathcal{U}_{\text{mech+mel},h}^{\text{elim}}}{\partial u_f}, \\
+\sigma_{(ab), e_{ab}}^{\text{mel}} &= \frac{1}{4}\sum_{c \in \mathcal{C}(e_{ab}) \cap \Omega_{\text{FM}}} \sigma_{(ab),c}^{\text{mel}}, \qquad
+\sigma_{[ab], e_{ab}}^{\text{mel}} = \frac{1}{4}\sum_{c \in \mathcal{C}(e_{ab}) \cap \Omega_{\text{FM}}} \left(1 + \delta_{\text{opp}}(c, e_{ab})\right)\sigma_{[ab],c}^{\text{mel}}, \\
+-\sum_{c \in \Omega_{\text{FM}}} V_c \mu_0 M_{s,c}\,\mathbf{H}_{\text{mel},c}\cdot\dot{\mathbf{m}}_c &- \sum_{f \in \mathcal{G}_f^{\text{act}}} f_{\text{tot},f}\,\dot{u}_f = \frac{d \mathcal{U}_{\text{mech+mel},h}^{\text{elim}}(\mathbf{m}, \mathbf{u})}{dt}.
+\end{aligned}
+```
 
-1. Uniform $\mathbf{m} = (1,0,0)$ in cubic material: $\boldsymbol{\varepsilon}^{\text{mag}}$ matches analytical expression.
-2. Zero coupling: $B_1 = B_2 = 0 \Rightarrow \mathbf{H}_{\text{mel}} = 0$, mechanical solve gives $\mathbf{u} = 0$.
-3. Finite-difference gradient check: $-\delta E_{\text{mel}}/\delta m_i \approx H_{\text{mel},i}$.
-4. Clamped bar: known strain profile under uniform magnetization.
-5. Convergence with grid refinement: 2nd order for collocated central differences.
+On interior/interface edges ($N_{\text{mech}}(e) = 4$), the denominator in $\mathcal{I}^*_{e \leftarrow c}$
+is strictly $4$ (never $N_{\text{FM}}(e) = 2$), preserving transpose symmetry across $\Gamma_{\text{FM/NM}}$.
+For rotated/anisotropic crystals ($\Delta\mathbf{C}^{\text{anis}}_c = \mathbf{C}'_c - \mathbf{C}^{\text{ortho}}_c \neq \mathbf{0}$),
+the split Virieux elastic stress is
+$\boldsymbol{\sigma}_h^{\text{el}} = \mathbf{C}^{\text{ortho,harm}}_{\text{native}}\boldsymbol{\varepsilon}_h + \mathcal{P}^*_{h \leftarrow c}(\theta_c \Delta\mathbf{C}^{\text{anis}}_c)\mathcal{P}_{c \leftarrow h}\boldsymbol{\varepsilon}_h$
+with $\underline{C}_{aa,c}^{\text{harm}} := \min_{e \in \mathcal{E}_a(c)} C_{aa,e}^{\text{eff}}$ ($a \in \{4, 5, 6\}$):
 
-### 5.2 Cross-backend checks
+- **Homogeneous cells and soft 1-cell layers** ($\forall a \in \{4,5,6\}:\; \underline{C}_{aa,c}^{\text{harm}} \ge C'_{aa,c} - \epsilon_{\text{tol}}$):
+  **$\theta_c \equiv 1$ unconditionally** (no threshold clipping, leaving homogeneous constitutive
+  laws intact even when $\lambda_{\min}(\mathbf{C}'_c) < 0.05$; coercivity follows from Jensen's
+  inequality).
+- **Heterogeneous interface cells** ($\exists a \in \{4,5,6\}:\; \underline{C}_{aa,c}^{\text{harm}} < C'_{aa,c} - \epsilon_{\text{tol}}$):
+  $\theta_c \in (0, 1]$ is the largest scalar satisfying
+  $\mathbf{C}_c^{\text{diag,harm}} + \theta_c \Delta\mathbf{C}_c^{\text{anis}} \succeq \mu_{\text{SPD},c}\mathbf{I}_6$
+  with $\mu_{\text{SPD},c} = \min(\lambda_{\min}(\mathbf{C}'_c), \delta_{\text{SPD}}\lambda_{\min}(\mathbf{C}_c^{\text{diag,harm}}))$,
+  $\delta_{\text{SPD}} = 0.05$, guaranteeing $\mathbf{K}_{\text{FDM}}^{\text{split}} \succeq 0$ for
+  arbitrary stiffness contrast. When $\min_c \theta_c < 0.5$ and exact second-order interface
+  anisotropy is requested, the planner recommends the 4-subgrid **`lebedev`** layout.
 
-- FDM vs FEM parity for Box geometry (Phase D vs Phase E).
+### 2.2 Viscoelastic L-stable `BDF2` Schur ghost closure (6 faces and 12 corner edges)
 
-## 6. Completeness checklist
+On a free or loaded boundary edge $e$ ($N_{\text{mech}}(e) = 2$, $V_e = \frac{1}{2}V_c$), full
+viscoelastic tangential traction closure enforces
+$2 C_{55,e}^{\text{eff}}\varepsilon_{xz,e} + 2 \eta_{55,e}^{\text{eff}}\dot{\varepsilon}_{xz,e} + \sigma_{(xz),e}^{\text{mel,in}} + \sigma_{[xz],e}^{\text{mel,in}} = t_{x,e}^{\text{ext}}$.
+To avoid the undamped $(-1)^n$ oscillation of Crank–Nicolson at $\eta = 0$, the surface relaxation
+ODE is discretized by the **L-stable `BDF2`** step (with a single **`BDF1`** startup step at
+$n = 0$ or upon $\Delta t$ change):
 
-- [ ] Python API
-- [ ] ProblemIR
-- [ ] Planner
-- [ ] Capability matrix
-- [x] FDM backend — Mode 1 CPU AoS reference prescribed strain
-- [x] FDM backend — Mode 1 CPU SoA hot path parity
-- [ ] FDM backend — Mode 1 GPU
-- [ ] FDM backend — Mode 2
-- [ ] FDM backend — Mode 3
-- [ ] Outputs / observables
-- [ ] Tests / benchmarks
-- [ ] Documentation
+$$
+\varepsilon_{xz,e}^{n+1} = \frac{r_{xz,e}^{n+1} + \frac{\eta_{55,e}^{\text{eff}}}{\Delta t}(4\varepsilon_{xz,e}^n - \varepsilon_{xz,e}^{n-1})}{2 C_{55,e}^{\text{eff}} + \frac{3\eta_{55,e}^{\text{eff}}}{\Delta t}} \;\; (n \ge 1), \qquad
+\varepsilon_{xz,e}^{1} = \frac{r_{xz,e}^{1} + \frac{2\eta_{55,e}^{\text{eff}}}{\Delta t}\varepsilon_{xz,e}^0}{2 C_{55,e}^{\text{eff}} + \frac{2\eta_{55,e}^{\text{eff}}}{\Delta t}} \;\; (\text{BDF1 startup}),
+$$
 
-## 7. Known limits and deferred work
+where $r_{xz,e} = t_{x,e}^{\text{ext}} - \sigma_{(xz),e}^{\text{mel,in}} - \sigma_{[xz],e}^{\text{mel,in}}$.
+For $\eta = 0$ this reduces identically to the static Schur formula $\varepsilon_{xz,e} = r_{xz,e}/(2 C_{55,e}^{\text{eff}})$
+with zero $(-1)^n$ ringing. For rotated crystals ($\Delta\mathbf{C}^{\text{anis}} \neq \mathbf{0}$),
+the coupled $3\times 3$ surface block (with Voigt–tensor scaling $\mathbf{D}_z = \operatorname{diag}(2, 2, 1)$)
+or sparse boundary system $\widetilde{\mathbf{K}}_{gg}\boldsymbol{\gamma}^{n+1} = \tilde{\mathbf{r}}_g$
+is iterated to an explicit a posteriori residual check
+$\|\widetilde{\mathbf{K}}_{gg}\boldsymbol{\gamma}^{(r)} - \tilde{\mathbf{r}}_g\|_2 \le \varepsilon_{\text{ghost}}\|\tilde{\mathbf{r}}_g\|_2 + \text{atol}_g$.
+On the 12 3D corner edges ($N_{\text{mech}}(e) = 1$, $V_e = \frac{1}{4}V_c$), no out-of-bounds indices
+are accessed: $\varepsilon_{ab,e}^{\text{closure}}$ is closed from the single corner cell $c_0$ and
+$\omega_{ab,e}^{\text{closure}}(\mathbf{u}) = \omega_{ab,e_{\text{opp}}(c_0)}(\mathbf{u})$ copies
+the opposite interior edge (paired with the adjoint weight $1 + \delta_{\text{opp}}$). Normal
+boundary faces use planar stress imaging with the asymmetric shear component
+$\sigma_{zx,N_z}^{\text{tot,bdy}} = t_x^{\text{ext}} - 2\sigma_{[xz],N_z}^{\text{mel,in}}$, preserving
+machine-precision stiffness symmetry and power balance.
 
-1. Collocated grid may exhibit odd-even decoupling for certain BC configurations; staggered layout is the long-term fix.
-2. CG solver without preconditioning may be slow for large grids; AMG preconditioning is deferred.
-3. Elastodynamics stability (CFL) is not yet analyzed for coupled LLG+mechanics.
-4. CUDA GPU implementation deferred to Phase 3A.
+### 2.3 Kelvin–Mandel CFL, `Velocity-Verlet` + Hermite multirate, and viscous `IMEX-z HEVI` (`PC2`)
 
-## 8. References
+Using the unnormalized Christoffel stiffness tensor $\Gamma_{ik,c}(\hat{\mathbf{n}}) := \sum_{j,l} C'_{ijkl,c} n_j n_l$ [$\mathrm{Pa}$],
+maximum phase speed and diffusivity are strictly bounded via the orthonormal **Kelvin–Mandel basis**
+$\mathbf{C}_{\text{KM},c} := \mathbf{S}_{\text{KM}}\mathbf{C}'_c\mathbf{S}_{\text{KM}}$ and
+$\boldsymbol{\eta}_{\text{KM},c} := \mathbf{S}_{\text{KM}}\boldsymbol{\eta}'_{\text{KV},c}\mathbf{S}_{\text{KM}}$
+with $\mathbf{S}_{\text{KM}} := \operatorname{diag}(1, 1, 1, \sqrt{2}, \sqrt{2}, \sqrt{2})$
+(unlike the engineering Voigt matrix norm, which can underestimate $\lambda_{\max}(\boldsymbol{\Gamma}_c)$):
 
-See parent note `0700-shared-magnetoelastic-semantics.md`.
+$$
+v_{\max} = \max_c \max_{\|\hat{\mathbf{n}}\|_2 = 1} \sqrt{\frac{\lambda_{\max}(\boldsymbol{\Gamma}_c(\hat{\mathbf{n}}))}{\rho_c}} \le \max_c \sqrt{\frac{\|\mathbf{C}_{\text{KM},c}\|_2}{\rho_c}},
+\qquad
+\Delta t_{\text{explicit}} \le c_{\text{safety}}\,\Delta t_{\text{CFL}}^{\text{hyp}}\!\left(\sqrt{1 + \zeta_{\text{KV}}^2} - \zeta_{\text{KV}}\right),
+$$
+
+with $c_{\text{safety}} = 0.90$, $\Delta t_{\text{CFL}}^{\text{hyp}} = [v_{\max}(\Delta x^{-2} + \Delta y^{-2} + \Delta z^{-2})^{1/2}]^{-1}$,
+$\Delta t_{\text{KV}}^{\text{parab}} = [2\nu_{\max}(\Delta x^{-2} + \Delta y^{-2} + \Delta z^{-2})]^{-1}$,
+and $\zeta_{\text{KV}} = \Delta t_{\text{CFL}}^{\text{hyp}} / \Delta t_{\text{KV}}^{\text{parab}}$.
+
+- **Symplectic `Velocity-Verlet` + `Stage-Synchronized Hermite Multirate` (FSAL-preserving):**
+  Subcycles $(\mathbf{u}, \mathbf{v})$ across the RK tableau nodes $c_1 \dots c_6$, then runs a
+  **mandatory cubic Hermite corrector** over $(\mathbf{m}^n, h_n\mathbf{K}_1^{(n)})$ and
+  $(\mathbf{m}^{(6)}, h_n\mathbf{K}_6^{(n)})$ **before** evaluating the FSAL stage
+  $\mathbf{K}_7^{(n)} = \mathbf{f}(\mathbf{m}_{n+1}, \mathbf{u}^{n+1,\text{corr}}, t_{n+1})$
+  (`fsal_reused == 1`), controlling step acceptance via the coupled norm $\eta = \max(\eta_m, \eta_u)$.
+  Global convergence is $\mathcal{O}(h_n^2 + \delta\tau^2)$ (order `2.0` at fixed $h_n/\delta\tau$),
+  order `3.0` when $\delta\tau^2 \ll h_n^3$, and order `5.0` in the frozen-strain limit.
+  During the linear stage predictor all substeps interpolate the same two RK samples.
+  At fractional time $f$, the sample is $(1-f)\mathbf m_a+f\mathbf m_b$ normalized
+  when its norm exceeds $10^{-30}$. For a uniform periodic cubic magnet with
+  $\mathbf m_a=\hat{\mathbf x}$, $\mathbf m_b=\hat{\mathbf y}$ and zero initial
+  displacement and velocity, the endpoint satisfies $\sigma_{yy}-\sigma_{xx}=B_1$
+  after any number of substeps. The CUDA regression exercises two substeps and
+  reads the force assembly's final stress before requesting a displacement snapshot.
+- **Vertically implicit viscous `IMEX-z HEVI` ($\beta_z = 1/2$, `PC2`):**
+  Splits $\mathbf{K}_{\text{FDM}} = \mathbf{K}_z^{\text{imp}} + \mathbf{K}_{\text{rem}}$ and
+  $\mathbf{C}_{\text{KV}} = \mathbf{C}_{\text{KV},z}^{\text{imp}} + \mathbf{C}_{\text{KV,rem}}$
+  using per-material diagonal stabilizers $\alpha_{z,c} \ge 1$ and adaptive viscous multiplier
+  $\alpha_{\text{KV},z,c} \ge 2$ so every column decouples into **3 independent scalar tridiagonal
+  Thomas systems** ($\mathbf{T}_z := \mathbf{M}_\rho + \frac{\Delta t}{2}\mathbf{C}_{\text{KV},z}^{\text{imp}} + \frac{\Delta t^2}{2}\mathbf{K}_z^{\text{imp}}$):
+
+```{math}
+:label: eq-fdm-imex-z-hevi
+\begin{aligned}
+\mathbf{C}_{z,c}^{\text{imp}} &= \alpha_{z,c}\operatorname{diag}(C'_{55,c}, C'_{44,c}, C'_{33,c}), \qquad
+\boldsymbol{\eta}_{z,c}^{\text{imp}} = \alpha_{\text{KV},z,c}\operatorname{diag}(\eta'_{55,c}, \eta'_{44,c}, \eta'_{33,c}), \\
+\alpha_{\text{KV},z,c} &:= \max\!\left(2,\; 2\lambda_{\max}\!\left((\boldsymbol{\eta}_{z,c}^{\text{diag}})^{-1}\boldsymbol{\eta}_{z,c}\right)\right), \\
+\mathbf{T}_z\,\delta\mathbf{u}^{\text{pred}} &= \mathbf{b}_{\text{base}}^n - \Delta t\,\mathbf{C}_{\text{KV,rem}}(\mathbf{u}^n - \mathbf{u}^{n-1}), \qquad
+\mathbf{T}_z\,\delta\mathbf{u}^{n+1} = \mathbf{b}_{\text{base}}^n - \frac{\Delta t}{2}\mathbf{C}_{\text{KV,rem}}\,\delta\mathbf{u}^{\text{pred}}, \\
+\mathbf{u}^{n+1} &= \mathbf{u}^{n-1} + \delta\mathbf{u}^{n+1}, \qquad
+\Delta t \le c_{\text{safety}}\,\Delta t_{\text{IMEX-}z}^{\text{hyp}}\!\left(\sqrt{1 + \zeta_{\text{KV},xy}^2} - \zeta_{\text{KV},xy}\right).
+\end{aligned}
+```
+
+Here $\mathbf{b}_{\text{base}}^n := (2\mathbf{M}_\rho + \Delta t^2\mathbf{K}_z^{\text{imp}})(\mathbf{u}^n - \mathbf{u}^{n-1}) + \Delta t^2[\mathbf{f}^n - \mathbf{K}_{\text{FDM}}\mathbf{u}^n]$,
+$\Delta t_{\text{KV},xy}^{\text{parab}} := [4\nu_{\max,xy}(\Delta x^{-2} + \Delta y^{-2})]^{-1}$,
+and $v_{\text{IMEX}}$ maximizes $\sqrt{\rho_c^{-1}\lambda_{\max}^+(\boldsymbol{\Gamma}_c(\cos\varphi, \sin\varphi, \zeta) - 2\zeta^2\mathbf{C}_{z,c}^{\text{imp}})}$
+over $\varphi \in [0, \pi)$ (explicitly including cardinal/diagonal angles $\{0, \pi/4, \pi/2, 3\pi/4\}$).
+The 2-stage trapezoidal `PC2` step guarantees $\max|\xi| \le 1$ unconditionally as $\Delta z \to 0$
+(eliminating the $|\xi| = 1.761$ vertical instability of fixed $\alpha_{\text{KV},z} = 2$), achieves
+$\mathcal{O}(\Delta t^2)$ accuracy in the resolved viscous regime, and transitions cleanly to
+unconditionally stable stiff $\mathcal{O}(\Delta t)$ convergence when $\Delta t\nu_{\text{KV}} s_z^2 \gg 1$.
+
+---
+
+### 2.4 Quasistatic rotational curvature on rigid motions
+
+Let $Q_s$ contain the orthonormal, boundary-compatible translations and rotations of
+component $s$. Let $S(m)$ and $S_0$ denote the discrete stiffnesses after homogeneous
+ghost elimination with and without lattice rotation. On this geometric nullspace
+$S_0 Q_s=0$ in exact arithmetic. Classify the eigenvalues of
+$G_s=Q_s^T [S(m)-S_0]Q_s$ in N/m. Subtract the stiffness actions before
+projecting so that floating-point elastic strain in a sampled rigid motion does
+not set the scale of magnetic curvature. Use the same present spin, magnetic
+intersection weights and anisotropy as the production stiffness. Scale each
+component separately using the computed stiffness actions on its normalized
+modes. Only the numerical kernel enters the Fredholm test. A positive eigenvalue
+gives a physical restoring torque and negative rigid curvature excludes static
+equilibrium. For a cube with $C_{11}=200$ GPa and $K_{u1}=1$ J/m$^3$, a
+uniaxial easy-axis spin leaves four rigid modes and a hard-axis spin gives a
+negative mode. At $K_{u1}=0$ all six modes remain.
+
+(fdm-mel-symbols-and-si-units)=
+## 3. Symbols and SI units
+
+| Token | Meaning | SI unit |
+|---|---|---|
+| $e_a,e_b$ | retained and eliminated engineering strains | $1$ |
+| $p_b$ | transverse eigenstress supplied by each cell source | $\mathrm{Pa}$ |
+| $\eta$ | laboratory-frame Kelvin–Voigt viscosity tensor | $\mathrm{Pa\,s}$ |
+| $\mathbf{u}_f$ | face-staggered mechanical displacement | $\mathrm{m}$ |
+| $\mathbf{v}_f$ | face-staggered mechanical velocity | $\mathrm{m\,s^{-1}}$ |
+| $\mathbf{m}_c$ | cell-centered reduced magnetization | $1$ |
+| $\mathbf{H}_{\text{mel},c}$ | cell-centered magnetoelastic effective field | $\mathrm{A\,m^{-1}}$ |
+| $\mathcal{U}_{\text{mech+mel},h}^{\text{elim}}$ | Schur-eliminated discrete mechanical and coupling potential | $\mathrm{J}$ |
+| $\theta_c$ | interface-only anisotropic stiffness stabilizer | $1$ |
+| $\mathbf{C}_{\text{KM},c}$ | Kelvin–Mandel orthonormal stiffness matrix | $\mathrm{Pa}$ |
+| $\boldsymbol{\eta}_{\text{KM},c}$ | Kelvin–Mandel orthonormal viscosity matrix | $\mathrm{Pa\,s}$ |
+| $\alpha_{z,c}$ | IMEX-$z$ vertical elastic stabilization factor | $1$ |
+| $\alpha_{\text{KV},z,c}$ | IMEX-$z$ adaptive vertical viscous stabilization factor | $1$ |
+| $\mathbf{T}_z$ | column scalar tridiagonal Thomas operator | $\mathrm{kg}$ |
+| $\Delta t_{\text{IMEX-}z}^{\text{hyp}}$ | horizontal hyperbolic CFL limit for IMEX-$z$ | $\mathrm{s}$ |
+| $V_c$ | FDM cell volume $\Delta x \Delta y \Delta z$ | $\mathrm{m^3}$ |
+| $c_{\text{safety}}$ | CFL safety factor | $1$ |
+
+---
+
+(fdm-mel-assumptions-and-validity)=
+## 4. Assumptions and validity
+
+1. **Grid topology:** 3D staggered Virieux requires $N_\alpha^{\text{mech}} \ge 2$ on non-periodic
+   axes and rejects unsupported 1-cell bridges in `domain_mask`; monolayers with $N_z^{\text{mech}} = 1$
+   must use `PLANE_STRESS_2D`.
+2. **Anisotropic interface accuracy:** $\theta_c \equiv 1$ in every homogeneous layer and soft
+   1-cell layer; only stiff-to-soft heterogeneous interface cells reduce $\theta_c < 1$ to preserve
+   global $\mathbf{K}_{\text{FDM}}^{\text{split}} \succeq 0$. If $\min_c \theta_c < 0.5$ and
+   unmodified 2nd-order interface anisotropy is required, switch to `lebedev`.
+3. In a finite-temperature material with Kelvin–Voigt viscosity $\eta$ or Rayleigh
+   stiffness damping $\beta C$, fluctuation–dissipation also requires a stochastic
+   material stress. Its engineering-Voigt covariance per cell and interval is
+   $2k_BT\eta/(V_c\Delta t)$ in Pa². The native CPU HPC and CUDA lanes reject
+   this combination during setup (`fdm_native_kelvin_voigt_thermal_noise_unsupported`).
+   Zero temperature, an unthermostatted viscous material, and a bath confined to mass
+   damping do not require this stochastic stress. The Rust Virieux reference
+   admits cell-normal viscosity whose active tensor has no edge-shear channel.
+   Verlet, IMEX-$z$ and HHT reuse one cell stress realization for each interval
+   wherever the discrete force is evaluated. The native staggered shear damping
+   acts on each edge. Averaging four cell stresses onto that edge eliminates the
+   periodic alternating shear mode, even though its viscous power is positive.
+   This bath raises `fdm_reference_thermal_shear_covariance_unsupported` in the
+   reference until the edge covariance and boundary elimination are matched.
+
+   **Zero hidden damping:** Default mechanical damping is strictly `0.0` (no implicit Rayleigh
+   stabilization that would corrupt $Q > 10^4$ YIG/GGG resonators).
+   At a staggered face shared by two materials, let $m_i=\rho_i V_i$ denote
+   each adjacent half-cell mass, $\alpha_i$ its mass-damping rate and $b_i\in\{0,1\}$
+   its thermostat selector. The drift uses $\gamma_f=\sum m_i\alpha_i/M_f$,
+   whereas the variance of each independent velocity half-kick before the
+   Crank–Nicolson denominator is $k_BT\Delta t\,\gamma_f^T/M_f$, with
+   $\gamma_f^T=\sum b_i m_i\alpha_i/M_f$ and $M_f=\sum m_i$. A boundary face
+   has one contributing material. Impedance and numerical absorption dissipate
+   energy through their own deterministic terms.
+   Each axis-aligned ADE-CFS-PML face retains its authored width, reflection and CFS
+   frequency. For a qualified face, $\xi=\max(0,1-s/w)$ uses inward distance $s$
+   from that object's coordinate extremum. Its profile applies to cells of that
+   object and incident staggered edges and faces. Where two profiles coincide on
+   one derivative, the largest local $d$ selects the full pair $(d,\alpha)$, with
+   larger $\alpha$ breaking ties. For opposing, disjoint layers the parameters
+   are independent. At a fixed time the elastic energy map assigns each shear
+   edge's $\tfrac12 V_e C_e\gamma_e^2$ to its incident active cells in equal
+   shares. Each incident cell contributes $\rho_c V_c v_f^2/4$ to kinetic energy
+   for each free face, so integrating either map gives its discrete energy.
+4. **Mode 1 legacy compatibility:** Existing FDM CPU AoS/SoA prescribed-strain kernels evaluate
+   the legacy $e_{\text{mel}}^{\text{legacy}}$ density (`0700` §2.3) and remain bitwise equivalent
+   between AoS and SoA hot paths. For an object-declared v2 law, Mode 1 resolves the
+   laboratory engineering strain in each assigned material, including $C^{-1}\sigma$
+   for prescribed physical stress. Its fixed-deformation energy is
+   $e_0+\mathbf m^T Q\mathbf m$ in J/m³ and its field is
+   $-2Q\mathbf m/(\mu_0 M_s)$ in A/m. The constant $e_0$ includes the cubic trace
+   offset. On independent magnetic grids each native coefficient is the sum of
+   intersection coefficients times $V_{ci}/V_i$. CPU and CUDA magnetic stages
+   evaluate this fixed form and its derivative without a displacement solve.
+
+---
+
+(fdm-mel-python-api)=
+## 5. Python API
+
+| Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
+|---|---|---|---|---|---|---|---|
+| `study.stages.add_run.mechanics` | `str` | `"none"` | $1$ | `none, prescribed_strain, quasistatic, or elastodynamics` | mechanical execution mode for the FDM run stage | FDM CPU/GPU (planned v2) | `FdmPlanIR.elastodynamics.mode` |
+| `study.stages.add_run.mechanical_scheme` | `str` | `"auto"` | $1$ | `auto, verlet, imex_z, or implicit_hht` | FDM elastodynamics time-integration scheme | FDM CPU/GPU (planned v2) | `FdmPlanIR.elastodynamics.mode` |
+| `study.stages.add_run.mechanical_solver` | `str` | `"auto"` | $1$ | `auto, direct, or iterative` | requested mechanical linear solver policy for quasistatic/implicit FDM | FDM CPU/GPU (planned v2) | `FdmPlanIR.elastodynamics.requested_linear_solver` |
+| `study.stages.add_relax.elastic_rtol` | `float` | `1e-10` | $1$ | `finite elastic_rtol > 0` | relative residual tolerance for quasistatic mechanical equilibrium | FDM CPU/GPU (planned v2) | `studies[].relax.elastic_rtol` |
+
+```python
+# %% FDM thin-film bilayer with IMEX-z HEVI elastodynamics
+import fullmag as fm
+
+study = fm.study("fdm_virieux_imex_z_contract")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.mode("strict")
+study.cell(10.0e-9, 10.0e-9, 1.0e-9)
+
+film = study.geometry(fm.Box(640.0e-9, 640.0e-9, 4.0e-9), name="YIG", object_id="yig-fdm")
+sub = study.solid(
+    fm.Box(640.0e-9, 640.0e-9, 4.0e-9).translate((0.0, 0.0, -4.0e-9)),
+    name="GGG",
+    object_id="ggg-fdm",
+)
+film.Ms = 140.0e3
+film.Aex = 3.7e-12
+film.alpha = 2.0e-4
+film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
+film.elasticity = fm.Elasticity(symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+sub.elasticity = fm.Elasticity(symmetry="cubic", C11=285.7e9, C12=114.9e9, C44=90.2e9, rho=7080.0)
+film.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5, include_rotation=True)
+sub.mechanical_bc.clamped(faces=("z-",))
+
+study.exchange()
+study.stages.add_relax(
+    stage_id="relax_qs",
+    mechanics="quasistatic",
+    elastic_rtol=1.0e-10,
+    mechanical_solver="auto",
+)
+study.stages.add_run(
+    stage_id="run_hevi",
+    until=2.0e-9,
+    mechanics="elastodynamics",
+    mechanical_scheme="imex_z",
+    mechanical_solver="auto",
+)
+```
+
+---
+
+(fdm-mel-problem-ir)=
+## 6. ProblemIR
+
+`ProblemIR` remains identical to `0700`; FDM lowering populates `FdmPlanIR.elastodynamics` (and
+`FdmMultilayerPlanIR.elastodynamics`) with `FdmElastodynamicsPlanIR` (`docs/specs/problem-ir-magnetoelastic-v1.md`),
+carrying `mag_subgrid_offset`, `mech_grid`, `mech_cell_m`, resolved layout (`VirieuxSplitAnis`,
+`PlaneStress2D`, or `Lebedev4Grid`), resolved mode (`PrescribedStrain`, `Quasistatic`,
+`VerletSubcycled`, `ImexZHevi`, or `ImplicitHht`), requested vs. resolved linear solver
+(`DirectCudssMkl`, `SpectralZThomasPcg`, or `GeometricMg`), Bond-rotated `materials_voigt_lab`
+with per-cell stabilizer $\theta_c$, Kelvin–Mandel CFL bounds (`cfl_safety`, `dt_explicit_cfl_s`,
+`dt_imex_z_cfl_s`), and viscoelastic `BDF2` boundary closure tolerances.
+
+---
+
+(fdm-mel-round-trip-and-failure-semantics)=
+## 7. Round-trip and failure semantics
+
+- On the FDM CPU reference and native CUDA lanes, a v2 magnetoelastic material in
+  `prescribed_strain` mode exports `eden_mel` in J/m³ for each magnetic sample,
+  in the same order as `H_mel`. A full-field request or an unqualified 3D snapshot
+  needs only the imposed strain and the magnetization. The integral over the
+  magnetic sample volumes contributes to `E_total` even if only fields are saved.
+  Displacement, stress and elastic energy require a mechanical solve.
+- For single-grid CPU reference and native CPU HPC field snapshots with
+  bidirectional mechanics, `eden_total` on the magnetic
+  grid includes the exchange, demagnetizing, Zeeman, anisotropy and DMI densities
+  plus the magnetoelastic density transferred from the mechanical grid. Each
+  active DMI or field source contributes once. `eden_el` and `eden_kin_el` are
+  separate densities on the mechanical grid. Their integrals also enter the
+  global `E_total` in joules. With rotated interfacial DMI alone, the signed
+  `E_rotated_dmi` equals the aggregate `E_dmi`. Coupled CPU and CUDA scalar
+  outputs add `E_dmi` once to the other magnetic and mechanical terms.
+- For a bidirectional multilayer CPU reference solve, `eden_total` on each native
+  magnetic cell uses its layer's magnetization and anisotropy in every intersecting
+  mechanical cell. It sums the magnetoelastic energy densities weighted by the
+  intersection volume divided by the native cell volume. The standalone saved
+  `eden_mel` uses the mechanical cell volume and `scope=mech_grid`. Integrating the
+  magnetoelastic contribution over either grid gives `E_mel`. The native-cell
+  `eden_total` also includes the magnetic energy terms. A magnetic-only restart or idle snapshot
+  needs the accepted mechanical state to recover the coupled energy. The terminal
+  magnetic field and both energy partitions refer to the same accepted time and
+  carry the actual length of the last magnetic step, including a shortened step.
+- **Requested intent and resolved execution:** Requested `mechanical_scheme` (`auto`, `verlet`,
+  `imex_z`, `implicit_hht`) and `mechanical_solver` (`auto`, `direct`, `iterative`) are preserved
+  as requested intent while `FdmPlanIR.elastodynamics` and the execution receipt record the
+  resolved mode, layout, `resolved_linear_solver`, `min_theta_c`, Kelvin–Mandel CFL limits, and
+  `fsal_reused` counters.
+- **Validation errors:** Rejects non-periodic 3D Virieux axes with $N_\alpha^{\text{mech}} = 1$
+  unless `PlaneStress2D` applies, rejects non-positive `elastic_rtol` or invalid `cfl_safety`, and
+  fails closed if `K_gg` boundary iterations fail the a posteriori residual bound.
+- **Unsupported combinations:** Requesting FEM-only `mechanical_scheme` values
+  (`generalized_alpha`, `central_difference`) on FDM, requesting `SpectralZThomasPcg` on non-periodic
+  lateral boundaries or $\Omega_{\text{air}}$ voids, requesting bidirectional FDM on a lane not yet
+  qualified, or requesting collocated FDM for Modes 2–3 returns an explicit capability diagnostic
+  without silent fallback.
+
+---
+
+(fdm-mel-discrete-realization)=
+## 8. Discrete realization
+
+- **FDM CPU:** Reference Rust Virieux + Schur ghost solver and C++ AVX-512 (`64x8x8` tiles) +
+  OpenMP NUMA kernels, `oneMKL PARDISO` for quasistatic/HHT solves, and columnar `OpenMPI`
+  $(P_x \times P_y \times 1)$ preserving local $z$-columns for scalar Thomas `IMEX-z` solves.
+- **FDM GPU:** 100% device-resident 3.5D ping-pong CUDA kernels (`elastodynamics_verlet_3p5d`)
+  preserving `fsal_reused == 1`, per-column scalar Thomas CUDA kernels for `IMEX-z PC2`, and
+  `cuDSS SPD` / matrix-free `GeometricMG` / `SpectralZThomasPCG` for quasistatics.
+
+---
+
+For a mechanical cell $c$ of volume $V_c$ and native magnetic cells $i$ with
+intersection volumes $V_{ci}$, let $e_{ci}=e_{\rm sym}(m_i,\epsilon_c)+
+e_{\rm rot}(m_i,\omega_c)$ in J/m³. The discrete coupling energy is
+$E=\sum_{c,i}V_{ci}e_{ci}$. The stress in Pa uses
+$\sum_i (V_{ci}/V_c)\partial e_{ci}/\partial\epsilon_c$. The field on
+native cell $i$ in A/m uses
+$H_i=-\sum_c V_{ci}\partial e_{ci}/\partial m_i /(\mu_0 M_{s,i} V_i)$.
+Evaluate the constitutive law with each individual spin, the elastic material of
+$c$, and the magnetic anisotropy of $i$. Empty intersections contribute zero.
+For fixed deformation on a native magnetic layer, reduce the local quadratic energy
+over its active cells with their native cell volume. Each layer contributes the
+same energy in J to its reported `e_mel`, its `e_total` and the global total at
+the accepted time, independent of the field-output cadence.
+The native CPU and CUDA kernels evaluate the same second-order Melcher polynomial.
+The partial-fill test uses two antiparallel spins occupying one quarter of a
+mechanical cell each and differentiates the energy with respect to the six
+native spin components.
+
+(fdm-mel-implementation-mapping)=
+## 9. Implementation mapping
+
+Mode 1 CPU AoS and SoA prescribed-strain kernels reside in
+`crates/fullmag-engine/src/magnetoelastic.rs` and `crates/fullmag-engine/src/fdm/cpu/fields/magnetoelastic.rs`.
+The complete reference Rust FDM CPU bidirectional elastodynamics engine resides in
+`crates/fullmag-engine/src/fdm/cpu/elastodynamics/` (`staggered_grid.rs`, `boundary_closure.rs`,
+`verlet_multirate.rs`, `imex_z_hevi.rs`, `implicit_hht.rs`, `quasistatic.rs`,
+`absorbers_and_drives.rs`, `mod.rs`) and is wired into single-grid and multilayer CPU runners via
+`crates/fullmag-runner/src/fdm/cpu/{elastodynamics_driver.rs,reference.rs,multilayer_reference.rs}`.
+`materialize_coupled_magnetic_field_snapshot` adds the mapped mechanical coupling density to
+the magnetic energy density on each magnetic sample.
+The explicit ADR-0032 native CPU HPC realization (`fdm_cpu_native_hpc`, strictly separate from
+`reference.rs`) resides in `backends/fdm/cpu/elastodynamics/` (`elastodynamics_cpu.hpp`,
+`staggered_operators_avx512.cpp`, `imex_z_thomas_avx512.cpp`, `cpu_hpc_workspace.cpp`,
+`mkl_pardiso_elastic_solver.cpp`, `mpi_halo_exchange.cpp`) and is wired into C ABI v1 (`c_api.cpp`)
+and `crates/fullmag-runner/src/fdm/cpu/native_hpc.rs`.
+The native CUDA FDM GPU engine (`fdm_gpu_cuda`) resides in
+`backends/fdm/gpu/cuda/elastodynamics/` (`elastodynamics_gpu.hpp`, `workspace.cu`,
+`verlet_3p5d_fp64.cu`, `verlet_3p5d_fp32.cu`, `imex_z_thomas.cu`, `implicit_hht_gpu.cu`,
+`absorbers_drives_fdt.cu`, `elastic_cudss_solver.cu`, `geometric_mg_and_spectral_pcg.cu`) and is
+wired into `demag_fp64.cu`, `demag_fp32.cu`, `single_layer_bb.cu`, `multilayer_bb.cu`,
+`llg_dp45_fp64.cu`, `llg_dp45_fp32.cu`, `adaptive_graph.cu`, `llg_checkpoint.cpp`, `c_api.cpp`, and
+`crates/fullmag-runner/src/fdm/gpu/cuda/{elastodynamics_binding.rs,native.rs,execute.rs,artifacts.rs,direct_minimizer.rs,multilayer_bb.rs}`.
+
+---
+
+(fdm-mel-validation)=
+## 10. Validation
+
+- **Interface coercivity check:** On the 4-cell periodic A/B/A/B test ($C_{11}=1$, $(C_{66}, C_{16})_A=(100, 9)$,
+  $(C_{66}, C_{16})_B=(1, 0)$), the interface stabilizer yields $\theta_A = 0.150460$ and strictly
+  positive energy $E_h = +2.252121 > 0$, while a homogeneous SPD crystal with $C_V = \mathbf{I}, C_{16}=0.99$
+  retains $\theta_c \equiv 1$ unchanged.
+- **Viscous `IMEX-z HEVI` (`PC2`) spectral radius:** On the anisotropic vertical viscosity counterexample
+  ($\rho=1, C_V = \mathbf{I}$, diagonal 1 and off-diagonal 0.9 in the $(xz, yz, zz)$ block, $\Delta z = 10^{-3}$),
+  adaptive $\alpha_{\text{KV},z,c}$ + `PC2` achieves $\max|\xi| = 1.000000 \le 1$ (versus $|\xi| = 1.761$
+  for fixed $\alpha_{\text{KV},z}=2$), $\mathcal{O}(\Delta t^2)$ convergence in the resolved viscous
+  regime, and stable $\mathcal{O}(\Delta t)$ stiff convergence.
+- **Discrete adjointness & `G1`–`G8` qualification targets (planned, Tasks 7–16):**
+  Target runtime qualification gates require complex-step discrete adjoint error $\le 10^{-15}$,
+  free-cube excess strain energy
+  $\frac{1}{2}\|\boldsymbol{\varepsilon}_h - \boldsymbol{\varepsilon}^{\text{mag}}\|_{\mathbf{C}_h}^2 / E_{\text{scale}}^{\text{mel}} \sim 10^{-28}$,
+  and full `G1`–`G8` compliance once the bidirectional FDM CPU/GPU kernels are implemented
+  (pending runtime qualification at the current planner-only baseline).
+
+---
+
+(fdm-mel-limitations)=
+## 11. Limitations
+
+The quasistatic CUDA `auto` policy keeps the requested intent through native setup.
+It uses the layered spectral solver on eligible laterally periodic grids, and can
+use geometric multigrid on the same GPU when a small-body direct factor exceeds
+its budget. A forced direct solve reports the failure. The post-analysis device
+headroom is compared with the library peak estimate. The explicit solver cap
+also includes the resident CSR, permutations and work vectors. An unsuccessful
+factorization or an unreadable diagnostic terminates the solve.
+
+On the native HPC CPU, quasistatics uses PARDISO and reports its actual storage mode.
+Explicit Verlet has no linear solver, and IMEX-z reports the column Thomas solve.
+A requested multigrid quasistatic solve on this CPU implementation is rejected.
+
+- Staircased curved geometries on regular Cartesian grids incur $\mathcal{O}(h)$ geometric
+  approximation unless subcell Backus–Schoenberg–Muir homogenization or FEM (`0720`) is selected.
+- Strong anisotropic interface contrast with $\min_c \theta_c < 0.5$ incurs local interface
+  constitutive softening on Virieux and requires the $4\times$-cost `lebedev` layout or FEM.
+- Bidirectional FDM CPU/GPU execution is not yet runtime-qualified at the PR-1 baseline.
+
+---
+
+(fdm-mel-scientific-bibliography)=
+## 12. Scientific bibliography
+
+1. J. Virieux, *P-SV wave propagation in heterogeneous media: Velocity-stress finite-difference method*, Geophysics **51**, 889–901 (1986).
+2. A. R. Levander, *Fourth-order finite-difference P-SV seismograms*, Geophysics **53**, 1425–1436 (1988).
+3. R. W. Graves, *Simulating seismic wave propagation in 3D elastic media using staggered-grid finite differences*, Bull. Seismol. Soc. Am. **86**, 1091–1106 (1996).
+4. P. Moczo, J. Kristek, V. Vavryčuk, R. J. Archuleta, and L. Halada, *3D heterogeneous staggered-grid finite-difference modeling of seismic motion with volume harmonic and arithmetic averaging of elastic moduli and densities*, Bull. Seismol. Soc. Am. **92**, 3042–3066 (2002).
+5. V. Lisitsa and D. Vishnevskiy, *Lebedev scheme for the numerical simulation of wave propagation in 3D anisotropic elasticity*, Geophys. Prospect. **58**, 619–635 (2010).
+6. P. Flauger et al., *Modeling magnetoelastic wave interactions in magnetic films and heterostructures: A finite-difference approach*, Phys. Rev. Applied **25**, 034050 (2026).
+
+---
+
+(fdm-mel-source-code-index)=
+## 13. Source-code index
+
+| Path | Symbol | Responsibility | Evidence status |
+|---|---|---|---|
+| `crates/fullmag-engine/src/magnetoelastic.rs` | `h_mel_single_with_ms` | Mode 1 prescribed-strain single-cell effective field evaluator (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/fields/magnetoelastic.rs` | `magnetoelastic_field_add_into_soa` | Mode 1 FDM CPU SoA hot-path field accumulator. | `implemented` |
+| `crates/fullmag-ir/src/fdm_plane_stress.rs` | `validate_plane_stress_viscosity` | Tests the transverse viscous traction and time-dependent eigenstress directions in each active membrane material. | `implemented` |
+| `backends/fdm/core/plane_stress_viscosity.hpp` | `plane_stress_traction_error` | Applies the dynamic membrane admission conditions to the native CPU and CUDA descriptors. | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs` | `StaggeredVirieuxGrid` | Staggered 3D Virieux grid, localized interface $\theta_c$ stabilizer, `PlaneStress2D` 3-equation Schur condensation, and exact Theorem 1.1 Melcher $\mathcal{O}(\omega^2)$ adjoint operators (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/boundary_closure.rs` | `solve_boundary_ghost_closure` | Variational Schur ghost-cell elimination on 6 faces and 12 corner edges with L-stable viscoelastic `BDF2`/`BDF1` closure and Variant A $\to$ Variant B fallback (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/verlet_multirate.rs` | `step_verlet_substep` | Symplectic Velocity-Verlet substep, Kelvin–Mandel explicit CFL bound, and FSAL-preserving Hermite multirate coupling (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/imex_z_hevi.rs` | `step_imex_z_hevi` | Viscous `IMEX-z HEVI` ($\beta_z = 1/2$, `PC2`) integrator with adaptive $\alpha_z / \alpha_{\text{KV},z}$ and scalar per-column Thomas solves (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/implicit_hht.rs` | `step_implicit_hht` | Unconditionally stable 3D Implicit `HHT-α` elastodynamics integrator via matrix-free Jacobi-PCG (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/quasistatic.rs` | `solve_quasistatic_equilibrium` | Multi-component quasistatic PCG solver with per-component RBM nullspace projection, 3-2-1 pinning, and Fredholm compatibility check (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs` | `AdeCfsPmlEngine` | Displacement-form `ADE-CFS-PML`, per-object `SpongeAbl`, IDT/Thomsen/Harmonic acoustic drives, and FDT Langevin thermal bath (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/mod.rs` | `FdmCpuElastodynamicsEngine` | Reference Rust FDM CPU elastodynamics engine facade supporting single-grid and `VolumeWeightedTransfer` multilayer execution. | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/workspace.cu` | `elasto_bind_workspace` | Setup-only CUDA `ElastodynamicsDeviceWorkspace` allocation with 128-byte guard bands, exact partial-fill multilayer Push/Pull maps, `H_mel`/energy kernels, non-mutating observable readback, and checkpoint serialization (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/verlet_3p5d_fp64.cu` | `elasto_verlet_substep_fp64` | Race-free 2-kernel 3.5D ping-pong FP64 Velocity-Verlet, localized $\theta_c$, `PlaneStress2D`, Melcher $\mathcal{O}(\omega^2)$, L-stable viscoelastic `BDF2` ghost closure, and Cubic Hermite multirate corrector (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/verlet_3p5d_fp32.cu` | `elasto_verlet_substep_fp32` | Incremental-perturbation (`u_ref_fp64 + du_fp32`) 3.5D ping-pong FP32 Velocity-Verlet kernel (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/imex_z_thomas.cu` | `elasto_imex_z_substep_fp64` | 3-scalar batched Thomas and cyclic Sherman–Morrison Thomas along $z$ with adaptive $\alpha_{\text{KV},z,c}$ and 2-stage trapezoidal `PC2` + decoupled `BDF2` closure (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/implicit_hht_gpu.cu` | `elasto_hht_substep_fp64` | Matrix-free GPU Jacobi-PCG solver for 3D `ImplicitHht` with rotational stiffness $\mathbf{K}_{\text{rot}}(\mathbf{m})$ and Kelvin–Voigt damping (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/absorbers_drives_fdt.cu` | `elasto_apply_pml_strain_stretch` | Displacement-form `ADE-CFS-PML`, per-object `SpongeAbl`, `LysmerKuhlemeyer`, device-evaluated `AcousticDriveIR` (IDT/Thomsen/Harmonic/Tabulated), and deterministic Philox FDT Langevin thermostat (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/elastic_cudss_solver.cu` | `elasto_cudss_solve` | `FdmElasticCudssSolver` (`CUDSS_MTYPE_SPD`, `CUDSS_MVIEW_LOWER`) with multi-component RBM nullspace projection, 3-2-1 pinning, Morton Z-order, and fail-closed VRAM budget guard (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/geometric_mg_and_spectral_pcg.cu` | `elasto_solve_quasistatic` | Matrix-free SPD `GeometricMG` (with $\Omega_{\text{air}}$ voids), pre-allocated `cuFFT` + Z-Thomas `SpectralZThomasPCG` (`PBC` without voids), and unified quasistatic dispatcher (FDM GPU). | `implemented` |
+| `backends/fdm/cpu/elastodynamics/staggered_operators_avx512.cpp` | `verlet_half_kick1_drift_brick_avx512` | Pure AVX-512F/DQ (`_mm512_alignr_epi64` + `+64 B` padding) `64x8x8` brick-blocked Virieux staggered strain and Velocity-Verlet kernels (FDM CPU HPC). | `implemented` |
+| `backends/fdm/cpu/elastodynamics/imex_z_thomas_avx512.cpp` | `imex_z_solve_cyclic_tridiag_8cols_avx512` | Pure AVX-512 8-column vectorized vertical Thomas and Sherman–Morrison cyclic-Thomas solvers for viscous `IMEX-z HEVI` (`PC2`) (FDM CPU HPC). | `implemented` |
+| `backends/fdm/cpu/elastodynamics/cpu_hpc_workspace.cpp` | `cpu_hpc_advance_hermite_corrector` | Runtime CPUID-dispatched CPU HPC elastodynamics workspace with OpenMP NUMA First-Touch, deterministic Kahan–Babuška tree reductions (`OMP_NUM_THREADS=1` vs `4` `< 1e-15`), `PlaneStress2D`, `BDF2` closure, `ADE-CFS-PML`, `AcousticDriveIR`, `Verlet`/Hermite, and `IMEX-z` (FDM CPU HPC). | `implemented` |
+| `backends/fdm/cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp` | `MklPardisoElasticSolver` | Intel oneMKL PARDISO (`Fullmag::MklGnuThread`, GNU `libgomp.so` only) sparse direct solver supporting SPD `mtype=2` (`iparm[23]=1, iparm[24]=2`), symmetric indefinite `mtype=-2/6/-4`, complex general `mtype=13` (`iparm[23]=10`), NVMe OOC `iparm[59]=2` (`iparm[23]=iparm[24]=0`), multi-component 3-2-1 RBM pinning, and live `/proc/self/maps` hygiene verification (FDM CPU HPC). | `implemented` |
+| `backends/fdm/cpu/elastodynamics/mpi_halo_exchange.cpp` | `MpiCartesianColumnHalo` | OpenMPI 2D column decomposition $(P_x \times P_y \times 1)$ with halo width $g \in \{1, 2\}$, simultaneous 8-neighbor non-blocking `MPI_Isend`/`MPI_Irecv` overlapped with interior `[2g, n_loc - 2g)` stencils, and deterministic global reductions (FDM CPU HPC). | `implemented` |
+| `crates/fullmag-runner/src/fdm/cpu/native_hpc.rs` | `execute_native_hpc_fdm` | Explicit ADR-0032 `fdm_cpu_native_hpc` runner realization (strictly separate from `reference.rs`), recording `resolved_realization`/`resolved_linear_solver` provenance, enforcing fail-closed capability guards and P0.1 save-list invariance, and executing single-grid/multilayer/MPI workloads (FDM CPU HPC). | `implemented` |

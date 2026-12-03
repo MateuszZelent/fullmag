@@ -1098,6 +1098,7 @@ mod tests {
             precision: "double".to_string(),
             replace_current: false,
             output_storage: None,
+            gpu_selection: None,
         })
         .expect("scene fixture should be valid")
     }
@@ -1193,6 +1194,7 @@ mod tests {
                 integrator_resolution: None,
                 fem_eigen_execution_resolution: None,
                 physics_graph: None,
+                gpu_selection: None,
             },
         };
         serde_json::json!({

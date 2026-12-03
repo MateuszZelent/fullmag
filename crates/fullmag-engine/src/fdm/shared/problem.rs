@@ -346,65 +346,68 @@ impl ExchangeLlgProblem {
 
     /// Build a reusable FFT workspace matching this problem's grid.
     pub fn create_workspace(&self) -> FftWorkspace {
+        self.try_create_workspace()
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Build the workspace and report invalid geometry or periodic workspace metadata.
+    pub fn try_create_workspace(&self) -> Result<FftWorkspace> {
         if self.grid.nz == 1
             && !self.boundary_policy.has_any_periodic()
             && self.demag_boundary == FdmDemagBoundary::Open
         {
-            return FftWorkspace::new_open_single_layer(
+            return Ok(FftWorkspace::new_open_single_layer(
                 self.grid.nx,
                 self.grid.ny,
                 self.cell_size.dx,
                 self.cell_size.dy,
                 self.cell_size.dz,
-            );
+            ));
         }
 
-        if self.boundary_policy.has_any_periodic()
-            && matches!(
-                self.demag_boundary,
-                FdmDemagBoundary::PeriodicTruncatedImages { .. }
-            )
-        {
-            let FdmDemagBoundary::PeriodicTruncatedImages { image_counts } = self.demag_boundary
-            else {
-                unreachable!()
-            };
-            if let Some(resolved) = self.resolved_periodic_workspace.as_ref() {
-                FftWorkspace::try_new_with_boundary_and_resolution(
-                    self.grid.nx,
-                    self.grid.ny,
-                    self.grid.nz,
-                    self.cell_size.dx,
-                    self.cell_size.dy,
-                    self.cell_size.dz,
-                    &self.boundary_policy,
-                    image_counts,
-                    resolved,
-                )
-                .unwrap_or_else(|reason| {
-                    panic!("FDM periodic FFT workspace contract rejected: {reason}")
+        match self.demag_boundary {
+            FdmDemagBoundary::PeriodicTruncatedImages { image_counts }
+                if self.boundary_policy.has_any_periodic() =>
+            {
+                let workspace = if let Some(resolved) = self.resolved_periodic_workspace.as_ref() {
+                    FftWorkspace::try_new_with_boundary_and_resolution(
+                        self.grid.nx,
+                        self.grid.ny,
+                        self.grid.nz,
+                        self.cell_size.dx,
+                        self.cell_size.dy,
+                        self.cell_size.dz,
+                        &self.boundary_policy,
+                        image_counts,
+                        resolved,
+                    )
+                } else {
+                    FftWorkspace::try_new_with_boundary(
+                        self.grid.nx,
+                        self.grid.ny,
+                        self.grid.nz,
+                        self.cell_size.dx,
+                        self.cell_size.dy,
+                        self.cell_size.dz,
+                        &self.boundary_policy,
+                        image_counts,
+                    )
+                };
+                workspace.map_err(|reason| {
+                    EngineError::with_code(
+                        EngineErrorCode::InvalidInput,
+                        format!("FDM periodic FFT workspace rejected: {reason}"),
+                    )
                 })
-            } else {
-                FftWorkspace::new_with_boundary(
-                    self.grid.nx,
-                    self.grid.ny,
-                    self.grid.nz,
-                    self.cell_size.dx,
-                    self.cell_size.dy,
-                    self.cell_size.dz,
-                    &self.boundary_policy,
-                    image_counts,
-                )
             }
-        } else {
-            FftWorkspace::new(
+            _ => Ok(FftWorkspace::new(
                 self.grid.nx,
                 self.grid.ny,
                 self.grid.nz,
                 self.cell_size.dx,
                 self.cell_size.dy,
                 self.cell_size.dz,
-            )
+            )),
         }
     }
 
@@ -427,7 +430,7 @@ impl ExchangeLlgProblem {
     pub fn demag_field(&self, state: &ExchangeLlgState) -> Result<Vec<Vector3>> {
         self.ensure_state_matches_grid(state)?;
         Ok(if self.terms.demag {
-            self.demag_field_from_vectors(state.magnetization())
+            self.demag_field_from_vectors(state.magnetization())?
         } else {
             zero_vectors(self.grid.cell_count())
         })
@@ -439,7 +442,7 @@ impl ExchangeLlgProblem {
     pub fn observable_demag_field(&self, state: &ExchangeLlgState) -> Result<Vec<Vector3>> {
         self.ensure_state_matches_grid(state)?;
         Ok(if self.terms.demag {
-            self.observable_demag_field_from_vectors(state.magnetization())
+            self.observable_demag_field_from_vectors(state.magnetization())?
         } else {
             zero_vectors(self.grid.cell_count())
         })
@@ -468,7 +471,7 @@ impl ExchangeLlgProblem {
 
     pub fn effective_field(&self, state: &ExchangeLlgState) -> Result<Vec<Vector3>> {
         self.ensure_state_matches_grid(state)?;
-        let mut ws = self.create_workspace();
+        let mut ws = self.try_create_workspace()?;
         Ok(self.effective_field_from_vectors_ws_at_time(
             state.magnetization(),
             &mut ws,
@@ -479,7 +482,7 @@ impl ExchangeLlgProblem {
     pub fn observable_effective_field(&self, state: &ExchangeLlgState) -> Result<Vec<Vector3>> {
         self.ensure_state_matches_grid(state)?;
         if self.terms.demag {
-            let mut ws = self.create_workspace();
+            let mut ws = self.try_create_workspace()?;
             self.observable_effective_field_with_workspace(state, &mut ws)
         } else {
             Ok(self.observable_effective_field_from_vectors_opt_ws_at_time(
@@ -522,7 +525,8 @@ impl ExchangeLlgProblem {
 
     pub fn llg_rhs(&self, state: &ExchangeLlgState) -> Result<Vec<Vector3>> {
         self.ensure_state_matches_grid(state)?;
-        Ok(self.llg_rhs_from_vectors(state.magnetization()))
+        let mut ws = self.try_create_workspace()?;
+        Ok(self.llg_rhs_from_vectors_ws(state.magnetization(), &mut ws))
     }
 
     pub fn exchange_energy(&self, state: &ExchangeLlgState) -> Result<f64> {
@@ -548,7 +552,7 @@ impl ExchangeLlgProblem {
         if !self.terms.demag {
             return Ok(vec![0.0; self.grid.cell_count()]);
         }
-        let mut ws = self.create_workspace();
+        let mut ws = self.try_create_workspace()?;
         let field = self.demag_field_from_vectors_ws(state.magnetization(), &mut ws);
         Ok(self.demag_energy_density_from_fields(state.magnetization(), &field))
     }
@@ -581,27 +585,45 @@ impl ExchangeLlgProblem {
     }
 
     pub fn total_energy_density(&self, state: &ExchangeLlgState) -> Result<Vec<f64>> {
+        self.total_energy_density_with_observed_fields(state, None)
+    }
+
+    /// Use the exchange and demagnetizing fields already observed at this accepted state.
+    pub fn total_energy_density_with_observed_fields(
+        &self,
+        state: &ExchangeLlgState,
+        observed: Option<(&[Vector3], &[Vector3])>,
+    ) -> Result<Vec<f64>> {
         self.ensure_state_matches_grid(state)?;
-        let mut total = vec![0.0; self.grid.cell_count()];
-        for density in [
-            self.exchange_energy_density(state)?,
-            self.demag_energy_density(state)?,
-            self.external_energy_density(state)?,
-            self.magnetoelastic_energy_density(state)?,
-            self.anisotropy_energy_density(state)?,
-            self.dmi_energy_density(state)?,
-        ] {
+        let (mut total, demag) = if let Some((exchange, demag)) = observed {
+            let m = state.magnetization();
+            if exchange.len() != m.len() || demag.len() != m.len() {
+                return Err(EngineError::new("observed energy fields must match the magnetic grid"));
+            }
+            (
+                self.exchange_energy_density_from_field(m, exchange),
+                self.demag_energy_density_from_fields(m, demag),
+            )
+        } else {
+            (self.exchange_energy_density(state)?, self.demag_energy_density(state)?)
+        };
+        let mut add_density = |density: Vec<f64>| {
             for (accum, value) in total.iter_mut().zip(density) {
                 *accum += value;
             }
-        }
+        };
+        add_density(demag);
+        add_density(self.external_energy_density(state)?);
+        add_density(self.magnetoelastic_energy_density(state)?);
+        add_density(self.anisotropy_energy_density(state)?);
+        add_density(self.dmi_energy_density(state)?);
         Ok(total)
     }
 
     pub fn observe(&self, state: &ExchangeLlgState) -> Result<EffectiveFieldObservables> {
         self.ensure_state_matches_grid(state)?;
         if self.terms.demag {
-            let mut ws = self.create_workspace();
+            let mut ws = self.try_create_workspace()?;
             Ok(self.observe_vectors_ws_at_time(state.magnetization(), &mut ws, state.time_seconds))
         } else {
             Ok(self.observe_vectors_opt_ws_at_time(
@@ -612,13 +634,24 @@ impl ExchangeLlgProblem {
         }
     }
 
+    /// Observe all effective magnetic fields and energies for an arbitrary
+    /// magnetization slice at `time_seconds`, reusing a pre-allocated FFT workspace.
+    pub fn observe_vectors_with_workspace(
+        &self,
+        magnetization: &[Vector3],
+        ws: &mut FftWorkspace,
+        time_seconds: f64,
+    ) -> EffectiveFieldObservables {
+        self.observe_vectors_ws_at_time(magnetization, ws, time_seconds)
+    }
+
     /// Single step using a disposable FFT workspace.
     #[deprecated(
         since = "0.1.0",
         note = "creates workspaces per call; use step_with_buffers() or SolverSession for repeated stepping"
     )]
     pub fn step(&self, state: &mut ExchangeLlgState, dt: f64) -> Result<StepReport> {
-        let mut ws = self.create_workspace();
+        let mut ws = self.try_create_workspace()?;
         self.step_with_workspace(state, dt, &mut ws)
     }
 

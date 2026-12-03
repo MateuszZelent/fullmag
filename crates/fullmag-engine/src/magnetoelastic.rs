@@ -49,6 +49,48 @@ pub enum PrescribedStrainField {
     Uniform(StrainVoigt),
     /// Per-cell strain field (length must match grid cell count).
     PerCell(Vec<StrainVoigt>),
+    /// Quadratic v2 energy in J/m³, resolved on the native magnetic cells at setup.
+    /// The order is xx, yy, zz, yz, xz, xy, constant. Mixed entries are monomial coefficients.
+    Quadratic(Vec<[f64; 7]>),
+}
+
+impl PrescribedStrainField {
+    pub(crate) fn energy_at(&self, i: usize, m: Vector3, params: &MagnetoelasticParams) -> f64 {
+        match self {
+            Self::Uniform(e) => e_mel_density_single(m, e, params),
+            Self::PerCell(e) => e_mel_density_single(m, &e[i], params),
+            Self::Quadratic(forms) => {
+                let [xx, yy, zz, yz, xz, xy, constant] = forms[if forms.len() == 1 { 0 } else { i }];
+                let [x, y, z] = m;
+                constant + xx*x*x + yy*y*y + zz*z*z + yz*y*z + xz*x*z + xy*x*y
+            }
+        }
+    }
+
+    pub(crate) fn field_at(&self, i: usize, m: Vector3, params: &MagnetoelasticParams, ms: f64) -> Vector3 {
+        match self {
+            Self::Uniform(e) => h_mel_single_with_ms(m, e, params, ms),
+            Self::PerCell(e) => h_mel_single_with_ms(m, &e[i], params, ms),
+            Self::Quadratic(forms) => {
+                if ms <= 0.0 { return [0.0; 3]; }
+                let [xx, yy, zz, yz, xz, xy, _] = forms[if forms.len() == 1 { 0 } else { i }];
+                let [x, y, z] = m;
+                let scale = -1.0 / (MU0 * ms);
+                [scale*(2.0*xx*x + xy*y + xz*z),
+                 scale*(2.0*yy*y + xy*x + yz*z),
+                 scale*(2.0*zz*z + xz*x + yz*y)]
+            }
+        }
+    }
+
+    pub(crate) fn check_size(&self, n: usize) {
+        match self {
+            Self::Uniform(_) => {}
+            Self::PerCell(entries) => assert_eq!(entries.len(), n, "strain field length must match magnetization"),
+            Self::Quadratic(forms) => assert!(forms.len() == 1 || forms.len() == n,
+                "prescribed coefficient field length must match magnetization"),
+        }
+    }
 }
 
 /// Compute H_mel for a single cell given magnetization direction and strain.
@@ -99,38 +141,9 @@ pub fn h_mel_field(
     active_mask: Option<&[bool]>,
     ms_field: Option<&[f64]>,
 ) -> Vec<Vector3> {
-    let ms_at = |i: usize| ms_field.map_or(params.ms, |values| values[i]);
-    let n = magnetization.len();
-
-    match strain {
-        PrescribedStrainField::Uniform(eps) => (0..n)
-            .map(|i| {
-                let active = active_mask.map_or(true, |mask| mask[i]);
-                if active {
-                    h_mel_single_with_ms(magnetization[i], eps, params, ms_at(i))
-                } else {
-                    [0.0, 0.0, 0.0]
-                }
-            })
-            .collect(),
-        PrescribedStrainField::PerCell(eps_field) => {
-            assert_eq!(
-                eps_field.len(),
-                n,
-                "strain field length must match magnetization"
-            );
-            (0..n)
-                .map(|i| {
-                    let active = active_mask.map_or(true, |mask| mask[i]);
-                    if active {
-                        h_mel_single_with_ms(magnetization[i], &eps_field[i], params, ms_at(i))
-                    } else {
-                        [0.0, 0.0, 0.0]
-                    }
-                })
-                .collect()
-        }
-    }
+    let mut result = vec![[0.0; 3]; magnetization.len()];
+    h_mel_field_add_into(magnetization, strain, params, active_mask, ms_field, &mut result);
+    result
 }
 
 /// Zero-alloc variant: accumulates H_mel into an existing `h_eff` buffer.
@@ -142,36 +155,12 @@ pub fn h_mel_field_add_into(
     ms_field: Option<&[f64]>,
     h_eff: &mut [Vector3],
 ) {
-    let n = magnetization.len();
-    let ms_at = |i: usize| ms_field.map_or(params.ms, |values| values[i]);
-    match strain {
-        PrescribedStrainField::Uniform(eps) => {
-            for i in 0..n {
-                let active = active_mask.map_or(true, |mask| mask[i]);
-                if active {
-                    let h = h_mel_single_with_ms(magnetization[i], eps, params, ms_at(i));
-                    h_eff[i][0] += h[0];
-                    h_eff[i][1] += h[1];
-                    h_eff[i][2] += h[2];
-                }
-            }
-        }
-        PrescribedStrainField::PerCell(eps_field) => {
-            assert_eq!(
-                eps_field.len(),
-                n,
-                "strain field length must match magnetization"
-            );
-            for i in 0..n {
-                let active = active_mask.map_or(true, |mask| mask[i]);
-                if active {
-                    let h = h_mel_single_with_ms(magnetization[i], &eps_field[i], params, ms_at(i));
-                    h_eff[i][0] += h[0];
-                    h_eff[i][1] += h[1];
-                    h_eff[i][2] += h[2];
-                }
-            }
-        }
+    strain.check_size(magnetization.len());
+    for (i, &m) in magnetization.iter().enumerate() {
+        if active_mask.is_some_and(|mask| !mask[i]) { continue; }
+        let ms = ms_field.map_or(params.ms, |field| field[i]);
+        let h = strain.field_at(i, m, params, ms);
+        for j in 0..3 { h_eff[i][j] += h[j]; }
     }
 }
 
@@ -204,39 +193,11 @@ pub fn e_mel_total(
     cell_volume: f64,
     active_mask: Option<&[bool]>,
 ) -> f64 {
-    let n = magnetization.len();
-
-    let sum: f64 = match strain {
-        PrescribedStrainField::Uniform(eps) => (0..n)
-            .map(|i| {
-                let active = active_mask.map_or(true, |mask| mask[i]);
-                if active {
-                    e_mel_density_single(magnetization[i], eps, params)
-                } else {
-                    0.0
-                }
-            })
-            .sum(),
-        PrescribedStrainField::PerCell(eps_field) => {
-            assert_eq!(
-                eps_field.len(),
-                n,
-                "strain field length must match magnetization"
-            );
-            (0..n)
-                .map(|i| {
-                    let active = active_mask.map_or(true, |mask| mask[i]);
-                    if active {
-                        e_mel_density_single(magnetization[i], &eps_field[i], params)
-                    } else {
-                        0.0
-                    }
-                })
-                .sum()
-        }
-    };
-
-    sum * cell_volume
+    strain.check_size(magnetization.len());
+    magnetization.iter().enumerate()
+        .filter(|(i, _)| active_mask.is_none_or(|mask| mask[*i]))
+        .map(|(i, &m)| strain.energy_at(i, m, params))
+        .sum::<f64>() * cell_volume
 }
 
 /// Per-cell magnetoelastic energy density [J/m³]; inactive cells are zero.
@@ -246,26 +207,10 @@ pub fn e_mel_density_field(
     params: &MagnetoelasticParams,
     active_mask: Option<&[bool]>,
 ) -> Vec<f64> {
-    let n = magnetization.len();
-    if let PrescribedStrainField::PerCell(eps_field) = strain {
-        assert_eq!(
-            eps_field.len(),
-            n,
-            "strain field length must match magnetization"
-        );
-    }
-    (0..n)
-        .map(|i| {
-            if !active_mask.map_or(true, |mask| mask[i]) {
-                return 0.0;
-            }
-            let eps = match strain {
-                PrescribedStrainField::Uniform(eps) => eps,
-                PrescribedStrainField::PerCell(eps_field) => &eps_field[i],
-            };
-            e_mel_density_single(magnetization[i], eps, params)
-        })
-        .collect()
+    strain.check_size(magnetization.len());
+    magnetization.iter().enumerate().map(|(i, &m)| {
+        if active_mask.is_some_and(|mask| !mask[i]) { 0.0 } else { strain.energy_at(i, m, params) }
+    }).collect()
 }
 
 #[cfg(test)]

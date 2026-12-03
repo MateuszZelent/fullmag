@@ -1,6 +1,6 @@
 {
   "document": {
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
+    "reviewed_revision": "af1cf20799ac3aa317d67cc5997dd3b062e12d05",
     "path": "public_docs/site/python-api/discretization/fdm-multilayer-convolution.md",
     "title": "FDM multilayer convolution \u2014 Python, ProblemIR, and UI"
   },
@@ -69,7 +69,7 @@
     },
     {
       "id": "generated-python",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/render.py",
       "symbol": "render_loaded_problem_as_script",
       "responsibility": "Renders canonical study state as independent stage-first Python calls."
     },

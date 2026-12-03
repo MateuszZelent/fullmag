@@ -6,6 +6,7 @@ import {
   DATA_PLANAR_FIELD_META_PATH,
 } from "@/kernel/api/apiPaths";
 import type { LayoutController } from "@/kernel/layout/LayoutController";
+import { isCenterModuleVisible } from "@/kernel/layout/layoutTypes";
 import { sharedResourceRuntimeStore } from "@/kernel/resources/ResourceRuntimeStore";
 import type { ResourceKey } from "@/kernel/resources/resourceTypes";
 
@@ -67,17 +68,13 @@ export function createViewport3DInactiveResourcePauseController({
   let releasePause: (() => void) | null = null;
   let releasePlanarPause: (() => void) | null = null;
 
-  const sync = ({
-    activeViewportMainModuleId,
-    viewportCompanion,
-  }: ViewportVisibilityState): void => {
+  const sync = (layoutState: ViewportVisibilityState): void => {
     // A split companion is mounted and visible next to the active surface, so
     // it must keep loading like the active module does.
-    const visibleModuleIds = new Set([
-      activeViewportMainModuleId,
-      viewportCompanion?.moduleId ?? activeViewportMainModuleId,
-    ]);
-    const shouldPause = !visibleModuleIds.has(VIEWPORT_3D_MODULE_ID);
+    const shouldPause = !isCenterModuleVisible(
+      layoutState,
+      VIEWPORT_3D_MODULE_ID,
+    );
     if (shouldPause && !releasePause) {
       releasePause = runtimeStore.beginPauseMatching(
         isViewport3DExclusiveResourceKey,
@@ -87,7 +84,10 @@ export function createViewport3DInactiveResourcePauseController({
       releasePause = null;
     }
 
-    const shouldPausePlanar = !visibleModuleIds.has(FIELD_MAP_MODULE_ID);
+    const shouldPausePlanar = !isCenterModuleVisible(
+      layoutState,
+      FIELD_MAP_MODULE_ID,
+    );
     if (shouldPausePlanar && !releasePlanarPause) {
       releasePlanarPause = runtimeStore.beginPauseMatching((resourceKey) =>
         isPlanarFieldResourceKey(resourceKey),

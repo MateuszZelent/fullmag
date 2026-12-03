@@ -491,12 +491,44 @@ bool import_mesh_descriptor(
     return true;
 }
 
+bool is_elastic_only_plan(const fullmag_fem_plan_desc &p, bool rotated_dmi)
+{
+    // Rust attaches mechanics after creating the context. The base ABI carries
+    // the empty magnetic state/material and no magnetic operators or drives.
+    // Gamma and the precession policy retain their usual defaults.
+    const bool no_magnetic_material =
+        p.material.saturation_magnetisation == 0.0 && p.material.exchange_stiffness == 0.0 &&
+        p.material.damping == 0.0 && p.ms_field_len == 0u && p.ms_element_field_len == 0u &&
+        p.a_field_len == 0u && p.a_element_field_len == 0u && p.alpha_field_len == 0u;
+    const bool no_local_interactions =
+        p.has_uniaxial_anisotropy == 0 && p.has_cubic_anisotropy == 0 &&
+        p.ku_field_len == 0u && p.ku2_field_len == 0u && p.kc1_field_len == 0u &&
+        p.kc2_field_len == 0u && p.kc3_field_len == 0u &&
+        p.anisotropy_axis_x_field_len == 0u && p.anisotropy_axis_y_field_len == 0u &&
+        p.anisotropy_axis_z_field_len == 0u && !rotated_dmi && p.has_interfacial_dmi == 0 &&
+        p.has_bulk_dmi == 0 && p.dind_field_len == 0u && p.dbulk_field_len == 0u;
+    return p.initial_magnetization_len == 0u && no_magnetic_material && no_local_interactions &&
+        p.enable_exchange == 0 && p.enable_demag == 0 && p.has_magnetoelastic == 0 && p.mel_strain_len == 0u &&
+        p.has_external_field == 0 && p.regional_field_drive_count == 0u &&
+        p.has_oersted_cylinder == 0 && p.oersted_field_len == 0u && p.temperature == 0.0 &&
+        p.has_zhang_li_stt == 0 && p.has_slonczewski_stt == 0 && p.has_prescribed_sot == 0 &&
+        p.stt_active_node_mask_len == 0u && p.stt_active_element_mask_len == 0u &&
+        p.sot_active_node_mask_len == 0u &&
+        p.frozen_mask_len == 0u && p.frozen_reference_len == 0u;
+}
+
 bool validate_mixed_body_certificate_v2(
     const fullmag_fem_plan_desc &plan,
     const fullmag_fem_mixed_body_certificate_v2 *certificate,
-    std::string &error)
+    std::string &error,
+    const std::unordered_set<uint32_t> *non_magnetic_solid_markers,
+    bool rotated_dmi)
 {
     error.clear();
+    if (certificate == nullptr && is_elastic_only_plan(plan, rotated_dmi)) {
+        // Positive cell markers select elastic materials, with no magnetic owners.
+        return validate_mesh_topology(plan.mesh, error);
+    }
     FemMeshRuntimeState mesh;
     if (!import_mesh_descriptor(plan.mesh, mesh, error)) {
         return false;
@@ -506,10 +538,15 @@ bool validate_mixed_body_certificate_v2(
     bool has_magnetic_prism = false;
     bool has_magnetic_tet = false;
     for (size_t cell = 0; cell < mesh.cell_types.size(); ++cell) {
-        if (mesh.cell_markers[cell] == 0u) {
+        const uint32_t mk = mesh.cell_markers[cell];
+        if (mk == 0u) {
             continue;
         }
-        magnetic_markers.insert(mesh.cell_markers[cell]);
+        if (non_magnetic_solid_markers != nullptr &&
+            non_magnetic_solid_markers->count(mk) != 0u) {
+            continue;
+        }
+        magnetic_markers.insert(mk);
         has_magnetic_prism = has_magnetic_prism ||
             mesh.cell_types[cell] == FULLMAG_FEM_CELL_PRISM6;
         has_magnetic_tet = has_magnetic_tet ||
@@ -627,7 +664,9 @@ bool validate_mixed_body_certificate_v2(
         const uint32_t marker = mesh.cell_markers[cell];
         const uint32_t start = mesh.cell_offsets[cell];
         const uint32_t end = mesh.cell_offsets[cell + 1u];
-        if (marker != 0u) {
+        const bool is_nm = (non_magnetic_solid_markers != nullptr &&
+                            non_magnetic_solid_markers->count(marker) != 0u);
+        if (marker != 0u && !is_nm) {
             const int32_t body = body_for_marker(marker);
             if (body < 0) {
                 error = "mixed-body certificate has no owner for a magnetic cell marker";
@@ -642,11 +681,10 @@ bool validate_mixed_body_certificate_v2(
                 node_seen_in_magnetic_cell[node] = 1u;
             }
         } else {
-            // A conforming air cell may contain boundary nodes from more than
-            // one magnetic body.  It belongs to the shared Poisson domain and
-            // is precisely how the demagnetizing field couples separated
-            // bodies through air.  Only a non-zero-marker cell is a magnetic
-            // ownership bridge; the branch above rejects that case.
+            // A conforming air (marker == 0) or non-magnetic solid (is_nm) cell
+            // may contain boundary nodes from one or more magnetic bodies. Only
+            // a magnetic cell is an ownership bridge; the branch above enforces
+            // magnetic-body ownership while preserving bonded FM/NM interfaces.
             (void)start;
             (void)end;
         }
@@ -1118,9 +1156,12 @@ bool initialize_mesh_plan_fields(
     const fullmag_fem_mesh_desc &mesh,
     std::string &error)
 {
+    auto saved_nm_markers = std::move(ctx.mesh.non_magnetic_solid_markers);
     if (!import_mesh_descriptor(mesh, ctx.mesh, error)) {
+        ctx.mesh.non_magnetic_solid_markers = std::move(saved_nm_markers);
         return false;
     }
+    ctx.mesh.non_magnetic_solid_markers = std::move(saved_nm_markers);
     if (!build_static_periodic_reduction(ctx, error)) {
         return false;
     }
@@ -1155,6 +1196,42 @@ bool validate_supported_physics_topology(
             return false;
         }
         return true;
+    }
+
+    // Mechanical solids support Prism6 (MITC6/ANS + EAS-1) and Hex8 (B-bar)
+    // and mixed mechanical/airbox topologies (Tet4/Prism6/Hex8 mechanical + Pyramid5/Tet4 air,
+    // strictly forbidding Pyramid5 inside non-air regions) in double precision on CPU and CUDA GPU.
+    const std::string mfem_device_early =
+        plan.mfem_device_string != nullptr ? plan.mfem_device_string : "";
+    const bool mechanical_plan = plan.has_magnetoelastic != 0 ||
+        is_elastic_only_plan(plan, ctx.dmi.rotated_interfacial_enabled);
+    if (mechanical_plan && (mfem_device_early == "cpu" || mfem_device_early == "cuda")) {
+        const bool all_valid_cells = !ctx.mesh.cell_types.empty() &&
+            std::all_of(ctx.mesh.cell_types.begin(), ctx.mesh.cell_types.end(), [](uint32_t t) {
+                return t == FULLMAG_FEM_CELL_TET4 || t == FULLMAG_FEM_CELL_PRISM6 ||
+                       t == FULLMAG_FEM_CELL_HEX8 || t == FULLMAG_FEM_CELL_PYRAMID5;
+            });
+        const bool all_valid_facets = std::all_of(
+            ctx.mesh.facet_types.begin(), ctx.mesh.facet_types.end(), [](uint32_t t) {
+                return t == FULLMAG_FEM_FACET_TRI3 || t == FULLMAG_FEM_FACET_QUAD4;
+            });
+        bool no_mech_pyramid = true;
+        for (size_t i = 0; i < ctx.mesh.cell_types.size(); ++i) {
+            if (ctx.mesh.cell_types[i] == FULLMAG_FEM_CELL_PYRAMID5) {
+                const uint32_t mk =
+                    (i < ctx.mesh.cell_markers.size()) ? ctx.mesh.cell_markers[i] : 1u;
+                if (mk != 0u) {
+                    no_mech_pyramid = false;
+                    break;
+                }
+            }
+        }
+        const bool exact_cells = plan.mesh.cell_types_len == ctx.mesh.cell_types.size() &&
+            std::equal(ctx.mesh.cell_types.begin(), ctx.mesh.cell_types.end(), plan.mesh.cell_types);
+        if (plan.precision == FULLMAG_FEM_PRECISION_DOUBLE && all_valid_cells &&
+            all_valid_facets && no_mech_pyramid && exact_cells) {
+            return true;
+        }
     }
 
     const auto has_cell_family = [&](uint32_t type) {
@@ -1362,8 +1439,12 @@ void initialize_magnetic_masks(Context &ctx)
     ctx.mesh.magnetic_element_mask.assign(static_cast<size_t>(ctx.mesh.n_elements), 1u);
     if (!ctx.mesh.cell_markers.empty()) {
         for (size_t i = 0; i < ctx.mesh.cell_markers.size(); ++i) {
+            const uint32_t mk = ctx.mesh.cell_markers[i];
+            const bool is_nm_solid =
+                !ctx.mesh.non_magnetic_solid_markers.empty() &&
+                ctx.mesh.non_magnetic_solid_markers.count(mk) != 0u;
             ctx.mesh.magnetic_element_mask[i] =
-                ctx.mesh.cell_markers[i] != 0u ? 1u : 0u;
+                (mk != 0u && !is_nm_solid) ? 1u : 0u;
         }
     }
 
@@ -1400,6 +1481,13 @@ bool validate_magnetic_mesh_has_active_region(const Context &ctx, std::string &e
 bool validate_periodic_plan_compatibility(Context &ctx, std::string &error)
 {
     if (ctx.mesh.periodic_node_pairs.empty()) {
+        return true;
+    }
+    const bool has_magnetic_element = std::any_of(
+        ctx.mesh.magnetic_element_mask.begin(),
+        ctx.mesh.magnetic_element_mask.end(),
+        [](uint8_t value) { return value != 0u; });
+    if (!has_magnetic_element) {
         return true;
     }
     if (!ctx.exchange.enabled) {

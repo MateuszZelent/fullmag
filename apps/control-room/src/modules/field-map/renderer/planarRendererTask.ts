@@ -1,5 +1,5 @@
 import { colorizeDirectionRaster, colorizeScalarRaster } from "./colorRaster";
-import { marchingSquares } from "./marchingSquares";
+import { marchingSquares, marchingSquaresMultiLevel } from "./marchingSquares";
 import type {
   PlanarColorizeRequest,
   PlanarColorizeResponse,
@@ -22,13 +22,21 @@ export function colorizePlanarRendererRequest(
           { colormap: request.colormap, opacity: request.opacity },
         ),
     contours: request.contours?.enabled
-      ? marchingSquares(
-          request.values,
-          request.width,
-          request.height,
-          request.contours.level,
-          request.mask,
-        )
+      ? request.contours.levels && request.contours.levels.length > 0
+        ? marchingSquaresMultiLevel(
+            request.values,
+            request.width,
+            request.height,
+            request.contours.levels,
+            request.mask,
+          )
+        : marchingSquares(
+            request.values,
+            request.width,
+            request.height,
+            request.contours.level,
+            request.mask,
+          )
       : [],
   };
 }

@@ -573,16 +573,11 @@ pub(crate) fn planned_study_controls(
     }
     if uses_time_integrator {
         if let Some(adaptive) = adaptive_timestep.as_ref() {
-            let requested_device = problem
-                .problem_meta
-                .runtime_metadata
-                .get("runtime_selection")
-                .and_then(|selection| selection.get("device"))
-                .and_then(serde_json::Value::as_str);
+            let requested_device = crate::util::runtime_device_request(problem);
             if resolved_backend == BackendTarget::Fdm
                 && !matches!(requested_device, Some("cpu" | "cuda" | "gpu"))
             {
-                errors.push("adaptive_timestep on FDM requires explicit runtime_selection.device='cpu', 'cuda', or 'gpu'; auto selection cannot silently change the qualified adaptive lane".to_string());
+                errors.push("adaptive_timestep on FDM requires explicit runtime_selection.device='cpu', 'cuda', or 'gpu' (or managed runtime_device_override); auto selection cannot silently change the qualified adaptive lane".to_string());
             }
             if adaptive.dt_max.is_none() {
                 errors.push("adaptive_timestep.dt_max is required; planner will not invent a hidden upper bound".to_string());
@@ -713,6 +708,32 @@ fn validate_conservative_relaxation(problem: &ProblemIR, errors: &mut Vec<String
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MechanicalOutputMode {
+    None,
+    PrescribedFdm,
+    Bidirectional,
+}
+
+impl MechanicalOutputMode {
+    pub(crate) fn for_problem(problem: &ProblemIR, backend: BackendTarget) -> Self {
+        if crate::mechanics::problem_has_bidirectional_mechanics(problem) {
+            Self::Bidirectional
+        } else if backend == BackendTarget::Fdm
+            && !problem.magnetoelastic_modules.is_empty()
+            && matches!(problem.study.mechanics(), Some(fullmag_ir::MechanicsIR::PrescribedStrain))
+        {
+            Self::PrescribedFdm
+        } else {
+            Self::None
+        }
+    }
+
+    fn accepts_field(self, name: &str) -> bool {
+        self == Self::Bidirectional || (self == Self::PrescribedFdm && name == "eden_mel")
+    }
+}
+
 pub(crate) fn validate_executable_outputs(
     outputs: &[OutputIR],
     enable_exchange: bool,
@@ -725,6 +746,7 @@ pub(crate) fn validate_executable_outputs(
     enable_e_rotated_dmi: bool,
     allow_h_dmi_bulk: bool,
     enable_magnetoelastic: bool,
+    mechanical_outputs: MechanicalOutputMode,
     enable_thermal: bool,
     enable_antenna_field: bool,
     enable_regional_field_drive: bool,
@@ -743,6 +765,7 @@ pub(crate) fn validate_executable_outputs(
         enable_e_rotated_dmi,
         allow_h_dmi_bulk,
         enable_magnetoelastic,
+        mechanical_outputs,
         enable_thermal,
         enable_antenna_field,
         enable_regional_field_drive,
@@ -767,6 +790,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
     enable_e_rotated_dmi: bool,
     allow_h_dmi_bulk: bool,
     enable_magnetoelastic: bool,
+    mechanical_outputs: MechanicalOutputMode,
     enable_thermal: bool,
     enable_antenna_field: bool,
     enable_regional_field_drive: bool,
@@ -776,7 +800,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
     enable_vortex_core: bool,
     errors: &mut Vec<String>,
 ) {
-    let allowed_fields = [
+    let allowed_snapshot_fields = [
         "m",
         "H_ex",
         "H_demag",
@@ -788,6 +812,17 @@ pub(crate) fn validate_executable_outputs_with_mtj(
         "H_rotated_dmi",
         "H_mel",
         "H_therm",
+    ];
+    let allowed_field_only_outputs = [
+        "FrozenSpins",
+        "frozen_spins",
+        "eden_ex",
+        "eden_demag",
+        "eden_ext",
+        "eden_ani",
+        "eden_dmi",
+        "eden_rotated_dmi",
+        "eden_total",
     ];
     let allowed_scalars = [
         "E_ex",
@@ -807,7 +842,17 @@ pub(crate) fn validate_executable_outputs_with_mtj(
         "max_h_eff",
         "E_mel",
     ];
-    let mechanical_fields = ["u", "u_dot", "eps", "sigma"];
+    let mechanical_fields = [
+        "u",
+        "u_dot",
+        "eps",
+        "sigma",
+        "omega_rot",
+        "sigma_rot",
+        "eden_el",
+        "eden_mel",
+        "eden_kin_el",
+    ];
     let transport_fields = [
         "V_electric",
         "J_charge",
@@ -853,11 +898,13 @@ pub(crate) fn validate_executable_outputs_with_mtj(
             OutputIR::Field { name, .. }
             | OutputIR::FieldAuto { name, .. }
             | OutputIR::FieldResolvedAuto { name, .. } => {
-                if !allowed_fields.contains(&name.as_str())
+                if !allowed_snapshot_fields.contains(&name.as_str())
+                    && !allowed_field_only_outputs.contains(&name.as_str())
                     && !mechanical_fields.contains(&name.as_str())
                     && !(enable_oersted && name == "H_oe")
                     && !(enable_antenna_field && name == "H_ant")
-                    && !(enable_regional_field_drive && name == "H_drive")
+                    && !(enable_regional_field_drive
+                        && (name == "H_drive" || name == "eden_drive"))
                     && !(allow_h_dmi_bulk && name == "H_dmi_bulk")
                     && !(enable_h_rotated_dmi && name == "H_rotated_dmi")
                     && !(enable_spin_transport && transport_fields.contains(&name.as_str()))
@@ -866,19 +913,21 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                         "field output '{}' is not executable in the current executable path; allowed fields are m, H_ex, H_demag, demag_phi, H_ext, H_oe, H_dmi, H_dmi_bulk, H_mel, and H_eff",
                         name
                     ));
-                } else if name == "H_ex" && !enable_exchange {
-                    errors.push("field output 'H_ex' requires Exchange()".to_string());
-                } else if name == "H_demag" && !enable_demag {
-                    errors.push("field output 'H_demag' requires Demag()".to_string());
+                } else if (name == "H_ex" || name == "eden_ex") && !enable_exchange {
+                    errors.push(format!("field output '{name}' requires Exchange()"));
+                } else if (name == "H_demag" || name == "eden_demag") && !enable_demag {
+                    errors.push(format!("field output '{name}' requires Demag()"));
                 } else if name == "demag_phi" && !enable_demag {
                     errors.push("field output 'demag_phi' requires Demag()".to_string());
-                } else if name == "H_ext" && !enable_zeeman {
-                    errors.push("field output 'H_ext' requires Zeeman(...)".to_string());
-                } else if name == "H_dmi" && !enable_h_dmi {
-                    errors.push("field output 'H_dmi' requires InterfacialDmi(...)".to_string());
+                } else if (name == "H_ext" || name == "eden_ext") && !enable_zeeman {
+                    errors.push(format!("field output '{name}' requires Zeeman(...)"));
+                } else if (name == "H_dmi" || name == "eden_dmi") && !enable_h_dmi {
+                    errors.push(format!("field output '{name}' requires InterfacialDmi(...)"));
                 } else if name == "H_dmi_bulk" && !enable_h_dmi_bulk {
                     errors.push("field output 'H_dmi_bulk' requires BulkDmi(...)".to_string());
-                } else if name == "H_rotated_dmi" && !enable_h_rotated_dmi {
+                } else if (name == "H_rotated_dmi" || name == "eden_rotated_dmi")
+                    && !enable_h_rotated_dmi
+                {
                     errors.push(format!(
                         "field output '{name}' requires RotatedInterfacialDmi(...)"
                     ));
@@ -901,9 +950,11 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                         "field output 'H_drive' requires at least one RegionalFieldDrive or mask antenna"
                             .to_string(),
                     );
-                } else if mechanical_fields.contains(&name.as_str()) {
+                } else if mechanical_fields.contains(&name.as_str())
+                    && !mechanical_outputs.accepts_field(name)
+                {
                     errors.push(format!(
-                        "field output '{name}' requires the quasistatic/elastodynamic mechanics solver, which is not executable yet"
+                        "field output '{name}' requires the quasistatic/elastodynamic mechanics solver in this execution mode"
                     ));
                 }
                 if !seen.insert(format!("field:{name}")) {
@@ -959,9 +1010,11 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                     );
                 } else if name == "E_mel" && !enable_magnetoelastic {
                     errors.push("scalar output 'E_mel' requires Magnetoelastic(...)".to_string());
-                } else if mechanical_scalars.contains(&name.as_str()) {
+                } else if mechanical_scalars.contains(&name.as_str())
+                    && mechanical_outputs != MechanicalOutputMode::Bidirectional
+                {
                     errors.push(format!(
-                        "scalar output '{name}' requires the quasistatic/elastodynamic mechanics solver, which is not executable yet"
+                        "scalar output '{name}' requires the quasistatic/elastodynamic mechanics solver in this execution mode"
                     ));
                 }
                 if !seen.insert(format!("scalar:{name}")) {
@@ -972,9 +1025,9 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                 }
             }
             OutputIR::Snapshot {
-                field, component, ..
+                field, component, layer, ..
             } => {
-                if !allowed_fields.contains(&field.as_str())
+                if !allowed_snapshot_fields.contains(&field.as_str())
                     && !mechanical_fields.contains(&field.as_str())
                     && !(enable_oersted && field == "H_oe")
                     && !(enable_antenna_field && field == "H_ant")
@@ -1015,9 +1068,16 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                         "snapshot field 'H_ant' requires at least one antenna current module"
                             .to_string(),
                     );
-                } else if mechanical_fields.contains(&field.as_str()) {
+                } else if mechanical_outputs == MechanicalOutputMode::PrescribedFdm
+                    && field == "eden_mel"
+                    && (component != "3D" || layer.is_some())
+                {
+                    errors.push("snapshot field 'eden_mel' requires the full scalar field (3D, all layers)".into());
+                } else if mechanical_fields.contains(&field.as_str())
+                    && !mechanical_outputs.accepts_field(field)
+                {
                     errors.push(format!(
-                        "snapshot field '{field}' requires the quasistatic/elastodynamic mechanics solver, which is not executable yet"
+                        "snapshot field '{field}' requires the quasistatic/elastodynamic mechanics solver in this execution mode"
                     ));
                 }
                 let key = if component == "3D" {

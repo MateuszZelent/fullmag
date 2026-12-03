@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import type { ControlRoomApi } from "../api/ControlRoomApi";
 import type { RuntimeCommandPrecondition } from "../api/apiTypes";
 import type { LayoutController } from "../layout/LayoutController";
+import type { ModuleRegistry } from "../module/ModuleRegistry";
 import type { ResourceInvalidationController } from "../resources/ResourceInvalidationController";
 import type { SelectionController } from "../selection/SelectionController";
 import type { AnalysisFieldOverlayController } from "../visualization/AnalysisFieldOverlayController";
@@ -34,6 +35,7 @@ export interface CommandContext {
     | "palette"
     | "ribbon"
     | "shortcut"
+    | "workspace"
     | "test";
   api?: ControlRoomApi;
   analysisFieldOverlay?: AnalysisFieldOverlayController;
@@ -47,6 +49,7 @@ export interface CommandContext {
   /** Original scene, mesh and run behind a compound Build + Study request. */
   meshBuildPin?: Pick<RuntimeCommandPrecondition, "scene_revision" | "mesh_revision" | "current_run">;
   layout?: LayoutController;
+  modules?: ModuleRegistry;
   objectMoveTool?: ObjectMoveToolController;
   projectDocument?: ProjectDocumentController;
   resourceData?: Readonly<Record<string, unknown>>;
@@ -120,6 +123,8 @@ export interface CommandActiveResource {
 export interface CommandContribution {
   id: CommandId;
   title: string;
+  /** Optional concise 1-2 word label for compact ribbon action tiles. */
+  shortTitle?: string;
   group: CommandGroupId;
   category?: CommandCategory;
   scope: "global" | "workspace" | "selection" | "viewport" | "runtime" | "debug";

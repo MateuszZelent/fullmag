@@ -4,11 +4,33 @@ pub(crate) mod exchange_operator;
 pub(crate) mod gpu;
 pub(crate) mod live_layout;
 pub(crate) mod multilayer;
+#[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+pub(crate) mod magnetic_quadrature;
 pub(crate) mod schedules;
+pub(crate) mod spectral;
 
 #[cfg(feature = "cuda")]
 use crate::types::FdmFftExecutionProvenance;
 use crate::types::RunError;
+
+#[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+/// Native FDM currently samples the mass part of the mechanical heat bath.
+/// A local tensor/stiffness damping term requires the matching stochastic stress.
+fn ensure_native_thermal_stresses(plan: &fullmag_ir::FdmElastodynamicsPlanIR) -> Result<(), RunError> {
+    use fullmag_ir::{FdmMechanicalModeIR, MechanicalDampingIR};
+    if !(plan.thermal_temperature_k > 0.0) || matches!(plan.mode,
+        FdmMechanicalModeIR::PrescribedStrain | FdmMechanicalModeIR::Quasistatic) { return Ok(()); }
+    let missing = plan.materials_voigt_lab.iter().filter(|row| row.thermal_bath_enabled).any(|row| {
+        let stress_damping = match &row.damping {
+            MechanicalDampingIR::KelvinVoigt { viscosity_voigt_pa_s } |
+            MechanicalDampingIR::Combined { viscosity_voigt_pa_s, .. } => viscosity_voigt_pa_s.iter().any(|&v| v != 0.0),
+            MechanicalDampingIR::Rayleigh { beta_r_s, .. } => *beta_r_s > 0.0,
+            _ => false,
+        };
+        stress_damping && plan.material_id_mask.contains(&row.material_id)
+    });
+    if missing { Err(RunError { message: "UnsupportedCapability(\"fdm_native_kelvin_voigt_thermal_noise_unsupported\"): native FDM has no stochastic material stress for a finite-temperature Kelvin-Voigt or stiffness-proportional bath".into() }) } else { Ok(()) }
+}
 
 #[cfg(feature = "cuda")]
 pub(crate) fn resolve_cuda_fft_execution_for_demag(
@@ -41,6 +63,7 @@ pub(crate) fn resolve_cuda_fft_execution_for_demag(
         plan_mode: "cufft_explicit_workspace".to_string(),
         thread_count: None,
         workspace_layout: "full_complex".to_string(),
+        padded_counts: None,
         runtime_telemetry: None,
     }))
 }
@@ -693,6 +716,7 @@ mod tests {
                 estimated_kernel_bytes: 2_304,
                 warnings: Vec::new(),
             },
+            elastodynamics: None,
         };
         let topology_tokens = fullmag_ir::fdm_multilayer_topology_tokens(&plan.mode, &plan.layers);
         plan.grid_certificate = Some(

@@ -3,11 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import re
-from typing import Mapping, Sequence
+from typing import Literal, Mapping, Sequence
 
 from fullmag.model.constraints import FrozenSpins
 from fullmag.model.dynamics import LLG
 from fullmag.model.eigen import BiasFieldSweep, ModeTracking, coerce_k_sampling
+from fullmag.model.mechanics import EquilibriumMechanicalState
 from fullmag.model.outputs import (
     SaveDispersion,
     SaveEigenDiagnostics,
@@ -53,6 +54,75 @@ SUPPORTED_EIGEN_TARGETS = {"lowest", "nearest", "frequency_window"}
 SUPPORTED_EQUILIBRIUM_SOURCES = {"provided", "relax", "artifact"}
 SUPPORTED_EIGEN_NORMALIZATIONS = {"unit_l2", "unit_max_amplitude"}
 SUPPORTED_EIGEN_DAMPING_POLICIES = {"ignore", "include"}
+SUPPORTED_RELAX_MECHANICS = ("none", "prescribed_strain", "quasistatic")
+SUPPORTED_RUN_MECHANICS = ("none", "prescribed_strain", "quasistatic", "elastodynamics")
+SUPPORTED_MECHANICAL_SOLVERS = ("auto", "direct", "iterative")
+SUPPORTED_MECHANICAL_SCHEMES = (
+    "auto",
+    "verlet",
+    "imex_z",
+    "implicit_hht",
+    "central_difference",
+    "generalized_alpha",
+)
+DEFAULT_QUASISTATIC_MAX_PICARD_ITERATIONS = 50
+DEFAULT_ELASTIC_RTOL = 1e-10
+
+
+def _normalize_mechanics_mode(value: str | None, allowed: Sequence[str], context: str) -> str | None:
+    if value is None:
+        return None
+    normalized = require_non_empty(str(value), context).strip().lower()
+    if normalized == "quasistatic_elasticity":
+        normalized = "quasistatic"
+    if normalized not in allowed:
+        raise ValueError(f"{context} must be one of {tuple(allowed)!r}, got {value!r}")
+    return normalized
+
+
+def _normalize_mechanical_solver(value: str) -> str:
+    normalized = require_non_empty(str(value), "mechanical_solver").strip().lower()
+    if normalized not in SUPPORTED_MECHANICAL_SOLVERS:
+        raise ValueError(
+            f"mechanical_solver must be one of {SUPPORTED_MECHANICAL_SOLVERS!r}, got {value!r}"
+        )
+    return normalized
+
+
+def _normalize_mechanical_scheme(value: str) -> str:
+    normalized = require_non_empty(str(value), "mechanical_scheme").strip().lower()
+    if normalized not in SUPPORTED_MECHANICAL_SCHEMES:
+        raise ValueError(
+            f"mechanical_scheme must be one of {SUPPORTED_MECHANICAL_SCHEMES!r}, got {value!r}"
+        )
+    return normalized
+
+
+def _mechanics_mode_to_ir(
+    mode: str | None,
+    *,
+    elastic_rtol: float = DEFAULT_ELASTIC_RTOL,
+    max_picard_iterations: int = DEFAULT_QUASISTATIC_MAX_PICARD_ITERATIONS,
+    mechanical_dt: float | None = None,
+) -> dict[str, object] | None:
+    if mode is None:
+        return None
+    if mode == "none":
+        return {"kind": "none"}
+    if mode == "prescribed_strain":
+        return {"kind": "prescribed_strain"}
+    if mode == "quasistatic":
+        return {
+            "kind": "quasistatic_elasticity",
+            "max_picard_iterations": int(max_picard_iterations),
+            "picard_tolerance": float(elastic_rtol),
+        }
+    if mode == "elastodynamics":
+        payload: dict[str, object] = {"kind": "elastodynamics"}
+        if mechanical_dt is not None:
+            payload["mechanical_dt"] = float(mechanical_dt)
+        return payload
+    raise ValueError(f"unsupported mechanics mode {mode!r}")
 SUPPORTED_SPIN_WAVE_BCS = {"free", "pinned", "periodic", "floquet", "surface_anisotropy"}
 SUPPORTED_MAGNETOSTATIC_BCS = {"open", "periodic_airbox_k0", "floquet_airbox", "open_airbox_k0"}
 # Modal-only boundary: an isolated body in a Robin airbox without periodic seams.
@@ -313,6 +383,9 @@ SUPPORTED_TABLE_AUTOSAVE_QUANTITIES = frozenset(
         "e_ani",
         "e_dmi",
         "e_rotated_dmi",
+        "e_el",
+        "e_mel",
+        "e_kin_el",
         "e_total",
         "max_dm_dt",
         "max_h_eff",
@@ -341,6 +414,9 @@ TABLE_AUTOSAVE_QUANTITY_ALIASES = {
     "E_total": "e_total",
     "E_drive": "e_drive",
     "E_rotated_dmi": "e_rotated_dmi",
+    "E_el": "e_el",
+    "E_mel": "e_mel",
+    "E_kin_el": "e_kin_el",
     "max_torque_Apm": "max_torque",
 }
 
@@ -776,6 +852,18 @@ class TimeEvolution:
     outputs: Sequence[TimeOutputSpec]
     constraints: Sequence[FrozenSpins]
     _table_autosave: TableAutosave | None = field(default=None, repr=False)
+    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None
+    mechanical_scheme: Literal[
+        "auto",
+        "verlet",
+        "imex_z",
+        "implicit_hht",
+        "central_difference",
+        "generalized_alpha",
+    ] = "auto"
+    mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
+    elastic_rtol: float = DEFAULT_ELASTIC_RTOL
+    mechanical_dt: float | None = None
 
     def __init__(
         self,
@@ -783,11 +871,46 @@ class TimeEvolution:
         outputs: Sequence[TimeOutputSpec],
         constraints: Sequence[FrozenSpins] = (),
         table_autosave: TableAutosave | None = None,
+        mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None,
+        mechanical_scheme: Literal[
+            "auto",
+            "verlet",
+            "imex_z",
+            "implicit_hht",
+            "central_difference",
+            "generalized_alpha",
+        ] = "auto",
+        mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
+        elastic_rtol: float = DEFAULT_ELASTIC_RTOL,
+        mechanical_dt: float | None = None,
     ) -> None:
         object.__setattr__(self, "dynamics", dynamics)
         object.__setattr__(self, "outputs", outputs)
         object.__setattr__(self, "constraints", tuple(constraints))
         object.__setattr__(self, "_table_autosave", table_autosave)
+        object.__setattr__(
+            self,
+            "mechanics",
+            _normalize_mechanics_mode(mechanics, SUPPORTED_RUN_MECHANICS, "TimeEvolution.mechanics"),
+        )
+        object.__setattr__(
+            self,
+            "mechanical_scheme",
+            _normalize_mechanical_scheme(mechanical_scheme),
+        )
+        object.__setattr__(
+            self,
+            "mechanical_solver",
+            _normalize_mechanical_solver(mechanical_solver),
+        )
+        object.__setattr__(self, "elastic_rtol", require_positive(float(elastic_rtol), "elastic_rtol"))
+        object.__setattr__(
+            self,
+            "mechanical_dt",
+            require_positive(float(mechanical_dt), "mechanical_dt")
+            if mechanical_dt is not None
+            else None,
+        )
         self.__post_init__()
 
     def __post_init__(self) -> None:
@@ -801,11 +924,19 @@ class TimeEvolution:
         }
         if self._table_autosave is not None:
             sampling["table_autosave"] = self._table_autosave.to_ir()
-        return {
+        payload: dict[str, object] = {
             "kind": "time_evolution",
             "dynamics": self.dynamics.to_ir(),
             "sampling": sampling,
         }
+        mechanics_ir = _mechanics_mode_to_ir(
+            self.mechanics,
+            elastic_rtol=self.elastic_rtol,
+            mechanical_dt=self.mechanical_dt,
+        )
+        if mechanics_ir is not None:
+            payload["mechanics"] = mechanics_ir
+        return payload
 
     def table_autosave(
         self,
@@ -825,6 +956,11 @@ class TimeEvolution:
                 extra_quantities=extra_quantities,
                 table_id=table_id,
             ),
+            mechanics=self.mechanics,
+            mechanical_scheme=self.mechanical_scheme,
+            mechanical_solver=self.mechanical_solver,
+            elastic_rtol=self.elastic_rtol,
+            mechanical_dt=self.mechanical_dt,
         )
 
     def tableadd(self, expression: object) -> "TimeEvolution":
@@ -835,6 +971,11 @@ class TimeEvolution:
             outputs=self.outputs,
             constraints=self.constraints,
             table_autosave=self._table_autosave.add_expression(expression),
+            mechanics=self.mechanics,
+            mechanical_scheme=self.mechanical_scheme,
+            mechanical_solver=self.mechanical_solver,
+            elastic_rtol=self.elastic_rtol,
+            mechanical_dt=self.mechanical_dt,
         )
 
     table_add = tableadd
@@ -959,6 +1100,9 @@ class Relaxation:
     dynamics: LLG | None = None
     constraints: Sequence[FrozenSpins] = ()
     _table_autosave: TableAutosave | None = field(default=None, repr=False)
+    mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None
+    elastic_rtol: float = DEFAULT_ELASTIC_RTOL
+    mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
     torque_tolerance: float | None = field(init=False)
     torque_tolerance_unit: str = field(init=False)
     energy_tolerance: float | None = field(init=False)
@@ -979,6 +1123,9 @@ class Relaxation:
         constraints: Sequence[FrozenSpins] = (),
         table_autosave: TableAutosave | None = None,
         torque_tolerance_unit: str = "T",
+        mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
+        elastic_rtol: float = DEFAULT_ELASTIC_RTOL,
+        mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     ) -> None:
         if torque_tolerance_unit not in {"T", "A/m"}:
             raise ValueError("torque_tolerance_unit must be 'T' or 'A/m'")
@@ -1001,6 +1148,17 @@ class Relaxation:
         object.__setattr__(self, "dynamics", dynamics)
         object.__setattr__(self, "constraints", tuple(constraints))
         object.__setattr__(self, "_table_autosave", table_autosave)
+        object.__setattr__(
+            self,
+            "mechanics",
+            _normalize_mechanics_mode(mechanics, SUPPORTED_RELAX_MECHANICS, "Relaxation.mechanics"),
+        )
+        object.__setattr__(self, "elastic_rtol", require_positive(float(elastic_rtol), "elastic_rtol"))
+        object.__setattr__(
+            self,
+            "mechanical_solver",
+            _normalize_mechanical_solver(mechanical_solver),
+        )
         object.__setattr__(self, "torque_tolerance", self.stop.torque_tolerance_apm)
         object.__setattr__(self, "torque_tolerance_unit", torque_tolerance_unit)
         object.__setattr__(self, "energy_tolerance", self.stop.energy_tolerance_j)
@@ -1046,6 +1204,12 @@ class Relaxation:
         }
         if self.dynamics is not None:
             payload["dynamics"] = self.dynamics.to_ir()
+        mechanics_ir = _mechanics_mode_to_ir(
+            self.mechanics,
+            elastic_rtol=self.elastic_rtol,
+        )
+        if mechanics_ir is not None:
+            payload["mechanics"] = mechanics_ir
         return payload
 
     def table_autosave(
@@ -1063,6 +1227,9 @@ class Relaxation:
             constraints=self.constraints,
             stop=self.stop,
             torque_tolerance_unit=self.torque_tolerance_unit,
+            mechanics=self.mechanics,
+            elastic_rtol=self.elastic_rtol,
+            mechanical_solver=self.mechanical_solver,
             table_autosave=TableAutosave(
                 every_steps=every_steps,
                 quantities=quantities,
@@ -1081,6 +1248,9 @@ class Relaxation:
             constraints=self.constraints,
             stop=self.stop,
             torque_tolerance_unit=self.torque_tolerance_unit,
+            mechanics=self.mechanics,
+            elastic_rtol=self.elastic_rtol,
+            mechanical_solver=self.mechanical_solver,
             table_autosave=self._table_autosave.add_expression(expression),
         )
 
@@ -1192,6 +1362,9 @@ class Eigenmodes:
     # Note 0830, eq-k0-forced-residual-torque: "force" linearizes around a relax
     # state that stopped without converging. Diagnostic only; never the default.
     equilibrium_acceptance: str = "certified"
+    include_mechanics: bool = False
+    equilibrium_mechanics: EquilibriumMechanicalState | None = None
+    mechanical_damping_policy: str | None = None
     dynamics: LLG = field(default_factory=LLG)
 
     def __post_init__(self) -> None:
@@ -1249,6 +1422,19 @@ class Eigenmodes:
             FemEigenSolverPolicy,
         ):
             raise TypeError("solver_policy must be FemEigenSolverPolicy")
+        if not isinstance(self.include_mechanics, bool):
+            raise TypeError("include_mechanics must be a bool")
+        if self.equilibrium_mechanics is not None and not isinstance(
+            self.equilibrium_mechanics, EquilibriumMechanicalState
+        ):
+            raise TypeError("equilibrium_mechanics must be EquilibriumMechanicalState or None")
+        if self.mechanical_damping_policy is not None:
+            mdp = str(self.mechanical_damping_policy).strip().lower()
+            if mdp not in SUPPORTED_EIGEN_DAMPING_POLICIES:
+                raise ValueError(
+                    f"mechanical_damping_policy must be one of {sorted(SUPPORTED_EIGEN_DAMPING_POLICIES)!r}"
+                )
+            object.__setattr__(self, "mechanical_damping_policy", mdp)
         if self.equilibrium_acceptance not in {"certified", "force"}:
             raise ValueError("equilibrium_acceptance must be 'certified' or 'force'")
         if self.equilibrium_acceptance == "force" and self.equilibrium_source != "relax":
@@ -1341,6 +1527,12 @@ class Eigenmodes:
             payload["bias_field_sweep"] = self.bias_field_sweep.to_ir()
         if self.solver_policy is not None:
             payload["solver_policy"] = self.solver_policy.to_ir()
+        if self.include_mechanics:
+            payload["include_mechanics"] = True
+        if self.equilibrium_mechanics is not None:
+            payload["equilibrium_mechanics"] = self.equilibrium_mechanics.to_ir()
+        if self.mechanical_damping_policy is not None:
+            payload["mechanical_damping_policy"] = self.mechanical_damping_policy
         return payload
 
 
@@ -1361,6 +1553,9 @@ class FrequencyResponse:
     spin_wave_bc: SpinWaveBoundarySpec = "free"
     magnetostatic_bc: str = "open"
     solver_policy: FrequencyResponseSolverPolicy | None = None
+    include_mechanics: bool = False
+    equilibrium_mechanics: EquilibriumMechanicalState | None = None
+    mechanical_damping_policy: str | None = None
     dynamics: LLG = field(default_factory=LLG)
 
     def __post_init__(self) -> None:
@@ -1409,6 +1604,19 @@ class FrequencyResponse:
             FrequencyResponseSolverPolicy,
         ):
             raise TypeError("solver_policy must be FrequencyResponseSolverPolicy")
+        if not isinstance(self.include_mechanics, bool):
+            raise TypeError("include_mechanics must be a bool")
+        if self.equilibrium_mechanics is not None and not isinstance(
+            self.equilibrium_mechanics, EquilibriumMechanicalState
+        ):
+            raise TypeError("equilibrium_mechanics must be EquilibriumMechanicalState or None")
+        if self.mechanical_damping_policy is not None:
+            mdp = str(self.mechanical_damping_policy).strip().lower()
+            if mdp not in SUPPORTED_EIGEN_DAMPING_POLICIES:
+                raise ValueError(
+                    f"mechanical_damping_policy must be one of {sorted(SUPPORTED_EIGEN_DAMPING_POLICIES)!r}"
+                )
+            object.__setattr__(self, "mechanical_damping_policy", mdp)
 
     def to_ir(self) -> dict[str, object]:
         equilibrium: dict[str, object]
@@ -1443,6 +1651,12 @@ class FrequencyResponse:
         }
         if self.solver_policy is not None:
             ir["solver_policy"] = self.solver_policy.to_ir()
+        if self.include_mechanics:
+            ir["include_mechanics"] = True
+        if self.equilibrium_mechanics is not None:
+            ir["equilibrium_mechanics"] = self.equilibrium_mechanics.to_ir()
+        if self.mechanical_damping_policy is not None:
+            ir["mechanical_damping_policy"] = self.mechanical_damping_policy
         return ir
 
 

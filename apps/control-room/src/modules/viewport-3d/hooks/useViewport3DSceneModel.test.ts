@@ -52,6 +52,7 @@ import {
   hasActiveViewport3DTargetQuantityDemand,
   resolveViewport3DFdmFieldIdentityCompatible,
   resolveFdmNativeLayerFieldVector,
+  resolveViewport3DMechanicalDisplacementField,
   resolveViewport3DFieldRenderModelBuildOptions,
   resolveViewport3DSelectedSnapshotId,
   resolveViewport3DSelectedSnapshotQuery,
@@ -6643,5 +6644,166 @@ describe("FDM region membership reconciliation after grid.build-fdm", () => {
       visualizationState,
     });
     expect(resolvedWithLocalLayerEdit.vectorsVisible).toBe(false);
+  });
+
+  it("gates mechanical displacement warp carrier against current domain generation, topology, and availability", () => {
+    const meshHashV1 = "sha256:" + "1".repeat(64);
+    const meshHashV2 = "sha256:" + "2".repeat(64);
+    const femTopologyV1 = {
+      meshGenerationId: "gen-1",
+      meshRevision: 1,
+      meshTopologyHash: meshHashV1,
+      nodeCount: 6,
+    };
+    const femTopologyV2 = {
+      meshGenerationId: "gen-2",
+      meshRevision: 2,
+      meshTopologyHash: meshHashV2,
+      nodeCount: 6,
+    };
+    const femDisplacementV1: DecodedFieldVector = {
+      domainGenerationId: "gen-1",
+      dtype: "float64",
+      formatVersion: 5,
+      grid: [2, 1, 1],
+      indexing: "explicit_node_indices",
+      meshTopologyHash: meshHashV1,
+      meshTopologyRevision: "1",
+      nComp: 3,
+      nodeIndices: new Uint32Array([0, 3]),
+      pointCount: 2,
+      quantityId: "u",
+      scopeKind: "mechanical_domain",
+      valueCount: 6,
+      values: new Float64Array([1e-9, 0, 0, 0, 2e-9, 0]),
+    };
+
+    // Compatible FEM mechanical submesh displacement passes
+    expect(
+      resolveViewport3DMechanicalDisplacementField({
+        discretization: "fem",
+        enabled: true,
+        fdmDomain: null,
+        femTopology: femTopologyV1,
+        fieldVector: femDisplacementV1,
+        status: "ready",
+      }),
+    ).toBe(femDisplacementV1);
+
+    // Post-remesh generation / topology mismatch is suppressed even if cached buffer is retained
+    expect(
+      resolveViewport3DMechanicalDisplacementField({
+        discretization: "fem",
+        enabled: true,
+        fdmDomain: null,
+        femTopology: femTopologyV2,
+        fieldVector: femDisplacementV1,
+        status: "ready",
+      }),
+    ).toBeNull();
+
+    // Same generation but different topology hash or out-of-range node indices is suppressed
+    expect(
+      resolveViewport3DMechanicalDisplacementField({
+        discretization: "fem",
+        enabled: true,
+        fdmDomain: null,
+        femTopology: { ...femTopologyV1, meshTopologyHash: meshHashV2 },
+        fieldVector: femDisplacementV1,
+        status: "ready",
+      }),
+    ).toBeNull();
+    expect(
+      resolveViewport3DMechanicalDisplacementField({
+        discretization: "fem",
+        enabled: true,
+        fdmDomain: null,
+        femTopology: { ...femTopologyV1, nodeCount: 3 },
+        fieldVector: femDisplacementV1,
+        status: "ready",
+      }),
+    ).toBeNull();
+
+    // Mid-remesh (femTopology unavailable), disabled ("u" unavailable), or non-ready/error states are suppressed
+    expect(
+      resolveViewport3DMechanicalDisplacementField({
+        discretization: "fem",
+        enabled: true,
+        fdmDomain: null,
+        femTopology: null,
+        fieldVector: femDisplacementV1,
+        status: "ready",
+      }),
+    ).toBeNull();
+    expect(
+      resolveViewport3DMechanicalDisplacementField({
+        discretization: "fem",
+        enabled: false,
+        fdmDomain: null,
+        femTopology: femTopologyV1,
+        fieldVector: femDisplacementV1,
+        status: "ready",
+      }),
+    ).toBeNull();
+    expect(
+      resolveViewport3DMechanicalDisplacementField({
+        discretization: "fem",
+        enabled: true,
+        fdmDomain: null,
+        femTopology: femTopologyV1,
+        fieldVector: femDisplacementV1,
+        status: "error",
+      }),
+    ).toBeNull();
+
+    // FDM displacement passes when grid + generation match and is suppressed after re-gridding
+    const fdmDomainV1 = {
+      discretization: "fdm" as const,
+      domainGenerationId: "fdm-gen-1",
+      gridShape: [2, 1, 1] as const,
+      meshTopologyHash: meshHashV1,
+      meshTopologyRevision: null,
+      pointCount: 2,
+    };
+    const fdmDisplacementV1: DecodedFieldVector = {
+      domainGenerationId: "fdm-gen-1",
+      dtype: "float64",
+      formatVersion: 5,
+      grid: [2, 1, 1],
+      indexing: "legacy_count_only",
+      meshTopologyHash: null,
+      meshTopologyRevision: null,
+      nComp: 3,
+      pointCount: 2,
+      quantityId: "u",
+      scopeKind: "mechanical_domain",
+      valueCount: 6,
+      values: new Float64Array([1e-9, 0, 0, -1e-9, 0, 0]),
+    };
+    expect(
+      resolveViewport3DMechanicalDisplacementField({
+        discretization: "fdm",
+        enabled: true,
+        fdmDomain: fdmDomainV1,
+        femTopology: null,
+        fieldVector: fdmDisplacementV1,
+        status: "ready",
+      }),
+    ).toBe(fdmDisplacementV1);
+    expect(
+      resolveViewport3DMechanicalDisplacementField({
+        discretization: "fdm",
+        enabled: true,
+        fdmDomain: { ...fdmDomainV1, domainGenerationId: "fdm-gen-2" },
+        femTopology: null,
+        fieldVector: fdmDisplacementV1,
+        status: "ready",
+      }),
+    ).toBeNull();
+
+    // Scene model wires mechanical warp without retaining cached payloads on not-applicable responses
+    const source = readFileSync(sceneModelSourceUrl, "utf8");
+    expect(source).toContain("retainCachedOnNotApplicable: false");
+    expect(source).toContain("resolveViewport3DMechanicalDisplacementField({");
   });
 });

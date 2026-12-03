@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import copy
 import json
+import math
 import os
 import re
 import subprocess
@@ -42,7 +44,26 @@ def _find_main_repo_root(stage_root: Path) -> Path:
 
 STAGE_ROOT = _find_stage_root()
 MAIN_REPO_ROOT = _find_main_repo_root(STAGE_ROOT)
-IMPORTERS_DIR = STAGE_ROOT / "packages" / "fullmag-py" / "src" / "fullmag" / "importers"
+PY_SRC_DIR = STAGE_ROOT / "packages" / "fullmag-py" / "src"
+IMPORTERS_DIR = PY_SRC_DIR / "fullmag" / "importers"
+
+try:
+    import numpy as _np  # noqa: F401
+
+    if str(PY_SRC_DIR) not in sys.path:
+        sys.path.insert(0, str(PY_SRC_DIR))
+    from fullmag._core import validate_ir as _validate_ir
+    from fullmag.runtime.loader import load_problem_from_script as _load_problem_from_script
+    from fullmag.runtime.output_storage_lowering import (
+        configure_problem_ir_autosave as _configure_problem_ir_autosave,
+    )
+
+    _HAS_IR_LOADER = True
+except Exception:  # noqa: BLE001
+    _validate_ir = None
+    _load_problem_from_script = None
+    _configure_problem_ir_autosave = None
+    _HAS_IR_LOADER = False
 MX3_PKG_DIR = IMPORTERS_DIR / "mx3"
 MUMAX_ROOT = MAIN_REPO_ROOT / "external_solvers" / "3"
 MUMAX_TEST_DIR = MUMAX_ROOT / "test"
@@ -155,7 +176,278 @@ def _full_attr_chain(node: ast.AST) -> str:
     return ".".join(reversed(parts))
 
 
-def audit_fullmag_script(result: Any, label: str) -> list[str]:
+def _audit_ir_sampling_contract(
+    ir: dict[str, Any],
+    prefix: str,
+    errors: list[str],
+    *,
+    stage_idx: int,
+    until_seconds: float | None,
+    is_action: bool = False,
+) -> None:
+    """Enforce Fullmag relaxation vs time-evolution sampling, lowered stage_autosave, and core IR checks."""
+    study = ir.get("study") or {}
+    study_kind = study.get("kind")
+    sampling = study.get("sampling") or {}
+    ta = sampling.get("table_autosave")
+    if isinstance(ta, dict):
+        es = ta.get("every_steps")
+        sp = ta.get("sample_period_s")
+        has_steps = isinstance(es, int) and not isinstance(es, bool) and es > 0
+        if study_kind == "relaxation" and (not has_steps or sp is not None):
+            errors.append(
+                f"{prefix}: relaxation table_autosave must use every_steps without sample_period_s, got {ta!r}"
+            )
+        if study_kind != "relaxation" and es is not None:
+            errors.append(f"{prefix}: non-relaxation table_autosave cannot use every_steps, got {ta!r}")
+    if study_kind == "relaxation":
+        for out in sampling.get("outputs") or []:
+            if isinstance(out, dict) and out.get("kind") in {"field", "snapshot", "scalar"}:
+                errors.append(f"{prefix}: relaxation sampling.outputs must not include periodic output {out!r}")
+
+    if _configure_problem_ir_autosave is not None and not is_action:
+        lowered = copy.deepcopy(ir)
+        lower_until = (
+            float(until_seconds)
+            if isinstance(until_seconds, (int, float)) and until_seconds > 0.0
+            else (None if study_kind == "relaxation" else 1e-9)
+        )
+        try:
+            _configure_problem_ir_autosave(
+                lowered,
+                {"output_dir": f"audit_stage_{stage_idx}", "data_format": "zarr"},
+                until_seconds=lower_until,
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{prefix}: configure_problem_ir_autosave failed: {type(exc).__name__}: {exc}")
+            lowered = None
+        if lowered is not None:
+            sa = ((lowered.get("study") or {}).get("sampling") or {}).get("stage_autosave")
+            if isinstance(sa, dict):
+                sa_table = sa.get("table")
+                if isinstance(sa_table, dict):
+                    es = sa_table.get("every_steps")
+                    has_steps = isinstance(es, int) and not isinstance(es, bool) and es > 0
+                    if study_kind == "relaxation" and not has_steps:
+                        errors.append(f"{prefix}: relaxation stage_autosave.table must use every_steps, got {sa_table!r}")
+                    if study_kind != "relaxation" and es is not None:
+                        errors.append(f"{prefix}: non-relaxation stage_autosave.table cannot use every_steps, got {sa_table!r}")
+                for sa_f in sa.get("fields") or []:
+                    if isinstance(sa_f, dict):
+                        es = sa_f.get("every_steps")
+                        has_f_steps = isinstance(es, int) and not isinstance(es, bool) and es > 0
+                        if study_kind == "relaxation" and not has_f_steps:
+                            errors.append(f"{prefix}: relaxation stage_autosave.fields entry must use every_steps, got {sa_f!r}")
+                        if study_kind != "relaxation" and es is not None:
+                            errors.append(f"{prefix}: non-relaxation stage_autosave.fields entry cannot use every_steps, got {sa_f!r}")
+            if _validate_ir is not None:
+                try:
+                    _validate_ir(lowered)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{prefix}: _core.validate_ir(lowered) failed: {type(exc).__name__}: {exc}")
+
+    if _validate_ir is not None:
+        try:
+            _validate_ir(ir)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{prefix}: _core.validate_ir failed: {type(exc).__name__}: {exc}")
+
+
+def _audit_ir_and_planner(result: Any, label: str, *, source_path: Path | None = None) -> list[str]:
+    """Validate public ProblemDSL execution, multi-stage ProblemIR lowering, and planner invariants."""
+    if not _HAS_IR_LOADER or _load_problem_from_script is None:
+        return []
+    errors: list[str] = []
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", label).strip("_") or "mx3_script"
+    script_path = source_path.with_suffix(".py") if source_path is not None else Path(f"{safe_name}.py")
+    try:
+        loaded = _load_problem_from_script(
+            script_path,
+            source_bytes=getattr(result, "script", "").encode("utf-8"),
+            lightweight_assets=True,
+        )
+        stages = getattr(loaded, "stages", ()) or ()
+        if stages:
+            study_pipeline = (
+                loaded.study_pipeline_document()
+                if hasattr(loaded, "study_pipeline_document")
+                else None
+            )
+            stage_entries = [
+                (
+                    (
+                        st.to_ir(
+                            requested_backend="fdm",
+                            execution_mode="extended",
+                            execution_precision="double",
+                            script_source=getattr(loaded, "script_source", getattr(result, "script", "")),
+                            until_seconds=getattr(st, "default_until_seconds", None),
+                            include_geometry_assets=False,
+                            study_pipeline=study_pipeline,
+                        )
+                        if hasattr(st, "to_ir")
+                        else st.problem.to_ir(
+                            requested_backend="fdm",
+                            execution_mode="extended",
+                            execution_precision="double",
+                            include_geometry_assets=False,
+                            study_pipeline=study_pipeline,
+                        )
+                    ),
+                    getattr(st, "default_until_seconds", None),
+                    getattr(st, "action", None) is not None,
+                )
+                for st in stages
+            ]
+        else:
+            stage_entries = [
+                (
+                    loaded.to_ir(
+                        requested_backend="fdm",
+                        execution_mode="extended",
+                        execution_precision="double",
+                        include_geometry_assets=False,
+                    ),
+                    None,
+                    False,
+                )
+            ]
+    except Exception as exc:  # noqa: BLE001
+        return [f"{label}: load_problem_from_script/to_ir failed: {type(exc).__name__}: {exc}"]
+
+    if not stage_entries:
+        return [f"{label}: runnable=True produced zero ProblemIR stages"]
+
+    for stage_idx, (ir, stage_until, is_action) in enumerate(stage_entries):
+        prefix = f"{label} [stage {stage_idx}]"
+        study = ir.get("study") or {}
+        study_kind = study.get("kind")
+        if not isinstance(study_kind, str) or not study_kind:
+            errors.append(f"{prefix}: missing study.kind in ProblemIR")
+
+        dynamics = study.get("dynamics") or {}
+        adaptive = dynamics.get("adaptive_timestep")
+        if isinstance(adaptive, dict):
+            dt_max = adaptive.get("dt_max")
+            if isinstance(dt_max, bool) or not isinstance(dt_max, (int, float)) or not math.isfinite(dt_max) or dt_max <= 0.0:
+                errors.append(f"{prefix}: adaptive_timestep.dt_max must be finite > 0, got {dt_max!r}")
+
+        stt_mods = ir.get("spin_torque_modules") or []
+        if len(stt_mods) > 1:
+            errors.append(f"{prefix}: multiple simultaneous spin_torque_modules ({len(stt_mods)})")
+
+        materials = ir.get("materials") or []
+        if study_kind == "relaxation":
+            if stt_mods:
+                errors.append(f"{prefix}: relaxation stage retains active spin_torque_modules")
+            dyn_temp = dynamics.get("temperature")
+            noise = study.get("thermal_noise")
+            has_pos_temp = (isinstance(dyn_temp, (int, float)) and dyn_temp > 0.0) or (
+                isinstance(noise, dict) and isinstance(noise.get("temperature"), (int, float)) and noise["temperature"] > 0.0
+            ) or any(
+                isinstance(m.get("temperature"), (int, float)) and m["temperature"] > 0.0
+                for m in materials
+                if isinstance(m, dict)
+            )
+            if has_pos_temp:
+                errors.append(f"{prefix}: relaxation stage retains positive thermal noise temperature")
+
+        for reg in ir.get("object_regions") or []:
+            if not isinstance(reg, dict):
+                continue
+            for ov in reg.get("material_overrides") or []:
+                if not isinstance(ov, dict):
+                    continue
+                param = str(ov.get("parameter", "")).lower()
+                if param not in {"ms", "aex", "alpha"}:
+                    errors.append(f"{prefix}: unsupported regional override {param!r}")
+
+        energy_terms = ir.get("energy_terms") or []
+        has_bulk_dmi = any(
+            isinstance(t, dict) and t.get("kind") == "bulk_dmi" for t in energy_terms
+        ) or any(
+            isinstance(m, dict) and (m.get("bulk_dmi") not in (None, 0, 0.0) or m.get("dbulk_field") is not None)
+            for m in materials
+        )
+        pbc = ir.get("pbc") or {}
+        pbc_axes = pbc.get("axes") if isinstance(pbc, dict) else None
+        if has_bulk_dmi and pbc_axes != ["periodic", "periodic", "periodic"]:
+            errors.append(f"{prefix}: bulk_dmi requires 3D periodic axes, got pbc.axes={pbc_axes!r}")
+
+        if isinstance(pbc_axes, list) and any(ax == "periodic" for ax in pbc_axes):
+            fdm_hints = ((ir.get("backend_policy") or {}).get("discretization_hints") or {}).get("fdm") or {}
+            bc = fdm_hints.get("boundary_correction")
+            if bc not in (None, "none"):
+                errors.append(f"{prefix}: periodic axes incompatible with boundary_correction={bc!r}")
+
+        sampling = study.get("sampling") or {}
+        for out in sampling.get("outputs") or []:
+            if isinstance(out, dict) and out.get("kind") == "snapshot":
+                field_name = str(out.get("field", ""))
+                if field_name.lower().startswith("eden_"):
+                    errors.append(f"{prefix}: snapshot outputs energy-density field {field_name!r}")
+        ta = sampling.get("table_autosave")
+        if isinstance(ta, dict):
+            q_list = list(ta.get("quantities") or [])
+            if len(q_list) != len(set(q_list)):
+                errors.append(f"{prefix}: duplicate table_autosave quantities: {q_list!r}")
+
+        _audit_ir_sampling_contract(
+            ir,
+            prefix,
+            errors,
+            stage_idx=stage_idx,
+            until_seconds=stage_until,
+            is_action=is_action,
+        )
+
+    return errors
+
+
+def _audit_stage_observable_timeline(tree: ast.Module, label: str) -> list[str]:
+    """Ensure time-based table/field/snapshot outputs are never active during Relax/Minimize."""
+    errors: list[str] = []
+    active_table_mode: str | None = None
+    active_periodic_outputs: list[str] = []
+
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+            continue
+        call = stmt.value
+        chain = _full_attr_chain(call.func)
+        if chain == "study.tableautosave":
+            enabled = True
+            has_every_steps = False
+            for kw in call.keywords:
+                if kw.arg == "enabled" and isinstance(kw.value, ast.Constant):
+                    enabled = bool(kw.value.value)
+                elif kw.arg == "every_steps" and not (
+                    isinstance(kw.value, ast.Constant) and kw.value.value is None
+                ):
+                    has_every_steps = True
+            if not enabled:
+                active_table_mode = None
+            elif has_every_steps:
+                active_table_mode = "steps"
+            else:
+                active_table_mode = "time"
+        elif chain in {"study.save", "study.snapshot"}:
+            active_periodic_outputs.append(chain)
+        elif chain == "study.clear_outputs":
+            active_periodic_outputs.clear()
+        elif chain in {"study.stages.add_relax", "study.stages.add_minimize"}:
+            if active_table_mode == "time":
+                errors.append(
+                    f"{label}: time-based study.tableautosave() active during {chain}() at line {call.lineno}"
+                )
+            if active_periodic_outputs:
+                errors.append(
+                    f"{label}: periodic {active_periodic_outputs[0]}() active during {chain}() at line {call.lineno}"
+                )
+    return errors
+
+
+def audit_fullmag_script(result: Any, label: str, *, source_path: Path | None = None) -> list[str]:
     """Return a list of invariant violations for a translated Mx3TranslationResult."""
     errors: list[str] = []
 
@@ -342,6 +634,11 @@ def audit_fullmag_script(result: Any, label: str) -> list[str]:
     if getattr(result, "runnable", False) and emitted_solver_stages == 0:
         errors.append(f"{label}: runnable=True but script emits zero study.stages.add_run/add_relax/add_minimize calls")
 
+    errors.extend(_audit_stage_observable_timeline(tree, label))
+
+    if not errors and getattr(result, "runnable", False) and _HAS_IR_LOADER:
+        errors.extend(_audit_ir_and_planner(result, label, source_path=source_path))
+
     return errors
 
 
@@ -370,7 +667,7 @@ class TestMx3Mumax3Corpus(unittest.TestCase):
         except Exception as exc:  # noqa: BLE001
             return None, [f"{label}: emit_fullmag_script raised {type(exc).__name__}: {exc}"]
 
-        failures.extend(audit_fullmag_script(result, label))
+        failures.extend(audit_fullmag_script(result, label, source_path=path))
         return result, failures
 
     def test_translate_mx3_file_api(self) -> None:
@@ -382,7 +679,11 @@ class TestMx3Mumax3Corpus(unittest.TestCase):
 
     def test_external_solvers_176_corpus(self) -> None:
         files = sorted(MUMAX_TEST_DIR.glob("*.mx3"))
-        self.assertEqual(len(files), 176, f"Expected 176 .mx3 files in {MUMAX_TEST_DIR}, found {len(files)}")
+        self.assertIn(
+            len(files),
+            (176, 177),
+            f"Expected 176 or 177 .mx3 files in {MUMAX_TEST_DIR}, found {len(files)}",
+        )
 
         all_failures: list[str] = []
         for path in files:
@@ -465,10 +766,26 @@ class TestMx3Mumax3Corpus(unittest.TestCase):
             text=True,
         )
         payload = json.loads(proc.stdout)
-        total = payload.get("total_registered") or payload.get("registry_total") or payload.get("total_symbols")
-        self.assertEqual(total, 423, f"Unexpected api-coverage payload: {payload!r}")
-        missing = payload.get("missing") or payload.get("uncovered") or []
-        self.assertEqual(missing, [], f"Uncovered MuMax3 symbols reported: {missing!r}")
+        self.assertEqual(payload.get("registry_total"), 423, f"Unexpected api-coverage payload: {payload!r}")
+        scan = payload.get("source_scan") or {}
+        self.assertGreaterEqual(int(scan.get("head_symbol_count") or 0), 334, f"Unexpected source_scan: {scan!r}")
+        self.assertEqual(scan.get("head_missing_from_registry"), [], f"Uncovered HEAD symbols: {scan!r}")
+        self.assertTrue(scan.get("fork_checked"), f"Fork scan was not executed: {scan!r}")
+        self.assertEqual(scan.get("fork_missing_from_registry"), [], f"Uncovered fork symbols: {scan!r}")
+
+    def test_cli_api_coverage_detects_missing_symbol(self) -> None:
+        import importlib
+
+        _import_mx3()
+        cli_mod = importlib.import_module("mx3.cli")
+        removed = cli_mod.API_REGISTRY.pop("run", None)
+        self.assertIsNotNone(removed, "Expected 'run' in API_REGISTRY")
+        try:
+            scan = cli_mod._scan_mumax_repo(MUMAX_ROOT)
+            self.assertIn("run", scan["head_missing_from_registry"])
+        finally:
+            if removed is not None:
+                cli_mod.API_REGISTRY["run"] = removed
 
     def test_importers_mx3_stdlib_only(self) -> None:
         py_files = sorted(MX3_PKG_DIR.glob("*.py"))

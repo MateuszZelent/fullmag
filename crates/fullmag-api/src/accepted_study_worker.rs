@@ -739,7 +739,159 @@ fn accepted_live_magnetization_domain(
     })
 }
 
-fn validate_accepted_worker_parameters(
+fn is_lower_hex_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Validate `accepted_provenance` and `applied_script_source_sha256` inside
+/// `RunSpec.parameters["live_workspace"]` (ADR 0091), returning the exact
+/// `applied_script_identity` token mixed into `run_id`/`study_id` when present.
+fn validate_accepted_script_provenance(
+    live_workspace: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<String>> {
+    let applied_sha_field = match live_workspace.get("applied_script_source_sha256") {
+        None => None,
+        Some(value) => {
+            let sha = value
+                .as_str()
+                .filter(|candidate| is_lower_hex_sha256(candidate))
+                .context("accepted worker applied_script_source_sha256 must be a 64-hex SHA-256")?;
+            Some(sha)
+        }
+    };
+    let Some(prov_value) = live_workspace.get("accepted_provenance") else {
+        if applied_sha_field.is_some() {
+            bail!("accepted worker applied_script_source_sha256 requires accepted_provenance");
+        }
+        return Ok(None);
+    };
+    let prov = prov_value
+        .as_object()
+        .context("accepted worker accepted_provenance metadata must be an object")?;
+    if prov.get("schema_version").and_then(serde_json::Value::as_str)
+        != Some("accepted_script_provenance.v1")
+    {
+        bail!("accepted worker received unsupported accepted_provenance schema_version");
+    }
+    match prov.get("execution_source").and_then(serde_json::Value::as_str) {
+        Some("s2_applied") => {
+            const ALLOWED_S2_KEYS: &[&str] = &[
+                "schema_version",
+                "execution_source",
+                "source_hash",
+                "applied_scene_revision",
+                "logical_script_path",
+                "canonical_scene_fallback",
+                "dependency_fingerprints",
+            ];
+            if prov.len() != ALLOWED_S2_KEYS.len()
+                || prov
+                    .keys()
+                    .any(|key| !ALLOWED_S2_KEYS.contains(&key.as_str()))
+            {
+                bail!("accepted worker s2_applied accepted_provenance has unexpected fields");
+            }
+            if prov
+                .get("canonical_scene_fallback")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+            {
+                bail!("accepted worker s2_applied provenance must set canonical_scene_fallback=false");
+            }
+            let source_hash = prov
+                .get("source_hash")
+                .and_then(serde_json::Value::as_str)
+                .filter(|candidate| is_lower_hex_sha256(candidate))
+                .context("accepted worker s2_applied provenance source_hash is invalid")?;
+            if let Some(applied_sha) = applied_sha_field {
+                if applied_sha != source_hash {
+                    bail!(
+                        "accepted worker applied_script_source_sha256 differs from accepted_provenance.source_hash"
+                    );
+                }
+            }
+            if prov
+                .get("applied_scene_revision")
+                .and_then(serde_json::Value::as_u64)
+                .is_none()
+                || prov
+                    .get("logical_script_path")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none()
+            {
+                bail!("accepted worker s2_applied provenance metadata is invalid");
+            }
+            let deps = prov
+                .get("dependency_fingerprints")
+                .and_then(serde_json::Value::as_object)
+                .context("accepted worker s2_applied provenance dependency_fingerprints must be an object")?;
+            if deps.iter().any(|(key, value)| {
+                key.trim().is_empty()
+                    || !value
+                        .as_str()
+                        .is_some_and(is_lower_hex_sha256)
+            }) {
+                bail!("accepted worker s2_applied provenance dependency_fingerprints entry is invalid");
+            }
+            Ok(Some(format!("s2_applied:{source_hash}")))
+        }
+        Some("canonical_scene_fallback") => {
+            const ALLOWED_FALLBACK_KEYS: &[&str] = &[
+                "schema_version",
+                "execution_source",
+                "canonical_scene_fallback",
+                "fallback_reason",
+                "superseded_applied_source_sha256",
+                "superseded_applied_scene_revision",
+                "unpatched_scene_drift",
+            ];
+            if prov.len() != ALLOWED_FALLBACK_KEYS.len()
+                || prov
+                    .keys()
+                    .any(|key| !ALLOWED_FALLBACK_KEYS.contains(&key.as_str()))
+            {
+                bail!("accepted worker canonical_scene_fallback accepted_provenance has unexpected fields");
+            }
+            if applied_sha_field.is_some() {
+                bail!("accepted worker canonical_scene_fallback cannot carry applied_script_source_sha256");
+            }
+            if prov
+                .get("canonical_scene_fallback")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+            {
+                bail!("accepted worker canonical_scene_fallback provenance must set canonical_scene_fallback=true");
+            }
+            let superseded_hash = prov
+                .get("superseded_applied_source_sha256")
+                .and_then(serde_json::Value::as_str)
+                .filter(|candidate| is_lower_hex_sha256(candidate))
+                .context("accepted worker canonical_scene_fallback superseded_applied_source_sha256 is invalid")?;
+            if prov
+                .get("fallback_reason")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|reason| reason.trim().is_empty())
+                || prov
+                    .get("superseded_applied_scene_revision")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_none()
+                || prov
+                    .get("unpatched_scene_drift")
+                    .and_then(serde_json::Value::as_bool)
+                    .is_none()
+            {
+                bail!("accepted worker canonical_scene_fallback provenance metadata is invalid");
+            }
+            Ok(Some(format!("canonical_scene_fallback:{superseded_hash}")))
+        }
+        _ => bail!("accepted worker received unsupported accepted_provenance execution_source"),
+    }
+}
+
+pub(crate) fn validate_accepted_worker_parameters(
     parameters: &serde_json::Value,
     accepted_step_id: &str,
     allow_operation_profile: bool,
@@ -786,6 +938,8 @@ fn validate_accepted_worker_parameters(
             "startup_source_sha256",
             "initial_state_source",
             "study_history_parent",
+            "accepted_provenance",
+            "applied_script_source_sha256",
         ];
         if let Some(key) = live_workspace
             .keys()
@@ -793,6 +947,7 @@ fn validate_accepted_worker_parameters(
         {
             bail!("accepted worker has no binding for live_workspace field `{key}`");
         }
+        let _ = validate_accepted_script_provenance(live_workspace)?;
         if let Some(value) = live_workspace.get("study_history_parent") {
             crate::study_execution_contract::parse_study_history_parent(value)?;
         }
@@ -3368,6 +3523,9 @@ fn execute_accepted_worker_start_with_snapshot(
         .resolved_input
         .validate_execution_for_problem(specification, immutable_problem)
         .context("validate accepted task execution before dispatch")?;
+    fullmag_runner::validate_execution_plan_mechanics_support(&accepted_step.execution_plan)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .context("validate magnetoelastic runtime execution capability before dispatch")?;
     let request = &accepted_step.resolved_input.requested_execution;
     if matches!(&accepted_step.execution_plan.backend_plan,
         fullmag_ir::BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)) {
@@ -3767,7 +3925,7 @@ pub(crate) fn validate_accepted_inspection_run_parameters(
     validate_inspection_run_parameters(specification, step_id, false)
 }
 
-fn validate_inspection_run_parameters(
+pub(crate) fn validate_inspection_run_parameters(
     specification: &fullmag_application::RunSpecification,
     step_id: &str,
     allow_operation_profile: bool,
@@ -3788,9 +3946,23 @@ fn validate_inspection_run_parameters(
         "request_idempotency_key", "step_id", "command", "startup_source_sha256",
     ].into_iter().collect();
     // The shared worker validator above has already decoded and validated the
-    // HTTP receipt, including its command ID. It is orchestration evidence.
-    if live.keys().map(String::as_str).filter(|key| !matches!(*key, "execution_input" | "study_history_parent" | "request_receipt"))
-        .collect::<BTreeSet<_>>() != expected_keys {
+    // HTTP receipt and accepted script provenance. They are orchestration evidence.
+    if live
+        .keys()
+        .map(String::as_str)
+        .filter(|key| {
+            !matches!(
+                *key,
+                "execution_input"
+                    | "study_history_parent"
+                    | "request_receipt"
+                    | "accepted_provenance"
+                    | "applied_script_source_sha256"
+            )
+        })
+        .collect::<BTreeSet<_>>()
+        != expected_keys
+    {
         bail!("inspection live workspace binding has unsupported fields");
     }
     let text = |key: &str| -> Result<&str> {
@@ -3811,7 +3983,13 @@ fn validate_inspection_run_parameters(
     if !live["step_id"].is_null() && live["step_id"].as_str() != Some(step_id) {
         bail!("inspection live workspace selects another step");
     }
-    let identity = format!("{api}\0{session}\0{epoch}\0{revision}\0{command}\0{request_key}");
+    let applied_script_identity = validate_accepted_script_provenance(live)?;
+    let identity = match applied_script_identity.as_deref() {
+        Some(applied_id) => {
+            format!("{api}\0{session}\0{epoch}\0{revision}\0{command}\0{request_key}\0{applied_id}")
+        }
+        None => format!("{api}\0{session}\0{epoch}\0{revision}\0{command}\0{request_key}"),
+    };
     let digest = fullmag_session::hex_sha256(identity.as_bytes());
     let project_digest = fullmag_session::hex_sha256(format!("{api}\0{session}").as_bytes());
     if specification.run_id.as_str() != format!("run-live-{digest}")
@@ -5360,6 +5538,8 @@ pub(crate) fn collect_runner_study_outputs_with_lifecycle(
         .context("accepted worker case id is invalid")?;
 
     let mut seen_ports = BTreeSet::new();
+    let mut seen_object_hashes = BTreeSet::new();
+    let mut cached_final_state: Option<(Vec<u8>, &'static str, &'static str)> = None;
     let mut outputs = Vec::with_capacity(declared.len());
     let mut total_bytes = 0_u64;
     for port in declared {
@@ -5383,6 +5563,7 @@ pub(crate) fn collect_runner_study_outputs_with_lifecycle(
                 push_typed_output(
                     &mut outputs,
                     &mut total_bytes,
+                    &mut seen_object_hashes,
                     max_output_bytes,
                     port,
                     case_id,
@@ -5393,41 +5574,86 @@ pub(crate) fn collect_runner_study_outputs_with_lifecycle(
                 )?;
             }
             StudyPortDataKind::State => {
-                let bytes = read_explicit_runner_artifact(
-                    attempt_output_dir,
-                    RUNNER_FINAL_STATE_FILE,
-                    max_output_bytes.saturating_sub(total_bytes),
-                )?;
-                let (bytes, codec_id, codec_version) = if let Some(lifecycle) = lifecycle {
-                    let decoded = fullmag_application::decode_study_artifact_bytes("state",
-                        fullmag_application::STUDY_MAGNETIZATION_CODEC_ID,
-                        fullmag_application::STUDY_MAGNETIZATION_CODEC_VERSION, &bytes)?;
-                    let DecodedStudyArtifact::MagnetizationState(state) = decoded else {
-                        bail!("terminal M codec returned another state kind");
+                // Read, validate, and encode `RUNNER_FINAL_STATE_FILE` once and share it across
+                // `final_state` and any aliased post-stage `SaveState` ports without double-counting
+                // identical CAS bytes against `max_output_bytes`.
+                if cached_final_state.is_none() {
+                    let bytes = read_explicit_runner_artifact(
+                        attempt_output_dir,
+                        RUNNER_FINAL_STATE_FILE,
+                        max_output_bytes.saturating_sub(total_bytes),
+                    )?;
+                    let encoded = if let Some(lifecycle) = lifecycle {
+                        let decoded = fullmag_application::decode_study_artifact_bytes(
+                            "state",
+                            fullmag_application::STUDY_MAGNETIZATION_CODEC_ID,
+                            fullmag_application::STUDY_MAGNETIZATION_CODEC_VERSION,
+                            &bytes,
+                        )?;
+                        let DecodedStudyArtifact::MagnetizationState(state) = decoded else {
+                            bail!("terminal M codec returned another state kind");
+                        };
+                        // Runner already validated the child against the actual terminal state.
+                        // The envelope binds that state semantically; its raw hash covers the whole envelope.
+                        let child = lifecycle
+                            .frozen_spins
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?
+                            .map(serde_json::value::RawValue::from_string)
+                            .transpose()?;
+                        let set = serde_json::value::RawValue::from_string(serde_json::to_string(
+                            &lifecycle.frozen_activation_set,
+                        )?)?;
+                        if let Some(child) = &lifecycle.frozen_spins {
+                            if state.step > child.step
+                                || !fullmag_runner::terminal_output_times_coalesce(
+                                    child.time_s,
+                                    state.time_s,
+                                )
+                                || child.magnetization.len() != state.values.len()
+                                || child
+                                    .magnetization
+                                    .iter()
+                                    .flatten()
+                                    .zip(state.values.iter().flatten())
+                                    .any(|(left, right)| left.to_bits() != right.to_bits())
+                            {
+                                bail!("terminal lifecycle child differs from final M output");
+                            }
+                        }
+                        let terminal_clock = lifecycle.frozen_spins.as_ref().map(|child| {
+                            fullmag_quantities::ObservationClock {
+                                accepted_step: child.step,
+                                time_seconds: child.time_s,
+                                dt_seconds: (child.dt > 0.0).then_some(child.dt),
+                            }
+                        });
+                        (
+                            fullmag_application::encode_frozen_study_state(
+                                &bytes,
+                                child.as_deref(),
+                                &set,
+                                terminal_clock,
+                            )?,
+                            fullmag_application::STUDY_FROZEN_STATE_CODEC_ID,
+                            fullmag_application::STUDY_FROZEN_STATE_CODEC_VERSION,
+                        )
+                    } else {
+                        (
+                            bytes,
+                            fullmag_application::STUDY_MAGNETIZATION_CODEC_ID,
+                            fullmag_application::STUDY_MAGNETIZATION_CODEC_VERSION,
+                        )
                     };
-                    // Runner already validated the child against the actual terminal state.
-                    // The envelope binds that state semantically; its raw hash covers the whole envelope.
-                    let child = lifecycle.frozen_spins.as_ref().map(serde_json::to_string).transpose()?
-                        .map(serde_json::value::RawValue::from_string).transpose()?;
-                    let set = serde_json::value::RawValue::from_string(serde_json::to_string(&lifecycle.frozen_activation_set)?)?;
-                    if let Some(child) = &lifecycle.frozen_spins {
-                        if state.step > child.step || !fullmag_runner::terminal_output_times_coalesce(child.time_s,state.time_s)
-                            || child.magnetization.len() != state.values.len()
-                            || child.magnetization.iter().flatten().zip(state.values.iter().flatten())
-                                .any(|(left, right)| left.to_bits() != right.to_bits())
-                        { bail!("terminal lifecycle child differs from final M output"); }
-                    }
-                    let terminal_clock=lifecycle.frozen_spins.as_ref().map(|child|fullmag_quantities::ObservationClock {
-                        accepted_step:child.step,time_seconds:child.time_s,dt_seconds:(child.dt>0.0).then_some(child.dt),
-                    });
-                    (fullmag_application::encode_frozen_study_state(&bytes, child.as_deref(), &set,terminal_clock)?,
-                        fullmag_application::STUDY_FROZEN_STATE_CODEC_ID,
-                        fullmag_application::STUDY_FROZEN_STATE_CODEC_VERSION)
-                } else { (bytes, fullmag_application::STUDY_MAGNETIZATION_CODEC_ID,
-                    fullmag_application::STUDY_MAGNETIZATION_CODEC_VERSION) };
+                    cached_final_state = Some(encoded);
+                }
+                let (bytes, codec_id, codec_version) =
+                    cached_final_state.as_ref().expect("cached final state").clone();
                 push_typed_output(
                     &mut outputs,
                     &mut total_bytes,
+                    &mut seen_object_hashes,
                     max_output_bytes,
                     port,
                     case_id,
@@ -5452,6 +5678,7 @@ pub(crate) fn collect_runner_study_outputs_with_lifecycle(
                 push_typed_output(
                     &mut outputs,
                     &mut total_bytes,
+                    &mut seen_object_hashes,
                     max_output_bytes,
                     port,
                     case_id,
@@ -5476,9 +5703,11 @@ pub(crate) fn collect_runner_study_outputs_with_lifecycle(
     Ok(outputs)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_typed_output(
     outputs: &mut Vec<StudyOutputPayload>,
     total_bytes: &mut u64,
+    seen_object_hashes: &mut BTreeSet<String>,
     max_output_bytes: u64,
     port: &StudyOutputPort,
     case_id: &str,
@@ -5487,15 +5716,23 @@ fn push_typed_output(
     codec_version: &str,
     bytes: Vec<u8>,
 ) -> Result<()> {
-    let byte_count = u64::try_from(bytes.len()).context("study output byte count overflowed")?;
-    let next_total = total_bytes
-        .checked_add(byte_count)
-        .context("study output aggregate byte count overflowed")?;
-    if next_total > max_output_bytes {
-        bail!(
-            "accepted study outputs exceed the attempt storage budget ({next_total} > {max_output_bytes} bytes)"
-        );
-    }
+    let content_hash = fullmag_application::study_artifact_content_sha256(&bytes);
+    let is_new_object = !seen_object_hashes.contains(&content_hash);
+    let next_total = if is_new_object {
+        let byte_count =
+            u64::try_from(bytes.len()).context("study output byte count overflowed")?;
+        let candidate = total_bytes
+            .checked_add(byte_count)
+            .context("study output aggregate byte count overflowed")?;
+        if candidate > max_output_bytes {
+            bail!(
+                "accepted study outputs exceed the attempt storage budget ({candidate} > {max_output_bytes} bytes)"
+            );
+        }
+        candidate
+    } else {
+        *total_bytes
+    };
     fullmag_application::decode_study_artifact_bytes(data_kind, codec_id, codec_version, &bytes)
         .with_context(|| {
             format!(
@@ -5510,7 +5747,10 @@ fn push_typed_output(
         codec_version: codec_version.to_owned(),
         bytes,
     });
-    *total_bytes = next_total;
+    if is_new_object {
+        seen_object_hashes.insert(content_hash);
+        *total_bytes = next_total;
+    }
     Ok(())
 }
 

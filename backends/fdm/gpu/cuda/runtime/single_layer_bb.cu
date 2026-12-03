@@ -1,3 +1,4 @@
+#include "../interactions/prescribed_mel.cuh"
 /*
  * single_layer_bb.cu — Device-resident single-layer projected-gradient
  * Barzilai-Borwein (PG-BB) vector algebra and fused scalar reductions.
@@ -8,6 +9,7 @@
  */
 
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "../interactions/regional_field_drive.cuh"
 
 #include <cuda_runtime.h>
@@ -269,6 +271,7 @@ struct SingleLayerBbMetricsParams {
     int has_rotated_interfacial_dmi;
     int has_bulk_dmi;
     int has_magnetoelastic;
+    DevicePrescribedMagneticEnergy prescribed;
     int has_volume_fraction;
     int has_history;
     double Ms;
@@ -735,7 +738,8 @@ __global__ void evaluate_metrics_kernel(
 
         // [6] Magnetoelastic energy.
         if (p.has_magnetoelastic) {
-            const double density =
+            const double density = p.prescribed.coefficients ?
+                prescribed_mel_density(p.prescribed, idx, m.x, m.y, m.z) :
                 p.mel_b1 * (m.x * m.x * p.e11 + m.y * m.y * p.e22 + m.z * m.z * p.e33) +
                 2.0 * p.mel_b2 * (m.x * m.y * p.e12 + m.x * m.z * p.e13 + m.y * m.z * p.e23);
             v[6] += vol_i * density;
@@ -857,6 +861,9 @@ uint64_t reduction_blocks_for(uint64_t cell_count) {
 bool ensure_single_layer_bb_scratch(Context &ctx, uint64_t blocks) {
     const bool setup_extension =
         ctx.single_layer_bb_partials == nullptr || ctx.single_layer_bb_scalars == nullptr;
+    if (setup_extension && ctx.gpu_workspace_observed_step_count == 0) {
+        ctx.gpu_workspace_setup_complete = false;
+    }
     if (ctx.single_layer_bb_partials == nullptr) {
         const cudaError_t err = context_gpu_workspace_cuda_malloc(
             ctx,
@@ -966,7 +973,7 @@ SingleLayerBbMetricsParams make_metrics_params(Context &ctx) {
     p.has_interfacial_dmi = ctx.has_interfacial_dmi ? 1 : 0;
     p.has_rotated_interfacial_dmi = ctx.has_rotated_interfacial_dmi ? 1 : 0;
     p.has_bulk_dmi = ctx.has_bulk_dmi ? 1 : 0;
-    p.has_magnetoelastic = ctx.has_magnetoelastic ? 1 : 0;
+    p.has_magnetoelastic = (ctx.elasto_ws == nullptr && ctx.has_magnetoelastic) ? 1 : 0;
     p.has_volume_fraction = (ctx.boundary_tier > 0 && ctx.volume_fraction != nullptr) ? 1 : 0;
     p.has_history = ctx.single_layer_bb_history_valid ? 1 : 0;
     p.Ms = ctx.Ms;
@@ -1002,6 +1009,7 @@ SingleLayerBbMetricsParams make_metrics_params(Context &ctx) {
     p.D_interfacial = ctx.D_interfacial;
     p.D_rotated_interfacial = ctx.D_rotated_interfacial;
     p.D_bulk = ctx.D_bulk;
+    p.prescribed = ctx.prescribed_mel;
     p.mel_b1 = ctx.mel_b1;
     p.mel_b2 = ctx.mel_b2;
     p.e11 = ctx.mel_strain[0];
@@ -1115,8 +1123,22 @@ bool run_single_layer_bb_typed(
 
     // op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_EVALUATE (0)
     ctx.single_layer_bb_evaluation_valid = false;
-    if (ctx.temperature > 0.0) {
+    if (ctx.temperature > 0.0 || ctx.elasto_ws != nullptr) {
         context_invalidate_observables(ctx);
+    }
+    if (ctx.elasto_ws != nullptr) {
+        if (ctx.elasto_ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, ctx.current_time, false, stream)) {
+                return false;
+            }
+        } else {
+            if (!elastodynamics::elasto_push_magnetization_to_mech(
+                    ctx, ctx.m, ctx.elasto_ws->d_cell_m_mech, stream) ||
+                !elastodynamics::elasto_compute_h_mel_and_energies(
+                    ctx, ctx.current_time, true, stream)) {
+                return false;
+            }
+        }
     }
     if (!context_ensure_observable_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS)) {
         return false;
@@ -1146,6 +1168,14 @@ bool run_single_layer_bb_typed(
         return false;
     }
     ++ctx.endpoint_field_cache.energy_reduction_count;
+    if (ctx.elasto_ws != nullptr && count > 6) {
+        double e_el = 0.0, e_kin = 0.0, e_mel = 0.0, res = 0.0, max_u = 0.0, max_eps = 0.0;
+        if (!elastodynamics::elasto_get_scalars(ctx, e_el, e_kin, e_mel, res, max_u, max_eps)) {
+            return false;
+        }
+        /* Danskin reduced functional energy contribution: U_el(u*(m)) + U_mel(m, u*(m))! */
+        out[6] = e_mel + e_el;
+    }
     fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_REDUCTION);
     fullmag_fdm_record_control_scalar_d2h(ctx, copy_bytes);
     fullmag_fdm_record_control_scalar_host_sync(ctx);

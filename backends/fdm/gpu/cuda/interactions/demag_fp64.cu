@@ -1,3 +1,4 @@
+#include "prescribed_mel.cuh"
 /*
  * demag_fp64.cu — GPU double-precision demag field and effective-field helpers.
  *
@@ -8,6 +9,7 @@
  */
 
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "../integrators/prescribed_spin_torques_fp64.cuh"
 #include "dmi_boundary.cuh"
 #include "kernels.hpp"
@@ -431,7 +433,7 @@ __global__ void combine_effective_field_fp64_kernel(
     const double * __restrict__ thermal_noise_z,
     int has_thermal_noise,
     // Magnetoelastic (prescribed strain B1/B2)
-    int has_magnetoelastic,
+    int has_magnetoelastic, DevicePrescribedMagneticEnergy prescribed,
     double mel_b1,
     double mel_b2,
     double mel_e11, double mel_e22, double mel_e33,
@@ -462,7 +464,10 @@ __global__ void combine_effective_field_fp64_kernel(
     int disable_precession,
     int write_rhs,
     SttParams stt,
-    SotParams sot)
+    SotParams sot,
+    const double * __restrict__ h_mel_coupled_x,
+    const double * __restrict__ h_mel_coupled_y,
+    const double * __restrict__ h_mel_coupled_z)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -631,7 +636,13 @@ __global__ void combine_effective_field_fp64_kernel(
     // H_mel,x = −(2 B1 mx ε11 + 2 B2 (my ε12 + mz ε13)) / (μ0 Ms_i)
     // H_mel,y = −(2 B1 my ε22 + 2 B2 (mx ε12 + mz ε23)) / (μ0 Ms_i)
     // H_mel,z = −(2 B1 mz ε33 + 2 B2 (mx ε13 + my ε23)) / (μ0 Ms_i)
-    if (has_magnetoelastic && ms > 0.0) {
+    if (h_mel_coupled_x != nullptr) {
+        hx += h_mel_coupled_x[idx];
+        hy += h_mel_coupled_y[idx];
+        hz += h_mel_coupled_z[idx];
+    } else if (prescribed.coefficients) {
+        add_prescribed_mel_field(prescribed, idx, mx, my, mz, ms, hx, hy, hz);
+    } else if (has_magnetoelastic && ms > 0.0) {
         double mu0 = 4.0 * kFullmagPi * 1e-7;
         double inv_mu0_ms = -1.0 / (mu0 * ms);
         hx += inv_mu0_ms * (2.0 * mel_b1 * mx * mel_e11 + 2.0 * mel_b2 * (my * mel_e12 + mz * mel_e13));
@@ -1150,7 +1161,7 @@ static void launch_effective_field_fp64_impl(
         static_cast<const double*>(ctx.thermal_noise.z),
         has_thermal_cache ? 1 : 0,
         // Magnetoelastic
-        ctx.has_magnetoelastic ? 1 : 0,
+        (ctx.elasto_ws == nullptr && ctx.has_magnetoelastic) ? 1 : 0, ctx.prescribed_mel,
         ctx.mel_b1,
         ctx.mel_b2,
         ctx.mel_strain[0], ctx.mel_strain[1], ctx.mel_strain[2],  // e11, e22, e33
@@ -1181,7 +1192,10 @@ static void launch_effective_field_fp64_impl(
         ctx.disable_precession ? 1 : 0,
         write_rhs ? 1 : 0,
         stt,
-        sot);
+        sot,
+        (ctx.elasto_ws != nullptr) ? static_cast<const double *>(ctx.elasto_ws->d_mag_h_mel_x) : nullptr,
+        (ctx.elasto_ws != nullptr) ? static_cast<const double *>(ctx.elasto_ws->d_mag_h_mel_y) : nullptr,
+        (ctx.elasto_ws != nullptr) ? static_cast<const double *>(ctx.elasto_ws->d_mag_h_mel_z) : nullptr);
     const cudaError_t launch_error = cudaGetLastError();
     if (launch_error != cudaSuccess) {
         set_cuda_error(ctx, "launch_effective_field_fp64", launch_error);
@@ -1209,7 +1223,7 @@ static void launch_effective_field_fp64_impl(
         ctx.has_slonczewski_active_mask || ctx.has_sot_active_mask) {
         fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_MASKS);
     }
-    if (ctx.has_magnetoelastic) {
+    if (ctx.has_magnetoelastic || ctx.elasto_ws != nullptr) {
         fullmag_fdm_note_operator_device_execution(
             ctx, FULLMAG_FDM_OPERATOR_MAGNETOELASTIC);
     }

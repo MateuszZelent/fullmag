@@ -186,9 +186,7 @@ impl TableStore {
                 let next_sample_t = self
                     .next_sample_t
                     .expect("time cadence owns next sample time");
-                // Keep samples already admitted by the canonical output clock.
-                let eps =
-                    (sample_period_s.abs() * 1e-9).max(crate::schedules::OUTPUT_TIME_TOLERANCE);
+                let eps = crate::schedules::autosave_time_tolerance(sample_period_s);
                 if stats.time + eps < next_sample_t {
                     return Ok(false);
                 }
@@ -355,6 +353,26 @@ pub fn table_column_meta(column: &str) -> Option<TableColumnMeta> {
             "float",
         ),
         "e_dmi" => ("e_dmi", "E dmi", "J", "energy", None, Some("sum"), "float"),
+        "e_mel" | "E_mel" => ("e_mel", "E mel", "J", "energy", None, Some("sum"), "float"),
+        "e_el" | "E_el" => ("e_el", "E el", "J", "energy", None, Some("sum"), "float"),
+        "e_kin_el" | "E_kin_el" => (
+            "e_kin_el",
+            "E kin el",
+            "J",
+            "energy",
+            None,
+            Some("sum"),
+            "float",
+        ),
+        "elastic_residual_norm" => (
+            "elastic_residual_norm",
+            "Elastic residual",
+            "1",
+            "residual",
+            None,
+            Some("max"),
+            "float",
+        ),
         "e_total" => (
             "e_total",
             "E total",
@@ -639,6 +657,10 @@ pub fn table_column_value(stats: &StepStats, column: &str) -> Result<f64, String
         "e_ani" => stats.e_ani,
         "e_rotated_dmi" => stats.e_rotated_dmi,
         "e_dmi" => stats.e_dmi,
+        "e_mel" | "E_mel" => stats.e_mel,
+        "e_el" | "E_el" => stats.e_el,
+        "e_kin_el" | "E_kin_el" => stats.e_kin_el,
+        "elastic_residual_norm" => stats.elastic_residual_norm,
         "e_total" => stats.e_total,
         "max_dm_dt" => stats.max_dm_dt,
         "max_h_eff" => stats.max_h_eff,

@@ -100,12 +100,16 @@ pub mod autosave_txt;
 pub mod autosave_zarr;
 pub mod capabilities;
 pub mod constraints;
+pub mod gpu_inventory;
+pub mod gpu_reservations;
+pub mod gpu_selector;
 mod derived_fields;
 mod dispatch;
 pub use dispatch::{scripted_stage_step_time_frame, stage_step_time_frame, StageStepTimeFrame};
 pub mod eigen;
 mod fdm;
 pub use fdm::live_layout::{live_fdm_grid_layout, live_fdm_multilayer_grid_layout};
+pub use fdm::spectral::run_fdm_spectral_probe;
 mod accepted_materialization;
 pub use accepted_materialization::{
     accepted_observation_quantity_ids, capture_live_solver_observables, capture_solver_observables,
@@ -169,6 +173,7 @@ mod frequency_response;
 pub use frequency_response::{frequency_response_input_descriptor, FrequencyResponseInputDescriptor};
 pub use frequency_response::{
     collect_publish_accepted_frequency_response_artifacts,
+    validate_accepted_frequency_response_physics,
     preflight_frequency_response_artifact_resources, AcceptedFrequencyResponseArtifactLimits,
     AcceptedFrequencyResponseArtifacts, AcceptedFrequencyResponsePoint,
     AcceptedFrequencyResponseResourceEstimate, AcceptedFrequencyResponseArtifactRole, ArtifactFileBytes,
@@ -189,6 +194,7 @@ pub use native_fem_cuda_trace::{fem_cuda_trace_available, FemCudaTrace, FemCudaT
 pub use native_fem::prepare_fem_mesh_space;
 #[cfg(feature = "fem-gpu")]
 pub use native_fem::finalize_native_fem_gpu_modal_runtime;
+pub mod mechanical_equilibrium;
 mod observation;
 mod observation_runtime;
 mod physics_graph_execution;
@@ -627,6 +633,8 @@ pub fn frozen_spins_runtime_status_for_backend_plan(
             plan.initial_magnetization.as_slice(),
         ),
         BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::FemEigen(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::FemFrequencyResponse(_) => return Ok(None),
@@ -1738,6 +1746,15 @@ pub(crate) fn attach_fem_crossover_decision_to_executed_run(
     }
 }
 
+pub(crate) fn attach_gpu_selection_provenance_to_executed_run(
+    executed: &mut crate::types::ExecutedRun,
+    provenance: Option<fullmag_ir::GpuSelectionProvenanceIR>,
+) {
+    if executed.provenance.gpu_selection.is_none() {
+        executed.provenance.gpu_selection = provenance;
+    }
+}
+
 /// Copy the canonical planner resolution into the execution artifact contract.
 /// The runner's concrete engine remains authoritative for device and fallback
 /// facts; the plan remains authoritative for what the author requested before
@@ -2176,6 +2193,8 @@ fn require_supported_fem_topology(
         ),
         BackendPlanIR::Fdm(_)
         | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => return Ok(()),
     };
     let mut cell_families = mesh.cells.types.clone();
@@ -2234,6 +2253,31 @@ fn require_supported_fem_topology(
         } else {
             Ok(())
         };
+    }
+
+    // Mirror crates/fullmag-plan/src/mesh.rs::reject_unsupported_mixed_topology:
+    // v2 magnetoelastic FEM plans explicitly support Prism6/Hex8 (MITC6/ANS + EAS-1)
+    // and mixed mechanical/air topologies (Prism6/Hex8 + Pyramid5 + Tet4) governed by
+    // the mechanics planner contract without requiring a legacy mixed-P1 demag certificate
+    // unless one was explicitly attached.
+    let v2_mechanics_mixed_allowed = !has_mixed_metadata
+        && fem_plan.is_some_and(|fem| {
+            fem.mechanics.as_ref().is_some_and(|m| {
+                m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain
+            })
+        })
+        && !cell_families.is_empty()
+        && cell_families.iter().all(|family| {
+            matches!(
+                family,
+                fullmag_ir::FemCellTypeIR::Tet4
+                    | fullmag_ir::FemCellTypeIR::Prism6
+                    | fullmag_ir::FemCellTypeIR::Hex8
+                    | fullmag_ir::FemCellTypeIR::Pyramid5
+            )
+        });
+    if v2_mechanics_mixed_allowed {
+        return Ok(());
     }
 
     let qualified_mixed_family = cell_families.len() == 3
@@ -3102,6 +3146,415 @@ pub(crate) fn field_only_plan_not_executable_as_llg() -> RunError {
     }
 }
 
+pub fn fdm_bidirectional_mechanics_pending_error() -> RunError {
+    RunError {
+        message: "UnsupportedCapability(\"fdm_bidirectional_mechanics_pending_task7_task8_task9\"): bidirectional FDM magnetoelastic elastodynamics / quasistatic runtime execution is pending Tasks 7-9".to_string(),
+    }
+}
+
+pub fn fem_bidirectional_mechanics_pending_error() -> RunError {
+    RunError {
+        message: "UnsupportedCapability(\"fem_bidirectional_mechanics_pending_task10_task11\"): bidirectional FEM magnetoelastic elastodynamics / quasistatic runtime execution is pending Tasks 10-11".to_string(),
+    }
+}
+
+pub fn fem_coupled_spectral_pending_error() -> RunError {
+    RunError {
+        message: "UnsupportedCapability(\"fem_coupled_spectral_pending_task13\"): coupled FEM magnetoelastic eigenmodes / frequency_response runtime execution is pending Task 13".to_string(),
+    }
+}
+
+pub fn validate_fdm_plan_mechanics_execution_support(
+    plan: &fullmag_ir::FdmPlanIR,
+) -> Result<(), RunError> {
+    if let Some(elasto) = plan.elastodynamics.as_ref() {
+        if elasto.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
+            return Err(fdm_bidirectional_mechanics_pending_error());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_fdm_multilayer_plan_mechanics_execution_support(
+    plan: &fullmag_ir::FdmMultilayerPlanIR,
+) -> Result<(), RunError> {
+    if let Some(elasto) = plan.elastodynamics.as_ref() {
+        if elasto.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
+            return Err(fdm_bidirectional_mechanics_pending_error());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_fem_plan_mechanics_execution_support(
+    plan: &fullmag_ir::FemPlanIR,
+) -> Result<(), RunError> {
+    if let Some(mech) = plan.mechanics.as_ref() {
+        if mech.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain {
+            return Err(fem_bidirectional_mechanics_pending_error());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_fem_eigen_mechanics_execution_support(
+    plan: &fullmag_ir::FemEigenPlanIR,
+) -> Result<(), RunError> {
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        if plan.precision != fullmag_ir::ExecutionPrecision::Double {
+            return Err(fem_coupled_spectral_pending_error());
+        }
+        if !plan.is_elastic_only() || plan.equilibrium_mechanics.is_some() {
+            crate::fem::magnon_polaron::validate_equilibrium_mechanics_metadata(
+                plan.equilibrium_mechanics.as_ref(),
+                "eigenmodes",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_fem_frequency_response_mechanics_execution_support(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Result<(), RunError> {
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        if plan.precision != fullmag_ir::ExecutionPrecision::Double {
+            return Err(fem_coupled_spectral_pending_error());
+        }
+        if !plan.is_elastic_only() || plan.equilibrium_mechanics.is_some() {
+            crate::fem::magnon_polaron::validate_equilibrium_mechanics_metadata(
+                plan.equilibrium_mechanics.as_ref(),
+                "frequency_response",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_execution_plan_mechanics_support(
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> Result<(), RunError> {
+    match &plan.backend_plan {
+        BackendPlanIR::Fdm(fdm) => validate_fdm_plan_mechanics_execution_support(fdm),
+        BackendPlanIR::FdmMultilayer(ml) => {
+            validate_fdm_multilayer_plan_mechanics_execution_support(ml)
+        }
+        BackendPlanIR::Fem(fem) => validate_fem_plan_mechanics_execution_support(fem),
+        BackendPlanIR::FemEigen(eigen) => validate_fem_eigen_mechanics_execution_support(eigen),
+        BackendPlanIR::FemFrequencyResponse(fr) => {
+            if fr.include_mechanics || fr.mechanical_plan.is_some() {
+                fem::magnon_polaron::validate_harmonic_element_topology(fr, &plan.output_plan.outputs)?;
+                frequency_response::validate_coupled_driven_outputs(&plan.output_plan.outputs, fr.is_elastic_only(), true)?;
+            }
+            validate_fem_frequency_response_mechanics_execution_support(fr)
+        }
+        BackendPlanIR::FdmEigen(eigen) => {
+            fdm::spectral::validate_fdm_eigen_execution_support(eigen)
+        }
+        BackendPlanIR::FdmFrequencyResponse(fr) => {
+            frequency_response::validate_coupled_driven_outputs(&plan.output_plan.outputs, fr.is_elastic_only(), true)?;
+            fdm::spectral::validate_fdm_frequency_response_execution_support(fr)
+        }
+        BackendPlanIR::AntennaFieldOnly(_)
+        | BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
+        | BackendPlanIR::AntennaRetainedDirectFieldInspection(_)
+        | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)
+        | BackendPlanIR::AntennaExternalLeadInspection(_) => Ok(()),
+    }
+}
+
+/// Device- and workflow-aware P0.1 mechanics execution guard.
+///
+/// Lifts the Task 5 fail-closed gate STRICTLY ONLY for non-hysteresis FDM CPU
+/// (double precision, `FdmCpuElastodynamicsEngine`), FDM GPU (`fdm_gpu_cuda`,
+/// double or single precision) single-grid (`FdmPlanIR`) and multilayer
+/// (`FdmMultilayerPlanIR`) plans, and FEM CPU (double precision, `CpuNative`)
+/// single-stage plans (Task 10). All FEM GPU (Task 11), coupled spectral
+/// (`Eigenmodes`/`FrequencyResponse`, Tasks 13-14), hysteresis, and
+/// interactive/live-preview streaming paths remain strictly fail-closed.
+pub fn validate_execution_plan_mechanics_support_for_device(
+    problem: &ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> Result<(), RunError> {
+    let requested_device =
+        crate::solver_runtime::selection::requested_registry_device_for_fdm(problem);
+    let cpu_requested = requested_device == "cpu";
+    let gpu_or_auto = matches!(requested_device.as_str(), "gpu" | "auto");
+    let is_hysteresis = matches!(problem.study, fullmag_ir::StudyIR::Hysteresis { .. });
+    match &plan.backend_plan {
+        BackendPlanIR::Fdm(fdm) => {
+            if fdm
+                .elastodynamics
+                .as_ref()
+                .is_some_and(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
+            {
+                let precision_ok = if cpu_requested {
+                    fdm.precision == fullmag_ir::ExecutionPrecision::Double
+                } else if gpu_or_auto {
+                    matches!(
+                        fdm.precision,
+                        fullmag_ir::ExecutionPrecision::Double
+                            | fullmag_ir::ExecutionPrecision::Single
+                    )
+                } else {
+                    false
+                };
+                if is_hysteresis || !precision_ok {
+                    return Err(fdm_bidirectional_mechanics_pending_error());
+                }
+            }
+            Ok(())
+        }
+        BackendPlanIR::FdmMultilayer(ml) => {
+            if ml
+                .elastodynamics
+                .as_ref()
+                .is_some_and(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
+            {
+                let precision_ok = if cpu_requested || gpu_or_auto {
+                    ml.precision == fullmag_ir::ExecutionPrecision::Double
+                } else {
+                    false
+                };
+                if is_hysteresis || !precision_ok {
+                    return Err(fdm_bidirectional_mechanics_pending_error());
+                }
+            }
+            Ok(())
+        }
+        BackendPlanIR::Fem(fem) => {
+            if fem
+                .mechanics
+                .as_ref()
+                .is_some_and(|m| m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain)
+            {
+                let fem_requested_device =
+                    crate::solver_runtime::selection::effective_fem_device_request_for_plan(
+                        problem, fem,
+                    );
+                let fem_ok = matches!(fem_requested_device.as_str(), "cpu" | "gpu" | "auto")
+                    && fem.precision == fullmag_ir::ExecutionPrecision::Double
+                    && !is_hysteresis;
+                if !fem_ok {
+                    return Err(fem_bidirectional_mechanics_pending_error());
+                }
+            }
+            Ok(())
+        }
+        _ => validate_execution_plan_mechanics_support(plan),
+    }
+}
+
+/// Run a kernel-level native FEM CPU mechanics verification probe directly against
+/// the production C++ MFEM operators (`MechanicalSubMeshSpace`, `MITC6/ANS+EAS-1`,
+/// `B-bar`, `QuasistaticMechanicsSolver`, `GeneralizedAlphaStepper`, `ADE-CFS-PML`,
+/// `QuadratureFdtLangevin`).
+pub fn run_fem_cpu_mechanics_probe(case: &str) -> Result<String, RunError> {
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    {
+        let c_case = std::ffi::CString::new(case).map_err(|_| RunError {
+            message: "FEM CPU mechanics probe case name contains interior NUL byte".to_string(),
+        })?;
+        let mut buf = vec![0u8; 131072];
+        let rc = unsafe {
+            fullmag_fem_sys::fullmag_fem_cpu_mechanics_probe_v1(
+                c_case.as_ptr(),
+                buf.as_mut_ptr() as *mut std::ffi::c_char,
+                buf.len() as u64,
+            )
+        };
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]).into_owned();
+        if rc != fullmag_fem_sys::FULLMAG_FEM_OK {
+            return Err(RunError {
+                message: if text.is_empty() {
+                    format!("fullmag_fem_cpu_mechanics_probe_v1 failed (rc={rc})")
+                } else {
+                    text
+                },
+            });
+        }
+        Ok(text)
+    }
+    #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+    {
+        let _ = case;
+        Err(RunError {
+            message:
+                "fullmag-runner built without fem-native/fem-gpu feature; FEM CPU mechanics probe unavailable"
+                    .to_string(),
+        })
+    }
+}
+
+/// Run a kernel-level native FEM GPU mechanics verification probe directly against
+/// the production CUDA classes (`GpuElasticCudssSolver`, `CeedElasticOperator`,
+/// `HypreElasticDeviceSolver`, `DeviceCsrTriple`, GPU PML/drives/Philox FDT/Defect-Corr).
+pub fn run_fem_gpu_mechanics_probe(case: &str) -> Result<String, RunError> {
+    #[cfg(feature = "fem-gpu")]
+    {
+        let c_case = std::ffi::CString::new(case).map_err(|_| RunError {
+            message: "FEM GPU mechanics probe case name contains interior NUL byte".to_string(),
+        })?;
+        let mut buf = vec![0u8; 131072];
+        let rc = unsafe {
+            fullmag_fem_sys::fullmag_fem_gpu_mechanics_probe_v1(
+                c_case.as_ptr(),
+                buf.as_mut_ptr() as *mut std::ffi::c_char,
+                buf.len() as u64,
+            )
+        };
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]).into_owned();
+        if rc != fullmag_fem_sys::FULLMAG_FEM_OK {
+            return Err(RunError {
+                message: if text.is_empty() {
+                    format!("fullmag_fem_gpu_mechanics_probe_v1 failed (rc={rc})")
+                } else {
+                    text
+                },
+            });
+        }
+        Ok(text)
+    }
+    #[cfg(not(feature = "fem-gpu"))]
+    {
+        let _ = case;
+        Err(RunError {
+            message:
+                "fullmag-runner built without fem-gpu feature; FEM GPU mechanics probe unavailable"
+                    .to_string(),
+        })
+    }
+}
+
+/// Run a kernel-level native FEM CPU HPC verification probe directly against
+/// `CpuMklPardisoSolver`, `partition_multidomain_mesh_parmetis_ncon3`,
+/// `MpiMumpsElasticSolver`, and `MpiHypreElasticAmgSolver` (Task 12).
+pub fn run_fem_cpu_hpc_probe(case: &str) -> Result<String, RunError> {
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    {
+        let c_case = std::ffi::CString::new(case).map_err(|_| RunError {
+            message: "FEM CPU HPC probe case name contains interior NUL byte".to_string(),
+        })?;
+        let mut buf = vec![0u8; 131072];
+        let rc = unsafe {
+            fullmag_fem_sys::fullmag_fem_cpu_hpc_probe_v1(
+                c_case.as_ptr(),
+                buf.as_mut_ptr() as *mut std::ffi::c_char,
+                buf.len() as u64,
+            )
+        };
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]).into_owned();
+        if rc != fullmag_fem_sys::FULLMAG_FEM_OK {
+            return Err(RunError {
+                message: if text.is_empty() {
+                    format!("fullmag_fem_cpu_hpc_probe_v1 failed (rc={rc})")
+                } else {
+                    text
+                },
+            });
+        }
+        Ok(text)
+    }
+    #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+    {
+        let _ = case;
+        Err(RunError {
+            message:
+                "fullmag-runner built without fem-native/fem-gpu feature; FEM CPU HPC probe unavailable"
+                    .to_string(),
+        })
+    }
+}
+
+/// Run a kernel-level native FEM coupled magnon-polaron verification probe (Task 13):
+/// YIG anticrossing (3D TA doublet 112.6155 MHz + dark TA- vs 1-TA 79.6312 MHz),
+/// lossless YIG/GGG HBAR parallel MUMPS Sylvester inertia (np=1 & np=4) & GPU cuDSS,
+/// 2.5D cross-section waveguide along canonical z + M_track [J], and Audit #2 §5 floquet_airbox.
+pub fn run_fem_magnon_polaron_probe(case: &str) -> Result<String, RunError> {
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    {
+        let c_case = std::ffi::CString::new(case).map_err(|_| RunError {
+            message: "FEM magnon-polaron probe case name contains interior NUL byte".to_string(),
+        })?;
+        let mut buf = vec![0u8; 262144];
+        let rc = unsafe {
+            fullmag_fem_sys::fullmag_fem_magnon_polaron_probe_v1(
+                c_case.as_ptr(),
+                buf.as_mut_ptr() as *mut std::ffi::c_char,
+                buf.len() as u64,
+            )
+        };
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]).into_owned();
+        if rc != fullmag_fem_sys::FULLMAG_FEM_OK {
+            return Err(RunError {
+                message: if text.is_empty() {
+                    format!("fullmag_fem_magnon_polaron_probe_v1 failed (rc={rc})")
+                } else {
+                    text
+                },
+            });
+        }
+        Ok(text)
+    }
+    #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+    {
+        let _ = case;
+        Err(RunError {
+            message:
+                "fullmag-runner built without fem-native/fem-gpu feature; FEM magnon-polaron probe unavailable"
+                    .to_string(),
+        })
+    }
+}
+
+/// Run a kernel-level native CPU HPC verification probe directly against `fdm_cpu_native_hpc`
+/// (AVX-512 / OpenMP / Intel oneMKL PARDISO / OpenMPI).
+pub fn run_fdm_cpu_hpc_probe(case: &str) -> Result<String, RunError> {
+    crate::fdm::cpu::native_hpc::run_cpu_hpc_probe_json(case)
+}
+
+/// Run a kernel-level CUDA GPU mechanics verification probe directly against `fdm_gpu_cuda`.
+pub fn run_fdm_gpu_mechanics_probe(case: &str) -> Result<String, RunError> {
+    #[cfg(feature = "cuda")]
+    {
+        let c_case = std::ffi::CString::new(case).map_err(|_| RunError {
+            message: "GPU mechanics probe case name contains interior NUL byte".to_string(),
+        })?;
+        let mut buf = vec![0u8; 65536];
+        let rc = unsafe {
+            fullmag_fdm_sys::fullmag_fdm_gpu_mechanics_probe_v1(
+                c_case.as_ptr(),
+                buf.as_mut_ptr() as *mut std::ffi::c_char,
+                buf.len() as u64,
+            )
+        };
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]).into_owned();
+        if rc != fullmag_fdm_sys::FULLMAG_FDM_OK {
+            return Err(RunError {
+                message: if text.is_empty() {
+                    format!("fullmag_fdm_gpu_mechanics_probe_v1 failed (rc={rc})")
+                } else {
+                    text
+                },
+            });
+        }
+        Ok(text)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = case;
+        Err(RunError {
+            message: "fullmag-runner built without cuda feature; GPU mechanics probe unavailable"
+                .to_string(),
+        })
+    }
+}
+
 pub(crate) fn require_resolved_runtime_sampling(
     problem: &ProblemIR,
     plan: &fullmag_ir::ExecutionPlanIR,
@@ -3226,32 +3679,9 @@ pub(crate) fn runtime_outputs_with_table_autosave(
     plan: &fullmag_ir::ExecutionPlanIR,
 ) -> Vec<OutputIR> {
     let mut outputs = plan.output_plan.outputs.clone();
-    let table = problem
-        .study
-        .sampling()
-        .table_autosave
-        .as_ref()
-        .or_else(|| {
-            problem
-                .study
-                .sampling()
-                .stage_autosave
-                .as_ref()
-                .and_then(|policy| policy.table.as_ref())
-        });
-    let Some(sample_period_s) = table.and_then(|table| {
-        table
-            .explicit_sample_period_s()
-            .or(table.resolved_sample_period_s)
-    }) else {
+    let Some(sample_period_s) = physical_table_sample_period_s(problem) else {
         return outputs;
     };
-    if !matches!(problem.study, fullmag_ir::StudyIR::TimeEvolution { .. })
-        || !sample_period_s.is_finite()
-        || sample_period_s <= 0.0
-    {
-        return outputs;
-    }
 
     // TableAutosave owns the complete scalar schema, but the solver still
     // needs one executable scalar schedule to observe accepted states. `mx`
@@ -3262,6 +3692,20 @@ pub(crate) fn runtime_outputs_with_table_autosave(
         every_seconds: sample_period_s,
     });
     outputs
+}
+
+fn physical_table_sample_period_s(problem: &ProblemIR) -> Option<f64> {
+    if !matches!(problem.study, fullmag_ir::StudyIR::TimeEvolution { .. }) {
+        return None;
+    }
+    let sampling = problem.study.sampling();
+    let table = sampling
+        .table_autosave
+        .as_ref()
+        .or_else(|| sampling.stage_autosave.as_ref()?.table.as_ref())?;
+    table.explicit_sample_period_s()
+        .or(table.resolved_sample_period_s)
+        .filter(|period| period.is_finite() && *period > 0.0)
 }
 
 fn validate_sampling_resolution_provenance(
@@ -3566,7 +4010,10 @@ fn validate_parallel_execution_workflow(
                     }
                 }
             }
-            BackendPlanIR::Fdm(_) | BackendPlanIR::FdmMultilayer(_) => {
+            BackendPlanIR::Fdm(_)
+            | BackendPlanIR::FdmMultilayer(_)
+            | BackendPlanIR::FdmEigen(_)
+            | BackendPlanIR::FdmFrequencyResponse(_) => {
                 return Err(RunError {
                     message: "parallel_execution adaptive is unsupported for FDM and time-integration workflows; use serial execution".into(),
                 });
@@ -3635,7 +4082,7 @@ fn append_fdm_multilayer_observation_snapshot(
     }
     let execution_engine = executed.provenance.execution_engine.as_str();
     let lane = match execution_engine {
-        "cpu_reference_multilayer" => FdmMultilayerObservationLane::Cpu,
+        "cpu_reference_multilayer" | "fdm_cpu_native_hpc" => FdmMultilayerObservationLane::Cpu,
         "cuda_assisted_multilayer"
         | "cuda_native_multilayer_convolution"
         | "cuda_native_multilayer_single_grid" => FdmMultilayerObservationLane::Gpu,
@@ -4119,6 +4566,7 @@ fn run_planned_problem_with_artifact_context(
         return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis/MTJ sweep workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
+    validate_execution_plan_mechanics_support_for_device(problem, plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
     let execution_problem = bind_fem_execution_stage_identity(problem, plan)?;
     let problem = execution_problem.as_ref();
@@ -4158,6 +4606,11 @@ fn run_planned_problem_with_artifact_context(
         | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => Err(crate::field_only_plan_not_executable_as_llg()),
         BackendPlanIR::Fdm(fdm) => {
             let resolution = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, fdm)?;
+            let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+            } else {
+                None
+            };
             let mut executed = crate::solvers::fdm::execute::execute_fdm_in_mode_with_terminal_context(
                 resolution.engine,
                 plan.common.requested_backend,
@@ -4173,10 +4626,19 @@ fn run_planned_problem_with_artifact_context(
                 }),
             )?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::FdmMultilayer(fdm) => {
             let resolution = dispatch::resolve_fdm_engine_with_trail(problem)?;
+            let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+            } else {
+                None
+            };
             let mut executed = dispatch::execute_fdm_multilayer(
                 resolution.engine,
                 fdm,
@@ -4186,6 +4648,10 @@ fn run_planned_problem_with_artifact_context(
                 artifact_writer.clone(),
             )?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::Fem(fem) => {
@@ -4197,6 +4663,11 @@ fn run_planned_problem_with_artifact_context(
                 types::FemStageExecutionContext::from_backend_plan(&plan.backend_plan)
                     .expect("FEM stage context");
             let resolution = dispatch::resolve_fem_engine_for_plan_with_trail(problem, fem, false)?;
+            let bound_gpu = if resolution.engine == dispatch::FemEngine::NativeGpu {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
+            } else {
+                None
+            };
             let crossover_decision = resolution.fem_crossover_decision.clone();
             let mut executed = if fem.relaxation.is_some() {
                 fem::relax::execute_fem_relax_with_context_in_mode(
@@ -4225,6 +4696,10 @@ fn run_planned_problem_with_artifact_context(
             }?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
             attach_fem_crossover_decision_to_executed_run(&mut executed, crossover_decision);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::FemEigen(fem) => {
@@ -4245,12 +4720,25 @@ fn run_planned_problem_with_artifact_context(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
+        BackendPlanIR::FdmEigen(eigen) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
+            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu, &plan.output_plan.outputs)
+        }
+        BackendPlanIR::FdmFrequencyResponse(response) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, response.fdm_base.precision)?;
+            fdm::spectral::execute_fdm_coupled_frequency_response(
+                response, use_gpu, &plan.output_plan.outputs, output_dir,
+            )
+        }
         BackendPlanIR::FemFrequencyResponse(response) => {
             let stage_context =
                 types::FemStageExecutionContext::from_backend_plan(&plan.backend_plan)
                     .expect("FEM stage context");
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
                 response,
+                &plan.output_plan.outputs,
                 &stage_context,
                 artifact_identity,
                 output_dir,
@@ -4281,7 +4769,7 @@ fn run_planned_problem_with_artifact_context(
     let pipeline_summary = pipeline_summary?;
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
-    spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed)?;
+    spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
     executed
         .auxiliary_artifacts
         .extend(spin_wave_sampling::requested_finite_k_artifacts(
@@ -4323,6 +4811,7 @@ pub fn run_planned_problem_with_hysteresis_stage_id(
     output_dir: &Path,
     hysteresis_stage_id: Option<&str>,
 ) -> Result<RunResult, RunError> {
+    validate_execution_plan_mechanics_support_for_device(problem, plan)?;
     require_resolved_runtime_sampling(problem, plan)?;
     require_physics_graph_runtime_provenance(problem, plan)?;
     if let fullmag_ir::StudyIR::Hysteresis { .. } = &problem.study {
@@ -4735,6 +5224,7 @@ fn run_planned_problem_with_callback_artifact_context(
         return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis/MTJ sweep workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
+    validate_execution_plan_mechanics_support(plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
     let execution_problem = bind_fem_execution_stage_identity(problem, plan)?;
     let problem = execution_problem.as_ref();
@@ -4798,6 +5288,11 @@ fn run_planned_problem_with_callback_artifact_context(
         BackendPlanIR::Fdm(fdm) => {
             let grid = fdm.grid.cells;
             let resolution = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, fdm)?;
+            let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+            } else {
+                None
+            };
             let mut executed = crate::solvers::fdm::execute::execute_fdm_in_mode_with_terminal_context(
                 resolution.engine,
                 plan.common.requested_backend,
@@ -4820,10 +5315,19 @@ fn run_planned_problem_with_callback_artifact_context(
                 }),
             )?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::FdmMultilayer(fdm) => {
             let resolution = dispatch::resolve_fdm_engine_with_trail(problem)?;
+            let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+            } else {
+                None
+            };
             let mut executed = dispatch::execute_fdm_multilayer(
                 resolution.engine,
                 fdm,
@@ -4838,6 +5342,10 @@ fn run_planned_problem_with_callback_artifact_context(
                 artifact_writer.clone(),
             )?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::Fem(fem) => {
@@ -4850,6 +5358,11 @@ fn run_planned_problem_with_callback_artifact_context(
                 fem,
                 field_every_n != u64::MAX,
             )?;
+            let bound_gpu = if resolution.engine == dispatch::FemEngine::NativeGpu {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
+            } else {
+                None
+            };
             let crossover_decision = resolution.fem_crossover_decision.clone();
             let live = Some(types::LiveStepConsumer {
                 grid: [0, 0, 0],
@@ -4886,6 +5399,10 @@ fn run_planned_problem_with_callback_artifact_context(
             }?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
             attach_fem_crossover_decision_to_executed_run(&mut executed, crossover_decision);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::FemEigen(fem) => {
@@ -4927,9 +5444,22 @@ fn run_planned_problem_with_callback_artifact_context(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
+        BackendPlanIR::FdmEigen(eigen) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
+            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu, &plan.output_plan.outputs)
+        }
+        BackendPlanIR::FdmFrequencyResponse(response) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, response.fdm_base.precision)?;
+            fdm::spectral::execute_fdm_coupled_frequency_response(
+                response, use_gpu, &plan.output_plan.outputs, output_dir,
+            )
+        }
         BackendPlanIR::FemFrequencyResponse(response) => {
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
                 response,
+                &plan.output_plan.outputs,
                 fem_stage_context.as_ref().expect("FEM stage context"),
                 artifact_identity,
                 output_dir,
@@ -4960,7 +5490,7 @@ fn run_planned_problem_with_callback_artifact_context(
     let pipeline_summary = pipeline_summary?;
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
-    spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed)?;
+    spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
     executed
         .auxiliary_artifacts
         .extend(spin_wave_sampling::requested_finite_k_artifacts(
@@ -5023,6 +5553,8 @@ fn run_planned_problem_with_callback_artifact_context(
         ],
         BackendPlanIR::Fem(_)
         | BackendPlanIR::FemEigen(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::FemFrequencyResponse(_) => [0, 0, 0],
     };
@@ -5469,6 +6001,11 @@ pub fn run_planned_fdm_checkpoint_only(
         unreachable!("state-only plan was validated")
     };
     let resolution = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, fdm)?;
+    let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+        solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+    } else {
+        None
+    };
     let cpu_threads = configured_control_pool_threads(problem, plan);
     let mut observe = |update: StepUpdate| {
         live_step_action_with_interrupt(update, &mut on_step, interrupt_requested)
@@ -5494,6 +6031,10 @@ pub fn run_planned_fdm_checkpoint_only(
         )
     })?;
     attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+    attach_gpu_selection_provenance_to_executed_run(
+        &mut executed,
+        bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+    );
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
     Ok(executed.result)
 }
@@ -5537,6 +6078,7 @@ fn run_planned_problem_with_live_preview_artifact_context(
         return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis/MTJ sweep workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
+    validate_execution_plan_mechanics_support(plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
     let execution_problem = bind_fem_execution_stage_identity(problem, plan)?;
     let problem = execution_problem.as_ref();
@@ -5606,6 +6148,11 @@ fn run_planned_problem_with_live_preview_artifact_context(
         BackendPlanIR::Fdm(fdm) => {
             let grid = fdm.grid.cells;
             let resolution = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, fdm)?;
+            let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+            } else {
+                None
+            };
             let mut capture_terminal_fields = |update: StepUpdate| {
                 if let Some(fields) = update.cached_preview_fields.as_ref() {
                     terminal_fdm_fields = Some(fields.clone());
@@ -5634,10 +6181,19 @@ fn run_planned_problem_with_live_preview_artifact_context(
                 }),
             )?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::FdmMultilayer(fdm) => {
             let resolution = dispatch::resolve_fdm_engine_with_trail(problem)?;
+            let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+            } else {
+                None
+            };
             let mut interruptible_on_step = |update| {
                 live_step_action_with_interrupt(
                     update,
@@ -5659,6 +6215,10 @@ fn run_planned_problem_with_live_preview_artifact_context(
                 artifact_writer.clone(),
             )?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::Fem(fem) => {
@@ -5671,6 +6231,11 @@ fn run_planned_problem_with_live_preview_artifact_context(
                 fem,
                 field_every_n != u64::MAX,
             )?;
+            let bound_gpu = if resolution.engine == dispatch::FemEngine::NativeGpu {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
+            } else {
+                None
+            };
             let crossover_decision = resolution.fem_crossover_decision.clone();
             eprintln!(
                 "[fullmag-runner] live FEM engine: resolved_engine_id={} fallback={:?}",
@@ -5715,6 +6280,10 @@ fn run_planned_problem_with_live_preview_artifact_context(
             })?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
             attach_fem_crossover_decision_to_executed_run(&mut executed, crossover_decision);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::FemEigen(fem) => {
@@ -5744,9 +6313,22 @@ fn run_planned_problem_with_live_preview_artifact_context(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
+        BackendPlanIR::FdmEigen(eigen) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
+            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu, &plan.output_plan.outputs)
+        }
+        BackendPlanIR::FdmFrequencyResponse(response) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, response.fdm_base.precision)?;
+            fdm::spectral::execute_fdm_coupled_frequency_response(
+                response, use_gpu, &plan.output_plan.outputs, output_dir,
+            )
+        }
         BackendPlanIR::FemFrequencyResponse(response) => {
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
                 response,
+                &plan.output_plan.outputs,
                 fem_stage_context.as_ref().expect("FEM stage context"),
                 artifact_identity,
                 output_dir,
@@ -5777,7 +6359,7 @@ fn run_planned_problem_with_live_preview_artifact_context(
     let pipeline_summary = pipeline_summary?;
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
-    spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed)?;
+    spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
     executed
         .auxiliary_artifacts
         .extend(spin_wave_sampling::requested_finite_k_artifacts(
@@ -5824,6 +6406,8 @@ fn run_planned_problem_with_live_preview_artifact_context(
         ],
         BackendPlanIR::Fem(_)
         | BackendPlanIR::FemEigen(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::FemFrequencyResponse(_) => [0, 0, 0],
     };
@@ -5841,6 +6425,8 @@ fn run_planned_problem_with_live_preview_artifact_context(
         ),
         BackendPlanIR::Fem(_)
         | BackendPlanIR::FemEigen(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::FemFrequencyResponse(_) => None,
     };
@@ -5961,6 +6547,7 @@ pub fn run_planned_problem_with_live_preview_interruptible_with_initial_snapshot
     hysteresis_stage_id: Option<&str>,
     mut on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
+    validate_execution_plan_mechanics_support(plan)?;
     require_resolved_runtime_sampling(problem, plan)?;
     if let fullmag_ir::StudyIR::Hysteresis { .. } = &problem.study {
         return hysteresis::run_planned_hysteresis_with_live_preview(
@@ -6052,6 +6639,7 @@ pub fn run_problem_with_interactive_fdm_runtime_live_preview_interruptible(
     on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
     let plan = fullmag_plan::plan(problem)?;
+    validate_execution_plan_mechanics_support(&plan)?;
     let mut performance = run_performance_integration::start(problem, &plan, output_dir, "live_callback");
     let result = (|| {
     let mut consumer = on_step;
@@ -6168,6 +6756,7 @@ pub fn run_problem_with_interactive_fem_runtime_live_preview_interruptible(
     on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
     let plan = fullmag_plan::plan(problem)?;
+    validate_execution_plan_mechanics_support(&plan)?;
     let mut performance = run_performance_integration::start(problem, &plan, output_dir, "live_callback");
     let result = (|| {
     let mut consumer = on_step;
@@ -6360,6 +6949,7 @@ pub fn create_planned_interactive_runtime_with_stage_fem_mesh_asset_preview_cade
     previous_frozen_spins_activation_set: Option<crate::constraints::FrozenSpinsActivationSet>,
     frozen_spins_explicit_reactivation: bool,
 ) -> Result<InteractiveRuntime, RunError> {
+    validate_execution_plan_mechanics_support(plan)?;
     require_supported_fem_topology(problem, plan)?;
     require_physics_graph_runtime_provenance(problem, plan)?;
     let (backend, requires_continuation_upload): (Box<dyn InteractiveBackend>, bool) =
@@ -6477,6 +7067,8 @@ pub fn run_planned_problem_with_interactive_runtime_live_preview_interruptible(
     interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
     on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
+    validate_execution_plan_mechanics_support(plan)?;
+    require_magnetic_execution_plan(plan)?;
     require_resolved_runtime_sampling(problem, plan)?;
     require_physics_graph_runtime_provenance(problem, plan)?;
     runtime.execute_planned_streaming(
@@ -6539,6 +7131,15 @@ pub fn snapshot_planned_problem_preview(
                 "interactive preview snapshot is not supported for FEM frequency-response plans"
                     .to_string(),
         }),
+        BackendPlanIR::FdmEigen(_) => Err(RunError {
+            message: "interactive preview snapshot is not supported for FDM eigenmode plans"
+                .to_string(),
+        }),
+        BackendPlanIR::FdmFrequencyResponse(_) => Err(RunError {
+            message:
+                "interactive preview snapshot is not supported for FDM frequency-response plans"
+                    .to_string(),
+        }),
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
@@ -6593,6 +7194,15 @@ pub fn snapshot_planned_problem_vector_fields(
         BackendPlanIR::FemFrequencyResponse(_) => Err(RunError {
             message:
                 "interactive vector-field snapshots are not supported for FEM frequency-response plans"
+                    .to_string(),
+        }),
+        BackendPlanIR::FdmEigen(_) => Err(RunError {
+            message: "interactive vector-field snapshots are not supported for FDM eigenmode plans"
+                .to_string(),
+        }),
+        BackendPlanIR::FdmFrequencyResponse(_) => Err(RunError {
+            message:
+                "interactive vector-field snapshots are not supported for FDM frequency-response plans"
                     .to_string(),
         }),
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
@@ -6908,6 +7518,11 @@ pub fn resolve_planned_runtime_engine(
             let engine = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, fdm)?.engine;
             let (engine_id, engine_label, accelerator) = match engine {
                 dispatch::FdmEngine::CpuReference => ("fdm_cpu_reference", "CPU FDM", "cpu"),
+                dispatch::FdmEngine::CpuNativeHpc => (
+                    "fdm_cpu_native_hpc",
+                    "CPU Native HPC FDM (AVX-512/MKL/MPI)",
+                    "cpu",
+                ),
                 dispatch::FdmEngine::CudaFdm => ("fdm_cuda", "CUDA FDM", "cuda"),
             };
             Ok(RuntimeEngineInfo {
@@ -6923,6 +7538,11 @@ pub fn resolve_planned_runtime_engine(
                 dispatch::FdmEngine::CpuReference => {
                     ("fdm_multilayer_cpu_reference", "CPU FDM Multilayer", "cpu")
                 }
+                dispatch::FdmEngine::CpuNativeHpc => (
+                    "fdm_cpu_native_hpc",
+                    "CPU Native HPC FDM Multilayer (AVX-512/MKL/MPI)",
+                    "cpu",
+                ),
                 dispatch::FdmEngine::CudaFdm => {
                     ("fdm_multilayer_cuda", "CUDA FDM Multilayer", "cuda")
                 }
@@ -6963,6 +7583,46 @@ pub fn resolve_planned_runtime_engine(
                 engine_id: engine_id.to_string(),
                 engine_label: engine_label.to_string(),
                 accelerator: accelerator.to_string(),
+            })
+        }
+        BackendPlanIR::FdmEigen(fdm_eigen) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, fdm_eigen.fdm_base.precision)?;
+            Ok(RuntimeEngineInfo {
+                backend_family: "fdm_eigen".to_string(),
+                engine_id: if use_gpu {
+                    "fdm_cuda"
+                } else {
+                    "fdm_cpu_native_hpc"
+                }
+                .to_string(),
+                engine_label: if use_gpu {
+                    "GPU FDM Virieux Floquet-Bloch (cuSOLVER)"
+                } else {
+                    "CPU FDM Virieux Floquet-Bloch (oneMKL LAPACK)"
+                }
+                .to_string(),
+                accelerator: if use_gpu { "gpu" } else { "cpu" }.to_string(),
+            })
+        }
+        BackendPlanIR::FdmFrequencyResponse(fdm_fr) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, fdm_fr.fdm_base.precision)?;
+            Ok(RuntimeEngineInfo {
+                backend_family: "fdm_frequency_response".to_string(),
+                engine_id: if use_gpu {
+                    "fdm_cuda"
+                } else {
+                    "fdm_cpu_native_hpc"
+                }
+                .to_string(),
+                engine_label: if use_gpu {
+                    "GPU FDM 3D Harmonic Balance (cuDSS C64F)"
+                } else {
+                    "CPU FDM 3D Harmonic Balance (oneMKL PARDISO)"
+                }
+                .to_string(),
+                accelerator: if use_gpu { "gpu" } else { "cpu" }.to_string(),
             })
         }
     }
@@ -7176,6 +7836,33 @@ pub fn resolve_planned_runtime_capabilities(
                 ),
             ))
         }
+        BackendPlanIR::FdmEigen(fdm_eigen) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, fdm_eigen.fdm_base.precision)?;
+            let engine = if use_gpu {
+                dispatch::FdmEngine::CudaFdm
+            } else {
+                dispatch::FdmEngine::CpuNativeHpc
+            };
+            Ok(mark_study_quantity_registry_as_resolved_plan(
+                capabilities::capabilities_for_fdm_eigen_engine(engine, fdm_eigen.fdm_base.precision),
+            ))
+        }
+        BackendPlanIR::FdmFrequencyResponse(fdm_fr) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, fdm_fr.fdm_base.precision)?;
+            let engine = if use_gpu {
+                dispatch::FdmEngine::CudaFdm
+            } else {
+                dispatch::FdmEngine::CpuNativeHpc
+            };
+            Ok(mark_study_quantity_registry_as_resolved_plan(
+                capabilities::capabilities_for_fdm_frequency_response_engine(
+                    engine,
+                    fdm_fr.fdm_base.precision,
+                ),
+            ))
+        }
     }
 }
 
@@ -7335,6 +8022,11 @@ pub(crate) fn resolve_planned_session_runtime_with_registry_and_preview(
                     "fdm_cpu_reference",
                     "../../bin/fullmag-bin",
                 ),
+                dispatch::FdmEngine::CpuNativeHpc => (
+                    "cpu-native-hpc",
+                    "fdm_cpu_native_hpc",
+                    "../../bin/fullmag-bin",
+                ),
                 dispatch::FdmEngine::CudaFdm => {
                     ("fdm-cuda", "fdm_cuda", "bin/fullmag-fdm-cuda-bin")
                 }
@@ -7367,6 +8059,11 @@ pub(crate) fn resolve_planned_session_runtime_with_registry_and_preview(
                 dispatch::FdmEngine::CpuReference => (
                     "cpu-reference",
                     "fdm_multilayer_cpu_reference",
+                    "../../bin/fullmag-bin",
+                ),
+                dispatch::FdmEngine::CpuNativeHpc => (
+                    "cpu-native-hpc",
+                    "fdm_cpu_native_hpc",
                     "../../bin/fullmag-bin",
                 ),
                 dispatch::FdmEngine::CudaFdm => (
@@ -8060,6 +8757,7 @@ mod tests {
                 max_relaxation_time_s: None,
             },
             sampling: problem.study.sampling().clone(),
+            mechanics: None,
         }
     }
 
@@ -8104,6 +8802,7 @@ mod tests {
                 mechanics: None,
             },
             sampling: bootstrap.study.sampling().clone(),
+            mechanics: None,
         };
         assert!(!mixed_v2_relaxation_matches_plan(
             &time_evolution,
@@ -8648,6 +9347,9 @@ mod tests {
                     observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
                 }],
             },
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         problem
     }
@@ -8757,7 +9459,7 @@ mod tests {
         *fixed_timestep = Some(1.0e-16);
         let mut sampling = time_domain_problem.study.sampling().clone();
         sampling.outputs.clear();
-        time_domain_problem.study = fullmag_ir::StudyIR::TimeEvolution { dynamics, sampling };
+        time_domain_problem.study = fullmag_ir::StudyIR::TimeEvolution { dynamics, sampling, mechanics: None };
         let time_domain_plan = fullmag_plan::plan(&time_domain_problem)
             .expect("matching time-domain FEM fixture should plan");
         assert_eq!(
@@ -8953,6 +9655,7 @@ mod tests {
                 max_relaxation_time_s: None,
             },
             sampling: problem.study.sampling().clone(),
+            mechanics: None,
         };
         let golden: serde_json::Value = serde_json::from_str(match layer_count {
             1 => include_str!(
@@ -9475,6 +10178,7 @@ mod tests {
                 max_relaxation_time_s: None,
             },
             sampling: problem.study.sampling().clone(),
+            mechanics: None,
         };
 
         let base_xy = [
@@ -10111,6 +10815,7 @@ mod tests {
                 mechanics: None,
             },
             sampling,
+            mechanics: None,
         };
         let drive = fullmag_ir::RegionalFieldDriveIR {
             id: "pulse".to_string(),
@@ -10351,6 +11056,7 @@ mod tests {
                 integrator_resolution: None,
                 fem_eigen_execution_resolution: None,
                 physics_graph: None,
+                gpu_selection: None,
             },
         };
         let unique = SystemTime::now()
@@ -11136,14 +11842,26 @@ mod tests {
             "/src/fem/relax/finalize.rs"
         ))
         .expect("read fem/relax/finalize.rs");
-        assert!(
-            finalize.contains("if artifacts.is_streaming()"),
-            "native FEM finalization must branch streaming field snapshots away from in-memory materialization"
-        );
-        assert!(
-            finalize.contains(".record_native_fem_field_snapshot(snapshot)?"),
-            "streaming native FEM field snapshots must enqueue pending snapshot handles to the writer"
-        );
+        let samples = include_str!("fem/relax/snapshots.rs");
+        for (producer, handoff) in [
+            (finalize.as_str(), "record_native_fem_field_sample(snapshot, targets)"),
+            (samples, "record_native_fem_field_sample(native, targets)"),
+        ] {
+            let streaming = producer.split_once("if artifacts.is_streaming()")
+                .expect("streaming must branch before in-memory materialization").1;
+            let pending = streaming.split_once(handoff)
+                .expect("terminal and scheduled FEM fields must hand their native handle and destinations to the recorder").0;
+            assert!(pending.contains("backend.begin_field_snapshot("));
+            assert!(!pending.contains(".flat_values(") && !pending.contains(".into_vector_field("));
+        }
+        let pipeline = include_str!("artifact_pipeline.rs");
+        let enqueue = pipeline.split_once("pub(crate) fn record_native_fem_field_sample(").unwrap().1
+            .split_once("pub(crate) fn finish(self)").unwrap().0;
+        assert!(enqueue.contains("pipeline.push(ArtifactJob::NativeFemFieldSnapshot"));
+        assert!(!enqueue.contains(".flat_values(") && !enqueue.contains(".write_payload("));
+        let writer = pipeline.split_once("fn writer_loop(").unwrap().1;
+        assert!(writer.contains("writer.append_fem_snapshot(&mut snapshot)"));
+        assert!(writer.contains("runtime.append_native_fem_field(&mut snapshot)"));
         assert!(
             finalize
                 .contains("copy_native_fem_field_snapshot(backend, &schedule.name, node_count)?"),
@@ -12059,6 +12777,290 @@ mod tests {
         problem
     }
 
+    const GAMMA_TABLE_PERIOD_S: f64 = 1.0 / (2.0 * 1.3 * 3e9);
+    const GAMMA_RUN_START_S: f64 = 2.5e-9;
+
+    fn fem_gamma_table_case(
+        offsets: &[f64],
+        automatic: bool,
+    ) -> (ProblemIR, ExecutionPlanIR, types::ExecutedRun) {
+        let period = GAMMA_TABLE_PERIOD_S;
+        let mut problem = fem_session_runtime_problem();
+        let metadata = &mut problem.problem_meta.runtime_metadata;
+        metadata.insert("active_stage_id".into(), json!("run-1"));
+        metadata.insert("stage_start_time_s".into(), json!(GAMMA_RUN_START_S));
+        metadata.insert(
+            "stage_waveform_origin_time_s".into(),
+            json!(GAMMA_RUN_START_S - period),
+        );
+        metadata.insert(
+            "spin_wave_response".into(),
+            json!({
+                "schema_version": "spin_wave_response.request.v1",
+                "analysis": "gamma",
+                "response_component": "my",
+                "detrend": "linear"
+            }),
+        );
+        problem.field_drives = serde_json::from_value(json!([{
+            "id": "test-sinc", "name": "Test sinc", "kind": "regional",
+            "amplitude_B_T": MU0, "direction": [0.0, 1.0, 0.0],
+            "target": {"kind": "global"}, "spatial_profile": {"kind": "uniform"},
+            "waveform": {"kind": "sinc_pulse", "cutoff_hz": 3e9, "t0": period},
+            "time_origin": "stage_local", "activation": {"kind": "all_time_evolution"}
+        }]))
+        .unwrap();
+        let mut table = json!({"quantities": ["t", "my", "mz"]});
+        if automatic {
+            table["sample_period_policy"] =
+                json!({"kind": "auto_sinc_cutoff", "nyquist_guard_factor": 1.3});
+        } else {
+            table["sample_period_s"] = json!(period);
+        }
+        problem.study.sampling_mut().table_autosave = Some(serde_json::from_value(table).unwrap());
+        fullmag_plan::resolve_auto_sampling_for_stage(&mut problem).unwrap();
+        let plan = fullmag_plan::plan(&problem).expect("FEM Run with an active global sinc");
+        let BackendPlanIR::Fem(fem) = &plan.backend_plan else {
+            panic!("expected FEM")
+        };
+        let initial_magnetization = vec![[0.0, 0.6, 0.8]; fem.mesh.nodes.len()];
+        let steps = offsets
+            .iter()
+            .enumerate()
+            .map(|(index, &offset)| {
+                let signal = (std::f64::consts::FRAC_PI_2 * offset).sin();
+                StepStats {
+                    step: index as u64 + 1,
+                    time: GAMMA_RUN_START_S + offset * period,
+                    my: 0.6 + 0.01 * signal,
+                    mz: 0.8 - 0.02 * signal,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let executed = types::ExecutedRun {
+            result: RunResult {
+                status: RunStatus::Completed,
+                steps,
+                final_magnetization: vec![],
+                completion: None,
+            },
+            initial_magnetization,
+            field_snapshots: vec![],
+            field_snapshot_count: 0,
+            auxiliary_artifacts: vec![],
+            provenance: Default::default(),
+        };
+        (problem, plan, executed)
+    }
+
+    #[test]
+    fn gamma_table_clock_selects_observed_adaptive_fem_states_in_half_open_run() {
+        let period = GAMMA_TABLE_PERIOD_S;
+        for (automatic, terminal_offset) in [(true, 3.9), (false, 4.0), (false, 3.0 + 2e-12)] {
+            let offsets = [0.001, 0.54, 1.0, 1.7, 2.0 + 1e-10, 2.8, 3.0, terminal_offset];
+            let (problem, plan, mut executed) = fem_gamma_table_case(&offsets, automatic);
+            let steps = &executed.result.steps;
+            let times: Vec<_> = steps.iter().map(|row| row.time).collect();
+            let moments: Vec<_> = steps.iter().map(|row| row.my).collect();
+            let error = spin_wave_response::build_gamma_response(&times, &moments, &moments, 1e-6)
+                .expect_err("raw adaptive steps cannot be used directly for the FFT");
+            assert_eq!(error, "FFT input requires a uniformly sampled time axis");
+            executed.result.steps.insert(
+                0,
+                StepStats {
+                    kind: fullmag_quantities::StepDataKind::LegacyUnclassified,
+                    time: GAMMA_RUN_START_S,
+                    my: -0.5,
+                    ..Default::default()
+                },
+            );
+
+            spin_wave_response::append_requested_spin_wave_artifacts(
+                &problem,
+                &plan,
+                &mut executed,
+                terminal_offset * period,
+            )
+            .expect("adaptive steps include every response clock observation");
+            let gamma: spin_wave_response::SpinWaveResponseArtifact =
+                serde_json::from_slice(&executed.auxiliary_artifacts[0].bytes).unwrap();
+            assert_eq!(executed.result.steps.len(), offsets.len() + 1);
+            assert_eq!(gamma.time_s.len(), 4);
+            for (index, offset) in [0.0, 1.0, offsets[4], 3.0].into_iter().enumerate() {
+                let expected_time = GAMMA_RUN_START_S + offset * period;
+                assert!((gamma.time_s[index] - expected_time).abs() < 1e-23);
+                let signal = (std::f64::consts::FRAC_PI_2 * offset).sin();
+                let my = gamma.response_trace[index] + gamma.reference_m0;
+                let mz = gamma.secondary_response_trace[index] + gamma.reference_m0_secondary;
+                assert!((my - (0.6 + 0.01 * signal)).abs() < 1e-12);
+                assert!((mz - (0.8 - 0.02 * signal)).abs() < 1e-12);
+            }
+            assert!((gamma.source_trace[0] - 1.0).abs() < 1e-12);
+            assert!((gamma.nyquist_hz - 3.9e9).abs() < 1e-4);
+            assert!((gamma.frequency_hz[1] - 1.95e9).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn gamma_table_clock_follows_native_fem_steps_at_distinct_nearby_events() {
+        let start = GAMMA_RUN_START_S;
+        let period = GAMMA_TABLE_PERIOD_S;
+        let duration = 3.9 * period;
+        let first_tick = start + period;
+        let edge = first_tick + 5e-19;
+        let (mut problem, _, mut executed) = fem_gamma_table_case(&[], false);
+        problem.study.sampling_mut().outputs.clear();
+        let mut pulse = problem.field_drives[0].clone();
+        pulse.id = "nearby-pulse".into();
+        pulse.name = "Nearby pulse".into();
+        pulse.time_origin = fullmag_ir::FieldTimeOriginIR::Absolute;
+        pulse.waveform = fullmag_ir::TimeDependenceIR::Pulse {
+            t_on: edge,
+            t_off: start + 2.5 * period,
+        };
+        problem.field_drives.push(pulse);
+        let plan = fullmag_plan::plan(&problem).unwrap();
+        let BackendPlanIR::Fem(fem) = &plan.backend_plan else {
+            panic!("expected FEM")
+        };
+        let outputs = runtime_outputs_with_table_autosave(&problem, &plan);
+        let events = time_events::build_native_fem_stage_event_schedule(
+            &fem.field_drives,
+            &fem.solved_antenna_drive_bases,
+            &fem.time_stage,
+            duration,
+            &outputs,
+            true,
+        )
+        .unwrap()
+        .times_s;
+        assert!(events.contains(&first_tick) && events.contains(&edge));
+
+        let dt_min = 1e-16;
+        let bounds = Some((dt_min, 2.0 * period));
+        let dt = time_events::native_fem_physical_event_dt(start, edge - start, &events, bounds)
+            .expect("step crossing the observation is clipped to the table clock");
+        assert_eq!(start + dt, first_tick);
+        let short = time_events::native_fem_physical_event_dt(start, period - 5e-19, &events, bounds)
+            .expect("two legal steps can reach the table clock");
+        assert!(short >= dt_min && first_tick - (start + short) >= dt_min);
+        let error = time_events::native_fem_physical_event_dt(first_tick, period, &events, bounds)
+            .expect_err("the source edge is closer than one legal adaptive step");
+        assert!(error.contains("cannot reach physical event"));
+
+        let mut current = start;
+        let end = start + duration;
+        while current < end {
+            let dt = time_events::native_fem_physical_event_dt(
+                current,
+                (edge - start).min(end - current),
+                &events,
+                Some((1e-20, 2.0 * period)),
+            )
+            .expect("this smaller floor resolves both the pulse edge and the table observation");
+            current += dt;
+            executed.result.steps.push(StepStats {
+                time: current,
+                my: 0.6,
+                mz: 0.8,
+                ..Default::default()
+            });
+        }
+        assert!(executed.result.steps.iter().any(|row| row.time == edge));
+        spin_wave_response::append_requested_spin_wave_artifacts(
+            &problem, &plan, &mut executed, duration,
+        )
+        .unwrap();
+        let gamma: spin_wave_response::SpinWaveResponseArtifact =
+            serde_json::from_slice(&executed.auxiliary_artifacts[0].bytes).unwrap();
+        assert_eq!(
+            gamma.time_s,
+            [start, first_tick, start + 2.0 * period, start + 3.0 * period]
+        );
+    }
+
+    #[test]
+    fn gamma_table_clock_rejects_missing_observation_between_adaptive_steps() {
+        for (offsets, missing) in [
+            (&[0.1, 1.0, 1.99, 2.01, 3.0, 3.9][..], 2),
+            (&[0.1, 1.0, 2.0 + 2e-9, 3.0, 3.9][..], 2),
+            (&[0.1, 1.0, 2.0, 2.6][..], 3),
+        ] {
+            let (problem, plan, mut executed) = fem_gamma_table_case(offsets, true);
+            let missing_time = GAMMA_RUN_START_S + f64::from(missing) * GAMMA_TABLE_PERIOD_S;
+            executed.result.steps.extend([
+                StepStats {
+                    kind: fullmag_quantities::StepDataKind::SolverProgress,
+                    solver_progress: Some(fullmag_quantities::SolverProgress::FemEigen {
+                        metrics: Default::default(),
+                    }),
+                    time: missing_time,
+                    ..Default::default()
+                },
+                StepStats {
+                    kind: fullmag_quantities::StepDataKind::LegacyUnclassified,
+                    time: missing_time,
+                    ..Default::default()
+                },
+            ]);
+            executed
+                .result
+                .steps
+                .sort_by(|a, b| a.time.total_cmp(&b.time));
+            let error = spin_wave_response::append_requested_spin_wave_artifacts(
+                &problem,
+                &plan,
+                &mut executed,
+                3.9 * GAMMA_TABLE_PERIOD_S,
+            )
+            .expect_err("every scheduled observation is required, including the last one");
+            assert!(
+                error.message.contains(&format!("missing table observation {missing}")),
+                "{}",
+                error.message
+            );
+            assert!(executed.auxiliary_artifacts.is_empty());
+        }
+    }
+
+    #[test]
+    fn gamma_table_clock_preserves_unfinished_run_status_and_observations() {
+        let (problem, plan, mut executed) = fem_gamma_table_case(&[0.1], true);
+        let sample_time = executed.result.steps[0].time;
+        for status in [RunStatus::Paused, RunStatus::Cancelled, RunStatus::Failed] {
+            executed.result.status = status;
+            spin_wave_response::append_requested_spin_wave_artifacts(
+                &problem,
+                &plan,
+                &mut executed,
+                3.9 * GAMMA_TABLE_PERIOD_S,
+            )
+            .expect("unfinished Run retains its original result");
+            assert_eq!(executed.result.status, status);
+            assert_eq!(executed.result.steps.len(), 1);
+            assert_eq!(executed.result.steps[0].time, sample_time);
+            assert!(executed.auxiliary_artifacts.is_empty());
+        }
+    }
+
+    #[test]
+    fn gamma_table_clock_preserves_solver_trace_when_no_table_is_requested() {
+        let (mut problem, plan, mut executed) = fem_gamma_table_case(&[1.0, 2.0, 3.0, 4.0], false);
+        problem.study.sampling_mut().table_autosave = None;
+        spin_wave_response::append_requested_spin_wave_artifacts(
+            &problem,
+            &plan,
+            &mut executed,
+            4.0 * GAMMA_TABLE_PERIOD_S,
+        )
+        .expect("legacy clock uses each accepted solver step, including its endpoint");
+        let gamma: spin_wave_response::SpinWaveResponseArtifact =
+            serde_json::from_slice(&executed.auxiliary_artifacts[0].bytes).unwrap();
+        let times: Vec<_> = executed.result.steps.iter().map(|row| row.time).collect();
+        assert_eq!(gamma.time_s, times);
+    }
+
     fn fem_cpu_runtime_registry(prefix: &str) -> (std::path::PathBuf, RuntimeRegistry) {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -12853,6 +13855,9 @@ mod tests {
                     observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
                 }],
             },
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         let plan = fullmag_plan::plan(&problem).expect("frequency response should plan");
         assert!(matches!(

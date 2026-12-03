@@ -163,10 +163,11 @@ describe("WorkspaceSideRail (left)", () => {
       expect(items).toEqual([
         "model",
         "resources",
-        "results",
+        "live-charts",
+        "helper",
+        "script-outline",
         "jobs",
         "diagnostics",
-        "helper",
         "errors",
       ]);
 

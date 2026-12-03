@@ -15,10 +15,12 @@ import fullmag as fm
 from fullmag.antennas import READY_ANTENNAS, gaussian_k_source, gaussian_k_source_mask, rebuild
 from fullmag.runtime.scene_document import build_scene_document_from_builder
 from fullmag.runtime.script_builder import (
-    _mask_library_imports,
-    _MaskAntennaRenderer,
     export_builder_draft,
     render_scene_document_as_script,
+)
+from fullmag.runtime.script_builder.domains.antennas_fields import (
+    _mask_library_imports,
+    _MaskAntennaRenderer,
 )
 
 NAME = "fullmag.antennas.gaussian_k_source"

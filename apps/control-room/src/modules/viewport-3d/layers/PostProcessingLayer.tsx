@@ -14,7 +14,7 @@ import { resolveViewport3DPresentationQuality, resolveViewport3DQualityProfileId
 import { getViewport3DVisualProfile } from "../viewport3dVisualProfile";
 import { registerViewport3DCapturePipeline, type Viewport3DComposedCaptureFrame } from "../viewport3dImageExport";
 import { Viewport3DAlphaToneMapping } from "./Viewport3DAlphaToneMapping";
-import { enableViewport3DHudRaycasting, VIEWPORT_3D_HUD_LAYER } from "../viewport3dHudLayer";
+import { enableViewport3DHudRaycasting, viewport3DHudMask } from "../viewport3dHudLayer";
 import { resolveViewport3DPostProcessingPolicy } from "./PostProcessingLayer.model";
 
 /** Owns the same demand-driven draw pipeline for the viewport and high-resolution PNG. */
@@ -81,14 +81,15 @@ export function PostProcessingLayer({ onFrameReady, quantitativeDataVisible = fa
     } finally { gl.autoClear = autoClear; }
   }, [getThree, hasEffects, logicalSize]);
 
-  const renderAnnotations = useCallback(() => {
+  const renderAnnotations = useCallback((overlayMask: number) => {
+    if (!overlayMask) return;
     const { gl, scene, camera } = getThree();
     const background = scene.background;
     const mask = camera.layers.mask;
     const autoClear = gl.autoClear;
     try {
       scene.background = null;
-      camera.layers.set(VIEWPORT_3D_HUD_LAYER);
+      camera.layers.mask = overlayMask;
       gl.autoClear = false;
       gl.clearDepth();
       gl.render(scene, camera);
@@ -99,7 +100,7 @@ export function PostProcessingLayer({ onFrameReady, quantitativeDataVisible = fa
     }
   }, [getThree]);
 
-  const renderComposedPixels = useCallback((annotations: boolean): Viewport3DComposedCaptureFrame => {
+  const renderComposedPixels = useCallback((overlayMask: number): Viewport3DComposedCaptureFrame => {
     const active = composer.current;
     if (!active) throw new Error("Viewport image effects are not ready. Wait for the viewport and try again.");
     const { gl } = getThree();
@@ -116,7 +117,7 @@ export function PostProcessingLayer({ onFrameReady, quantitativeDataVisible = fa
       }
       if (target.texture.type !== HalfFloatType) throw new Error("Viewport image effects require an RGBA16F capture buffer.");
       gl.setRenderTarget(target);
-      if (annotations) renderAnnotations();
+      renderAnnotations(overlayMask);
       let pixels: Uint16Array;
       try { pixels = new Uint16Array(target.width * target.height * 4); }
       catch { throw new Error("The browser could not allocate PNG effect pixels. Choose a smaller export scale."); }
@@ -134,17 +135,17 @@ export function PostProcessingLayer({ onFrameReady, quantitativeDataVisible = fa
       composer.current?.setSize(width / ratio, height / ratio, false);
       appliedSize.current = { width: width / ratio, height: height / ratio, ratio };
     },
-    render: ({ annotations, pixels }) => {
-      if (pixels && hasEffects) return renderComposedPixels(annotations);
+    render: ({ overlayMask, pixels }) => {
+      if (pixels && hasEffects) return renderComposedPixels(overlayMask);
       renderBase();
-      if (annotations) renderAnnotations();
+      renderAnnotations(overlayMask);
     },
   }), [getThree, hasEffects, renderBase, renderAnnotations, renderComposedPixels]);
 
   useFrame(({ gl }) => gl.info.reset(), 0.5);
   useFrame(renderBase, 1);
   useFrame(() => {
-    if (visualProfileId !== "capture" || appearance.exportAnnotations) renderAnnotations();
+    if (visualProfileId !== "capture" || appearance.exportAnnotations) renderAnnotations(viewport3DHudMask(true, true));
     // Runs after the explicit base and annotation draws above in priority order.
     onFrameReady?.();
   }, 2);

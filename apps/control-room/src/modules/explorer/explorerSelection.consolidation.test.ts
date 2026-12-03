@@ -16,6 +16,7 @@ import {
 import { MAGNETIC_TEXTURE_ROUTES } from "@/modules/inspector/routes/magneticTextureRoutes";
 import { MESH_ANTENNA_ROUTES } from "@/modules/inspector/routes/meshAntennaRoutes";
 import { MODEL_PHYSICS_ROUTES } from "@/modules/inspector/routes/modelPhysicsRoutes";
+import { SCRIPT_COMMAND_ROUTES } from "@/modules/inspector/routes/scriptCommandRoutes";
 import { STUDY_RESULTS_START_ROUTES } from "@/modules/inspector/routes/studyResultsStartRoutes";
 
 import { buildModelTree, flattenExplorerNodes } from "./builders/buildModelTree";
@@ -228,24 +229,31 @@ describe("Explorer selection and Inspector route catalog", () => {
     expect(buildRuntimeDiagnosticTree([])[0]?.selectable).not.toBe(false);
   });
 
-  it("splits the 163 canonical routes across 4 disjoint domain registries and redirects legacy/U1..U14 aliases cleanly", () => {
+  it("splits the 171 canonical routes across 5 disjoint domain registries and redirects legacy/U1..U14 aliases cleanly", () => {
     expect(
       MAGNETIC_TEXTURE_ROUTES.length +
         MODEL_PHYSICS_ROUTES.length +
         MESH_ANTENNA_ROUTES.length +
         STUDY_RESULTS_START_ROUTES.length +
+        SCRIPT_COMMAND_ROUTES.length +
         1,
-    ).toBe(163);
-    expect(INSPECTOR_ROUTES).toHaveLength(163);
+    ).toBe(171);
+    expect(INSPECTOR_ROUTES).toHaveLength(171);
     expect(resolveInspectorRoute("object.geometry.node")?.id).toBe("geometry-node");
+    expect(resolveInspectorRoute("script.command")?.id).toBe("script-command");
+    expect(resolveInspectorRoute("script.incomplete")?.id).toBe("script-incomplete");
+    expect(resolveInspectorRoute("script.constant")?.id).toBe("script-constant");
+    expect(resolveInspectorRoute("script.cell")?.id).toBe("script-cell");
+    expect(resolveInspectorRoute("script.document")?.id).toBe("script-document");
 
-    // Disjoint selectionKinds across all 4 domain registries
+    // Disjoint selectionKinds across all 5 domain registries
     const seen = new Set<string>();
     for (const group of [
       MAGNETIC_TEXTURE_ROUTES,
       MODEL_PHYSICS_ROUTES,
       MESH_ANTENNA_ROUTES,
       STUDY_RESULTS_START_ROUTES,
+      SCRIPT_COMMAND_ROUTES,
     ]) {
       for (const route of group) {
         for (const kind of route.selectionKinds) {

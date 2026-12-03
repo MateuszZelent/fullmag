@@ -1437,6 +1437,37 @@ pub(crate) fn validate_physics_object_problem(problem: &ProblemIRV04) -> Result<
         }
     }
 
+    let ferromagnet_object_ids: BTreeSet<&str> = problem
+        .objects
+        .iter()
+        .filter(|object| object.object_type == crate::PhysicsObjectTypeIR::Ferromagnet)
+        .map(|object| object.object_id.as_str())
+        .collect();
+    validate_v2_mechanics_components(
+        &problem.elasticity_modules,
+        &problem.magnetoelastic_modules,
+        &problem.acoustic_drives,
+        &problem.mechanical_bcs,
+        problem.equilibrium_mechanical_state.as_ref(),
+        &object_ids,
+        &ferromagnet_object_ids,
+        &object_region_ids,
+        &mut errors,
+    );
+    let has_v04_mechanics_model = problem
+        .energy_terms
+        .iter()
+        .any(|term| matches!(term, EnergyTermIR::Magnetoelastic { .. }))
+        || !problem.elasticity_modules.is_empty()
+        || !problem.magnetoelastic_modules.is_empty();
+    let study_validation_view = problem.study.legacy_validation_view();
+    validate_study_mechanics_contract(
+        &study_validation_view,
+        has_v04_mechanics_model,
+        false,
+        &mut errors,
+    );
+
     if errors.is_empty() {
         if let crate::SpatialRepresentationIR::Waveguide2p5d {
             frame,
@@ -4288,6 +4319,26 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
                     ));
                 }
             }
+            crate::MagnetostrictionLawIR::Hexagonal {
+                b1_pa,
+                b2_pa,
+                b3_pa,
+                b4_pa,
+                ..
+            } => {
+                for (field, value) in [
+                    ("b1_pa", *b1_pa),
+                    ("b2_pa", *b2_pa),
+                    ("b3_pa", *b3_pa),
+                    ("b4_pa", *b4_pa),
+                ] {
+                    if !value.is_finite() {
+                        errors.push(format!(
+                            "magnetostriction_laws[{index}].{field} must be finite"
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -4360,25 +4411,1109 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
         }
     }
 
-    let mechanics = match &problem.study {
-        crate::StudyIR::TimeEvolution { dynamics, .. }
-        | crate::StudyIR::Eigenmodes { dynamics, .. }
-        | crate::StudyIR::FrequencyResponse { dynamics, .. } => match dynamics {
-            DynamicsIR::Llg { mechanics, .. } => mechanics.as_ref(),
-        },
-        crate::StudyIR::Relaxation { dynamics, .. } => dynamics.as_ref().and_then(|dynamics| {
-            let DynamicsIR::Llg { mechanics, .. } = dynamics;
-            mechanics.as_ref()
-        }),
-        crate::StudyIR::Hysteresis { .. }
-        | crate::StudyIR::IvSweep { .. }
-        | crate::StudyIR::BiasCurrentSweep { .. }
-        | crate::StudyIR::RfFrequencySweep { .. }
-        | crate::StudyIR::FieldOnly { .. }
-        | crate::StudyIR::AntennaFieldSolve { .. } => None,
+    let alias_table = crate::physics_object::build_v03_owner_alias_table(problem, errors);
+    let known_v03_owners: BTreeSet<&str> = alias_table
+        .canonical_object_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let ferromagnet_v03_owners: BTreeSet<&str> = alias_table
+        .ferromagnet_object_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let canonical_elasticity: Vec<crate::ObjectElasticityModuleIR> = problem
+        .elasticity_modules
+        .iter()
+        .enumerate()
+        .map(|(index, module)| {
+            let mut cloned = module.clone();
+            match alias_table.resolve(&module.object_id, &format!("elasticity_modules[{index}].object_id")) {
+                Ok(canonical) => cloned.object_id = canonical.to_string(),
+                Err(err) if err.contains("ambiguous legacy object alias") => {
+                    errors.push(err);
+                    cloned.object_id = String::new();
+                }
+                Err(_) => {}
+            }
+            cloned
+        })
+        .collect();
+    let canonical_magnetoelastic: Vec<crate::ObjectMagnetoelasticModuleIR> = problem
+        .magnetoelastic_modules
+        .iter()
+        .enumerate()
+        .map(|(index, module)| {
+            let mut cloned = module.clone();
+            match alias_table.resolve(&module.object_id, &format!("magnetoelastic_modules[{index}].object_id")) {
+                Ok(canonical) => cloned.object_id = canonical.to_string(),
+                Err(err) if err.contains("ambiguous legacy object alias") => {
+                    errors.push(err);
+                    cloned.object_id = String::new();
+                }
+                Err(_) => {}
+            }
+            cloned
+        })
+        .collect();
+    let canonical_drives: Vec<crate::AcousticDriveIR> = problem
+        .acoustic_drives
+        .iter()
+        .enumerate()
+        .map(|(index, drive)| {
+            let mut cloned = drive.clone();
+            let raw_owner = drive.object_id().to_string();
+            match alias_table.resolve(&raw_owner, &format!("acoustic_drives[{index}].object_id")) {
+                Ok(canonical) => match &mut cloned {
+                    crate::AcousticDriveIR::IdtSurfaceTraction { object_id, .. }
+                    | crate::AcousticDriveIR::PicosecondLaserStrain { object_id, .. }
+                    | crate::AcousticDriveIR::HarmonicSurfaceTraction { object_id, .. } => {
+                        *object_id = canonical.to_string();
+                    }
+                },
+                Err(err) if err.contains("ambiguous legacy object alias") => {
+                    errors.push(err);
+                    match &mut cloned {
+                        crate::AcousticDriveIR::IdtSurfaceTraction { object_id, .. }
+                        | crate::AcousticDriveIR::PicosecondLaserStrain { object_id, .. }
+                        | crate::AcousticDriveIR::HarmonicSurfaceTraction { object_id, .. } => {
+                            object_id.clear();
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            cloned
+        })
+        .collect();
+    let canonical_bcs: Vec<crate::MechanicalBoundaryConditionIR> = problem
+        .mechanical_bcs
+        .iter()
+        .enumerate()
+        .map(|(index, bc)| {
+            let mut cloned = bc.clone();
+            let mut resolve_surface = |surface: &mut String, pointer: String| {
+                if let Some((owner_prefix, face_suffix)) = surface.split_once(':') {
+                    let owner_t = owner_prefix.trim();
+                    let face_t = face_suffix.trim();
+                    if !owner_t.is_empty() && !face_t.is_empty() {
+                        match alias_table.resolve(owner_t, &pointer) {
+                            Ok(canonical) => {
+                                *surface = format!("{canonical}:{face_t}");
+                            }
+                            Err(err) if err.contains("ambiguous legacy object alias") => {
+                                errors.push(err);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            };
+            match &mut cloned {
+                crate::MechanicalBoundaryConditionIR::TractionFree { surface }
+                | crate::MechanicalBoundaryConditionIR::Clamped { surface }
+                | crate::MechanicalBoundaryConditionIR::PrescribedDisplacement {
+                    surface, ..
+                }
+                | crate::MechanicalBoundaryConditionIR::PrescribedTraction { surface, .. }
+                | crate::MechanicalBoundaryConditionIR::RollerSymmetry { surface }
+                | crate::MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
+                    resolve_surface(surface, format!("mechanical_bcs[{index}].surface"));
+                }
+                crate::MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. } => {
+                    for (fidx, face) in faces.iter_mut().enumerate() {
+                        resolve_surface(face, format!("mechanical_bcs[{index}].faces[{fidx}]"));
+                    }
+                }
+                crate::MechanicalBoundaryConditionIR::Periodic { .. } => {}
+            }
+            cloned
+        })
+        .collect();
+
+    let v03_object_region_owned: Vec<(String, &str)> = problem
+        .object_regions
+        .iter()
+        .map(|region| {
+            let canonical = alias_table
+                .resolve(&region.owner_object, "object_regions.owner_object")
+                .map(str::to_string)
+                .unwrap_or_else(|_| region.owner_object.clone());
+            (canonical, region.region_id.as_str())
+        })
+        .collect();
+    let v03_object_region_ids: BTreeSet<(&str, &str)> = v03_object_region_owned
+        .iter()
+        .map(|(owner, region_id)| (owner.as_str(), *region_id))
+        .collect();
+    validate_v2_mechanics_components(
+        &canonical_elasticity,
+        &canonical_magnetoelastic,
+        &canonical_drives,
+        &canonical_bcs,
+        problem.equilibrium_mechanical_state.as_ref(),
+        &known_v03_owners,
+        &ferromagnet_v03_owners,
+        &v03_object_region_ids,
+        errors,
+    );
+
+    let has_mechanics_model = has_magnetoelastic
+        || !problem.elasticity_modules.is_empty()
+        || !problem.magnetoelastic_modules.is_empty();
+    validate_study_mechanics_contract(&problem.study, has_mechanics_model, true, errors);
+}
+
+const VOIGT21_DIAGONAL_INDICES: [usize; 6] = [0, 6, 11, 15, 18, 20];
+const SO3_TOLERANCE: f64 = 1e-12;
+
+fn validate_stiffness_tensor(
+    label: &str,
+    stiffness: &crate::StiffnessTensorIR,
+    errors: &mut Vec<String>,
+) {
+    match stiffness {
+        crate::StiffnessTensorIR::Isotropic { lambda_pa, mu_pa } => {
+            if !lambda_pa.is_finite() || !mu_pa.is_finite() {
+                errors.push(format!("{label} must contain finite elastic moduli"));
+                return;
+            }
+            if *mu_pa <= 0.0 || 3.0 * lambda_pa + 2.0 * mu_pa <= 0.0 {
+                errors.push(format!(
+                    "{label} isotropic moduli must satisfy mu_pa > 0 and 3*lambda_pa + 2*mu_pa > 0"
+                ));
+            }
+        }
+        crate::StiffnessTensorIR::Cubic {
+            c11_pa,
+            c12_pa,
+            c44_pa,
+        } => {
+            if ![*c11_pa, *c12_pa, *c44_pa].iter().all(|v| v.is_finite()) {
+                errors.push(format!("{label} must contain finite elastic moduli"));
+                return;
+            }
+            if *c11_pa <= 0.0
+                || *c44_pa <= 0.0
+                || *c11_pa <= c12_pa.abs()
+                || c11_pa + 2.0 * c12_pa <= 0.0
+            {
+                errors.push(format!(
+                    "{label} cubic moduli must satisfy Born stability (c11 > |c12|, c11 + 2*c12 > 0, c44 > 0)"
+                ));
+            }
+        }
+        crate::StiffnessTensorIR::Hexagonal {
+            c11_pa,
+            c12_pa,
+            c13_pa,
+            c33_pa,
+            c44_pa,
+        } => {
+            if ![*c11_pa, *c12_pa, *c13_pa, *c33_pa, *c44_pa]
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                errors.push(format!("{label} must contain finite elastic moduli"));
+                return;
+            }
+            if *c11_pa <= 0.0
+                || *c33_pa <= 0.0
+                || *c44_pa <= 0.0
+                || *c11_pa <= c12_pa.abs()
+                || (c11_pa + c12_pa) * c33_pa <= 2.0 * c13_pa * c13_pa
+            {
+                errors.push(format!(
+                    "{label} hexagonal moduli must satisfy positive diagonal and Born stability inequalities"
+                ));
+            }
+        }
+        crate::StiffnessTensorIR::Trigonal3m {
+            c11_pa,
+            c12_pa,
+            c13_pa,
+            c14_pa,
+            c33_pa,
+            c44_pa,
+        } => {
+            if ![*c11_pa, *c12_pa, *c13_pa, *c14_pa, *c33_pa, *c44_pa]
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                errors.push(format!("{label} must contain finite elastic moduli"));
+                return;
+            }
+            if *c11_pa <= 0.0
+                || *c33_pa <= 0.0
+                || *c44_pa <= 0.0
+                || *c11_pa <= c12_pa.abs()
+                || (c11_pa + c12_pa) * c33_pa <= 2.0 * c13_pa * c13_pa
+                || (c11_pa - c12_pa) * c44_pa <= 2.0 * c14_pa * c14_pa
+            {
+                errors.push(format!(
+                    "{label} trigonal_3m moduli must satisfy positive diagonal and Born stability inequalities"
+                ));
+            }
+        }
+        crate::StiffnessTensorIR::Tetragonal4mmm {
+            c11_pa,
+            c12_pa,
+            c13_pa,
+            c33_pa,
+            c44_pa,
+            c66_pa,
+        } => {
+            if ![*c11_pa, *c12_pa, *c13_pa, *c33_pa, *c44_pa, *c66_pa]
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                errors.push(format!("{label} must contain finite elastic moduli"));
+                return;
+            }
+            if *c11_pa <= 0.0
+                || *c33_pa <= 0.0
+                || *c44_pa <= 0.0
+                || *c66_pa <= 0.0
+                || *c11_pa <= c12_pa.abs()
+                || (c11_pa + c12_pa) * c33_pa <= 2.0 * c13_pa * c13_pa
+            {
+                errors.push(format!(
+                    "{label} tetragonal_4mmm moduli must satisfy positive diagonal and Born stability inequalities"
+                ));
+            }
+        }
+        crate::StiffnessTensorIR::Orthorhombic {
+            c11_pa,
+            c12_pa,
+            c13_pa,
+            c22_pa,
+            c23_pa,
+            c33_pa,
+            c44_pa,
+            c55_pa,
+            c66_pa,
+        } => {
+            if ![
+                *c11_pa, *c12_pa, *c13_pa, *c22_pa, *c23_pa, *c33_pa, *c44_pa, *c55_pa, *c66_pa,
+            ]
+            .iter()
+            .all(|v| v.is_finite())
+            {
+                errors.push(format!("{label} must contain finite elastic moduli"));
+                return;
+            }
+            let minor2 = c11_pa * c22_pa - c12_pa * c12_pa;
+            let det3 = c11_pa * (c22_pa * c33_pa - c23_pa * c23_pa)
+                - c12_pa * (c12_pa * c33_pa - c23_pa * c13_pa)
+                + c13_pa * (c12_pa * c23_pa - c22_pa * c13_pa);
+            if *c11_pa <= 0.0
+                || *c22_pa <= 0.0
+                || *c33_pa <= 0.0
+                || *c44_pa <= 0.0
+                || *c55_pa <= 0.0
+                || *c66_pa <= 0.0
+                || minor2 <= 0.0
+                || det3 <= 0.0
+            {
+                errors.push(format!(
+                    "{label} orthorhombic moduli must be strictly positive definite"
+                ));
+            }
+        }
+        crate::StiffnessTensorIR::AnisotropicVoigt21 { upper_triangle_pa } => {
+            if upper_triangle_pa.iter().any(|v| !v.is_finite()) {
+                errors.push(format!("{label} must contain finite elastic moduli"));
+                return;
+            }
+            if VOIGT21_DIAGONAL_INDICES
+                .iter()
+                .any(|&idx| upper_triangle_pa[idx] <= 0.0)
+            {
+                errors.push(format!(
+                    "{label} anisotropic_voigt21 diagonal entries must be strictly positive"
+                ));
+                return;
+            }
+            let mut mat = [[0.0_f64; 6]; 6];
+            let mut idx = 0usize;
+            for r in 0..6 {
+                for c in r..6 {
+                    let v = upper_triangle_pa[idx];
+                    mat[r][c] = v;
+                    mat[c][r] = v;
+                    idx += 1;
+                }
+            }
+            let mut lower = [[0.0_f64; 6]; 6];
+            let mut spd = true;
+            for i in 0..6 {
+                for j in 0..=i {
+                    let mut sum = mat[i][j];
+                    for k in 0..j {
+                        sum -= lower[i][k] * lower[j][k];
+                    }
+                    if i == j {
+                        if !sum.is_finite() || sum <= 0.0 {
+                            spd = false;
+                            break;
+                        }
+                        lower[i][j] = sum.sqrt();
+                    } else {
+                        lower[i][j] = sum / lower[j][j];
+                    }
+                }
+                if !spd {
+                    break;
+                }
+            }
+            if !spd {
+                errors.push(format!(
+                    "{label} anisotropic_voigt21 stiffness matrix must be strictly positive definite"
+                ));
+            }
+        }
+    }
+}
+
+fn validate_crystal_rotation_so3(
+    label: &str,
+    rot: [[f64; 3]; 3],
+    errors: &mut Vec<String>,
+) {
+    if rot.iter().flatten().any(|v| !v.is_finite()) {
+        errors.push(format!("{label} must contain finite entries"));
+        return;
+    }
+    for i in 0..3 {
+        for j in 0..3 {
+            let entry = rot[0][i] * rot[0][j] + rot[1][i] * rot[1][j] + rot[2][i] * rot[2][j];
+            let expected = if i == j { 1.0 } else { 0.0 };
+            if (entry - expected).abs() > SO3_TOLERANCE {
+                errors.push(format!(
+                    "{label} must be orthonormal within tolerance {SO3_TOLERANCE:e}"
+                ));
+                return;
+            }
+        }
+    }
+    let det = rot[0][0] * (rot[1][1] * rot[2][2] - rot[1][2] * rot[2][1])
+        - rot[0][1] * (rot[1][0] * rot[2][2] - rot[1][2] * rot[2][0])
+        + rot[0][2] * (rot[1][0] * rot[2][1] - rot[1][1] * rot[2][0]);
+    if (det - 1.0).abs() > SO3_TOLERANCE {
+        errors.push(format!(
+            "{label} must have det(R) == +1 within tolerance {SO3_TOLERANCE:e}"
+        ));
+    }
+}
+
+fn sym_min_eigenvalue_6x6(mut a: [[f64; 6]; 6]) -> (f64, f64) {
+    let mut frob_sq = 0.0_f64;
+    for row in &a {
+        for &v in row {
+            frob_sq += v * v;
+        }
+    }
+    let frob = frob_sq.sqrt();
+    if frob == 0.0 {
+        return (0.0, 0.0);
+    }
+    let eps = 1e-15 * frob;
+    for _ in 0..100 {
+        let mut max_off = 0.0_f64;
+        for p in 0..6 {
+            for q in (p + 1)..6 {
+                let apq = a[p][q];
+                let abs_apq = apq.abs();
+                if abs_apq > max_off {
+                    max_off = abs_apq;
+                }
+                if abs_apq <= eps {
+                    continue;
+                }
+                let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                a[p][p] -= t * apq;
+                a[q][q] += t * apq;
+                a[p][q] = 0.0;
+                a[q][p] = 0.0;
+                for k in 0..6 {
+                    if k == p || k == q {
+                        continue;
+                    }
+                    let akp = a[k][p];
+                    let akq = a[k][q];
+                    let vkp = c * akp - s * akq;
+                    let vkq = s * akp + c * akq;
+                    a[k][p] = vkp;
+                    a[p][k] = vkp;
+                    a[k][q] = vkq;
+                    a[q][k] = vkq;
+                }
+            }
+        }
+        if max_off <= eps {
+            break;
+        }
+    }
+    let mut min_eig = a[0][0];
+    for i in 1..6 {
+        if a[i][i] < min_eig {
+            min_eig = a[i][i];
+        }
+    }
+    (min_eig, frob)
+}
+
+fn validate_voigt21_psd(label: &str, viscosity_voigt_pa_s: &[f64; 21], errors: &mut Vec<String>) {
+    if viscosity_voigt_pa_s.iter().any(|v| !v.is_finite()) {
+        errors.push(format!("{label}.viscosity_voigt_pa_s must be finite"));
+        return;
+    }
+    if VOIGT21_DIAGONAL_INDICES
+        .iter()
+        .any(|&idx| viscosity_voigt_pa_s[idx] < 0.0)
+    {
+        errors.push(format!(
+            "{label}.viscosity_voigt_pa_s diagonal entries must be >= 0"
+        ));
+        return;
+    }
+    let scale = viscosity_voigt_pa_s.iter().fold(0.0_f64, |max, v| max.max(v.abs()));
+    if scale == 0.0 {
+        return;
+    }
+    let mut mat = [[0.0_f64; 6]; 6];
+    let mut idx = 0usize;
+    for r in 0..6 {
+        for c in r..6 {
+            let v = viscosity_voigt_pa_s[idx] / scale;
+            mat[r][c] = v;
+            mat[c][r] = v;
+            idx += 1;
+        }
+    }
+    let (min_eig, frob) = sym_min_eigenvalue_6x6(mat);
+    let relative_min = min_eig / frob;
+    if relative_min < -1e-12 {
+        errors.push(format!(
+            "{label}.viscosity_voigt_pa_s 6x6 Voigt viscosity tensor must be positive semi-definite (lambda_min / Frobenius norm = {relative_min:.6e})"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod viscosity_passivity_tests {
+    use super::validate_voigt21_psd;
+
+    #[test]
+    fn semidefinite_and_indefinite_tensors_at_each_scale() {
+        for scale in [1.0e-300, 1.0e-14, 1.0, 1.0e300] {
+            let mut eta = [0.0; 21];
+            eta[0] = scale;
+            eta[6] = scale;
+            eta[1] = scale;
+            let mut errors = Vec::new();
+            validate_voigt21_psd("eta", &eta, &mut errors);
+            assert!(errors.is_empty(), "singular PSD at {scale}: {errors:?}");
+            eta[1] = 2.0 * scale;
+            validate_voigt21_psd("eta", &eta, &mut errors);
+            assert_eq!(errors.len(), 1, "negative eigenvalue at {scale}");
+        }
+    }
+}
+
+fn validate_mechanical_damping(
+    label: &str,
+    damping: &crate::MechanicalDampingIR,
+    errors: &mut Vec<String>,
+) {
+    match damping {
+        crate::MechanicalDampingIR::None => {}
+        crate::MechanicalDampingIR::MassProportional { eta_m_per_s } => {
+            if !eta_m_per_s.is_finite() || *eta_m_per_s < 0.0 {
+                errors.push(format!("{label}.eta_m_per_s must be finite and >= 0"));
+            }
+        }
+        crate::MechanicalDampingIR::KelvinVoigt {
+            viscosity_voigt_pa_s,
+        } => {
+            validate_voigt21_psd(label, viscosity_voigt_pa_s, errors);
+        }
+        crate::MechanicalDampingIR::Rayleigh {
+            alpha_r_per_s,
+            beta_r_s,
+        } => {
+            if !alpha_r_per_s.is_finite()
+                || *alpha_r_per_s < 0.0
+                || !beta_r_s.is_finite()
+                || *beta_r_s < 0.0
+            {
+                errors.push(format!(
+                    "{label} rayleigh coefficients must be finite and >= 0"
+                ));
+            }
+        }
+        crate::MechanicalDampingIR::Combined {
+            eta_m_per_s,
+            viscosity_voigt_pa_s,
+        } => {
+            if !eta_m_per_s.is_finite() || *eta_m_per_s < 0.0 {
+                errors.push(format!("{label}.eta_m_per_s must be finite and >= 0"));
+            }
+            validate_voigt21_psd(label, viscosity_voigt_pa_s, errors);
+        }
+    }
+}
+
+fn validate_mechanical_boundary_condition(
+    label: &str,
+    bc: &crate::MechanicalBoundaryConditionIR,
+    errors: &mut Vec<String>,
+) {
+    match bc {
+        crate::MechanicalBoundaryConditionIR::TractionFree { surface }
+        | crate::MechanicalBoundaryConditionIR::Clamped { surface }
+        | crate::MechanicalBoundaryConditionIR::RollerSymmetry { surface }
+        | crate::MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
+            if surface.trim().is_empty() {
+                errors.push(format!("{label}.surface must not be empty"));
+            }
+        }
+        crate::MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, u } => {
+            if surface.trim().is_empty() {
+                errors.push(format!("{label}.surface must not be empty"));
+            }
+            if !vector3_is_finite(u) {
+                errors.push(format!("{label}.u must contain finite values"));
+            }
+        }
+        crate::MechanicalBoundaryConditionIR::PrescribedTraction { surface, t } => {
+            if surface.trim().is_empty() {
+                errors.push(format!("{label}.surface must not be empty"));
+            }
+            if !vector3_is_finite(t) {
+                errors.push(format!("{label}.t must contain finite values"));
+            }
+        }
+        crate::MechanicalBoundaryConditionIR::Periodic { pair_id } => {
+            if pair_id.trim().is_empty() {
+                errors.push(format!("{label}.pair_id must not be empty"));
+            }
+        }
+        crate::MechanicalBoundaryConditionIR::AdeCfsPml {
+            faces,
+            width_m,
+            target_reflection,
+            f0_hz,
+        } => {
+            if faces.is_empty() || faces.iter().any(|face| face.trim().is_empty()) {
+                errors.push(format!(
+                    "{label}.faces must be non-empty and contain non-empty face names"
+                ));
+            }
+            if !width_m.is_finite() || *width_m <= 0.0 {
+                errors.push(format!("{label}.width_m must be finite and > 0"));
+            }
+            if !target_reflection.is_finite()
+                || *target_reflection <= 0.0
+                || *target_reflection >= 1.0
+            {
+                errors.push(format!(
+                    "{label}.target_reflection must be finite and in (0, 1)"
+                ));
+            }
+            if !f0_hz.is_finite() || *f0_hz <= 0.0 {
+                errors.push(format!("{label}.f0_hz must be finite and > 0"));
+            }
+        }
+    }
+}
+
+fn validate_acoustic_drive(
+    label: &str,
+    drive: &crate::AcousticDriveIR,
+    errors: &mut Vec<String>,
+) {
+    match drive {
+        crate::AcousticDriveIR::IdtSurfaceTraction {
+            surface,
+            center_m,
+            direction,
+            pitch_m,
+            finger_pairs,
+            metallization_ratio,
+            aperture_m,
+            traction_amplitude_pa,
+            frequency_hz,
+            phase_rad,
+            envelope,
+            ..
+        } => {
+            if surface.trim().is_empty() {
+                errors.push(format!("{label}.surface must not be empty"));
+            }
+            if !vector3_is_finite(center_m) {
+                errors.push(format!("{label}.center_m must contain finite values"));
+            }
+            if !vector3_is_finite(direction) || vector3_norm_sq(direction) <= 0.0 {
+                errors.push(format!("{label}.direction must be finite and non-zero"));
+            }
+            if !pitch_m.is_finite() || *pitch_m <= 0.0 {
+                errors.push(format!("{label}.pitch_m must be finite and > 0"));
+            }
+            if *finger_pairs < 1 {
+                errors.push(format!("{label}.finger_pairs must be >= 1"));
+            }
+            if !metallization_ratio.is_finite()
+                || *metallization_ratio <= 0.0
+                || *metallization_ratio >= 1.0
+            {
+                errors.push(format!(
+                    "{label}.metallization_ratio must be finite and in (0, 1)"
+                ));
+            }
+            if !aperture_m.is_finite() || *aperture_m <= 0.0 {
+                errors.push(format!("{label}.aperture_m must be finite and > 0"));
+            }
+            if !vector3_is_finite(traction_amplitude_pa) {
+                errors.push(format!(
+                    "{label}.traction_amplitude_pa must contain finite values"
+                ));
+            }
+            if !frequency_hz.is_finite() || *frequency_hz < 0.0 {
+                errors.push(format!("{label}.frequency_hz must be finite and >= 0"));
+            }
+            if !phase_rad.is_finite() {
+                errors.push(format!("{label}.phase_rad must be finite"));
+            }
+            if let Some(envelope) = envelope {
+                validate_time_envelope(&format!("{label}.envelope"), envelope, errors);
+            }
+        }
+        crate::AcousticDriveIR::PicosecondLaserStrain {
+            surface,
+            sigma_peak_pa,
+            absorption_depth_m,
+            spot_radius_m,
+            t0_s,
+            tau_rise_s,
+            tau_cool_s,
+            ..
+        } => {
+            if surface.trim().is_empty() {
+                errors.push(format!("{label}.surface must not be empty"));
+            }
+            if !sigma_peak_pa.is_finite() {
+                errors.push(format!("{label}.sigma_peak_pa must be finite"));
+            }
+            if !absorption_depth_m.is_finite() || *absorption_depth_m <= 0.0 {
+                errors.push(format!("{label}.absorption_depth_m must be finite and > 0"));
+            }
+            if let Some(radius) = spot_radius_m {
+                if !radius.is_finite() || *radius <= 0.0 {
+                    errors.push(format!(
+                        "{label}.spot_radius_m must be finite and > 0 when provided"
+                    ));
+                }
+            }
+            if !t0_s.is_finite() {
+                errors.push(format!("{label}.t0_s must be finite"));
+            }
+            if !tau_rise_s.is_finite() || *tau_rise_s <= 0.0 {
+                errors.push(format!("{label}.tau_rise_s must be finite and > 0"));
+            }
+            if !tau_cool_s.is_finite() || *tau_cool_s <= 0.0 {
+                errors.push(format!("{label}.tau_cool_s must be finite and > 0"));
+            }
+        }
+        crate::AcousticDriveIR::HarmonicSurfaceTraction {
+            surface,
+            traction_phasor_pa,
+            ..
+        } => {
+            if surface.trim().is_empty() {
+                errors.push(format!("{label}.surface must not be empty"));
+            }
+            if traction_phasor_pa
+                .iter()
+                .flatten()
+                .any(|value| !value.is_finite())
+            {
+                errors.push(format!(
+                    "{label}.traction_phasor_pa must contain finite values"
+                ));
+            }
+        }
+    }
+}
+
+fn validate_equilibrium_mechanical_state(
+    label: &str,
+    state: &crate::EquilibriumMechanicalStateIR,
+    errors: &mut Vec<String>,
+) {
+    if state.u0_tensor_id.trim().is_empty() {
+        errors.push(format!("{label}.u0_tensor_id must not be empty"));
+    }
+    if state
+        .eps0_tensor_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        errors.push(format!(
+            "{label}.eps0_tensor_id must not be empty when provided"
+        ));
+    }
+    if state.u0_sha256.as_ref().is_some_and(|pin| {
+        pin.len() != 64 || !pin.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        errors.push(format!("{label}.u0_sha256 must contain 64 hexadecimal digits"));
+    }
+    if !state.elastic_residual_norm.is_finite() || state.elastic_residual_norm < 0.0 {
+        errors.push(format!(
+            "{label}.elastic_residual_norm must be finite and >= 0"
+        ));
+    }
+}
+
+pub fn validate_v2_mechanics_components<'a>(
+    elasticity_modules: &[crate::ObjectElasticityModuleIR],
+    magnetoelastic_modules: &[crate::ObjectMagnetoelasticModuleIR],
+    acoustic_drives: &[crate::AcousticDriveIR],
+    mechanical_bcs: &[crate::MechanicalBoundaryConditionIR],
+    equilibrium_mechanical_state: Option<&crate::EquilibriumMechanicalStateIR>,
+    known_object_ids: &BTreeSet<&'a str>,
+    ferromagnet_object_ids: &BTreeSet<&'a str>,
+    object_region_ids: &BTreeSet<(&'a str, &'a str)>,
+    errors: &mut Vec<String>,
+) {
+    let mut elasticity_ids = BTreeSet::new();
+    let mut elasticity_objects = BTreeSet::new();
+    for (index, module) in elasticity_modules.iter().enumerate() {
+        let label = format!("elasticity_modules[{index}]");
+        if module.id.trim().is_empty() || !elasticity_ids.insert(module.id.as_str()) {
+            errors.push(format!("{label}.id must be non-empty and unique"));
+        }
+        if module.object_id.trim().is_empty()
+            || !known_object_ids.contains(module.object_id.as_str())
+        {
+            errors.push(format!(
+                "{label} references missing object '{}'",
+                module.object_id
+            ));
+        } else if !elasticity_objects.insert(module.object_id.as_str()) {
+            errors.push(format!(
+                "{label} duplicate elasticity module for object '{}'",
+                module.object_id
+            ));
+        }
+        if !module.density_kg_m3.is_finite() || module.density_kg_m3 <= 0.0 {
+            errors.push(format!("{label}.density_kg_m3 must be finite and > 0"));
+        }
+        validate_stiffness_tensor(&format!("{label}.stiffness"), &module.stiffness, errors);
+        if let Some(rot) = module.crystal_rotation_so3 {
+            validate_crystal_rotation_so3(
+                &format!("{label}.crystal_rotation_so3"),
+                rot,
+                errors,
+            );
+        }
+        validate_mechanical_damping(&format!("{label}.damping"), &module.damping, errors);
+        if let Some(layer) = &module.absorbing_boundary {
+            let path = format!("{label}.absorbing_boundary");
+            crate::validate_elastic_absorbing_boundary_layer(&path, layer, errors);
+            let config = crate::AbsorbingBoundaryIR::Layers(crate::AbsorbingBoundaryLayersIR {
+                layers: vec![layer.clone()],
+            });
+            let owner = module.object_id.as_str();
+            for region_id in config.referenced_regions() {
+                if !object_region_ids.contains(&(owner, region_id)) {
+                    errors.push(format!(
+                        "{path} references missing region '{region_id}' on '{owner}'"
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut mel_ids = BTreeSet::new();
+    let mut mel_objects = BTreeSet::new();
+    for (index, module) in magnetoelastic_modules.iter().enumerate() {
+        let label = format!("magnetoelastic_modules[{index}]");
+        if module.id.trim().is_empty() || !mel_ids.insert(module.id.as_str()) {
+            errors.push(format!("{label}.id must be non-empty and unique"));
+        }
+        if module.object_id.trim().is_empty()
+            || !known_object_ids.contains(module.object_id.as_str())
+        {
+            errors.push(format!(
+                "{label} references missing object '{}'",
+                module.object_id
+            ));
+        } else {
+            if !ferromagnet_object_ids.contains(module.object_id.as_str()) {
+                errors.push(format!(
+                    "{label} targets non-magnetic object '{}'; magnetoelastic coupling requires a ferromagnet",
+                    module.object_id
+                ));
+            }
+            if !mel_objects.insert(module.object_id.as_str()) {
+                errors.push(format!(
+                    "{label} duplicate magnetoelastic module for object '{}'",
+                    module.object_id
+                ));
+            }
+        }
+        match &module.law {
+            crate::MagnetostrictionLawIR::Cubic { b1, b2, .. } => {
+                if !b1.is_finite() || !b2.is_finite() {
+                    errors.push(format!("{label}.law cubic constants must be finite"));
+                }
+            }
+            crate::MagnetostrictionLawIR::Isotropic { lambda_s, .. } => {
+                if !lambda_s.is_finite() {
+                    errors.push(format!("{label}.law.lambda_s must be finite"));
+                }
+            }
+            crate::MagnetostrictionLawIR::Hexagonal {
+                b1_pa,
+                b2_pa,
+                b3_pa,
+                b4_pa,
+                ..
+            } => {
+                if ![*b1_pa, *b2_pa, *b3_pa, *b4_pa]
+                    .iter()
+                    .all(|v| v.is_finite())
+                {
+                    errors.push(format!("{label}.law hexagonal constants must be finite"));
+                }
+            }
+        }
+    }
+
+    let mut drive_ids = BTreeSet::new();
+    for (index, drive) in acoustic_drives.iter().enumerate() {
+        let label = format!("acoustic_drives[{index}]");
+        let drive_id = drive.drive_id();
+        let object_id = drive.object_id();
+        if drive_id.trim().is_empty() || !drive_ids.insert(drive_id) {
+            errors.push(format!("{label}.drive_id must be non-empty and unique"));
+        }
+        if object_id.trim().is_empty() || !known_object_ids.contains(object_id) {
+            errors.push(format!("{label} references missing object '{object_id}'"));
+        }
+        validate_acoustic_drive(&label, drive, errors);
+    }
+
+    let has_v2_elasticity = !elasticity_modules.is_empty();
+    let validate_surface_ref = |pointer: &str,
+                                raw_surface: &str,
+                                errors: &mut Vec<String>|
+     -> Option<(Option<String>, crate::MechanicalFaceSelector)> {
+        if raw_surface.trim().is_empty() {
+            return None;
+        }
+        match crate::parse_mechanical_surface_spec(raw_surface) {
+            Err(err) => {
+                errors.push(format!("{pointer}: {err}"));
+                None
+            }
+            Ok((owner_opt, selector)) => {
+                if let Some(owner) = owner_opt {
+                    if !known_object_ids.contains(owner) {
+                        errors.push(format!(
+                            "unassigned_mechanical_bc_owner: {pointer} references unknown object '{owner}'"
+                        ));
+                        return None;
+                    }
+                    if has_v2_elasticity && !elasticity_objects.contains(owner) {
+                        errors.push(format!(
+                            "unassigned_mechanical_bc_owner: {pointer} references object '{owner}' which has no elasticity module"
+                        ));
+                        return None;
+                    }
+                }
+                Some((owner_opt.map(str::to_string), selector))
+            }
+        }
     };
-    if mechanics.is_some() && !has_magnetoelastic {
-        errors.push("llg.mechanics requires a Magnetoelastic energy term".to_string());
+
+    const DIRICHLET_COMP_NAMES: [&str; 3] = ["x", "y", "z"];
+    const FACE_NAMES: [&str; 6] = ["x-", "x+", "y-", "y+", "z-", "z+"];
+    let mut seen_periodic_pairs: BTreeSet<String> = BTreeSet::new();
+    let mut scoped_dirichlet: BTreeMap<(Option<String>, usize), [Option<(f64, usize)>; 3]> =
+        BTreeMap::new();
+    let mut reported_dirichlet_conflicts: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
+
+    for (index, bc) in mechanical_bcs.iter().enumerate() {
+        let label = format!("mechanical_bcs[{index}]");
+        validate_mechanical_boundary_condition(&label, bc, errors);
+
+        match bc {
+            crate::MechanicalBoundaryConditionIR::TractionFree { surface }
+            | crate::MechanicalBoundaryConditionIR::PrescribedTraction { surface, .. }
+            | crate::MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
+                let _ = validate_surface_ref(&format!("{label}.surface"), surface, errors);
+            }
+            crate::MechanicalBoundaryConditionIR::Clamped { surface } => {
+                if let Some((owner_opt, selector)) =
+                    validate_surface_ref(&format!("{label}.surface"), surface, errors)
+                {
+                    for f in 0..6 {
+                        if !selector.faces[f] {
+                            continue;
+                        }
+                        let slot = scoped_dirichlet
+                            .entry((owner_opt.clone(), f))
+                            .or_insert([None; 3]);
+                        for comp in 0..3 {
+                            if let Some((prev_val, prev_idx)) = slot[comp] {
+                                let tol = 1e-12 * prev_val.abs() + 1e-24;
+                                if prev_val.abs() > tol
+                                    && reported_dirichlet_conflicts.insert((prev_idx, index, comp))
+                                {
+                                    let scope = owner_opt
+                                        .as_deref()
+                                        .map_or_else(
+                                            || FACE_NAMES[f].to_string(),
+                                            |o| format!("{o}:{}", FACE_NAMES[f]),
+                                        );
+                                    errors.push(format!(
+                                        "conflicting_mechanical_dirichlet_bc: mechanical_bcs[{prev_idx}] and mechanical_bcs[{index}] assign conflicting displacement component u_{} ({prev_val:.6e} m vs 0.000000e0 m) on surface '{scope}'",
+                                        DIRICHLET_COMP_NAMES[comp]
+                                    ));
+                                }
+                            } else {
+                                slot[comp] = Some((0.0, index));
+                            }
+                        }
+                    }
+                }
+            }
+            crate::MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, u } => {
+                if let Some((owner_opt, selector)) =
+                    validate_surface_ref(&format!("{label}.surface"), surface, errors)
+                {
+                    if vector3_is_finite(u) {
+                        for f in 0..6 {
+                            if !selector.faces[f] {
+                                continue;
+                            }
+                            let slot = scoped_dirichlet
+                                .entry((owner_opt.clone(), f))
+                                .or_insert([None; 3]);
+                            for comp in 0..3 {
+                                let val = u[comp];
+                                if let Some((prev_val, prev_idx)) = slot[comp] {
+                                    let tol = 1e-12 * val.abs().max(prev_val.abs()) + 1e-24;
+                                    if (val - prev_val).abs() > tol
+                                        && reported_dirichlet_conflicts
+                                            .insert((prev_idx, index, comp))
+                                    {
+                                        let scope = owner_opt.as_deref().map_or_else(
+                                            || FACE_NAMES[f].to_string(),
+                                            |o| format!("{o}:{}", FACE_NAMES[f]),
+                                        );
+                                        errors.push(format!(
+                                            "conflicting_mechanical_dirichlet_bc: mechanical_bcs[{prev_idx}] and mechanical_bcs[{index}] assign conflicting displacement component u_{} ({prev_val:.6e} m vs {val:.6e} m) on surface '{scope}'",
+                                            DIRICHLET_COMP_NAMES[comp]
+                                        ));
+                                    }
+                                } else {
+                                    slot[comp] = Some((val, index));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            crate::MechanicalBoundaryConditionIR::RollerSymmetry { surface } => {
+                if let Some((owner_opt, selector)) =
+                    validate_surface_ref(&format!("{label}.surface"), surface, errors)
+                {
+                    for f in 0..6 {
+                        if !selector.faces[f] {
+                            continue;
+                        }
+                        let comp = f / 2;
+                        let slot = scoped_dirichlet
+                            .entry((owner_opt.clone(), f))
+                            .or_insert([None; 3]);
+                        if let Some((prev_val, prev_idx)) = slot[comp] {
+                            let tol = 1e-12 * prev_val.abs() + 1e-24;
+                            if prev_val.abs() > tol
+                                && reported_dirichlet_conflicts.insert((prev_idx, index, comp))
+                            {
+                                let scope = owner_opt.as_deref().map_or_else(
+                                    || FACE_NAMES[f].to_string(),
+                                    |o| format!("{o}:{}", FACE_NAMES[f]),
+                                );
+                                errors.push(format!(
+                                    "conflicting_mechanical_dirichlet_bc: mechanical_bcs[{prev_idx}] and mechanical_bcs[{index}] assign conflicting displacement component u_{} ({prev_val:.6e} m vs 0.000000e0 m) on surface '{scope}'",
+                                    DIRICHLET_COMP_NAMES[comp]
+                                ));
+                            }
+                        } else {
+                            slot[comp] = Some((0.0, index));
+                        }
+                    }
+                }
+            }
+            crate::MechanicalBoundaryConditionIR::Periodic { pair_id } => {
+                let trimmed = pair_id.trim();
+                if !trimmed.is_empty() && !seen_periodic_pairs.insert(trimmed.to_string()) {
+                    errors.push(format!(
+                        "duplicate_mechanical_periodic_pair: {label}.pair_id '{trimmed}' is specified more than once"
+                    ));
+                }
+            }
+            crate::MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. } => {
+                for (fidx, face) in faces.iter().enumerate() {
+                    let _ = validate_surface_ref(
+                        &format!("{label}.faces[{fidx}]"),
+                        face,
+                        errors,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(state) = equilibrium_mechanical_state {
+        validate_equilibrium_mechanical_state("equilibrium_mechanical_state", state, errors);
+    }
+}
+
+pub(crate) fn validate_study_mechanics_contract(
+    study: &StudyIR,
+    has_mechanics_model: bool,
+    check_study_conflict: bool,
+    errors: &mut Vec<String>,
+) {
+    if check_study_conflict && study.has_conflicting_mechanics() {
+        errors.push(
+            "study.mechanics conflicts with study.dynamics.mechanics; specify identical mechanics or omit one"
+                .to_string(),
+        );
+    }
+    let mechanics = study.mechanics();
+    if matches!(mechanics, Some(MechanicsIR::Disabled)) && matches!(study,
+        StudyIR::Eigenmodes { include_mechanics: true, .. } | StudyIR::FrequencyResponse { include_mechanics: true, .. }) {
+        errors.push("include_mechanics=true conflicts with explicitly disabled dynamics.mechanics".into());
+    }
+    if !matches!(mechanics, None | Some(MechanicsIR::Disabled)) && !has_mechanics_model {
+        errors.push(
+            "llg.mechanics requires a Magnetoelastic energy term or elasticity_modules / magnetoelastic_modules"
+                .to_string(),
+        );
     }
     match mechanics {
         Some(MechanicsIR::QuasistaticElasticity {
@@ -4405,7 +5540,18 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
                 );
             }
         }
-        Some(MechanicsIR::PrescribedStrain) | None => {}
+        Some(MechanicsIR::PrescribedStrain | MechanicsIR::Disabled) | None => {}
+    }
+    if let StudyIR::Eigenmodes {
+        equilibrium_mechanics: Some(state),
+        ..
+    }
+    | StudyIR::FrequencyResponse {
+        equilibrium_mechanics: Some(state),
+        ..
+    } = study
+    {
+        validate_equilibrium_mechanical_state("study.equilibrium_mechanics", state, errors);
     }
 }
 
@@ -4442,6 +5588,7 @@ pub(crate) fn validate_runtime_selection(
     require_qualified_execution: bool,
     errors: &mut Vec<String>,
 ) {
+    let mut managed_override_device: Option<&str> = None;
     if let Some(value) = problem
         .problem_meta
         .runtime_metadata
@@ -4451,25 +5598,24 @@ pub(crate) fn validate_runtime_selection(
             errors.push("runtime_metadata.runtime_device_override must be an object".to_string());
             return;
         };
-        if !override_value
-            .get("device")
-            .and_then(|value| value.as_str())
-            .is_some_and(|device| matches!(device, "cpu" | "gpu"))
-        {
+        let override_device = override_value.get("device").and_then(|value| value.as_str());
+        if !override_device.is_some_and(|device| matches!(device, "cpu" | "gpu")) {
             errors.push(
                 "runtime_metadata.runtime_device_override.device must be 'cpu' or 'gpu'"
                     .to_string(),
             );
         }
-        if override_value
-            .get("source")
-            .and_then(|value| value.as_str())
-            != Some("managed_launcher")
-        {
+        let override_source = override_value.get("source").and_then(|value| value.as_str());
+        if override_source != Some("managed_launcher") {
             errors.push(
                 "runtime_metadata.runtime_device_override.source must be 'managed_launcher'"
                     .to_string(),
             );
+        }
+        if override_source == Some("managed_launcher")
+            && override_device.is_some_and(|device| matches!(device, "cpu" | "gpu"))
+        {
+            managed_override_device = override_device;
         }
         if let Some(fallback_reason) = override_value.get("fallback_reason") {
             if !fallback_reason
@@ -4612,7 +5758,11 @@ pub(crate) fn validate_runtime_selection(
         crate::ExecutionPrecision::Single => "single",
         crate::ExecutionPrecision::Double => "double",
     };
-    if require_qualified_execution && device == Some("auto") && typed == "single" {
+    if require_qualified_execution
+        && device == Some("auto")
+        && typed == "single"
+        && managed_override_device != Some("gpu")
+    {
         errors.push("runtime_metadata.runtime_selection device='auto' with execution_precision='single' is not qualified; select device='gpu' explicitly".to_string());
     }
     if precision.is_some_and(|value| value != typed) {

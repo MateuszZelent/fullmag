@@ -202,6 +202,7 @@ mod tests {
             precision: "double".to_string(),
             replace_current: false,
             output_storage: None,
+            gpu_selection: None,
         })
         .expect("fixture scene should be created");
         scene.revision = 19;

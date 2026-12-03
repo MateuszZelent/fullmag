@@ -12,6 +12,7 @@
 #include "gpu/cuda/relaxation/bb_exchange_mass.hpp"
 
 #include "context.hpp"
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
 
 #include <cstring>
 #include "gpu/cuda/runtime/nvtx_ranges.hpp"
@@ -66,7 +67,8 @@ bool gpu_relax_pgbb_field_reuse_key(
         (ctx.oersted.has_cylinder && ctx.oersted.time_dep_kind != 0u) ||
         (ctx.sot.enabled && ctx.sot.envelope_kind != FULLMAG_FEM_TIME_CONSTANT) ||
         (ctx.interfacial_anisotropy.enabled &&
-         ctx.interfacial_anisotropy.m_dependent_nonvariational)) {
+         ctx.interfacial_anisotropy.m_dependent_nonvariational) ||
+        gpu_mechanics_is_active(ctx)) {
         return false;
     }
     if (ctx.demag.enabled &&
@@ -714,6 +716,10 @@ bool gpu_relax_restore_previous_magnetization(
             reason)) {
         return false;
     }
+    if (gpu_mechanics_is_active(ctx) &&
+        !restore_gpu_mechanics_primal_dual_reference(ctx, reason)) {
+        return false;
+    }
     mark_gpu_relax_pgbb_device_source_of_truth(ctx);
     return true;
 }
@@ -942,6 +948,11 @@ int gpu_relax_projected_gradient_bb_step(
         error = reason;
         return FULLMAG_FEM_ERR_INTERNAL;
     }
+    if (gpu_mechanics_is_active(ctx) &&
+        !capture_gpu_mechanics_primal_dual_reference(ctx, gpu.rk.m_backup, reason)) {
+        error = reason;
+        return FULLMAG_FEM_ERR_INTERNAL;
+    }
 
     GpuPgbbCurrentMetrics current_metrics{};
     const double field_evaluation_time_s = ctx.state.current_time;
@@ -1122,6 +1133,15 @@ int gpu_relax_projected_gradient_bb_step(
     bool every_permitted_trial_unchanged = true;
     {
         FULLMAG_NVTX_RANGE("fem.relax.armijo");
+        struct GpuMechTrialScope {
+            Context &c;
+            explicit GpuMechTrialScope(Context &ctx_in) : c(ctx_in) {
+                if (gpu_mechanics_is_active(c)) c.gpu_mechanics->in_direct_minimizer_trial = true;
+            }
+            ~GpuMechTrialScope() {
+                if (gpu_mechanics_is_active(c)) c.gpu_mechanics->in_direct_minimizer_trial = false;
+            }
+        } mech_trial_scope(ctx);
         while (true) {
             fullmag_cuda_relax_retract_field(
                 gpu.rk.m_backup.x,
@@ -1367,6 +1387,15 @@ int gpu_relax_projected_gradient_bb_step(
     // and m_backup still holds the pre-step state for device-level restore.
     const GpuRelaxPgbbRollbackState rollback =
         capture_gpu_relax_pgbb_rollback_state(ctx);
+    if (gpu_mechanics_is_active(ctx) &&
+        !commit_gpu_mechanics_quasistatic_accepted(ctx, gpu.magnetization.m, reason)) {
+        return gpu_relax_restore_previous_magnetization_after_failure(
+            ctx,
+            stream,
+            "accepted-step GPU mechanics commit failure",
+            reason,
+            error);
+    }
     if (!gpu_relax_enqueue_accepted_bb_curvature_and_next_norms(
             ctx,
             stream,

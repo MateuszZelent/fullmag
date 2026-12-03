@@ -3003,6 +3003,7 @@ mod tests {
                     every_seconds: 1.0e-13,
                 }],
             },
+            mechanics: None,
         };
         ir.mtj_schema_version = Some("1.0.0".to_string());
         ir.couplings = vec![CouplingIR {
@@ -3539,6 +3540,7 @@ mod tests {
                 stage_autosave: None,
                 outputs: Vec::new(),
             },
+            mechanics: None,
         };
         let err = plan(&relax).expect_err("Relaxation with STT/bias must fail");
         assert!(err

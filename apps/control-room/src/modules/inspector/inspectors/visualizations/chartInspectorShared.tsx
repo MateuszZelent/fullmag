@@ -3,6 +3,10 @@
 import { Copy, X } from "lucide-react";
 import { useState } from "react";
 import type { ChartRangePreference } from "@/kernel/workspace/liveChartPreferences";
+import {
+  createChartDisplayTransform,
+  formatChartDisplayValue,
+} from "@/shared/analysis-charts/chartScalePolicy";
 import { liveChartPreset, type LiveChartPresetId } from "@/shared/analysis-charts/liveChartPresets";
 import { Button } from "@/shared/ui/Button";
 import {
@@ -40,6 +44,66 @@ export const DEFAULT_CHART_DRAFT: ChartInspectorDraft = {
   windowMode: "follow",
   followTail: true,
 };
+
+interface PhysicsSymbolDescriptor {
+  prefix?: string;
+  base: string;
+  sub?: string;
+  suffix?: string;
+}
+
+const INSPECTOR_PHYSICS_SYMBOLS: Readonly<Record<string, PhysicsSymbolDescriptor>> =
+  Object.freeze({
+    mx: { prefix: "⟨", base: "m", sub: "x", suffix: "⟩" },
+    m_x: { prefix: "⟨", base: "m", sub: "x", suffix: "⟩" },
+    my: { prefix: "⟨", base: "m", sub: "y", suffix: "⟩" },
+    m_y: { prefix: "⟨", base: "m", sub: "y", suffix: "⟩" },
+    mz: { prefix: "⟨", base: "m", sub: "z", suffix: "⟩" },
+    m_z: { prefix: "⟨", base: "m", sub: "z", suffix: "⟩" },
+    e_ex: { base: "E", sub: "ex" },
+    exchange: { base: "E", sub: "ex" },
+    e_demag: { base: "E", sub: "demag" },
+    demag: { base: "E", sub: "demag" },
+    e_ext: { base: "E", sub: "Z" },
+    zeeman: { base: "E", sub: "Z" },
+    e_ani: { base: "E", sub: "ani" },
+    anisotropy: { base: "E", sub: "ani" },
+    e_dmi: { base: "E", sub: "DMI" },
+    dmi: { base: "E", sub: "DMI" },
+    e_total: { base: "E", sub: "tot" },
+    total: { base: "E", sub: "tot" },
+    max_torque_apm: { base: "τ", sub: "max" },
+    max_torque: { base: "τ", sub: "max" },
+    max_torque_t: { base: "τ", sub: "max" },
+    max_dm_dt: { prefix: "|", base: "∂m/∂t", sub: "max", suffix: "|" },
+    dt: { base: "Δt" },
+    solver_dt: { base: "Δt" },
+  });
+
+export function InspectorPhysicsSymbol({ quantity }: { quantity: string }) {
+  const key = quantity.split(":").at(-1)?.trim().toLowerCase() ?? "";
+  const sym = INSPECTOR_PHYSICS_SYMBOLS[key];
+  if (!sym) return <span>{quantity}</span>;
+  return (
+    <span className="fm-live-charts__sym">
+      {sym.prefix ?? ""}
+      {sym.base}
+      {sym.sub ? <sub>{sym.sub}</sub> : null}
+      {sym.suffix ?? ""}
+    </span>
+  );
+}
+
+export function formatScaledPhysicalY(value: number, unit: string): string {
+  if (!Number.isFinite(value)) return "—";
+  const magnitude = Math.abs(value);
+  const transform = createChartDisplayTransform(
+    unit,
+    magnitude > 0 ? [magnitude, magnitude] : null,
+  );
+  const formatted = formatChartDisplayValue(value, transform).replace(/^-/, "−");
+  return transform.displayUnit ? `${formatted}\u2009${transform.displayUnit}` : formatted;
+}
 
 const TIME_DISPLAY_SCALES: Record<string, number> = {
   fs: 1e15,

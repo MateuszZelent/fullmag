@@ -1,5 +1,6 @@
 import type {
   AuthoringTransactionResponse,
+  MaterialClass,
   MaterialPatchRequest,
   MaterialPropertiesResource,
   MaterialReferenceResource,
@@ -13,7 +14,10 @@ import { authoringWriteOptions } from "@/kernel/authoring/authoringHistoryMutati
 import {
   copyMaterialSource,
   materialCatalogSelectionSnapshot,
+  materialClassPropertiesFromDraft,
+  materialClassPropertiesToDraft,
   materialPropertiesFromDraft,
+  resolveMaterialClass,
   type MaterialCatalogSelection,
 } from "@/shared/domain/material/materialLibrary";
 
@@ -42,7 +46,11 @@ interface MaterialCreateAssignApi {
       properties: MaterialPropertiesResource,
       references: MaterialReferenceResource[],
       options?: { baseRevision?: number; sessionScopeKey?: string },
-      asset?: { source?: SceneMaterialSource | null; assignToObjectId?: string },
+      asset?: {
+        source?: SceneMaterialSource | null;
+        assignToObjectId?: string;
+        materialClass?: MaterialClass;
+      },
     ): Promise<AuthoringTransactionResponse>;
     patchObject(
       objectId: string,
@@ -142,6 +150,7 @@ export function buildCreateMaterialDraft(
 
 export interface MaterialAssetAssignment {
   materialId: string;
+  materialClass?: MaterialClass;
   name: string;
   properties: MaterialPropertiesResource;
   references: MaterialReferenceResource[];
@@ -154,8 +163,10 @@ function copySource(source: SceneMaterialSource | null | undefined): SceneMateri
 
 export function materialAssetFromLibraryEntry(entry: MaterialCatalogSelection): MaterialAssetAssignment {
   const { name, source } = materialCatalogSelectionSnapshot(entry);
+  const materialClass = resolveMaterialClass("id" in entry ? entry : source);
   return {
     materialId: `mat:${crypto.randomUUID()}`,
+    ...(materialClass !== "ferromagnet" ? { materialClass } : {}),
     name,
     properties: { ...source.properties },
     references: (source.references ?? []).map((reference) => ({ ...reference })),
@@ -164,8 +175,10 @@ export function materialAssetFromLibraryEntry(entry: MaterialCatalogSelection): 
 }
 
 export function independentMaterialAsset(material: MaterialResource): MaterialAssetAssignment {
+  const materialClass = resolveMaterialClass(material);
   return {
     materialId: `mat:${crypto.randomUUID()}`,
+    ...(materialClass !== "ferromagnet" ? { materialClass } : {}),
     name: `${material.name} copy`,
     properties: { ...material.properties },
     references: (material.references ?? []).map((reference) => ({ ...reference })),
@@ -178,16 +191,30 @@ export function buildMaterialAssetAssignment(
 ): { error: string } | { value: MaterialAssetAssignment } {
   if (!asset.materialId.trim()) return { error: "Material id must not be empty." };
   if (!asset.name.trim()) return { error: "Material name must not be empty." };
-  const text = (value: number | null | undefined): string => value == null ? "" : String(value);
-  const parsed = materialPropertiesFromDraft({
-    Ms: text(asset.properties.Ms), Aex: text(asset.properties.Aex),
-    alpha: text(asset.properties.alpha), Dind: text(asset.properties.Dind), Dbulk: text(asset.properties.Dbulk),
-  });
+  const materialClass = asset.materialClass ?? resolveMaterialClass(asset.source);
+  const parsed =
+    materialClass === "ferromagnet"
+      ? (() => {
+          const text = (value: number | null | undefined): string =>
+            value == null ? "" : String(value);
+          return materialPropertiesFromDraft({
+            Ms: text(asset.properties.Ms),
+            Aex: text(asset.properties.Aex),
+            alpha: text(asset.properties.alpha),
+            Dind: text(asset.properties.Dind),
+            Dbulk: text(asset.properties.Dbulk),
+          });
+        })()
+      : materialClassPropertiesFromDraft(
+          materialClass,
+          materialClassPropertiesToDraft(materialClass, asset.properties),
+        );
   if ("error" in parsed) return { error: parsed.error };
   // Null Ms/Aex are valid authoring values. The model's readiness gate owns
   // whether this incomplete material can be used for a computation.
   return { value: {
     materialId: asset.materialId,
+    ...(materialClass !== "ferromagnet" ? { materialClass } : {}),
     name: asset.name.trim(),
     properties: parsed.properties,
     references: asset.references.map((reference) => ({ ...reference })),
@@ -216,7 +243,13 @@ export async function createMaterialAssetThenAssign(
   const created = await api.model.createMaterial(
     input.materialId, input.name, input.properties, input.references,
     authoringWriteOptions(baseRevision, sessionScopeKey),
-    { source: input.source, assignToObjectId: objectId },
+    {
+      source: input.source,
+      assignToObjectId: objectId,
+      ...(input.materialClass && input.materialClass !== "ferromagnet"
+        ? { materialClass: input.materialClass }
+        : {}),
+    },
   );
   return {
     assigned: created.committed_scene,
@@ -453,27 +486,80 @@ export function magneticParameterMaterialResourceFromSceneResource(
 ): MaterialResource | null {
   const material = scene.materials?.find((candidate) => candidate.id === materialId);
   if (!material || !material.id || typeof material.name !== "string") return null;
-  const properties = material.properties;
-  const aex = properties?.Aex;
-  const dbulk = properties?.Dbulk;
-  const dind = properties?.Dind;
-  const ms = properties?.Ms;
-  const alpha = typeof properties?.alpha === "number" && Number.isFinite(properties.alpha)
+  const properties = (material.properties ?? {}) as Record<string, unknown>;
+  const materialClass = resolveMaterialClass(material);
+  const aex = properties.Aex;
+  const dbulk = properties.Dbulk;
+  const dind = properties.Dind;
+  const ms = properties.Ms;
+  const alpha = typeof properties.alpha === "number" && Number.isFinite(properties.alpha)
     ? properties.alpha
-    : 0.01;
+    : materialClass === "elastic_solid"
+      ? undefined
+      : 0.01;
   if (!isOptionalFiniteNumber(aex) || !isOptionalFiniteNumber(dbulk)
     || !isOptionalFiniteNumber(dind) || !isOptionalFiniteNumber(ms)) {
     return null;
   }
+  const extendedProps: Partial<MaterialPropertiesResource> = {};
+  for (const key of [
+    "density_kg_m3",
+    "youngs_modulus_pa",
+    "poissons_ratio",
+    "c11_pa",
+    "c12_pa",
+    "c44_pa",
+    "c13_pa",
+    "c33_pa",
+    "c14_pa",
+    "mechanical_damping_eta_m_per_s",
+    "b1_j_m3",
+    "b2_j_m3",
+    "b3_j_m3",
+    "b4_j_m3",
+    "lambda_s",
+    "lambda_100",
+    "lambda_111",
+  ] as const) {
+    const val = properties[key];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      extendedProps[key] = val;
+    }
+  }
+  if (
+    properties.elastic_symmetry === "isotropic" ||
+    properties.elastic_symmetry === "cubic" ||
+    properties.elastic_symmetry === "hexagonal" ||
+    properties.elastic_symmetry === "trigonal_3m"
+  ) {
+    extendedProps.elastic_symmetry = properties.elastic_symmetry;
+  } else if (properties.elastic_symmetry === "trigonal3m") {
+    extendedProps.elastic_symmetry = "trigonal_3m";
+  }
+  if (
+    properties.magnetoelastic_kind === "isotropic" ||
+    properties.magnetoelastic_kind === "cubic" ||
+    properties.magnetoelastic_kind === "hexagonal"
+  ) {
+    extendedProps.magnetoelastic_kind = properties.magnetoelastic_kind;
+  }
+  if (properties.anisotropy_reference === "clamped" || properties.anisotropy_reference === "stress_free") {
+    extendedProps.anisotropy_reference = properties.anisotropy_reference;
+  }
+  if (typeof properties.include_lattice_rotation === "boolean") {
+    extendedProps.include_lattice_rotation = properties.include_lattice_rotation;
+  }
   const resource: MaterialResource = {
     id: material.id,
+    ...(materialClass !== "ferromagnet" ? { material_class: materialClass } : {}),
     name: material.name,
     properties: {
       Aex: aex ?? null,
       Dbulk: dbulk ?? null,
       Dind: dind ?? null,
       Ms: ms ?? null,
-      alpha,
+      ...(alpha !== undefined ? { alpha } : {}),
+      ...extendedProps,
     },
     references: (material.references ?? []).map((reference) => ({ ...reference })),
     source: copySource(material.source),

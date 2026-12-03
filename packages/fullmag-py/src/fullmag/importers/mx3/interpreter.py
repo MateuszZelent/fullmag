@@ -31,7 +31,8 @@ from .ast_nodes import (
     StringLit,
     UnaryOp,
 )
-from .interpreter_ops import _InterpreterOpsMixin, _eval_csv_points
+from .interpreter_assets import eval_csv_points
+from .interpreter_ops import _InterpreterOpsMixin
 from .interpreter_state import (
     _COMPAT_MESH_VARS,
     _DEFERRED_CAPABLE_LVALUES,
@@ -56,7 +57,7 @@ from .interpreter_state import (
     UnsupportedItem,
     _default_globals,
 )
-from .registry import lookup_symbol
+from .registry import API_REGISTRY, lookup_symbol
 from .stdlib import STDLIB_FUNCS, call_stdlib, safe_int
 from .values import (
     CallTimeExpr,
@@ -178,7 +179,7 @@ class _Interpreter(_InterpreterOpsMixin):
     def _call_stdlib_concrete(self, name: str, args: tuple[Any, ...]) -> Any:
         if name in self.state.datafiles:
             meta = self.state.datafiles[name]
-            return _eval_csv_points(
+            return eval_csv_points(
                 meta.get("points", []),
                 str(meta.get("method", "linear")),
                 float(args[0]),
@@ -330,12 +331,13 @@ class _Interpreter(_InterpreterOpsMixin):
 
     def _make_m_proxy(self) -> SymbolicRuntimeValue:
         def _avg() -> Any:
-            init = self.state.m_initial
-            if isinstance(init, Mx3Config) and init.kind == "Uniform" and not init.overlays:
-                mx, my, mz = (float(v) for v in init.args)
-                norm = math.sqrt(mx * mx + my * my + mz * mz)
-                if norm > 0:
-                    return Mx3Vector(mx / norm, my / norm, mz / norm)
+            if not self.state.m_evolved:
+                init = self.state.m_initial
+                if isinstance(init, Mx3Config) and init.kind == "Uniform" and not init.overlays:
+                    mx, my, mz = (float(v) for v in init.args)
+                    norm = math.sqrt(mx * mx + my * my + mz * mz)
+                    if norm > 0:
+                        return Mx3Vector(mx / norm, my / norm, mz / norm)
             return Mx3Vector(
                 SymbolicRuntimeValue("m.Average()[0]", 1, "", "scalar"),
                 SymbolicRuntimeValue("m.Average()[1]", 1, "", "scalar"),
@@ -343,16 +345,17 @@ class _Interpreter(_InterpreterOpsMixin):
             )
 
         def _cell(ix: int, iy: int, iz: int) -> Any:
-            init = self.state.m_initial
-            if isinstance(init, Mx3Config) and init.kind == "Uniform" and not init.overlays:
-                if self.state.geom_shape is not None:
-                    coord = self._index2coord(ix, iy, iz)
-                    if not self.state.geom_shape.contains(float(coord.x), float(coord.y), float(coord.z)):
-                        return Mx3Vector(0.0, 0.0, 0.0)
-                mx, my, mz = (float(v) for v in init.args)
-                norm = math.sqrt(mx * mx + my * my + mz * mz)
-                if norm > 0:
-                    return Mx3Vector(mx / norm, my / norm, mz / norm)
+            if not self.state.m_evolved:
+                init = self.state.m_initial
+                if isinstance(init, Mx3Config) and init.kind == "Uniform" and not init.overlays:
+                    if self.state.geom_shape is not None:
+                        coord = self._index2coord(ix, iy, iz)
+                        if not self.state.geom_shape.contains(float(coord.x), float(coord.y), float(coord.z)):
+                            return Mx3Vector(0.0, 0.0, 0.0)
+                    mx, my, mz = (float(v) for v in init.args)
+                    norm = math.sqrt(mx * mx + my * my + mz * mz)
+                    if norm > 0:
+                        return Mx3Vector(mx / norm, my / norm, mz / norm)
             return Mx3Vector(
                 SymbolicRuntimeValue(f"m.GetCell({ix},{iy},{iz})[0]", 1, "", "scalar"),
                 SymbolicRuntimeValue(f"m.GetCell({ix},{iy},{iz})[1]", 1, "", "scalar"),
@@ -406,8 +409,16 @@ class _Interpreter(_InterpreterOpsMixin):
         coord = self._index2coord(ix, iy, iz)
         x, y, z = float(coord.x), float(coord.y), float(coord.z)
         matched = 0
+        if self.state.region_paint_ops:
+            for rid, shape, _line in self.state.region_paint_ops:
+                if shape.kind == "Cell" and len(shape.args) >= 3:
+                    if (ix, iy, iz) == (int(shape.args[0]), int(shape.args[1]), int(shape.args[2])):
+                        matched = rid
+                elif shape.contains(x, y, z):
+                    matched = rid
+            return matched
         for rid, rdef in self.state.regions.items():
-            if (ix, iy, iz) in rdef.cells or rdef.shape.contains(x, y, z):
+            if (ix, iy, iz) in rdef.cells or (rdef.has_geometry and rdef.shape.contains(x, y, z)):
                 matched = rid
         return matched
 
@@ -431,6 +442,7 @@ class _Interpreter(_InterpreterOpsMixin):
         run_while_cond: Any = None,
         save_target: str | None = None,
         save_filename: str | None = None,
+        start_time_s: float | None = None,
     ) -> None:
         snap = copy.deepcopy(self.state.globals_map)
         snap["solver_id"] = self.state.solver_id
@@ -439,8 +451,13 @@ class _Interpreter(_InterpreterOpsMixin):
         snap["m_reassigned"] = self.state.m_dirty_since_stage
         snap["m_initial"] = copy.deepcopy(self.state.m_initial)
         snap["table_autosave_period"] = self.state.table_autosave_period
+        snap["table_add"] = list(self.state.table_add)
+        snap["table_add_vars"] = list(self.state.table_add_vars)
         snap["auto_saves"] = list(self.state.auto_saves)
+        snap["auto_snapshots"] = list(self.state.auto_snapshots)
         snap["therm_seed"] = self.state.therm_seed
+        snap["alpha_explicit"] = self.state.alpha_explicit
+        snap["assigned_vars"] = set(self.state.assigned_vars)
         reg_snap = {
             rid: copy.deepcopy(rdef.params)
             for rid, rdef in self.state.regions.items()
@@ -457,9 +474,12 @@ class _Interpreter(_InterpreterOpsMixin):
                 save_filename=save_filename,
                 params_snapshot=snap,
                 region_overrides_snapshot=reg_snap,
+                start_time_s=self.state.current_time_s if start_time_s is None else float(start_time_s),
             )
         )
         self.state.m_dirty_since_stage = False
+        if kind in {"relax", "minimize", "run", "steps", "run_while", "run_without_precession"}:
+            self.state.m_evolved = True
 
     def execute_program(self, program: Program) -> Mx3ModelState:
         for stmt in program.stmts:
@@ -484,9 +504,9 @@ class _Interpreter(_InterpreterOpsMixin):
             self.state.unsupported.append(
                 UnsupportedItem(
                     line=stmt.line,
-                    text=f'source("{stmt.path}")',
+                    text=f"source({stmt.path!r})",
                     symbol="source",
-                    reason=f"included script '{stmt.path}' was not resolved",
+                    reason=f"included script {stmt.path!r} was not resolved",
                     status="unsupported",
                 )
             )
@@ -645,6 +665,7 @@ class _Interpreter(_InterpreterOpsMixin):
             self.state.m_explicit = True
             self.state.m_initial = val
             self.state.m_dirty_since_stage = True
+            self.state.m_evolved = not (isinstance(val, Mx3Config) and val.kind == "Uniform" and not val.overlays)
             self.state.supported_statements.append(f"L{line}: m = ...")
             return
         if key == "t":
@@ -661,23 +682,40 @@ class _Interpreter(_InterpreterOpsMixin):
             self._set_compat_mesh(key, val, line)
             self.state.supported_statements.append(f"L{line}: {raw_name} = {val}")
             return
-        if key in _SCALAR_PARAMS or key in _SCALAR_EXCITATIONS:
-            self.state.globals_map[key] = val
-            self.state.supported_statements.append(f"L{line}: {raw_name} = ...")
-            return
-        if key in _VECTOR_PARAMS or key in _VECTOR_EXCITATIONS or key in _GLOBAL_VECTOR_VARS:
-            self.state.globals_map[key] = val
-            self.state.supported_statements.append(f"L{line}: {raw_name} = ...")
-            return
-        if key in _GLOBAL_SCALAR_OR_BOOL_VARS:
-            self.state.globals_map[key] = val
-            self.state.supported_statements.append(f"L{line}: {raw_name} = ...")
-            return
-        if key in {"enabledemag", "doprecess", "openbc", "edgecarryshift", "shiftgeom", "shiftm", "shiftregions", "enableoersted", "disablezhanglitorque", "disableslonczewskitorque"}:
+        if key == "enabledemag":
             self.state.globals_map[key] = bool(val)
             self.state.supported_statements.append(f"L{line}: {raw_name} = {bool(val)}")
             return
+        if key == "openbc":
+            self.state.globals_map[key] = bool(val)
+            if not bool(val):
+                self.state.supported_statements.append(f"L{line}: {raw_name} = False")
+            return
+        if key in {"edgecarryshift", "shiftgeom", "shiftm", "shiftregions", "enableoersted"}:
+            self.state.globals_map[key] = bool(val)
+        elif key in {"doprecess", "disablezhanglitorque", "disableslonczewskitorque"}:
+            self.state.globals_map[key] = bool(val)
+            self.state.supported_statements.append(f"L{line}: {raw_name} = {bool(val)}")
+            return
+        elif key in {"nodemagspins", "demagaccuracy"}:
+            self.state.globals_map[key] = val
+            if key == "nodemagspins" and float(val) == 0.0:
+                self.state.supported_statements.append(f"L{line}: {raw_name} = 0")
+            return
+
+        reg_entry = API_REGISTRY.get(key)
         self.state.globals_map[key] = val
+        if reg_entry is not None and reg_entry.mapping_status == "unsupported":
+            self.state.unsupported.append(
+                UnsupportedItem(
+                    line=line,
+                    text=f"{raw_name} = ...",
+                    symbol=reg_entry.name,
+                    reason=reg_entry.notes or f"{reg_entry.name} is not supported in Fullmag",
+                    status="unsupported",
+                )
+            )
+            return
         self.state.supported_statements.append(f"L{line}: {raw_name} = ...")
 
     def eval_deferred_and_fix(self, expr: Expr) -> Any:
@@ -872,7 +910,7 @@ def interpret_mx3(
     source_path: Path | None = None,
     include_fork_symbols: bool = True,
     max_loop_iterations: int = 100_000,
-    max_statements: int = 10_000_000,
+    max_statements: int = 5_000_000,
 ) -> Mx3ModelState:
     """Interpret a parsed MuMax3 AST into a rich Mx3ModelState."""
     interp = _Interpreter(

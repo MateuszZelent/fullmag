@@ -1,5 +1,6 @@
 import type { ModuleManifest } from "@/kernel/types";
 import type { CommandContext } from "@/kernel/commands/commandTypes";
+import { isCenterModuleVisible } from "@/kernel/layout/layoutTypes";
 import { SESSION_STATUS_RESOURCE_KEY } from "@/kernel/resources/useSessionStatus";
 import { resolveSessionDiscretization } from "@/kernel/resources/sessionDiscretization";
 import { DEFAULT_CAMERA_REGISTRY_STATE } from "@/kernel/visualization/CameraRegistryController";
@@ -323,8 +324,7 @@ export const viewport3dManifest: ModuleManifest = {
         scope: "viewport",
         isEnabled: ({ layout }) => {
           const view = layout?.get();
-          return !view || view.activeViewportMainModuleId === "viewport-3d" ||
-            view.viewportCompanion?.moduleId === "viewport-3d";
+          return !view || isCenterModuleVisible(view, "viewport-3d");
         },
         disabledReason: () => "Open the 3D viewport to export a model.",
         run: () => {

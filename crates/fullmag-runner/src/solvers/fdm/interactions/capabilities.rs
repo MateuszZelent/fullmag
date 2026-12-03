@@ -16,23 +16,49 @@ pub(crate) fn unsupported_cpu_fdm_terms(
     if plan.boundary_geometry.is_some() || plan.boundary_correction.is_some() {
         unsupported.push("boundary_correction");
     }
-    // Fields available in CPU FDM snapshots: m, H_ex, H_demag, H_ext, H_ani, H_dmi, H_eff.
+    // Fields available in CPU FDM snapshots: m, H_ex, H_demag, H_ext, H_ani, H_dmi, H_eff,
+    // plus mechanical fields when plan.elastodynamics is configured.
     // H_ant is not exposed as a separate observable by the reference engine.
+    let has_elasto = plan.elastodynamics.is_some();
     if outputs.iter().any(|output| match output {
         OutputIR::Field { name, .. }
         | OutputIR::FieldResolvedAuto { name, .. }
         | OutputIR::Scalar { name, .. }
         | OutputIR::ScalarResolvedAuto { name, .. } => {
-            matches!(
-                name.as_str(),
-                "H_mel" | "u" | "u_dot" | "eps" | "sigma" | "E_mel" | "E_el" | "E_kin_el"
-            )
+            !has_elasto
+                && matches!(
+                    name.as_str(),
+                    "H_mel"
+                        | "u"
+                        | "u_dot"
+                        | "eps"
+                        | "sigma"
+                        | "E_mel"
+                        | "E_el"
+                        | "E_kin_el"
+                        | "eden_el"
+                        | "eden_mel"
+                        | "eden_kin_el"
+                        | "omega_rot"
+                        | "sigma_rot"
+                )
         }
         OutputIR::Snapshot { field, .. } => {
-            matches!(
-                field.as_str(),
-                "H_mel" | "u" | "u_dot" | "eps" | "sigma" | "H_ant"
-            )
+            field.as_str() == "H_ant"
+                || (!has_elasto
+                    && matches!(
+                        field.as_str(),
+                        "H_mel"
+                            | "u"
+                            | "u_dot"
+                            | "eps"
+                            | "sigma"
+                            | "eden_el"
+                            | "eden_mel"
+                            | "eden_kin_el"
+                            | "omega_rot"
+                            | "sigma_rot"
+                    ))
         }
         _ => false,
     }) {

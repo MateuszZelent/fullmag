@@ -279,6 +279,10 @@ pub struct FdmMultilayerPlanIR {
     pub field_refresh: Option<FieldRefreshPolicyIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaxation: Option<RelaxationControlIR>,
+    /// Multi-domain elastodynamics / quasistatic mechanics plan lowered onto
+    /// the common multilayer envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastodynamics: Option<crate::plan::FdmElastodynamicsPlanIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interlayer_couplings: Vec<crate::mtj::ResolvedFdmInterlayerCouplingIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -620,6 +624,8 @@ struct FdmMultilayerPlanWireIR {
     #[serde(default)]
     relaxation: Option<RelaxationControlIR>,
     #[serde(default)]
+    elastodynamics: Option<crate::plan::FdmElastodynamicsPlanIR>,
+    #[serde(default)]
     interlayer_couplings: Vec<crate::mtj::ResolvedFdmInterlayerCouplingIR>,
     #[serde(default)]
     exchange_bias_interfaces: Vec<crate::mtj::ResolvedFdmExchangeBiasIR>,
@@ -845,6 +851,7 @@ impl<'de> Deserialize<'de> for FdmMultilayerPlanIR {
             fixed_timestep: wire.fixed_timestep,
             field_refresh: wire.field_refresh,
             relaxation: wire.relaxation,
+            elastodynamics: wire.elastodynamics,
             interlayer_couplings: wire.interlayer_couplings,
             exchange_bias_interfaces: wire.exchange_bias_interfaces,
             interfacial_anisotropies: wire.interfacial_anisotropies,
@@ -1464,6 +1471,7 @@ mod multilayer_contract_tests {
             fixed_timestep: Some(1e-13),
             field_refresh: None,
             relaxation: None,
+            elastodynamics: None,
             interlayer_couplings: Vec::new(),
             exchange_bias_interfaces: Vec::new(),
             interfacial_anisotropies: Vec::new(),

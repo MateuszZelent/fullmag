@@ -54,8 +54,16 @@ pub(crate) fn collect_scalar_schedules(
                     | "E_demag"
                     | "E_ext"
                     | "E_drive"
+                    | "E_ani"
+                    | "E_dmi"
                     | "E_rotated_dmi"
+                    | "E_mel"
+                    | "E_el"
+                    | "E_kin_el"
                     | "E_total"
+                    | "max_u"
+                    | "max_sigma_vm"
+                    | "elastic_residual_norm"
                     | "time"
                     | "step"
                     | "solver_dt"
@@ -175,6 +183,57 @@ pub(crate) fn collect_field_schedules(
     Ok(schedules)
 }
 
+/// Stage autosave must accept snapshots already admitted by the solver output clock.
+pub(crate) fn autosave_time_tolerance(period_s: f64) -> f64 {
+    (period_s.abs() * 1e-9).max(OUTPUT_TIME_TOLERANCE)
+}
+
+pub(crate) fn mechanical_due_through(time_s: f64) -> f64 {
+    time_s + 1e-15 * time_s.abs().max(1.0)
+}
+
+/// Clock used by a field producer to admit a sample and advance its next deadline.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldScheduleClock {
+    Solver,
+    CpuMechanics,
+    NativeMechanics,
+}
+
+impl FieldScheduleClock {
+    pub(crate) fn advance_autosave_if_due(
+        self,
+        next: &mut f64,
+        period_s: f64,
+        time_s: f64,
+        first_sample: bool,
+    ) -> bool {
+        let (admit_through, advance_through) = match self {
+            Self::Solver => {
+                let through = time_s + autosave_time_tolerance(period_s);
+                (through, through)
+            }
+            Self::CpuMechanics => {
+                let through = mechanical_due_through(time_s);
+                (through, through)
+            }
+            Self::NativeMechanics => (time_s + OUTPUT_TIME_TOLERANCE, mechanical_due_through(time_s)),
+        };
+        if admit_through < *next {
+            return false;
+        }
+        // Mechanical producers anchor the first periodic deadline to the initialized state.
+        let initial_mechanical = self != Self::Solver && first_sample && time_s == *next;
+        *next += period_s;
+        if !initial_mechanical {
+            while *next <= advance_through {
+                *next += period_s;
+            }
+        }
+        true
+    }
+}
+
 pub(crate) fn is_due(current_time: f64, next_time: f64) -> bool {
     current_time + OUTPUT_TIME_TOLERANCE >= next_time
 }
@@ -202,6 +261,52 @@ mod tests {
     use fullmag_ir::SamplingPeriodPolicyIR;
 
     #[test]
+    fn dmi_energy_and_rotated_component_can_be_scheduled_together() {
+        let period = 1.0e-15;
+        let outputs = ["E_total", "E_dmi", "E_rotated_dmi"].map(|name| OutputIR::Scalar {
+            name: name.into(),
+            every_seconds: period,
+        });
+        let schedules = collect_scalar_schedules(&outputs).expect("catalogued DMI energies");
+        assert_eq!(
+            schedules.iter().map(|schedule| schedule.name.as_str()).collect::<Vec<_>>(),
+            ["E_total", "E_dmi", "E_rotated_dmi"]
+        );
+        assert!(schedules.iter().all(|schedule| {
+            schedule.every_seconds == period
+                && schedule.next_time == 0.0
+                && schedule.last_sampled_time.is_none()
+        }));
+    }
+
+    #[test]
+    fn mechanical_field_clocks_preserve_initial_and_distinct_catch_up_rules() {
+        let origin = 5e-12;
+        let period = 10e-12;
+        let early = origin + period - 0.5e-15;
+        let mut cpu = origin;
+        let mut native = origin;
+        for (next, clock) in [
+            (&mut cpu, FieldScheduleClock::CpuMechanics),
+            (&mut native, FieldScheduleClock::NativeMechanics),
+        ] {
+            assert!(clock.advance_autosave_if_due(next, period, origin, true));
+            assert_eq!(*next, origin + period);
+        }
+        assert!(FieldScheduleClock::CpuMechanics.advance_autosave_if_due(&mut cpu, period, early, false));
+        assert!(!FieldScheduleClock::NativeMechanics.advance_autosave_if_due(&mut native, period, early, false));
+        assert!(FieldScheduleClock::NativeMechanics.advance_autosave_if_due(&mut native, period, origin + period, false));
+        assert_eq!(cpu, native);
+
+        let sub_fs = 0.25e-15;
+        let mut next = 0.0;
+        assert!(FieldScheduleClock::NativeMechanics.advance_autosave_if_due(&mut next, sub_fs, 0.0, true));
+        assert_eq!(next, sub_fs);
+        assert!(FieldScheduleClock::NativeMechanics.advance_autosave_if_due(&mut next, sub_fs, sub_fs, false));
+        assert!(next > mechanical_due_through(sub_fs));
+    }
+
+    #[test]
     fn auto_sampling_unresolved_output_is_rejected_before_schedule_collection() {
         let outputs = vec![OutputIR::FieldAuto {
             name: "m".into(),
@@ -214,5 +319,28 @@ mod tests {
             .expect_err("unresolved automatic output must fail closed");
 
         assert!(error.contains("unresolved automatic sampling"));
+    }
+
+    #[test]
+    fn scalar_schedules_accept_dmi_and_anisotropy_energies() {
+        let outputs = vec![
+            OutputIR::Scalar {
+                name: "E_ani".into(),
+                every_seconds: 1.0e-12,
+            },
+            OutputIR::Scalar {
+                name: "E_dmi".into(),
+                every_seconds: 1.0e-12,
+            },
+            OutputIR::Scalar {
+                name: "E_rotated_dmi".into(),
+                every_seconds: 1.0e-12,
+            },
+        ];
+
+        let schedules = collect_scalar_schedules(&outputs)
+            .expect("E_ani, E_dmi, and E_rotated_dmi must be accepted scalar schedules");
+        let names: Vec<&str> = schedules.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["E_ani", "E_dmi", "E_rotated_dmi"]);
     }
 }

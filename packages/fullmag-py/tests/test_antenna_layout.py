@@ -8,7 +8,7 @@ from fullmag.runtime.scene_document import (
     build_builder_from_scene_document,
     build_scene_document_from_builder,
 )
-from fullmag.runtime.script_builder import _render_shape_expression
+from fullmag.runtime.script_builder.domains.geometry_materials import _render_shape_expression
 
 
 def _cpw_stations() -> tuple[fm.CPWWidthStation, ...]:

@@ -4629,8 +4629,100 @@ fn fem_shared_domain_ir_for_magnetoelastic() -> ProblemIR {
                 },
             ],
         },
+        mechanics: None,
     };
     ir
+}
+
+#[test]
+fn explicit_stage_mechanics_none_disables_v1_and_v2_then_the_next_stage_can_couple() {
+    use fullmag_ir::{AnisotropyReferenceIR, MechanicalDampingIR, MechanicsIR,
+        ObjectElasticityModuleIR, ObjectMagnetoelasticModuleIR, StiffnessTensorIR};
+
+    for backend in [BackendTarget::Fdm, BackendTarget::Fem] {
+        for modules in [false, true] {
+            let mut problem = fem_shared_domain_ir_for_magnetoelastic();
+            problem.backend_policy.requested_backend = backend;
+            // The common strip is 6 nm thick. Use an exactly commensurate FDM grid.
+            if backend == BackendTarget::Fdm {
+                let hints = problem.backend_policy.discretization_hints.as_mut().unwrap();
+                hints.fdm.as_mut().unwrap().cell[2] = 2e-9;
+            }
+            if modules {
+                problem.energy_terms = vec![fullmag_ir::EnergyTermIR::Exchange];
+                problem.elastic_bodies.clear();
+                problem.elastic_materials.clear();
+                problem.elasticity_modules.push(ObjectElasticityModuleIR {
+                    id: "film:elastic".into(), object_id: "strip".into(), density_kg_m3: 8700.0,
+                    stiffness: StiffnessTensorIR::Cubic { c11_pa: 2e11, c12_pa: 1.2e11, c44_pa: 8e10 },
+                    damping: MechanicalDampingIR::None, crystal_rotation_so3: None,
+                    absorbing_boundary: None, thermal_bath_enabled: false,
+                });
+                problem.magnetoelastic_modules.push(ObjectMagnetoelasticModuleIR {
+                    id: "film:mel".into(), object_id: "strip".into(), law: problem.magnetostriction_laws.remove(0),
+                    include_lattice_rotation: false, include_shape_rotation: false, include_barnett_gyromagnetic: false,
+                    anisotropy_reference: AnisotropyReferenceIR::Clamped,
+                });
+            }
+            for (stage, requested) in [(0, MechanicsIR::Disabled), (1, MechanicsIR::PrescribedStrain)] {
+                let fullmag_ir::StudyIR::TimeEvolution { dynamics, mechanics, sampling, .. } = &mut problem.study else { unreachable!() };
+                let fullmag_ir::DynamicsIR::Llg { mechanics: legacy, .. } = dynamics;
+                *legacy = None;
+                *mechanics = Some(requested);
+                sampling.outputs.clear();
+                match plan(&problem).expect("stage should plan").backend_plan {
+                    BackendPlanIR::Fdm(p) => {
+                        assert_eq!(p.elastodynamics.is_some(), stage==1 && modules);
+                        assert_eq!(p.mel_uniform_strain.is_some() && p.mel_b1.is_some(), stage==1 && !modules);
+                    }
+                    BackendPlanIR::Fem(p) => {
+                        assert_eq!(p.mechanics.is_some(), stage==1);
+                        assert_eq!(p.magnetoelastic.is_some(), stage==1);
+                    }
+                    _ => panic!("expected a single-domain FDM or FEM plan"),
+                }
+                // Mode 1 has a sample-density producer on the v2 FDM lanes.
+                problem.study.sampling_mut().outputs = vec![
+                    OutputIR::Field { name: "eden_mel".into(), every_seconds: 1e-12 },
+                    OutputIR::Snapshot { field: "eden_mel".into(), component: "3D".into(), every_seconds: 1e-12, layer: None },
+                ];
+                let expected = stage == 1 && modules && backend == BackendTarget::Fdm;
+                let result = plan(&problem);
+                assert_eq!(result.is_ok(), expected, "eden_mel: {backend:?}, stage={stage}, v2={modules}: {:?}", result.err());
+                if expected {
+                    let mut coupled = problem.clone();
+                    let fullmag_ir::StudyIR::TimeEvolution { mechanics, .. } = &mut coupled.study else { unreachable!() };
+                    *mechanics = Some(MechanicsIR::Elastodynamics { mechanical_dt: Some(1e-14) });
+                    for (component, layer) in [("x", None), ("3D", Some("strip".into()))] {
+                        let output = OutputIR::Snapshot {
+                            field: "eden_mel".into(), component: component.into(), every_seconds: 1e-12, layer,
+                        };
+                        problem.study.sampling_mut().outputs = vec![output.clone()];
+                        coupled.study.sampling_mut().outputs = vec![output];
+                        assert!(plan(&problem).unwrap_err().reasons.iter().any(|r| r.contains("full scalar field")));
+                        plan(&coupled).expect("preserve bidirectional snapshot admission");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_none_is_valid_without_elasticity_and_skips_multilayer_mechanics() {
+    let mut problem = stacked_two_body_multilayer_problem();
+    let fullmag_ir::StudyIR::TimeEvolution { mechanics, .. } = &mut problem.study else { unreachable!() };
+    *mechanics = Some(serde_json::from_str(r#"{"kind":"none"}"#).unwrap());
+    let BackendPlanIR::FdmMultilayer(first) = plan(&problem).unwrap().backend_plan else { panic!("expected multilayer") };
+    assert!(first.elastodynamics.is_none());
+    let row: fullmag_ir::ObjectElasticityModuleIR = serde_json::from_value(serde_json::json!({
+        "id":"free:elastic", "object_id":"free", "density_kg_m3":8000., "thermal_bath_enabled":true,
+        "stiffness":{"symmetry":"cubic", "c11_pa":200e9,"c12_pa":100e9,"c44_pa":80e9}
+    })).unwrap();
+    problem.elasticity_modules.push(row);
+    assert!(!crate::mechanics::problem_has_elastic_thermal_bath(&problem));
+    let BackendPlanIR::FdmMultilayer(second) = plan(&problem).unwrap().backend_plan else { panic!("expected multilayer") };
+    assert!(second.elastodynamics.is_none());
 }
 
 #[test]
@@ -4703,6 +4795,7 @@ fn fem_quasistatic_magnetoelastic_is_explicitly_rejected_until_mechanics_solver_
                 every_seconds: 1e-12,
             }],
         },
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("quasistatic mechanics has no executable FEM solver yet");
@@ -4734,6 +4827,7 @@ fn fem_elastodynamic_magnetoelastic_is_explicitly_rejected_until_mechanics_solve
                 every_seconds: 1e-12,
             }],
         },
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("elastodynamic mechanics has no executable FEM solver yet");
@@ -4769,6 +4863,7 @@ fn fem_mechanics_observables_are_rejected_until_mechanics_solver_exists() {
                 },
             ],
         },
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("mechanics observables need an executable mechanics solver");
@@ -7062,6 +7157,7 @@ fn inactive_term_output_is_rejected_for_execution() {
             stage_autosave: None,
             outputs,
         },
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("output requiring inactive term should be rejected");
@@ -7192,6 +7288,7 @@ fn fem_dmi_field_outputs_require_matching_dmi_terms() {
                 },
             ],
         },
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("DMI field outputs require active DMI terms");
@@ -7665,6 +7762,7 @@ fn fem_rotated_dmi_field_outputs_fail_until_materialized() {
                 every_seconds: 1e-12,
             }],
         },
+        mechanics: None,
     };
 
     let error = plan(&ir).expect_err("FEM rotated DMI field is not materialized");
@@ -7693,6 +7791,7 @@ fn fem_rotated_dmi_energy_output_is_allowed_without_rotated_field_materializatio
                 every_seconds: 1e-12,
             }],
         },
+        mechanics: None,
     };
 
     let planned = plan(&ir).expect(
@@ -7723,6 +7822,7 @@ fn rotated_dmi_energy_density_snapshot_is_rejected_until_scalar_field_scheduling
                 layer: None,
             }],
         },
+        mechanics: None,
     };
 
     let error = plan(&ir).expect_err(
@@ -7773,6 +7873,9 @@ fn rotated_interfacial_dmi_rejects_eigen_and_frequency_domain_execution() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
     let error = plan(&eigen).expect_err("eigen rotated DMI must fail closed");
     assert!(
@@ -7798,6 +7901,7 @@ fn rotated_interfacial_dmi_field_output_requires_active_term() {
                 every_seconds: 1e-12,
             }],
         },
+        mechanics: None,
     };
 
     let error = plan(&ir).expect_err("rotated DMI field requires active interaction");
@@ -7825,6 +7929,7 @@ fn fem_bulk_dmi_field_output_plans_when_bulk_dmi_is_active() {
                 every_seconds: 1e-12,
             }],
         },
+        mechanics: None,
     };
 
     let planned = plan(&ir).expect("active bulk DMI should allow H_dmi_bulk field output");
@@ -7857,6 +7962,7 @@ fn fem_material_dmi_constants_lower_to_native_plan() {
                 },
             ],
         },
+        mechanics: None,
     };
 
     let planned = plan(&ir).expect("material DMI constants should lower into FEM plan");
@@ -7881,6 +7987,7 @@ fn llg_overdamped_relaxation_lowers_to_relaxation_control() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let plan = plan(&ir).expect("llg_overdamped relaxation should be plannable");
@@ -7917,6 +8024,7 @@ fn fem_demag_relaxation_policy_ir(algorithm: fullmag_ir::RelaxationAlgorithmIR) 
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
     ir
 }
@@ -8028,6 +8136,7 @@ fn projected_gradient_bb_is_now_plannable() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let plan = plan(&ir).expect("projected_gradient_bb should now plan successfully");
@@ -8056,6 +8165,7 @@ fn nonlinear_cg_is_now_plannable() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let plan = plan(&ir).expect("nonlinear_cg should now plan successfully");
@@ -8084,6 +8194,7 @@ fn direct_minimizer_rejects_relaxation_time_stop_budget() {
             max_relaxation_time_s: Some(1e-9),
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("direct minimizers do not advance physical time");
@@ -8107,6 +8218,7 @@ fn direct_minimizer_rejects_dynamics_and_relaxation_time() {
             max_relaxation_time_s: Some(1e-9),
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("direct minimizers reject LLG dynamics and time budgets");
@@ -8139,6 +8251,7 @@ fn direct_minimizer_resolves_no_integrator() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let mut errors = Vec::new();
@@ -8162,6 +8275,7 @@ fn direct_minimizer_final_plan_has_no_integrator() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let planned = plan(&ir).expect("direct minimizer should plan");
@@ -8190,6 +8304,7 @@ fn relaxation_rejects_zhang_li_slonczewski_sot_and_thermal() {
                 max_relaxation_time_s: None,
             },
             sampling: ir.study.sampling().clone(),
+            mechanics: None,
         };
     };
 
@@ -8549,6 +8664,7 @@ fn relaxation_rejects_time_dependent_and_unpaired_oersted_sources() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
     ir.energy_terms.push(EnergyTermIR::OerstedCylinder {
         id: None,
@@ -8588,6 +8704,7 @@ fn strict_planner_rejects_tpi_and_extended_cpu_marks_development() {
             max_relaxation_time_s: None,
         },
         sampling: strict.study.sampling().clone(),
+        mechanics: None,
     };
     let err = plan(&strict).expect_err("strict TPI planning must reject development capability");
     assert!(err.reasons.iter().any(|reason| {
@@ -8636,6 +8753,7 @@ fn tangent_plane_implicit_is_now_plannable_for_fem() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let plan = plan(&ir).expect("tangent_plane_implicit should now plan on FEM");
@@ -8665,6 +8783,7 @@ fn tangent_plane_implicit_is_rejected_for_fdm() {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
 
     let err = plan(&ir).expect_err("tangent_plane_implicit should be FEM-only");
@@ -10152,6 +10271,138 @@ fn adaptive_fdm_geometry_guards_are_cuda_only_and_preserved() {
 }
 
 #[test]
+fn adaptive_fdm_accepts_auto_intent_with_managed_device_override_without_mutating_provenance() {
+    for override_device in ["gpu", "cpu"] {
+        let mut ir = ProblemIR::bootstrap_example();
+        set_adaptive_rk45(&mut ir, fullmag_ir::AdaptiveToleranceModeIR::Advanced);
+        ir.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(),
+            serde_json::json!({"device": "auto"}),
+        );
+        ir.problem_meta.runtime_metadata.insert(
+            "runtime_device_override".into(),
+            serde_json::json!({
+                "device": override_device,
+                "source": "managed_launcher",
+            }),
+        );
+        let planned = plan(&ir).expect("managed device override should qualify auto adaptive FDM");
+        assert_eq!(
+            ir.problem_meta.runtime_metadata["runtime_selection"]["device"],
+            "auto",
+            "authored runtime_selection.device='auto' must be preserved in provenance",
+        );
+        assert_eq!(
+            ir.problem_meta.runtime_metadata["runtime_device_override"]["device"],
+            override_device,
+        );
+        let BackendPlanIR::Fdm(fdm_plan) = planned.backend_plan else {
+            panic!("bootstrap fixture must plan to FDM");
+        };
+        assert!(fdm_plan.adaptive_timestep.is_some());
+        assert_eq!(
+            crate::util::runtime_device_request(&ir),
+            Some(override_device),
+        );
+        assert_eq!(
+            crate::util::runtime_requests_cuda(&ir),
+            override_device == "gpu",
+            "resolved lane must match managed override={override_device}",
+        );
+    }
+
+    let mut auto_cpu_with_cuda_guards = ProblemIR::bootstrap_example();
+    set_adaptive_rk45(
+        &mut auto_cpu_with_cuda_guards,
+        fullmag_ir::AdaptiveToleranceModeIR::Advanced,
+    );
+    auto_cpu_with_cuda_guards
+        .problem_meta
+        .runtime_metadata
+        .insert(
+            "runtime_selection".into(),
+            serde_json::json!({"device": "auto"}),
+        );
+    auto_cpu_with_cuda_guards
+        .problem_meta
+        .runtime_metadata
+        .insert(
+            "runtime_device_override".into(),
+            serde_json::json!({"device": "cpu", "source": "managed_launcher"}),
+        );
+    let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } =
+        &mut auto_cpu_with_cuda_guards.study
+    else {
+        unreachable!()
+    };
+    let fullmag_ir::DynamicsIR::Llg {
+        adaptive_timestep, ..
+    } = dynamics;
+    let adaptive = adaptive_timestep.as_mut().expect("adaptive policy");
+    adaptive.max_spin_rotation = Some(0.2);
+    adaptive.norm_tolerance = Some(1.0e-6);
+    let cpu_guard_err = plan(&auto_cpu_with_cuda_guards)
+        .expect_err("auto+CPU override must reject CUDA-only adaptive guards");
+    assert!(cpu_guard_err.reasons.iter().any(|reason| {
+        reason.contains("max_spin_rotation") && reason.contains("unsupported by CPU FDM")
+    }));
+    assert!(cpu_guard_err.reasons.iter().any(|reason| {
+        reason.contains("norm_tolerance") && reason.contains("unsupported by CPU FDM")
+    }));
+
+    let mut authored_gpu_with_cpu_override = ProblemIR::bootstrap_example();
+    set_adaptive_rk45(
+        &mut authored_gpu_with_cpu_override,
+        fullmag_ir::AdaptiveToleranceModeIR::Advanced,
+    );
+    authored_gpu_with_cpu_override
+        .problem_meta
+        .runtime_metadata
+        .insert(
+            "runtime_selection".into(),
+            serde_json::json!({"device": "gpu"}),
+        );
+    authored_gpu_with_cpu_override
+        .problem_meta
+        .runtime_metadata
+        .insert(
+            "runtime_device_override".into(),
+            serde_json::json!({"device": "cpu", "source": "managed_launcher"}),
+        );
+    let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } =
+        &mut authored_gpu_with_cpu_override.study
+    else {
+        unreachable!()
+    };
+    let fullmag_ir::DynamicsIR::Llg {
+        adaptive_timestep, ..
+    } = dynamics;
+    adaptive_timestep
+        .as_mut()
+        .expect("adaptive policy")
+        .max_spin_rotation = Some(0.2);
+    let planned_gpu = plan(&authored_gpu_with_cpu_override)
+        .expect("authored device='gpu' must not silently fall back to CPU from launcher override");
+    let BackendPlanIR::Fdm(gpu_fdm_plan) = planned_gpu.backend_plan else {
+        panic!("bootstrap fixture must plan to FDM");
+    };
+    assert_eq!(
+        gpu_fdm_plan
+            .adaptive_timestep
+            .as_ref()
+            .and_then(|policy| policy.max_spin_rotation),
+        Some(0.2),
+    );
+    assert_eq!(
+        crate::util::runtime_device_request(&authored_gpu_with_cpu_override),
+        Some("gpu"),
+    );
+    assert!(crate::util::runtime_requests_cuda(
+        &authored_gpu_with_cpu_override
+    ));
+}
+
+#[test]
 fn adaptive_fdm_rejects_brown_thermal_noise_until_sde_replay_is_qualified() {
     let mut ir = ProblemIR::bootstrap_example();
     set_adaptive_rk45(&mut ir, fullmag_ir::AdaptiveToleranceModeIR::Advanced);
@@ -11309,6 +11560,9 @@ fn fem_eigen_backend_with_mesh_asset_plans_successfully() {
             ],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
     let dispersion_validation = serde_json::json!({
         "kind": "thin_film_de_bv_low_k",
@@ -11475,6 +11729,9 @@ fn fem_eigen_carries_k0_kittel_validation_from_runtime_metadata() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
     let k0_kittel_validation = serde_json::json!({
         "kind": "k0_kittel_field_sweep",
@@ -11690,6 +11947,9 @@ fn fem_eigen_allows_k0_kittel_synthetic_demag_factor_floquet_path() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let planned = plan(&ir).expect("K0-3 synthetic demag-factor Floquet field sweep is k=0");
@@ -11875,6 +12135,9 @@ fn k0_periodic_airbox_fem_eigen_ir() -> ProblemIR {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     ir.pbc = Some(fullmag_ir::FdmPeriodicityIR {
@@ -12874,6 +13137,9 @@ fn fem_eigen_shared_domain_region_samples_equilibrium_once_per_object() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let planned = plan(&ir).expect("shared-domain region FEM eigen planning should succeed");
@@ -12979,6 +13245,9 @@ fn fem_eigen_backend_interfacial_dmi_defaults_interface_normal_to_z_in_strict_mo
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let plan =
@@ -13087,6 +13356,9 @@ fn fem_eigen_auto_demag_resolves_to_poisson_robin_on_shared_domain_mesh_with_air
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let plan = plan(&ir).expect("shared-domain FEM eigen mesh should now plan");
@@ -13192,6 +13464,9 @@ fn fem_eigen_periodic_bc_requires_periodic_node_pairs() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let err = plan(&ir).expect_err("periodic FEM eigen without pairing metadata must fail");
@@ -13291,6 +13566,9 @@ fn fem_eigen_periodic_bc_with_pairs_plans_successfully() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let plan = plan(&ir).expect("periodic FEM eigen with pairing metadata should plan");
@@ -13387,6 +13665,9 @@ fn fem_eigen_floquet_bc_with_pairs_and_k_sampling_plans_successfully() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let plan =
@@ -13509,6 +13790,9 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let err = plan(&ir).expect_err("Floquet FEM eigen with dynamic demag is unsupported");
@@ -13959,6 +14243,9 @@ fn fem_eigen_floquet_dynamic_demag_explicit_gpu_single_k_nearest_contract() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
     ir.problem_meta.runtime_metadata.insert(
         "runtime_selection".to_string(),
@@ -14111,6 +14398,9 @@ fn fem_eigen_surface_anisotropy_requires_positive_ks_and_axis() {
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let err = plan(&ir).expect_err("invalid surface anisotropy config must fail planning");
@@ -15000,6 +15290,9 @@ fn fem_frequency_response_mesh_asset_problem() -> ProblemIR {
                 observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
             }],
         },
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
     ir
 }
@@ -15127,6 +15420,9 @@ fn fdm_frequency_response_remains_explicitly_not_executable() {
                 observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
             }],
         },
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let err = plan(&ir).expect_err("FDM frequency response is not executable");
@@ -15189,6 +15485,9 @@ fn frequency_response_planner_controls_do_not_validate_time_integrator_settings(
                 observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
             }],
         },
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let mut errors = Vec::new();
@@ -15245,6 +15544,9 @@ fn frequency_response_planner_controls_ignore_invalid_time_integrator_alias() {
                 observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
             }],
         },
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let mut errors = Vec::new();
@@ -16339,6 +16641,7 @@ fn fdm_multilayer_xy_periodic_bb_problem() -> ProblemIR {
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
     ir.pbc = Some(FdmPeriodicityIR {
         axes: [AxisBoundary::Periodic, AxisBoundary::Periodic, AxisBoundary::Open],
@@ -16848,6 +17151,7 @@ fn all_time_evolution_drive_is_planned_only_for_time_evolution() {
             max_relaxation_time_s: None,
         },
         sampling,
+        mechanics: None,
     };
     ir.field_drives.push(RegionalFieldDriveIR {
         id: "time-evolution-only".into(),
@@ -17375,6 +17679,7 @@ fn mixed_cpu_relaxation_ir(
             max_relaxation_time_s: None,
         },
         sampling,
+        mechanics: None,
     };
     ir.geometry_assets
         .as_mut()
@@ -18439,6 +18744,7 @@ fn fem_planner_accepts_mixed_p1_time_evolution_with_uniform_regional_drive() {
             mechanics: None,
         },
         sampling,
+        mechanics: None,
     };
     ir.field_drives.push(fullmag_ir::RegionalFieldDriveIR {
         id: "pulse".to_string(),
@@ -19930,6 +20236,7 @@ fn fem_cpu_relaxation_rejects_conflicting_nodal_and_element_ms_before_native_cre
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
     let error = plan(&ir)
         .expect_err("public CPU relaxation payload must reject conflicting Ms realizations");
@@ -21133,6 +21440,7 @@ fn fem_gpu_bb_policy_test_problem(policy: fullmag_ir::FemGpuBbPreconditionerIR) 
             max_relaxation_time_s: None,
         },
         sampling: ir.study.sampling().clone(),
+        mechanics: None,
     };
     ir
 }
@@ -21925,6 +22233,9 @@ mod mtj_m21_audit_plan_tests {
                 }],
             },
             mode_tracking: None,
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         let eig_err = plan(&eig_demag).expect_err("touching_split_interface with Eigenmodes demag must fail closed");
         assert!(
@@ -21971,6 +22282,9 @@ mod mtj_m21_audit_plan_tests {
                 }],
             },
             mode_tracking: None,
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         let planned = plan(&ir).expect("conformal DG0 v3 Eigenmodes must plan");
         let BackendPlanIR::FemEigen(eigen) = planned.backend_plan else {

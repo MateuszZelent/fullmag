@@ -1,13 +1,14 @@
 use crate::{
-    AbsorbingBoundaryIR, AirBoxPolicyIR, AntennaFieldSolveStageIR, AntennaPortModeIR,
-    AntennaSpectrumRequestIR, AntennaTargetProjectionRefIR, BackendPolicyIR, CouplingIR,
-    CurrentModuleIR, ElasticBodyIR, ElasticMaterialIR, EnergyTermIR, ExcitationAnalysisIR,
-    FdmPeriodicityIR, GeometryAssetsIR, GeometryIR, InitialMagnetizationIR,
-    MagnetostaticBoundaryConditionIR, MagnetostrictionLawIR,
+    AbsorbingBoundaryIR, AcousticDriveIR, AirBoxPolicyIR, AntennaFieldSolveStageIR,
+    AntennaPortModeIR, AntennaSpectrumRequestIR, AntennaTargetProjectionRefIR, BackendPolicyIR,
+    CouplingIR, CurrentModuleIR, ElasticBodyIR, ElasticMaterialIR, EnergyTermIR,
+    EquilibriumMechanicalStateIR, ExcitationAnalysisIR, FdmPeriodicityIR, GeometryAssetsIR,
+    GeometryIR, InitialMagnetizationIR, MagnetostaticBoundaryConditionIR, MagnetostrictionLawIR,
     MaterialIR, MaterialParameterAssignmentIR, MechanicalBoundaryConditionIR, MechanicalLoadIR,
-    MeshSemanticsIR, ObjectRegionIR, PlanarMonitorIR, ProblemIR, ProblemMeta, RegionIR,
-    RegionRefIR, RegionalFieldDriveIR, SolvedAntennaDriveIR, SpinTorqueModuleIR,
-    SpinTransportModuleIR, StudyIRV04, SurfaceRefIR, ValidationProfileIR,
+    MeshSemanticsIR, ObjectElasticityModuleIR, ObjectMagnetoelasticModuleIR, ObjectRegionIR,
+    PlanarMonitorIR, ProblemIR, ProblemMeta, RegionIR, RegionRefIR, RegionalFieldDriveIR,
+    SolvedAntennaDriveIR, SpinTorqueModuleIR, SpinTransportModuleIR, StudyIRV04, SurfaceRefIR,
+    ValidationProfileIR,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -25,6 +26,7 @@ pub const PROBLEM_IR_V04_VERSION: &str = "0.4.0";
 pub enum PhysicsObjectTypeIR {
     Geometry,
     Ferromagnet,
+    Solid,
     Conductor,
     Electrode,
     Antenna,
@@ -279,6 +281,14 @@ pub struct ProblemIRV04 {
     pub mechanical_bcs: Vec<MechanicalBoundaryConditionIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_loads: Vec<MechanicalLoadIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elasticity_modules: Vec<ObjectElasticityModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acoustic_drives: Vec<AcousticDriveIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equilibrium_mechanical_state: Option<EquilibriumMechanicalStateIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub air_box_policy: Option<AirBoxPolicyIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,6 +383,14 @@ struct ProblemIRV04Wire {
     #[serde(default)]
     mechanical_loads: Vec<MechanicalLoadIR>,
     #[serde(default)]
+    elasticity_modules: Vec<ObjectElasticityModuleIR>,
+    #[serde(default)]
+    magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
+    #[serde(default)]
+    acoustic_drives: Vec<AcousticDriveIR>,
+    #[serde(default)]
+    equilibrium_mechanical_state: Option<EquilibriumMechanicalStateIR>,
+    #[serde(default)]
     air_box_policy: Option<AirBoxPolicyIR>,
     #[serde(default)]
     pbc: Option<FdmPeriodicityIR>,
@@ -431,6 +449,10 @@ impl From<ProblemIRV04Wire> for ProblemIRV04 {
             magnetostriction_laws: wire.magnetostriction_laws,
             mechanical_bcs: wire.mechanical_bcs,
             mechanical_loads: wire.mechanical_loads,
+            elasticity_modules: wire.elasticity_modules,
+            magnetoelastic_modules: wire.magnetoelastic_modules,
+            acoustic_drives: wire.acoustic_drives,
+            equilibrium_mechanical_state: wire.equilibrium_mechanical_state,
             air_box_policy: wire.air_box_policy,
             pbc: wire.pbc,
             mesh_semantics: wire.mesh_semantics,
@@ -541,22 +563,296 @@ fn object_id_for(legacy_name: &str) -> String {
     format!("obj_{legacy_name}")
 }
 
-fn insert_legacy_object_alias(
-    aliases: &mut BTreeMap<String, String>,
-    alias: &str,
-    object_id: &str,
-    pointer: &str,
-) -> Result<(), String> {
-    if let Some(existing) = aliases.get(alias) {
-        if existing != object_id {
-            return Err(format!(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LegacyOwnerAliasEntry {
+    Unique(String),
+    Ambiguous(String, String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LegacyOwnerAliasTable {
+    pub(crate) aliases: BTreeMap<String, LegacyOwnerAliasEntry>,
+    pub(crate) canonical_object_ids: BTreeSet<String>,
+    pub(crate) ferromagnet_object_ids: BTreeSet<String>,
+}
+
+impl LegacyOwnerAliasTable {
+    pub(crate) fn insert_strict(
+        &mut self,
+        alias: &str,
+        object_id: &str,
+        pointer: &str,
+    ) -> Result<(), String> {
+        self.canonical_object_ids.insert(object_id.to_string());
+        match self.aliases.get(alias) {
+            Some(LegacyOwnerAliasEntry::Unique(existing)) if existing == object_id => Ok(()),
+            Some(LegacyOwnerAliasEntry::Unique(existing)) => Err(format!(
                 "{pointer}: ambiguous legacy object alias '{alias}' resolves to both '{existing}' and '{object_id}'"
-            ));
+            )),
+            Some(LegacyOwnerAliasEntry::Ambiguous(first, second)) => Err(format!(
+                "{pointer}: ambiguous legacy object alias '{alias}' resolves to both '{first}' and '{second}'"
+            )),
+            None => {
+                self.aliases.insert(
+                    alias.to_string(),
+                    LegacyOwnerAliasEntry::Unique(object_id.to_string()),
+                );
+                Ok(())
+            }
         }
-        return Ok(());
     }
-    aliases.insert(alias.to_string(), object_id.to_string());
-    Ok(())
+
+    pub(crate) fn insert_secondary(&mut self, alias: &str, object_id: &str) {
+        self.canonical_object_ids.insert(object_id.to_string());
+        match self.aliases.get(alias) {
+            Some(LegacyOwnerAliasEntry::Unique(existing)) if existing == object_id => {}
+            Some(LegacyOwnerAliasEntry::Unique(existing)) => {
+                let first = existing.clone();
+                self.aliases.insert(
+                    alias.to_string(),
+                    LegacyOwnerAliasEntry::Ambiguous(first, object_id.to_string()),
+                );
+            }
+            Some(LegacyOwnerAliasEntry::Ambiguous(_, _)) => {}
+            None => {
+                self.aliases.insert(
+                    alias.to_string(),
+                    LegacyOwnerAliasEntry::Unique(object_id.to_string()),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn resolve<'a>(
+        &'a self,
+        legacy_owner: &str,
+        pointer: &str,
+    ) -> Result<&'a str, String> {
+        match self.aliases.get(legacy_owner) {
+            Some(LegacyOwnerAliasEntry::Unique(id)) => Ok(id.as_str()),
+            Some(LegacyOwnerAliasEntry::Ambiguous(first, second)) => Err(format!(
+                "{pointer}: ambiguous legacy object alias '{legacy_owner}' resolves to both '{first}' and '{second}'"
+            )),
+            None => Err(format!(
+                "{pointer}: unresolved legacy object '{legacy_owner}'"
+            )),
+        }
+    }
+
+    pub(crate) fn to_unique_map(&self) -> BTreeMap<String, String> {
+        self.aliases
+            .iter()
+            .filter_map(|(alias, entry)| match entry {
+                LegacyOwnerAliasEntry::Unique(id) => Some((alias.clone(), id.clone())),
+                LegacyOwnerAliasEntry::Ambiguous(_, _) => None,
+            })
+            .collect()
+    }
+}
+
+/// Build the unified V03 legacy owner alias table shared identically by V03
+/// validation (`validate-json`) and V03->V04 migration (`validate-json --migrate-v04`).
+pub(crate) fn build_v03_owner_alias_table(
+    problem: &crate::ProblemIR,
+    errors: &mut Vec<String>,
+) -> LegacyOwnerAliasTable {
+    let mut table = LegacyOwnerAliasTable::default();
+    let geometry_names: BTreeSet<&str> = problem
+        .geometry
+        .entries
+        .iter()
+        .map(|entry| entry.name())
+        .collect();
+    let mut region_geometry_map: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut regions_by_geometry: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for region in &problem.regions {
+        region_geometry_map.insert(region.name.as_str(), region.geometry.as_str());
+        regions_by_geometry
+            .entry(region.geometry.as_str())
+            .or_default()
+            .push(region.name.as_str());
+    }
+
+    let mut claimed_geometry_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_object_ids: BTreeSet<String> = BTreeSet::new();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+
+    for (index, magnet) in problem.magnets.iter().enumerate() {
+        let object_id = magnet
+            .object_id
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| object_id_for(&magnet.name));
+        seen_object_ids.insert(object_id.clone());
+        seen_names.insert(magnet.name.clone());
+        table.ferromagnet_object_ids.insert(object_id.clone());
+        if let Err(err) = table.insert_strict(&magnet.name, &object_id, &format!("magnets[{index}].name")) {
+            errors.push(err);
+        }
+        if let Err(err) = table.insert_strict(&object_id, &object_id, &format!("magnets[{index}].object_id")) {
+            errors.push(err);
+        }
+        table.insert_secondary(&magnet.region, &object_id);
+        if let Some(&geom) = region_geometry_map.get(magnet.region.as_str()) {
+            table.insert_secondary(geom, &object_id);
+            claimed_geometry_ids.insert(geom);
+        }
+    }
+
+    for (index, object) in problem.physics_objects.iter().enumerate() {
+        if !geometry_names.contains(object.geometry_id.as_str()) {
+            errors.push(format!(
+                "physics_objects entry '{}' references unknown geometry '{}'",
+                object.object_id, object.geometry_id
+            ));
+            continue;
+        }
+        if claimed_geometry_ids.contains(object.geometry_id.as_str()) {
+            continue;
+        }
+        if !seen_object_ids.insert(object.object_id.clone()) {
+            errors.push(format!(
+                "physics_objects[{index}].object_id: duplicate object_id '{}'",
+                object.object_id
+            ));
+            continue;
+        }
+        if !seen_names.insert(object.name.clone()) {
+            errors.push(format!(
+                "physics_objects[{index}].name: duplicate object name '{}'",
+                object.name
+            ));
+            continue;
+        }
+        if let Err(err) = table.insert_strict(
+            &object.object_id,
+            &object.object_id,
+            &format!("physics_objects[{index}].object_id"),
+        ) {
+            errors.push(err);
+        }
+        if let Err(err) = table.insert_strict(
+            &object.name,
+            &object.object_id,
+            &format!("physics_objects[{index}].name"),
+        ) {
+            errors.push(err);
+        }
+        table.insert_secondary(&object.geometry_id, &object.object_id);
+        if let Some(geom_regions) = regions_by_geometry.get(object.geometry_id.as_str()) {
+            for &region_name in geom_regions {
+                table.insert_secondary(region_name, &object.object_id);
+            }
+        }
+        if matches!(object.object_type, PhysicsObjectTypeIR::Ferromagnet) {
+            table.ferromagnet_object_ids.insert(object.object_id.clone());
+        }
+        claimed_geometry_ids.insert(object.geometry_id.as_str());
+    }
+
+    if let Some(objects) = problem
+        .physics_graph
+        .as_ref()
+        .and_then(|graph| graph.get("objects"))
+        .and_then(|value| value.as_array())
+    {
+        for (index, entry) in objects.iter().enumerate() {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(geometry_id) = obj
+                .get("geometry_id")
+                .and_then(|value| value.as_str())
+                .filter(|v| !v.trim().is_empty())
+            else {
+                continue;
+            };
+            if claimed_geometry_ids.contains(geometry_id) || !geometry_names.contains(geometry_id) {
+                continue;
+            }
+            let Some(object_id) = obj
+                .get("object_id")
+                .and_then(|value| value.as_str())
+                .filter(|v| !v.trim().is_empty())
+            else {
+                continue;
+            };
+            let name = obj
+                .get("name")
+                .and_then(|value| value.as_str())
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or(object_id);
+            if !seen_object_ids.insert(object_id.to_string())
+                || !seen_names.insert(name.to_string())
+            {
+                continue;
+            }
+            if let Err(err) = table.insert_strict(
+                object_id,
+                object_id,
+                &format!("physics_graph.objects[{index}].object_id"),
+            ) {
+                errors.push(err);
+            }
+            if let Err(err) = table.insert_strict(
+                name,
+                object_id,
+                &format!("physics_graph.objects[{index}].name"),
+            ) {
+                errors.push(err);
+            }
+            table.insert_secondary(geometry_id, object_id);
+            if let Some(geom_regions) = regions_by_geometry.get(geometry_id) {
+                for &region_name in geom_regions {
+                    table.insert_secondary(region_name, object_id);
+                }
+            }
+            if obj
+                .get("type")
+                .or_else(|| obj.get("object_type"))
+                .or_else(|| obj.get("kind"))
+                .and_then(|value| value.as_str())
+                == Some("ferromagnet")
+            {
+                table.ferromagnet_object_ids.insert(object_id.to_string());
+            }
+            claimed_geometry_ids.insert(geometry_id);
+        }
+    }
+
+    for entry in &problem.geometry.entries {
+        let entry_name = entry.name();
+        if claimed_geometry_ids.contains(entry_name) {
+            continue;
+        }
+        let object_id = object_id_for(entry_name);
+        if !seen_object_ids.insert(object_id.clone()) || !seen_names.insert(entry_name.to_string())
+        {
+            continue;
+        }
+        if let Err(err) = table.insert_strict(
+            entry_name,
+            &object_id,
+            &format!("geometry.entries['{entry_name}']"),
+        ) {
+            errors.push(err);
+        }
+        if let Err(err) = table.insert_strict(
+            &object_id,
+            &object_id,
+            &format!("geometry.entries['{entry_name}']"),
+        ) {
+            errors.push(err);
+        }
+        if let Some(geom_regions) = regions_by_geometry.get(entry_name) {
+            for &region_name in geom_regions {
+                table.insert_secondary(region_name, &object_id);
+            }
+        }
+    }
+
+    table
 }
 
 fn validate_v03_migration_metadata_versions(
@@ -711,6 +1007,7 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
 
     let regions = array_at(root, "regions")?;
     let mut region_geometry_by_name = BTreeMap::new();
+    let mut regions_by_geometry: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (index, region) in regions.iter().enumerate() {
         let region = object_at(region, &format!("/regions/{index}"))?;
         let name = required_string(
@@ -726,6 +1023,10 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
                 "/regions/{index}/geometry: unresolved geometry '{geometry}'"
             ));
         }
+        regions_by_geometry
+            .entry(geometry.clone())
+            .or_default()
+            .push(name.clone());
         if region_geometry_by_name
             .insert(name.clone(), geometry)
             .is_some()
@@ -740,7 +1041,7 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
     let mut objects = Vec::new();
     let mut material_assignments = Vec::new();
     let mut magnetization_modules = Vec::new();
-    let mut object_id_by_legacy_name = BTreeMap::new();
+    let mut alias_table = LegacyOwnerAliasTable::default();
     let mut magnetic_geometry_ids = BTreeSet::new();
     let mut seen_object_ids = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
@@ -783,18 +1084,15 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
                 "/magnets/{index}/name: duplicate migrated object name '{name}'"
             ));
         }
-        insert_legacy_object_alias(
-            &mut object_id_by_legacy_name,
-            &name,
-            &object_id,
-            &format!("/magnets/{index}/name"),
-        )?;
-        insert_legacy_object_alias(
-            &mut object_id_by_legacy_name,
+        alias_table.insert_strict(&name, &object_id, &format!("/magnets/{index}/name"))?;
+        alias_table.insert_strict(
             &object_id,
             &object_id,
             &format!("/magnets/{index}/object_id"),
         )?;
+        alias_table.insert_secondary(&region, &object_id);
+        alias_table.insert_secondary(geometry_id, &object_id);
+        alias_table.ferromagnet_object_ids.insert(object_id.clone());
         magnetic_geometry_ids.insert(geometry_id.clone());
 
         let assignment_id = format!("assignment_{object_id}");
@@ -810,6 +1108,7 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
             .map_err(|error| format!("/magnets/{index}/initial_magnetization: {error}"))?;
         let absorbing_boundary = magnet
             .get("absorbing_boundary")
+            .filter(|value| !value.is_null())
             .cloned()
             .map(serde_json::from_value)
             .transpose()
@@ -838,8 +1137,113 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
         magnetization_modules.push(module);
     }
 
+    let mut claimed_geometry_ids = magnetic_geometry_ids.clone();
+
+    let legacy_physics_objects = root.get("physics_objects").cloned();
+    let graph_fallback_objects = root
+        .get("physics_graph")
+        .and_then(Value::as_object)
+        .and_then(|graph| graph.get("objects"))
+        .and_then(Value::as_array)
+        .cloned();
+    let mut explicit_non_magnetic_sources: Vec<(String, Vec<Value>)> = Vec::new();
+    if let Some(value) = legacy_physics_objects {
+        let entries = value
+            .as_array()
+            .ok_or_else(|| "/physics_objects: expected an array".to_string())?
+            .clone();
+        explicit_non_magnetic_sources.push(("/physics_objects".to_string(), entries));
+    }
+    if let Some(entries) = graph_fallback_objects {
+        explicit_non_magnetic_sources.push(("/physics_graph/objects".to_string(), entries));
+    }
+    for (source_prefix, entries) in explicit_non_magnetic_sources {
+        for (index, entry) in entries.iter().enumerate() {
+            let entry = object_at(entry, &format!("{source_prefix}/{index}"))?;
+            let object_id = required_string(
+                entry.get("object_id").unwrap_or(&Value::Null),
+                &format!("{source_prefix}/{index}/object_id"),
+            )?;
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| object_id.clone());
+            let geometry_id = match entry.get("geometry_id") {
+                Some(val) if !val.is_null() => {
+                    required_string(val, &format!("{source_prefix}/{index}/geometry_id"))?
+                }
+                _ => {
+                    if source_prefix == "/physics_graph/objects" {
+                        continue;
+                    }
+                    return Err(format!(
+                        "{source_prefix}/{index}/geometry_id: missing required string"
+                    ));
+                }
+            };
+            if claimed_geometry_ids.contains(&geometry_id) {
+                continue;
+            }
+            if !geometry_by_name.contains_key(&geometry_id) {
+                return Err(format!(
+                    "{source_prefix}/{index}/geometry_id: unresolved geometry '{geometry_id}'"
+                ));
+            }
+            if !seen_object_ids.insert(object_id.clone()) {
+                return Err(format!(
+                    "{source_prefix}/{index}/object_id: duplicate migrated object_id '{object_id}'"
+                ));
+            }
+            if !seen_names.insert(name.clone()) {
+                return Err(format!(
+                    "{source_prefix}/{index}/name: duplicate migrated object name '{name}'"
+                ));
+            }
+            let object_type = match entry
+                .get("type")
+                .or_else(|| entry.get("object_type"))
+                .or_else(|| entry.get("kind"))
+                .and_then(Value::as_str)
+            {
+                Some("antenna") => PhysicsObjectTypeIR::Antenna,
+                Some("solid") => PhysicsObjectTypeIR::Solid,
+                Some("ferromagnet") => PhysicsObjectTypeIR::Ferromagnet,
+                Some("conductor") => PhysicsObjectTypeIR::Conductor,
+                Some("electrode") => PhysicsObjectTypeIR::Electrode,
+                Some("geometry") | None => PhysicsObjectTypeIR::Geometry,
+                Some(other) => {
+                    serde_json::from_value::<PhysicsObjectTypeIR>(Value::String(other.to_string()))
+                        .map_err(|error| {
+                            format!("{source_prefix}/{index}/object_type: {error}")
+                        })?
+                }
+            };
+            let alias_pointer = format!("{source_prefix}/{index}/object_id");
+            alias_table.insert_strict(&object_id, &object_id, &alias_pointer)?;
+            alias_table.insert_strict(&name, &object_id, &format!("{source_prefix}/{index}/name"))?;
+            alias_table.insert_secondary(&geometry_id, &object_id);
+            if let Some(geom_regions) = regions_by_geometry.get(&geometry_id) {
+                for region_name in geom_regions {
+                    alias_table.insert_secondary(region_name, &object_id);
+                }
+            }
+            if matches!(object_type, PhysicsObjectTypeIR::Ferromagnet) {
+                alias_table.ferromagnet_object_ids.insert(object_id.clone());
+            }
+            claimed_geometry_ids.insert(geometry_id.clone());
+            objects.push(PhysicsObjectIR::new(
+                object_id,
+                name,
+                object_type,
+                geometry_id,
+            ));
+        }
+    }
+
     for (name, index) in &geometry_by_name {
-        if magnetic_geometry_ids.contains(name) {
+        if claimed_geometry_ids.contains(name) {
             continue;
         }
         let object_id = object_id_for(name);
@@ -857,24 +1261,19 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
             .get("legacy_object_type")
             .or_else(|| geometry_entries[*index].get("role"))
             .and_then(Value::as_str);
-        let object_type = if hint == Some("antenna") {
-            PhysicsObjectTypeIR::Antenna
-        } else {
-            PhysicsObjectTypeIR::Geometry
+        let object_type = match hint {
+            Some("antenna") => PhysicsObjectTypeIR::Antenna,
+            Some("solid") => PhysicsObjectTypeIR::Solid,
+            _ => PhysicsObjectTypeIR::Geometry,
         };
         let alias_pointer = format!("/geometry/entries/{index}/name");
-        insert_legacy_object_alias(
-            &mut object_id_by_legacy_name,
-            name,
-            &object_id,
-            &alias_pointer,
-        )?;
-        insert_legacy_object_alias(
-            &mut object_id_by_legacy_name,
-            &object_id,
-            &object_id,
-            &alias_pointer,
-        )?;
+        alias_table.insert_strict(name, &object_id, &alias_pointer)?;
+        alias_table.insert_strict(&object_id, &object_id, &alias_pointer)?;
+        if let Some(geom_regions) = regions_by_geometry.get(name) {
+            for region_name in geom_regions {
+                alias_table.insert_secondary(region_name, &object_id);
+            }
+        }
         objects.push(PhysicsObjectIR::new(
             object_id,
             name.clone(),
@@ -882,6 +1281,7 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
             name.clone(),
         ));
     }
+    let object_id_by_legacy_name = alias_table.to_unique_map();
 
     if let Some(object_regions) = root.get_mut("object_regions") {
         let object_regions = object_regions
@@ -896,10 +1296,11 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
                 object_region.get("owner_object").unwrap_or(&Value::Null),
                 &owner_pointer,
             )?;
-            let object_id = object_id_by_legacy_name.get(&legacy_owner).ok_or_else(|| {
-                format!("{owner_pointer}: unresolved legacy object '{legacy_owner}'")
-            })?;
-            object_region.insert("owner_object".to_string(), Value::String(object_id.clone()));
+            let object_id = alias_table.resolve(&legacy_owner, &owner_pointer)?;
+            object_region.insert(
+                "owner_object".to_string(),
+                Value::String(object_id.to_string()),
+            );
         }
     }
 
@@ -921,14 +1322,16 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
             let side_object = side_value
                 .as_object_mut()
                 .ok_or_else(|| format!("/interfaces/{index}/{side}: expected an object"))?;
+            let side_pointer = format!("/interfaces/{index}/{side}/object_id");
             let legacy_owner = required_string(
                 side_object.get("object_id").unwrap_or(&Value::Null),
-                &format!("/interfaces/{index}/{side}/object_id"),
+                &side_pointer,
             )?;
-            let object_id = object_id_by_legacy_name.get(&legacy_owner).ok_or_else(|| {
-                format!("/interfaces/{index}/{side}/object_id: unresolved legacy object '{legacy_owner}'")
-            })?;
-            side_object.insert("object_id".to_string(), Value::String(object_id.clone()));
+            let object_id = alias_table.resolve(&legacy_owner, &side_pointer)?;
+            side_object.insert(
+                "object_id".to_string(),
+                Value::String(object_id.to_string()),
+            );
         }
         interfaces.push(
             serde_json::from_value::<PhysicsInterfaceIR>(Value::Object(interface))
@@ -944,16 +1347,16 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
             let assignment = assignment
                 .as_object_mut()
                 .ok_or_else(|| format!("/material_parameter_fields/{index}: expected an object"))?;
+            let owner_pointer = format!("/material_parameter_fields/{index}/owner_object");
             let legacy_owner = required_string(
                 assignment.get("owner_object").unwrap_or(&Value::Null),
-                &format!("/material_parameter_fields/{index}/owner_object"),
+                &owner_pointer,
             )?;
-            let object_id = object_id_by_legacy_name.get(&legacy_owner).ok_or_else(|| {
-                format!(
-                    "/material_parameter_fields/{index}/owner_object: unresolved legacy object '{legacy_owner}'"
-                )
-            })?;
-            assignment.insert("owner_object".to_string(), Value::String(object_id.clone()));
+            let object_id = alias_table.resolve(&legacy_owner, &owner_pointer)?;
+            assignment.insert(
+                "owner_object".to_string(),
+                Value::String(object_id.to_string()),
+            );
         }
     }
     if let Some(boundary_conditions) = root
@@ -970,20 +1373,95 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
                 .ok_or_else(|| {
                     format!("/surface_boundary_conditions/{index}/surface: expected an object")
                 })?;
+            let owner_pointer = format!("/surface_boundary_conditions/{index}/surface/object_id");
             let legacy_owner = required_string(
                 surface.get("object_id").unwrap_or(&Value::Null),
-                &format!("/surface_boundary_conditions/{index}/surface/object_id"),
+                &owner_pointer,
             )?;
-            let object_id = object_id_by_legacy_name.get(&legacy_owner).ok_or_else(|| {
-                format!(
-                    "/surface_boundary_conditions/{index}/surface/object_id: unresolved legacy object '{legacy_owner}'"
-                )
-            })?;
-            surface.insert("object_id".to_string(), Value::String(object_id.clone()));
+            let object_id = alias_table.resolve(&legacy_owner, &owner_pointer)?;
+            surface.insert(
+                "object_id".to_string(),
+                Value::String(object_id.to_string()),
+            );
+        }
+    }
+    for key in [
+        "elasticity_modules",
+        "magnetoelastic_modules",
+        "acoustic_drives",
+    ] {
+        if let Some(entries_value) = root.get_mut(key) {
+            let entries = entries_value
+                .as_array_mut()
+                .ok_or_else(|| format!("/{key}: expected an array"))?;
+            for (index, entry) in entries.iter_mut().enumerate() {
+                let entry = entry
+                    .as_object_mut()
+                    .ok_or_else(|| format!("/{key}/{index}: expected an object"))?;
+                let owner_pointer = format!("/{key}/{index}/object_id");
+                let legacy_owner = required_string(
+                    entry.get("object_id").unwrap_or(&Value::Null),
+                    &owner_pointer,
+                )?;
+                let object_id = match alias_table.aliases.get(&legacy_owner) {
+                    Some(LegacyOwnerAliasEntry::Unique(id)) => id.as_str(),
+                    Some(LegacyOwnerAliasEntry::Ambiguous(first, second)) => {
+                        return Err(format!(
+                            "{owner_pointer}: ambiguous legacy object alias '{legacy_owner}' resolves to both '{first}' and '{second}'"
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "{owner_pointer}: unresolved legacy object '{legacy_owner}'"
+                        ));
+                    }
+                };
+                entry.insert("object_id".to_string(), Value::String(object_id.to_string()));
+            }
+        }
+    }
+    if let Some(bcs_value) = root.get_mut("mechanical_bcs") {
+        let bcs = bcs_value
+            .as_array_mut()
+            .ok_or_else(|| "/mechanical_bcs: expected an array".to_string())?;
+        for (index, bc_value) in bcs.iter_mut().enumerate() {
+            let bc = bc_value
+                .as_object_mut()
+                .ok_or_else(|| format!("/mechanical_bcs/{index}: expected an object"))?;
+            if let Some(surface) = bc.get("surface").and_then(Value::as_str).map(str::to_string) {
+                if let Some((owner_prefix, face_suffix)) = surface.split_once(':') {
+                    if !owner_prefix.trim().is_empty() && !face_suffix.trim().is_empty() {
+                        let canonical = alias_table.resolve(
+                            owner_prefix,
+                            &format!("/mechanical_bcs/{index}/surface"),
+                        )?;
+                        bc.insert(
+                            "surface".to_string(),
+                            Value::String(format!("{canonical}:{face_suffix}")),
+                        );
+                    }
+                }
+            }
+            if let Some(faces) = bc.get_mut("faces").and_then(Value::as_array_mut) {
+                for (face_idx, face_val) in faces.iter_mut().enumerate() {
+                    if let Some(face_str) = face_val.as_str().map(str::to_string) {
+                        if let Some((owner_prefix, face_suffix)) = face_str.split_once(':') {
+                            if !owner_prefix.trim().is_empty() && !face_suffix.trim().is_empty() {
+                                let canonical = alias_table.resolve(
+                                    owner_prefix,
+                                    &format!("/mechanical_bcs/{index}/faces/{face_idx}"),
+                                )?;
+                                *face_val = Value::String(format!("{canonical}:{face_suffix}"));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
     root.remove("magnets");
+    root.remove("physics_objects");
     root.insert("study".to_string(), migrated_study);
     root.insert(
         "ir_version".to_string(),

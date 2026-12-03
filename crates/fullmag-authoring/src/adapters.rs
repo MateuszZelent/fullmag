@@ -81,6 +81,10 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
         antenna_target_projections: builder.antenna_target_projections.clone(),
         solved_antenna_drives: builder.solved_antenna_drives.clone(),
         antenna_spectrum_requests: builder.antenna_spectrum_requests.clone(),
+        elasticity_modules: builder.elasticity_modules.clone(),
+        magnetoelastic_modules: builder.magnetoelastic_modules.clone(),
+        acoustic_drives: Vec::new(),
+        mechanical_bcs: Vec::new(),
         study: SceneStudyState {
             shared_domain_mesh_source: builder.shared_domain_mesh_source.clone(),
             interactive_session_requested: builder.interactive_session_requested,
@@ -314,6 +318,8 @@ pub fn scene_document_to_script_builder(
         antenna_target_projections: normalized_scene.antenna_target_projections.clone(),
         solved_antenna_drives: normalized_scene.solved_antenna_drives.clone(),
         antenna_spectrum_requests: normalized_scene.antenna_spectrum_requests.clone(),
+        elasticity_modules: normalized_scene.elasticity_modules.clone(),
+        magnetoelastic_modules: normalized_scene.magnetoelastic_modules.clone(),
         excitation_analysis: normalized_scene.current_modules.excitation_analysis.clone(),
     })
 }
@@ -354,11 +360,118 @@ fn material_assets_metadata(scene: &SceneDocument) -> crate::SceneMaterialAssets
     }
 }
 
+fn approx_eq(a: f64, b: f64) -> bool {
+    let scale = a.abs().max(b.abs()).max(1.0);
+    (a - b).abs() <= 1e-12 * scale
+}
+
+fn elasticity_module_matches_properties(
+    properties: &crate::ScriptBuilderMaterialState,
+    module: &fullmag_ir::ObjectElasticityModuleIR,
+    object_id: &str,
+) -> bool {
+    let Ok(derived) = properties.to_elasticity_module_ir(object_id) else {
+        return false;
+    };
+    if !approx_eq(derived.density_kg_m3, module.density_kg_m3) || derived.damping != module.damping {
+        return false;
+    }
+    match (&derived.stiffness, &module.stiffness) {
+        (
+            fullmag_ir::StiffnessTensorIR::Isotropic {
+                lambda_pa: la,
+                mu_pa: ma,
+            },
+            fullmag_ir::StiffnessTensorIR::Isotropic {
+                lambda_pa: lb,
+                mu_pa: mb,
+            },
+        ) => approx_eq(*la, *lb) && approx_eq(*ma, *mb),
+        (left, right) => left == right,
+    }
+}
+
+fn magnetoelastic_module_matches_properties(
+    properties: &crate::ScriptBuilderMaterialState,
+    module: &fullmag_ir::ObjectMagnetoelasticModuleIR,
+    object_id: &str,
+) -> bool {
+    let Ok(derived) = properties.to_magnetoelastic_module_ir(object_id) else {
+        return false;
+    };
+    if derived.include_lattice_rotation != module.include_lattice_rotation
+        || derived.anisotropy_reference != module.anisotropy_reference
+    {
+        return false;
+    }
+    match (&derived.law, &module.law) {
+        (
+            fullmag_ir::MagnetostrictionLawIR::Isotropic { lambda_s: a, .. },
+            fullmag_ir::MagnetostrictionLawIR::Isotropic { lambda_s: b, .. },
+        ) => approx_eq(*a, *b),
+        (
+            fullmag_ir::MagnetostrictionLawIR::Cubic { b1: a1, b2: a2, .. },
+            fullmag_ir::MagnetostrictionLawIR::Cubic { b1, b2, .. },
+        ) => approx_eq(*a1, *b1) && approx_eq(*a2, *b2),
+        (
+            fullmag_ir::MagnetostrictionLawIR::Hexagonal {
+                b1_pa: a1,
+                b2_pa: a2,
+                b3_pa: a3,
+                b4_pa: a4,
+                ..
+            },
+            fullmag_ir::MagnetostrictionLawIR::Hexagonal {
+                b1_pa: b1,
+                b2_pa: b2,
+                b3_pa: b3,
+                b4_pa: b4,
+                ..
+            },
+        ) => approx_eq(*a1, *b1) && approx_eq(*a2, *b2) && approx_eq(*a3, *b3) && approx_eq(*a4, *b4),
+        _ => false,
+    }
+}
+
+fn infer_material_class_from_properties(
+    properties: &crate::ScriptBuilderMaterialState,
+) -> crate::MaterialClass {
+    if properties.has_magnetoelastic_fields() {
+        crate::MaterialClass::Magnetoelastic
+    } else if !properties.has_magnetic_fields() && properties.has_mechanical_fields() {
+        crate::MaterialClass::ElasticSolid
+    } else {
+        crate::MaterialClass::Ferromagnet
+    }
+}
+
 fn restore_material_assets(builder: &ScriptBuilderState, objects: &mut [SceneObject]) -> Vec<SceneMaterialAsset> {
     let Some(metadata) = builder.material_assets.as_ref() else {
-        return builder.geometries.iter().map(|geometry| SceneMaterialAsset {
-            id: material_id_for_geometry(&geometry.name), name: format!("{} material", geometry.name),
-            properties: geometry.material.clone(), references: Vec::new(), source: None,
+        return builder.geometries.iter().zip(objects.iter()).map(|(geometry, object)| {
+            let mut properties = geometry.material.clone();
+            if let Some(el_mod) = builder
+                .elasticity_modules
+                .iter()
+                .find(|module| module.object_id == object.id)
+            {
+                properties.apply_elasticity_module_ir(el_mod);
+            }
+            if let Some(mel_mod) = builder
+                .magnetoelastic_modules
+                .iter()
+                .find(|module| module.object_id == object.id)
+            {
+                properties.apply_magnetoelastic_module_ir(mel_mod);
+            }
+            let material_class = infer_material_class_from_properties(&properties);
+            SceneMaterialAsset {
+                id: material_id_for_geometry(&geometry.name),
+                name: format!("{} material", geometry.name),
+                material_class,
+                properties,
+                references: Vec::new(),
+                source: None,
+            }
         }).collect();
     };
     for (geometry,object) in builder.geometries.iter().zip(objects.iter_mut()) {
@@ -366,8 +479,9 @@ fn restore_material_assets(builder: &ScriptBuilderState, objects: &mut [SceneObj
     }
     let effective = builder.geometries.iter().zip(objects.iter_mut()).map(|(geometry,object)| {
         let mut properties = geometry.material.clone();
-        if let Some(original) = metadata.assignments.get(&object.id)
-            .and_then(|id| metadata.materials.iter().find(|material| &material.id == id)) {
+        let original = metadata.assignments.get(&object.id)
+            .and_then(|id| metadata.materials.iter().find(|material| &material.id == id));
+        if let Some(original) = original {
             use crate::MaterialDmiCoefficient::{Bulk, Interfacial};
             use ScriptBuilderMagneticInteractionKind::{BulkDmi, InterfacialDmi, RotatedInterfacialDmi};
 
@@ -403,6 +517,42 @@ fn restore_material_assets(builder: &ScriptBuilderState, objects: &mut [SceneObj
                 }
             }
         }
+        if let Some(el_mod) = builder
+            .elasticity_modules
+            .iter()
+            .find(|module| module.object_id == object.id)
+        {
+            if let Some(original) = original.filter(|orig| {
+                elasticity_module_matches_properties(&orig.properties, el_mod, &object.id)
+            }) {
+                properties.copy_mechanical_fields_from(&original.properties);
+            } else {
+                properties.apply_elasticity_module_ir(el_mod);
+            }
+        } else if let Some(original) = original {
+            if properties.elastic_symmetry.is_none() && original.properties.has_mechanical_fields() {
+                properties.copy_mechanical_fields_from(&original.properties);
+            }
+        }
+        if let Some(mel_mod) = builder
+            .magnetoelastic_modules
+            .iter()
+            .find(|module| module.object_id == object.id)
+        {
+            if let Some(original) = original.filter(|orig| {
+                magnetoelastic_module_matches_properties(&orig.properties, mel_mod, &object.id)
+            }) {
+                properties.copy_magnetoelastic_fields_from(&original.properties);
+            } else {
+                properties.apply_magnetoelastic_module_ir(mel_mod);
+            }
+        } else if let Some(original) = original {
+            if properties.magnetoelastic_kind.is_none()
+                && original.properties.has_magnetoelastic_fields()
+            {
+                properties.copy_magnetoelastic_fields_from(&original.properties);
+            }
+        }
         properties
     }).collect::<Vec<_>>();
     let mut materials = metadata.materials.clone();
@@ -412,6 +562,34 @@ fn restore_material_assets(builder: &ScriptBuilderState, objects: &mut [SceneObj
             .filter(|(_,object)| metadata.assignments.get(&object.id) == Some(&original.id))
             .map(|(index,object)| (index,object.id.clone())).collect::<Vec<_>>();
         assigned.sort_by(|a,b| a.1.cmp(&b.1));
+        if assigned.is_empty() {
+            // Reconcile non-magnetic solid objects assigned to this material when
+            // builder.elasticity_modules carries updated effective elasticity values.
+            let assigned_solids = metadata
+                .assignments
+                .iter()
+                .filter(|(obj_id, mat_id)| {
+                    *mat_id == &original.id && !objects.iter().any(|object| &object.id == *obj_id)
+                })
+                .map(|(obj_id, _)| obj_id.as_str())
+                .collect::<Vec<_>>();
+            if let Some(solid_id) = assigned_solids.first() {
+                if let Some(el_mod) = builder
+                    .elasticity_modules
+                    .iter()
+                    .find(|module| module.object_id == *solid_id)
+                {
+                    if !elasticity_module_matches_properties(&original.properties, el_mod, solid_id) {
+                        if let Some(material) =
+                            materials.iter_mut().find(|material| material.id == original.id)
+                        {
+                            material.properties.apply_elasticity_module_ir(el_mod);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         let selected = assigned.iter().find(|(index,_)| effective[*index] == original.properties)
             .or(assigned.first());
         let Some((selected_index,_)) = selected else { continue; };
@@ -435,13 +613,23 @@ fn restore_material_assets(builder: &ScriptBuilderState, objects: &mut [SceneObj
             objects[index].material_ref = id;
         }
     }
-    for (geometry,object) in builder.geometries.iter().zip(objects.iter_mut()) {
+    for (index, (geometry, object)) in builder.geometries.iter().zip(objects.iter_mut()).enumerate()
+    {
         if metadata.assignments.contains_key(&object.id) { continue; }
         let stem = material_id_for_geometry(&geometry.name);
         let mut id = stem.clone(); let mut suffix = 1;
         while materials.iter().any(|material| material.id == id) { id = format!("{stem}:{suffix}"); suffix += 1; }
         object.material_ref = id.clone();
-        materials.push(SceneMaterialAsset {id,name:format!("{} material",geometry.name),properties:geometry.material.clone(),references:Vec::new(),source:None});
+        let properties = effective[index].clone();
+        let material_class = infer_material_class_from_properties(&properties);
+        materials.push(SceneMaterialAsset {
+            id,
+            name: format!("{} material", geometry.name),
+            material_class,
+            properties,
+            references: Vec::new(),
+            source: None,
+        });
     }
     materials
 }
@@ -921,6 +1109,18 @@ pub fn scene_document_to_script_builder_overrides(
         "antenna_spectrum_requests": builder.antenna_spectrum_requests.iter()
             .map(|request| serde_json::to_value(request).unwrap_or(Value::Null))
             .collect::<Vec<_>>(),
+        "elasticity_modules": scene.elasticity_modules.iter()
+            .map(|module| serde_json::to_value(module).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
+        "magnetoelastic_modules": scene.magnetoelastic_modules.iter()
+            .map(|module| serde_json::to_value(module).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
+        "acoustic_drives": scene.acoustic_drives.iter()
+            .map(|drive| serde_json::to_value(drive).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
+        "mechanical_bcs": scene.mechanical_bcs.iter()
+            .map(|bc| serde_json::to_value(bc).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
         "excitation_analysis": builder.excitation_analysis.as_ref().map(|analysis| serde_json::json!({
             "source": analysis.source,
             "method": analysis.method,
@@ -1207,6 +1407,53 @@ fn geometry_override_value(geo: &ScriptBuilderGeometryEntry) -> Value {
     }
     if let Some(kc3) = geo.material.kc3 {
         material_map.insert("Kc3".to_string(), Value::from(kc3));
+    }
+    for (key, value) in [
+        ("density_kg_m3", geo.material.density_kg_m3),
+        ("youngs_modulus_pa", geo.material.youngs_modulus_pa),
+        ("poissons_ratio", geo.material.poissons_ratio),
+        ("c11_pa", geo.material.c11_pa),
+        ("c12_pa", geo.material.c12_pa),
+        ("c44_pa", geo.material.c44_pa),
+        ("c13_pa", geo.material.c13_pa),
+        ("c33_pa", geo.material.c33_pa),
+        ("c14_pa", geo.material.c14_pa),
+        (
+            "mechanical_damping_eta_m_per_s",
+            geo.material.mechanical_damping_eta_m_per_s,
+        ),
+        ("b1_j_m3", geo.material.b1_j_m3),
+        ("b2_j_m3", geo.material.b2_j_m3),
+        ("b3_j_m3", geo.material.b3_j_m3),
+        ("b4_j_m3", geo.material.b4_j_m3),
+        ("lambda_s", geo.material.lambda_s),
+        ("lambda_100", geo.material.lambda_100),
+        ("lambda_111", geo.material.lambda_111),
+    ] {
+        if let Some(v) = value {
+            material_map.insert(key.to_string(), Value::from(v));
+        }
+    }
+    if let Some(sym) = geo.material.elastic_symmetry {
+        material_map.insert(
+            "elastic_symmetry".to_string(),
+            serde_json::to_value(sym).unwrap_or(Value::Null),
+        );
+    }
+    if let Some(kind) = geo.material.magnetoelastic_kind {
+        material_map.insert(
+            "magnetoelastic_kind".to_string(),
+            serde_json::to_value(kind).unwrap_or(Value::Null),
+        );
+    }
+    if let Some(aniso_ref) = geo.material.anisotropy_reference {
+        material_map.insert(
+            "anisotropy_reference".to_string(),
+            serde_json::to_value(aniso_ref).unwrap_or(Value::Null),
+        );
+    }
+    if let Some(rot) = geo.material.include_lattice_rotation {
+        material_map.insert("include_lattice_rotation".to_string(), Value::Bool(rot));
     }
     map.insert("material".to_string(), Value::Object(material_map));
     map.insert(
@@ -1687,7 +1934,7 @@ fn builder_fdm_from_scene(
     })
 }
 
-const INTERACTION_ORDER: [ScriptBuilderMagneticInteractionKind; 7] = [
+const INTERACTION_ORDER: [ScriptBuilderMagneticInteractionKind; 9] = [
     ScriptBuilderMagneticInteractionKind::Exchange,
     ScriptBuilderMagneticInteractionKind::Demag,
     ScriptBuilderMagneticInteractionKind::InterfacialDmi,
@@ -1695,6 +1942,8 @@ const INTERACTION_ORDER: [ScriptBuilderMagneticInteractionKind; 7] = [
     ScriptBuilderMagneticInteractionKind::BulkDmi,
     ScriptBuilderMagneticInteractionKind::UniaxialAnisotropy,
     ScriptBuilderMagneticInteractionKind::CubicAnisotropy,
+    ScriptBuilderMagneticInteractionKind::Elasticity,
+    ScriptBuilderMagneticInteractionKind::Magnetoelastic,
 ];
 
 fn ensure_object_physics_stack(
@@ -1876,6 +2125,18 @@ fn normalize_interaction_entry(
                 kind: ScriptBuilderMagneticInteractionKind::CubicAnisotropy,
                 enabled: entry.enabled,
                 params: Some(Value::Object(params)),
+            }
+        }
+        ScriptBuilderMagneticInteractionKind::Elasticity => ScriptBuilderMagneticInteractionEntry {
+            kind: ScriptBuilderMagneticInteractionKind::Elasticity,
+            enabled: entry.enabled,
+            params: Some(Value::Object(params_map(entry.params.as_ref()))),
+        },
+        ScriptBuilderMagneticInteractionKind::Magnetoelastic => {
+            ScriptBuilderMagneticInteractionEntry {
+                kind: ScriptBuilderMagneticInteractionKind::Magnetoelastic,
+                enabled: entry.enabled,
+                params: Some(Value::Object(params_map(entry.params.as_ref()))),
             }
         }
     }
@@ -3286,14 +3547,8 @@ mod tests {
                 material: ScriptBuilderMaterialState {
                     ms: Some(752e3),
                     aex: Some(15.5e-12),
-                    alpha: 0.1,
-                    dind: None,
-                    dbulk: None,
-                    ku1: None,
-                    ku2: None,
-                    kc1: None,
-                    kc2: None,
-                    kc3: None,
+                    alpha: Some(0.1),
+                    ..Default::default()
                 },
                 magnetization: ScriptBuilderMagnetizationState {
                     kind: "sampled".to_string(),
@@ -3511,6 +3766,8 @@ mod tests {
             antenna_target_projections: Vec::new(),
             solved_antenna_drives: Vec::new(),
             antenna_spectrum_requests: Vec::new(),
+            elasticity_modules: Vec::new(),
+            magnetoelastic_modules: Vec::new(),
             excitation_analysis: Some(crate::ScriptBuilderExcitationAnalysisState {
                 source: "cpw_1".to_string(),
                 method: "dispersion".to_string(),
@@ -5933,6 +6190,213 @@ mod tests {
         for key in ["algorithm_2d", "algorithm_3d", "compute_quality", "per_element_quality"] {
             assert_eq!(wire[key], explicit[key]);
         }
+    }
+
+    #[test]
+    fn magnetoelastic_and_elastic_solid_material_assets_roundtrip_and_respect_active_modules() {
+        let mut builder = sample_builder();
+        builder.geometries[0].object_regions.clear();
+        builder.geometries[0].allocated_region_ids.clear();
+        let mut scene = scene_document_from_script_builder(&builder);
+        scene.objects[0].id = "yig_film".into();
+        scene.materials[0].material_class = crate::MaterialClass::Magnetoelastic;
+        scene.materials[0].properties.density_kg_m3 = Some(5170.0);
+        scene.materials[0].properties.elastic_symmetry =
+            Some(crate::MaterialElasticSymmetry::Cubic);
+        scene.materials[0].properties.c11_pa = Some(269.0e9);
+        scene.materials[0].properties.c12_pa = Some(107.7e9);
+        scene.materials[0].properties.c44_pa = Some(76.4e9);
+        scene.materials[0].properties.magnetoelastic_kind =
+            Some(crate::MaterialMagnetoelasticKind::Cubic);
+        scene.materials[0].properties.b1_j_m3 = Some(0.348e6);
+        scene.materials[0].properties.b2_j_m3 = Some(0.696e6);
+        scene.materials[0].properties.anisotropy_reference =
+            Some(crate::MaterialAnisotropyReference::StressFree);
+        scene.materials[0].properties.include_lattice_rotation = Some(true);
+
+        // Also attach an ElasticSolid material to a solid substrate object.
+        let mut solid = scene.objects[0].clone();
+        solid.id = "ggg_substrate".into();
+        solid.name = "GGG Substrate".into();
+        solid.role = "solid".into();
+        solid.material_ref = "mat:ggg".into();
+        solid.magnetization_ref = None;
+        solid.physics_stack.clear();
+        scene.objects.push(solid);
+        scene.materials.push(SceneMaterialAsset {
+            id: "mat:ggg".into(),
+            name: "GGG".into(),
+            material_class: crate::MaterialClass::ElasticSolid,
+            properties: ScriptBuilderMaterialState {
+                density_kg_m3: Some(7080.0),
+                elastic_symmetry: Some(crate::MaterialElasticSymmetry::Cubic),
+                c11_pa: Some(285.7e9),
+                c12_pa: Some(114.9e9),
+                c44_pa: Some(90.2e9),
+                ..Default::default()
+            },
+            source: None,
+            references: Vec::new(),
+        });
+
+        // 1. Round-trip with inactive mechanics on the magnet preserves saved magnetoelastic
+        //    properties AND solid material assignment provenance.
+        let mut exported = scene_document_to_script_builder(&scene).unwrap();
+        // Simulate Python DSL stripping inactive mechanics fields from magnetic body material.
+        exported.geometries[0].material.density_kg_m3 = None;
+        exported.geometries[0].material.elastic_symmetry = None;
+        exported.geometries[0].material.c11_pa = None;
+        exported.geometries[0].material.c12_pa = None;
+        exported.geometries[0].material.c44_pa = None;
+        exported.geometries[0].material.magnetoelastic_kind = None;
+        exported.geometries[0].material.b1_j_m3 = None;
+        exported.geometries[0].material.b2_j_m3 = None;
+        let restored = scene_document_from_script_builder(&exported);
+        let restored_yig = restored
+            .materials
+            .iter()
+            .find(|m| m.id == restored.objects[0].material_ref)
+            .unwrap();
+        assert_eq!(restored_yig.material_class, crate::MaterialClass::Magnetoelastic);
+        assert_eq!(restored_yig.properties.density_kg_m3, Some(5170.0));
+        assert_eq!(restored_yig.properties.b1_j_m3, Some(0.348e6));
+        let restored_ggg = restored
+            .materials
+            .iter()
+            .find(|m| m.id == "mat:ggg")
+            .unwrap();
+        assert_eq!(restored_ggg.material_class, crate::MaterialClass::ElasticSolid);
+        assert_eq!(restored_ggg.properties.c11_pa, Some(285.7e9));
+
+        // 2. When active elasticity/magnetoelastic modules exist in builder, effective DSL values win.
+        exported.elasticity_modules.push(fullmag_ir::ObjectElasticityModuleIR {
+            id: "yig_film_elasticity".into(),
+            object_id: "yig_film".into(),
+            density_kg_m3: 5200.0,
+            stiffness: fullmag_ir::StiffnessTensorIR::Cubic {
+                c11_pa: 270.0e9,
+                c12_pa: 108.0e9,
+                c44_pa: 77.0e9,
+            },
+            crystal_rotation_so3: None,
+            damping: fullmag_ir::MechanicalDampingIR::None,
+            absorbing_boundary: None,
+            thermal_bath_enabled: false,
+        });
+        exported.magnetoelastic_modules.push(fullmag_ir::ObjectMagnetoelasticModuleIR {
+            id: "yig_film_mel".into(),
+            object_id: "yig_film".into(),
+            law: fullmag_ir::MagnetostrictionLawIR::Cubic {
+                name: "yig_film_mel".into(),
+                b1: 0.4e6,
+                b2: 0.7e6,
+            },
+            include_lattice_rotation: false,
+            include_shape_rotation: false,
+            include_barnett_gyromagnetic: false,
+            anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::Clamped,
+        });
+        let restored_active = scene_document_from_script_builder(&exported);
+        let active_yig = restored_active
+            .materials
+            .iter()
+            .find(|m| m.id == restored_active.objects[0].material_ref)
+            .unwrap();
+        assert_eq!(active_yig.properties.density_kg_m3, Some(5200.0));
+        assert_eq!(active_yig.properties.c11_pa, Some(270.0e9));
+        assert_eq!(active_yig.properties.b1_j_m3, Some(0.4e6));
+        assert_eq!(
+            active_yig.properties.anisotropy_reference,
+            Some(crate::MaterialAnisotropyReference::Clamped)
+        );
+        assert_eq!(active_yig.properties.include_lattice_rotation, Some(false));
+    }
+
+    #[test]
+    fn unassigned_geometries_preserve_active_mechanics_when_material_assets_metadata_is_present() {
+        let mut builder = sample_builder();
+        builder.geometries[0].object_regions.clear();
+        builder.geometries[0].allocated_region_ids.clear();
+        let scene = scene_document_from_script_builder(&builder);
+        let mut exported = scene_document_to_script_builder(&scene).unwrap();
+        assert!(exported.material_assets.is_some());
+
+        // Add a newly authored magnetoelastic geometry absent from metadata.assignments.
+        let mut unassigned_mel = exported.geometries[0].clone();
+        unassigned_mel.name = "unassigned_yig".into();
+        unassigned_mel.object_id = Some("unassigned_yig".into());
+        unassigned_mel.material = ScriptBuilderMaterialState {
+            ms: Some(140_000.0),
+            aex: Some(3.7e-12),
+            alpha: Some(1e-4),
+            ..Default::default()
+        };
+        exported.geometries.push(unassigned_mel);
+        exported.elasticity_modules.push(fullmag_ir::ObjectElasticityModuleIR {
+            id: "unassigned_yig_elasticity".into(),
+            object_id: "unassigned_yig".into(),
+            density_kg_m3: 5170.0,
+            stiffness: fullmag_ir::StiffnessTensorIR::Cubic {
+                c11_pa: 269.0e9,
+                c12_pa: 107.7e9,
+                c44_pa: 76.4e9,
+            },
+            crystal_rotation_so3: None,
+            damping: fullmag_ir::MechanicalDampingIR::None,
+            absorbing_boundary: None,
+            thermal_bath_enabled: false,
+        });
+        exported.magnetoelastic_modules.push(fullmag_ir::ObjectMagnetoelasticModuleIR {
+            id: "unassigned_yig_mel".into(),
+            object_id: "unassigned_yig".into(),
+            law: fullmag_ir::MagnetostrictionLawIR::Cubic {
+                name: "unassigned_yig_mel".into(),
+                b1: 0.348e6,
+                b2: 0.696e6,
+            },
+            include_lattice_rotation: true,
+            include_shape_rotation: false,
+            include_barnett_gyromagnetic: false,
+            anisotropy_reference: fullmag_ir::AnisotropyReferenceIR::StressFree,
+        });
+
+        // Also add an unassigned pure-elastic geometry (no magnetic fields) with active elasticity.
+        let mut unassigned_solid = exported.geometries[0].clone();
+        unassigned_solid.name = "unassigned_ggg".into();
+        unassigned_solid.object_id = Some("unassigned_ggg".into());
+        unassigned_solid.material = ScriptBuilderMaterialState::default();
+        exported.geometries.push(unassigned_solid);
+        exported.elasticity_modules.push(fullmag_ir::ObjectElasticityModuleIR {
+            id: "unassigned_ggg_elasticity".into(),
+            object_id: "unassigned_ggg".into(),
+            density_kg_m3: 7080.0,
+            stiffness: fullmag_ir::StiffnessTensorIR::Cubic {
+                c11_pa: 285.7e9,
+                c12_pa: 114.9e9,
+                c44_pa: 90.2e9,
+            },
+            crystal_rotation_so3: None,
+            damping: fullmag_ir::MechanicalDampingIR::None,
+            absorbing_boundary: None,
+            thermal_bath_enabled: false,
+        });
+
+        let restored = scene_document_from_script_builder(&exported);
+
+        let mel_obj = restored.objects.iter().find(|o| o.id == "unassigned_yig").unwrap();
+        let mel_mat = restored.materials.iter().find(|m| m.id == mel_obj.material_ref).unwrap();
+        assert_eq!(mel_mat.material_class, crate::MaterialClass::Magnetoelastic);
+        assert_eq!(mel_mat.properties.density_kg_m3, Some(5170.0));
+        assert_eq!(mel_mat.properties.c11_pa, Some(269.0e9));
+        assert_eq!(mel_mat.properties.b1_j_m3, Some(0.348e6));
+        assert_eq!(mel_mat.properties.b2_j_m3, Some(0.696e6));
+
+        let solid_obj = restored.objects.iter().find(|o| o.id == "unassigned_ggg").unwrap();
+        let solid_mat = restored.materials.iter().find(|m| m.id == solid_obj.material_ref).unwrap();
+        assert_eq!(solid_mat.material_class, crate::MaterialClass::ElasticSolid);
+        assert_eq!(solid_mat.properties.density_kg_m3, Some(7080.0));
+        assert_eq!(solid_mat.properties.c11_pa, Some(285.7e9));
+        assert!(solid_mat.properties.ms.is_none());
     }
 
 }

@@ -181,7 +181,7 @@ class PeriodicAntidotRelaxationExampleTests(unittest.TestCase):
 
         metadata = payload["ir"]["problem_meta"]["runtime_metadata"]
         self.assertEqual(metadata["runtime_selection"]["backend"], "fem")
-        self.assertEqual(metadata["runtime_selection"]["device"], "cuda")
+        self.assertEqual(metadata["runtime_selection"]["device"], "gpu")
         self.assertEqual(metadata["mesh_workflow"]["domain_mesh_mode"], "generated_shared_domain_mesh")
         self.assertEqual(
             metadata["mesh_workflow"]["default_mesh"]["periodic_pair_ids"],
@@ -222,7 +222,7 @@ class PeriodicAntidotRelaxationExampleTests(unittest.TestCase):
             payload["stages"][0]["ir"]["problem_meta"]["runtime_metadata"][
                 "runtime_selection"
             ]["device"],
-            "cuda",
+            "gpu",
         )
         self.assertEqual(minimize["kind"], "relaxation")
         self.assertEqual(minimize["algorithm"], "projected_gradient_bb")
@@ -357,36 +357,31 @@ class PeriodicAntidotRelaxationExampleTests(unittest.TestCase):
                 "fft_response",
             ],
         )
-        sampling = payload["stages"][5]["ir"]["study"]["sampling"]
+        run = payload["stages"][5]
+        dynamics = run["ir"]["study"]["dynamics"]
+        self.assertEqual(dynamics["integrator"], "rk45")
+        self.assertIsNone(dynamics["fixed_timestep"])
+        sampling = run["ir"]["study"]["sampling"]
         table_autosave = sampling["table_autosave"]
-        if "sample_period_policy" in table_autosave:
-            self.assertEqual(
-                table_autosave["sample_period_policy"],
-                {"kind": "auto_sinc_cutoff", "nyquist_guard_factor": 1.3},
-            )
-        else:
-            self.assertAlmostEqual(table_autosave["sample_period_s"], 5e-13)
-        self.assertEqual(sampling["table_autosave"]["quantities"], ["t", "mx", "my", "mz"])
+        policy = {"kind": "auto_sinc_cutoff", "nyquist_guard_factor": 1.3}
+        self.assertEqual(table_autosave["sample_period_policy"], policy)
+        self.assertEqual(table_autosave["quantities"], ["t", "mx", "my", "mz"])
         output = sampling["outputs"][0]
-        self.assertEqual(output["name"], "m")
-        if output["kind"] == "field_auto":
-            self.assertEqual(
-                output["sample_period_policy"],
-                {"kind": "auto_sinc_cutoff", "nyquist_guard_factor": 1.3},
-            )
-        else:
-            self.assertEqual(output, {"kind": "field", "name": "m", "every_seconds": 5e-13})
+        self.assertEqual(output, {"kind": "field_auto", "name": "m", "sample_period_policy": policy})
+        period_s = 1 / (2 * policy["nyquist_guard_factor"] * drive["waveform"]["cutoff_hz"])
+        self.assertLess(dynamics["adaptive_timestep"]["dt_max"], period_s)
+        self.assertGreaterEqual(math.ceil(run["default_until_seconds"] / period_s), 4)
         response = payload["stages"][5]["ir"]["problem_meta"]["runtime_metadata"][
             "spin_wave_response"
         ]
         self.assertEqual(response["analysis"], "gamma")
         self.assertEqual(response["schema_version"], "spin_wave_response.request.v1")
 
-    def test_time_domain_k0_example_exports_automatic_sampling_from_a_temp_copy(self) -> None:
+    def test_time_domain_k0_example_exports_an_explicit_sampling_period(self) -> None:
         source = EXAMPLES["exchange_coupled_time_domain_k0"].read_text(encoding="utf-8")
-        automatic_source, replacements = re.subn(
+        explicit_source, replacements = re.subn(
             r"(?m)^t_sampling\s*=.*$",
-            't_sampling = "auto"',
+            "t_sampling = 5e-13",
             source,
             count=1,
         )
@@ -394,7 +389,7 @@ class PeriodicAntidotRelaxationExampleTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             script_path = Path(tmp_dir) / EXAMPLES["exchange_coupled_time_domain_k0"].name
-            script_path.write_text(automatic_source, encoding="utf-8")
+            script_path.write_text(explicit_source, encoding="utf-8")
             stdout = io.StringIO()
             with contextlib.redirect_stdout(stdout):
                 exit_code = runtime_helper.main(
@@ -416,15 +411,9 @@ class PeriodicAntidotRelaxationExampleTests(unittest.TestCase):
         payload = json.loads(stdout.getvalue())
         table_action = payload["stages"][2]["action"]["table_autosave"]
         field_action = payload["stages"][3]["action"]["output"]
-        self.assertEqual(
-            table_action["sample_period_policy"],
-            {"kind": "auto_sinc_cutoff", "nyquist_guard_factor": 1.3},
-        )
-        self.assertEqual(field_action["kind"], "field_auto")
-        self.assertEqual(
-            field_action["sample_period_policy"],
-            {"kind": "auto_sinc_cutoff", "nyquist_guard_factor": 1.3},
-        )
+        self.assertEqual(table_action["sample_period_s"], 5e-13)
+        self.assertNotIn("sample_period_policy", table_action)
+        self.assertEqual(field_action, {"kind": "field", "name": "m", "every_seconds": 5e-13})
 
     def test_air_gap_scenario_relaxes_centered_periodic_antidot_without_exchange_coupling(self) -> None:
         self.assert_example_is_plain_python("air_gap")
@@ -478,12 +467,41 @@ class PeriodicAntidotRelaxationExampleTests(unittest.TestCase):
         self.assertEqual(study["algorithm"], "projected_gradient_bb")
         self.assertEqual(study["stop"]["max_steps"], 120)
         self.assertEqual(study["stop"]["torque_tolerance_apm"], 5.0e2)
-        self.assert_study_saves_equilibrium_and_demag_fields(study)
-        self.assert_table_logs_pbc_sensitive_quantities(study)
+        sampling = study["sampling"]
+        self.assertNotIn("table_autosave", sampling)
+        self.assertEqual(sampling["outputs"], [])
+        autosave = sampling["stage_autosave"]
+        self.assertEqual(
+            autosave["table"],
+            {
+                "kind": "table_autosave",
+                "table_id": "default",
+                "every_steps": 10,
+                "quantities": [
+                    "t",
+                    "step",
+                    "mx",
+                    "my",
+                    "mz",
+                    "e_ex",
+                    "e_demag",
+                    "e_total",
+                    "max_h_demag",
+                    "max_torque",
+                ],
+            },
+        )
+        self.assertCountEqual(
+            autosave["fields"],
+            [
+                {"kind": "field_autosave", "quantity": name, "every_steps": 10}
+                for name in ("m", "H_demag", "H_eff", "demag_phi")
+            ],
+        )
 
         metadata = payload["ir"]["problem_meta"]["runtime_metadata"]
         self.assertEqual(metadata["runtime_selection"]["backend"], "fem")
-        self.assertEqual(metadata["runtime_selection"]["device"], "cuda")
+        self.assertEqual(metadata["runtime_selection"]["device"], "gpu")
         self.assert_scenario_metadata(
             metadata,
             scenario="uniform_slab",

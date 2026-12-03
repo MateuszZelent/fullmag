@@ -2978,6 +2978,21 @@ struct ContinuationStageSource {
     is_relaxation: bool,
 }
 
+fn resolve_previous_mechanical_equilibrium(
+    request: &fullmag_ir::EquilibriumMechanicalStateIR,
+    previous: Option<&fullmag_ir::EquilibriumMechanicalStateIR>,
+) -> Result<fullmag_ir::EquilibriumMechanicalStateIR> {
+    let source = previous.ok_or_else(|| {
+        anyhow!("InvalidEquilibriumMechanicalState: previous_relax has no converged quasistatic displacement at its final step")
+    })?;
+    if let Some(expected) = &request.u0_sha256 {
+        if !source.u0_sha256.as_ref().is_some_and(|actual| actual.eq_ignore_ascii_case(expected)) {
+            bail!("InvalidEquilibriumMechanicalState: previous_relax displacement does not match the requested u0_sha256");
+        }
+    }
+    Ok(source.clone())
+}
+
 fn accepted_relax_handoff_for_eigen_stage(
     backend_plan: &BackendPlanIR,
     continuation_magnetization: Option<&[[f64; 3]]>,
@@ -3507,7 +3522,10 @@ fn fem_mesh_payload_from_backend_plan(
         BackendPlanIR::Fem(fem) => Some(fullmag_runner::FemMeshPayload::from(fem)),
         BackendPlanIR::FemEigen(fem) => Some(fullmag_runner::FemMeshPayload::from(fem)),
         BackendPlanIR::FemFrequencyResponse(fem) => Some(fullmag_runner::FemMeshPayload::from(fem)),
-        BackendPlanIR::Fdm(_) | BackendPlanIR::FdmMultilayer(_)
+        BackendPlanIR::Fdm(_)
+        | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => None,
     }
 }
@@ -3798,7 +3816,10 @@ fn adaptive_remesh_backend_legality_reason(backend_plan: &BackendPlanIR) -> Opti
         BackendPlanIR::Fem(plan) => Some(plan.domain_mesh_mode),
         BackendPlanIR::FemEigen(plan) => Some(plan.domain_mesh_mode),
         BackendPlanIR::FemFrequencyResponse(plan) => Some(plan.domain_mesh_mode),
-        BackendPlanIR::Fdm(_) | BackendPlanIR::FdmMultilayer(_)
+        BackendPlanIR::Fdm(_)
+        | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => None,
     };
     matches!(
@@ -4192,7 +4213,11 @@ pub(super) fn prepare_solved_antenna_drive_activation(
         BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => {
             bail!("retained-current H-only inspection is not a qualified solved LLG drive basis")
         }
-        BackendPlanIR::AntennaFieldOnly(_) | BackendPlanIR::FemEigen(_) | BackendPlanIR::FemFrequencyResponse(_) => {
+        BackendPlanIR::AntennaFieldOnly(_)
+        | BackendPlanIR::FemEigen(_)
+        | BackendPlanIR::FemFrequencyResponse(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_) => {
             bail!("solved antenna drives are supported only by the FEM time-evolution LLG lane")
         }
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
@@ -4300,6 +4325,8 @@ pub(super) fn attach_solved_antenna_drive_bases(
         | BackendPlanIR::AntennaFieldOnly(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::FemEigen(_)
         | BackendPlanIR::FemFrequencyResponse(_) => unreachable!(
             "backend lane was validated before antenna solution assets were materialized"
@@ -6802,6 +6829,36 @@ fn renormalize_magnetization(values: &mut [[f64; 3]]) {
     }
 }
 
+struct AdaptiveRelaxationPass {
+    directory: PathBuf,
+    final_step: Option<fullmag_runner::StepStats>,
+}
+
+fn completed_quasistatic_state(
+    plan: &BackendPlanIR,
+    result: &fullmag_runner::RunResult,
+    directory: &Path,
+    adaptive_pass: Option<&AdaptiveRelaxationPass>,
+    run_id: &str,
+    stage_id: &str,
+) -> Result<Option<fullmag_ir::EquilibriumMechanicalStateIR>> {
+    if result.status != fullmag_runner::RunStatus::Completed ||
+        !result.completion.as_ref().is_some_and(|c| c.status == "completed" && c.converged)
+    {
+        return Ok(None);
+    }
+    // Adaptive stage history uses offset steps. Field files use the native
+    // step of the final remeshed solve in the directory owned by that solve.
+    let (directory, final_step) = match adaptive_pass {
+        Some(pass) => (pass.directory.as_path(), pass.final_step.as_ref()),
+        None => (directory, result.steps.last()),
+    };
+    let Some(last) = final_step else { return Ok(None); };
+    fullmag_runner::mechanical_equilibrium::capture_quasistatic(
+        plan, last, &result.final_magnetization, directory, run_id, stage_id,
+    ).map_err(|error| anyhow!(error.message))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_execute_adaptive_relaxation_followup_passes(
     stage: &mut ResolvedScriptStage,
@@ -6822,12 +6879,12 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
     current_fem_mesh_override: &mut Option<fullmag_ir::MeshIR>,
     current_fem_hmax_override: &mut Option<f64>,
     current_adaptive_runtime_state: &mut Option<serde_json::Value>,
-) -> Result<bool> {
+) -> Result<Option<AdaptiveRelaxationPass>> {
     let Some(settings) = adaptive_mesh_settings(&stage.ir) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !settings.enabled || settings.policy != "auto" || settings.max_passes == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     if let Some(reason) = adaptive_remesh_backend_legality_reason(&execution_plan.backend_plan) {
         return Err(anyhow!(
@@ -6844,17 +6901,17 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
             "warning",
             "Adaptive mesh auto policy is currently implemented only for FEM relaxation stages",
         );
-        return Ok(false);
+        return Ok(None);
     }
     if stage.ir.geometry.entries.len() != 1 {
         live_workspace.push_log(
             "warning",
             "Adaptive mesh auto policy currently requires exactly one geometry entry",
         );
-        return Ok(false);
+        return Ok(None);
     }
     if !matches!(stage_result.status, fullmag_runner::RunStatus::Completed) {
-        return Ok(false);
+        return Ok(None);
     }
     let runtime_engine = fullmag_runner::resolve_runtime_engine(&stage.ir)
         .map_err(|error| anyhow!(error.message))?;
@@ -6866,7 +6923,7 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
                 runtime_engine.engine_label
             ),
         );
-        return Ok(false);
+        return Ok(None);
     }
     let resolved_convergence_metric =
         resolve_adaptive_convergence_metric(&settings.convergence_metric).map_err(|reason| {
@@ -6894,7 +6951,7 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
             .get("stage_start_time_s")
             .and_then(serde_json::Value::as_f64)
             .unwrap_or(0.0));
-    let mut mutated = false;
+    let mut last_pass = None;
     let mut previous_solve_summary: Option<RelaxationSolveSummary> = None;
     let torque_mode = torque_display_mode(&stage.ir);
     let indicator_effective = match settings.indicator.as_str() {
@@ -6909,7 +6966,7 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
                     unsupported
                 ),
             );
-            return Ok(false);
+            return Ok(None);
         }
     };
 
@@ -7207,7 +7264,6 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
         // Commit only after transfer, marker propagation, IR validation and replanning succeed.
         *stage = candidate_stage;
         *execution_plan = candidate_execution_plan;
-        mutated = true;
         *current_mesh_quality = remesh_result.quality.clone();
         *current_fem_mesh_override = Some(new_mesh.clone());
         *current_fem_hmax_override = Some(remesh_hmax);
@@ -7343,7 +7399,7 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
         if let Some(mut heartbeat) = stage_heartbeat.take() {
             heartbeat.finish();
         }
-        let pass_result = pass_result.map_err(|error| anyhow!(error.message))?;
+        let mut pass_result = pass_result.map_err(|error| anyhow!(error.message))?;
 
         let pass_steps = offset_step_stats(&pass_result.steps, local_step_offset, 0.0);
         if let Some(last) = pass_steps.last() {
@@ -7353,6 +7409,11 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
         stage_result.steps.extend(pass_steps);
         stage_result.final_magnetization = pass_result.final_magnetization;
         stage_result.status = pass_result.status;
+        stage_result.completion = pass_result.completion;
+        last_pass = Some(AdaptiveRelaxationPass {
+            directory: pass_output_dir,
+            final_step: pass_result.steps.pop(),
+        });
         *stage_fem_mesh_asset = Some(remeshed_mesh_asset);
 
         eprintln!(
@@ -7364,7 +7425,7 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
         );
     }
 
-    Ok(mutated)
+    Ok(last_pass)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7656,6 +7717,8 @@ fn backend_plan_family(backend_plan: &BackendPlanIR) -> &'static str {
         BackendPlanIR::AntennaExternalLeadInspection(_) => "antenna_external_lead_inspection",
         BackendPlanIR::Fdm(_) => "fdm",
         BackendPlanIR::FdmMultilayer(_) => "fdm_multilayer",
+        BackendPlanIR::FdmEigen(_) => "fdm_eigen",
+        BackendPlanIR::FdmFrequencyResponse(_) => "fdm_frequency_response",
         BackendPlanIR::Fem(_) => "fem",
         BackendPlanIR::FemEigen(_) => "fem_eigen",
         BackendPlanIR::FemFrequencyResponse(_) => "fem_frequency_response",
@@ -8015,6 +8078,8 @@ fn current_stage_magnetization_vectors(
         BackendPlanIR::Fem(fem) => fem.initial_magnetization.clone(),
         BackendPlanIR::FemEigen(fem) => fem.equilibrium_magnetization.clone(),
         BackendPlanIR::FemFrequencyResponse(fem) => fem.equilibrium_magnetization.clone(),
+        BackendPlanIR::FdmEigen(fdm) => fdm.fdm_base.initial_magnetization.clone(),
+        BackendPlanIR::FdmFrequencyResponse(fdm) => fdm.fdm_base.initial_magnetization.clone(),
     }
 }
 
@@ -10357,6 +10422,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     let mut continuation_certified_fields: Option<fullmag_runner::CertifiedFemEquilibriumFields> =
         None;
     let mut continuation_relax_handoff: Option<fullmag_runner::AcceptedFemRelaxStageHandoff> = None;
+    let mut continuation_equilibrium_mechanics: Option<fullmag_ir::EquilibriumMechanicalStateIR> =
+        None;
     let mut start_solver_command_id: Option<String> = None;
     // The first solver command may be consumed by the wait-for-compute gate
     // before the regular interactive command loop starts. Keep the applied
@@ -11616,6 +11683,31 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 }
             }
         }
+        // Resolve certified equilibrium_mechanics handoff from a prior converged coupled relax stage
+        // when the stage explicitly requests `u0_tensor_id == "stage_handoff:previous_relax"`.
+        match &mut stage.ir.study {
+            fullmag_ir::StudyIR::Eigenmodes {
+                include_mechanics: true,
+                equilibrium_mechanics,
+                ..
+            }
+            | fullmag_ir::StudyIR::FrequencyResponse {
+                include_mechanics: true,
+                equilibrium_mechanics,
+                ..
+            } => {
+                let requested = equilibrium_mechanics.as_ref()
+                    .or(stage.ir.equilibrium_mechanical_state.as_ref());
+                if let Some(request) = requested.filter(|eq| {
+                    eq.u0_tensor_id.trim().eq_ignore_ascii_case("stage_handoff:previous_relax")
+                }) {
+                    *equilibrium_mechanics = Some(resolve_previous_mechanical_equilibrium(
+                        request, continuation_equilibrium_mechanics.as_ref(),
+                    )?);
+                }
+            }
+            _ => {}
+        }
         let stage_plan_reusable = stage.ir == materialized_stage_ir;
         if !stage_plan_reusable {
             validate_ir(&stage.ir)?;
@@ -11655,14 +11747,32 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         if !antenna_external_lead_inspection::is_carrier(&execution_plan) {
             emit_initial_state_warnings(Some(&live_workspace), &stage.ir, &execution_plan)?;
         }
-        let use_live_callback = matches!(
-            &execution_plan.backend_plan,
-            BackendPlanIR::Fdm(_)
-                | BackendPlanIR::FdmMultilayer(_)
-                | BackendPlanIR::Fem(_)
-                | BackendPlanIR::FemEigen(_)
-                | BackendPlanIR::FemFrequencyResponse(_)
-        );
+        let has_bidirectional_mechanics = match &execution_plan.backend_plan {
+            BackendPlanIR::Fdm(fdm) => fdm
+                .elastodynamics
+                .as_ref()
+                .is_some_and(|ed| ed.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain),
+            BackendPlanIR::FdmMultilayer(ml) => ml
+                .elastodynamics
+                .as_ref()
+                .is_some_and(|ed| ed.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain),
+            BackendPlanIR::Fem(fem) => fem
+                .mechanics
+                .as_ref()
+                .is_some_and(|m| m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain),
+            BackendPlanIR::FemEigen(fem) => fem.include_mechanics,
+            BackendPlanIR::FemFrequencyResponse(fem) => fem.include_mechanics,
+            _ => false,
+        };
+        let use_live_callback = !(args.headless && has_bidirectional_mechanics)
+            && matches!(
+                &execution_plan.backend_plan,
+                BackendPlanIR::Fdm(_)
+                    | BackendPlanIR::FdmMultilayer(_)
+                    | BackendPlanIR::Fem(_)
+                    | BackendPlanIR::FemEigen(_)
+                    | BackendPlanIR::FemFrequencyResponse(_)
+            );
         let is_final_stage = stage_index + 1 == stage_count;
         let is_session_final_stage = is_final_stage && !interactive_requested;
         let current_stage_id = format!("stage-{stage_index:03}");
@@ -12537,7 +12647,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             }
         };
 
-        let adaptive_followup_ran = maybe_execute_adaptive_relaxation_followup_passes(
+        let final_adaptive_pass = maybe_execute_adaptive_relaxation_followup_passes(
             &mut stage,
             &mut execution_plan,
             &mut stage_result,
@@ -12557,7 +12667,15 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             &mut current_fem_hmax_override,
             &mut current_adaptive_runtime_state,
         )?;
-        if adaptive_followup_ran {
+        if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. }) {
+            // Capture the plan that ran before rebuilding the post-stage mesh summary.
+            // Every new relaxation supersedes the older state even when its evidence is absent.
+            continuation_equilibrium_mechanics = completed_quasistatic_state(
+                &execution_plan.backend_plan, &stage_result, &current_stage_artifact_dir,
+                final_adaptive_pass.as_ref(), &run_id, &current_stage_id,
+            )?;
+        }
+        if final_adaptive_pass.is_some() {
             current_plan_summary = stage
                 .ir
                 .plan_for(args.backend.map(BackendTarget::from))
@@ -12587,6 +12705,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)
                 | BackendPlanIR::AntennaFieldOnly(_)
                 | BackendPlanIR::AntennaExternalLeadInspection(_)
+                | BackendPlanIR::FdmEigen(_)
+                | BackendPlanIR::FdmFrequencyResponse(_)
                 | BackendPlanIR::Fem(_)
                 | BackendPlanIR::FemEigen(_)
                 | BackendPlanIR::FemFrequencyResponse(_) => [0, 0, 0],
@@ -14749,6 +14869,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)
                     | BackendPlanIR::AntennaFieldOnly(_)
                     | BackendPlanIR::AntennaExternalLeadInspection(_)
+                    | BackendPlanIR::FdmEigen(_)
+                    | BackendPlanIR::FdmFrequencyResponse(_)
                     | BackendPlanIR::Fem(_)
                     | BackendPlanIR::FemEigen(_)
                     | BackendPlanIR::FemFrequencyResponse(_) => [0, 0, 0],
@@ -15733,7 +15855,7 @@ mod tests {
     fn solved_antenna_attachment_skips_inactive_future_stage_without_asset() {
         let mut problem = ProblemIR::bootstrap_example();
         let (dynamics, sampling) = match &problem.study {
-            StudyIR::TimeEvolution { dynamics, sampling } => (dynamics.clone(), sampling.clone()),
+            StudyIR::TimeEvolution { dynamics, sampling, .. } => (dynamics.clone(), sampling.clone()),
             _ => unreachable!("bootstrap fixture is a time-evolution study"),
         };
         problem.study = StudyIR::Relaxation {
@@ -15746,6 +15868,7 @@ mod tests {
                 max_relaxation_time_s: None,
             },
             sampling,
+            mechanics: None,
         };
         problem
             .problem_meta
@@ -15904,7 +16027,7 @@ mod tests {
         .unwrap()];
         let mut relax = run.clone();
         let (dynamics, sampling) = match &relax.study {
-            StudyIR::TimeEvolution { dynamics, sampling } => (dynamics.clone(), sampling.clone()),
+            StudyIR::TimeEvolution { dynamics, sampling, .. } => (dynamics.clone(), sampling.clone()),
             _ => unreachable!("bootstrap fixture is a time-evolution study"),
         };
         relax.study = StudyIR::Relaxation {
@@ -15917,6 +16040,7 @@ mod tests {
                 max_relaxation_time_s: None,
             },
             sampling,
+            mechanics: None,
         };
         relax.problem_meta.runtime_metadata.insert(
             "active_stage_id".into(),
@@ -19230,6 +19354,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn previous_mechanical_relax_preserves_the_requested_pin() {
+        let request: fullmag_ir::EquilibriumMechanicalStateIR = serde_json::from_value(serde_json::json!({
+            "u0_tensor_id": "stage_handoff:previous_relax", "elastic_residual_norm": 0.0,
+            "u0_sha256": "a".repeat(64),
+        })).unwrap();
+        let mut source: fullmag_ir::EquilibriumMechanicalStateIR = serde_json::from_value(serde_json::json!({
+            "u0_tensor_id": "run/fields/u/step_000006.json", "elastic_residual_norm": 3.2e-13,
+            "u0_sha256": "a".repeat(64),
+        })).unwrap();
+        assert_eq!(super::resolve_previous_mechanical_equilibrium(&request, Some(&source)).unwrap(), source);
+        source.u0_sha256 = Some("b".repeat(64));
+        assert!(super::resolve_previous_mechanical_equilibrium(&request, Some(&source)).unwrap_err()
+            .to_string().contains("u0_sha256"));
+        assert!(super::resolve_previous_mechanical_equilibrium(&request, None).is_err());
+    }
+
     fn tiny_fdm_plan() -> BackendPlanIR {
         BackendPlanIR::Fdm(FdmPlanIR {
             grid: GridDimensions { cells: [1, 1, 1] },
@@ -19374,6 +19515,57 @@ mod tests {
             problem.problem_meta.runtime_metadata["runtime_selection"]["device"],
             "gpu"
         );
+    }
+
+    #[test]
+    fn adaptive_quasistatic_handoff_uses_last_pass_directory_step_and_completion() {
+        let BackendPlanIR::Fem(mut fem) = tiny_fem_plan() else { unreachable!() };
+        fem.mechanics = Some(serde_json::from_value(serde_json::json!({
+            "mode":"quasistatic_elasticity",
+            "body":{"name":"film","geometry":"film","elastic_material":"YIG"},
+            "elastic_material":{"name":"YIG","c11":3.0,"c12":1.0,"c44":1.0,"density":1.0},
+            "magnetostriction_law":{"kind":"cubic","name":"YIG","b1":1.0,"b2":1.0},
+        })).unwrap());
+        let plan = BackendPlanIR::Fem(fem);
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("adaptive_pass_01");
+        let stats = |step, residual| fullmag_runner::StepStats {
+            step, time: 1.0e-10, elastic_residual_norm: residual, ..Default::default()
+        };
+        let mut pass = super::AdaptiveRelaxationPass {
+            directory: directory.clone(), final_step: Some(stats(3, 5.0e-13)),
+        };
+        let mut result = fullmag_runner::RunResult {
+            status: fullmag_runner::RunStatus::Completed,
+            steps: vec![stats(10, 5.0e-13)],
+            final_magnetization: vec![[0.0,0.0,1.0];4],
+            completion: Some(serde_json::from_value(serde_json::json!({
+                "status":"completed","converged":true,
+            })).unwrap()),
+        };
+        let capture = |result: &fullmag_runner::RunResult, pass: &super::AdaptiveRelaxationPass| {
+            super::completed_quasistatic_state(&plan, result, root.path(), Some(pass), "run", "relax").unwrap()
+        };
+        for (dir, step) in [(root.path(),10), (directory.as_path(),3)] {
+            let fields=dir.join("fields/u");
+            std::fs::create_dir_all(&fields).unwrap();
+            let stamp=serde_json::json!({
+                "observable":"u","step":step,"time":1e-10,"component_count":3,
+                "component_order":"xyz","location":"node","scope":"mech_submesh",
+                "provenance":{"producer_run_id":"run","producer_stage_id":"relax"},
+                "layout":{"explicit_node_indices":[0,1,2,3]},"values":[[0,0,0],[0,0,0],[0,0,0],[0,0,0]],
+            });
+            std::fs::write(fields.join(format!("step_{step:06}.json")),stamp.to_string()).unwrap();
+        }
+        let source = capture(&result, &pass).unwrap();
+        assert_eq!(std::path::Path::new(&source.u0_tensor_id), directory.join("fields/u/step_000003.json"));
+        assert_eq!(source.elastic_residual_norm, 5.0e-13);
+        assert_eq!(source.producer.unwrap().step, 3);
+        result.completion.as_mut().unwrap().converged = false;
+        assert!(capture(&result, &pass).is_none());
+        result.completion.as_mut().unwrap().converged = true;
+        pass.final_step = None;
+        assert!(capture(&result, &pass).is_none());
     }
 
     fn tiny_fem_plan() -> BackendPlanIR {
@@ -19715,6 +19907,7 @@ mod tests {
                     stage_autosave: None,
                     outputs: Vec::new(),
                 },
+                mechanics: None,
             },
             backend_policy: BackendPolicyIR {
                 requested_backend: BackendTarget::Fem,
@@ -19766,6 +19959,11 @@ mod tests {
             external_circuits: Vec::new(),
             material_parameter_fields: Vec::new(),
             object_regions: Vec::new(),
+            elasticity_modules: Vec::new(),
+            magnetoelastic_modules: Vec::new(),
+            acoustic_drives: Vec::new(),
+            equilibrium_mechanical_state: None,
+            physics_objects: Vec::new(),
         }
     }
 
@@ -19803,6 +20001,9 @@ mod tests {
                 stage_autosave: None,
                 outputs: Vec::new(),
             },
+            include_mechanics: false,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         ResolvedScriptStage::solver(problem, 0.0, "flat_frequency_response")
     }
@@ -20794,6 +20995,10 @@ mod tests {
             solver_policy: None,
             magnetostatic_bc: Default::default(),
             mtj_interfaces: None,
+            include_mechanics: false,
+            mechanical_plan: None,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         };
         let backend = BackendPlanIR::FemEigen(target);
         let completion = stage_completion(fullmag_ir::StageStopReason::Torque);
@@ -21282,6 +21487,9 @@ mod tests {
             ),
             interactive: false,
             backend: None,
+            device: None,
+            gpu: None,
+            gpu_policy: None,
             mode: None,
             precision: None,
             output_dir: None,

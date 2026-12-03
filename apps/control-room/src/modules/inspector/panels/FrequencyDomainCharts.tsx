@@ -20,6 +20,7 @@ import type {
   FrequencyResponsePoint,
 } from "@/shared/domain/analysis/frequencyDomainChartModels";
 import { eigenModeFieldAvailable } from "@/shared/domain/analysis/frequencyDomainChartModels";
+import { HYBRIDIZATION_GRADIENT_CSS } from "@/shared/domain/analysis/hybridizationColorScale";
 import { formatFrequencyHz } from "@/shared/domain/analysis/frequencyUnits";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
@@ -158,6 +159,12 @@ export function FrequencyDomainDispersionChart({
     return rowIndex == null ? null : model.points[rowIndex] ?? null;
   };
 
+  const hasHybridizationData = model.points.some(
+    (point) =>
+      typeof point.modeHybridizationIndex === "number" &&
+      Number.isFinite(point.modeHybridizationIndex),
+  );
+
   return (
     <FrequencyDomainSeriesChart
       droppedPointCount={model.droppedPointCount}
@@ -169,6 +176,21 @@ export function FrequencyDomainDispersionChart({
       title="Bloch / Floquet dispersion"
       xLabel="k-path s [rad/m]"
     >
+      {hasHybridizationData ? (
+        <div
+          aria-label="Mode hybridization index legend"
+          className="flex w-full items-center gap-2 text-[11px] text-[var(--fm-text-muted)]"
+        >
+          <span>Magnon (χ_ph = 0)</span>
+          <span
+            aria-hidden="true"
+            className="h-2 flex-1 rounded-full"
+            style={{ background: HYBRIDIZATION_GRADIENT_CSS }}
+          />
+          <span>Polaron (0.5)</span>
+          <span>Phonon (1)</span>
+        </div>
+      ) : null}
       {model.points.slice(0, 4).map((point) => {
         const pointLabel = dispersionPointLabel(point);
         return (
@@ -186,6 +208,9 @@ export function FrequencyDomainDispersionChart({
             <small>
               {formatFrequencyHz(point.frequencyHz)}
               {point.branchId ? ` | branch ${point.branchId}` : ""}
+              {point.modeHybridizationIndex != null
+                ? ` | χ_ph ${point.modeHybridizationIndex.toFixed(2)}`
+                : ""}
               {point.linewidthHz != null
                 ? ` | linewidth ${formatFrequencyHz(point.linewidthHz)}`
                 : ""}

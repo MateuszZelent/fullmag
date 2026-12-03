@@ -342,12 +342,26 @@ pub(crate) fn execute_fem_frequency_response_validation_with_context(
 ) -> Result<ExecutedRun, RunError> {
     execute_fem_frequency_response_validation_with_artifact_context(
         plan,
+        &[],
         stage_context,
         None,
         output_dir,
         interrupt_requested,
         on_step,
     )
+}
+
+/// The accepted FMR publisher requires the magnetic matrix-free solver and its
+/// Cartesian field layout. Coupled native sweeps publish a different bundle.
+pub fn validate_accepted_frequency_response_physics(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Result<(), RunError> {
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        return Err(RunError {
+            message: "accepted_coupled_driven_artifacts_unsupported: the accepted FEM worker publishes magnetic FMR artifacts; execute the coupled frequency response with the native study runner".into(),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_frequency_response_artifact_identity(
@@ -360,6 +374,7 @@ pub(crate) fn validate_frequency_response_artifact_identity(
     identity.validate().map_err(|error| RunError {
         message: format!("invalid frequency-domain artifact identity: {error}"),
     })?;
+    validate_accepted_frequency_response_physics(plan)?;
     #[cfg(not(feature = "fem-gpu"))]
     if plan.solver_policy.as_ref().and_then(|policy| policy.method)
         != Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference)
@@ -368,13 +383,94 @@ pub(crate) fn validate_frequency_response_artifact_identity(
             message: "exact FMR artifact identity for production requires native FEM; dense fallback is disabled".into(),
         });
     }
-    #[cfg(feature = "fem-gpu")]
-    let _ = plan;
     Ok(())
+}
+
+pub(crate) fn validate_coupled_driven_outputs(outputs: &[fullmag_ir::OutputIR], elastic_only: bool, tensor_fields: bool) -> Result<(), RunError> {
+    use fullmag_ir::ResponseObservableIR::*;
+    for output in outputs {
+        let fullmag_ir::OutputIR::FrequencyResponseOutput { observable } = output else { continue };
+        let reason = match observable {
+            MComplex if elastic_only => "m_complex requires magnetic degrees of freedom",
+            StrainComplex if !tensor_fields => "strain_complex requires export of the assembled harmonic strain operator",
+            StressComplex if !tensor_fields => "stress_complex requires the assembled harmonic elastic, viscous and magnetoelastic stress",
+            SusceptibilityTensor if elastic_only => "susceptibility_tensor requires magnetic degrees of freedom",
+            ModeHybridizationIndex => "mode_hybridization_index is defined for eigenmodes; a forced response has no modal participation index",
+            _ => continue,
+        };
+        return Err(RunError { message: format!("Unsupported coupled frequency_response output: {reason}") });
+    }
+    Ok(())
+}
+
+pub(crate) fn coupled_response_peak(components: impl IntoIterator<Item = [f64; 2]>)
+    -> Result<(f64, Option<f64>, Option<usize>), RunError>
+{
+    let mut result = (0.0, None, None);
+    for (index, [re, im]) in components.into_iter().enumerate() {
+        let amplitude = re.hypot(im);
+        if !amplitude.is_finite() {
+            return Err(RunError { message: "Nonfinite component in coupled frequency_response".into() });
+        }
+        if amplitude > result.0 {
+            result = (amplitude, Some(im.atan2(re)), Some(index));
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) fn coupled_driven_manifest_observables(elastic_only: bool, susceptibility: bool) -> Vec<serde_json::Value> {
+    let mut observables = vec![
+        serde_json::json!({"identity": "response_amplitude", "kind": "response_amplitude", "unit": if elastic_only { "m" } else { "1" }}),
+        serde_json::json!({"identity": "absorbed_power_density", "kind": "absorbed_power", "unit": "W/m^3"}),
+    ];
+    if susceptibility {
+        observables.push(serde_json::json!({"identity": "susceptibility_tensor", "kind": "susceptibility", "unit": "1"}));
+    }
+    observables
+}
+
+pub(crate) fn requests_coupled_susceptibility(outputs: &[fullmag_ir::OutputIR]) -> bool {
+    outputs.iter().any(|output| matches!(output, fullmag_ir::OutputIR::FrequencyResponseOutput {
+        observable: fullmag_ir::ResponseObservableIR::SusceptibilityTensor,
+    }))
+}
+
+// Native records contain [chi(response,drive,real/imag), 3 SI residuals, V_FM].
+pub(crate) fn publish_coupled_susceptibility(point: &mut serde_json::Value, record: &[f64; 22]) -> Result<(), RunError> {
+    if record.iter().any(|value| !value.is_finite()) || record[21] <= 0.0 {
+        return Err(RunError { message: "Invalid native coupled susceptibility or magnetic volume".into() });
+    }
+    let tensor: [[[f64; 2]; 3]; 3] = std::array::from_fn(|axis| std::array::from_fn(|drive| {
+        let i = 2 * (3 * axis + drive);
+        [record[i], record[i + 1]]
+    }));
+    point["susceptibility_tensor"] = serde_json::json!(tensor);
+    point["susceptibility_tensor_provenance"] = serde_json::json!({
+        "kind": "cartesian_si_susceptibility", "basis": "global_xyz", "full_tensor": true,
+        "response_units": "dimensionless", "response_quantity": "delta_M_over_h_drive",
+        "dimensionless_si_susceptibility": true, "ms_factor_applied": true,
+        "component_pair_count": 9, "unit": "1", "axes": ["response", "drive", "complex"],
+        "component_order": ["x", "y", "z"], "complex_order": ["real", "imag"],
+        "drive_amplitude_a_per_m": 1.0, "time_convention": "exp_plus_i_omega_t",
+        "normalization": "mean_magnetization_over_magnetic_volume",
+        "magnetic_volume_m3": record[21], "column_max_block_residual": &record[18..21],
+    });
+    Ok(())
+}
+
+pub(crate) fn requests_displacement_field(outputs: &[fullmag_ir::OutputIR], elastic_only: bool) -> bool {
+    outputs.iter().any(|output| matches!(
+        output,
+        fullmag_ir::OutputIR::FrequencyResponseOutput {
+            observable: fullmag_ir::ResponseObservableIR::UComplex,
+        }
+    )) || (outputs.is_empty() && elastic_only)
 }
 
 pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    outputs: &[fullmag_ir::OutputIR],
     stage_context: &crate::types::FemStageExecutionContext,
     artifact_identity: Option<&FrequencyDomainArtifactIdentity>,
     output_dir: &Path,
@@ -382,6 +478,19 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     on_step: Option<&mut dyn FnMut(StepUpdate) -> StepAction>,
 ) -> Result<ExecutedRun, RunError> {
     validate_frequency_response_artifact_identity(plan, artifact_identity)?;
+    crate::validate_fem_frequency_response_mechanics_execution_support(plan)?;
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        crate::fem::magnon_polaron::validate_harmonic_element_topology(plan, outputs)?;
+        validate_coupled_driven_outputs(outputs, plan.is_elastic_only(), true)?;
+        let write_u_complex = requests_displacement_field(outputs, plan.is_elastic_only());
+        return crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_frequency_response(
+            plan,
+            outputs,
+            write_u_complex,
+            requests_coupled_susceptibility(outputs),
+            output_dir,
+        );
+    }
     let fem_mesh_generation_id = stage_context.generation_id();
     let mut on_step = on_step;
     #[cfg(not(feature = "fem-gpu"))]
@@ -5105,6 +5214,29 @@ mod tests {
         &rest[..end]
     }
 
+    #[test]
+    fn coupled_response_observables_and_dominant_phase() {
+        use fullmag_ir::{OutputIR, ResponseObservableIR::*};
+        let output = |observable| [OutputIR::FrequencyResponseOutput { observable }];
+        for observable in [MComplex, UComplex, ResponsePhase, ResponseAmplitude, AbsorbedPowerDensity, SusceptibilityTensor] {
+            validate_coupled_driven_outputs(&output(observable), false, false).unwrap();
+        }
+        for (observable, name) in [(StrainComplex, "strain_complex"), (StressComplex, "stress_complex"),
+                                  (ModeHybridizationIndex, "mode_hybridization_index")] {
+            assert!(validate_coupled_driven_outputs(&output(observable), false, false).unwrap_err().message.contains(name));
+        }
+        for observable in [StrainComplex, StressComplex] {
+            validate_coupled_driven_outputs(&output(observable), false, true).unwrap();
+        }
+        assert!(validate_coupled_driven_outputs(&output(SusceptibilityTensor), true, false).is_err());
+        let peak = coupled_response_peak([[0.0, -2.0], [-4.0, 3.0], [4.0, -3.0]]).unwrap();
+        assert_eq!(peak.0, 5.0);
+        assert_eq!(peak.1, Some(3.0_f64.atan2(-4.0)));
+        assert_eq!(peak.2, Some(1));
+        assert_eq!(coupled_response_peak([[0.0, 0.0]]).unwrap(), (0.0, None, None));
+        assert!(coupled_response_peak([[f64::NAN, 1.0]]).is_err());
+    }
+
     fn test_solver_progress_metadata() -> FrequencyResponseProgressMetadata<'static> {
         FrequencyResponseProgressMetadata {
             solver_method: Some("gpu_operator_host_krylov"),
@@ -6508,6 +6640,7 @@ mod tests {
             };
             let executed = execute_fem_frequency_response_validation_with_artifact_context(
                 &plan,
+                &[],
                 &crate::types::FemStageExecutionContext::from_mesh_identity(stage_asset.identity),
                 Some(&identity),
                 &output_dir,
@@ -6569,6 +6702,7 @@ mod tests {
             crate::types::FemStageExecutionContext::from_mesh_identity(stage_asset.identity);
         let error = execute_fem_frequency_response_validation_with_artifact_context(
             &plan,
+            &[],
             &context,
             Some(&identity),
             &output_dir,
@@ -6593,6 +6727,7 @@ mod tests {
         identity.run_id = "current".into();
         let error = execute_fem_frequency_response_validation_with_artifact_context(
             &plan,
+            &[],
             &context,
             Some(&identity),
             &output_dir,
@@ -6690,6 +6825,10 @@ mod tests {
             demag_solver_policy: None,
             periodic_constraint_sets: Vec::new(),
             equilibrium_provenance: None,
+            include_mechanics: false,
+            mechanical_plan: None,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         }
     }
 

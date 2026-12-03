@@ -158,7 +158,7 @@ pub(crate) async fn submit_live_command_with_transition(
     request_idempotency_key: Option<String>,
     request_receipt: Option<fullmag_session::LiveComputeRequestReceipt>,
 ) -> Result<Option<(AcceptedLiveExecution, SessionStateResponse)>, ApiError> {
-    let (scene, source_script_path, previous_run_id, geometry_reuse, prepared_capture) = {
+    let (scene, source_script_path, previous_run_id, geometry_reuse, prepared_capture, applied_script) = {
         let current = state.current_live_state.read().await;
         let snapshot = current
             .as_ref()
@@ -195,7 +195,14 @@ pub(crate) async fn submit_live_command_with_transition(
         let prepared_capture = crate::live_stage_initial_state::prepared_request(command.initial_state.as_ref())
             .map(|request| crate::live_stage_initial_state::PreparedStateCapture::capture(snapshot, request))
             .transpose()?;
-        (snapshot.scene_document.clone(), source_script_path, previous_run_id, geometry_reuse, prepared_capture)
+        (
+            snapshot.scene_document.clone(),
+            source_script_path,
+            previous_run_id,
+            geometry_reuse,
+            prepared_capture,
+            snapshot.applied_script.clone(),
+        )
     };
 
     let scene = match scene {
@@ -206,6 +213,35 @@ pub(crate) async fn submit_live_command_with_transition(
             ));
         }
     };
+
+    if matches!(command.kind.as_str(), "run" | "relax" | "solve") && applied_script.is_some() {
+        // ADR 0091 Option 1A + Integration Risk #1: enforce `SCENE_AHEAD_UNPATCHED`
+        // (`409 script_scene_unpatched_conflict`) and `dependency_fingerprints`
+        // (`409 script_dependency_drift`) BEFORE releasing any held startup study
+        // or falling back to native non-Docker live execution. Run off the Tokio
+        // async worker thread so reading large STL dependency assets never blocks it.
+        let check_applied = applied_script.clone();
+        let check_scene = scene.clone();
+        let check_script_path = source_script_path.clone();
+        let check_workspace_root = state.current_workspace_root.clone();
+        let allow_fallback = command.allow_canonical_scene_fallback;
+        let _ = tokio::task::spawn_blocking(move || {
+            resolve_applied_script_execution(
+                check_applied.as_ref(),
+                &check_scene,
+                check_script_path.as_deref(),
+                None,
+                &check_workspace_root,
+                allow_fallback,
+            )
+        })
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!(
+                "applied-script pre-gate verification task failed: {error}"
+            ))
+        })??;
+    }
 
     if matches!(command.kind.as_str(), "run" | "relax" | "solve")
         && matches!(command.target.as_ref(), Some(RuntimeCommandTarget::CommandId { .. }))
@@ -253,7 +289,10 @@ pub(crate) async fn submit_live_command_with_transition(
                         ));
                     }
                     let request_id = supersession_request_id(
-                        &scene, command, request_idempotency_key.as_deref(),
+                        &scene,
+                        command,
+                        request_idempotency_key.as_deref(),
+                        applied_script.as_ref().map(|applied| applied.source_sha256.as_str()),
                     )?;
                     superseded_start = Some((run_id, request_id));
                 }
@@ -266,6 +305,7 @@ pub(crate) async fn submit_live_command_with_transition(
                 None => {}
             }
         } else if current_live_run_waits_for_solve(state).await?
+            && applied_script.is_none()
             && previous_run_id.as_ref().is_some_and(|run_id| command_releases_held_study(command, run_id))
         {
             let admission = crate::router_v2::handlers::simulation::commands::accepted_command_admission_snapshot(
@@ -350,6 +390,7 @@ pub(crate) async fn submit_live_command_with_transition(
         .and_then(|precondition| precondition.domain_generation_id.clone());
 
     let solver_profile = next_solver_profile_admission_config(state, context).await?;
+    let allow_canonical_scene_fallback = command.allow_canonical_scene_fallback;
     let prepared = tokio::task::spawn_blocking(move || {
         prepare_live_accepted(
             &repo_root,
@@ -372,6 +413,8 @@ pub(crate) async fn submit_live_command_with_transition(
             None,
             solver_profile,
             None,
+            applied_script,
+            allow_canonical_scene_fallback,
         )
     })
     .await
@@ -563,15 +606,18 @@ fn command_releases_held_study(command: &SessionCommand, run_id: &str) -> bool {
         && command.fixed_timestep.is_none()
         && command.max_error.is_none()
         && command.solver_policy.is_none()
+        && command.gpu_override.is_none()
         && command.relax_algorithm.is_none()
         && command.relax_alpha.is_none()
         && command.state_path.is_none()
+        && !command.allow_canonical_scene_fallback
 }
 
 fn supersession_request_id(
     scene: &fullmag_authoring::SceneDocument,
     command: &SessionCommand,
     idempotency_key: Option<&str>,
+    applied_source_sha256: Option<&str>,
 ) -> Result<String, ApiError> {
     let mut command = serde_json::to_value(command)
         .map_err(|error| ApiError::internal(format!("encode held replacement request: {error}")))?;
@@ -579,12 +625,16 @@ fn supersession_request_id(
     for field in ["seq", "command_id", "created_at_unix_ms", "requested_at_unix_ms", "precondition"] {
         fields.remove(field);
     }
-    let digest = fullmag_session::canonical_json_sha256(&json!({
+    let mut payload = json!({
         "schema": "live-held-replacement.v1",
         "execution_input": crate::live_execution_binding::input_identity(scene)?,
         "idempotency_key": idempotency_key,
         "command": command,
-    }));
+    });
+    if let Some(sha) = applied_source_sha256 {
+        payload["applied_script_source_sha256"] = json!(sha);
+    }
+    let digest = fullmag_session::canonical_json_sha256(&payload);
     Ok(format!("replace-live-{digest}"))
 }
 
@@ -650,7 +700,7 @@ async fn current_live_waiting_for_compute_gate(
     context: &CurrentLiveRequestContext,
     scene: &fullmag_authoring::SceneDocument,
 ) -> Result<Option<ExistingAcceptedRunGate>, ApiError> {
-    let (run_id, preparation_ready) = {
+    let (run_id, preparation_ready, applied_source_sha256) = {
         let current = state.current_live_state.read().await;
         let snapshot = current
             .as_ref()
@@ -678,7 +728,11 @@ async fn current_live_waiting_for_compute_gate(
             snapshot.mesh_workspace.as_deref(),
             &run_id,
         );
-        (run_id, preparation_ready)
+        let applied_source_sha256 = snapshot
+            .applied_script
+            .as_ref()
+            .map(|applied| applied.source_sha256.clone());
+        (run_id, preparation_ready, applied_source_sha256)
     };
     let Some(store_root) = state.submit_store_root.clone() else {
         return Err(ApiError::with_status_and_code(
@@ -711,6 +765,28 @@ async fn current_live_waiting_for_compute_gate(
             ) => false,
             Err(error) => return Err(error),
         };
+        let script_matches = match applied_source_sha256.as_deref() {
+            Some(expected_sha) => {
+                let live_ws = intent
+                    .specification
+                    .get("parameters")
+                    .and_then(|params| params.get("live_workspace"));
+                let intent_sha = live_ws
+                    .and_then(|v| {
+                        v.get("applied_script_source_sha256")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .or_else(|| {
+                        live_ws.and_then(|v| {
+                            v.get("startup_source_sha256")
+                                .and_then(serde_json::Value::as_str)
+                        })
+                    });
+                intent_sha == Some(expected_sha)
+            }
+            None => true,
+        };
+        let input_matches = input_matches && script_matches;
         let cancellation_pending = !store.list_task_cancellation_intents(&run_id)
             .map_err(gate_error)?.is_empty();
         Ok(ExistingAcceptedRunGate::Held { run_id, preparation_ready, input_matches, cancellation_pending })
@@ -1069,6 +1145,8 @@ async fn prepare_live_study_with_source_paths(
             progress_sender,
             solver_profile,
             cuda_trace,
+            None,
+            false,
         )
     })
     .await
@@ -1669,6 +1747,8 @@ fn materialize_live_accepted(
         None,
         None,
         None,
+        None,
+        false,
     )?;
     commit_prepared_live_accepted(&prepared)
 }
@@ -1844,6 +1924,369 @@ fn prepare_selected_live_stage_initial_state(
     Ok((catalog, binding, decision))
 }
 
+#[derive(Debug, Clone)]
+enum AppliedScriptResolution {
+    None,
+    ExecuteDirectly {
+        applied: crate::types::AppliedScriptSnapshot,
+        logical_script_path: PathBuf,
+        asset_root: Option<PathBuf>,
+        /// Verified `(canonical_source_path, expected_sha256)` per relative dependency key
+        /// (stream-hashed with NO 64 MiB cap and without loading large assets into RAM).
+        verified_dependencies: BTreeMap<String, (PathBuf, String)>,
+    },
+    CanonicalSceneFallback {
+        applied: crate::types::AppliedScriptSnapshot,
+        drift_reason: String,
+    },
+}
+
+fn resolve_applied_script_execution(
+    applied_script: Option<&crate::types::AppliedScriptSnapshot>,
+    scene: &fullmag_authoring::SceneDocument,
+    source_script_path: Option<&Path>,
+    explicit_asset_root: Option<&Path>,
+    workspace_root: &Path,
+    allow_canonical_scene_fallback: bool,
+) -> Result<AppliedScriptResolution, ApiError> {
+    let Some(applied) = applied_script else {
+        return Ok(AppliedScriptResolution::None);
+    };
+
+    let revision_mismatch = applied.scene_revision != scene.revision;
+    if applied.unpatched_scene_drift || revision_mismatch {
+        let drift_reason = match (applied.unpatched_scene_drift, revision_mismatch) {
+            (true, true) => format!(
+                "unpatched_scene_drift=true and applied scene_revision {} != current scene revision {}",
+                applied.scene_revision, scene.revision
+            ),
+            (true, false) => format!(
+                "unpatched_scene_drift=true at scene_revision {}",
+                scene.revision
+            ),
+            (false, true) => format!(
+                "applied scene_revision {} != current scene revision {}",
+                applied.scene_revision, scene.revision
+            ),
+            (false, false) => unreachable!(),
+        };
+        if !allow_canonical_scene_fallback {
+            return Err(ApiError::conflict_with_code(
+                "script_scene_unpatched_conflict",
+                format!(
+                    "Applied script is behind the current scene ({drift_reason}). Patch and apply the script first, or pass allow_canonical_scene_fallback=true to compute from the canonical SceneDocument instead."
+                ),
+            ));
+        }
+        return Ok(AppliedScriptResolution::CanonicalSceneFallback {
+            applied: applied.clone(),
+            drift_reason,
+        });
+    }
+
+    let actual_source_sha256 = crate::script::sha256_hex(applied.source.as_bytes());
+    if actual_source_sha256 != applied.source_sha256 {
+        return Err(ApiError::conflict_with_code(
+            "accepted_script_source_changed",
+            format!(
+                "Applied script bytes hash ({actual_source_sha256}) differs from recorded source_sha256 ({}). Re-apply the script before computing.",
+                applied.source_sha256
+            ),
+        ));
+    }
+
+    let resolved_asset_root = explicit_asset_root
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            source_script_path
+                .and_then(Path::parent)
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        });
+
+    let verified_dependencies = verify_applied_script_dependency_fingerprints(
+        applied,
+        resolved_asset_root.as_deref(),
+    )?;
+
+    let logical_script_path = source_script_path
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            resolved_asset_root
+                .as_deref()
+                .unwrap_or(workspace_root)
+                .join("applied_script.py")
+        });
+
+    Ok(AppliedScriptResolution::ExecuteDirectly {
+        applied: applied.clone(),
+        logical_script_path,
+        asset_root: resolved_asset_root,
+        verified_dependencies,
+    })
+}
+
+/// Integration Risk #1 (ADR 0091): fail closed with `409 script_dependency_drift`
+/// if any external asset or local imported helper module recorded in
+/// `applied.dependency_fingerprints` changed, became non-regular, escaped
+/// `asset_root`, or disappeared between `/apply` and `Compute`.
+/// Uses streaming chunked SHA-256 (`BufReader`, NO 64 MiB cap) and returns verified
+/// `(canonical_path, expected_sha256)` pairs without loading large assets into RAM.
+fn verify_applied_script_dependency_fingerprints(
+    applied: &crate::types::AppliedScriptSnapshot,
+    asset_root: Option<&Path>,
+) -> Result<BTreeMap<String, (PathBuf, String)>, ApiError> {
+    if applied.dependency_fingerprints.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let Some(root) = asset_root.filter(|path| path.is_dir()) else {
+        return Err(ApiError::conflict_with_code(
+            "script_dependency_drift",
+            "Applied script declares external dependencies, but its asset root directory is unavailable. Re-apply the script before computing.",
+        ));
+    };
+    let canonical_root = crate::script::comparable_path(root);
+    let mut verified = BTreeMap::new();
+    for (rel_key, expected_sha) in &applied.dependency_fingerprints {
+        let rel_path = Path::new(rel_key);
+        if rel_key.trim().is_empty()
+            || rel_path.is_absolute()
+            || rel_path.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(ApiError::conflict_with_code(
+                "script_dependency_drift",
+                format!(
+                    "Applied script dependency path `{rel_key}` is not a safe relative path under the script root. Re-apply the script before computing."
+                ),
+            ));
+        }
+        let candidate = canonical_root.join(rel_path);
+        let meta = std::fs::symlink_metadata(&candidate).map_err(|error| {
+            ApiError::conflict_with_code(
+                "script_dependency_drift",
+                format!(
+                    "External dependency `{rel_key}` is missing or unreadable since last Apply ({error}). Re-apply the script before computing."
+                ),
+            )
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(ApiError::conflict_with_code(
+                "script_dependency_drift",
+                format!(
+                    "External dependency `{rel_key}` is no longer a regular file since last Apply. Re-apply the script before computing."
+                ),
+            ));
+        }
+        let resolved = crate::script::comparable_path(&candidate);
+        if !resolved.starts_with(&canonical_root) {
+            return Err(ApiError::conflict_with_code(
+                "script_dependency_drift",
+                format!(
+                    "External dependency `{rel_key}` resolves outside the script asset root. Re-apply the script before computing."
+                ),
+            ));
+        }
+        let actual_sha = crate::script::stream_sha256_regular_file(&candidate).map_err(|error| {
+            ApiError::conflict_with_code(
+                "script_dependency_drift",
+                format!(
+                    "External dependency `{rel_key}` could not be hashed before Compute ({error}). Re-apply the script before computing."
+                ),
+            )
+        })?;
+        if actual_sha != *expected_sha {
+            return Err(ApiError::conflict_with_code(
+                "script_dependency_drift",
+                format!(
+                    "External dependency `{rel_key}` changed on disk since last Apply (expected {expected_sha}, found {actual_sha}). Re-apply the script before computing."
+                ),
+            ));
+        }
+        verified.insert(rel_key.clone(), (resolved, expected_sha.clone()));
+    }
+    Ok(verified)
+}
+
+struct StagedAppliedScriptCaptureDir {
+    directory: PathBuf,
+    entry_path: PathBuf,
+}
+
+impl Drop for StagedAppliedScriptCaptureDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+impl StagedAppliedScriptCaptureDir {
+    fn create(
+        workspace_root: &Path,
+        logical_script_path: &Path,
+        source_bytes: &[u8],
+        verified_dependencies: &BTreeMap<String, (PathBuf, String)>,
+    ) -> Result<Self, ApiError> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Write};
+
+        std::fs::create_dir_all(workspace_root).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to create applied-script capture workspace: {error}"
+            ))
+        })?;
+        let canonical_ws = std::fs::canonicalize(workspace_root).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to canonicalize applied-script capture workspace: {error}"
+            ))
+        })?;
+        let directory = canonical_ws.join(format!(
+            ".fullmag-applied-capture-{}",
+            crate::types::uuid_v4_hex()
+        ));
+        std::fs::create_dir(&directory).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to create private applied-script capture directory: {error}"
+            ))
+        })?;
+        let entry_name = logical_script_path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+            .unwrap_or("applied_script.py");
+        let entry_path = directory.join(entry_name);
+        let staged = Self {
+            directory: directory.clone(),
+            entry_path: entry_path.clone(),
+        };
+        let mut buf = [0u8; 64 * 1024];
+        for (rel_key, (src_path, expected_sha)) in verified_dependencies {
+            let target = directory.join(rel_key);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    ApiError::internal(format!(
+                        "failed to stage applied-script dependency parent `{rel_key}`: {error}"
+                    ))
+                })?;
+            }
+            let mut src_file = std::fs::File::open(src_path).map_err(|error| {
+                ApiError::conflict_with_code(
+                    "script_dependency_drift",
+                    format!(
+                        "External dependency `{rel_key}` could not be opened for staging ({error}). Re-apply the script before computing."
+                    ),
+                )
+            })?;
+            let mut dst_file = std::fs::File::create(&target).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to create staged applied-script dependency `{rel_key}`: {error}"
+                ))
+            })?;
+            let mut hasher = Sha256::new();
+            loop {
+                let n = src_file.read(&mut buf).map_err(|error| {
+                    ApiError::conflict_with_code(
+                        "script_dependency_drift",
+                        format!(
+                            "External dependency `{rel_key}` could not be read while staging ({error}). Re-apply the script before computing."
+                        ),
+                    )
+                })?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                dst_file.write_all(&buf[..n]).map_err(|error| {
+                    ApiError::internal(format!(
+                        "failed to write staged applied-script dependency `{rel_key}`: {error}"
+                    ))
+                })?;
+            }
+            let staged_sha: String = hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            if staged_sha != *expected_sha {
+                return Err(ApiError::conflict_with_code(
+                    "script_dependency_drift",
+                    format!(
+                        "External dependency `{rel_key}` changed while staging immutable compute snapshot (expected {expected_sha}, found {staged_sha}). Re-apply the script before computing."
+                    ),
+                ));
+            }
+        }
+        std::fs::write(&entry_path, source_bytes).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to stage applied-script entry `{entry_name}`: {error}"
+            ))
+        })?;
+        Ok(staged)
+    }
+}
+
+fn build_applied_script_provenance_value(resolution: &AppliedScriptResolution) -> Option<Value> {
+    match resolution {
+        AppliedScriptResolution::None => None,
+        AppliedScriptResolution::ExecuteDirectly {
+            applied,
+            logical_script_path,
+            ..
+        } => Some(json!({
+            "schema_version": "accepted_script_provenance.v1",
+            "execution_source": "s2_applied",
+            "source_hash": applied.source_sha256,
+            "applied_scene_revision": applied.scene_revision,
+            "logical_script_path": logical_script_path.display().to_string(),
+            "canonical_scene_fallback": false,
+            "dependency_fingerprints": applied.dependency_fingerprints,
+        })),
+        AppliedScriptResolution::CanonicalSceneFallback {
+            applied,
+            drift_reason,
+        } => Some(json!({
+            "schema_version": "accepted_script_provenance.v1",
+            "execution_source": "canonical_scene_fallback",
+            "canonical_scene_fallback": true,
+            "fallback_reason": drift_reason,
+            "superseded_applied_source_sha256": applied.source_sha256,
+            "superseded_applied_scene_revision": applied.scene_revision,
+            "unpatched_scene_drift": applied.unpatched_scene_drift,
+        })),
+    }
+}
+
+fn stamp_applied_script_provenance<'a>(
+    problems: impl IntoIterator<Item = &'a mut fullmag_ir::ProblemIR>,
+    resolution: &AppliedScriptResolution,
+) {
+    let Some(provenance) = build_applied_script_provenance_value(resolution) else {
+        return;
+    };
+    let direct_source_hash = match resolution {
+        AppliedScriptResolution::ExecuteDirectly { applied, .. } => {
+            Some(applied.source_sha256.as_str())
+        }
+        _ => None,
+    };
+    for problem in problems {
+        if let Some(hash) = direct_source_hash {
+            problem.problem_meta.source_hash = Some(hash.to_string());
+        }
+        problem
+            .problem_meta
+            .runtime_metadata
+            .insert("accepted_provenance".to_string(), provenance.clone());
+    }
+}
+
 /// Expensive preparation with no accepted durable-state publication. It may
 /// materialize bounded geometry/cache/staging assets in the workspace and reads
 /// immutable profile data; RunIntent/CAS and run catalog publication happen in
@@ -1862,7 +2305,21 @@ fn prepare_live_accepted(
     progress_sender: Option<tokio::sync::mpsc::Sender<crate::script::PythonHelperProgress>>,
     solver_profile: Option<serde_json::Value>,
     cuda_trace: Option<serde_json::Value>,
+    applied_script: Option<crate::types::AppliedScriptSnapshot>,
+    allow_canonical_scene_fallback: bool,
 ) -> Result<PreparedLiveAcceptedStudy, ApiError> {
+    let applied_resolution = resolve_applied_script_execution(
+        applied_script.as_ref(),
+        scene,
+        source_script_path.as_deref(),
+        asset_root,
+        workspace_root,
+        allow_canonical_scene_fallback,
+    )?;
+    let is_direct_s2_applied = matches!(
+        applied_resolution,
+        AppliedScriptResolution::ExecuteDirectly { .. }
+    );
     // Script-backed scenes retain relative native mesh references after the
     // startup request. Resolve them with the same original asset parent.
     let has_pinned_stl_sources = scene.objects.iter().any(|object| object.geometry.source_asset.is_some());
@@ -1886,11 +2343,32 @@ fn prepare_live_accepted(
         .validate()
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
 
+    let command_gpu_override_ir = match &submission {
+        LiveAcceptedSubmission::Command { command, .. } => command
+            .gpu_override
+            .as_ref()
+            .map(|spec| spec.to_gpu_resources_ir().map_err(ApiError::bad_request))
+            .transpose()?,
+        LiveAcceptedSubmission::Startup { .. } => None,
+    };
+
     // Migrate each legacy step only after Python has captured its authored
     // selectors. Keep the selected default profile outside that Scene capture.
     let needs_legacy_profile_migration = scene.study.execution_profile.is_none();
-    let (effective_scene, profile) =
+    let (mut effective_scene, profile) =
         select_live_preparation_scene(scene, docker_api_only_runtime())?;
+    if let Some(ref gpu_ir) = command_gpu_override_ir {
+        let mut resources = effective_scene
+            .study
+            .compute_resources
+            .clone()
+            .unwrap_or_default();
+        resources.gpu = Some(gpu_ir.clone());
+        effective_scene.study.compute_resources = Some(resources);
+        if effective_scene.study.requested_device.eq_ignore_ascii_case("cpu") {
+            effective_scene.study.requested_device = "gpu".to_string();
+        }
+    }
 
     let (command_id, request_idempotency_key, command_value, startup_source_sha256) =
         match &submission {
@@ -1922,15 +2400,37 @@ fn prepare_live_accepted(
                 Some(source_sha256.clone()),
             ),
         };
-    let identity = format!(
-        "{}\0{}\0{}\0{}\0{}\0{}",
-        api_instance_id,
-        context.session_id,
-        context.session_epoch,
-        effective_scene.revision,
-        command_id,
-        request_idempotency_key.as_deref().unwrap_or_default()
-    );
+    let applied_script_identity = match &applied_resolution {
+        AppliedScriptResolution::None => String::new(),
+        AppliedScriptResolution::ExecuteDirectly { applied, .. } => {
+            format!("s2_applied:{}", applied.source_sha256)
+        }
+        AppliedScriptResolution::CanonicalSceneFallback { applied, .. } => {
+            format!("canonical_scene_fallback:{}", applied.source_sha256)
+        }
+    };
+    let identity = if applied_script_identity.is_empty() {
+        format!(
+            "{}\0{}\0{}\0{}\0{}\0{}",
+            api_instance_id,
+            context.session_id,
+            context.session_epoch,
+            effective_scene.revision,
+            command_id,
+            request_idempotency_key.as_deref().unwrap_or_default()
+        )
+    } else {
+        format!(
+            "{}\0{}\0{}\0{}\0{}\0{}\0{}",
+            api_instance_id,
+            context.session_id,
+            context.session_epoch,
+            effective_scene.revision,
+            command_id,
+            request_idempotency_key.as_deref().unwrap_or_default(),
+            applied_script_identity
+        )
+    };
     let identity_digest = fullmag_session::hex_sha256(identity.as_bytes());
     let project_digest = fullmag_session::hex_sha256(
         format!("{}\0{}", api_instance_id, context.session_id).as_bytes(),
@@ -1975,7 +2475,7 @@ fn prepare_live_accepted(
         )
     })?;
 
-    crate::script::select_scene_pipeline_tasks(&mut study);
+    crate::script::select_scene_pipeline_tasks(&mut study)?;
     let selected_step_index = match &submission {
         LiveAcceptedSubmission::Command { command, .. } => {
             validate_compute_target(command, scene.revision)?;
@@ -2004,12 +2504,83 @@ fn prepare_live_accepted(
     }
     let source_bound_pipeline = closed_loop
         || (selected_step_id.is_none() && has_sequential_physical_pipeline(scene));
-    // Keep this guard in the preparation scope until the final
+
+    // ADR 0091 Option 1A (single-capture guarantee):
+    // - When `source_bound_pipeline == false`, execute `S2_applied` ONCE via
+    //   `applied_script_source_to_study_execution_inputs` (never entering `closed_capture`).
+    // - When `source_bound_pipeline == true`, do NOT run `export-run-config` separately;
+    //   instead stage ONE immutable byte set below and run `capture_startup_script_scene_with_options`
+    //   with `include_run_config = true` ONCE to derive BOTH provenance capture AND `config`!
+    let mut direct_s2_execution = match (&applied_resolution, source_bound_pipeline) {
+        (
+            AppliedScriptResolution::ExecuteDirectly {
+                applied,
+                logical_script_path,
+                asset_root: applied_asset_root,
+                ..
+            },
+            false,
+        ) => {
+            let effective_asset_root = applied_asset_root.as_deref().or(asset_root);
+            let (mut direct_inputs, mut direct_config) =
+                crate::script::applied_script_source_to_study_execution_inputs(
+                    repo_root,
+                    workspace_root,
+                    logical_script_path,
+                    effective_asset_root,
+                    applied.source.as_bytes(),
+                    &applied.source_sha256,
+                    &effective_scene,
+                    &requested_execution,
+                    &study,
+                    progress_sender.as_ref(),
+                )?;
+            // Post-execution dependency fingerprint recheck closes TOCTOU drift
+            // during subprocess execution (Integration Risk #1).
+            let _ = verify_applied_script_dependency_fingerprints(applied, effective_asset_root)?;
+            stamp_applied_script_provenance(
+                direct_inputs.iter_mut().map(|input| &mut input.problem),
+                &applied_resolution,
+            );
+            stamp_applied_script_provenance(
+                std::iter::once(&mut direct_config.ir)
+                    .chain(direct_config.stages.iter_mut().map(|stage| &mut stage.ir)),
+                &applied_resolution,
+            );
+            Some((direct_inputs, direct_config))
+        }
+        _ => None,
+    };
+
+    // Keep these guards in the preparation scope until the final
     // capture.verify_unchanged() and immutable source-asset copy below.
     // The authored scene remains the original full-content transition fence.
-    let generated_scene_source = if source_bound_pipeline && !matches!(
-        &submission, LiveAcceptedSubmission::Startup { source_path: Some(_), .. }
-    ) {
+    let staged_applied_capture = match (&applied_resolution, source_bound_pipeline) {
+        (
+            AppliedScriptResolution::ExecuteDirectly {
+                applied,
+                logical_script_path,
+                verified_dependencies,
+                ..
+            },
+            true,
+        ) => Some(StagedAppliedScriptCaptureDir::create(
+            workspace_root,
+            logical_script_path,
+            applied.source.as_bytes(),
+            verified_dependencies,
+        )?),
+        _ => None,
+    };
+    let generated_scene_source = if source_bound_pipeline
+        && !is_direct_s2_applied
+        && !matches!(
+            &submission,
+            LiveAcceptedSubmission::Startup {
+                source_path: Some(_),
+                ..
+            }
+        ) {
         Some(crate::script::render_accepted_scene_source_bounded(
             repo_root, workspace_root, scene,
         )?)
@@ -2025,14 +2596,30 @@ fn prepare_live_accepted(
     ) && scene.study.requested_backend.eq_ignore_ascii_case("fdm")
         && scene.study.stages.iter().any(|stage| stage.kind == "set_spin_torque_enabled");
     let mut closed_capture = if source_bound_pipeline {
-        let source_path = match (&submission, &generated_scene_source) {
-            (LiveAcceptedSubmission::Startup { source_path: Some(path), .. }, None) => path,
-            (_, Some(generated)) => &generated.path,
+        let source_path = match (&submission, &generated_scene_source, &staged_applied_capture) {
+            (_, None, Some(staged)) => &staged.entry_path,
+            (LiveAcceptedSubmission::Startup { source_path: Some(path), .. }, None, None) => path,
+            (_, Some(generated), None) => &generated.path,
             _ => return Err(ApiError::internal("closed-loop source preparation lost its owner")),
         };
-        let mut capture = crate::script::capture_startup_script_scene(
-            repo_root, workspace_root, source_path, capture_fdm_stt_stages,
-        )?;
+        let mut capture = if is_direct_s2_applied {
+            // Single Python execution on the immutable staged byte set produces
+            // BOTH `capture.scene` / file inventory AND `capture.config`!
+            crate::script::capture_startup_script_scene_with_options(
+                repo_root,
+                workspace_root,
+                source_path,
+                Some(&requested_execution),
+                true,
+            )?
+        } else {
+            crate::script::capture_startup_script_scene(
+                repo_root,
+                workspace_root,
+                source_path,
+                capture_fdm_stt_stages,
+            )?
+        };
         let entry = capture.manifest["entry_relative_path"].as_str().ok_or_else(|| ApiError::unprocessable("captured source entry missing"))?;
         let source = capture.files.get(entry).ok_or_else(|| ApiError::unprocessable("captured source entry bytes missing"))?;
         let captured_source_sha256 = fullmag_session::hex_sha256(source);
@@ -2040,47 +2627,100 @@ fn prepare_live_accepted(
             .ok_or_else(|| ApiError::unprocessable("captured source scene missing"))?)
             .map_err(|error| ApiError::unprocessable(format!("captured scene invalid: {error}")))?;
         fullmag_authoring::normalize_scene_document_magnetization_assets(&mut captured_scene);
-        if let Some(generated) = generated_scene_source.as_ref() {
-            if captured_source_sha256 != generated.source_sha256 || source.len() != generated.byte_count {
+        let config = if let AppliedScriptResolution::ExecuteDirectly {
+            applied,
+            asset_root: applied_asset_root,
+            ..
+        } = &applied_resolution
+        {
+            if captured_source_sha256 != applied.source_sha256 {
                 return Err(ApiError::conflict_with_code(
-                    "accepted_ui_source_changed", "generated Python source differs from its immutable capture",
+                    "accepted_script_source_changed",
+                    "applied script source differs from its immutable capture",
                 ));
             }
-            // The legacy live preparation wrapper passes a SceneDocument
-            // fingerprint here. It is not the SHA of generated Python bytes.
-            if let LiveAcceptedSubmission::Startup { source_path: None, source_sha256, .. } = &submission {
-                if source_sha256 != &generated.scene_sha256 {
-                    return Err(ApiError::conflict_with_code(
-                        "accepted_ui_scene_changed", "UI source fingerprint differs from the captured scene",
-                    ));
+            // Verify every captured dependency matches `applied.dependency_fingerprints`
+            // AND re-verify source asset_root dependencies post-execution (Integration Risk #1).
+            for (rel_key, expected_sha) in &applied.dependency_fingerprints {
+                let capture_key = format!("source/{rel_key}");
+                if let Some(captured_bytes) = capture.files.get(&capture_key) {
+                    let captured_dep_sha = fullmag_session::hex_sha256(captured_bytes);
+                    if captured_dep_sha != *expected_sha {
+                        return Err(ApiError::conflict_with_code(
+                            "script_dependency_drift",
+                            format!(
+                                "Captured dependency `{rel_key}` hash ({captured_dep_sha}) differs from applied fingerprint ({expected_sha}). Re-apply the script before computing."
+                            ),
+                        ));
+                    }
                 }
             }
-            validate_generated_scene_round_trip(scene, &captured_scene)?;
-        } else {
-            let LiveAcceptedSubmission::Startup { source_path: Some(_), source_sha256, .. } = &submission else {
-                return Err(ApiError::internal("authored startup capture lost its source identity"));
-            };
-            if captured_source_sha256 != *source_sha256 {
-                return Err(ApiError::conflict_with_code("accepted_script_source_changed", "startup source differs from immutable capture"));
-            }
-            if &captured_scene != scene {
-                return Err(ApiError::conflict_with_code("accepted_script_scene_changed",
-                    "captured script does not reproduce the immutable startup scene"));
-            }
-        }
-        let config = if let Some(mut config) = capture.config.take() {
-            if config.stages.is_empty() {
-                return Err(ApiError::unprocessable("scripted FDM STT capture has no stage snapshots"));
+            let effective_asset_root = applied_asset_root.as_deref().or(asset_root);
+            let _ = verify_applied_script_dependency_fingerprints(applied, effective_asset_root)?;
+            let mut config = capture
+                .config
+                .take()
+                .ok_or_else(|| ApiError::internal("single-capture S2_applied execution config missing"))?;
+            config.ir.problem_meta.source_hash = Some(applied.source_sha256.clone());
+            for stage in &mut config.stages {
+                stage.ir.problem_meta.source_hash = Some(applied.source_sha256.clone());
             }
             let problems = std::iter::once(&mut config.ir)
                 .chain(config.stages.iter_mut().map(|stage| &mut stage.ir));
-            apply_docker_output_storage_binding(problems, &effective_scene, Some(source_path))?;
+            apply_docker_output_storage_binding(
+                problems,
+                &effective_scene,
+                source_script_path.as_deref(),
+            )?;
+            stamp_applied_script_provenance(
+                std::iter::once(&mut config.ir)
+                    .chain(config.stages.iter_mut().map(|stage| &mut stage.ir)),
+                &applied_resolution,
+            );
             config
         } else {
-            // Bind the profile before preparing geometry for Scene-only input.
-            crate::script::scene_document_to_authored_script_config_with_asset_root(
-                repo_root, workspace_root, asset_root, &effective_scene, &requested_execution,
-            )?
+            if let Some(generated) = generated_scene_source.as_ref() {
+                if captured_source_sha256 != generated.source_sha256 || source.len() != generated.byte_count {
+                    return Err(ApiError::conflict_with_code(
+                        "accepted_ui_source_changed", "generated Python source differs from its immutable capture",
+                    ));
+                }
+                // The legacy live preparation wrapper passes a SceneDocument
+                // fingerprint here. It is not the SHA of generated Python bytes.
+                if let LiveAcceptedSubmission::Startup { source_path: None, source_sha256, .. } = &submission {
+                    if source_sha256 != &generated.scene_sha256 {
+                        return Err(ApiError::conflict_with_code(
+                            "accepted_ui_scene_changed", "UI source fingerprint differs from the captured scene",
+                        ));
+                    }
+                }
+                validate_generated_scene_round_trip(scene, &captured_scene)?;
+            } else {
+                let LiveAcceptedSubmission::Startup { source_path: Some(_), source_sha256, .. } = &submission else {
+                    return Err(ApiError::internal("authored startup capture lost its source identity"));
+                };
+                if captured_source_sha256 != *source_sha256 {
+                    return Err(ApiError::conflict_with_code("accepted_script_source_changed", "startup source differs from immutable capture"));
+                }
+                if &captured_scene != scene {
+                    return Err(ApiError::conflict_with_code("accepted_script_scene_changed",
+                        "captured script does not reproduce the immutable startup scene"));
+                }
+            }
+            if let Some(mut config) = capture.config.take() {
+                if config.stages.is_empty() {
+                    return Err(ApiError::unprocessable("scripted FDM STT capture has no stage snapshots"));
+                }
+                let problems = std::iter::once(&mut config.ir)
+                    .chain(config.stages.iter_mut().map(|stage| &mut stage.ir));
+                apply_docker_output_storage_binding(problems, &effective_scene, Some(source_path))?;
+                config
+            } else {
+                // Bind the profile before preparing geometry for Scene-only input.
+                crate::script::scene_document_to_authored_script_config_with_asset_root(
+                    repo_root, workspace_root, asset_root, &effective_scene, &requested_execution,
+                )?
+            }
         };
         capture.verify_unchanged().map_err(|error| ApiError::conflict_with_code(
             "accepted_script_source_changed", format!("source changed during scene preparation: {error:#}")))?;
@@ -2089,7 +2729,7 @@ fn prepare_live_accepted(
     let reused_inputs = if let LiveAcceptedSubmission::Command {
         geometry_reuse: Some(reference), ..
     } = &submission {
-        if closed_capture.is_none() && effective_scene.study.requested_backend.eq_ignore_ascii_case("fem")
+        if !is_direct_s2_applied && closed_capture.is_none() && effective_scene.study.requested_backend.eq_ignore_ascii_case("fem")
             && effective_scene.study.fem_domain_mesh.is_none()
         {
             let reused = crate::live_geometry_mesh_build::load_geometry_reuse_asset(
@@ -2118,6 +2758,8 @@ fn prepare_live_accepted(
             step_id: study.steps.iter().find(|step| step.enabled).ok_or_else(|| ApiError::unprocessable("closed-loop study has no enabled step"))?.step_id.clone(),
             problem: config.ir.clone(), layers: effective_scene.study.execution_layers.clone(),
         }]
+    } else if let Some((direct_inputs, _)) = direct_s2_execution.take() {
+        direct_inputs
     } else {
         crate::script::scene_document_to_study_execution_inputs_with_asset_root_and_progress(
         repo_root,
@@ -2129,6 +2771,36 @@ fn prepare_live_accepted(
         progress_sender.as_ref(),
         )?
     };
+    stamp_applied_script_provenance(
+        inputs.iter_mut().map(|input| &mut input.problem),
+        &applied_resolution,
+    );
+    if let Some((_, config)) = closed_capture.as_mut() {
+        for problem in std::iter::once(&mut config.ir)
+            .chain(config.stages.iter_mut().map(|stage| &mut stage.ir))
+        {
+            problem.problem_meta.runtime_metadata.insert(
+                "gpu_reservation_owner_id".to_string(),
+                serde_json::Value::String(context.session_id.clone()),
+            );
+            if let Some(ref gpu_ir) = command_gpu_override_ir {
+                let mut resources = fullmag_ir::ComputeResourcesIR::from_problem(problem)
+                    .map_err(ApiError::bad_request)?
+                    .unwrap_or_default();
+                resources.gpu = Some(gpu_ir.clone());
+                problem.problem_meta.runtime_metadata.insert(
+                    fullmag_ir::COMPUTE_RESOURCES_METADATA_KEY.to_string(),
+                    serde_json::to_value(&resources)
+                        .map_err(|err| ApiError::internal(format!("encode gpu_override: {err}")))?,
+                );
+            }
+        }
+        stamp_applied_script_provenance(
+            std::iter::once(&mut config.ir)
+                .chain(config.stages.iter_mut().map(|stage| &mut stage.ir)),
+            &applied_resolution,
+        );
+    }
     let report_progress = |label: &str, message: &str| {
         if let Some(sender) = progress_sender.as_ref() {
             let _ = sender.try_send(crate::script::PythonHelperProgress {
@@ -2150,6 +2822,23 @@ fn prepare_live_accepted(
         &effective_scene,
         source_script_path.as_deref(),
     )?;
+    for input in &mut inputs {
+        input.problem.problem_meta.runtime_metadata.insert(
+            "gpu_reservation_owner_id".to_string(),
+            serde_json::Value::String(context.session_id.clone()),
+        );
+        if let Some(ref gpu_ir) = command_gpu_override_ir {
+            let mut resources = fullmag_ir::ComputeResourcesIR::from_problem(&input.problem)
+                .map_err(ApiError::bad_request)?
+                .unwrap_or_default();
+            resources.gpu = Some(gpu_ir.clone());
+            input.problem.problem_meta.runtime_metadata.insert(
+                fullmag_ir::COMPUTE_RESOURCES_METADATA_KEY.to_string(),
+                serde_json::to_value(&resources)
+                    .map_err(|err| ApiError::internal(format!("encode gpu_override: {err}")))?,
+            );
+        }
+    }
     let migrated_profile = if needs_legacy_profile_migration {
         // Migrate every authored Study step independently.  A whole startup
         // script may carry stage-specific typed ComputeResourcesIR; borrowing
@@ -2271,13 +2960,37 @@ fn prepare_live_accepted(
         )?);
         let prepared_request = preparation_constraints.for_problem(&bound.problem)
             .map_err(|error| ApiError::unprocessable(error.to_string()))?;
-        let config = if capture_fdm_stt_stages {
+        let mut config = if capture_fdm_stt_stages || is_direct_s2_applied {
             config
         } else {
             crate::script::scene_document_to_bound_prepared_script_config_with_asset_root(
                 repo_root, workspace_root, asset_root, &effective_scene, &prepared_request, &bound.problem,
             )?
         };
+        for problem in std::iter::once(&mut config.ir)
+            .chain(config.stages.iter_mut().map(|stage| &mut stage.ir))
+        {
+            problem.problem_meta.runtime_metadata.insert(
+                "gpu_reservation_owner_id".to_string(),
+                serde_json::Value::String(context.session_id.clone()),
+            );
+            if let Some(ref gpu_ir) = command_gpu_override_ir {
+                let mut resources = fullmag_ir::ComputeResourcesIR::from_problem(problem)
+                    .map_err(ApiError::bad_request)?
+                    .unwrap_or_default();
+                resources.gpu = Some(gpu_ir.clone());
+                problem.problem_meta.runtime_metadata.insert(
+                    fullmag_ir::COMPUTE_RESOURCES_METADATA_KEY.to_string(),
+                    serde_json::to_value(&resources)
+                        .map_err(|err| ApiError::internal(format!("encode gpu_override: {err}")))?,
+                );
+            }
+        }
+        stamp_applied_script_provenance(
+            std::iter::once(&mut config.ir)
+                .chain(config.stages.iter_mut().map(|stage| &mut stage.ir)),
+            &applied_resolution,
+        );
         let compiled = fullmag_application::compile_accepted_closed_loop_pipeline(
             config, study.study_id.clone(), effective_scene.revision, defaults.execution_profile.clone(), layers,
             capture.manifest.clone(),
@@ -2573,6 +3286,13 @@ fn prepare_live_accepted(
             "startup_source_sha256": &startup_source_sha256,
         }
     });
+    if let Some(provenance) = build_applied_script_provenance_value(&applied_resolution) {
+        parameters["live_workspace"]["accepted_provenance"] = provenance;
+    }
+    if let AppliedScriptResolution::ExecuteDirectly { applied, .. } = &applied_resolution {
+        parameters["live_workspace"]["applied_script_source_sha256"] =
+            json!(applied.source_sha256);
+    }
     if let Some(parent) = crate::live_execution_binding::next_study_history_parent(
         &store, context, project_id.as_str(),
     )? {
@@ -3527,7 +4247,7 @@ mod tests {
         let mut study = fullmag_authoring::scene_document_to_study_plan(
             &scene, "study:p10-selected-b", scene.revision, &defaults,
         ).unwrap();
-        crate::script::select_scene_pipeline_tasks(&mut study);
+        crate::script::select_scene_pipeline_tasks(&mut study).unwrap();
 
         let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
         problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fdm;
@@ -4402,6 +5122,7 @@ mod tests {
         problem.study = StudyIR::Relaxation {
             algorithm: RelaxationAlgorithmIR::ProjectedGradientBb, dynamics: None,
             stop: stop.clone(), sampling: SamplingIR { outputs: vec![], table_autosave: None, stage_autosave: None },
+            mechanics: None,
         };
         problem.problem_meta.runtime_metadata.insert("runtime_selection".into(), serde_json::json!({"device": "gpu"}));
         plan.common.requested_backend = BackendTarget::Fdm;
@@ -4435,6 +5156,7 @@ mod tests {
                 requested_mode: "three_d".into(), resolved_mode: "three_d".into(), eligibility: "eligible".into(),
                 estimated_pair_kernels: 1, estimated_unique_kernels: 1, estimated_kernel_bytes: 0, warnings: vec![],
             },
+            elastodynamics: None,
         });
         (problem, plan)
     }
@@ -5025,4 +5747,1395 @@ async fn next_solver_profile_admission_config(state: &Arc<crate::types::AppState
     crate::accepted_solver_profile::request_digest(&value)
         .map_err(|error| crate::error::ApiError::unprocessable(error.to_string()))?;
     Ok(Some(value))
+}
+
+#[cfg(test)]
+mod applied_script_compute {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    fn published_live_profile(store: &fullmag_session::SessionStore) -> fullmag_ir::ExecutionProfileIR {
+        let profile = fullmag_application::legacy_live_execution_profile();
+        let catalog = store
+            .read_execution_profile_catalog()
+            .expect("read profile catalog");
+        ensure_migrated_profile_published(store, &catalog, &profile)
+            .expect("publish live execution profile")
+            .profile
+    }
+
+    fn solve_command(command_id: &str, allow_canonical_scene_fallback: bool) -> SessionCommand {
+        let mut command: SessionCommand = serde_json::from_value(json!({
+            "seq": 1,
+            "command_id": command_id,
+            "kind": "solve",
+            "created_at_unix_ms": 1,
+            "target": { "kind": "study" },
+            "allow_canonical_scene_fallback": allow_canonical_scene_fallback,
+        }))
+        .expect("deserialize solve command");
+        command.allow_canonical_scene_fallback = allow_canonical_scene_fallback;
+        command
+    }
+
+    fn live_context(session_id: &str) -> CurrentLiveRequestContext {
+        CurrentLiveRequestContext {
+            session_id: session_id.to_string(),
+            run_id: None,
+            session_epoch: 1,
+            request_scope_epoch: "api:applied-script-compute".to_string(),
+        }
+    }
+
+    fn load_committed_intent_and_catalog(
+        store: &fullmag_session::SessionStore,
+        run_id: &str,
+    ) -> (fullmag_session::FmsRunIntent, fullmag_plan::StudyProblemCatalog) {
+        let intent = store
+            .read_run_intent(run_id)
+            .expect("read committed run intent")
+            .expect("committed run intent must exist");
+        let catalog_ref = intent
+            .study_catalog_object_ref
+            .as_deref()
+            .expect("committed run intent must have study_catalog_object_ref");
+        let catalog_bytes = store
+            .cas()
+            .get(catalog_ref)
+            .expect("read study catalog blob")
+            .expect("study catalog blob must exist");
+        let catalog: fullmag_plan::StudyProblemCatalog =
+            serde_json::from_slice(&catalog_bytes).expect("deserialize StudyProblemCatalog");
+        (intent, catalog)
+    }
+
+    fn build_applied_snapshot(
+        repo_root: &Path,
+        workspace_root: &Path,
+        logical_script_path: &Path,
+        source: &str,
+        scene_revision: u64,
+        profile: fullmag_ir::ExecutionProfileIR,
+    ) -> (fullmag_authoring::SceneDocument, crate::types::AppliedScriptSnapshot) {
+        let exported = crate::script::export_scene_document_from_source_snapshot(
+            repo_root,
+            workspace_root,
+            logical_script_path,
+            source.as_bytes(),
+        )
+        .expect("export_scene_document_from_source_snapshot should succeed");
+        let mut scene = exported.scene_document;
+        let runtime_trace = exported.runtime_trace;
+        let runtime_dependencies = exported.runtime_dependencies;
+        scene.revision = scene_revision;
+        scene.study.execution_profile = Some(profile);
+        scene.study.execution_layers = vec![fullmag_ir::ExecutionRequestLayerIR {
+            origin: fullmag_ir::ExecutionFieldOriginIR {
+                kind: fullmag_ir::ExecutionOriginKindIR::Study,
+                location: "test.applied_script_compute".to_string(),
+            },
+            request: fullmag_ir::ExecutionRequestPatchIR {
+                backend: fullmag_ir::FieldPatch::Value(fullmag_ir::BackendTarget::Fdm),
+                device: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionDevice::Cpu),
+                precision: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionPrecision::Double),
+                mode: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionMode::Strict),
+                resources: fullmag_ir::FieldPatch::Absent,
+            },
+        }];
+        let schema = crate::router_v2::handlers::model::script_authoring::cached_enriched_dsl_schema()
+            .expect("cached enriched dsl schema");
+        let bindings = fullmag_script_cst::join_provenance_for_file(
+            source,
+            Some(&logical_script_path.display().to_string()),
+            &schema.schema,
+            &runtime_trace,
+        );
+        let dependency_fingerprints =
+            crate::router_v2::handlers::model::script_authoring::diff::collect_dependency_fingerprints(
+                &scene,
+                &runtime_trace,
+                &runtime_dependencies,
+                logical_script_path,
+            );
+        let source_sha256 = crate::script::sha256_hex(source.as_bytes());
+        let snapshot = crate::types::AppliedScriptSnapshot {
+            source: source.to_string(),
+            source_sha256,
+            disk_sha256_at_apply: None,
+            scene_revision,
+            bindings,
+            runtime_trace,
+            unpatched_scene_drift: false,
+            dependency_fingerprints,
+        };
+        (scene, snapshot)
+    }
+
+    #[test]
+    fn for_loop_applied_script_executes_s2_applied_directly_and_preserves_custom_physics() {
+        let repo_root = crate::script::repo_root();
+        let temp = tempfile::tempdir().expect("create temp workspace");
+        let script_dir = temp.path().join("user_scripts");
+        let workspace_root = temp.path().join("workspace");
+        let store_root = temp.path().join("submit_store");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(&workspace_root).unwrap();
+
+        let helper_path = script_dir.join("local_params.py");
+        let helper_bytes = b"RING_MS = 820e3\nSTEP_MS = 50e3\n";
+        std::fs::write(&helper_path, helper_bytes).unwrap();
+        let expected_helper_sha = crate::script::sha256_hex(helper_bytes);
+
+        let logical_script_path = script_dir.join("loop_study.py");
+        // Write a different stale file on disk to prove Compute runs S2_applied bytes
+        // directly and NEVER falls back to reading stale disk bytes!
+        std::fs::write(&logical_script_path, "# stale disk copy\n").unwrap();
+
+        let applied_source = r#"import fullmag as fm
+from local_params import RING_MS, STEP_MS
+
+study = fm.study("for_loop_s2_applied")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+
+for idx in range(2):
+    island = study.geometry(
+        fm.Box(30e-9, 30e-9, 5e-9).translate((idx * 40e-9, 0.0, 0.0)),
+        name=f"island_{idx}",
+    )
+    island.Ms = RING_MS + idx * STEP_MS
+    island.Aex = 13e-12
+    island.alpha = 0.01
+    island.m = fm.texture.uniform(1, 0, 0)
+
+study.stages.add_relax(max_steps=10, dt=1e-13)
+"#;
+
+        let store = open_submit_store(&store_root).expect("open submit store");
+        let profile = published_live_profile(&store);
+        let (scene, applied) = build_applied_snapshot(
+            &repo_root,
+            &workspace_root,
+            &logical_script_path,
+            applied_source,
+            1,
+            profile,
+        );
+        assert_eq!(
+            applied.dependency_fingerprints.get("local_params.py").map(String::as_str),
+            Some(expected_helper_sha.as_str()),
+            "dependency_fingerprints must record sibling local_params.py"
+        );
+
+        let prepared = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-s2-loop",
+            &live_context("session:s2-loop"),
+            &scene,
+            Some(logical_script_path.clone()),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-s2-loop", false),
+                request_idempotency_key: Some("idem-s2-loop".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(applied.clone()),
+            false,
+        )
+        .expect("direct S2_applied preparation for for-loop script must succeed");
+
+        let accepted = commit_prepared_live_accepted(&prepared)
+            .expect("commit direct S2_applied run");
+        let (intent, catalog) = load_committed_intent_and_catalog(&store, &accepted.run_id);
+
+        assert_eq!(catalog.entries().len(), 1);
+        let problem = catalog.entries()[0].problem();
+        assert_eq!(
+            problem.problem_meta.source_hash.as_deref(),
+            Some(applied.source_sha256.as_str()),
+            "ProblemIR source_hash must match S2_applied.source_sha256"
+        );
+        let ir_prov = &problem.problem_meta.runtime_metadata["accepted_provenance"];
+        assert_eq!(ir_prov["execution_source"], "s2_applied");
+        assert_eq!(ir_prov["source_hash"], applied.source_sha256);
+        assert_eq!(ir_prov["canonical_scene_fallback"], false);
+        assert_eq!(
+            ir_prov["dependency_fingerprints"]["local_params.py"],
+            expected_helper_sha
+        );
+
+        let live_ws = &intent.specification["parameters"]["live_workspace"];
+        assert_eq!(live_ws["applied_script_source_sha256"], applied.source_sha256);
+        assert_eq!(live_ws["accepted_provenance"]["execution_source"], "s2_applied");
+        assert_eq!(
+            live_ws["accepted_provenance"]["source_hash"],
+            applied.source_sha256
+        );
+
+        // Critical #1 regression: BOTH `validate_accepted_worker_parameters` AND
+        // `validate_inspection_run_parameters` must accept the real committed S2_applied
+        // RunSpecification (and reject tampered provenance/sha256)!
+        let spec: fullmag_application::RunSpecification =
+            serde_json::from_value(intent.specification.clone()).expect("deserialize S2_applied RunSpec");
+        let step_id = catalog.entries()[0].step_id();
+        crate::accepted_study_worker::validate_accepted_worker_parameters(
+            &spec.parameters,
+            step_id,
+            false,
+            false,
+        )
+        .expect("worker parameter validator must accept S2_applied RunSpecification");
+        crate::accepted_study_worker::validate_inspection_run_parameters(&spec, step_id, false)
+            .expect("inspection parameter validator must accept S2_applied RunSpecification");
+
+        let mut tampered_sha = spec.clone();
+        tampered_sha.parameters["live_workspace"]["applied_script_source_sha256"] =
+            json!("0".repeat(64));
+        assert!(
+            crate::accepted_study_worker::validate_accepted_worker_parameters(
+                &tampered_sha.parameters,
+                step_id,
+                false,
+                false,
+            )
+            .is_err(),
+            "mismatched applied_script_source_sha256 vs accepted_provenance.source_hash must fail"
+        );
+        let mut tampered_identity = spec.clone();
+        tampered_identity.parameters["live_workspace"]["accepted_provenance"]["source_hash"] =
+            json!("0".repeat(64));
+        tampered_identity.parameters["live_workspace"]["applied_script_source_sha256"] =
+            json!("0".repeat(64));
+        assert!(
+            crate::accepted_study_worker::validate_inspection_run_parameters(
+                &tampered_identity,
+                step_id,
+                false,
+            )
+            .is_err(),
+            "inspection validator must reject run_id/study_id digest mismatch when source_hash is altered"
+        );
+
+        // Verify both loop-generated islands and distinct Ms values survived into ProblemIR.
+        let magnet_names: BTreeSet<&str> = problem
+            .magnets
+            .iter()
+            .map(|magnet| magnet.name.as_str())
+            .collect();
+        assert!(magnet_names.contains("island_0"), "island_0 missing from ProblemIR: {magnet_names:?}");
+        assert!(magnet_names.contains("island_1"), "island_1 missing from ProblemIR: {magnet_names:?}");
+        let mut ms_values: Vec<f64> = problem
+            .materials
+            .iter()
+            .map(|material| material.saturation_magnetisation)
+            .collect();
+        ms_values.sort_by(|a, b| a.total_cmp(b));
+        assert!(
+            ms_values.iter().any(|ms| (ms - 820e3).abs() < 1e-3),
+            "expected Ms=820e3 in ProblemIR materials: {ms_values:?}"
+        );
+        assert!(
+            ms_values.iter().any(|ms| (ms - 870e3).abs() < 1e-3),
+            "expected Ms=870e3 in ProblemIR materials: {ms_values:?}"
+        );
+    }
+
+    #[test]
+    fn surgically_patched_ui_to_s2_applied_executes_patched_bytes_directly() {
+        let repo_root = crate::script::repo_root();
+        let temp = tempfile::tempdir().expect("create temp workspace");
+        let script_dir = temp.path().join("scripts");
+        let workspace_root = temp.path().join("workspace");
+        let store_root = temp.path().join("submit_store");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(&workspace_root).unwrap();
+
+        let logical_script_path = script_dir.join("patched_study.py");
+        let source_v1 = r#"import fullmag as fm
+
+# keep-this-user-comment
+study = fm.study("surgical_patch_compute")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name="body")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.01
+body.m = fm.texture.uniform(1, 0, 0)
+study.stages.add_relax(max_steps=10, dt=1e-13)
+"#;
+        std::fs::write(&logical_script_path, source_v1).unwrap();
+
+        let store = open_submit_store(&store_root).expect("open submit store");
+        let profile = published_live_profile(&store);
+        let (_scene_v1, applied_v1) = build_applied_snapshot(
+            &repo_root,
+            &workspace_root,
+            &logical_script_path,
+            source_v1,
+            1,
+            profile.clone(),
+        );
+
+        let schema = crate::router_v2::handlers::model::script_authoring::cached_enriched_dsl_schema()
+            .expect("cached enriched dsl schema");
+        let patch_op = fullmag_script_cst::ScenePatchOp::UpdateValue {
+            scope: "base".to_string(),
+            entity_id: Some("body".to_string()),
+            field_path: "Ms".to_string(),
+            value: json!(925e3),
+            const_strategy: fullmag_script_cst::ConstEditStrategy::default(),
+            force_override: false,
+        };
+        let patch = fullmag_script_cst::compute_surgical_patch_with_schema(
+            source_v1,
+            &[patch_op],
+            &applied_v1.bindings,
+            fullmag_script_cst::PatchMode::Preview,
+            &[],
+            &fullmag_script_cst::NoopFragmentProvider,
+            &schema.schema,
+        );
+        assert!(
+            patch.unpatchable.is_empty() && !patch.edits.is_empty(),
+            "surgical patch for body.Ms must succeed: unpatchable={:?}",
+            patch.unpatchable
+        );
+
+        let source_v2 = patch.patched_source.unwrap_or_else(|| {
+            let mut edits = patch.edits.clone();
+            edits.sort_by(|a, b| b.byte_start.cmp(&a.byte_start));
+            let mut out = source_v1.to_string();
+            for edit in edits {
+                out.replace_range(edit.byte_start..edit.byte_end, &edit.replacement);
+            }
+            out
+        });
+        assert!(source_v2.contains("# keep-this-user-comment"));
+        assert!(source_v2.contains("925"));
+        assert_ne!(source_v2, source_v1);
+
+        // Note: disk file still holds source_v1 (800e3), while S2_applied holds patched source_v2 (925e3)!
+        let (scene_v2, applied_v2) = build_applied_snapshot(
+            &repo_root,
+            &workspace_root,
+            &logical_script_path,
+            &source_v2,
+            2,
+            profile,
+        );
+        let prepared = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-s2-patch",
+            &live_context("session:s2-patch"),
+            &scene_v2,
+            Some(logical_script_path),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-s2-patch", false),
+                request_idempotency_key: Some("idem-s2-patch".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(applied_v2.clone()),
+            false,
+        )
+        .expect("Compute on surgically patched IN_SYNC S2_applied must succeed");
+
+        let accepted = commit_prepared_live_accepted(&prepared).expect("commit patched run");
+        let (intent, catalog) = load_committed_intent_and_catalog(&store, &accepted.run_id);
+
+        let problem = catalog.entries()[0].problem();
+        assert_eq!(
+            problem.problem_meta.source_hash.as_deref(),
+            Some(applied_v2.source_sha256.as_str())
+        );
+        assert_eq!(
+            problem.problem_meta.runtime_metadata["accepted_provenance"]["execution_source"],
+            "s2_applied"
+        );
+        assert_eq!(
+            intent.specification["parameters"]["live_workspace"]["applied_script_source_sha256"],
+            applied_v2.source_sha256
+        );
+        assert!(
+            problem
+                .materials
+                .iter()
+                .any(|mat| (mat.saturation_magnetisation - 925e3).abs() < 1e-3),
+            "patched Ms=925e3 must be materialized in ProblemIR: {:?}",
+            problem
+                .materials
+                .iter()
+                .map(|m| m.saturation_magnetisation)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn unpatched_scene_drift_rejects_with_409_and_allows_explicit_canonical_scene_fallback_with_provenance() {
+        let repo_root = crate::script::repo_root();
+        let temp = tempfile::tempdir().expect("create temp workspace");
+        let script_dir = temp.path().join("scripts");
+        let workspace_root = temp.path().join("workspace");
+        let store_root = temp.path().join("submit_store");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(&workspace_root).unwrap();
+
+        let logical_script_path = script_dir.join("drift_study.py");
+        let source_v1 = r#"import fullmag as fm
+
+study = fm.study("drift_guard_study")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name="body")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.01
+body.m = fm.texture.uniform(1, 0, 0)
+study.stages.add_relax(max_steps=10, dt=1e-13)
+"#;
+        std::fs::write(&logical_script_path, source_v1).unwrap();
+
+        let store = open_submit_store(&store_root).expect("open submit store");
+        let profile = published_live_profile(&store);
+        let (scene_v1, mut applied_drifted) = build_applied_snapshot(
+            &repo_root,
+            &workspace_root,
+            &logical_script_path,
+            source_v1,
+            1,
+            profile,
+        );
+
+        // Simulate unpatched UI edit advancing SceneDocument to revision 2 (Ms = 950e3).
+        let mut scene_v2_val = serde_json::to_value(&scene_v1).unwrap();
+        scene_v2_val["materials"][0]["properties"]["Ms"] = json!(950e3);
+        let mut scene_v2: fullmag_authoring::SceneDocument =
+            serde_json::from_value(scene_v2_val).unwrap();
+        scene_v2.revision = 2;
+
+        // Case 1: unpatched_scene_drift=true fails closed with 409 script_scene_unpatched_conflict.
+        applied_drifted.unpatched_scene_drift = true;
+        let err = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-drift",
+            &live_context("session:drift"),
+            &scene_v2,
+            Some(logical_script_path.clone()),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-drift-reject", false),
+                request_idempotency_key: Some("idem-drift-reject".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(applied_drifted.clone()),
+            false,
+        )
+        .err()
+        .expect("SCENE_AHEAD_UNPATCHED without fallback flag must fail closed");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code.as_deref(), Some("script_scene_unpatched_conflict"));
+
+        // Case 2: pure revision mismatch (applied.scene_revision != scene.revision) also fails closed.
+        let mut applied_rev_behind = applied_drifted.clone();
+        applied_rev_behind.unpatched_scene_drift = false;
+        let rev_err = resolve_applied_script_execution(
+            Some(&applied_rev_behind),
+            &scene_v2,
+            Some(&logical_script_path),
+            None,
+            &workspace_root,
+            false,
+        )
+        .expect_err("applied.scene_revision != scene.revision must fail closed");
+        assert_eq!(rev_err.status, StatusCode::CONFLICT);
+        assert_eq!(rev_err.code.as_deref(), Some("script_scene_unpatched_conflict"));
+
+        // Case 3: StructuredCommandRequest wire JSON -> command_from_structured ->
+        // submit_live_command_with_transition enforces 409 without flag,
+        // and succeeds with explicit canonical SceneDocument fallback + provenance when opted in!
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test AppState");
+            state_mut.repo_root = repo_root.clone();
+            state_mut.current_workspace_root = workspace_root.clone();
+            state_mut.submit_store_root = Some(store_root.clone());
+        }
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("active live session");
+            snapshot.session.script_path = logical_script_path.display().to_string();
+            snapshot.scene_document = Some(scene_v2.clone());
+            snapshot.applied_script = Some(applied_drifted.clone());
+            snapshot.run = None;
+        }
+        let ctx = crate::capture_current_live_request_context(&state)
+            .await
+            .expect("capture live request context");
+
+        let default_req: crate::schemas::commands::StructuredCommandRequest =
+            serde_json::from_value(json!({ "kind": "solve" }))
+                .expect("deserialize default solve command");
+        let default_cmd = crate::router_v2::handlers::simulation::commands::command_from_structured(
+            default_req,
+            "cmd-http-drift-reject".to_string(),
+            1,
+        );
+        assert!(!default_cmd.allow_canonical_scene_fallback);
+        let rejected_err = submit_live_command_with_transition(
+            &state,
+            &default_cmd,
+            &ctx,
+            Some("idem-http-drift-reject".to_string()),
+            None,
+        )
+        .await
+        .err()
+        .expect("submit_live_command_with_transition without fallback flag must fail closed");
+        let rejected_resp = rejected_err.into_response();
+        assert_eq!(rejected_resp.status(), StatusCode::CONFLICT);
+        let rejected_json: Value = serde_json::from_slice(
+            &crate::router_v2::tests::body_bytes(rejected_resp).await,
+        )
+        .unwrap();
+        assert_eq!(rejected_json["code"], "script_scene_unpatched_conflict");
+
+        let fallback_req: crate::schemas::commands::StructuredCommandRequest =
+            serde_json::from_value(json!({
+                "kind": "solve",
+                "allow_canonical_scene_fallback": true
+            }))
+            .expect("deserialize explicit fallback solve command");
+        let fallback_cmd =
+            crate::router_v2::handlers::simulation::commands::command_from_structured(
+                fallback_req,
+                "cmd-http-drift-fallback".to_string(),
+                2,
+            );
+        assert!(fallback_cmd.allow_canonical_scene_fallback);
+        let (accepted, _admission) = submit_live_command_with_transition(
+            &state,
+            &fallback_cmd,
+            &ctx,
+            Some("idem-http-drift-fallback".to_string()),
+            None,
+        )
+        .await
+        .expect("explicit allow_canonical_scene_fallback=true must succeed")
+        .expect("accepted live execution must be returned");
+        let run_id = accepted.run_id.as_str();
+
+        let (intent, catalog) = load_committed_intent_and_catalog(&store, run_id);
+        let problem = catalog.entries()[0].problem();
+        assert!(
+            problem
+                .materials
+                .iter()
+                .any(|mat| (mat.saturation_magnetisation - 950e3).abs() < 1e-3),
+            "canonical fallback must compute SceneDocument Ms=950e3"
+        );
+        let ir_prov = &problem.problem_meta.runtime_metadata["accepted_provenance"];
+        assert_eq!(ir_prov["execution_source"], "canonical_scene_fallback");
+        assert_eq!(ir_prov["canonical_scene_fallback"], true);
+        assert_eq!(
+            ir_prov["superseded_applied_source_sha256"],
+            applied_drifted.source_sha256
+        );
+        assert_eq!(ir_prov["superseded_applied_scene_revision"], 1);
+        assert_eq!(ir_prov["unpatched_scene_drift"], true);
+        assert!(
+            ir_prov["fallback_reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty())
+        );
+
+        let intent_prov =
+            &intent.specification["parameters"]["live_workspace"]["accepted_provenance"];
+        assert_eq!(intent_prov["execution_source"], "canonical_scene_fallback");
+        assert_eq!(intent_prov["canonical_scene_fallback"], true);
+        assert_eq!(
+            intent_prov["superseded_applied_source_sha256"],
+            applied_drifted.source_sha256
+        );
+
+        // Critical #1 regression: BOTH worker and inspection validators must accept the real
+        // committed `canonical_scene_fallback` RunSpecification!
+        let fallback_spec: fullmag_application::RunSpecification =
+            serde_json::from_value(intent.specification.clone())
+                .expect("deserialize canonical_scene_fallback RunSpec");
+        let fallback_step_id = catalog.entries()[0].step_id();
+        crate::accepted_study_worker::validate_accepted_worker_parameters(
+            &fallback_spec.parameters,
+            fallback_step_id,
+            false,
+            false,
+        )
+        .expect("worker parameter validator must accept canonical_scene_fallback RunSpec");
+        crate::accepted_study_worker::validate_inspection_run_parameters(
+            &fallback_spec,
+            fallback_step_id,
+            false,
+        )
+        .expect("inspection parameter validator must accept canonical_scene_fallback RunSpec");
+    }
+
+    #[tokio::test]
+    async fn integration_risk_1_dependency_drift_modified_or_deleted_fails_closed_with_409() {
+        let repo_root = crate::script::repo_root();
+        let temp = tempfile::tempdir().expect("create temp workspace");
+        let script_dir = temp.path().join("scripts");
+        let workspace_root = temp.path().join("workspace");
+        let store_root = temp.path().join("submit_store");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(&workspace_root).unwrap();
+
+        let helper_path = script_dir.join("local_params.py");
+        std::fs::write(&helper_path, b"RING_MS = 820e3\n").unwrap();
+
+        let logical_script_path = script_dir.join("dep_study.py");
+        let source = r#"import fullmag as fm
+from local_params import RING_MS
+
+study = fm.study("dependency_drift_guard")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name="body")
+body.Ms = RING_MS
+body.Aex = 13e-12
+body.alpha = 0.01
+body.m = fm.texture.uniform(1, 0, 0)
+study.stages.add_relax(max_steps=10, dt=1e-13)
+"#;
+        std::fs::write(&logical_script_path, source).unwrap();
+
+        let store = open_submit_store(&store_root).expect("open submit store");
+        let profile = published_live_profile(&store);
+        let (scene, applied) = build_applied_snapshot(
+            &repo_root,
+            &workspace_root,
+            &logical_script_path,
+            source,
+            1,
+            profile,
+        );
+        assert!(
+            applied.dependency_fingerprints.contains_key("local_params.py"),
+            "sibling local_params.py must be captured in dependency_fingerprints"
+        );
+
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test AppState");
+            state_mut.repo_root = repo_root.clone();
+            state_mut.current_workspace_root = workspace_root.clone();
+            state_mut.submit_store_root = Some(store_root.clone());
+        }
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("active live session");
+            snapshot.session.script_path = logical_script_path.display().to_string();
+            snapshot.scene_document = Some(scene.clone());
+            snapshot.applied_script = Some(applied.clone());
+            snapshot.run = None;
+        }
+        let ctx = crate::capture_current_live_request_context(&state)
+            .await
+            .expect("capture live request context");
+
+        // Case 1: External dependency modified on disk between /apply and Compute.
+        std::fs::write(&helper_path, b"RING_MS = 600e3\n").unwrap();
+        let mod_err = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-dep-mod",
+            &live_context("session:dep-mod"),
+            &scene,
+            Some(logical_script_path.clone()),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-dep-mod", false),
+                request_idempotency_key: Some("idem-dep-mod".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(applied.clone()),
+            false,
+        )
+        .err()
+        .expect("modified external dependency must fail closed with 409 script_dependency_drift");
+        assert_eq!(mod_err.status, StatusCode::CONFLICT);
+        assert_eq!(mod_err.code.as_deref(), Some("script_dependency_drift"));
+
+        let mod_req: crate::schemas::commands::StructuredCommandRequest =
+            serde_json::from_value(json!({ "kind": "solve" })).unwrap();
+        let mod_cmd = crate::router_v2::handlers::simulation::commands::command_from_structured(
+            mod_req,
+            "cmd-http-dep-mod".to_string(),
+            1,
+        );
+        let http_mod = submit_live_command_with_transition(
+            &state,
+            &mod_cmd,
+            &ctx,
+            Some("idem-http-dep-mod".to_string()),
+            None,
+        )
+        .await
+        .err()
+        .expect("submit_live_command_with_transition must fail closed on modified dependency")
+        .into_response();
+        assert_eq!(http_mod.status(), StatusCode::CONFLICT);
+        let http_mod_json: Value =
+            serde_json::from_slice(&crate::router_v2::tests::body_bytes(http_mod).await).unwrap();
+        assert_eq!(http_mod_json["code"], "script_dependency_drift");
+
+        // Case 2: External dependency deleted from disk between /apply and Compute.
+        std::fs::remove_file(&helper_path).unwrap();
+        let del_err = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-dep-del",
+            &live_context("session:dep-del"),
+            &scene,
+            Some(logical_script_path),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-dep-del", false),
+                request_idempotency_key: Some("idem-dep-del".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(applied),
+            false,
+        )
+        .err()
+        .expect("deleted external dependency must fail closed with 409 script_dependency_drift");
+        assert_eq!(del_err.status, StatusCode::CONFLICT);
+        assert_eq!(del_err.code.as_deref(), Some("script_dependency_drift"));
+
+        let del_req: crate::schemas::commands::StructuredCommandRequest =
+            serde_json::from_value(json!({ "kind": "solve" })).unwrap();
+        let del_cmd = crate::router_v2::handlers::simulation::commands::command_from_structured(
+            del_req,
+            "cmd-http-dep-del".to_string(),
+            2,
+        );
+        let http_del = submit_live_command_with_transition(
+            &state,
+            &del_cmd,
+            &ctx,
+            Some("idem-http-dep-del".to_string()),
+            None,
+        )
+        .await
+        .err()
+        .expect("submit_live_command_with_transition must fail closed on deleted dependency")
+        .into_response();
+        assert_eq!(http_del.status(), StatusCode::CONFLICT);
+        let http_del_json: Value =
+            serde_json::from_slice(&crate::router_v2::tests::body_bytes(http_del).await).unwrap();
+        assert_eq!(http_del_json["code"], "script_dependency_drift");
+    }
+
+    #[test]
+    fn single_capture_multi_stage_compute_runs_python_once_and_tracks_runtime_dependencies() {
+        let repo_root = crate::script::repo_root();
+        let temp = tempfile::tempdir().expect("create temp workspace");
+        let script_dir = temp.path().join("scripts");
+        let workspace_root = temp.path().join("workspace");
+        let store_root = temp.path().join("submit_store");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(&workspace_root).unwrap();
+
+        let helper_b = script_dir.join("helper_b.py");
+        let helper_a = script_dir.join("helper_a.py");
+        let params_json = script_dir.join("params.json");
+        let unused_branch = script_dir.join("unused_branch.py");
+
+        std::fs::write(&helper_b, b"BASE_MS = 815e3\n").unwrap();
+        std::fs::write(&helper_a, b"from helper_b import BASE_MS\nRESOLVED_MS = BASE_MS\n")
+            .unwrap();
+        std::fs::write(&params_json, br#"{"alpha": 0.015}"#).unwrap();
+        std::fs::write(&unused_branch, b"UNUSED = 1\n").unwrap();
+
+        let logical_script_path = script_dir.join("multi_stage_single_capture.py");
+        let source = r#"import json
+import os
+import fullmag as fm
+from helper_a import RESOLVED_MS
+
+if False:
+    import unused_branch
+
+with open(os.path.join(os.path.dirname(__file__), "params.json"), "r", encoding="utf-8") as _pf:
+    _cfg = json.load(_pf)
+
+study = fm.study("multi_stage_single_capture")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+body = study.geometry(fm.Box(80e-9, 40e-9, 5e-9), name="body")
+body.Ms = RESOLVED_MS
+body.Aex = 13e-12
+body.alpha = float(_cfg["alpha"])
+body.m = fm.texture.uniform(1, 0, 0)
+study.solver(dt=1e-13)
+study.stages.add_relax(max_steps=5, dt=1e-13)
+study.stages.add_run(until=1e-12)
+"#
+        .to_string();
+        std::fs::write(&logical_script_path, &source).unwrap();
+
+        let store = open_submit_store(&store_root).expect("open submit store");
+        let profile = published_live_profile(&store);
+        let (scene, applied) = build_applied_snapshot(
+            &repo_root,
+            &workspace_root,
+            &logical_script_path,
+            &source,
+            1,
+            profile,
+        );
+        assert!(
+            applied.dependency_fingerprints.contains_key("helper_a.py"),
+            "direct local import helper_a.py must be fingerprinted: {:?}",
+            applied.dependency_fingerprints
+        );
+        assert!(
+            applied.dependency_fingerprints.contains_key("helper_b.py"),
+            "transitive local import helper_b.py must be fingerprinted: {:?}",
+            applied.dependency_fingerprints
+        );
+        assert!(
+            applied.dependency_fingerprints.contains_key("params.json"),
+            "runtime-read params.json must be fingerprinted: {:?}",
+            applied.dependency_fingerprints
+        );
+        assert!(
+            !applied.dependency_fingerprints.contains_key("unused_branch.py"),
+            "unexecuted `if False: import unused_branch` must NOT be fingerprinted: {:?}",
+            applied.dependency_fingerprints
+        );
+
+        // Mutating an unexecuted branch module must NOT cause false 409!
+        std::fs::write(&unused_branch, b"UNUSED = 999\n").unwrap();
+
+        // Multi-stage `source_bound_pipeline` derives BOTH provenance capture AND config
+        // from ONE single immutable staged capture (audited by accepted_source_capture.py)!
+        let prepared = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-single-capture",
+            &live_context("session:single-capture"),
+            &scene,
+            Some(logical_script_path.clone()),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-single-capture", false),
+                request_idempotency_key: Some("idem-single-capture".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(applied.clone()),
+            false,
+        )
+        .expect("single-capture multi-stage S2_applied Compute must succeed");
+
+        let accepted = commit_prepared_live_accepted(&prepared).expect("commit single-capture run");
+        let (intent, catalog) = load_committed_intent_and_catalog(&store, &accepted.run_id);
+        assert_eq!(catalog.entries().len(), 2);
+        let relax_problem = catalog.entries()[0].problem();
+        let run_problem = catalog.entries()[1].problem();
+        assert!(
+            (relax_problem.materials[0].saturation_magnetisation - 815e3).abs() < 1e-3,
+            "transitive helper_b.py Ms must flow into ProblemIR"
+        );
+        assert!(
+            (run_problem.materials[0].damping - 0.015).abs() < 1e-9,
+            "runtime-read params.json alpha must flow into Run stage ProblemIR (got {})",
+            run_problem.materials[0].damping
+        );
+        assert_eq!(
+            relax_problem.problem_meta.source_hash.as_deref(),
+            Some(applied.source_sha256.as_str())
+        );
+        assert_eq!(
+            run_problem.problem_meta.source_hash.as_deref(),
+            Some(applied.source_sha256.as_str())
+        );
+        assert_eq!(
+            intent.specification["parameters"]["live_workspace"]["accepted_provenance"]
+                ["execution_source"],
+            "s2_applied"
+        );
+        // Immutable single-capture pipeline-source.json must record observed_reads for
+        // helper_a.py, helper_b.py, and params.json!
+        let has_capture_manifest = intent
+            .asset_object_refs
+            .iter()
+            .filter(|(asset_id, _)| !asset_id.starts_with("script-file-"))
+            .filter_map(|(_, cas_ref)| store.cas().get(cas_ref).ok().flatten())
+            .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .any(|doc| {
+                doc.get("capture")
+                    .and_then(|capture| capture.get("observed_reads"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|reads| {
+                        let strs: Vec<&str> = reads.iter().filter_map(Value::as_str).collect();
+                        strs.iter().any(|p| p.ends_with("helper_a.py"))
+                            && strs.iter().any(|p| p.ends_with("helper_b.py"))
+                            && strs.iter().any(|p| p.ends_with("params.json"))
+                    })
+            });
+        assert!(
+            has_capture_manifest,
+            "committed single-capture pipeline-source.json must record capture.observed_reads for helper_a.py, helper_b.py, params.json"
+        );
+
+        // Mutating `params.json` -> 409 script_dependency_drift.
+        std::fs::write(&params_json, br#"{"alpha": 0.099}"#).unwrap();
+        let data_drift = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-data-drift",
+            &live_context("session:data-drift"),
+            &scene,
+            Some(logical_script_path.clone()),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-data-drift", false),
+                request_idempotency_key: Some("idem-data-drift".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(applied.clone()),
+            false,
+        )
+        .err()
+        .expect("mutated params.json must fail closed with 409 script_dependency_drift");
+        assert_eq!(data_drift.status, StatusCode::CONFLICT);
+        assert_eq!(data_drift.code.as_deref(), Some("script_dependency_drift"));
+
+        // Restore params.json and mutate transitive `helper_b.py` -> 409 script_dependency_drift.
+        std::fs::write(&params_json, br#"{"alpha": 0.015}"#).unwrap();
+        std::fs::write(&helper_b, b"BASE_MS = 500e3\n").unwrap();
+        let trans_drift = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-trans-drift",
+            &live_context("session:trans-drift"),
+            &scene,
+            Some(logical_script_path),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-trans-drift", false),
+                request_idempotency_key: Some("idem-trans-drift".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(applied),
+            false,
+        )
+        .err()
+        .expect("mutated transitive helper_b.py must fail closed with 409 script_dependency_drift");
+        assert_eq!(trans_drift.status, StatusCode::CONFLICT);
+        assert_eq!(trans_drift.code.as_deref(), Some("script_dependency_drift"));
+    }
+
+    #[test]
+    fn mumax3_add_run_with_add_save_state_direct_s2_applied_compute_succeeds() {
+        let repo_root = crate::script::repo_root();
+        let temp = tempfile::tempdir().expect("create temp workspace");
+        let script_dir = temp.path().join("scripts");
+        let workspace_root = temp.path().join("workspace");
+        let store_root = temp.path().join("submit_store");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(&workspace_root).unwrap();
+
+        let logical_script_path = script_dir.join("mx3_run_and_save.py");
+        let source = r#"import fullmag as fm
+
+study = fm.study("mx3_run_and_save")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+body = study.geometry(fm.Box(80e-9, 40e-9, 5e-9), name="body")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.01
+body.m = fm.texture.uniform(1, 0, 0)
+study.solver(dt=1e-13)
+study.stages.add_run(until=1e-12)
+study.stages.add_save_state(artifact_name="m_final")
+"#;
+        std::fs::write(&logical_script_path, source).unwrap();
+
+        let store = open_submit_store(&store_root).expect("open submit store");
+        let profile = published_live_profile(&store);
+        let (scene, applied) = build_applied_snapshot(
+            &repo_root,
+            &workspace_root,
+            &logical_script_path,
+            source,
+            1,
+            profile,
+        );
+
+        let prepared = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-mx3-save-state",
+            &live_context("session:mx3-save-state"),
+            &scene,
+            Some(logical_script_path),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-mx3-save-state", false),
+                request_idempotency_key: Some("idem-mx3-save-state".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(applied.clone()),
+            false,
+        )
+        .expect("MuMax3 add_run + add_save_state direct S2_applied Compute must succeed without 422");
+
+        let accepted = commit_prepared_live_accepted(&prepared).expect("commit mx3 save_state run");
+        let (intent, catalog) = load_committed_intent_and_catalog(&store, &accepted.run_id);
+        assert_eq!(catalog.entries().len(), 1);
+        let run_entry = &catalog.entries()[0];
+        let save_actions = run_entry
+            .problem()
+            .problem_meta
+            .runtime_metadata
+            .get("post_stage_save_state_actions")
+            .and_then(Value::as_array)
+            .expect("preceding Run step must retain post_stage_save_state_actions metadata");
+        assert!(
+            save_actions
+                .iter()
+                .any(|item| item["artifact_name"] == "m_final"),
+            "post_stage_save_state_actions must preserve artifact_name=m_final: {save_actions:?}"
+        );
+        assert_eq!(
+            run_entry.problem().problem_meta.source_hash.as_deref(),
+            Some(applied.source_sha256.as_str())
+        );
+        let study_ref = intent
+            .study_object_ref
+            .as_deref()
+            .expect("committed intent must have study_object_ref");
+        let study_bytes = store
+            .cas()
+            .get(study_ref)
+            .expect("read committed StudyPlan")
+            .expect("committed StudyPlan blob must exist");
+        let committed_study: fullmag_authoring::StudyPlan =
+            serde_json::from_slice(&study_bytes).expect("deserialize committed StudyPlan");
+        let run_step = committed_study
+            .steps
+            .iter()
+            .find(|step| step.enabled)
+            .expect("enabled Run step in committed StudyPlan");
+        assert!(
+            run_step.outputs.iter().any(|port| {
+                port.port_id == "m_final"
+                    && port.data_kind == fullmag_authoring::StudyPortDataKind::State
+            }),
+            "StudyPlan Run step must declare named State output port `m_final` so accepted_study_worker persists it: {:?}",
+            run_step.outputs
+        );
+        assert!(
+            run_step.outputs.iter().any(|port| {
+                port.port_id == "final_state"
+                    && port.data_kind == fullmag_authoring::StudyPortDataKind::State
+            }),
+            "StudyPlan Run step must also keep canonical `final_state` State output port: {:?}",
+            run_step.outputs
+        );
+
+        // Critical #2(a): FEM `validate_declared_outputs` AND FDM `collect_runner_study_outputs`
+        // (with budget == exact single-state byte size to prove ZERO double-counting of m_final.json!)
+        // must both accept the committed `add_run` + `add_save_state("m_final")` outputs!
+        crate::accepted_fem_study_worker::validate_declared_outputs(&run_step.outputs)
+            .expect("FEM validate_declared_outputs must accept final_state + aliased m_final");
+        let worker_out_dir = temp.path().join("attempt_outputs");
+        std::fs::create_dir_all(&worker_out_dir).unwrap();
+        let layout = json!({
+            "backend": "fdm",
+            "origin_m": [0.0, 0.0, 0.0],
+            "grid_cells": [1, 1, 1],
+            "cell_size": [1.0e-9, 1.0e-9, 1.0e-9],
+            "total_cell_count": 1,
+            "grid_fingerprint": "a".repeat(64),
+        });
+        let layout_sha256 = fullmag_application::study_state_layout_sha256(&layout).unwrap();
+        let state_bytes = serde_json::to_vec(&json!({
+            "observable": "m",
+            "unit": "1",
+            "step": 1,
+            "time": 1e-12,
+            "solver_dt": 1e-13,
+            "layout": layout,
+            "provenance": {"execution_resolution": {"resolved_backend": "fdm"}},
+            "state_identity": {
+                "schema_version": fullmag_application::MAGNETIZATION_STATE_IDENTITY_SCHEMA,
+                "backend": "fdm",
+                "layout_sha256": layout_sha256,
+                "sample_count": 1,
+            },
+            "values": [[1.0, 0.0, 0.0]],
+        }))
+        .unwrap();
+        std::fs::write(worker_out_dir.join("m_final.json"), &state_bytes).unwrap();
+        let dummy_result = fullmag_runner::RunResult {
+            status: fullmag_runner::RunStatus::Completed,
+            steps: vec![fullmag_runner::StepStats {
+                step: 1,
+                time: 1e-12,
+                dt: 1e-13,
+                e_total: -1e-18,
+                ..fullmag_runner::StepStats::default()
+            }],
+            final_magnetization: vec![[1.0, 0.0, 0.0]],
+            completion: None,
+        };
+        let collected = crate::accepted_study_worker::collect_runner_study_outputs(
+            &run_step.outputs,
+            "default",
+            &dummy_result,
+            &worker_out_dir,
+            state_bytes.len() as u64,
+        )
+        .expect("identical final_state + m_final bytes must NOT double-count against max_output_bytes");
+        assert_eq!(collected.len(), 2);
+        assert!(collected.iter().any(|o| o.port_id == "final_state"));
+        assert!(collected.iter().any(|o| o.port_id == "m_final"));
+
+        // Critical #2(c): Invalid MuMax3 path-like artifact_name ("states/m0.ovf") -> 422!
+        let bad_script_path = script_dir.join("mx3_bad_save_name.py");
+        let bad_source = r#"import fullmag as fm
+
+study = fm.study("mx3_bad_save_name")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+body = study.geometry(fm.Box(80e-9, 40e-9, 5e-9), name="body")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.01
+body.m = fm.texture.uniform(1, 0, 0)
+study.solver(dt=1e-13)
+study.stages.add_run(until=1e-12)
+study.stages.add_save_state(artifact_name="states/m0.ovf")
+"#;
+        std::fs::write(&bad_script_path, bad_source).unwrap();
+        let bad_profile = published_live_profile(&store);
+        let (bad_scene, bad_applied) = build_applied_snapshot(
+            &repo_root,
+            &workspace_root,
+            &bad_script_path,
+            bad_source,
+            1,
+            bad_profile,
+        );
+        let bad_err = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-mx3-bad-save",
+            &live_context("session:mx3-bad-save"),
+            &bad_scene,
+            Some(bad_script_path),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-mx3-bad-save", false),
+                request_idempotency_key: Some("idem-mx3-bad-save".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(bad_applied),
+            false,
+        )
+        .err()
+        .expect("invalid SaveAs path-like artifact_name must fail closed with 422");
+        assert_eq!(bad_err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            bad_err.code.as_deref(),
+            Some("accepted_save_state_artifact_invalid")
+        );
+
+        // Critical #2(b): Multi-stage `add_relax` -> `add_save_state("m_eq")` -> `add_run`
+        // (`source_bound_pipeline == true`!) must compile, preserve `m_eq` on the relax step's
+        // outputs, and pass worker/inspection/FEM validators cleanly!
+        let multi_script_path = script_dir.join("mx3_relax_save_run.py");
+        let multi_source = r#"import fullmag as fm
+
+study = fm.study("mx3_relax_save_run")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+body = study.geometry(fm.Box(80e-9, 40e-9, 5e-9), name="body")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.01
+body.m = fm.texture.uniform(1, 0, 0)
+study.solver(dt=1e-13)
+study.stages.add_relax(max_steps=5, dt=1e-13)
+study.stages.add_save_state(artifact_name="m_eq")
+study.stages.add_run(until=1e-12)
+"#;
+        std::fs::write(&multi_script_path, multi_source).unwrap();
+        let multi_profile = published_live_profile(&store);
+        let (multi_scene, multi_applied) = build_applied_snapshot(
+            &repo_root,
+            &workspace_root,
+            &multi_script_path,
+            multi_source,
+            1,
+            multi_profile,
+        );
+        let multi_prepared = prepare_live_accepted(
+            &repo_root,
+            &workspace_root,
+            None,
+            &store_root,
+            NonZeroUsize::new(64).unwrap(),
+            "api:test-mx3-multi-save",
+            &live_context("session:mx3-multi-save"),
+            &multi_scene,
+            Some(multi_script_path),
+            LiveAcceptedSubmission::Command {
+                command: solve_command("cmd-mx3-multi-save", false),
+                request_idempotency_key: Some("idem-mx3-multi-save".to_string()),
+                request_receipt: None,
+                previous_run_id: None,
+                geometry_reuse: None,
+                prepared_capture: None,
+            },
+            None,
+            None,
+            None,
+            Some(multi_applied),
+            false,
+        )
+        .expect("multi-stage add_relax + add_save_state('m_eq') + add_run must compile cleanly");
+        let multi_accepted =
+            commit_prepared_live_accepted(&multi_prepared).expect("commit multi-stage save_state run");
+        let (multi_intent, multi_catalog) =
+            load_committed_intent_and_catalog(&store, &multi_accepted.run_id);
+        assert_eq!(multi_catalog.entries().len(), 2);
+        let multi_study_bytes = store
+            .cas()
+            .get(multi_intent.study_object_ref.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        let multi_study: fullmag_authoring::StudyPlan =
+            serde_json::from_slice(&multi_study_bytes).unwrap();
+        assert_eq!(multi_study.steps.len(), 2);
+        assert!(
+            multi_study.steps[0].outputs.iter().any(|p| {
+                p.port_id == "m_eq" && p.data_kind == fullmag_authoring::StudyPortDataKind::State
+            }),
+            "compiled multi-stage relax step must preserve m_eq State output port: {:?}",
+            multi_study.steps[0].outputs
+        );
+        crate::accepted_fem_study_worker::validate_declared_outputs(&multi_study.steps[0].outputs)
+            .expect("FEM validate_declared_outputs must accept multi-stage relax final_state + m_eq");
+        let multi_spec: fullmag_application::RunSpecification =
+            serde_json::from_value(multi_intent.specification.clone()).unwrap();
+        crate::accepted_study_worker::validate_accepted_worker_parameters(
+            &multi_spec.parameters,
+            multi_catalog.entries()[0].step_id(),
+            false,
+            false,
+        )
+        .expect("worker validator must accept multi-stage S2_applied RunSpec");
+        crate::accepted_study_worker::validate_inspection_run_parameters(
+            &multi_spec,
+            multi_catalog.entries()[0].step_id(),
+            false,
+        )
+        .expect("inspection validator must accept multi-stage S2_applied RunSpec");
+    }
 }

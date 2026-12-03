@@ -107,7 +107,7 @@ Każda implementacja emitera (`emitter.py`) i ręczna migracja skryptów musi be
 | **7** | **Automatyczne wygładzanie granicy `ObjectRegion`** | `DefRegion` tworzy ostrą granicę komórkową | Przypisanie `reg.material.Ms = ...` lub `reg.material.Aex = ...` w Fullmag (`model/structure.py:496, 716-719`) **automatycznie dodaje 3-komórkowe przejście** (`mesh_relative`). Dla zgodności z MuMax3 zawsze wywoływać **`reg.material_transition(kind="sharp")`**. |
 | **8** | **Biała lista kształtów w `ObjectRegion`** | `DefRegion(id, shape)` przyjmuje dowolny predykat `Shape` | `_region_shape_to_ir` (`model/structure.py:771-821`) akceptuje **wyłącznie**: `Box`, `Cylinder`, `Sphere` (lub sferyczny `Ellipsoid`), `Translate`, `Union`, `Difference`, `Intersection`. `Ellipse`, niesferyczny `Ellipsoid`, `Cone`, `Torus`, `PolygonPrism`, `Xor`, `Transform`, `SlicePlane`, `Array3D` są odrzucane — stąd `XRange`/`YRange`/`ZRange`/`Layer`/`Layers`/`Cell` realizować przez `Box` + `Translate`. |
 | **9** | **`study.b_ext(...)` wyłącznie statyczne i jednorodne** | `B_ext` może być funkcją `(x, y, z, t)` lub mieć warstwy `B_ext.Add(mask, f)` | `study.b_ext(...)` przyjmuje tylko stały wektor kartezjański `(bx, by, bz)` lub sferyczny `(B, theta=deg, phi=deg)` w Teslach. Pola zmienne w czasie/przestrzeni wymagają **`MaskAntenna`** (`study.add_simpleantenna.arbitrary_mask(...)` + `fm.mask`/`fm.time`/`fm.space_time`/`study.new_vector_mask()`) lub **`RegionalFieldDrive`**, a zmiany między etapami — `study.stages.add_field_drive` / `update_field_drive` / `remove_field_drive`. Uwaga na `sinc`: w MuMax3 `sinc(x) = sin(x)/x`, a w `fm.SincPulse` argument jest znormalizowany (`sin(pi*2*cutoff_hz*(t-t0)) / (...)`), więc `sinc(2*pi*fcut*(t-t0))` == `SincPulse(cutoff_hz=fcut, t0=t0)`. |
-| **10** | **Ścisłe wymagania `study.stages.add_relax(...)`** | `Relax()` bez argumentów (lub z `RelaxTorqueThreshold`) | Usunięty parametr `tol=` rzuca `ValueError` (użyć `tolT=` [T] lub `tolA=` [A/m]). Przestarzałe `dt="auto"` i `max_error=` powodują `DeprecationWarning` — dla domyślnego `algorithm="llg_overdamped"` podać jawny `dt=<float>` albo komplet adaptacyjny (`max_err=1e-5, dt_min=1e-15, dt_max=1e-11`). |
+| **10** | **Ścisłe wymagania `study.stages.add_relax(...)`** | `Relax()` bez argumentów (lub z `RelaxTorqueThreshold`) | Usunięty parametr `tol=` rzuca `ValueError` (użyć `tolT=` [T] lub `tolA=` [A/m]). Przestarzałe `dt="auto"` i `max_error=` powodują `DeprecationWarning` — dla domyślnego `algorithm="llg_overdamped"` podać jawny `dt=<float>` albo komplet adaptacyjny (`max_err=min(MaxErr, 1e-7)` przy `RelaxTorqueThreshold <= 0`, `dt_min=1e-15`, `dt_max=min(MaxDt, 0.5*dt_stab_rk23, 1e-11)` dla stabilności wymiany RK23). |
 | **11** | **Zakresy `ThermalNoise`** | `Temp = 0` wyłącza szum; `ThermSeed(0)` resetuje ziarno | `study.thermal_noise(temperature, seed=None)` wymaga **`temperature > 0`** oraz **`seed > 0` albo `None`**. Nie emitować `thermal_noise(0)`, a `ThermSeed(0)` mapować na `seed=None`. |
 | **12** | **Ograniczenia `ZhangLiSTT` i `SlonczewskiSTT`** | `Pol` może wynosić `0`; `J` może zależeć od `t` | Oba moduły wymagają **`0 < degree <= 1`** (`degree=0` rzuca `ValueError`). `SlonczewskiSTT` wymaga `lambda_asymmetry >= 1.0`. Tylko kanoniczny cienkowarstwowy `SlonczewskiSTT` wspiera `time_expression`; `ZhangLiSTT` nie ma parametru `time_expression` (wymaga `operator_version="zl_mumax3_central_v1", lande_g=2.0` w trybie kanonicznym). |
 | **13** | **Kolejność i ograniczenie `tableadd(...)`** | `TableAdd` i `TableAutoSave` w dowolnej kolejności; dowolny `Quantity` | Po pierwsze: `study.tableautosave(...)` **MUSI** być wywołane przed `study.tableadd(...)`. Po drugie (`crates/fullmag-runner/src/table_autosave.rs:414-447`): `tableadd` obsługuje w runtime **wyłącznie `object.m` oraz `object.m.{x,y,z}`**! Skalary globalne (`e_ex`, `e_demag`, `e_ext`, `e_drive`, `e_ani`, `e_dmi`, `e_rotated_dmi`, `e_total`, `max_dm_dt`, `max_h_eff`, `max_h_demag`, `max_torque`, `max_torque_T`) muszą trafić do `quantities=[...]` w `study.tableautosave(...)`. |
@@ -287,7 +287,7 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `MFMLift` | `upstream_3_12` | `lvalue` | `*inputValue`, `m`, def=`50e-9` | `UNSUPPORTED_IN_FULLMAG` | Brak wbudowanej symulacji MFM w `fullmag` | Trafia do `unsupported`. |
 | `Msat` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `A/m` | `EXACT` | `body.Ms = val`; `reg.material.Ms = val` + `reg.material_transition(kind="sharp")` | **Pułapka #7:** niejawnie `body.Ms > 0`; region z `Msat=0` (np. próżnia) wymaga uwagi przy geometrii lub wycięcia `Difference`. |
 | `NoDemagSpins` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `1` | `UNSUPPORTED_IN_FULLMAG` | Brak wyłączania udziału w demagnetyzacji per region w `fullmag` | Trafia do `unsupported` (z wyjątkiem trywialnego `0`). |
-| `OpenBC` | `upstream_3_12` | `variable` | `bool`, def=`false` | `PARTIAL` | Brak przełącznika otwartego warunku brzegowego wymiany `OpenBC` (w Fullmag wymiana używa domyślnych warunków Neumanna) | Odmienne od `SetPBC(0,0,0)`: dotyczy operatora wymiany/DMI na brzegu! Raportować jako `PARTIAL`/`unsupported` przy `OpenBC=true`. |
+| `OpenBC` | `upstream_3_12` | `variable` | `bool`, def=`false` | `UNSUPPORTED_IN_FULLMAG` | `OpenBC=true` nie jest obsługiwane (w Fullmag wymiana/DMI używa wyłącznie warunków Neumanna = `OpenBC=false`) | Odmienne od `SetPBC(0,0,0)`: dotyczy operatora wymiany/DMI na brzegu! Zgłaszać jako `unsupported` + blocker przy `OpenBC=true`. |
 | `Pol` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `1`, def=`1.0` | `PARTIAL` | `fm.ZhangLiSTT(..., degree=Pol)` / `fm.SlonczewskiSTT(..., degree=Pol)` | **Pułapka #12:** Fullmag wymaga `0 < degree <= 1` (`Pol == 0` odrzucane!). |
 | `Temp` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `K`, def=`0` | `PARTIAL` | `study.thermal_noise(Temp, seed=...)` dla `Temp > 0`; brak wywołania dla `Temp == 0` | **Pułapka #11:** brak zróżnicowania temperatury per region (`Temp.SetRegion`). |
 | `ThermSeed` | `upstream_3_12` | `function` | `(seed int)` | `PARTIAL` | `seed=seed if seed > 0 else None` w `study.thermal_noise(...)` | **Pułapka #11:** `seed == 0` niedozwolone w `ThermalNoise` -> użyć `None`. |
@@ -406,7 +406,7 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `ClearPostSteps` | `upstream_3_12` | `function` | `()` | `UNSUPPORTED_IN_FULLMAG` | Brak tablicy callbacków post-step w `fullmag` | Trafia do `unsupported`. |
 | `dt` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `s` | `HARNESS` | `quantities=["dt"]` w `study.tableautosave(...)` | Jednorazowy odczyt `dt.Get()` w trakcie skryptu nieosiągalny. |
 | `FixDt` | `upstream_3_12` | `variable` | `float64`, `s`, def=`0.0` | `EXACT` | `study.solver(..., fix_dt=FixDt)` gdy `FixDt > 0`; `None` gdy `0.0` | Wzajemnie wyklucza się z opcjami adaptacyjnymi w `study.solver`. |
-| `Headroom` | `upstream_3_12` | `variable` | `float64`, def=`0.8` | `UNSUPPORTED_IN_FULLMAG` | Parametr `Headroom` nie jest eksponowany na `study.solver(...)` i trafia do `unsupported` | Fullmag używa domyślnego `safety=0.9` w `AdaptiveTimestep`. |
+| `Headroom` | `upstream_3_12` | `variable` | `float64`, def=`0.8` | `PARTIAL` | Mapowany na `fm.AdaptiveTimestep(safety=Headroom)` dla integratorów adaptacyjnych (`0 < Headroom <= 1`) | Dla stałego kroku (`FixDt > 0`) lub wartości poza `(0, 1]` trafia do `unsupported`. |
 | `LastErr` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `1` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
 | `MaxDt` | `upstream_3_12` | `variable` | `float64`, `s`, def=`0.0` | `EXACT` | `study.solver(..., dt_max=MaxDt)` lub `add_relax(..., dt_max=...)` | W Fullmag wymagane również `max_err` przy ustawianiu `dt_max`. |
 | `MaxErr` | `upstream_3_12` | `variable` | `float64`, def=`1e-5` | `EXACT` | `study.solver(..., max_err=MaxErr)` | Przekazywane do solvera adaptacyjnego (`rk23`/`rk45`). |
@@ -417,7 +417,7 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `MinimizeWallClockTime` | `upstream_3_12` | `variable` | `float64`, `s`, def=`-1.0` | `UNSUPPORTED_IN_FULLMAG` | Brak limitu wall-clock na etapie `add_minimize` | Odnotowywane w `unsupported` gdy `> 0`. |
 | `NEval` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `1` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
 | `PeakErr` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `1` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
-| `Relax` | `upstream_3_12` | `function` | `() bool` | `EXACT` | `study.stages.add_relax(algorithm="llg_overdamped", tolT=..., max_steps=100000, relax_alpha=1.0, max_err=1e-5, dt_min=1e-15, dt_max=1e-11)` | **Pułapka #10:** zakaz `dt="auto"`, `max_error=`, `tol=`. Zwraca `bool` w interpreterze. |
+| `Relax` | `upstream_3_12` | `function` | `() bool` | `EXACT` | `study.stages.add_relax(algorithm="llg_overdamped", tolT=..., max_steps=100000, relax_alpha=1.0, max_err=min(MaxErr, 1e-7) if RelaxTorqueThreshold<=0 else MaxErr, dt_min=1e-15, dt_max=min(MaxDt, 0.5*dt_stab_rk23, 1e-11))` | **Pułapka #10:** zakaz `dt="auto"`, `max_error=`, `tol=`. Zwraca `bool` w interpreterze. |
 | `RelaxTorqueThreshold` | `upstream_3_12` | `variable` | `float64`, `T`, def=`-1.0` | `EXACT` | `tolT=RelaxTorqueThreshold` gdy `> 0`, inaczej `tolT=1e-6` | Uwaga na różnicę zatrzymania: przy `-1` MuMax3 zatrzymuje się przy wzroście średniego momentu. |
 | `RelaxWallClockTime` | `upstream_3_12` | `variable` | `float64`, `s`, def=`-1.0` | `UNSUPPORTED_IN_FULLMAG` | Limit czasu ściennego `RelaxWallClockTime` nie ma odpowiednika w `add_relax(...)` i trafia do `unsupported` | Fullmag ma wyłącznie fizyczny `max_relaxation_time_s`. |
 | `Run` | `upstream_3_12` | `function` | `(seconds float64)` | `EXACT` | `study.stages.add_run(seconds)` | Wymaga `seconds > 0`. |
@@ -752,9 +752,9 @@ study.stages.add_relax(
     tolT=1e-6,
     max_steps=100000,
     relax_alpha=1.0,
-    max_err=1e-5,
+    max_err=1e-7,
     dt_min=1e-15,
-    dt_max=1e-11,
+    dt_max=8.38119350402246e-13,
 )
 study.stages.add_save_state(artifact_name="m_stage_1")
 study.tableautosave(1e-11, quantities=["time", "step", "mx", "my", "mz", "E_total"])
@@ -986,9 +986,9 @@ study.stages.add_relax(
     tolT=1e-6,
     max_steps=100000,
     relax_alpha=1.0,
-    max_err=1e-5,
+    max_err=1e-7,
     dt_min=1e-15,
-    dt_max=1e-11,
+    dt_max=8.38119350402246e-13,
 )
 
 # Loop iteration 0: B_ext = (0.0, 0.0, 0.0)

@@ -3,13 +3,12 @@
 import {
   Activity,
   ArrowRight,
-  Bookmark,
-  Box,
+  BarChart3,
   Compass,
   Database,
   Download,
+  ExternalLink,
   Gauge,
-  GitCommit,
   Magnet,
   Play,
   Radar,
@@ -22,6 +21,12 @@ import {
 import { useCallback, useContext, useMemo, useState } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
+import {
+  OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+  openAnalyzeForSource,
+  type OpenAnalyzeForSourceInput,
+} from "@/kernel/analysis";
+import { createCommandContext } from "@/kernel/commands/commandContext";
 import type { HysteresisPointSchema, SceneResource } from "@/kernel/api/apiTypes";
 import {
   useHysteresisPointsResource,
@@ -30,10 +35,7 @@ import {
 import type { ActiveLaneCapabilitySnapshot } from "@/kernel/resources/useActiveLaneCapabilities";
 import type { StageInitialStateChoice } from "@/kernel/runtime/studyStageInitialState";
 import type { KernelApi } from "@/kernel/types";
-import {
-  buildHysteresisLoadPointIn3DInput,
-  HysteresisChart,
-} from "@/shared/domain/study/HysteresisChart";
+import { buildHysteresisLoadPointIn3DInput } from "@/shared/domain/study/HysteresisChart";
 import { Button } from "@/shared/ui/Button";
 import { EmptyState } from "@/shared/ui/EmptyState";
 import { Input } from "@/shared/ui/Input";
@@ -79,12 +81,13 @@ import {
 } from "../study/useConnectedStudyAuthoring";
 import { HysteresisDiagnosticTableSheet } from "./HysteresisDiagnosticTableSheet";
 import {
+  openStageResultInAnalyze,
   StageAutosaveRadixEditor,
   StageInitialStateRadixControl,
   StageTextureOverridesRow,
 } from "./StageSharedControls";
+import { StudyProgressBar } from "../StudyProgressBar";
 
-type PointFilterBucket = "all" | "snapshots" | "bookmarks";
 type FieldDisplayUnit = "mT" | "T" | "Oe" | "kA/m";
 
 interface HysteresisValidationContext {
@@ -343,7 +346,6 @@ function HysteresisStageInspectorPanelView({
     [hydratedDraft, localBaseline, stageId],
   );
   const [sheetOpen, setSheetOpen] = useState(false);
-  const [bookmarkedIds, setBookmarkedIds] = useState<Set<number>>(() => new Set());
   const [liveSheetPoints, setLiveSheetPoints] = useState<readonly HysteresisPointSchema[]>([]);
   const [fieldUnit, setFieldUnit] = useState<FieldDisplayUnit>("mT");
   const [launchInitialState, setLaunchInitialState] = useState<StageInitialStateChoice>({
@@ -367,12 +369,6 @@ function HysteresisStageInspectorPanelView({
 
   const handleToggleBookmark = useCallback(
     (point: HysteresisPointSchema) => {
-      setBookmarkedIds((prev) => {
-        const next = new Set(prev);
-        if (next.has(point.point_id)) next.delete(point.point_id);
-        else next.add(point.point_id);
-        return next;
-      });
       void runCommand("hysteresis.bookmark-point", { point, stageId });
     },
     [runCommand, stageId],
@@ -580,9 +576,10 @@ function HysteresisStageInspectorPanelView({
                     )?.length,
                   )}
                   onPreviewResult={
-                    kernelFromCtx?.savedResultsPlayback
-                      ? (result) =>
-                          kernelFromCtx.savedResultsPlayback?.openStudyResult(result)
+                    kernelFromCtx
+                      ? (result) => {
+                          void openStageResultInAnalyze(kernelFromCtx, result);
+                        }
                       : undefined
                   }
                   sceneRevision={sceneRevision}
@@ -774,7 +771,7 @@ function HysteresisStageInspectorPanelView({
                           { value: "kA/m", label: "kA/m" },
                         ]}
                         value={fieldUnit}
-                        onValueChange={(next) => setFieldUnit(next as FieldDisplayUnit)}
+                        onValueChange={(next: string) => setFieldUnit(next as FieldDisplayUnit)}
                       />
                     </div>
                   </div>
@@ -1058,18 +1055,17 @@ function HysteresisStageInspectorPanelView({
         },
         {
           id: "live-loop",
-          title: "Loop Curve, Metrics & Field Points",
+          title: "Progress & Analyze Studio",
           icon: Sparkles,
           modeTabId: "live",
           defaultOpen: true,
           rows: [
             {
               type: "custom",
-              label: "Live sweep",
+              label: "Sweep progress",
               wide: true,
               render: () => (
-                <HysteresisLiveResultsWithSheetSync
-                  bookmarkedIds={bookmarkedIds}
+                <HysteresisLiveProgressSummary
                   kernel={kernel}
                   stageId={stageId}
                   onExecuteCommand={runCommand}
@@ -1077,7 +1073,6 @@ function HysteresisStageInspectorPanelView({
                     setLiveSheetPoints(pts);
                     setSheetOpen(true);
                   }}
-                  onToggleBookmark={handleToggleBookmark}
                 />
               ),
             },
@@ -1103,10 +1098,8 @@ function HysteresisStageInspectorPanelView({
     };
   }, [
     algorithmsAvailable,
-    bookmarkedIds,
     fieldUnit,
     handleOpenDiagnosticSheetFromHeader,
-    handleToggleBookmark,
     kernel,
     kernelFromCtx,
     lastAuthoringError,
@@ -1162,65 +1155,165 @@ function HysteresisStageInspectorPanelView({
   );
 }
 
-function HysteresisLiveResultsWithSheetSync({
-  bookmarkedIds,
+function HysteresisLiveProgressSummary({
   kernel,
   onExecuteCommand,
   onOpenSheet,
-  onToggleBookmark,
   stageId,
 }: {
-  bookmarkedIds: ReadonlySet<number>;
   kernel: KernelApi;
   onExecuteCommand: (commandId: string, input?: Record<string, unknown>) => Promise<void>;
   onOpenSheet: (points: readonly HysteresisPointSchema[]) => void;
-  onToggleBookmark: (point: HysteresisPointSchema) => void;
   stageId: string;
 }) {
-  // Hook #1 + Hook #2 ONLY when Live & Results tab is active (<= 2 HTTP hooks total!)
+  // <= 2 lightweight HTTP hooks ONLY while progress tab is active
   const pointsRes = useHysteresisPointsResource(stageId, { enabled: Boolean(stageId) });
   const progressRes = useHysteresisProgressResource(stageId, { enabled: Boolean(stageId) });
-  const [bucket, setBucket] = useState<PointFilterBucket>("all");
 
   const points = useMemo(
     () => (Array.isArray(pointsRes.data?.points) ? pointsRes.data.points : []),
     [pointsRes.data],
   );
-  const filteredPoints = useMemo(() => {
-    if (bucket === "snapshots") return points.filter((pt) => Boolean(pt.snapshot_id));
-    if (bucket === "bookmarks") return points.filter((pt) => bookmarkedIds.has(pt.point_id));
-    return points;
-  }, [bookmarkedIds, bucket, points]);
-
   const derivedMetrics = useMemo(() => deriveLoopMetrics(points), [points]);
+  const progress = progressRes.data ?? null;
+  const totalPoints = progress?.total_points ?? 0;
+  const completedPoints = points.length;
+  const progressPercent =
+    totalPoints > 0
+      ? Math.min(100, Math.round((completedPoints / totalPoints) * 100))
+      : completedPoints > 0
+        ? 100
+        : 0;
+  const isRunning = Boolean(progress?.active);
 
-  const handleLoadPointIn3D = useCallback(
-    (pt: HysteresisPointSchema) => {
-      void onExecuteCommand(
-        "hysteresis.load-point-in-3d",
-        buildHysteresisLoadPointIn3DInput({
-          point: pt,
-          stageId,
-          targetMetadata: {},
-          yAxisKey: "m_parallel",
-        }) as unknown as Record<string, unknown>,
+  const handleOpenInAnalyze = useCallback(() => {
+    const input: OpenAnalyzeForSourceInput = {
+      source: {
+        kind: "active-study",
+        id: "active-study:current",
+        sessionId: "current",
+        runId: "current",
+        stageId,
+        status: isRunning ? "partial" : "completed",
+        label: `Hysteresis · ${stageId}`,
+      },
+      moduleId: "analysis.hysteresis",
+      focus: { stageId },
+    };
+    if (kernel.commands?.get?.(OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID)) {
+      void kernel.commands.execute(
+        OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+        createCommandContext("inspector", kernel, { input }),
       );
-    },
-    [onExecuteCommand, stageId],
-  );
+      return;
+    }
+    void openAnalyzeForSource(input, {
+      analysisContext: kernel.analysisContext,
+      layout: kernel.layout,
+    });
+  }, [isRunning, kernel, stageId]);
+
+  const handleOpenLiveCharts = useCallback(() => {
+    if (kernel.commands?.get?.("live-charts.open")) {
+      void kernel.commands.execute(
+        "live-charts.open",
+        createCommandContext("inspector", kernel, {
+          sourceDetail: "hysteresis-stage-live-charts",
+        }),
+      );
+      return;
+    }
+    kernel.layout?.setActiveViewportMainModule("live-charts");
+    kernel.layout?.setFocusedSlot("viewport-main");
+  }, [kernel]);
 
   return (
-    <div className="grid gap-3">
-      <HysteresisChart
-        commandSource="inspector"
-        data={{
-          points,
-          pointsRevision: pointsRes.revision ?? null,
-          progress: progressRes.data ?? null,
-        }}
-        kernel={kernel}
-        stageId={stageId}
+    <div className="grid gap-3 text-xs">
+      <StudyProgressBar
+        indeterminate={isRunning && completedPoints === 0}
+        label="Hysteresis sweep progress"
+        statusLabel={
+          totalPoints > 0
+            ? `${completedPoints} / ${totalPoints} points`
+            : completedPoints > 0
+              ? `${completedPoints} points recorded`
+              : isRunning
+                ? "Running…"
+                : "Ready"
+        }
+        value={progressPercent}
       />
+
+      <div className="flex flex-wrap gap-1.5">
+        <Button
+          size="sm"
+          type="button"
+          variant="primary"
+          onClick={handleOpenInAnalyze}
+        >
+          <ExternalLink size={13} aria-hidden="true" />
+          <span>Open in Analyze → Hysteresis</span>
+        </Button>
+        <Button
+          size="sm"
+          type="button"
+          variant="secondary"
+          onClick={handleOpenLiveCharts}
+        >
+          <BarChart3 size={13} aria-hidden="true" />
+          <span>Open Live Charts</span>
+        </Button>
+      </div>
+
+      <div className="rounded border border-fm-border p-2.5 grid gap-1.5">
+        <div className="font-medium flex items-center gap-1.5">
+          <Sigma size={14} aria-hidden="true" />
+          <span>Coercivity &amp; Loop Summary</span>
+        </div>
+        {points.length === 0 ? (
+          <EmptyState
+            description="Run the hysteresis sweep to measure coercive fields and remanence, or open Analyze Studio to inspect saved loops."
+            heading="No sweep points recorded yet"
+          />
+        ) : (
+          <div className="grid grid-cols-2 gap-2 tabular-nums">
+            <div>
+              <span className="text-fm-muted block">Coercive field Hc− / Hc+</span>
+              <span>
+                {derivedMetrics?.minHc != null
+                  ? `${derivedMetrics.minHc.toFixed(2)} mT`
+                  : "—"}
+                {" / "}
+                {derivedMetrics?.maxHc != null
+                  ? `+${derivedMetrics.maxHc.toFixed(2)} mT`
+                  : "—"}
+              </span>
+            </div>
+            <div>
+              <span className="text-fm-muted block">Remanence |Mr/Ms|</span>
+              <span>
+                {derivedMetrics?.remanence != null
+                  ? derivedMetrics.remanence.toFixed(4)
+                  : "—"}
+              </span>
+            </div>
+            <div>
+              <span className="text-fm-muted block">Exchange bias H_eb</span>
+              <span>
+                {derivedMetrics?.exchangeBiasMt != null
+                  ? `${derivedMetrics.exchangeBiasMt.toFixed(2)} mT`
+                  : "—"}
+              </span>
+            </div>
+            <div>
+              <span className="text-fm-muted block">Recorded points</span>
+              <span>
+                {`${points.length} (${points.filter((pt) => Boolean(pt.snapshot_id)).length} 3D snapshots)`}
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
 
       <div className="flex flex-wrap gap-1.5">
         <Button
@@ -1258,170 +1351,15 @@ function HysteresisLiveResultsWithSheetSync({
           <RotateCcw size={13} aria-hidden="true" />
           <span>Return to live</span>
         </Button>
-      </div>
-
-      <div className="rounded border border-fm-border p-2.5 grid gap-1.5 text-xs">
-        <div className="font-medium flex items-center gap-1.5">
-          <Sigma size={14} aria-hidden="true" />
-          <span>Coercivity &amp; Loop Metrics</span>
-        </div>
-        {points.length === 0 ? (
-          <EmptyState
-            description="Run the hysteresis sweep to measure coercive fields and remanence."
-            heading="No sweep points recorded yet"
-          />
-        ) : (
-          <div className="grid grid-cols-2 gap-2 tabular-nums">
-            <div>
-              <span className="text-fm-muted block">Coercive field Hc- / Hc+</span>
-              <span>
-                {derivedMetrics?.minHc != null
-                  ? `${derivedMetrics.minHc.toFixed(2)} mT`
-                  : "—"}
-                {" / "}
-                {derivedMetrics?.maxHc != null
-                  ? `+${derivedMetrics.maxHc.toFixed(2)} mT`
-                  : "—"}
-              </span>
-            </div>
-            <div>
-              <span className="text-fm-muted block">Remanence |Mr/Ms|</span>
-              <span>
-                {derivedMetrics?.remanence != null
-                  ? derivedMetrics.remanence.toFixed(4)
-                  : "—"}
-              </span>
-            </div>
-            <div>
-              <span className="text-fm-muted block">Exchange bias H_eb</span>
-              <span>
-                {derivedMetrics?.exchangeBiasMt != null
-                  ? `${derivedMetrics.exchangeBiasMt.toFixed(2)} mT`
-                  : "—"}
-              </span>
-            </div>
-            <div>
-              <span className="text-fm-muted block">Loop area &amp; max χ</span>
-              <span>
-                {derivedMetrics?.loopAreaMt != null
-                  ? `${derivedMetrics.loopAreaMt.toFixed(2)} mT`
-                  : "—"}
-                {derivedMetrics?.maxChiPerMt != null
-                  ? ` · ${derivedMetrics.maxChiPerMt.toFixed(4)} /mT`
-                  : ""}
-              </span>
-            </div>
-          </div>
-        )}
-      </div>
-
-      <div className="rounded border border-fm-border p-2.5 grid gap-2 text-xs">
-        <div className="flex items-center justify-between gap-2">
-          <span className="font-medium flex items-center gap-1.5">
-            <Table2 size={14} aria-hidden="true" />
-            <span>Field Points ({filteredPoints.length})</span>
-          </span>
-          <SegmentedControl
-            aria-label="Filter hysteresis points"
-            options={[
-              { value: "all", label: `All (${points.length})` },
-              {
-                value: "snapshots",
-                label: `3D (${points.filter((p) => Boolean(p.snapshot_id)).length})`,
-              },
-              { value: "bookmarks", label: `Pins (${bookmarkedIds.size})` },
-            ]}
-            value={bucket}
-            onValueChange={(val) => setBucket(val as PointFilterBucket)}
-          />
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs tabular-nums border-collapse">
-            <thead>
-              <tr className="border-b border-fm-border text-fm-muted">
-                <th className="py-1 px-1.5">mu0 H (mT)</th>
-                <th className="py-1 px-1.5">m_parallel</th>
-                <th className="py-1 px-1.5">Branch</th>
-                <th className="py-1 px-1.5">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredPoints.slice(0, 25).map((pt) => (
-                <tr
-                  className="border-b border-fm-border-subtle"
-                  key={pt.point_id}
-                  onDoubleClick={() => onToggleBookmark(pt)}
-                >
-                  <td className="py-1 px-1.5">{pt.field_value_mT.toFixed(1)}</td>
-                  <td className="py-1 px-1.5">{pt.m_parallel.toFixed(4)}</td>
-                  <td className="py-1 px-1.5 truncate max-w-[72px]">
-                    {pt.branch_id ?? "major"}
-                  </td>
-                  <td className="py-1 px-1.5">
-                    <div className="flex items-center gap-1">
-                      <Button
-                        aria-label={`Load point ${pt.point_id} snapshot in 3D`}
-                        disabled={!pt.snapshot_id}
-                        size="sm"
-                        type="button"
-                        variant="secondary"
-                        onClick={() => handleLoadPointIn3D(pt)}
-                      >
-                        <Box size={12} aria-hidden="true" />
-                      </Button>
-                      <Button
-                        aria-label={`Compare point ${pt.point_id}`}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                        onClick={() =>
-                          void onExecuteCommand("hysteresis.compare-point", {
-                            point: pt,
-                            stageId,
-                          })
-                        }
-                      >
-                        <GitCommit size={12} aria-hidden="true" />
-                      </Button>
-                      <Button
-                        aria-label={`Bookmark point ${pt.point_id}`}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                        onClick={() => onToggleBookmark(pt)}
-                      >
-                        <Bookmark size={12} aria-hidden="true" />
-                      </Button>
-                      <Button
-                        aria-label={`Export point ${pt.point_id} CSV`}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                        onClick={() =>
-                          void onExecuteCommand("hysteresis.export-point-csv", {
-                            point: pt,
-                            stageId,
-                          })
-                        }
-                      >
-                        <Download size={12} aria-hidden="true" />
-                      </Button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
         <Button
+          disabled={points.length === 0}
           size="sm"
           type="button"
-          variant="secondary"
+          variant="ghost"
           onClick={() => onOpenSheet(points)}
         >
-          Open Full 15-Column Diagnostic Sheet…
+          <Table2 size={13} aria-hidden="true" />
+          <span>Diagnostic sheet…</span>
         </Button>
       </div>
     </div>

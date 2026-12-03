@@ -32,6 +32,8 @@ pub struct RealtimeResourceRevisionMap {
     pub simulation_preparation_revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scene_revision: Option<u64>,
+    #[serde(default)]
+    pub script_revision: u64,
     pub visualization_state_revision: u64,
 }
 
@@ -55,6 +57,7 @@ pub enum RealtimeResourceName {
     PlanarMonitors,
     PlanarFields,
     Events,
+    Script,
     VisualizationState,
     VisualizationClientAcks,
 }

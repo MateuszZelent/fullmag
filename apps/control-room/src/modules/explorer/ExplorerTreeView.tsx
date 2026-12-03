@@ -46,6 +46,11 @@ import {
 } from "react";
 
 import { createCommandContext } from "@/kernel/commands/commandContext";
+import {
+  OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+  openAnalyzeForSource,
+  type OpenAnalyzeForSourceInput,
+} from "@/kernel/analysis";
 import type {
   CommandActiveResource,
   CommandContext,
@@ -81,6 +86,7 @@ import {
   orderedSelectedObjectIds,
   selectionRoleBadgeForObject,
 } from "@/kernel/selection/selectionTypes";
+import { useScriptEditorState } from "@/modules/script-editor/public";
 import { selectExplorerNode, selectionFromExplorerNode } from "./explorerSelection";
 import { explorerStatusClassName, explorerStatusLabel } from "./explorerStatusClass";
 import { cn } from "@/shared/utils/className";
@@ -88,12 +94,18 @@ import {
   setExplorerKeyboardRow,
   toggleExplorerNode,
 } from "./explorerStore";
+import {
+  activateAndJumpToScript,
+  resolveModelNodeScriptTarget,
+} from "./ScriptOutlinePanel";
 import type {
   ExplorerIconToken,
   ExplorerNode,
   ExplorerNodeStatus,
   ExplorerTabId,
+  StageResultLink,
 } from "./explorerTypes";
+import { buildOpenAnalyzeInputForLink } from "./builders/modelResultsShortcuts";
 
 const ICONS: Record<ExplorerIconToken, ReactNode> = {
   activity: <Activity size={14} />,
@@ -351,12 +363,14 @@ function ExplorerContextCommands({
   kernel,
   node,
   resourceData,
+  tabId,
   onInspectCommand,
   onSelectNode,
 }: {
   kernel: KernelApi;
   node: ExplorerNode;
   resourceData: Readonly<Record<string, unknown>>;
+  tabId: ExplorerTabId;
   onInspectCommand: (commandId: string) => void;
   onSelectNode?: () => void;
 }) {
@@ -370,6 +384,17 @@ function ExplorerContextCommands({
   const currentScopeKey = useSyncExternalStore(subscribeScope, getScope, getScope);
   const scopeChanged = currentScopeKey !== menuScopeKey;
   const menuScopeIsCurrent = () => getScope() === menuScopeKey;
+  const selectScriptTarget = useCallback(
+    (state: Parameters<typeof resolveModelNodeScriptTarget>[1]) =>
+      tabId === "model" ? resolveModelNodeScriptTarget(node, state) : null,
+    [node, tabId],
+  );
+  const scriptTarget = useScriptEditorState(selectScriptTarget, {
+    isEqual: (prev, next) =>
+      prev?.byteStart === next?.byteStart &&
+      prev?.byteEnd === next?.byteEnd &&
+      prev?.line === next?.line,
+  });
 
   const commandItems = contextCommandItemsForNode({
     kernel,
@@ -394,6 +419,33 @@ function ExplorerContextCommands({
           Select
         </ContextMenuItem>
       ) : null}
+      {tabId === "model" ? (
+        <ContextMenuItem
+          disabled={scopeChanged || !scriptTarget}
+          title={
+            scopeChanged
+              ? MENU_SCOPE_CHANGED_REASON
+              : scriptTarget
+                ? `Jump to line ${scriptTarget.line ?? 1} in Python script`
+                : "No bound statement for this item in the active Python script"
+          }
+          onSelect={() => {
+            if (scriptTarget && menuScopeIsCurrent()) {
+              activateAndJumpToScript(kernel, {
+                byteStart: scriptTarget.byteStart,
+                byteEnd: scriptTarget.byteEnd,
+                line: scriptTarget.line,
+                source: "explorer",
+              });
+            }
+          }}
+        >
+          <span>Go to Script</span>
+          {scriptTarget?.line !== undefined ? (
+            <span className="fm-context-menu-item__meta">L{scriptTarget.line}</span>
+          ) : null}
+        </ContextMenuItem>
+      ) : null}
       {commandItems.map(({ active, command, context, disabled, disabledReason }) => (
         <ContextMenuItem
           key={command.id}
@@ -406,7 +458,7 @@ function ExplorerContextCommands({
             }
           }}
         >
-          <span>{command.title}</span>
+          <span>{node.contextCommandLabels?.[command.id] ?? command.title}</span>
           {active ? (
             <span className="fm-context-menu-item__meta">active</span>
           ) : null}
@@ -469,11 +521,40 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
   const pointerSelectedRef = useRef(false);
   const selectable = node.selectable !== false;
 
+  function handleOpenAnalyzeLink(link: StageResultLink): void {
+    const rawInput = node.contextCommandInputs?.[OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID];
+    const input: OpenAnalyzeForSourceInput =
+      rawInput &&
+      typeof rawInput === "object" &&
+      "source" in (rawInput as Record<string, unknown>)
+        ? (rawInput as OpenAnalyzeForSourceInput)
+        : buildOpenAnalyzeInputForLink(link);
+    if (kernel.commands?.get?.(OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID)) {
+      void kernel.commands.execute(
+        OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+        createCommandContext("explorer", kernel, {
+          input,
+          resourceData,
+        }),
+      );
+      return;
+    }
+    void openAnalyzeForSource(input, {
+      analysisContext: kernel.analysisContext,
+      layout: kernel.layout,
+    });
+  }
+
   function handleSelect(modifiers?: {
     ctrlKey?: boolean;
     metaKey?: boolean;
     shiftKey?: boolean;
   }): void {
+    if (node.kind === "model.results.shortcut" && node.stageResultLink) {
+      handleOpenAnalyzeLink(node.stageResultLink);
+      setExplorerKeyboardRow(node.id);
+      return;
+    }
     const canMultiSelect =
       (node.kind === "object.root" || node.kind === "object.geometry") &&
       Boolean(node.objectId);
@@ -578,6 +659,9 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
   if (node.badge) tooltipParts.push(`— ${node.badge}`);
   if (node.statusReason) tooltipParts.push(node.statusReason);
 
+  const clickable =
+    selectable || (node.kind === "model.results.shortcut" && Boolean(node.stageResultLink));
+
   const row = (
     <div
       className={cn(
@@ -598,7 +682,7 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
       aria-expanded={hasChildren ? expanded : undefined}
       aria-selected={selectable ? active || multiSelected : undefined}
       onClick={
-        selectable
+        clickable
           ? (event) => {
               if (pointerSelectedRef.current) {
                 pointerSelectedRef.current = false;
@@ -613,12 +697,13 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
           : undefined
       }
       onPointerDown={
-        selectable
+        clickable
           ? (event) => {
               if (event.button !== 0) return;
               if (
                 event.target instanceof Element &&
-                event.target.closest(".fm-explorer-tree-row__branch")
+                (event.target.closest(".fm-explorer-tree-row__branch") ||
+                  event.target.closest(".fm-explorer-tree-row__result-link"))
               ) {
                 return;
               }
@@ -691,6 +776,25 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
         ) : null}
         {node.badge ? <span className="fm-explorer-tree-row__badge">{node.badge}</span> : null}
       </span>
+      {node.stageResultLink && node.kind !== "model.results.shortcut" ? (
+        <button
+          aria-label={`Open in Analyze → ${node.stageResultLink.moduleLabel}`}
+          className="fm-explorer-tree-row__badge fm-explorer-tree-row__result-link"
+          data-analyze-module={node.stageResultLink.moduleId}
+          data-result-link-status={node.stageResultLink.status}
+          title={`Open in Analyze → ${node.stageResultLink.moduleLabel}`}
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            handleOpenAnalyzeLink(node.stageResultLink!);
+          }}
+          onPointerDown={(event) => {
+            event.stopPropagation();
+          }}
+        >
+          {node.stageResultLink.badgeLabel}
+        </button>
+      ) : null}
     </div>
   );
 
@@ -707,6 +811,7 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
           kernel={kernel}
           node={node}
           resourceData={resourceData}
+          tabId={tabId}
           onInspectCommand={setSelectedCommandId}
           onSelectNode={selectable ? handleSelect : undefined}
         />
