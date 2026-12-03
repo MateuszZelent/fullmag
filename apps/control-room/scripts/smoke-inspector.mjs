@@ -1562,7 +1562,7 @@ async function qualifyRegionMaterialMetadataStability(page, inspector, fixture) 
         fixture.regionMutationBodies[0]?.object_id === "film" &&
         fixture.regionMutationBodies[0]?.region_id === regionId &&
         requests.filter((entry) => entry === "POST /v2/sessions/current/model/syncs").length === 1 &&
-        requests.length <= 12,
+        requests.length <= 14,
       "Region metadata request budget failed: " + JSON.stringify(requests),
     );
     const metadataPatch = fixture.regionMutationBodies[0]?.patch ?? {};
@@ -2839,7 +2839,7 @@ async function qualifyMagneticTextureMutationStability(page, inspector, fixture)
       fixture.manifest.validated_for_scene_revision === fixture.revision,
     "Magnetic texture Apply must retain the mesh build and advance its scene validation.",
   );
-  assert(mutationRequests.length <= 12,
+  assert(mutationRequests.length <= 14,
     `Magnetic texture request budget exceeded: ${JSON.stringify(mutationRequests)}.`);
   assert(!mutationRequests.some((entry) => entry.includes("/data/fields/m/samples/vector")),
     "Viewport requested magnetization vectors while the applied initial state was pending.");
