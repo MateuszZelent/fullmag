@@ -47,6 +47,18 @@ __global__ void copy_vector_field_graph_kernel(
     dst_z[idx] = src_z[idx];
 }
 
+__global__ void initialize_adaptive_batch_state_kernel(
+    AdaptiveDeviceControl *control_out,
+    AdaptiveDeviceControl initial_control,
+    AdaptiveDeviceBatchState *batch_out,
+    AdaptiveDeviceBatchState initial_batch)
+{
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *control_out = initial_control;
+        *batch_out = initial_batch;
+    }
+}
+
 __device__ __forceinline__ bool prepare_adaptive_step_device(
     AdaptiveDeviceControl *control,
     AdaptiveDeviceBatchState *batch)
@@ -828,24 +840,13 @@ bool context_launch_adaptive_step_graph_batch(
     initial_batch.max_steps = max_steps;
     initial_batch.reserved0 = adaptive_batch_pack_fsal_state(
         initial_fsal.allowed, 0U, 0U);
-    cudaError_t error = fullmag_fdm_receipt_cuda_memcpy_async(
-        ctx,
+    initialize_adaptive_batch_state_kernel<<<1, 1, 0, nullptr>>>(
         ctx.adaptive_policy_scratch,
-        &initial_control,
-        sizeof(initial_control),
-        cudaMemcpyHostToDevice,
-        nullptr);
-    if (!graph_ok(ctx, "cudaMemcpyAsync(adaptive_control H2D)", error)) {
-        return false;
-    }
-    error = fullmag_fdm_receipt_cuda_memcpy_async(
-        ctx,
+        initial_control,
         ctx.adaptive_batch_state,
-        &initial_batch,
-        sizeof(initial_batch),
-        cudaMemcpyHostToDevice,
-        nullptr);
-    if (!graph_ok(ctx, "cudaMemcpyAsync(adaptive_batch H2D)", error)) {
+        initial_batch);
+    cudaError_t error = cudaGetLastError();
+    if (!graph_ok(ctx, "initialize_adaptive_batch_state_kernel", error)) {
         return false;
     }
     const bool needs_host_snapshot = !ctx.adaptive_graph_has_k1_stage &&

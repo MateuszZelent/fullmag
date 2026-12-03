@@ -15,7 +15,15 @@ from .emitter_drives import (
     _emit_spin_torque,
     _emit_uniform_mask_antenna,
 )
-from .emitter_observables import emit_observables, emit_solver_settings
+from .emitter_observables import (
+    ObservableContext,
+    ObservableEmitTracker,
+    emit_observables,
+    emit_solver_settings,
+    report_unconsumed_observables,
+    resolve_relax_step_bounds,
+    sync_stage_observables,
+)
 from .emitter_shapes import (
     _EMPTY_SHAPE,
     _emit_regions_and_couplings,
@@ -651,20 +659,6 @@ def emit_fullmag_script(
             has_static_zeeman = _has_static_b_comp(b_fallback)
             has_any_drive = has_static_zeeman or bool(state.b_ext_extra_terms) or any("b_ext" in rp for rp in reg_override_source)
 
-        # Outputs: TableAutoSave BEFORE TableAdd (Rule 13 & 14 + Finding 9)
-        emit_observables(
-            lines,
-            state,
-            unsupported,
-            has_exchange=has_exchange,
-            has_demag=bool(first_snap.get("enabledemag", True)),
-            has_static_zeeman=has_static_zeeman,
-            has_any_drive=has_any_drive,
-            dind_num=dind_emit,
-            dbulk_num=dbulk_emit,
-            temp_num=temp_num,
-        )
-
         if solver_stages:
 
             active_mask_ant: str | None = None
@@ -693,6 +687,9 @@ def emit_fullmag_script(
             min_stop = float(first_snap.get("minimizerstop", 1e-6))
             min_steps = min(max(1, int(first_snap.get("minimizemaxsteps", 1_000_000))), 500_000)
 
+            obs_ctx = ObservableContext(has_exchange, dind_emit, dbulk_emit, temp_num)
+            obs_tracker = ObservableEmitTracker()
+            emitted_dynamic_stages = 0
             save_counter = 0
             constraints_arg = f", constraints=[{frozen_constraint_var}]" if frozen_constraint_var else ""
             seen_first_solver = False
@@ -795,16 +792,27 @@ def emit_fullmag_script(
                                 )
                             prev_drive_spec = cur_drive_spec
 
-                if st.kind == "relax":
+                st_reg_ov = (
+                    st.region_overrides_snapshot.values()
+                    if st.region_overrides_snapshot
+                    else reg_override_source
+                )
+                if st.kind in {"relax", "minimize"}:
+                    stage_lbl = "Relax" if st.kind == "relax" else "Minimize"
+                    sync_stage_observables(
+                        lines, st.kind, st.params_snapshot, obs_tracker, unsupported, obs_ctx
+                    )
                     if temp_num > 0.0 and not reported_temp_relax:
-                        msg = "Fullmag rejects Relax when Temp > 0 (MuMax3 temporarily disables thermal noise during Relax)"
-                        unsupported.append(UnsupportedItem(st.line, f"Relax() with Temp={temp_num}", "Relax", msg, "unsupported"))
+                        msg = f"Fullmag rejects {stage_lbl} when Temp > 0 (MuMax3 temporarily disables thermal noise during {stage_lbl})"
+                        unsupported.append(UnsupportedItem(st.line, f"{stage_lbl}() with Temp={temp_num}", stage_lbl, msg, "unsupported"))
                         blockers.append(msg)
                         reported_temp_relax = True
                     if has_emitted_stt:
-                        msg = "Fullmag rejects Relax when Slonczewski/Zhang-Li spin torque is active"
-                        unsupported.append(UnsupportedItem(st.line, "Relax() with spin torque", "Relax", msg, "unsupported"))
+                        msg = f"Fullmag rejects {stage_lbl} when Slonczewski/Zhang-Li spin torque is active"
+                        unsupported.append(UnsupportedItem(st.line, f"{stage_lbl}() with spin torque", stage_lbl, msg, "unsupported"))
                         blockers.append(msg)
+
+                if st.kind == "relax":
                     if float(first_snap.get("relaxtorquethreshold", -1.0)) <= 0.0 and not reported_relax_thresh:
                         unsupported.append(
                             UnsupportedItem(
@@ -816,21 +824,16 @@ def emit_fullmag_script(
                             )
                         )
                         reported_relax_thresh = True
+                    relax_max_err, relax_dt_min, relax_dt_max = resolve_relax_step_bounds(
+                        st.params_snapshot, grid=grid, cell=cell, reg_overrides=st_reg_ov
+                    )
                     lines.append(
                         f"study.stages.add_relax(tolT={fmt_float(tol_t)}, max_steps=100000, "
-                        f"relax_alpha=1.0, max_err=1e-5, dt_min=1e-15, dt_max=1e-11{constraints_arg})"
+                        f"relax_alpha=1.0, max_err={fmt_float(relax_max_err)}, "
+                        f"dt_min={fmt_float(relax_dt_min)}, dt_max={fmt_float(relax_dt_max)}{constraints_arg})"
                     )
                     emitted_solver_stages += 1
                 elif st.kind == "minimize":
-                    if temp_num > 0.0 and not reported_temp_relax:
-                        msg = "Fullmag rejects Minimize when Temp > 0 (MuMax3 temporarily disables thermal noise during Minimize)"
-                        unsupported.append(UnsupportedItem(st.line, f"Minimize() with Temp={temp_num}", "Minimize", msg, "unsupported"))
-                        blockers.append(msg)
-                        reported_temp_relax = True
-                    if has_emitted_stt:
-                        msg = "Fullmag rejects Minimize when Slonczewski/Zhang-Li spin torque is active"
-                        unsupported.append(UnsupportedItem(st.line, "Minimize() with spin torque", "Minimize", msg, "unsupported"))
-                        blockers.append(msg)
                     if not reported_minimize_stop:
                         unsupported.append(
                             UnsupportedItem(
@@ -846,34 +849,76 @@ def emit_fullmag_script(
                         f"study.stages.add_minimize(tolT={fmt_float(min_stop)}, max_steps={min_steps}{constraints_arg})"
                     )
                     emitted_solver_stages += 1
-                elif st.kind in {"run", "run_without_precession"}:
-                    dur = float(st.duration_s or 0.0)
-                    if dur > 0.0:
-                        lines.append(f"study.stages.add_run({fmt_float(dur)}{constraints_arg})")
-                        emitted_solver_stages += 1
-                    else:
-                        unsupported.append(
-                            UnsupportedItem(st.line, f"Run({dur})", "Run", "non-positive Run duration skipped", "partial")
-                        )
-                elif st.kind == "steps":
-                    fdt = float(st.params_snapshot.get("fixdt", 0.0))
-                    nsteps = int(st.steps_count or 0)
-                    if fdt > 0.0 and nsteps > 0:
-                        lines.append(f"study.stages.add_run({fmt_float(nsteps * fdt)}{constraints_arg})")
-                        emitted_solver_stages += 1
-                    else:
-                        unsupported.append(
-                            UnsupportedItem(
-                                st.line,
-                                f"Steps({nsteps})",
-                                "Steps",
-                                "Steps(N) requires fixed FixDt > 0 to convert to study.stages.add_run(until=N*FixDt)",
-                                "partial",
+                elif st.kind in {"run", "run_without_precession", "steps"}:
+                    run_until_emit: float | None = None
+                    if st.kind in {"run", "run_without_precession"}:
+                        dur = float(st.duration_s or 0.0)
+                        if dur > 0.0:
+                            run_until_emit = dur
+                        else:
+                            unsupported.append(
+                                UnsupportedItem(st.line, f"Run({dur})", "Run", "non-positive Run duration skipped", "partial")
                             )
+                    else:
+                        fdt = float(st.params_snapshot.get("fixdt", 0.0))
+                        nsteps = int(st.steps_count or 0)
+                        if fdt > 0.0 and nsteps > 0:
+                            run_until_emit = nsteps * fdt
+                        else:
+                            unsupported.append(
+                                UnsupportedItem(
+                                    st.line,
+                                    f"Steps({nsteps})",
+                                    "Steps",
+                                    "Steps(N) requires fixed FixDt > 0 to convert to study.stages.add_run(until=N*FixDt)",
+                                    "partial",
+                                )
+                            )
+                    if run_until_emit is not None:
+                        st_has_static_zeeman = (not needs_stage_drives) and _has_static_b_comp(cur_b)
+                        st_has_any_drive = (
+                            bool(state.b_ext_extra_terms)
+                            or any("b_ext" in rp for rp in st_reg_ov)
+                            or (_b_val_key(cur_b) != _b_val_key(Mx3Vector(0.0, 0.0, 0.0)))
                         )
+                        sync_stage_observables(
+                            lines,
+                            st.kind,
+                            st.params_snapshot,
+                            obs_tracker,
+                            unsupported,
+                            obs_ctx,
+                            has_static_zeeman=st_has_static_zeeman,
+                            has_any_drive=st_has_any_drive,
+                        )
+                        lines.append(f"study.stages.add_run({fmt_float(run_until_emit)}{constraints_arg})")
+                        emitted_solver_stages += 1
+                        emitted_dynamic_stages += 1
                 elif st.kind == "run_while":
                     lines.append("# RunWhile(...) skipped: no dynamic stage predicate in script-capture mode")
+            if emitted_dynamic_stages == 0:
+                report_unconsumed_observables(
+                    state,
+                    obs_tracker,
+                    unsupported,
+                    obs_ctx,
+                    has_demag=bool(first_snap.get("enabledemag", True)),
+                    has_static_zeeman=has_static_zeeman,
+                    has_any_drive=has_any_drive,
+                )
         else:
+            emit_observables(
+                lines,
+                state,
+                unsupported,
+                has_exchange=has_exchange,
+                has_demag=bool(first_snap.get("enabledemag", True)),
+                has_static_zeeman=has_static_zeeman,
+                has_any_drive=has_any_drive,
+                dind_num=dind_emit,
+                dbulk_num=dbulk_emit,
+                temp_num=temp_num,
+            )
             lines.append("# No solver stages present in source .mx3 script")
 
         if emitted_solver_stages == 0 and solver_stages:

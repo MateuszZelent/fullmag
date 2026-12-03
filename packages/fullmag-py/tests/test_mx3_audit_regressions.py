@@ -362,6 +362,186 @@ class TestMx3AuditRegressions(unittest.TestCase):
         sl.Set(0, 0, 0, 0, 2.5)
         self.assertAlmostEqual(sl.Get(0, 0, 0, 0), 2.5)
 
+    def test_f13_stage_scoped_observables_and_sp4_relax_params(self) -> None:
+        from dataclasses import replace as dc_replace
+        import sys
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from test_mx3_mumax3_corpus import audit_fullmag_script
+
+        sp4_src = _setup(
+            "Relax()\n"
+            "Save(m)\n"
+            "TableAutosave(10e-12)\n"
+            "AutoSave(m, 100e-12)\n"
+            "AutoSnapshot(m, 50e-12)\n"
+            "B_ext = vector(-24.6e-3, 4.3e-3, 0)\n"
+            "Run(1e-9)\n"
+        )
+        res_sp4 = translate_mx3(sp4_src, study_name="sp4_stage_obs")
+        self.assertTrue(res_sp4.runnable, res_sp4.blockers)
+        self.assertEqual(audit_fullmag_script(res_sp4, "sp4_stage_obs"), [])
+
+        relax_idx = res_sp4.script.find("study.stages.add_relax(")
+        table_idx = res_sp4.script.find("study.tableautosave(")
+        save_idx = res_sp4.script.find('study.save("m"')
+        snap_idx = res_sp4.script.find('study.snapshot("m"')
+        run_idx = res_sp4.script.find("study.stages.add_run(")
+        self.assertGreater(relax_idx, -1)
+        self.assertGreater(table_idx, relax_idx)
+        self.assertGreater(save_idx, relax_idx)
+        self.assertGreater(snap_idx, relax_idx)
+        self.assertGreater(run_idx, snap_idx)
+        self.assertIn("max_err=1e-07", res_sp4.script)
+
+        if _HAS_IR_LOADER:
+            loaded = load_problem_from_script(
+                Path("sp4_stage_obs.py"),
+                source_bytes=res_sp4.script.encode("utf-8"),
+                lightweight_assets=True,
+            )
+            self.assertEqual(len(loaded.stages), 4)
+            relax_ir = loaded.stages[0].problem.to_ir(
+                requested_backend="fdm",
+                execution_mode="extended",
+                execution_precision="double",
+                include_geometry_assets=False,
+            )
+            self.assertEqual(relax_ir["study"]["kind"], "relaxation")
+            self.assertIsNone((relax_ir["study"].get("sampling") or {}).get("table_autosave"))
+            self.assertEqual((relax_ir["study"].get("sampling") or {}).get("outputs"), [])
+            run_ir = loaded.stages[-1].problem.to_ir(
+                requested_backend="fdm",
+                execution_mode="extended",
+                execution_precision="double",
+                include_geometry_assets=False,
+            )
+            self.assertEqual(run_ir["study"]["kind"], "time_evolution")
+            self.assertEqual(
+                (run_ir["study"].get("sampling") or {}).get("table_autosave", {}).get("sample_period_s"),
+                1e-11,
+            )
+
+        pre_relax_src = _setup(
+            "TableAutosave(10e-12)\n"
+            "AutoSave(m, 100e-12)\n"
+            "AutoSnapshot(m, 50e-12)\n"
+            "Relax()\n"
+            "Run(1e-9)\n"
+        )
+        res_pre = translate_mx3(pre_relax_src, study_name="pre_relax_obs")
+        self.assertTrue(res_pre.runnable)
+        self.assertEqual(audit_fullmag_script(res_pre, "pre_relax_obs"), [])
+        self.assertLess(res_pre.script.find("add_relax("), res_pre.script.find("study.tableautosave("))
+        self.assertLess(res_pre.script.find("study.tableautosave("), res_pre.script.find("add_run("))
+
+        run_relax_run = _setup(
+            "TableAutosave(10e-12)\n"
+            "AutoSave(m, 100e-12)\n"
+            "Run(1e-9)\n"
+            "Relax()\n"
+            "AutoSave(m, 200e-12)\n"
+            "Run(1e-9)\n"
+        )
+        res_rrr = translate_mx3(run_relax_run, study_name="run_relax_run")
+        self.assertTrue(res_rrr.runnable)
+        self.assertEqual(audit_fullmag_script(res_rrr, "run_relax_run"), [])
+        self.assertIn("study.tableautosave(enabled=False)", res_rrr.script)
+        self.assertIn("study.clear_outputs()", res_rrr.script)
+        self.assertIn('study.save("m", every=2e-10)', res_rrr.script)
+
+        relax_only = _setup(
+            "TableAdd(m)\n"
+            "TableAutosave(10e-12)\n"
+            "AutoSave(m, 100e-12)\n"
+            "Relax()\n"
+        )
+        res_ro = translate_mx3(relax_only, study_name="relax_only_obs")
+        self.assertTrue(res_ro.runnable)
+        self.assertEqual(audit_fullmag_script(res_ro, "relax_only_obs"), [])
+        self.assertNotIn("study.tableautosave(", res_ro.script)
+        self.assertNotIn("study.save(", res_ro.script)
+
+        broken_script = (
+            "from __future__ import annotations\n"
+            "import fullmag as fm\n"
+            "study = fm.study('broken')\n"
+            'study.engine("fdm")\n'
+            "study.universe(mode='manual', size=(16e-9, 16e-9, 4e-9))\n"
+            "study.cell(2e-9, 2e-9, 2e-9)\n"
+            'body = study.geometry(fm.Box((16e-9, 16e-9, 4e-9)), name="body", object_id="body")\n'
+            "body.Ms = 800000.0\nbody.Aex = 1.3e-11\nbody.alpha = 0.02\n"
+            "body.m = fm.texture.uniform(1.0, 0.0, 0.0)\n"
+            'study.tableautosave(1e-11, quantities=["step", "t", "mx", "my", "mz"])\n'
+            "study.stages.add_relax(tolT=1e-06, max_steps=100000, relax_alpha=1.0, max_err=1e-07, dt_min=1e-15, dt_max=1e-11)\n"
+        )
+        broken_res = dc_replace(res_sp4, script=broken_script)
+        broken_errs = audit_fullmag_script(broken_res, "broken_sp4")
+        self.assertTrue(
+            any("time-based study.tableautosave()" in err for err in broken_errs),
+            broken_errs,
+        )
+
+    def test_f14_relax_exchange_stability_dt_max_and_fallbacks(self) -> None:
+        import re
+
+        sp4_real = (
+            "SetGridSize(128, 32, 1)\n"
+            "SetCellSize(500e-9/128, 125e-9/32, 3e-9)\n"
+            "Msat = 800e3\n"
+            "Aex = 13e-12\n"
+            "alpha = 0.02\n"
+            "m = uniform(1, 0.1, 0)\n"
+            "Relax()\n"
+        )
+        res_sp4 = translate_mx3(sp4_real, study_name="sp4_dt_stab")
+        self.assertTrue(res_sp4.runnable, res_sp4.blockers)
+        m_min = re.search(r"add_relax\([^\n]*dt_min=([0-9.eE+-]+)", res_sp4.script)
+        m_max = re.search(r"add_relax\([^\n]*dt_max=([0-9.eE+-]+)", res_sp4.script)
+        self.assertIsNotNone(m_min)
+        self.assertIsNotNone(m_max)
+        dt_min = float(m_min.group(1))
+        dt_max = float(m_max.group(1))
+        self.assertLessEqual(dt_max, 9e-13)
+        self.assertLessEqual(dt_min, dt_max)
+
+        # Fallback: Aex == 0 and 1x1x1 macrospin keep dt_max=1e-11
+        no_ex = _setup("Aex = 0\nRelax()\n")
+        res_no_ex = translate_mx3(no_ex, study_name="relax_no_ex")
+        self.assertTrue(res_no_ex.runnable, res_no_ex.blockers)
+        self.assertIn("dt_max=1e-11", res_no_ex.script)
+
+        macro = (
+            "SetGridSize(1, 1, 1)\n"
+            "SetCellSize(5e-9, 5e-9, 5e-9)\n"
+            "Msat = 800e3\n"
+            "Aex = 13e-12\n"
+            "alpha = 0.02\n"
+            "m = uniform(1, 0.1, 0)\n"
+            "Relax()\n"
+        )
+        res_macro = translate_mx3(macro, study_name="relax_macro")
+        self.assertTrue(res_macro.runnable, res_macro.blockers)
+        self.assertIn("dt_max=1e-11", res_macro.script)
+
+        # Tiny cell size clamps dt_min <= 0.1 * dt_max
+        tiny_cell = (
+            "SetGridSize(16, 16, 1)\n"
+            "SetCellSize(2e-10, 2e-10, 2e-9)\n"
+            "Msat = 800e3\n"
+            "Aex = 13e-12\n"
+            "alpha = 0.02\n"
+            "m = uniform(1, 0.1, 0)\n"
+            "Relax()\n"
+        )
+        res_tiny = translate_mx3(tiny_cell, study_name="relax_tiny")
+        self.assertTrue(res_tiny.runnable, res_tiny.blockers)
+        t_min = float(re.search(r"dt_min=([0-9.eE+-]+)", res_tiny.script).group(1))
+        t_max = float(re.search(r"dt_max=([0-9.eE+-]+)", res_tiny.script).group(1))
+        self.assertLessEqual(t_min, 0.1 * t_max + 1e-30)
+
 
 if __name__ == "__main__":
     unittest.main()
