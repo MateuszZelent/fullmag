@@ -315,12 +315,12 @@ def _matches_cuda_arch_target(major, minor, raw_targets):
             continue
         if token.lower() == "all":
             return True
-        exact = re.fullmatch(r"([1-9][0-9]?)-real", token, re.IGNORECASE)
+        exact = re.fullmatch(r"([1-9][0-9]{0,2})-real", token, re.IGNORECASE)
         if exact:
             if cap == int(exact.group(1)):
                 return True
             continue
-        virtual = re.fullmatch(r"([1-9][0-9]?)(?:-virtual)?", token, re.IGNORECASE)
+        virtual = re.fullmatch(r"([1-9][0-9]{0,2})(?:-virtual)?", token, re.IGNORECASE)
         if virtual:
             if cap >= int(virtual.group(1)):
                 return True
