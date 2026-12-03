@@ -2086,7 +2086,7 @@ impl InteractiveFdmPreviewRuntime {
                         .transpose()?;
                     let backend = NativeFdmBackend::create(plan)?;
                     let device_info = backend.device_info()?;
-                    let mut provenance = cuda_execution_provenance(plan, &device_info)?;
+                    let mut provenance = cuda_execution_provenance(plan, &device_info, &backend)?;
                     let (receipt_lifecycle, initial_receipt) =
                         FdmGpuReceiptLifecycle::begin(&backend, requested_device, execution_mode)?;
                     provenance.fdm_gpu_execution_receipt = Some(initial_receipt);
@@ -6561,9 +6561,9 @@ fn cpu_execution_provenance(plan: &FdmPlanIR) -> Result<ExecutionProvenance, Run
 fn cuda_execution_provenance(
     plan: &FdmPlanIR,
     device_info: &crate::fdm::gpu::cuda::native::DeviceInfo,
+    backend: &NativeFdmBackend,
 ) -> Result<ExecutionProvenance, RunError> {
-    let fdm_fft_execution =
-        crate::fdm::resolve_cuda_fft_execution_for_demag(plan.enable_demag, plan.fft.as_ref())?;
+    let fdm_fft_execution = backend.fft_execution_provenance(plan)?;
     let timestep_policy =
         if crate::fem::relax::algorithm::native_step_control(plan.relaxation.as_ref()).is_some() {
             None

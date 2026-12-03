@@ -159,6 +159,26 @@ Calibration order is mandatory:
 
 The project must not validate `single` directly against CPU and skip GPU `double`.
 
+#### Dopełnienie FFT demagnetyzacji FDM CUDA FP64
+
+Dla pojedynczej siatki z otwartymi brzegami `full_double` może użyć większej
+siatki FFT niż standardowe dopełnienie opisane w [nocie 0420](0420-fdm-dipolar-demag-foundations.md).
+Na każdej osi plan szuka pierwszej parzystej długości rozkładającej się na
+czynniki 2, 3, 5 i 7, w granicach 5% wzrostu. Dla filmu jednowarstwowego
+transformata pozostaje 2D. Cała siatka FFT może mieć najwyżej 5% więcej
+punktów, a sześć pełnych widm Newella na hoście może zajmować najwyżej 64 MiB
+więcej. Geometria fizyczna, rozmiar komórki i przesunięcia źródło–cel pozostają
+te same. Dodatkowe pozycje w jądrze splotu są wypełnione zerami.
+
+Przed alokacją backend sprawdza wymagania pamięciowe wraz z przestrzenią
+roboczą rzeczywistych planów cuFFT. Jeśli dodatkowe dopełnienie zostanie
+odrzucone z powodu pamięci, konstruktor ponawia próbę na tej samej karcie
+z rozmiarem bazowym. Dotychczasowy dobór dopełnienia obowiązuje dla FP32,
+periodyczności, skompresowanego aktywnego przedziału w osi Z i splotu
+wielowarstwowego. Dla pojedynczej siatki zapis `fdm_fft_execution.padded_counts`
+pochodzi z natywnej tożsamości przestrzeni roboczej. Ścisły checkpoint nadal
+wymaga zgodności tej tożsamości, w tym rozmiaru FFT i widm.
+
 ### 3.2 FEM
 
 FEM execution is not part of this milestone.
@@ -492,6 +512,7 @@ Rejestr promuje wyłącznie wymienione workloady NUM-002 do
 | rozwiązywanie i fail-closed | `crates/fullmag-plan/src/fdm.rs` | `resolve_precision_policy` | FDM planner | testy planner policy conflict |
 | wersjonowana telemetria ABI | `native/include/fullmag_fdm.h` | `fullmag_fdm_backend_get_precision_policy_telemetry_v1` | FDM CUDA ABI | layout/FFI contract |
 | projekcja requested/resolved/executed | `crates/fullmag-runner/src/fdm/gpu/cuda/native/residency.rs` | `precision_policy_from_native` | FDM CUDA runner | native policy tests |
+| kształt i budżet dopełnienia FFT | `crates/fullmag-runner/src/fdm/gpu/cuda/native/demag_fft.rs` | `preferred_open_fft_shape` | FDM CUDA FP64 open | `native_fdm_padded_fp64_demag_matches_cpu_in_2d_and_3d_when_cuda_is_available` |
 | natywna trajektoria i time-to-accuracy | `backends/fdm/tests/tier_b_compare.cu` | `run_interaction_fixture` | FDM CUDA | managed qualification 7/7 |
 | analityczny oracle makrospinu | `backends/fdm/tests/tier_b_compare.cu` | `qualify_macrospin_time_to_accuracy` | FDM CUDA | managed qualification 7/7 |
 | referencyjne pole efektywne | `crates/fullmag-engine/src/fdm/shared/problem.rs` | `effective_field` | FDM CPU | CPU↔GPU parity |
