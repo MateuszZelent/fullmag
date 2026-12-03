@@ -5,8 +5,10 @@ import { useCallback, useEffect, useMemo } from "react";
 import {
   PLATFORM_CAPABILITIES_PATH,
   PLATFORM_COMPUTE_NODES_PATH,
+  PLATFORM_GPUS_PATH,
   PLATFORM_HEALTH_PATH,
   PLATFORM_RUNTIME_SERVICE_PATH,
+  SESSION_GPU_RESERVATION_PATH,
   SIMULATION_COMMANDS_PATH,
 } from "../api/apiPaths";
 import { ControlRoomApiError } from "../api/ControlRoomApi";
@@ -15,7 +17,9 @@ import type {
   ComputeNodesResource,
   HealthResource,
   PlatformCapabilitiesResource,
+  PlatformGpuInventoryResource,
   RuntimeServiceStatusResource,
+  SessionGpuReservationResource,
 } from "../api/apiTypes";
 import { useKernel } from "../KernelContext";
 import type { RuntimeCommandDetailEntry } from "./runtimeExplorerTypes";
@@ -110,6 +114,62 @@ export function usePlatformCapabilitiesResource({
     load,
     resolveRevision: () => null,
     resourceKey: PLATFORM_CAPABILITIES_PATH,
+  });
+}
+
+export function platformGpuInventoryRevision(
+  data: PlatformGpuInventoryResource,
+): string {
+  return `${data.status}:${data.sample_time_unix_ms}:${data.recommended_gpu_uuid ?? ""}:${data.active_reservations.map((r) => `${r.reservation_id}:${r.heartbeat_at_unix_ms}`).join(",")}`;
+}
+
+export function usePlatformGpuInventoryResource({
+  enabled = true,
+  pollIntervalMs = 0,
+}: PlatformHealthResourceOptions = {}) {
+  const { api, resources } = useKernel();
+  const hasEndpoint = typeof api?.platform?.gpus === "function";
+  const load = useCallback(
+    ({ signal }: { signal: AbortSignal }) => api.platform.gpus({ signal }),
+    [api],
+  );
+  const refresh = useCallback(
+    () => resources.invalidate(PLATFORM_GPUS_PATH, Date.now()),
+    [resources],
+  );
+  const effectiveEnabled = enabled && hasEndpoint;
+  const resource = useResource<PlatformGpuInventoryResource>({
+    enabled: effectiveEnabled,
+    load,
+    minRefetchIntervalMs: 2_000,
+    notifyOnError: false,
+    resolveRevision: platformGpuInventoryRevision,
+    resourceKey: PLATFORM_GPUS_PATH,
+  });
+  useBoundedResourcePolling(resource.status, refresh, effectiveEnabled, pollIntervalMs);
+  return resource;
+}
+
+export function useSessionGpuReservationResource({
+  enabled = true,
+}: RuntimeExplorerResourceOptions = {}) {
+  const { api } = useKernel();
+  const hasEndpoint = typeof api?.sessions?.current?.gpuReservation === "function";
+  const { resourceKey, sessionIdentity } = useSessionScopedResourceKey(
+    SESSION_GPU_RESERVATION_PATH,
+  );
+  const load = useCallback(
+    ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) =>
+      api.sessions.current.gpuReservation({ sessionScopeKey, signal }),
+    [api],
+  );
+  return useResource<SessionGpuReservationResource>({
+    enabled: enabled && sessionIdentity !== null && hasEndpoint,
+    load,
+    notifyOnError: false,
+    resolveRevision: (data) =>
+      `${data.session_id}:${data.allocation_mode}:${data.reservation?.reservation_id ?? "none"}:${data.reservation?.heartbeat_at_unix_ms ?? 0}`,
+    resourceKey,
   });
 }
 
