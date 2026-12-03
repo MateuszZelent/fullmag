@@ -2166,6 +2166,12 @@ fn execute_cuda_fdm_impl(
                 )?;
                 continue;
             }
+            if current_time > 0.0
+                && (until_seconds - current_time)
+                    <= (until_seconds.abs() * 1.0e-12).min(OUTPUT_TIME_TOLERANCE)
+            {
+                break;
+            }
             if let Some(live) = live.as_mut() {
                 if let Some(display_selection) = live.display_selection.map(|get| get()) {
                     let preview_due = display_refresh_due(

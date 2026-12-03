@@ -568,16 +568,11 @@ pub(crate) fn planned_study_controls(
     }
     if uses_time_integrator {
         if let Some(adaptive) = adaptive_timestep.as_ref() {
-            let requested_device = problem
-                .problem_meta
-                .runtime_metadata
-                .get("runtime_selection")
-                .and_then(|selection| selection.get("device"))
-                .and_then(serde_json::Value::as_str);
+            let requested_device = crate::util::runtime_device_request(problem);
             if resolved_backend == BackendTarget::Fdm
                 && !matches!(requested_device, Some("cpu" | "cuda" | "gpu"))
             {
-                errors.push("adaptive_timestep on FDM requires explicit runtime_selection.device='cpu', 'cuda', or 'gpu'; auto selection cannot silently change the qualified adaptive lane".to_string());
+                errors.push("adaptive_timestep on FDM requires explicit runtime_selection.device='cpu', 'cuda', or 'gpu' (or managed runtime_device_override); auto selection cannot silently change the qualified adaptive lane".to_string());
             }
             if adaptive.dt_max.is_none() {
                 errors.push("adaptive_timestep.dt_max is required; planner will not invent a hidden upper bound".to_string());
