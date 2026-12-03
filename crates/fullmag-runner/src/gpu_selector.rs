@@ -30,6 +30,10 @@ pub struct GpuSelectionRequest {
     pub min_vram_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_owner_id: Option<String>,
+    /// Optional session owner whose existing reservation is being atomically
+    /// handed off during targeted replacement and therefore should not block selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferable_owner_id: Option<String>,
     #[serde(default = "default_true")]
     pub require_process_cuda_visibility: bool,
 }
@@ -48,6 +52,7 @@ impl Default for GpuSelectionRequest {
             allocation_mode: GpuAllocationModeIR::OnCompute,
             min_vram_bytes: None,
             current_owner_id: None,
+            transferable_owner_id: None,
             require_process_cuda_visibility: true,
         }
     }
@@ -394,8 +399,15 @@ fn evaluate_single_device(
             .current_owner_id
             .as_deref()
             .is_some_and(|owner| owner == res.owner_id);
+        let owned_by_transferable = res.owner_kind == GpuReservationOwnerKind::Session
+            && request
+                .transferable_owner_id
+                .as_deref()
+                .is_some_and(|owner| owner == res.owner_id);
         if owned_by_caller {
             eligibility = GpuEligibilityStatus::ReservedByCurrentOwner;
+        } else if owned_by_transferable {
+            eligibility = GpuEligibilityStatus::Available;
         } else {
             let status = match res.owner_kind {
                 GpuReservationOwnerKind::ComputeRun => GpuEligibilityStatus::BusyActiveCompute,

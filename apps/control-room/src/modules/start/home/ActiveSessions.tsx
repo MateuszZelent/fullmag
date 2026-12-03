@@ -10,6 +10,7 @@ import { sessionPillStatus } from "./ActiveSessions.model";
 
 export interface ActiveSession {
   readonly sessionId: string;
+  readonly sessionScope?: string | null;
   readonly name: string;
   /** Session lifecycle word from the session list, shown as reported. */
   readonly status: string;
@@ -22,7 +23,7 @@ export interface ActiveSessionsProps {
   /** Leaves Home for the workspace of the chosen (or current) session. */
   readonly onOpen: (sessionId?: string) => void;
   /** Closes/deletes a live session on this backend. */
-  readonly onClose?: (sessionId: string) => void;
+  readonly onClose?: (sessionId: string, sessionScope?: string | null) => void;
 }
 
 /**
@@ -80,7 +81,7 @@ export function ActiveSessions({ sessions, onOpen, onClose }: ActiveSessionsProp
               {onClose ? (
                 <Button
                   aria-label={`Close ${session.name || "Untitled simulation"}`}
-                  onClick={() => onClose(session.sessionId)}
+                  onClick={() => onClose(session.sessionId, session.sessionScope)}
                   size="sm"
                   type="button"
                   variant="ghost"

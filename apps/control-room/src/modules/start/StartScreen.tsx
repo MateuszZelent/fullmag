@@ -150,6 +150,7 @@ export function StartScreen({ kernel }: ModuleProps) {
         .filter((entry) => entry.status !== "preview")
         .map((entry) => ({
           sessionId: entry.session_id,
+          sessionScope: entry.session_scope ?? null,
           name: entry.name,
           status: entry.status,
           current: entry.current,
@@ -623,13 +624,30 @@ export function StartScreen({ kernel }: ModuleProps) {
                 }
                 runCommand("workspace.return-to-workspace");
               }}
-              onCloseActiveSession={(sessionId) => {
-                void kernel.api.sessions.delete(sessionId).then(() => {
-                  if (kernel.api.getActiveSessionId() === sessionId) {
-                    kernel.api.setActiveSessionId(null);
-                  }
-                  kernel.resources.invalidate(SESSIONS_PATH, `deleted:${sessionId}:${Date.now()}`);
-                });
+              onCloseActiveSession={(sessionId, sessionScope) => {
+                const resolvedScope =
+                  sessionScope?.trim() ||
+                  sessions.resource.data?.sessions
+                    .find((entry) => entry.session_id === sessionId)
+                    ?.session_scope?.trim() ||
+                  undefined;
+                void kernel.api.sessions
+                  .delete(
+                    sessionId,
+                    resolvedScope ? { sessionScopeKey: resolvedScope } : undefined,
+                  )
+                  .then(() => {
+                    if (kernel.api.getActiveSessionId() === sessionId) {
+                      kernel.api.setActiveSessionId(null);
+                    }
+                    kernel.resources.invalidate(SESSIONS_PATH, `deleted:${sessionId}:${Date.now()}`);
+                  })
+                  .catch(() => {
+                    kernel.resources.invalidate(
+                      SESSIONS_PATH,
+                      `delete-failed:${sessionId}:${Date.now()}`,
+                    );
+                  });
               }}
               otherInstances={otherInstances}
               onOpenInstance={embeddedInTab ? undefined : instanceTabs.open}

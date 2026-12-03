@@ -53,10 +53,22 @@ impl LivePublisherScope {
         url: &str,
         mut request: reqwest::blocking::RequestBuilder,
     ) -> Result<()> {
+        super::ensure_url_transport_security_for_auth(url)?;
         let mut binding = self.binding.lock().map_err(|_| anyhow!("publisher scope lock poisoned"))?;
         let previous = binding.as_ref().map_err(|error| anyhow!(error.clone()))?.clone();
         let expected_pinned_instance = super::pinned_api_auth_instance_for_url(url);
+        let expected_instance = expected_pinned_instance.clone().or_else(|| {
+            previous.as_ref().and_then(|scope| {
+                scope
+                    .request_scope_epoch
+                    .rsplit_once(':')
+                    .map(|(instance, _)| instance.to_string())
+            })
+        });
         request = super::with_api_auth_for_url(request, url);
+        if let Some(ref inst) = expected_instance {
+            request = request.header("x-fullmag-api-instance", inst);
+        }
         if let Some(scope) = previous.as_ref() {
             scope.validate(session_id)?;
             request = request.header(HEADER_NAME, scope.header());

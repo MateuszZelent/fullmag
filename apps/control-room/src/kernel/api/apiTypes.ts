@@ -9,7 +9,17 @@ type JsonPrimitive = boolean | null | number | string;
 export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
 export type JsonObject = { [key: string]: JsonValue };
 
-export type SessionListResource = components["schemas"]["SessionListResource"];
+export type SessionSummaryResource =
+  components["schemas"]["SessionSummaryResource"] & {
+    session_epoch?: number | string | null;
+    session_scope?: string | null;
+  };
+export type SessionListResource = Omit<
+  components["schemas"]["SessionListResource"],
+  "sessions"
+> & {
+  sessions: SessionSummaryResource[];
+};
 export type InstanceDiscoveryResource = components["schemas"]["InstanceDiscoveryResource"];
 export type DiscoveredInstance = components["schemas"]["DiscoveredInstance"];
 export type ModelReadinessResource =

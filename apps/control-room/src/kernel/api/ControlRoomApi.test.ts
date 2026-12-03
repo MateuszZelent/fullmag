@@ -7493,3 +7493,51 @@ describe("imported STL source-surface facade", () => {
     })).rejects.toMatchObject({ status: 409 });
   });
 });
+
+describe("session deletion scope precondition and active session generation tracking", () => {
+  it("forwards x-fullmag-session-scope on DELETE /v2/sessions/{id} when sessionScopeKey is provided", async () => {
+    let observedUrl = "";
+    let observedMethod = "";
+    let observedHeaders = new Headers();
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      fetchImpl: async (input, init) => {
+        observedUrl = input instanceof Request ? input.url : String(input);
+        observedMethod = init?.method ?? (input instanceof Request ? input.method : "GET");
+        observedHeaders = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        return new Response(null, { status: 204, headers: contractHeaders });
+      },
+    });
+
+    const scopeKey = "session=sess-1&epoch=sess-1%407&request_scope_epoch=api%3A7";
+    await api.sessions.delete("sess-1", { sessionScopeKey: scopeKey });
+
+    expect(observedMethod).toBe("DELETE");
+    expect(new URL(observedUrl).pathname).toBe("/v2/sessions/sess-1");
+    expect(observedHeaders.get("x-fullmag-session-scope")).toBe(scopeKey);
+  });
+
+  it("increments activeSessionGeneration on every active-session transition including lobby roundtrips", () => {
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      expectedApiInstance: null,
+      sessionId: "sess-a",
+    });
+
+    expect(api.getActiveSessionGeneration()).toBe(0);
+    // Idempotent repeat of the current session does not bump generation.
+    api.setActiveSessionId("sess-a");
+    expect(api.getActiveSessionGeneration()).toBe(0);
+
+    // Transition to another session, back to lobby (null), and back to the same session.
+    api.setActiveSessionId("sess-b");
+    expect(api.getActiveSessionGeneration()).toBe(1);
+    api.setActiveSessionId(null);
+    expect(api.getActiveSessionGeneration()).toBe(2);
+    api.setActiveSessionId("sess-b");
+    expect(api.getActiveSessionGeneration()).toBe(3);
+  });
+});

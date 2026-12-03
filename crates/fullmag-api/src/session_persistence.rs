@@ -2862,7 +2862,7 @@ fn accepted_captured_script(store: &SessionStore, accepted: &fullmag_runtime_con
 }
 
 async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExportCapture>) -> Result<Vec<u8>, ApiError> {
-    let (session_id, script_path, scene_document) = {
+    let (session_id, script_path, scene_document, last_synced) = {
         let guard = state.current_live_state.read().await;
         let snapshot = guard
             .as_ref()
@@ -2872,23 +2872,69 @@ async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExpor
                 return Ok(script);
             }
         }
+        let synced = state.last_synced_canonical_script.read().await.clone();
         (
             snapshot.session.session_id.clone(),
             PathBuf::from(&snapshot.session.script_path),
             snapshot.scene_document.clone(),
+            synced,
         )
     };
-    let (resolved_script_path, _, _, canonical) = crate::script::resolve_canonical_script_path(
+    let (resolved_script_path, origin, _, canonical) = crate::script::resolve_canonical_script_path(
         &state.current_workspace_root,
         &session_id,
         &script_path,
     );
-    if !canonical {
-        if let Some(scene_document) = scene_document {
-            // Unsynced `user_file` sessions with a live `scene_document` must
-            // never package the stale pre-edit user file as `project/main.py`.
-            // Render the canonical Python script directly from `scene_document`
-            // so `project/main.py` matches the exported `scene_document.json`.
+    let read_regular_non_empty = |path: &Path| -> Result<Vec<u8>, ApiError> {
+        let metadata = std::fs::symlink_metadata(path).map_err(|_| {
+            ApiError::unprocessable(
+                "invalid_script: session script_path must name a readable regular Python file",
+            )
+        })?;
+        if !metadata.file_type().is_file() {
+            return Err(ApiError::unprocessable(
+                "invalid_script: session script_path must name a readable regular Python file",
+            ));
+        }
+        let script = std::fs::read(path).map_err(|_| {
+            ApiError::unprocessable(
+                "invalid_script: session script_path must name a readable regular Python file",
+            )
+        })?;
+        if script.is_empty() {
+            return Err(ApiError::unprocessable(
+                "invalid_script: session script_path must name a non-empty Python file",
+            ));
+        }
+        Ok(script)
+    };
+    if let Some(scene_document) = scene_document {
+        let synced_matches = if let Some(ref synced) = last_synced {
+            synced.path == resolved_script_path
+                && synced.scene_revision == scene_document.revision
+                && synced.scene_sha256
+                    == crate::script::canonical_scene_document_sha256(&scene_document)?
+        } else {
+            false
+        };
+        if synced_matches {
+            if let Ok(script) = read_regular_non_empty(resolved_script_path.as_path()) {
+                if let Some(ref synced) = last_synced {
+                    if fullmag_session::hex_sha256(&script) == synced.script_sha256 {
+                        return Ok(script);
+                    }
+                }
+            }
+        }
+        let must_render_from_scene = !canonical
+            || origin == crate::script::SCRIPT_ORIGIN_USER_FILE
+            || last_synced.is_some();
+        if must_render_from_scene {
+            // Unsynced `user_file` sessions, `user_file` sessions edited after a prior
+            // sync, or sessions whose synced script copy no longer matches the live
+            // `scene_document` must never package stale on-disk Python as `project/main.py`.
+            // Render the canonical Python script directly from `scene_document` so
+            // `project/main.py` always matches the exported `scene_document.json`.
             let repo_root = state.repo_root.clone();
             let workspace_root = state.current_workspace_root.clone();
             return tokio::task::spawn_blocking(move || {
@@ -2916,28 +2962,7 @@ async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExpor
             })?;
         }
     }
-    let script_path = resolved_script_path.as_path();
-    let metadata = std::fs::symlink_metadata(script_path).map_err(|_| {
-        ApiError::unprocessable(
-            "invalid_script: session script_path must name a readable regular Python file",
-        )
-    })?;
-    if !metadata.file_type().is_file() {
-        return Err(ApiError::unprocessable(
-            "invalid_script: session script_path must name a readable regular Python file",
-        ));
-    }
-    let script = std::fs::read(script_path).map_err(|_| {
-        ApiError::unprocessable(
-            "invalid_script: session script_path must name a readable regular Python file",
-        )
-    })?;
-    if script.is_empty() {
-        return Err(ApiError::unprocessable(
-            "invalid_script: session script_path must name a non-empty Python file",
-        ));
-    }
-    Ok(script)
+    read_regular_non_empty(resolved_script_path.as_path())
 }
 
 fn session_store_run_artifact_dir(store: &SessionStore, run_id: &str) -> Result<PathBuf, ApiError> {

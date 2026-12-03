@@ -1619,10 +1619,14 @@ fn add_explicit_session_id_paths(doc: &mut Value) {
             json!({
                 "tags": ["sessions"],
                 "operationId": "sessions_delete_sessions_session_id",
-                "parameters": [session_id_param],
+                "parameters": [
+                    session_id_param,
+                    { "$ref": "#/components/parameters/FullmagSessionScope" }
+                ],
                 "responses": {
                     "204": { "description": "Live session closed and removed" },
-                    "404": { "description": "Live session not found" }
+                    "404": { "description": "Live session not found" },
+                    "409": { "description": "Stale session scope or session replaced" }
                 }
             }),
         );

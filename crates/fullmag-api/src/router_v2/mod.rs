@@ -1669,6 +1669,22 @@ pub fn build_v2_app(state: Arc<AppState>) -> Router {
     middleware::session_target::wrap_with_session_target(build_v2_router(), state)
 }
 
+fn session_scope_for_live_snapshot(
+    request_scope_instance_id: &str,
+    epoch: u64,
+    snapshot: &crate::types::SessionStateResponse,
+) -> String {
+    let encode = middleware::session_scope::encode_uri_component;
+    let scientific_epoch = handlers::sessions::current_live_session_epoch(snapshot);
+    let request_scope_epoch = format!("{request_scope_instance_id}:{epoch}");
+    format!(
+        "session={}&epoch={}&request_scope_epoch={}",
+        encode(&snapshot.session.session_id),
+        encode(&scientific_epoch),
+        encode(&request_scope_epoch),
+    )
+}
+
 async fn list_sessions(
     State(state): State<Arc<AppState>>,
 ) -> Json<crate::schemas::sessions::SessionListResource> {
@@ -1677,7 +1693,13 @@ async fn list_sessions(
     let mut seen_ids = std::collections::HashSet::new();
 
     for (session_id, ctx) in state.all_live_sessions() {
-        if let Some(snapshot) = ctx.current_live_state.read().await.as_ref() {
+        let guard = ctx.current_live_state.read().await;
+        if let Some(snapshot) = guard.as_ref() {
+            let epoch = ctx
+                .current_live_session_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
+            let session_scope =
+                session_scope_for_live_snapshot(&state.request_scope_instance_id, epoch, snapshot);
             let is_current = current_id.as_deref() == Some(session_id.as_str())
                 || (current_id.is_none() && Arc::ptr_eq(&ctx, &state.bound_session));
             seen_ids.insert(snapshot.session.session_id.clone());
@@ -1686,19 +1708,35 @@ async fn list_sessions(
                 name: snapshot.session.problem_name.clone(),
                 status: snapshot.session.status.clone(),
                 current: is_current,
+                session_epoch: Some(epoch),
+                session_scope: Some(session_scope),
             });
         }
     }
-    if let Some(snapshot) = state.bound_session.current_live_state.read().await.as_ref() {
-        if seen_ids.insert(snapshot.session.session_id.clone()) {
-            let is_current = current_id.is_none()
-                || current_id.as_deref() == Some(snapshot.session.session_id.as_str());
-            sessions.push(crate::schemas::sessions::SessionSummaryResource {
-                session_id: snapshot.session.session_id.clone(),
-                name: snapshot.session.problem_name.clone(),
-                status: snapshot.session.status.clone(),
-                current: is_current,
-            });
+    {
+        let guard = state.bound_session.current_live_state.read().await;
+        if let Some(snapshot) = guard.as_ref() {
+            if seen_ids.insert(snapshot.session.session_id.clone()) {
+                let epoch = state
+                    .bound_session
+                    .current_live_session_epoch
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let session_scope = session_scope_for_live_snapshot(
+                    &state.request_scope_instance_id,
+                    epoch,
+                    snapshot,
+                );
+                let is_current = current_id.is_none()
+                    || current_id.as_deref() == Some(snapshot.session.session_id.as_str());
+                sessions.push(crate::schemas::sessions::SessionSummaryResource {
+                    session_id: snapshot.session.session_id.clone(),
+                    name: snapshot.session.problem_name.clone(),
+                    status: snapshot.session.status.clone(),
+                    current: is_current,
+                    session_epoch: Some(epoch),
+                    session_scope: Some(session_scope),
+                });
+            }
         }
     }
     sessions.sort_by(|a, b| {

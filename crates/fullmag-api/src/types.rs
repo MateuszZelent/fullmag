@@ -109,6 +109,14 @@ pub(crate) enum MeshCommandTarget {
     ObjectMesh { object_id: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SyncedCanonicalScript {
+    pub path: PathBuf,
+    pub scene_revision: u64,
+    pub scene_sha256: String,
+    pub script_sha256: String,
+}
+
 /// Per-session live state isolated from other concurrent live sessions in the
 /// same `fullmag-api` process.
 #[derive(Debug, Clone)]
@@ -199,6 +207,9 @@ pub(crate) struct LiveSessionContext {
     pub frozen_spins_previews: Arc<RwLock<crate::session::FrozenSpinsPreviewStore>>,
     /// Recently read spatial fields for this session's live observation demand.
     pub recent_field_requests: Arc<std::sync::Mutex<BTreeMap<String, std::time::Instant>>>,
+    /// Metadata pinning the last canonical script written by `sync_current_live_scene_to_script`
+    /// to the exact scene revision, scene digest, and rendered script bytes on disk.
+    pub last_synced_canonical_script: Arc<RwLock<Option<SyncedCanonicalScript>>>,
 }
 
 impl LiveSessionContext {
@@ -275,6 +286,7 @@ impl LiveSessionContext {
             current_control_next_seq: Arc::new(Mutex::new(0)),
             frozen_spins_previews: Arc::new(RwLock::new(Default::default())),
             recent_field_requests: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            last_synced_canonical_script: Arc::new(RwLock::new(None)),
         }
     }
 }

@@ -396,11 +396,16 @@ function RemoteBackendLobby({
     remoteBackends.setActiveSessionId(connection.id, sessionId);
   };
 
-  const handleCloseSession = async (sessionId: string) => {
+  const handleCloseSession = async (entry: (typeof liveSessions)[number]) => {
+    const sessionId = entry.session_id;
+    const sessionScopeKey = entry.session_scope?.trim() || undefined;
     setClosingId(sessionId);
     setError(null);
     try {
-      await kernel.api.sessions.delete(sessionId);
+      await kernel.api.sessions.delete(
+        sessionId,
+        sessionScopeKey ? { sessionScopeKey } : undefined,
+      );
       kernel.resources.invalidate(SESSIONS_PATH, `remote-closed:${sessionId}:${Date.now()}`);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Failed to close remote session.");
@@ -506,7 +511,7 @@ function RemoteBackendLobby({
                   </Button>
                   <Button
                     disabled={closingId === entry.session_id}
-                    onClick={() => void handleCloseSession(entry.session_id)}
+                    onClick={() => void handleCloseSession(entry)}
                     size="sm"
                     type="button"
                     variant="ghost"

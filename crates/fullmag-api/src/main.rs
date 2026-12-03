@@ -3257,9 +3257,36 @@ async fn run_api_server() {
         }
     };
 
-    let cors = router_v2::middleware::cors::cors_layer();
     let api_auth_token = router_v2::middleware::auth::api_auth_token_from_environment();
+    let app = build_full_api_router(
+        state,
+        api_auth_token,
+        static_web_root.as_deref(),
+        runtime_diagnostic_only,
+    );
 
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            // An absent or failed private owner must not stop an ordinary API.
+            if owner_shutdown_rx.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
+        .await;
+    if let Some(task) = owner_control_task {
+        task.abort();
+        let _ = task.await;
+    }
+    result.expect("serving API should succeed");
+}
+
+pub(crate) fn build_full_api_router(
+    state: Arc<AppState>,
+    api_auth_token: Option<Arc<str>>,
+    static_web_root: Option<&Path>,
+    runtime_diagnostic_only: bool,
+) -> Router {
+    let cors = router_v2::middleware::cors::cors_layer();
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/v2/platform/vision", get(vision))
@@ -3324,8 +3351,8 @@ async fn run_api_server() {
     let app = merge_live_retirement_routes(maybe_merge_swagger_ui(app), state.clone())
         .layer(DefaultBodyLimit::max(LOCAL_BRIDGE_BODY_LIMIT_BYTES));
 
-    let app = if runtime_diagnostic_only {
-        let app = attach_static_web_fallback(app.with_state(state.clone()), static_web_root.as_deref());
+    if runtime_diagnostic_only {
+        let app = attach_static_web_fallback(app.with_state(state.clone()), static_web_root);
         app.layer(axum::middleware::from_fn(
             cold_runtime_diagnostic_only_middleware,
         ))
@@ -3344,28 +3371,24 @@ async fn run_api_server() {
         ))
         .layer(cors)
     } else {
-        let app_template = attach_static_web_fallback(app, static_web_root.as_deref());
+        let app_template = attach_static_web_fallback(app, static_web_root);
         router_v2::middleware::session_target::wrap_with_session_target(app_template, state)
+            // Enforce x-fullmag-api-instance across ALL routes (including
+            // /v1/internal/live/current/snapshot, /v1/internal/live/current/startup,
+            // /v1/internal/live/current/retire, /healthz, and /v2/...) BEFORE any
+            // handler can mutate state.
+            .layer(axum::middleware::from_fn(
+                router_v2::middleware::version::contract_version_middleware,
+            ))
             .layer(axum::middleware::from_fn_with_state(
                 api_auth_token,
                 router_v2::middleware::auth::bearer_auth_middleware,
             ))
+            .layer(axum::middleware::from_fn(
+                router_v2::middleware::request_id::request_id_middleware,
+            ))
             .layer(cors)
-    };
-
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            // An absent or failed private owner must not stop an ordinary API.
-            if owner_shutdown_rx.await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        })
-        .await;
-    if let Some(task) = owner_control_task {
-        task.abort();
-        let _ = task.await;
     }
-    result.expect("serving API should succeed");
 }
 
 /// Compose the production admission layer with the private retirement routes.
@@ -4485,6 +4508,7 @@ pub(crate) async fn reset_current_live_session_resources(state: &AppState) {
         .current_live_last_seen_unix_ms
         .store(0, Ordering::Relaxed);
     *state.current_live_preparation_receipt.write().await = None;
+    *state.last_synced_canonical_script.write().await = None;
 }
 
 async fn sync_current_live_preparation_receipt(
@@ -6021,7 +6045,7 @@ fn non_empty_identity(value: &str) -> Option<String> {
     (!value.trim().is_empty()).then(|| value.to_string())
 }
 
-fn ensure_current_live_request_scope(
+pub(crate) fn ensure_current_live_request_scope(
     snapshot: &SessionStateResponse,
     request_scope_epoch: &str,
 ) -> Result<(), ApiError> {
@@ -6048,7 +6072,10 @@ fn ensure_current_live_request_scope(
         || expected.session_epoch != actual_epoch
         || expected.request_scope_epoch != request_scope_epoch
     {
-        return Err(ApiError::conflict("request_context_stale"));
+        return Err(ApiError::conflict_with_code(
+            "request_context_stale",
+            "request_context_stale",
+        ));
     }
     Ok(())
 }
@@ -6064,7 +6091,10 @@ pub(crate) fn ensure_current_live_request_context(
         || snapshot.session.session_id != context.session_id
         || current_run_id != context.run_id
     {
-        return Err(ApiError::conflict("request_context_stale"));
+        return Err(ApiError::conflict_with_code(
+            "request_context_stale",
+            "request_context_stale",
+        ));
     }
     Ok(())
 }
@@ -6180,7 +6210,7 @@ pub(crate) async fn commit_current_live_scene_document(
     state: &Arc<AppState>,
     scene_document: SceneDocument,
 ) -> Result<SceneDocument, ApiError> {
-    commit_current_live_scene_document_with_context(state, None, scene_document, None)
+    commit_current_live_scene_document_with_context(state, None, scene_document, None, None)
         .await.map(|(scene, _)| scene)
 }
 
@@ -6189,8 +6219,25 @@ pub(crate) async fn commit_current_live_scene_document_for_context(
     context: &CurrentLiveRequestContext,
     scene_document: SceneDocument,
 ) -> Result<SceneDocument, ApiError> {
-    commit_current_live_scene_document_with_context(state, Some(context), scene_document, None)
+    commit_current_live_scene_document_with_context(state, Some(context), scene_document, None, None)
         .await.map(|(scene, _)| scene)
+}
+
+pub(crate) async fn commit_current_live_scene_document_for_context_under_transition_lock(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    scene_document: SceneDocument,
+    held_transition: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<SceneDocument, ApiError> {
+    commit_current_live_scene_document_with_context(
+        state,
+        Some(context),
+        scene_document,
+        None,
+        Some(held_transition),
+    )
+    .await
+    .map(|(scene, _)| scene)
 }
 
 pub(crate) async fn commit_current_live_magnetization_apply(
@@ -6200,7 +6247,7 @@ pub(crate) async fn commit_current_live_magnetization_apply(
     apply: &crate::live_authored_initial_state::MagnetizationApply,
 ) -> Result<(SceneDocument, crate::schemas::authoring::MagnetizationApplyReceiptResource), ApiError> {
     let (scene, receipt) = commit_current_live_scene_document_with_context(
-        state, Some(context), scene_document, Some(apply),
+        state, Some(context), scene_document, Some(apply), None,
     ).await?;
     let receipt = receipt.ok_or_else(|| ApiError::internal("magnetization apply has no receipt"))?;
     Ok((scene, receipt))
@@ -6211,6 +6258,7 @@ async fn commit_current_live_scene_document_with_context(
     context: Option<&CurrentLiveRequestContext>,
     mut scene_document: SceneDocument,
     magnetization_apply: Option<&crate::live_authored_initial_state::MagnetizationApply>,
+    held_transition: Option<&tokio::sync::MutexGuard<'_, ()>>,
 ) -> Result<(SceneDocument, Option<crate::schemas::authoring::MagnetizationApplyReceiptResource>), ApiError> {
     if let Some(context) = context {
         validate_current_live_request_context(state, context).await?;
@@ -6288,7 +6336,11 @@ async fn commit_current_live_scene_document_with_context(
         if let Some(context) = context {
             validate_current_live_request_context(state, context).await?;
         }
-        let _transition = state.current_live_session_transition.lock().await;
+        let _transition = if held_transition.is_none() {
+            Some(state.current_live_session_transition.lock().await)
+        } else {
+            None
+        };
         let mut current = state.current_live_state.write().await;
         if let Some(snapshot) = current.as_mut() {
             if let Some(context) = context {
@@ -6313,7 +6365,11 @@ async fn commit_current_live_scene_document_with_context(
         live_rebuild_stats,
         apply_receipt,
     ) = {
-        let _transition = state.current_live_session_transition.lock().await;
+        let _transition = if held_transition.is_none() {
+            Some(state.current_live_session_transition.lock().await)
+        } else {
+            None
+        };
         let mut current = state.current_live_state.write().await;
         let snapshot = current
             .as_mut()
@@ -6510,7 +6566,11 @@ async fn commit_current_live_scene_document_with_context(
         // Keep the identity fence through the realtime publication as well;
         // otherwise a session transition between the final write and this
         // await could route an old scene revision into the new workspace.
-        let _transition = state.current_live_session_transition.lock().await;
+        let _transition = if held_transition.is_none() {
+            Some(state.current_live_session_transition.lock().await)
+        } else {
+            None
+        };
         let current = state.current_live_state.read().await;
         let snapshot = current
             .as_ref()

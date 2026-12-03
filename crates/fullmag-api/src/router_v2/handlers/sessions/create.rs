@@ -66,8 +66,10 @@ pub async fn create(
     let make_current: bool;
     let replaced_old_id: Option<String>;
     let acquired_reservation: Option<fullmag_runner::gpu_reservations::GpuReservationRecord>;
+    let new_epoch: u64;
 
     if request.create_new_slot {
+        new_epoch = state.allocate_live_session_epoch()?;
         acquired_reservation = acquire_session_reservation_for_create(
             &state,
             &session_id,
@@ -131,9 +133,13 @@ pub async fn create(
                     ));
                 }
             }
-            // Acquire any requested session-scoped GPU reservation BEFORE
-            // mutating the target session so a failed reservation leaves the
-            // target session and any previous GPU reservation intact.
+            // Allocate both epochs BEFORE performing the atomic GPU reservation
+            // handoff so no fallible step remains between handoff and commit.
+            let retired_epoch = state.allocate_live_session_epoch()?;
+            new_epoch = state.allocate_live_session_epoch()?;
+            // Atomically hand off any prior GPU reservation held by `old_id`
+            // ONLY if the replacement reservation succeeds; on failure, `old_id`'s
+            // exact GPU reservation record and session state remain untouched.
             acquired_reservation = acquire_session_reservation_for_create(
                 &state,
                 &session_id,
@@ -145,7 +151,6 @@ pub async fn create(
             .await?;
             let was_current = state.current_session_id().as_deref() == Some(old_id.as_str())
                 || state.current_session_id().is_none();
-            let retired_epoch = state.allocate_live_session_epoch()?;
             let old_state = state.with_live_session(old_ctx.clone());
             reset_current_live_session_resources(&old_state).await;
             *old_ctx.current_live_state.write().await = None;
@@ -175,6 +180,7 @@ pub async fn create(
                     "no active target session matches replace_session_epoch",
                 ));
             }
+            new_epoch = state.allocate_live_session_epoch()?;
             acquired_reservation = acquire_session_reservation_for_create(
                 &state,
                 &session_id,
@@ -203,6 +209,7 @@ pub async fn create(
                 "an active local session already exists; set replace_current to replace it or create_new_slot to open a concurrent session",
             ));
         }
+        new_epoch = state.allocate_live_session_epoch()?;
         acquired_reservation = acquire_session_reservation_for_create(
             &state,
             &session_id,
@@ -218,7 +225,6 @@ pub async fn create(
 
     let snapshot = scratch_snapshot(&session_id, name, &execution, scene_document.clone());
 
-    let new_epoch = state.allocate_live_session_epoch()?;
     {
         let mut current = new_ctx.current_live_state.write().await;
         new_ctx
@@ -291,7 +297,11 @@ pub async fn create(
     delete,
     path = "/v2/sessions/{session_id}",
     params(("session_id" = String, Path, description = "Live session identifier")),
-    responses((status = 204), (status = 404)),
+    responses(
+        (status = 204, description = "Live session closed"),
+        (status = 404, description = "Live session not found"),
+        (status = 409, description = "Stale session scope"),
+    ),
     tag = "sessions"
 )]
 pub async fn delete_session(
@@ -324,18 +334,22 @@ pub async fn delete_session(
     };
 
     let _session_transition = ctx.current_live_session_transition.lock().await;
-    let matches_session_id = ctx
-        .current_live_state
-        .read()
-        .await
-        .as_ref()
-        .is_some_and(|snapshot| snapshot.session.session_id == session_id);
-    if !matches_session_id {
-        state.remove_live_session(&session_id);
-        return Err(ApiError::not_found_with_code(
-            "session_not_found",
-            format!("live session '{session_id}' was not found"),
-        ));
+    {
+        let live_guard = ctx.current_live_state.read().await;
+        let Some(snapshot) = live_guard
+            .as_ref()
+            .filter(|snapshot| snapshot.session.session_id == session_id)
+        else {
+            drop(live_guard);
+            state.remove_live_session(&session_id);
+            return Err(ApiError::not_found_with_code(
+                "session_not_found",
+                format!("live session '{session_id}' was not found"),
+            ));
+        };
+        let actual_epoch = ctx.current_live_session_epoch.load(Ordering::Acquire);
+        let request_scope_epoch = format!("{}:{actual_epoch}", state.request_scope_instance_id);
+        crate::ensure_current_live_request_scope(snapshot, &request_scope_epoch)?;
     }
 
     let retired_epoch = state.allocate_live_session_epoch()?;
@@ -384,24 +398,6 @@ async fn acquire_session_reservation_for_create(
         return Ok(None);
     };
 
-    let mut previous_reservation_backup = None;
-    if let Some(old_id) = replacing_session_id {
-        previous_reservation_backup = state
-            .gpu_reservations
-            .find_for_owner(
-                fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
-                old_id,
-            )
-            .ok()
-            .flatten();
-        if previous_reservation_backup.is_some() {
-            let _ = state.gpu_reservations.release_by_owner(
-                fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
-                old_id,
-            );
-        }
-    }
-
     let reserve_req = crate::schemas::gpu::SessionGpuReservationRequest {
         selector: Some(gpu_ir.selector.into()),
         device_uuids: gpu_ir.device_uuids.clone(),
@@ -410,50 +406,29 @@ async fn acquire_session_reservation_for_create(
         ttl_ms: None,
         label: Some(format!("Session '{name}'")),
     };
-    match crate::router_v2::handlers::sessions::gpu_reservation::acquire_session_gpu_reservation(
-        state,
-        session_id,
-        name,
-        &reserve_req,
-    )
-    .await
-    {
-        Ok((record, _reason)) => {
-            // Record the exact reserved GPU UUID in the scene's compute_resources
-            // if caller chose any_compatible + session_reserved.
-            if let Some(resources) = scene_document.study.compute_resources.as_mut() {
-                if let Some(gpu) = resources.gpu.as_mut() {
-                    if gpu.selector == fullmag_ir::GpuSelectorIR::AnyCompatible
-                        && gpu.device_uuids.is_empty()
-                    {
-                        gpu.selector = fullmag_ir::GpuSelectorIR::Required;
-                        gpu.device_uuids = vec![record.gpu_uuid.clone()];
-                    }
-                }
+    let (record, _reason) =
+        crate::router_v2::handlers::sessions::gpu_reservation::acquire_session_gpu_reservation_with_handoff(
+            state,
+            session_id,
+            name,
+            &reserve_req,
+            replacing_session_id,
+        )
+        .await?;
+
+    // Record the exact reserved GPU UUID in the scene's compute_resources
+    // if caller chose any_compatible + session_reserved.
+    if let Some(resources) = scene_document.study.compute_resources.as_mut() {
+        if let Some(gpu) = resources.gpu.as_mut() {
+            if gpu.selector == fullmag_ir::GpuSelectorIR::AnyCompatible
+                && gpu.device_uuids.is_empty()
+            {
+                gpu.selector = fullmag_ir::GpuSelectorIR::Required;
+                gpu.device_uuids = vec![record.gpu_uuid.clone()];
             }
-            Ok(Some(record))
-        }
-        Err(err) => {
-            // Restore previous session's GPU reservation if we released it
-            // optimistically before a failed replacement reservation.
-            if let Some(old_record) = previous_reservation_backup {
-                let _ = state.gpu_reservations.reserve(
-                    fullmag_runner::gpu_reservations::GpuReservationRequest {
-                        gpu_uuid: old_record.gpu_uuid,
-                        gpu_name: old_record.gpu_name,
-                        gpu_ordinal_hint: old_record.gpu_ordinal_hint,
-                        owner_kind: old_record.owner_kind,
-                        owner_id: old_record.owner_id,
-                        owner_label: old_record.owner_label,
-                        api_instance_id: old_record.api_instance_id,
-                        ttl_ms: None,
-                        replace_owner_reservations: true,
-                    },
-                );
-            }
-            Err(err)
         }
     }
+    Ok(Some(record))
 }
 
 pub(crate) fn create_empty_scene_document(

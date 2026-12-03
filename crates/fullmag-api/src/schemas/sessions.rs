@@ -71,6 +71,10 @@ pub struct SessionSummaryResource {
     pub name: String,
     pub status: String,
     pub current: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_scope: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

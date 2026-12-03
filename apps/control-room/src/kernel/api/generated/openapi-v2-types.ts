@@ -21173,7 +21173,10 @@ export interface components {
         SessionSummaryResource: {
             current: boolean;
             name: string;
+            /** Format: int64 */
+            session_epoch?: number | null;
             session_id: string;
+            session_scope?: string | null;
             status: string;
         };
         SimulationPreparationResource: {
@@ -36090,7 +36093,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Requested GPU is already reserved by another session or run */
+            /** @description Requested GPU is already reserved by another session or run, or session scope is stale */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -36133,6 +36136,13 @@ export interface operations {
             };
             /** @description No active session */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stale session scope or session replaced */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -45140,7 +45150,10 @@ export interface operations {
     sessions_delete_sessions_session_id: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
             path: {
                 /** @description Live session identifier */
                 session_id: string;
@@ -45169,6 +45182,13 @@ export interface operations {
             };
             /** @description Live session not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stale session scope or session replaced */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -54361,7 +54381,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Requested GPU is already reserved by another session or run */
+            /** @description Requested GPU is already reserved by another session or run, or session scope is stale */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -54407,6 +54427,13 @@ export interface operations {
             };
             /** @description No active session */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stale session scope or session replaced */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

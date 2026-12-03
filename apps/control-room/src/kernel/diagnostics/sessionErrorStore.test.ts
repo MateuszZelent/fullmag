@@ -6,6 +6,7 @@ import {
   formatSessionErrorsForAiReport,
   mergeErrorLists,
   sessionErrorStore,
+  splitBackendScopeKey,
   type SessionErrorStorage,
 } from "./sessionErrorStore";
 import type { SessionErrorHistoryResource } from "../api/apiTypes";
@@ -551,7 +552,7 @@ describe("sessionErrorStore", () => {
     ]);
   });
 
-  it("migrates legacy entries only for matching local owner, preserves pendingCount: 1, and does not leak across backends or epochs", () => {
+  it("preserves legacy v1 entries for explicit local recovery without auto-uploading into an epoch-qualified scope or leaking across backends/epochs", () => {
     const storage = createMemoryStorage();
     storage.setItem(
       "fullmag:session-errors:v1:session-legacy",
@@ -608,26 +609,37 @@ describe("sessionErrorStore", () => {
 
     const store = createSessionErrorStore({ storage });
 
-    // Remote backend with the same sessionId must NOT steal or delete the legacy local key.
+    // Remote backend with the same sessionId must NOT see, steal, or delete the legacy local key.
     store.setSessionScope("session-legacy", remoteScope);
     expect(store.getSnapshot().pendingCount).toBe(0);
     expect(store.getSnapshot().entries).toEqual([]);
+    expect(store.getRecoverableLegacyOutbox(remoteScope)).toEqual([]);
     expect(storage.getItem("fullmag:session-errors:v1:session-legacy")).not.toBeNull();
 
-    // Matching local owner migrates its own entry, preserves pendingCount: 1, and leaves mismatched owner untouched.
+    // Opening an epoch-qualified local scope does NOT auto-upload unverified v1 entries; it preserves them for recovery.
     store.setSessionScope("session-legacy", localEpoch1Scope);
+    store.applyResource(localEpoch1Scope, emptyHistory("session-legacy"));
+    expect(store.getSnapshot().pendingCount).toBe(0);
+    expect(store.getAppendBatch(localEpoch1Scope)).toBeNull();
+    expect(storage.getItem("fullmag:session-errors:v1:session-legacy")).not.toBeNull();
+
+    const recoverable = store.getRecoverableLegacyOutbox(localEpoch1Scope);
+    expect(recoverable).toHaveLength(1);
+    expect(recoverable[0]).toMatchObject({
+      clearRequested: false,
+      pendingCount: 1,
+      sessionId: "session-legacy",
+      sourceFormat: "legacy-v1-entries",
+      storageId: "legacy-v1:session-legacy",
+    });
+    expect(recoverable[0]?.occurrences[0]?.eventId).toBe("legacy-legacy-entry-1");
+
+    // Explicit opt-in recovery migrates ONLY the matching owner and leaves mismatched owner untouched.
+    expect(store.applyRecoverableLegacyOutbox(localEpoch1Scope, recoverable[0]!.storageId)).toBe(true);
     expect(store.getSnapshot().pendingCount).toBe(1);
     expect(store.getSnapshot().entries.map((entry) => entry.message)).toEqual([
       "Legacy mesh failed",
     ]);
-    const leftoverRaw = storage.getItem("fullmag:session-errors:v1:session-legacy");
-    expect(leftoverRaw).not.toBeNull();
-    expect(JSON.parse(leftoverRaw!)).toEqual([
-      expect.objectContaining({ id: "legacy-other-session", sessionId: "session-other" }),
-    ]);
-
-    store.applyResource(localEpoch1Scope, emptyHistory("session-legacy"));
-    expect(store.getSnapshot().pendingCount).toBe(1);
     expect(store.getAppendBatch(localEpoch1Scope)?.events).toEqual([
       expect.objectContaining({
         count: 2,
@@ -635,12 +647,18 @@ describe("sessionErrorStore", () => {
         message: "Legacy mesh failed",
       }),
     ]);
+    const leftoverRaw = storage.getItem("fullmag:session-errors:v1:session-legacy");
+    expect(leftoverRaw).not.toBeNull();
+    expect(JSON.parse(leftoverRaw!)).toEqual([
+      expect.objectContaining({ id: "legacy-other-session", sessionId: "session-other" }),
+    ]);
 
-    // A later epoch on the same local backend must NOT inherit epoch 1's migrated legacy error.
+    // A later epoch on the same local backend must NOT inherit epoch 1's recovered error.
     store.setSessionScope("session-legacy", localEpoch2Scope);
     expect(store.getSnapshot().pendingCount).toBe(0);
     expect(store.getSnapshot().entries).toEqual([]);
     expect(store.hasPendingClear(localEpoch2Scope)).toBe(false);
+    expect(store.getRecoverableLegacyOutbox(localEpoch2Scope)).toEqual([]);
 
     const reloadedEpoch2 = createSessionErrorStore({ storage });
     reloadedEpoch2.setSessionScope("session-legacy", localEpoch2Scope);
@@ -655,10 +673,10 @@ describe("sessionErrorStore", () => {
     ]);
   });
 
-  it("migrates base master outbox:v1 payloads preserving pendingCount, eventId, and clearRequested without leaking to remote backends or other epochs", () => {
+  it("preserves legacy master (de7d8a94ca) outbox:v1 clearRequested and events for explicit recovery instead of auto-clearing a new epoch", () => {
     const storage = createMemoryStorage();
     // Exact key & JSON payload produced by base master (de7d8a94ca).
-    const masterOutboxKey = "fullmag:session-errors:outbox:v1:session-legacy";
+    const masterOutboxKey = "fullmag:session-errors:outbox:v1:session-a";
     storage.setItem(
       masterOutboxKey,
       JSON.stringify({
@@ -692,62 +710,81 @@ describe("sessionErrorStore", () => {
 
     const remoteScope = buildSessionErrorScopeKey(
       "https://hpc.example.org/backend_1",
-      "session=session-legacy&epoch=e1&request_scope_epoch=r1",
+      "session=session-a&epoch=e2&request_scope_epoch=r2",
     )!;
-    const localEpoch1Scope = buildSessionErrorScopeKey(
-      "http://localhost:8081",
-      "session=session-legacy&epoch=e1&request_scope_epoch=r1",
+    const localNewEpochScope = buildSessionErrorScopeKey(
+      "http://127.0.0.1:8081",
+      "session=session-a&epoch=e2&request_scope_epoch=r2",
     )!;
-    const localEpoch2Scope = buildSessionErrorScopeKey(
-      "http://localhost:8081",
-      "session=session-legacy&epoch=e2&request_scope_epoch=r2",
+    const localConfirmedEpochScope = buildSessionErrorScopeKey(
+      "http://127.0.0.1:8081",
+      "session=session-a&epoch=e1&request_scope_epoch=r1",
     )!;
 
     const store = createSessionErrorStore({ storage });
 
-    // Remote backend with the same sessionId MUST NOT steal or delete base master's local outbox.
-    store.setSessionScope("session-legacy", remoteScope);
+    // Remote backend with the same sessionId MUST NOT see, execute, or delete master's local outbox.
+    store.setSessionScope("session-a", remoteScope);
     expect(store.getSnapshot().pendingCount).toBe(0);
     expect(store.getSnapshot().pendingClear).toBe(false);
     expect(store.hasPendingClear(remoteScope)).toBe(false);
+    expect(store.getAppendBatch(remoteScope)).toBeNull();
+    expect(store.getRecoverableLegacyOutbox(remoteScope)).toEqual([]);
     expect(storage.getItem(masterOutboxKey)).not.toBeNull();
 
-    // Matching local owner migrates the base master outbox, preserving pendingCount === 1 AND clearRequested === true.
-    store.setSessionScope("session-legacy", localEpoch1Scope);
-    expect(store.getSnapshot().pendingCount).toBe(1);
-    expect(store.getSnapshot().pendingClear).toBe(true);
-    expect(store.hasPendingClear(localEpoch1Scope)).toBe(true);
-    expect(store.getSnapshot().entries.map((entry) => entry.message)).toEqual([
-      "Master outbox post-clear failure",
-    ]);
-    expect(storage.getItem(masterOutboxKey)).toBeNull();
-
-    // A different epoch on the same local backend MUST NOT inherit epoch 1's migrated outbox or clear.
-    store.setSessionScope("session-legacy", localEpoch2Scope);
-    expect(store.getSnapshot().pendingCount).toBe(0);
+    // Opening a new epoch of session-a MUST NOT auto-clear or auto-upload the legacy master outbox!
+    store.setSessionScope("session-a", localNewEpochScope);
+    store.applyResource(localNewEpochScope, emptyHistory("session-a"));
+    expect(store.hasPendingClear(localNewEpochScope)).toBe(false);
     expect(store.getSnapshot().pendingClear).toBe(false);
-    expect(store.hasPendingClear(localEpoch2Scope)).toBe(false);
+    expect(store.getSnapshot().pendingCount).toBe(0);
+    expect(store.getAppendBatch(localNewEpochScope)).toBeNull();
+    expect(storage.getItem(masterOutboxKey)).not.toBeNull();
 
-    // Fresh store hydrating epoch 2 stays clean, while hydrating epoch 1 preserves pendingCount, clearRequested, and eventId.
-    const reloaded = createSessionErrorStore({ storage });
-    reloaded.setSessionScope("session-legacy", localEpoch2Scope);
-    expect(reloaded.getSnapshot().pendingCount).toBe(0);
-    expect(reloaded.hasPendingClear(localEpoch2Scope)).toBe(false);
+    // The legacy outbox stays intact and inspectable for explicit recovery.
+    const recoverable = store.getRecoverableLegacyOutbox(localNewEpochScope);
+    expect(recoverable).toHaveLength(1);
+    expect(recoverable[0]).toMatchObject({
+      backend: null,
+      clearGeneration: 0,
+      clearRequested: true,
+      pendingClearGeneration: 1,
+      pendingCount: 1,
+      sessionId: "session-a",
+      sourceFormat: "legacy-session-only",
+      storageId: "session-a",
+      storageKey: masterOutboxKey,
+    });
+    expect(recoverable[0]?.occurrences).toEqual([
+      expect.objectContaining({
+        eventId: "master-outbox-event-1",
+        message: "Master outbox post-clear failure",
+      }),
+    ]);
 
-    reloaded.setSessionScope("session-legacy", localEpoch1Scope);
-    expect(reloaded.getSnapshot().pendingCount).toBe(1);
-    expect(reloaded.getSnapshot().pendingClear).toBe(true);
-    expect(reloaded.hasPendingClear(localEpoch1Scope)).toBe(true);
+    // Explicit opt-in recovery into the confirmed scope with includeClear: true replays both clear and event.
+    store.setSessionScope("session-a", localConfirmedEpochScope);
+    expect(store.hasPendingClear(localConfirmedEpochScope)).toBe(false);
     expect(
-      reloaded.acknowledgeClear(localEpoch1Scope, {
+      store.applyRecoverableLegacyOutbox(localConfirmedEpochScope, "session-a", {
+        includeClear: true,
+      }),
+    ).toBe(true);
+    expect(store.hasPendingClear(localConfirmedEpochScope)).toBe(true);
+    expect(store.getSnapshot().pendingClear).toBe(true);
+    expect(store.getSnapshot().pendingCount).toBe(1);
+    expect(storage.getItem(masterOutboxKey)).toBeNull();
+    expect(store.getRecoverableLegacyOutbox(localConfirmedEpochScope)).toEqual([]);
+
+    expect(
+      store.acknowledgeClear(localConfirmedEpochScope, {
         clearGeneration: 1,
         entries: [],
         revision: 2,
-        sessionId: "session-legacy",
+        sessionId: "session-a",
       }),
     ).toBe(true);
-    expect(reloaded.hasPendingClear(localEpoch1Scope)).toBe(false);
-    expect(reloaded.getAppendBatch(localEpoch1Scope)).toEqual({
+    expect(store.getAppendBatch(localConfirmedEpochScope)).toEqual({
       clearGeneration: 1,
       events: [
         expect.objectContaining({
@@ -756,15 +793,91 @@ describe("sessionErrorStore", () => {
         }),
       ],
     });
+
+    // The new epoch remains completely uncontaminated.
+    store.setSessionScope("session-a", localNewEpochScope);
+    expect(store.hasPendingClear(localNewEpochScope)).toBe(false);
+    expect(store.getAppendBatch(localNewEpochScope)).toBeNull();
+    expect(store.getSnapshot().pendingCount).toBe(0);
   });
 
-  it("migrates b7fdc641b backend-scoped outbox:v1 payloads preserving pendingCount, eventId, and clearRequested per backend without epoch leakage", () => {
+  it("recovers legacy events without auto-clearing when includeClear is omitted and supports dismissing preserved legacy outboxes", () => {
     const storage = createMemoryStorage();
-    // Exact keys & JSON payloads produced by b7fdc641b (backend-scoped, without epoch).
+    const masterOutboxKey = "fullmag:session-errors:outbox:v1:session-opt";
+    storage.setItem(
+      masterOutboxKey,
+      JSON.stringify({
+        version: 1,
+        clearGeneration: 0,
+        pendingClearGeneration: 1,
+        clearRequested: true,
+        occurrences: [
+          {
+            clearGeneration: 1,
+            afterClearRequest: true,
+            event: {
+              category: "frontend",
+              code: null,
+              count: 1,
+              detail: null,
+              eventId: "opt-event-1",
+              firstSeenMs: 200,
+              lastSeenMs: 200,
+              message: "Recoverable without destructive clear",
+              path: null,
+              requestId: null,
+              severity: "error",
+              source: "window.error",
+              title: "Browser error",
+            },
+          },
+        ],
+      }),
+    );
+
+    const localScope = buildSessionErrorScopeKey(
+      "http://127.0.0.1:8081",
+      "session=session-opt&epoch=e1&request_scope_epoch=r1",
+    )!;
+    const store = createSessionErrorStore({ storage });
+    store.setSessionScope("session-opt", localScope);
+    store.applyResource(localScope, emptyHistory("session-opt"));
+
+    // Default recovery (includeClear omitted) recovers events WITHOUT setting pendingClear.
+    expect(store.applyRecoverableLegacyOutbox(localScope, "session-opt")).toBe(true);
+    expect(store.hasPendingClear(localScope)).toBe(false);
+    expect(store.getAppendBatch(localScope)).toEqual({
+      clearGeneration: 0,
+      events: [
+        expect.objectContaining({
+          eventId: "opt-event-1",
+          message: "Recoverable without destructive clear",
+        }),
+      ],
+    });
+    expect(storage.getItem(masterOutboxKey)).toBeNull();
+
+    // Dismiss removes an unwanted legacy outbox without applying it.
+    storage.setItem(
+      masterOutboxKey,
+      JSON.stringify({
+        version: 1,
+        clearGeneration: 0,
+        pendingClearGeneration: 1,
+        clearRequested: true,
+        occurrences: [],
+      }),
+    );
+    expect(store.getRecoverableLegacyOutbox(localScope)).toHaveLength(1);
+    store.dismissRecoverableLegacyOutbox("session-opt");
+    expect(store.getRecoverableLegacyOutbox(localScope)).toEqual([]);
+    expect(storage.getItem(masterOutboxKey)).toBeNull();
+  });
+
+  it("preserves legacy b7fdc641b backend-scoped outbox:v1 payloads per backend without auto-clearing a new epoch or leaking across backends", () => {
+    const storage = createMemoryStorage();
     const localBackendOutboxKey =
-      "fullmag:session-errors:outbox:v1:http://localhost:8081::session-legacy";
-    const remoteBackendOutboxKey =
-      "fullmag:session-errors:outbox:v1:https://hpc.example.org/backend_1::session-legacy";
+      "fullmag:session-errors:outbox:v1:http://127.0.0.1:8081::session-a";
     storage.setItem(
       localBackendOutboxKey,
       JSON.stringify({
@@ -785,7 +898,7 @@ describe("sessionErrorStore", () => {
               firstSeenMs: 250,
               lastSeenMs: 250,
               message: "Local b7fdc641b post-clear error",
-              path: "/v2/sessions/session-legacy/status",
+              path: "/v2/sessions/session-a/status",
               requestId: "req-local-1",
               severity: "error",
               source: "http",
@@ -795,150 +908,294 @@ describe("sessionErrorStore", () => {
         ],
       }),
     );
+
+    const localNewEpochScope = buildSessionErrorScopeKey(
+      "http://127.0.0.1:8081",
+      "session=session-a&epoch=e2&request_scope_epoch=r2",
+    )!;
+    const remoteScope = buildSessionErrorScopeKey(
+      "https://remote.example",
+      "session=session-a&epoch=e1&request_scope_epoch=r1",
+    )!;
+
+    const store = createSessionErrorStore({ storage });
+
+    // A different backend MUST NOT see, steal, or apply http://127.0.0.1:8081's b7fdc641b legacy outbox.
+    store.setSessionScope("session-a", remoteScope);
+    store.applyResource(remoteScope, emptyHistory("session-a"));
+    expect(store.hasPendingClear(remoteScope)).toBe(false);
+    expect(store.getAppendBatch(remoteScope)).toBeNull();
+    expect(store.getRecoverableLegacyOutbox(remoteScope)).toEqual([]);
+    expect(
+      store.applyRecoverableLegacyOutbox(remoteScope, "http://127.0.0.1:8081::session-a", {
+        includeClear: true,
+      }),
+    ).toBe(false);
+    expect(storage.getItem(localBackendOutboxKey)).not.toBeNull();
+
+    // Opening a new epoch on the matching backend MUST NOT auto-clear or auto-upload either.
+    store.setSessionScope("session-a", localNewEpochScope);
+    store.applyResource(localNewEpochScope, emptyHistory("session-a"));
+    expect(store.hasPendingClear(localNewEpochScope)).toBe(false);
+    expect(store.getAppendBatch(localNewEpochScope)).toBeNull();
+    expect(store.getSnapshot().pendingCount).toBe(0);
+    expect(storage.getItem(localBackendOutboxKey)).not.toBeNull();
+
+    // Matching backend exposes it for explicit recovery.
+    const recoverable = store.getRecoverableLegacyOutbox(localNewEpochScope);
+    expect(recoverable).toHaveLength(1);
+    expect(recoverable[0]).toMatchObject({
+      backend: "http://127.0.0.1:8081",
+      clearRequested: true,
+      pendingCount: 1,
+      sessionId: "session-a",
+      sourceFormat: "legacy-backend-session",
+      storageId: "http://127.0.0.1:8081::session-a",
+      storageKey: localBackendOutboxKey,
+    });
+    expect(recoverable[0]?.occurrences[0]?.eventId).toBe("b7-local-event-1");
+  });
+
+  it("isolates IPv6 backends on different ports for both active scoped outboxes and b7fdc641b legacy keys", () => {
+    expect(
+      splitBackendScopeKey("http://[::1]:3197::session=session-a&epoch=e1&request_scope_epoch=r1"),
+    ).toEqual({
+      backend: "http://[::1]:3197",
+      requestScope: "session=session-a&epoch=e1&request_scope_epoch=r1",
+    });
+    expect(
+      splitBackendScopeKey(
+        "http://[2001:db8::1]:3197::session=session-a&epoch=e1&request_scope_epoch=r1",
+      ),
+    ).toEqual({
+      backend: "http://[2001:db8::1]:3197",
+      requestScope: "session=session-a&epoch=e1&request_scope_epoch=r1",
+    });
+    expect(splitBackendScopeKey("http://[::1]:3197")).toEqual({
+      backend: null,
+      requestScope: "http://[::1]:3197",
+    });
+
+    const storage = createMemoryStorage();
+    const legacy3197Key = "fullmag:session-errors:outbox:v1:http://[::1]:3197::session-a";
+    const legacy3198Key = "fullmag:session-errors:outbox:v1:http://[::1]:3198::session-a";
     storage.setItem(
-      remoteBackendOutboxKey,
+      legacy3197Key,
       JSON.stringify({
         version: 1,
-        clearGeneration: null,
-        pendingClearGeneration: null,
+        clearGeneration: 0,
+        pendingClearGeneration: 1,
         clearRequested: true,
         occurrences: [
           {
-            clearGeneration: null,
+            clearGeneration: 1,
             afterClearRequest: true,
             event: {
-              category: "frontend",
-              code: null,
+              category: "api",
+              code: "PORT_3197",
               count: 1,
               detail: null,
-              eventId: "b7-remote-unconfirmed-1",
-              firstSeenMs: 300,
-              lastSeenMs: 300,
-              message: "Remote b7fdc641b unconfirmed-generation error",
+              eventId: "ipv6-3197-legacy",
+              firstSeenMs: 100,
+              lastSeenMs: 100,
+              message: "Legacy error from [::1]:3197",
               path: null,
               requestId: null,
               severity: "error",
-              source: "window.error",
-              title: "Browser error",
+              source: "http",
+              title: "IPv6 3197",
+            },
+          },
+        ],
+      }),
+    );
+    storage.setItem(
+      legacy3198Key,
+      JSON.stringify({
+        version: 1,
+        clearGeneration: 0,
+        pendingClearGeneration: 1,
+        clearRequested: true,
+        occurrences: [
+          {
+            clearGeneration: 1,
+            afterClearRequest: true,
+            event: {
+              category: "api",
+              code: "PORT_3198",
+              count: 1,
+              detail: null,
+              eventId: "ipv6-3198-legacy",
+              firstSeenMs: 150,
+              lastSeenMs: 150,
+              message: "Legacy error from [::1]:3198",
+              path: null,
+              requestId: null,
+              severity: "error",
+              source: "http",
+              title: "IPv6 3198",
             },
           },
         ],
       }),
     );
 
-    const localEpoch1Scope = buildSessionErrorScopeKey(
-      "http://localhost:8081",
-      "session=session-legacy&epoch=e1&request_scope_epoch=r1",
+    const scope3197 = buildSessionErrorScopeKey(
+      "http://[::1]:3197",
+      "session=session-a&epoch=e1&request_scope_epoch=r1",
     )!;
-    const localEpoch2Scope = buildSessionErrorScopeKey(
-      "http://localhost:8081",
-      "session=session-legacy&epoch=e2&request_scope_epoch=r2",
+    const scope3198 = buildSessionErrorScopeKey(
+      "http://[::1]:3198",
+      "session=session-a&epoch=e1&request_scope_epoch=r1",
     )!;
-    const remoteEpoch1Scope = buildSessionErrorScopeKey(
-      "https://hpc.example.org/backend_1",
-      "session=session-legacy&epoch=e1&request_scope_epoch=r1",
+
+    const store = createSessionErrorStore({
+      createEventId: (_t, seq) => `ipv6-live-${seq}`,
+      localApiBaseUrl: "http://[::1]:3197",
+      storage,
+    });
+
+    // Active scoped outboxes for [::1]:3197 and [::1]:3198 store separately and never collide.
+    store.setSessionScope("session-a", scope3197);
+    store.applyResource(scope3197, emptyHistory("session-a"));
+    expect(store.hasPendingClear(scope3197)).toBe(false);
+    expect(store.getAppendBatch(scope3197)).toBeNull();
+    store.record({
+      category: "frontend",
+      message: "Live error on [::1]:3197",
+      source: "window.error",
+      title: "Live 3197",
+    });
+
+    store.setSessionScope("session-a", scope3198);
+    store.applyResource(scope3198, emptyHistory("session-a"));
+    expect(store.hasPendingClear(scope3198)).toBe(false);
+    expect(store.getAppendBatch(scope3198)).toBeNull();
+    store.record({
+      category: "frontend",
+      message: "Live error on [::1]:3198",
+      source: "window.error",
+      title: "Live 3198",
+    });
+
+    // Verify distinct persisted storage keys (no truncation at "::" inside "[::1]").
+    expect(
+      storage.getItem(
+        "fullmag:session-errors:outbox:v1:http://[::1]:3197::session=session-a&epoch=e1&request_scope_epoch=r1",
+      ),
+    ).not.toBeNull();
+    expect(
+      storage.getItem(
+        "fullmag:session-errors:outbox:v1:http://[::1]:3198::session=session-a&epoch=e1&request_scope_epoch=r1",
+      ),
+    ).not.toBeNull();
+
+    // Legacy b7fdc641b keys NEVER collide or cross-leak across IPv6 ports.
+    const recoverable3197 = store.getRecoverableLegacyOutbox(scope3197);
+    expect(recoverable3197).toHaveLength(1);
+    expect(recoverable3197[0]?.storageId).toBe("http://[::1]:3197::session-a");
+    expect(recoverable3197[0]?.occurrences[0]?.eventId).toBe("ipv6-3197-legacy");
+
+    const recoverable3198 = store.getRecoverableLegacyOutbox(scope3198);
+    expect(recoverable3198).toHaveLength(1);
+    expect(recoverable3198[0]?.storageId).toBe("http://[::1]:3198::session-a");
+    expect(recoverable3198[0]?.occurrences[0]?.eventId).toBe("ipv6-3198-legacy");
+
+    // Cross-port recovery attempt is rejected.
+    expect(
+      store.applyRecoverableLegacyOutbox(scope3198, "http://[::1]:3197::session-a", {
+        includeClear: true,
+      }),
+    ).toBe(false);
+    expect(storage.getItem(legacy3197Key)).not.toBeNull();
+
+    // Reloading in a fresh store confirms active outboxes stayed completely isolated per IPv6 port.
+    const reloaded = createSessionErrorStore({ localApiBaseUrl: "http://[::1]:3197", storage });
+    reloaded.setSessionScope("session-a", scope3197);
+    expect(reloaded.getAppendBatch(scope3197)?.events.map((e) => e.message)).toEqual([
+      "Live error on [::1]:3197",
+    ]);
+    reloaded.setSessionScope("session-a", scope3198);
+    expect(reloaded.getAppendBatch(scope3198)?.events.map((e) => e.message)).toEqual([
+      "Live error on [::1]:3198",
+    ]);
+  });
+
+  it("auto-migrates verified full-identity outboxes across backend trailing-slash normalization without touching other epochs", () => {
+    const storage = createMemoryStorage();
+    const trailingSlashKey =
+      "fullmag:session-errors:outbox:v1:http://127.0.0.1:8081/::session=session-a&epoch=e1&request_scope_epoch=r1";
+    const normalizedKey =
+      "fullmag:session-errors:outbox:v1:http://127.0.0.1:8081::session=session-a&epoch=e1&request_scope_epoch=r1";
+    storage.setItem(
+      trailingSlashKey,
+      JSON.stringify({
+        version: 1,
+        clearGeneration: 0,
+        pendingClearGeneration: 1,
+        clearRequested: true,
+        occurrences: [
+          {
+            clearGeneration: 1,
+            afterClearRequest: true,
+            event: {
+              category: "frontend",
+              code: null,
+              count: 1,
+              detail: null,
+              eventId: "verified-slash-event-1",
+              firstSeenMs: 400,
+              lastSeenMs: 400,
+              message: "Verified full-identity event",
+              path: null,
+              requestId: null,
+              severity: "error",
+              source: "window.error",
+              title: "Verified event",
+            },
+          },
+        ],
+      }),
+    );
+
+    const differentEpochScope = buildSessionErrorScopeKey(
+      "http://127.0.0.1:8081",
+      "session=session-a&epoch=e2&request_scope_epoch=r2",
     )!;
-    const remoteEpoch2Scope = buildSessionErrorScopeKey(
-      "https://hpc.example.org/backend_1",
-      "session=session-legacy&epoch=e2&request_scope_epoch=r2",
-    )!;
-    const otherRemoteScope = buildSessionErrorScopeKey(
-      "https://other.example.org/backend_2",
-      "session=session-legacy&epoch=e1&request_scope_epoch=r1",
+    const matchingNormalizedScope = buildSessionErrorScopeKey(
+      "http://127.0.0.1:8081",
+      "session=session-a&epoch=e1&request_scope_epoch=r1",
     )!;
 
     const store = createSessionErrorStore({ storage });
 
-    // Unrelated remote backend steals NEITHER key.
-    store.setSessionScope("session-legacy", otherRemoteScope);
+    // A different epoch MUST NOT touch the e1 trailing-slash key.
+    store.setSessionScope("session-a", differentEpochScope);
+    expect(store.hasPendingClear(differentEpochScope)).toBe(false);
     expect(store.getSnapshot().pendingCount).toBe(0);
-    expect(store.hasPendingClear(otherRemoteScope)).toBe(false);
-    expect(storage.getItem(localBackendOutboxKey)).not.toBeNull();
-    expect(storage.getItem(remoteBackendOutboxKey)).not.toBeNull();
+    expect(storage.getItem(trailingSlashKey)).not.toBeNull();
 
-    // Remote backend migrates ONLY its own b7fdc641b key (including unconfirmed clearGeneration) and leaves local untouched.
-    store.setSessionScope("session-legacy", remoteEpoch1Scope);
+    // Exact matching full identity (backend after trailing-slash normalization + session + epoch + request_scope_epoch) DOES auto-migrate.
+    store.setSessionScope("session-a", matchingNormalizedScope);
+    expect(store.hasPendingClear(matchingNormalizedScope)).toBe(true);
     expect(store.getSnapshot().pendingCount).toBe(1);
-    expect(store.getSnapshot().pendingClear).toBe(true);
-    expect(store.hasPendingClear(remoteEpoch1Scope)).toBe(true);
-    expect(store.getSnapshot().entries.map((entry) => entry.message)).toEqual([
-      "Remote b7fdc641b unconfirmed-generation error",
-    ]);
-    expect(storage.getItem(remoteBackendOutboxKey)).toBeNull();
-    expect(storage.getItem(localBackendOutboxKey)).not.toBeNull();
+    expect(storage.getItem(trailingSlashKey)).toBeNull();
+    expect(storage.getItem(normalizedKey)).not.toBeNull();
 
-    // Different epoch on remote backend does NOT inherit remote epoch 1's migrated outbox.
-    store.setSessionScope("session-legacy", remoteEpoch2Scope);
-    expect(store.getSnapshot().pendingCount).toBe(0);
-    expect(store.hasPendingClear(remoteEpoch2Scope)).toBe(false);
-
-    // Local backend epoch 1 migrates ONLY its own local b7fdc641b key.
-    store.setSessionScope("session-legacy", localEpoch1Scope);
-    expect(store.getSnapshot().pendingCount).toBe(1);
-    expect(store.getSnapshot().pendingClear).toBe(true);
-    expect(store.hasPendingClear(localEpoch1Scope)).toBe(true);
-    expect(store.getSnapshot().entries.map((entry) => entry.message)).toEqual([
-      "Local b7fdc641b post-clear error",
-    ]);
-    expect(storage.getItem(localBackendOutboxKey)).toBeNull();
-
-    // Different epoch on local backend does NOT inherit local epoch 1's migrated outbox.
-    store.setSessionScope("session-legacy", localEpoch2Scope);
-    expect(store.getSnapshot().pendingCount).toBe(0);
-    expect(store.hasPendingClear(localEpoch2Scope)).toBe(false);
-
-    // Fresh store verifies persistence and full clear/append recovery for BOTH local and remote epoch 1 scopes.
-    const reloaded = createSessionErrorStore({ storage });
-    reloaded.setSessionScope("session-legacy", localEpoch2Scope);
-    expect(reloaded.getSnapshot().pendingCount).toBe(0);
-    expect(reloaded.hasPendingClear(localEpoch2Scope)).toBe(false);
-
-    reloaded.setSessionScope("session-legacy", localEpoch1Scope);
-    expect(reloaded.getSnapshot().pendingCount).toBe(1);
-    expect(reloaded.hasPendingClear(localEpoch1Scope)).toBe(true);
     expect(
-      reloaded.acknowledgeClear(localEpoch1Scope, {
+      store.acknowledgeClear(matchingNormalizedScope, {
         clearGeneration: 1,
         entries: [],
         revision: 2,
-        sessionId: "session-legacy",
+        sessionId: "session-a",
       }),
     ).toBe(true);
-    expect(reloaded.getAppendBatch(localEpoch1Scope)).toEqual({
+    expect(store.getAppendBatch(matchingNormalizedScope)).toEqual({
       clearGeneration: 1,
       events: [
         expect.objectContaining({
-          eventId: "b7-local-event-1",
-          message: "Local b7fdc641b post-clear error",
-        }),
-      ],
-    });
-
-    reloaded.setSessionScope("session-legacy", remoteEpoch1Scope);
-    expect(reloaded.getSnapshot().pendingCount).toBe(1);
-    expect(reloaded.hasPendingClear(remoteEpoch1Scope)).toBe(true);
-    reloaded.applyResource(remoteEpoch1Scope, {
-      clearGeneration: 2,
-      entries: [],
-      revision: 3,
-      sessionId: "session-legacy",
-    });
-    expect(reloaded.getSnapshot().pendingCount).toBe(1);
-    expect(reloaded.hasPendingClear(remoteEpoch1Scope)).toBe(true);
-    expect(
-      reloaded.acknowledgeClear(remoteEpoch1Scope, {
-        clearGeneration: 3,
-        entries: [],
-        revision: 4,
-        sessionId: "session-legacy",
-      }),
-    ).toBe(true);
-    expect(reloaded.getAppendBatch(remoteEpoch1Scope)).toEqual({
-      clearGeneration: 3,
-      events: [
-        expect.objectContaining({
-          eventId: "b7-remote-unconfirmed-1",
-          message: "Remote b7fdc641b unconfirmed-generation error",
+          eventId: "verified-slash-event-1",
+          message: "Verified full-identity event",
         }),
       ],
     });

@@ -877,4 +877,97 @@ describe("RemoteBackendWorkspaceHost & remote session isolation", () => {
       dom.restore();
     }
   });
+
+  it("passes session_scope as x-fullmag-session-scope when closing a session from the remote lobby", async () => {
+    const dom = installSimulationPreparationTestDom();
+    Object.defineProperty(globalThis.window, "location", {
+      configurable: true,
+      value: { origin: "http://127.0.0.1:3000", pathname: "/workspace", search: "" },
+    });
+    vi.stubGlobal("WebSocket", undefined);
+
+    const sessionScope =
+      "session=remote-close-1&epoch=remote-close-1%402&request_scope_epoch=api%3A2";
+    const deleteRequests: Array<{ url: string; scopeHeader: string | null }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      const method = (
+        init?.method ??
+        (input instanceof Request ? input.method : "GET")
+      ).toUpperCase();
+      if (url.endsWith("/v2/sessions") && method === "GET") {
+        return jsonResponse({
+          schema_version: "2.0",
+          sessions: [
+            {
+              current: true,
+              name: "Closable Remote Sim",
+              session_epoch: 2,
+              session_id: "remote-close-1",
+              session_scope: sessionScope,
+              status: "awaiting_command",
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/v2/platform/capabilities")) {
+        return jsonResponse(
+          makeCapabilities([makeEngine("fdm", "cpu", "double", "available")]),
+        );
+      }
+      if (url.endsWith("/v2/sessions/remote-close-1") && method === "DELETE") {
+        const headers = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        deleteRequests.push({
+          scopeHeader: headers.get("x-fullmag-session-scope"),
+          url,
+        });
+        return new Response(null, {
+          status: 204,
+          headers: { "x-api-contract-version": "1.0.0" },
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const connection: RemoteBackendConnection = {
+      id: "remote-lobby-close",
+      kind: "microlab",
+      label: "HPC Lobby Close",
+      baseUrl: "https://hpc.example.org/backend_close",
+      useCredentials: true,
+      activeSessionId: null,
+    };
+
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(<RemoteBackendWorkspaceHost connection={connection} />);
+      });
+      await settleAsyncEffects();
+
+      const closeButton = findElement(
+        container,
+        (el) => el.tagName === "BUTTON" && el.textContent.trim() === "Close",
+        "Close remote session button",
+      );
+      await act(async () => {
+        closeButton.click();
+      });
+      await settleAsyncEffects();
+
+      expect(deleteRequests).toEqual([
+        {
+          scopeHeader: sessionScope,
+          url: "https://hpc.example.org/backend_close/v2/sessions/remote-close-1",
+        },
+      ]);
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
 });

@@ -697,11 +697,14 @@ def serve():
     failure_fence = service.process_receipt_path(paths).parent / (
         "api-failure-" + uuid.uuid4().hex + ".json"
     )
+    previous_api_instance_env = os.environ.get("FULLMAG_API_INSTANCE_ID")
+    expected_api_instance_id = (previous_api_instance_env or "").strip() or str(uuid.uuid4())
     with service.terminal_observation_api_input(
         paths, terminal_preflight=terminal_preflight, accepted_preflight=accepted_preflight
     ) as (api_environment, restore_input, terminal_launch):
         api_environment = _api_environment_with_operator_capability(api_environment)
         api_environment["FULLMAG_API_RUNTIME_FAILURE_FENCE"] = str(failure_fence)
+        api_environment["FULLMAG_API_INSTANCE_ID"] = expected_api_instance_id
         api = subprocess.Popen(["/opt/fullmag/package/bin/fullmag-api"],
                                env=api_environment, stdin=restore_input)
     handle = None
@@ -753,6 +756,7 @@ def serve():
             )
             service._atomic_json(receipt_path, receipt, "process tree receipt")
         last_full_api_probe = time.monotonic()
+        os.environ["FULLMAG_API_INSTANCE_ID"] = expected_api_instance_id
         try:
             startup_result = activate_startup_script()
         except StartupActivationOutcome as outcome:
@@ -767,6 +771,11 @@ def serve():
                 file=sys.stderr,
                 flush=True,
             )
+        finally:
+            if previous_api_instance_env is None:
+                os.environ.pop("FULLMAG_API_INSTANCE_ID", None)
+            else:
+                os.environ["FULLMAG_API_INSTANCE_ID"] = previous_api_instance_env
         if startup_result is not None:
             receipt["startup_activation"] = startup_result
             if startup_result.get("state") == "rejected":

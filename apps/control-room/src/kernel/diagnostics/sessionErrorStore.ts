@@ -77,6 +77,33 @@ export interface SessionErrorStorage {
   removeItem(key: string): void;
 }
 
+export interface ParsedBackendScopeKey {
+  readonly backend: string | null;
+  readonly requestScope: string;
+}
+
+export type RecoverableLegacyOutboxFormat =
+  | "legacy-session-only"
+  | "legacy-backend-session"
+  | "legacy-v1-entries";
+
+export interface RecoverableLegacyOutbox {
+  readonly storageId: string;
+  readonly storageKey: string;
+  readonly sourceFormat: RecoverableLegacyOutboxFormat;
+  readonly sessionId: string;
+  readonly backend: string | null;
+  readonly clearRequested: boolean;
+  readonly clearGeneration: number | null;
+  readonly pendingClearGeneration: number | null;
+  readonly pendingCount: number;
+  readonly occurrences: readonly SessionErrorOccurrence[];
+}
+
+export interface ApplyRecoverableLegacyOutboxOptions {
+  readonly includeClear?: boolean;
+}
+
 interface StoreOptions {
   readonly storage?: SessionErrorStorage | null;
   readonly createEventId?: (timestampMs: number, sequence: number) => string;
@@ -128,10 +155,56 @@ export function buildSessionErrorScopeKey(
   return `${backend}::${normalizedRequestScope}`;
 }
 
+export function splitBackendScopeKey(scopeKey: string): ParsedBackendScopeKey {
+  const trimmed = scopeKey.trim();
+  const separatorIndex = trimmed.lastIndexOf("::");
+  if (separatorIndex <= 0) {
+    return { backend: null, requestScope: trimmed };
+  }
+  const candidateBackend = trimmed.slice(0, separatorIndex).trim();
+  const candidateRequestScope = trimmed.slice(separatorIndex + 2).trim();
+  const openBracket = candidateRequestScope.indexOf("[");
+  const closeBracket = candidateRequestScope.indexOf("]");
+  if (closeBracket >= 0 && (openBracket < 0 || closeBracket < openBracket)) {
+    return { backend: null, requestScope: trimmed };
+  }
+  if (!candidateBackend || !candidateRequestScope) {
+    return { backend: null, requestScope: trimmed };
+  }
+  return {
+    backend: candidateBackend,
+    requestScope: candidateRequestScope,
+  };
+}
+
+interface ParsedRequestScopeIdentity {
+  readonly sessionId: string;
+  readonly sessionEpoch: string;
+  readonly requestScopeEpoch: string;
+}
+
+function parseFullRequestScopeIdentity(
+  requestScope: string,
+): ParsedRequestScopeIdentity | null {
+  if (!requestScope.includes("session=")) return null;
+  const params = new URLSearchParams(requestScope);
+  const sessionId = params.get("session")?.trim();
+  const sessionEpoch = params.get("epoch")?.trim();
+  const requestScopeEpoch = params.get("request_scope_epoch")?.trim();
+  if (!sessionId || !sessionEpoch || !requestScopeEpoch) return null;
+  return { sessionId, sessionEpoch, requestScopeEpoch };
+}
+
+function hasFullScopeIdentity(sessionId: string, scopeKey: string): boolean {
+  const { backend, requestScope } = splitBackendScopeKey(scopeKey);
+  if (!backend) return false;
+  const identity = parseFullRequestScopeIdentity(requestScope);
+  return identity !== null && identity.sessionId === sessionId;
+}
+
 function scopeKeyIncludesSessionId(scopeKey: string, sessionId: string): boolean {
   if (scopeKey === sessionId) return true;
-  const separatorIndex = scopeKey.indexOf("::");
-  const requestScope = separatorIndex >= 0 ? scopeKey.slice(separatorIndex + 2) : scopeKey;
+  const { requestScope } = splitBackendScopeKey(scopeKey);
   if (!requestScope.includes("session=")) return false;
   return new URLSearchParams(requestScope).get("session") === sessionId;
 }
@@ -144,25 +217,53 @@ function outboxStorageIdentity(
   if (!normalizedSession) return null;
   const trimmedScope = scopeKey?.trim() || null;
   if (!trimmedScope) return normalizedSession;
+  const { backend, requestScope } = splitBackendScopeKey(trimmedScope);
+  if (backend && scopeKeyIncludesSessionId(trimmedScope, normalizedSession)) {
+    const normalizedBackend = normalizeControlRoomApiBase(backend) ?? backend;
+    return `${normalizedBackend}::${requestScope}`;
+  }
   return scopeKeyIncludesSessionId(trimmedScope, normalizedSession)
     ? trimmedScope
     : `${normalizedSession}::${trimmedScope}`;
+}
+
+function verifiedEquivalentOutboxStorageIdentities(
+  sessionId: string,
+  scopeKey: string,
+  canonicalStorageId: string,
+): string[] {
+  const { backend, requestScope } = splitBackendScopeKey(scopeKey);
+  if (!backend) return [];
+  const identity = parseFullRequestScopeIdentity(requestScope);
+  if (!identity || identity.sessionId !== sessionId) return [];
+  const normalizedBackend = normalizeControlRoomApiBase(backend) ?? backend;
+  const candidates = new Set<string>([
+    `${backend}::${requestScope}`,
+    `${normalizedBackend}::${requestScope}`,
+    `${normalizedBackend}/::${requestScope}`,
+    `${sessionId}::${backend}::${requestScope}`,
+    `${sessionId}::${normalizedBackend}::${requestScope}`,
+    `${sessionId}::${normalizedBackend}/::${requestScope}`,
+  ]);
+  candidates.delete(canonicalStorageId);
+  return Array.from(candidates);
 }
 
 function legacyBackendOutboxStorageIdentities(
   sessionId: string,
   scopeKey: string,
 ): string[] {
-  const separatorIndex = scopeKey.indexOf("::");
-  if (separatorIndex <= 0) return [];
-  const backendPrefix = scopeKey.slice(0, separatorIndex).trim();
-  if (!backendPrefix) return [];
-  const identities = [`${backendPrefix}::${sessionId}`];
-  const normalizedBackend = normalizeControlRoomApiBase(backendPrefix);
-  if (normalizedBackend && normalizedBackend !== backendPrefix) {
-    identities.push(`${normalizedBackend}::${sessionId}`);
+  const { backend } = splitBackendScopeKey(scopeKey);
+  if (!backend) return [];
+  const normalizedBackend = normalizeControlRoomApiBase(backend) ?? backend;
+  const identities = new Set<string>([
+    `${backend}::${sessionId}`,
+    `${normalizedBackend}::${sessionId}`,
+  ]);
+  if (!normalizedBackend.endsWith("/")) {
+    identities.add(`${normalizedBackend}/::${sessionId}`);
   }
-  return identities;
+  return Array.from(identities);
 }
 
 function mergeOptionalGeneration(
@@ -177,9 +278,7 @@ function isLegacyLocalScope(
   scopeKey: string,
   localApiBaseUrl?: string | null,
 ): boolean {
-  const separatorIndex = scopeKey.indexOf("::");
-  if (separatorIndex < 0) return true;
-  const backend = scopeKey.slice(0, separatorIndex).trim();
+  const { backend } = splitBackendScopeKey(scopeKey);
   if (!backend || backend === "local") return true;
   const normalizedBackend = normalizeControlRoomApiBase(backend) ?? backend;
   if (localApiBaseUrl !== undefined && localApiBaseUrl !== null) {
@@ -558,6 +657,7 @@ class SessionErrorStore {
     this.scopeKey = nextScope;
     if (nextId && nextScope) {
       const allowLegacy = isLegacyLocalScope(nextScope, this.localApiBaseUrl);
+      const fullIdentity = hasFullScopeIdentity(nextId, nextScope);
       let state = this.scopeStates.get(nextScope);
       if (!state) {
         const storageId = outboxStorageIdentity(nextId, nextScope) ?? nextId;
@@ -572,19 +672,22 @@ class SessionErrorStore {
           syncStatus: "loading",
         };
         this.scopeStates.set(nextScope, state);
-        for (const legacyBackendStorageId of legacyBackendOutboxStorageIdentities(
+        for (const equivalentStorageId of verifiedEquivalentOutboxStorageIdentities(
           nextId,
           nextScope,
+          storageId,
         )) {
-          this.migrateLegacyOutbox(state, legacyBackendStorageId);
+          this.migrateVerifiedOutbox(state, equivalentStorageId);
         }
-        if (allowLegacy) {
-          this.migrateLegacyOutbox(state, nextId);
+        // Unverified legacy formats (missing full backend + session + epoch identity)
+        // are NEVER auto-executed or auto-cleared against an epoch-qualified scope;
+        // they stay preserved for explicit recovery via getRecoverableLegacyOutbox().
+        if (allowLegacy && !fullIdentity) {
           this.migrateLegacy(state, nextId, true);
         }
       }
       const shouldClaimDiskGlobal = allowLegacy && !this.localDiskGlobalMigrated;
-      if (allowLegacy) {
+      if (allowLegacy && !fullIdentity) {
         this.migrateLegacy(state, null, previousId === null || shouldClaimDiskGlobal);
       }
       if (previousId === null || shouldClaimDiskGlobal) {
@@ -688,6 +791,221 @@ class SessionErrorStore {
     if (!targetScope) return false;
     const state = this.stateForScope(targetScope);
     return Boolean(state && state.outbox.clearRequested);
+  }
+
+  getRecoverableLegacyOutbox(scopeKey?: string): RecoverableLegacyOutbox[] {
+    if (!this.storage) return [];
+    const targetScope = scopeKey?.trim() || this.scopeKey;
+    if (!targetScope) return [];
+    const state = this.scopeStates.get(targetScope) ?? null;
+    const { backend, requestScope } = splitBackendScopeKey(targetScope);
+    const parsedIdentity = parseFullRequestScopeIdentity(requestScope);
+    const sessionId = state?.sessionId ?? parsedIdentity?.sessionId ?? null;
+    if (!sessionId) return [];
+    const activeStorageId = state?.storageId ?? outboxStorageIdentity(sessionId, targetScope);
+    const normalizedBackend = backend ? (normalizeControlRoomApiBase(backend) ?? backend) : null;
+    const results: RecoverableLegacyOutbox[] = [];
+    const seenKeys = new Set<string>();
+
+    for (const legacyStorageId of legacyBackendOutboxStorageIdentities(sessionId, targetScope)) {
+      if (legacyStorageId === activeStorageId) continue;
+      const key = storageKey(OUTBOX_PREFIX, legacyStorageId);
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const outbox = readOutbox(this.storage, legacyStorageId);
+      if (outbox.occurrences.length === 0 && !outbox.clearRequested) continue;
+      results.push({
+        backend: normalizedBackend,
+        clearGeneration: outbox.clearGeneration,
+        clearRequested: outbox.clearRequested,
+        occurrences: outbox.occurrences.map((item) => item.event),
+        pendingClearGeneration: outbox.pendingClearGeneration,
+        pendingCount: outbox.occurrences.length,
+        sessionId,
+        sourceFormat: "legacy-backend-session",
+        storageId: legacyStorageId,
+        storageKey: key,
+      });
+    }
+
+    if (isLegacyLocalScope(targetScope, this.localApiBaseUrl)) {
+      if (sessionId !== activeStorageId) {
+        const masterKey = storageKey(OUTBOX_PREFIX, sessionId);
+        if (!seenKeys.has(masterKey)) {
+          seenKeys.add(masterKey);
+          const outbox = readOutbox(this.storage, sessionId);
+          if (outbox.occurrences.length > 0 || outbox.clearRequested) {
+            results.push({
+              backend: null,
+              clearGeneration: outbox.clearGeneration,
+              clearRequested: outbox.clearRequested,
+              occurrences: outbox.occurrences.map((item) => item.event),
+              pendingClearGeneration: outbox.pendingClearGeneration,
+              pendingCount: outbox.occurrences.length,
+              sessionId,
+              sourceFormat: "legacy-session-only",
+              storageId: sessionId,
+              storageKey: masterKey,
+            });
+          }
+        }
+      }
+
+      const v1Key = storageKey(LEGACY_PREFIX, sessionId);
+      if (!seenKeys.has(v1Key)) {
+        seenKeys.add(v1Key);
+        const { matching } = this.readMatchingLegacyV1Entries(sessionId);
+        if (matching.length > 0) {
+          const seenEvents = new Set<string>();
+          const occurrences: SessionErrorOccurrence[] = [];
+          for (const entry of matching) {
+            const eventId = normalizeEventId(`legacy-${entry.id}`);
+            if (seenEvents.has(eventId)) continue;
+            seenEvents.add(eventId);
+            occurrences.push(occurrenceFromEntry(entry, eventId));
+          }
+          if (occurrences.length > 0) {
+            results.push({
+              backend: null,
+              clearGeneration: null,
+              clearRequested: false,
+              occurrences,
+              pendingClearGeneration: null,
+              pendingCount: occurrences.length,
+              sessionId,
+              sourceFormat: "legacy-v1-entries",
+              storageId: `legacy-v1:${sessionId}`,
+              storageKey: v1Key,
+            });
+          }
+        }
+      }
+    }
+
+    return results;
+  }
+
+  applyRecoverableLegacyOutbox(
+    scopeKey: string,
+    legacyStorageId: string,
+    options: ApplyRecoverableLegacyOutboxOptions = {},
+  ): boolean {
+    if (!this.storage) return false;
+    const state = this.stateForScope(scopeKey);
+    if (!state) return false;
+    const candidate = this.getRecoverableLegacyOutbox(scopeKey).find(
+      (item) => item.storageId === legacyStorageId || item.storageKey === legacyStorageId,
+    );
+    if (!candidate) return false;
+
+    if (candidate.sourceFormat === "legacy-v1-entries") {
+      const { matching, remaining } = this.readMatchingLegacyV1Entries(state.sessionId);
+      if (matching.length === 0) return false;
+      const known = new Set(state.outbox.occurrences.map((item) => item.event.eventId));
+      const additions = matching.flatMap((entry): PendingOccurrence[] => {
+        const eventId = normalizeEventId(`legacy-${entry.id}`);
+        if (known.has(eventId)) return [];
+        known.add(eventId);
+        return [{
+          clearGeneration: state.outbox.clearGeneration,
+          afterClearRequest: false,
+          event: occurrenceFromEntry(entry, eventId),
+        }];
+      });
+      const nextOutbox: Outbox = additions.length > 0
+        ? {
+            ...state.outbox,
+            occurrences: [...state.outbox.occurrences, ...additions].slice(-MAX_OUTBOX_EVENTS),
+          }
+        : state.outbox;
+      if (!writeOutbox(this.storage, state.storageId, nextOutbox)) return false;
+      state.outbox = nextOutbox;
+      if (remaining.length === 0) {
+        removeItem(this.storage, candidate.storageKey);
+      } else {
+        try {
+          this.storage.setItem(candidate.storageKey, JSON.stringify(remaining));
+        } catch {
+          /* Storage may be disabled. */
+        }
+      }
+      this.publish(true);
+      return true;
+    }
+
+    const legacy = readOutbox(this.storage, candidate.storageId);
+    if (legacy.occurrences.length === 0 && !legacy.clearRequested) return false;
+    const includeClear = options.includeClear === true;
+    if (!includeClear && legacy.occurrences.length === 0) {
+      return false;
+    }
+
+    const prior = state.outbox;
+    const known = new Set(prior.occurrences.map((item) => item.event.eventId));
+    const additions: PendingOccurrence[] = [];
+    for (const item of legacy.occurrences) {
+      if (known.has(item.event.eventId)) continue;
+      known.add(item.event.eventId);
+      additions.push(
+        includeClear
+          ? item
+          : {
+              clearGeneration: prior.clearRequested
+                ? prior.pendingClearGeneration
+                : prior.clearGeneration,
+              afterClearRequest: prior.clearRequested,
+              event: item.event,
+            },
+      );
+    }
+    const clearRequested = prior.clearRequested || (includeClear && legacy.clearRequested);
+    const clearGeneration = includeClear
+      ? mergeOptionalGeneration(prior.clearGeneration, legacy.clearGeneration)
+      : prior.clearGeneration;
+    const pendingClearGeneration = clearRequested
+      ? includeClear
+        ? mergeOptionalGeneration(prior.pendingClearGeneration, legacy.pendingClearGeneration)
+        : prior.pendingClearGeneration
+      : null;
+    const nextOutbox: Outbox = {
+      version: 1,
+      clearGeneration,
+      pendingClearGeneration,
+      clearRequested,
+      occurrences: [...prior.occurrences, ...additions].slice(-MAX_OUTBOX_EVENTS),
+    };
+    if (!writeOutbox(this.storage, state.storageId, nextOutbox)) return false;
+    state.outbox = nextOutbox;
+    removeItem(this.storage, candidate.storageKey);
+    this.publish(true);
+    return true;
+  }
+
+  dismissRecoverableLegacyOutbox(legacyStorageId: string): void {
+    const trimmed = legacyStorageId.trim();
+    if (!this.storage || !trimmed) return;
+    if (trimmed.startsWith("legacy-v1:")) {
+      const targetSessionId = trimmed.slice("legacy-v1:".length);
+      const key = storageKey(LEGACY_PREFIX, targetSessionId);
+      const { remaining } = this.readMatchingLegacyV1Entries(targetSessionId);
+      if (remaining.length === 0) {
+        removeItem(this.storage, key);
+      } else {
+        try {
+          this.storage.setItem(key, JSON.stringify(remaining));
+        } catch {
+          /* Storage may be disabled. */
+        }
+      }
+      this.publish(false);
+      return;
+    }
+    if (trimmed.startsWith(OUTBOX_PREFIX) || trimmed.startsWith(LEGACY_PREFIX)) {
+      removeItem(this.storage, trimmed);
+    } else {
+      removeItem(this.storage, storageKey(OUTBOX_PREFIX, trimmed));
+    }
+    this.publish(false);
   }
 
   markSyncing(scopeKey: string): void {
@@ -802,6 +1120,13 @@ class SessionErrorStore {
   resetForTests(): void {
     for (const state of this.scopeStates.values()) {
       removeItem(this.storage, storageKey(OUTBOX_PREFIX, state.storageId));
+      for (const equivalentStorageId of verifiedEquivalentOutboxStorageIdentities(
+        state.sessionId,
+        state.scopeKey,
+        state.storageId,
+      )) {
+        removeItem(this.storage, storageKey(OUTBOX_PREFIX, equivalentStorageId));
+      }
       for (const legacyBackendStorageId of legacyBackendOutboxStorageIdentities(
         state.sessionId,
         state.scopeKey,
@@ -857,27 +1182,50 @@ class SessionErrorStore {
     };
   }
 
-  private migrateLegacyOutbox(state: ScopeState, legacyStorageId: string): void {
-    if (!this.storage || legacyStorageId === state.storageId) return;
-    const legacyKey = storageKey(OUTBOX_PREFIX, legacyStorageId);
-    const legacy = readOutbox(this.storage, legacyStorageId);
-    if (legacy.occurrences.length === 0 && !legacy.clearRequested) return;
+  private readMatchingLegacyV1Entries(
+    sessionId: string,
+  ): { readonly matching: SessionErrorEntry[]; readonly remaining: SessionErrorEntry[] } {
+    if (!this.storage) return { matching: [], remaining: [] };
+    const legacyKey = storageKey(LEGACY_PREFIX, sessionId);
+    let legacy: SessionErrorEntry[];
+    try {
+      legacy = parseLegacyEntries(this.storage.getItem(legacyKey));
+    } catch {
+      return { matching: [], remaining: [] };
+    }
+    const matching: SessionErrorEntry[] = [];
+    const remaining: SessionErrorEntry[] = [];
+    for (const entry of legacy) {
+      if (entry.sessionId === null || entry.sessionId === sessionId) {
+        matching.push(entry);
+      } else {
+        remaining.push(entry);
+      }
+    }
+    return { matching, remaining };
+  }
+
+  private migrateVerifiedOutbox(state: ScopeState, equivalentStorageId: string): void {
+    if (!this.storage || equivalentStorageId === state.storageId) return;
+    const equivalentKey = storageKey(OUTBOX_PREFIX, equivalentStorageId);
+    const equivalent = readOutbox(this.storage, equivalentStorageId);
+    if (equivalent.occurrences.length === 0 && !equivalent.clearRequested) return;
     const prior = state.outbox;
     const known = new Set(prior.occurrences.map((item) => item.event.eventId));
-    const additions = legacy.occurrences.filter((item) => {
+    const additions = equivalent.occurrences.filter((item) => {
       if (known.has(item.event.eventId)) return false;
       known.add(item.event.eventId);
       return true;
     });
-    const clearRequested = prior.clearRequested || legacy.clearRequested;
+    const clearRequested = prior.clearRequested || equivalent.clearRequested;
     const clearGeneration = mergeOptionalGeneration(
       prior.clearGeneration,
-      legacy.clearGeneration,
+      equivalent.clearGeneration,
     );
     const pendingClearGeneration = clearRequested
       ? mergeOptionalGeneration(
           prior.pendingClearGeneration,
-          legacy.pendingClearGeneration,
+          equivalent.pendingClearGeneration,
         )
       : null;
     state.outbox = {
@@ -888,7 +1236,7 @@ class SessionErrorStore {
       occurrences: [...prior.occurrences, ...additions].slice(-MAX_OUTBOX_EVENTS),
     };
     if (writeOutbox(this.storage, state.storageId, state.outbox)) {
-      removeItem(this.storage, legacyKey);
+      removeItem(this.storage, equivalentKey);
     }
   }
 

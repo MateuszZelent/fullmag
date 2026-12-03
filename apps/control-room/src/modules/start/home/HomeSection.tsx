@@ -64,7 +64,7 @@ export interface HomeSectionProps {
   /** Leaves Home for the chosen (or current) session's workspace. */
   readonly onOpenActiveSession?: (sessionId?: string) => void;
   /** Closes a live session on this backend. */
-  readonly onCloseActiveSession?: (sessionId: string) => void;
+  readonly onCloseActiveSession?: (sessionId: string, sessionScope?: string | null) => void;
   /** Other Fullmag instances on this host; omitted or empty draws no section. */
   readonly otherInstances?: readonly OtherInstance[];
   /** Opens another instance in its own tab. */

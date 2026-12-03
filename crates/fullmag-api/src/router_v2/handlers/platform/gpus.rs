@@ -132,6 +132,7 @@ pub async fn post_recommend_gpu(
         allocation_mode: fullmag_ir::GpuAllocationModeIR::OnCompute,
         min_vram_bytes: req.min_vram_bytes,
         current_owner_id: current_session_id,
+        transferable_owner_id: None,
         require_process_cuda_visibility: true,
     };
 

@@ -1,6 +1,12 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
+import {
+  findElement,
+  installSimulationPreparationTestDom,
+} from "../../../kernel/layout/simulationPreparationTestDom.test-support";
 import { ActiveSessions, type ActiveSession } from "./ActiveSessions";
 import { sessionPillStatus } from "./ActiveSessions.model";
 
@@ -50,5 +56,36 @@ describe("ActiveSessions", () => {
     expect(sessionPillStatus("materializing_script")).toBe("draft");
     expect(sessionPillStatus("closed")).toBe("readonly");
     expect(sessionPillStatus("something_new")).toBe("draft");
+  });
+
+  it("forwards sessionId and sessionScope when closing an active session", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const onClose = vi.fn();
+    const scope = "session=session-1&epoch=session-1%404&request_scope_epoch=api%3A4";
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          <ActiveSessions
+            onClose={onClose}
+            onOpen={vi.fn()}
+            sessions={[session({ sessionScope: scope })]}
+          />,
+        );
+      });
+      const closeButton = findElement(
+        container,
+        (el) => el.tagName === "BUTTON" && el.textContent.trim() === "Close",
+        "Close session button",
+      );
+      await act(async () => {
+        closeButton.click();
+      });
+      expect(onClose).toHaveBeenCalledWith("session-1", scope);
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
   });
 });

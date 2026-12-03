@@ -219,6 +219,19 @@ impl GpuReservationRegistry {
         &self,
         request: GpuReservationRequest,
     ) -> Result<GpuReservationRecord, GpuReservationError> {
+        self.reserve_with_owner_handoff(request, None)
+    }
+
+    /// Atomically acquire or renew an exclusive GPU reservation while optionally
+    /// handing off any reservation held by `replaced_owner` in one locked transaction.
+    ///
+    /// If validation or conflict checks fail, `replaced_owner`'s existing reservation
+    /// is left completely untouched (preserving its exact `reservation_id` and timestamps).
+    pub fn reserve_with_owner_handoff(
+        &self,
+        request: GpuReservationRequest,
+        replaced_owner: Option<(GpuReservationOwnerKind, &str)>,
+    ) -> Result<GpuReservationRecord, GpuReservationError> {
         let gpu_uuid = normalize_gpu_uuid(&request.gpu_uuid)
             .ok_or_else(|| GpuReservationError::Invalid(format!("invalid GPU UUID '{}'", request.gpu_uuid)))?;
         if request.owner_id.trim().is_empty() {
@@ -241,9 +254,14 @@ impl GpuReservationRegistry {
         self.with_locked_doc(true, |doc| {
             prune_stale_records(doc, now);
 
-            // Check for conflict with any OTHER owner on the requested GPU.
+            let is_replaced_owner = |r: &GpuReservationRecord| {
+                replaced_owner.is_some_and(|(kind, id)| r.owner_kind == kind && r.owner_id == id)
+            };
+
+            // Check for conflict with any OTHER owner (excluding the atomically replaced owner)
+            // BEFORE modifying `doc.reservations` so failed handoffs leave the old record intact.
             if let Some(existing) = doc.reservations.iter().find(|r| {
-                r.gpu_uuid == gpu_uuid && r.owner_id != request.owner_id
+                r.gpu_uuid == gpu_uuid && r.owner_id != request.owner_id && !is_replaced_owner(r)
             }) {
                 return Err(GpuReservationError::Conflict {
                     gpu_uuid: gpu_uuid.clone(),
@@ -252,24 +270,38 @@ impl GpuReservationRegistry {
             }
 
             // If this exact owner already holds this exact GPU with the same kind, renew in place.
-            if let Some(existing) = doc.reservations.iter_mut().find(|r| {
+            if let Some(idx) = doc.reservations.iter().position(|r| {
                 r.gpu_uuid == gpu_uuid
                     && r.owner_id == request.owner_id
                     && r.owner_kind == request.owner_kind
             }) {
-                existing.gpu_name = request.gpu_name.clone();
-                existing.gpu_ordinal_hint = request.gpu_ordinal_hint;
-                existing.owner_label = request.owner_label.clone();
-                existing.api_instance_id = request.api_instance_id.clone();
-                existing.heartbeat_at_unix_ms = now;
-                existing.expires_at_unix_ms = now.saturating_add(ttl_ms);
-                existing.host_pid = Some(std::process::id());
-                existing.boot_id = current_boot_id();
-                existing.pid_namespace_id = current_pid_namespace_id();
+                let renewed = {
+                    let existing = &mut doc.reservations[idx];
+                    existing.gpu_name = request.gpu_name.clone();
+                    existing.gpu_ordinal_hint = request.gpu_ordinal_hint;
+                    existing.owner_label = request.owner_label.clone();
+                    existing.api_instance_id = request.api_instance_id.clone();
+                    existing.heartbeat_at_unix_ms = now;
+                    existing.expires_at_unix_ms = now.saturating_add(ttl_ms);
+                    existing.host_pid = Some(std::process::id());
+                    existing.boot_id = current_boot_id();
+                    existing.pid_namespace_id = current_pid_namespace_id();
+                    existing.clone()
+                };
+                if let Some((old_kind, old_id)) = replaced_owner {
+                    if !(old_kind == request.owner_kind && old_id == request.owner_id) {
+                        doc.reservations
+                            .retain(|r| !(r.owner_kind == old_kind && r.owner_id == old_id));
+                    }
+                }
                 doc.updated_at_unix_ms = now;
-                return Ok((existing.clone(), true));
+                return Ok((renewed, true));
             }
 
+            if let Some((old_kind, old_id)) = replaced_owner {
+                doc.reservations
+                    .retain(|r| !(r.owner_kind == old_kind && r.owner_id == old_id));
+            }
             if request.replace_owner_reservations {
                 doc.reservations.retain(|r| {
                     !(r.owner_kind == request.owner_kind && r.owner_id == request.owner_id)
@@ -299,6 +331,36 @@ impl GpuReservationRegistry {
             doc.reservations.push(record.clone());
             doc.updated_at_unix_ms = now;
             Ok((record, true))
+        })
+    }
+
+    /// Atomically restore an exact prior reservation record (for transactional rollback
+    /// when a follow-up scene commit fails), optionally removing `replaced_owner`'s records.
+    pub fn restore_record(
+        &self,
+        record: GpuReservationRecord,
+        replaced_owner: Option<(GpuReservationOwnerKind, &str)>,
+    ) -> Result<(), GpuReservationError> {
+        let now = now_unix_ms();
+        self.with_locked_doc(true, |doc| {
+            prune_stale_records(doc, now);
+            if let Some((kind, id)) = replaced_owner {
+                doc.reservations
+                    .retain(|r| !(r.owner_kind == kind && r.owner_id == id));
+            }
+            doc.reservations.retain(|r| {
+                !(r.owner_kind == record.owner_kind && r.owner_id == record.owner_id)
+            });
+            if doc
+                .reservations
+                .iter()
+                .any(|r| r.gpu_uuid == record.gpu_uuid && r.owner_id != record.owner_id)
+            {
+                return Ok(((), true));
+            }
+            doc.reservations.push(record);
+            doc.updated_at_unix_ms = now;
+            Ok(((), true))
         })
     }
 
@@ -860,5 +922,104 @@ mod tests {
             assert_eq!(registry.list_active().unwrap().len(), 1);
         }
         assert!(registry.list_active().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reserve_with_owner_handoff_preserves_exact_old_record_on_conflict_and_swaps_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = GpuReservationRegistry::open(dir.path().join("gpu-reservations.v1.json"));
+
+        let res_a = registry
+            .reserve(GpuReservationRequest {
+                gpu_uuid: GPU_A.into(),
+                gpu_name: "RTX 3080".into(),
+                gpu_ordinal_hint: Some(0),
+                owner_kind: GpuReservationOwnerKind::Session,
+                owner_id: "session-a".into(),
+                owner_label: "Study A".into(),
+                api_instance_id: Some("inst-1".into()),
+                ttl_ms: Some(60_000),
+                replace_owner_reservations: true,
+            })
+            .unwrap();
+        let res_b = registry
+            .reserve(GpuReservationRequest {
+                gpu_uuid: GPU_B.into(),
+                gpu_name: "RTX 2080 Ti".into(),
+                gpu_ordinal_hint: Some(1),
+                owner_kind: GpuReservationOwnerKind::Session,
+                owner_id: "session-b".into(),
+                owner_label: "Study B".into(),
+                api_instance_id: Some("inst-1".into()),
+                ttl_ms: Some(60_000),
+                replace_owner_reservations: true,
+            })
+            .unwrap();
+
+        // Attempting to replace session-b while claiming GPU_A (held by session-a) MUST fail
+        // and leave session-b's exact record (reservation_id, timestamps, gpu_uuid) untouched.
+        let err = registry
+            .reserve_with_owner_handoff(
+                GpuReservationRequest {
+                    gpu_uuid: GPU_A.into(),
+                    gpu_name: "RTX 3080".into(),
+                    gpu_ordinal_hint: Some(0),
+                    owner_kind: GpuReservationOwnerKind::Session,
+                    owner_id: "session-b2".into(),
+                    owner_label: "Study B2".into(),
+                    api_instance_id: Some("inst-1".into()),
+                    ttl_ms: Some(60_000),
+                    replace_owner_reservations: true,
+                },
+                Some((GpuReservationOwnerKind::Session, "session-b")),
+            )
+            .unwrap_err();
+        assert!(matches!(err, GpuReservationError::Conflict { .. }));
+
+        let preserved_b = registry
+            .find_for_owner(GpuReservationOwnerKind::Session, "session-b")
+            .unwrap()
+            .expect("session-b record must remain intact after conflict");
+        assert_eq!(preserved_b, res_b);
+        assert_eq!(
+            registry
+                .find_for_owner(GpuReservationOwnerKind::Session, "session-a")
+                .unwrap(),
+            Some(res_a.clone())
+        );
+        assert!(registry
+            .find_for_owner(GpuReservationOwnerKind::Session, "session-b2")
+            .unwrap()
+            .is_none());
+
+        // Atomic handoff of GPU_B from session-b to session-b2 succeeds in one transaction.
+        let handed_off = registry
+            .reserve_with_owner_handoff(
+                GpuReservationRequest {
+                    gpu_uuid: GPU_B.into(),
+                    gpu_name: "RTX 2080 Ti".into(),
+                    gpu_ordinal_hint: Some(1),
+                    owner_kind: GpuReservationOwnerKind::Session,
+                    owner_id: "session-b2".into(),
+                    owner_label: "Study B2".into(),
+                    api_instance_id: Some("inst-1".into()),
+                    ttl_ms: Some(60_000),
+                    replace_owner_reservations: true,
+                },
+                Some((GpuReservationOwnerKind::Session, "session-b")),
+            )
+            .unwrap();
+        assert_eq!(handed_off.gpu_uuid, GPU_B);
+        assert_eq!(handed_off.owner_id, "session-b2");
+        assert!(registry
+            .find_for_owner(GpuReservationOwnerKind::Session, "session-b")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            registry
+                .find_for_owner(GpuReservationOwnerKind::Session, "session-a")
+                .unwrap(),
+            Some(res_a)
+        );
     }
 }

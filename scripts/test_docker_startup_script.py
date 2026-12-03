@@ -1369,42 +1369,88 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
         return FakeResponse()
 
     def test_health_and_startup_attach_bearer_token_when_env_set(self) -> None:
-        captured: list = []
+        import http.server
+        import threading
 
-        def fake_open(request, timeout=None):
-            captured.append(request)
-            if request.full_url.endswith("/healthz"):
-                return self._mock_response(
-                    {"status": "ok", "service": "fullmag-api"},
-                    headers={
-                        "x-api-contract-version": "1.0.0",
-                        "x-fullmag-api-instance": "docker-api-inst-1",
+        captured: list[tuple[str, str, str | None, str | None]] = []
+
+        class KeepAliveServer(http.server.ThreadingHTTPServer):
+            accepted_connections = 0
+
+            def get_request(self):
+                conn, addr = super().get_request()
+                self.accepted_connections += 1
+                return conn, addr
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def _send(self, code: int, payload: dict, *, close: bool = False) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("x-api-contract-version", "1.0.0")
+                self.send_header("x-fullmag-api-instance", "docker-api-inst-1")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close" if close else "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                captured.append((
+                    "GET",
+                    self.path,
+                    self.headers.get("Authorization"),
+                    self.headers.get("x-fullmag-api-instance"),
+                ))
+                if self.path == "/healthz":
+                    self._send(200, {"status": "ok", "service": "fullmag-api"}, close=False)
+                elif self.path == "/v2/platform/health":
+                    self._send(200, {"status": "ok", "active_session": False}, close=True)
+                else:
+                    self._send(404, {}, close=True)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                captured.append((
+                    "POST",
+                    self.path,
+                    self.headers.get("Authorization"),
+                    self.headers.get("x-fullmag-api-instance"),
+                ))
+                self._send(
+                    200,
+                    {
+                        "schema": startup.RESPONSE_SCHEMA,
+                        "authorization": startup.AUTHORIZATION_KIND,
+                        "request_id": "auth-test-req",
+                        "source_sha256": "a" * 64,
+                        "status": "waiting_for_solve",
+                        "execution": {
+                            "mode": "canonical_live_v2",
+                            "auto_study": True,
+                            "interactive": "script_metadata",
+                            "wait_for_solve": "script_metadata",
+                            "legacy_cli": False,
+                        },
+                        "session_id": "session-auth-1",
+                        "run_id": "run-auth-1",
+                        "step_ids": ["step-1"],
+                        "scene_revision": 0,
+                        "runtime_metadata": {"interactive": True, "wait_for_solve": True},
                     },
+                    close=True,
                 )
-            if request.full_url.endswith("/v2/platform/health"):
-                return self._mock_response({"status": "ok", "active_session": False})
-            return self._mock_response({
-                "schema": startup.RESPONSE_SCHEMA,
-                "authorization": startup.AUTHORIZATION_KIND,
-                "request_id": "auth-test-req",
-                "source_sha256": "a" * 64,
-                "status": "waiting_for_solve",
-                "execution": {
-                    "mode": "canonical_live_v2",
-                    "auto_study": True,
-                    "interactive": "script_metadata",
-                    "wait_for_solve": "script_metadata",
-                    "legacy_cli": False,
-                },
-                "session_id": "session-auth-1",
-                "run_id": "run-auth-1",
-                "step_ids": ["step-1"],
-                "scene_revision": 0,
-                "runtime_metadata": {"interactive": True, "wait_for_solve": True},
-            })
 
-        opener = mock.Mock()
-        opener.open.side_effect = fake_open
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = KeepAliveServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
         auth = {
             "schema": startup.AUTHORIZATION_SCHEMA,
             "authorization": startup.AUTHORIZATION_KIND,
@@ -1415,21 +1461,37 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
             "container_script_path": "/opt/fullmag/source/models/scene.py",
             "container_source_root": "/opt/fullmag/source",
         }
-        with mock.patch.dict(
-            os.environ, {"FULLMAG_API_AUTH_TOKEN": "  docker-api-secret  "}, clear=False
-        ), mock.patch.object(startup.urllib.request, "build_opener", return_value=opener):
-            startup._assert_no_active_session("http://127.0.0.1:8081")
-            startup.activate(auth, api_base="http://127.0.0.1:8081")
+        try:
+            api_base = f"http://127.0.0.1:{port}"
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "FULLMAG_API_PORT": str(port),
+                    "FULLMAG_API_AUTH_TOKEN": "  docker-api-secret  ",
+                    "FULLMAG_API_INSTANCE_ID": "docker-api-inst-1",
+                },
+                clear=False,
+            ):
+                startup._assert_no_active_session(api_base)
+                self.assertEqual(server.accepted_connections, 1)
+                startup.activate(auth, api_base=api_base)
+                self.assertEqual(server.accepted_connections, 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
         self.assertEqual(len(captured), 4)
-        self.assertTrue(captured[0].full_url.endswith("/healthz"))
-        self.assertIsNone(captured[0].get_header("Authorization"))
-        self.assertTrue(captured[1].full_url.endswith("/v2/platform/health"))
-        self.assertEqual(captured[1].get_header("Authorization"), "Bearer docker-api-secret")
-        self.assertTrue(captured[2].full_url.endswith("/healthz"))
-        self.assertIsNone(captured[2].get_header("Authorization"))
-        self.assertTrue(captured[3].full_url.endswith(startup.STARTUP_ENDPOINT))
-        self.assertEqual(captured[3].get_header("Authorization"), "Bearer docker-api-secret")
+        self.assertEqual(captured[0], ("GET", "/healthz", None, None))
+        self.assertEqual(
+            captured[1],
+            ("GET", "/v2/platform/health", "Bearer docker-api-secret", "docker-api-inst-1"),
+        )
+        self.assertEqual(captured[2], ("GET", "/healthz", None, None))
+        self.assertEqual(
+            captured[3],
+            ("POST", startup.STARTUP_ENDPOINT, "Bearer docker-api-secret", "docker-api-inst-1"),
+        )
 
     def test_health_omits_authorization_header_when_env_unset_or_blank(self) -> None:
         captured: list = []
@@ -1449,36 +1511,159 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
         self.assertIsNone(captured[0].get_header("Authorization"))
 
     def test_retirement_coexists_with_api_bearer_auth_using_operator_header(self) -> None:
-        captured: list = []
+        import http.server
+        import threading
 
-        def fake_open(request, timeout=None):
-            captured.append(request)
-            if request.full_url.endswith("/healthz"):
-                return self._mock_response(
-                    {"status": "ok", "service": "fullmag-api"},
-                    headers={"x-fullmag-api-instance": "api-1"},
-                )
-            return self._mock_response({
-                "schema": "fullmag.live-workspace-retirement-context.v1",
-                "api_instance_id": "api-1",
-                "request_scope_epoch": "api-1:1",
-                "session_id": None,
-                "run_id": None,
-            })
+        captured: list[tuple[str, str | None, str | None, str | None]] = []
 
-        opener = mock.Mock()
-        opener.open.side_effect = fake_open
+        class KeepAliveServer(http.server.ThreadingHTTPServer):
+            accepted_connections = 0
+
+            def get_request(self):
+                conn, addr = super().get_request()
+                self.accepted_connections += 1
+                return conn, addr
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                captured.append((
+                    self.path,
+                    self.headers.get("Authorization"),
+                    self.headers.get("x-fullmag-operator-token"),
+                    self.headers.get("x-fullmag-api-instance"),
+                ))
+                if self.path == "/healthz":
+                    body = json.dumps({"status": "ok", "service": "fullmag-api"}).encode("utf-8")
+                    close = False
+                else:
+                    body = json.dumps({
+                        "schema": "fullmag.live-workspace-retirement-context.v1",
+                        "api_instance_id": "api-1",
+                        "request_scope_epoch": "api-1:1",
+                        "session_id": None,
+                        "run_id": None,
+                    }).encode("utf-8")
+                    close = True
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("x-api-contract-version", "1.0.0")
+                self.send_header("x-fullmag-api-instance", "api-1")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close" if close else "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = KeepAliveServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
         op_token = "0123456789abcdef0123456789abcdef"
-        with mock.patch.dict(
-            os.environ, {"FULLMAG_API_AUTH_TOKEN": "remote-api-secret"}, clear=False
-        ), mock.patch.object(startup.urllib.request, "build_opener", return_value=opener):
-            startup._retirement_context("http://127.0.0.1:8081", op_token, timeout=5.0)
+        try:
+            with mock.patch.dict(
+                os.environ, {"FULLMAG_API_AUTH_TOKEN": "remote-api-secret"}, clear=False
+            ), mock.patch.object(
+                startup, "_retirement_api_base", return_value=f"http://127.0.0.1:{port}"
+            ):
+                startup._retirement_context(f"http://127.0.0.1:{port}", op_token, timeout=5.0)
+            self.assertEqual(server.accepted_connections, 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
         self.assertEqual(len(captured), 2)
-        self.assertTrue(captured[0].full_url.endswith("/healthz"))
-        self.assertIsNone(captured[0].get_header("Authorization"))
-        self.assertEqual(captured[1].get_header("Authorization"), "Bearer remote-api-secret")
-        self.assertEqual(captured[1].get_header("X-fullmag-operator-token"), op_token)
+        self.assertEqual(captured[0], ("/healthz", None, None, None))
+        self.assertEqual(
+            captured[1],
+            (startup.RETIREMENT_ENDPOINT, "Bearer remote-api-secret", op_token, "api-1"),
+        )
+
+    def test_startup_rejects_connection_close_or_expected_instance_mismatch_without_sending_bearer(
+        self,
+    ) -> None:
+        import http.server
+        import threading
+
+        auth = {
+            "schema": startup.AUTHORIZATION_SCHEMA,
+            "authorization": startup.AUTHORIZATION_KIND,
+            "request_id": "keepalive-guard-req",
+            "source_sha256": "a" * 64,
+            "source_relative": "models/scene.py",
+            "source_size_bytes": 12,
+            "container_script_path": "/opt/fullmag/source/models/scene.py",
+            "container_source_root": "/opt/fullmag/source",
+        }
+
+        scenarios = [
+            ("connection_close", "inst-close-1", "close", None),
+            ("instance_env_mismatch", "inst-actual-1", "keep-alive", "inst-expected-2"),
+        ]
+        for label, served_instance, conn_header, expected_env_instance in scenarios:
+            received: list[tuple[str, str | None]] = []
+
+            class GuardHandler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def do_GET(self) -> None:
+                    received.append((self.path, self.headers.get("Authorization")))
+                    body = json.dumps({"status": "ok", "service": "fullmag-api"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("x-api-contract-version", "1.0.0")
+                    self.send_header("x-fullmag-api-instance", served_instance)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", conn_header)
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length:
+                        self.rfile.read(length)
+                    received.append((self.path, self.headers.get("Authorization")))
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+
+                def log_message(self, format: str, *args: object) -> None:
+                    pass
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GuardHandler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                api_base = f"http://127.0.0.1:{port}"
+                env = {
+                    "FULLMAG_API_PORT": str(port),
+                    "FULLMAG_API_AUTH_TOKEN": "startup-secret-never-sent",
+                }
+                if expected_env_instance is not None:
+                    env["FULLMAG_API_INSTANCE_ID"] = expected_env_instance
+                with self.subTest(scenario=label), mock.patch.dict(os.environ, env, clear=False):
+                    if expected_env_instance is None:
+                        os.environ.pop("FULLMAG_API_INSTANCE_ID", None)
+                    with self.assertRaises(startup.StartupScriptError):
+                        startup._assert_no_active_session(api_base)
+                    with self.assertRaises(startup.StartupScriptError):
+                        startup.activate(auth, api_base=api_base)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+            self.assertEqual(len(received), 2, f"{label}: expected only 2 /healthz probes, got {received}")
+            for path, auth_header in received:
+                self.assertEqual(path, "/healthz", f"{label}: unexpected follow-up request to {path}")
+                self.assertIsNone(auth_header, f"{label}: Authorization must never be transmitted")
 
     def test_startup_refuses_to_send_bearer_when_healthz_identity_fails(self) -> None:
         import http.server

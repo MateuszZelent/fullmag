@@ -849,6 +849,7 @@ pub(crate) fn resolve_and_bind_problem_gpu(
             .as_ref()
             .and_then(|g| g.vram_per_device_bytes),
         current_owner_id: owner_id.clone(),
+        transferable_owner_id: None,
         require_process_cuda_visibility: true,
     };
 

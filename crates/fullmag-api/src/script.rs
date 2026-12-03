@@ -255,6 +255,10 @@ pub(crate) async fn sync_current_live_script_with_request(
         script_path.display()
     );
     let scene_revision = scene_document.as_ref().map(|document| document.revision);
+    let expected_scene_sha256 = scene_document
+        .as_ref()
+        .map(canonical_scene_document_sha256)
+        .transpose()?;
     ensure_expected_scene_revision(req.expected_scene_revision, scene_revision)?;
     let user_file = origin == SCRIPT_ORIGIN_USER_FILE;
     let managed_copy =
@@ -353,19 +357,26 @@ pub(crate) async fn sync_current_live_script_with_request(
     };
 
     let staged_path = temp_target_path.clone();
-    let source = match response.source.take() {
-        Some(source) => source,
-        None => run_blocking_script_operation(move || {
-            std::fs::read_to_string(&staged_path).map_err(|error| {
-                ApiError::internal(format!(
-                    "failed to read staged canonical script '{}': {}",
-                    staged_path.display(),
-                    error
-                ))
-            })
-        })
-        .await?,
-    };
+    let (staged_bytes, staged_text) = run_blocking_script_operation(move || {
+        let bytes = std::fs::read(&staged_path).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to read staged canonical script '{}': {}",
+                staged_path.display(),
+                error
+            ))
+        })?;
+        let text = String::from_utf8(bytes.clone()).map_err(|error| {
+            ApiError::internal(format!(
+                "staged canonical script '{}' is not valid UTF-8: {}",
+                staged_path.display(),
+                error
+            ))
+        })?;
+        Ok((bytes, text))
+    })
+    .await?;
+    let script_sha256 = fullmag_session::hex_sha256(&staged_bytes);
+    let source = response.source.take().unwrap_or(staged_text);
 
     // Bind the published canonical file and returned source to the exact
     // `(session_id, scene_revision)` it was rendered from: hold the session
@@ -384,7 +395,15 @@ pub(crate) async fn sync_current_live_script_with_request(
             .scene_document
             .as_ref()
             .map(|document| document.revision);
-        if session_id_after != session_id || revision_after != scene_revision {
+        let scene_sha256_after = snapshot
+            .scene_document
+            .as_ref()
+            .map(canonical_scene_document_sha256)
+            .transpose()?;
+        if session_id_after != session_id
+            || revision_after != scene_revision
+            || scene_sha256_after != expected_scene_sha256
+        {
             return Err(ApiError::conflict_with_code(
                 "scene_revision_mismatch",
                 format!(
@@ -403,6 +422,22 @@ pub(crate) async fn sync_current_live_script_with_request(
         temp_cleanup.disarm();
         if !has_input_script && snapshot.session.script_path.trim().is_empty() {
             snapshot.session.script_path = final_target_path.display().to_string();
+        }
+        if req.overrides.is_none() {
+            if let (Some(doc), Some(scene_sha256)) =
+                (snapshot.scene_document.as_ref(), scene_sha256_after)
+            {
+                *state.last_synced_canonical_script.write().await = Some(SyncedCanonicalScript {
+                    path: final_target_path.clone(),
+                    scene_revision: doc.revision,
+                    scene_sha256,
+                    script_sha256,
+                });
+            } else {
+                *state.last_synced_canonical_script.write().await = None;
+            }
+        } else {
+            *state.last_synced_canonical_script.write().await = None;
         }
     }
 
@@ -427,6 +462,17 @@ pub(crate) async fn sync_current_live_script_with_request(
         response.script_path
     );
     Ok(response)
+}
+
+pub(crate) fn canonical_scene_document_sha256(
+    doc: &SceneDocument,
+) -> Result<String, ApiError> {
+    let bytes = serde_json::to_vec(doc).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to serialize scene document for canonical digest: {error}"
+        ))
+    })?;
+    Ok(fullmag_session::hex_sha256(&bytes))
 }
 
 fn ensure_expected_scene_revision(

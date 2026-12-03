@@ -44473,8 +44473,22 @@
           "name": {
             "type": "string"
           },
+          "session_epoch": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "session_id": {
             "type": "string"
+          },
+          "session_scope": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "status": {
             "type": "string"
@@ -75842,6 +75856,9 @@
           },
           "404": {
             "description": "No active session"
+          },
+          "409": {
+            "description": "Stale session scope or session replaced"
           }
         },
         "tags": [
@@ -75947,7 +75964,7 @@
             "description": "No active session"
           },
           "409": {
-            "description": "Requested GPU is already reserved by another session or run"
+            "description": "Requested GPU is already reserved by another session or run, or session scope is stale"
           }
         },
         "tags": [
@@ -87023,6 +87040,9 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
           }
         ],
         "responses": {
@@ -87050,6 +87070,9 @@
           },
           "404": {
             "description": "Live session not found"
+          },
+          "409": {
+            "description": "Stale session scope or session replaced"
           }
         },
         "tags": [
@@ -104811,6 +104834,9 @@
           },
           "404": {
             "description": "No active session"
+          },
+          "409": {
+            "description": "Stale session scope or session replaced"
           }
         },
         "tags": [
@@ -104934,7 +104960,7 @@
             "description": "No active session"
           },
           "409": {
-            "description": "Requested GPU is already reserved by another session or run"
+            "description": "Requested GPU is already reserved by another session or run, or session scope is stale"
           }
         },
         "tags": [

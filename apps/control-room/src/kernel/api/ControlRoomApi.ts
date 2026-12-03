@@ -1256,6 +1256,7 @@ export class ControlRoomApi {
   readonly resourceCacheScope: string;
 
   private activeSessionId: string | null;
+  private activeSessionGeneration = 0;
   private readonly authToken: string | null;
   private readonly credentialsMode: RequestCredentials | undefined;
   private readonly sessionListeners = new Set<(sessionId: string | null) => void>();
@@ -4355,12 +4356,17 @@ export class ControlRoomApi {
     return this.activeSessionId;
   }
 
+  getActiveSessionGeneration(): number {
+    return this.activeSessionGeneration;
+  }
+
   setActiveSessionId(sessionId: string | null): void {
     const normalized = sanitizeSessionIdOption(sessionId);
     if (this.activeSessionId === normalized) {
       return;
     }
     this.activeSessionId = normalized;
+    this.activeSessionGeneration += 1;
     for (const listener of this.sessionListeners) {
       listener(normalized);
     }

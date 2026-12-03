@@ -2665,7 +2665,9 @@ SessionSummaryResource = TypedDict(
     {
         'current': 'bool',
         'name': 'str',
+        'session_epoch': 'Optional[int]',
         'session_id': 'str',
+        'session_scope': 'Optional[str]',
         'status': 'str',
     },
     total=False,

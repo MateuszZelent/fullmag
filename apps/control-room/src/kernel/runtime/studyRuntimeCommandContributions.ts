@@ -3178,6 +3178,18 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         typeof context.api.getActiveSessionId === "function"
           ? context.api.getActiveSessionId()
           : null;
+      const originRemoteSnapshot = remoteBackends.getSnapshot();
+      const originRemoteId = originRemoteSnapshot.activeRemoteId;
+      const originRemoteSessionId =
+        originRemoteId !== null
+          ? (originRemoteSnapshot.connections.find(
+              (connection) => connection.id === originRemoteId,
+            )?.activeSessionId ?? null)
+          : null;
+      const originSessionGeneration =
+        typeof context.api.getActiveSessionGeneration === "function"
+          ? context.api.getActiveSessionGeneration()
+          : null;
       const response = await context.api.persistence.imports.commit({
         fms_base64: fmsBase64,
         restore_mode: input?.restoreMode ?? "resume",
@@ -3187,12 +3199,29 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         typeof context.api.getActiveSessionId === "function"
           ? context.api.getActiveSessionId()
           : null;
+      const currentSessionGeneration =
+        typeof context.api.getActiveSessionGeneration === "function"
+          ? context.api.getActiveSessionGeneration()
+          : null;
+      const commitRemoteSnapshot = remoteBackends.getSnapshot();
+      const remoteChangedDuringCommit =
+        commitRemoteSnapshot.activeRemoteId !== originRemoteId ||
+        (originRemoteId !== null &&
+          originRemoteSessionId !== null &&
+          (commitRemoteSnapshot.connections.find(
+            (connection) => connection.id === originRemoteId,
+          )?.activeSessionId ?? null) !== originRemoteSessionId);
+      const generationChangedDuringCommit =
+        originSessionGeneration !== null &&
+        currentSessionGeneration !== originSessionGeneration;
       const switchedAwayDuringCommit =
-        originSessionId !== null
+        remoteChangedDuringCommit ||
+        generationChangedDuringCommit ||
+        (originSessionId !== null
           ? currentApiSessionId !== originSessionId &&
             currentApiSessionId !== importedSessionId
           : currentApiSessionId !== null &&
-            currentApiSessionId !== importedSessionId;
+            currentApiSessionId !== importedSessionId);
       if (switchedAwayDuringCommit) {
         context.resources?.invalidate(SESSIONS_PATH, response.session_id);
         return {
@@ -3212,6 +3241,17 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         }
         context.api.setActiveSessionId(importedSessionId);
       }
+      const expectedSessionGeneration =
+        typeof context.api.getActiveSessionGeneration === "function"
+          ? context.api.getActiveSessionGeneration()
+          : null;
+      const expectedRemoteSessionId =
+        originRemoteId !== null
+          ? (remoteBackends
+              .getSnapshot()
+              .connections.find((connection) => connection.id === originRemoteId)
+              ?.activeSessionId ?? null)
+          : null;
       let activeStatus: LiveStatusResource;
       try {
         activeStatus = await context.api.sessions.current.status();
@@ -3223,15 +3263,36 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           status: "pending",
         };
       }
+      const postStatusRemoteSnapshot = remoteBackends.getSnapshot();
+      const postStatusRemoteChanged =
+        postStatusRemoteSnapshot.activeRemoteId !== originRemoteId ||
+        (originRemoteId !== null &&
+          expectedRemoteSessionId !== null &&
+          (postStatusRemoteSnapshot.connections.find(
+            (connection) => connection.id === originRemoteId,
+          )?.activeSessionId ?? null) !== expectedRemoteSessionId);
       const postStatusApiSessionId =
         typeof context.api.getActiveSessionId === "function"
           ? context.api.getActiveSessionId()
           : null;
+      const postStatusSessionGeneration =
+        typeof context.api.getActiveSessionGeneration === "function"
+          ? context.api.getActiveSessionGeneration()
+          : null;
+      const postStatusSessionMismatch =
+        Boolean(importedSessionId) &&
+        typeof context.api.getActiveSessionId === "function" &&
+        (typeof context.api.setActiveSessionId === "function"
+          ? postStatusApiSessionId !== importedSessionId
+          : postStatusApiSessionId !== originSessionId &&
+            postStatusApiSessionId !== importedSessionId);
+      const postStatusGenerationChanged =
+        expectedSessionGeneration !== null &&
+        postStatusSessionGeneration !== expectedSessionGeneration;
       if (
-        importedSessionId &&
-        typeof context.api.setActiveSessionId === "function" &&
-        postStatusApiSessionId !== null &&
-        postStatusApiSessionId !== importedSessionId
+        postStatusRemoteChanged ||
+        postStatusSessionMismatch ||
+        postStatusGenerationChanged
       ) {
         context.resources?.invalidate(SESSIONS_PATH, response.session_id);
         return {
