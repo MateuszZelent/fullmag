@@ -23,6 +23,7 @@ import {
 import { KernelContext } from "@/kernel/KernelContext";
 import type { VisualizationStateResource } from "@/kernel/api/apiTypes";
 import { useInstanceTabHidden } from "@/kernel/layout/instanceTabVisibility";
+import { acquireWebglContextLease } from "@/kernel/visualization/webglContextTracker";
 import { formatValueWithUnit } from "@/shared/domain/physics/displayUnits";
 import { cn } from "@/shared/utils/className";
 import {
@@ -1015,6 +1016,21 @@ export function StandaloneFieldViewport3D({
 
   const unitLabel = canonicalUnit && canonicalUnit !== "1" ? canonicalUnit : "";
   const qualityLabel = VIEWPORT_3D_QUALITY_PROFILE_LABELS[qualityProfile];
+  const releaseWebglLeaseRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (tabHidden) {
+      releaseWebglLeaseRef.current?.();
+      releaseWebglLeaseRef.current = null;
+    }
+  }, [tabHidden]);
+
+  useEffect(() => {
+    return () => {
+      releaseWebglLeaseRef.current?.();
+      releaseWebglLeaseRef.current = null;
+    };
+  }, []);
 
   if (tabHidden) {
     return (
@@ -1059,7 +1075,19 @@ export function StandaloneFieldViewport3D({
           dpr={canvasDpr}
           frameloop="demand"
           gl={glOptions}
-          onCreated={({ gl }) => configureViewport3DRenderer(gl, visualProfile)}
+          onCreated={({ gl }) => {
+            configureViewport3DRenderer(gl, visualProfile);
+            releaseWebglLeaseRef.current?.();
+            const release = acquireWebglContextLease();
+            releaseWebglLeaseRef.current = release;
+            const onContextLost = () => {
+              release();
+              if (releaseWebglLeaseRef.current === release) {
+                releaseWebglLeaseRef.current = null;
+              }
+            };
+            gl.domElement.addEventListener("webglcontextlost", onContextLost, { once: true });
+          }}
         >
           <StandaloneSceneRenderPass />
           <Viewport3DBackground

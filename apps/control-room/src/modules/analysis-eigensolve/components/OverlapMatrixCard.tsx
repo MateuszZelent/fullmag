@@ -81,15 +81,15 @@ export function OverlapMatrixCard({
       style={{ display: "flex", flexDirection: "column", minInlineSize: 0 }}
     >
       <header className="fm-analysis-plots__header">
-        <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", minInlineSize: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", minInlineSize: 0, flexWrap: "wrap" }}>
           <h3>
-            Hybridization Matrix{" "}
+            Overlap Matrix{" "}
             <span style={{ fontFamily: "var(--fm-font-symbol)", fontStyle: "italic" }}>
-              |⟨m̃_i | m̃_j⟩|
+              |⟨m̃<sub>i</sub> | m̃<sub>j</sub>⟩|
             </span>
           </h3>
           <Badge variant="secondary">
-            LRU {lruStats.entryCount}/{lruStats.maxModes} · {formatEigenNumber(usedMB, 1)}/
+            Cache {lruStats.entryCount}/{lruStats.maxModes} · {formatEigenNumber(usedMB, 1)}/
             {formatEigenNumber(maxMB, 0)} MB
           </Badge>
         </div>
@@ -130,7 +130,7 @@ export function OverlapMatrixCard({
               {progress.cancelled
                 ? "Bulk mode load cancelled"
                 : progress.running
-                  ? `Streaming FMVP v5 vectors: ${progress.loaded}/${progress.requestedWithinCap}`
+                  ? `Loading spatial mode vectors: ${progress.loaded}/${progress.requestedWithinCap}`
                   : `Loaded ${progress.loaded}/${progress.requestedWithinCap} modes`}
             </span>
             {progress.skippedByCap > 0 && (
@@ -240,14 +240,30 @@ export function OverlapMatrixCard({
                   {row.map((val, j) => {
                     const idB = String(overlap.ids[j] ?? j);
                     const modeB = modeById.get(idB);
-                    const pct = Math.round(Math.max(0, Math.min(1, val)) * 100);
+                    const isFiniteVal = Number.isFinite(val);
+                    const sympVal = overlap.symplecticMatrix[i]?.[j];
+                    const sympMissing = !Number.isFinite(sympVal);
+                    const pct = isFiniteVal ? Math.round(Math.max(0, Math.min(1, val)) * 100) : 0;
+                    const cellText = isFiniteVal ? formatEigenNumber(val, 2) : "incompat.";
                     return (
                       <button
                         key={`cell-${idA}-${idB}`}
                         type="button"
-                        aria-label={`Compare mode ${idA} and mode ${idB}, overlap ${formatEigenNumber(val, 2)}`}
+                        disabled={!isFiniteVal}
+                        title={
+                          !isFiniteVal
+                            ? `Incompatible mode spaces (${idA} vs ${idB})`
+                            : sympMissing
+                              ? `Hermitian |⟨i|j⟩| = ${formatEigenNumber(val, 3)}; symplectic norm unavailable (no norm)`
+                              : `Hermitian |⟨i|j⟩| = ${formatEigenNumber(val, 3)}, symplectic = ${formatEigenNumber(sympVal, 3)}`
+                        }
+                        aria-label={
+                          isFiniteVal
+                            ? `Compare mode ${idA} and mode ${idB}, overlap ${formatEigenNumber(val, 2)}`
+                            : `Incompatible mode spaces ${idA} and ${idB}`
+                        }
                         onClick={() => {
-                          if (!modeA || !modeB) return;
+                          if (!isFiniteVal || !modeA || !modeB) return;
                           eigensolveModuleStore.patchState({ comparePairIds: [modeA.id, modeB.id] });
                           openOverlapComparisonPair(modeA, modeB, analysisContextStore);
                         }}
@@ -255,14 +271,16 @@ export function OverlapMatrixCard({
                           height: 30,
                           border: "1px solid var(--fm-border-subtle)",
                           borderRadius: "var(--fm-radius-sm)",
-                          background: `color-mix(in srgb, var(--fm-analyze-accent, var(--fm-chart-mauve)) ${pct}%, var(--fm-bg-canvas))`,
-                          color: "var(--fm-text-primary)",
-                          cursor: "pointer",
+                          background: isFiniteVal
+                            ? `color-mix(in srgb, var(--fm-analyze-accent, var(--fm-chart-mauve)) ${pct}%, var(--fm-bg-canvas))`
+                            : "var(--fm-bg-canvas)",
+                          color: isFiniteVal ? "var(--fm-text-primary)" : "var(--fm-text-muted)",
+                          cursor: isFiniteVal ? "pointer" : "not-allowed",
                           fontVariantNumeric: "tabular-nums",
                           fontSize: 10,
                         }}
                       >
-                        {formatEigenNumber(val, 2)}
+                        {cellText}
                       </button>
                     );
                   })}
@@ -279,14 +297,19 @@ export function OverlapMatrixCard({
           style={{ fontVariantNumeric: "tabular-nums" }}
         >
           <span>
-            Strongest Hybridization: {String(topHybrid.idA)} ↔ {String(topHybrid.idB)} (|⟨i|j⟩| ={" "}
-            {formatEigenNumber(topHybrid.overlap, 3)})
+            Pair: {String(topHybrid.idA)} ↔ {String(topHybrid.idB)} (
+            {topHybrid.incompatibleReason
+              ? topHybrid.incompatibleReason
+              : `|⟨i|j⟩| = ${formatEigenNumber(topHybrid.overlap, 3)}${
+                  topHybrid.symplecticOverlap != null
+                    ? `, |⟨i|im₀×j⟩| = ${formatEigenNumber(topHybrid.symplecticOverlap, 3)}`
+                    : ", symplectic: no norm"
+                }`}
+            )
           </span>
           <span>
-            2g = {formatEigenNumber(topHybrid.anticrossingGap2gGHz, 3, "GHz")}
-          </span>
-          <span>
-            Cooperativity C = {formatEigenNumber(topHybrid.cooperativity, 2)}
+            Δf = {formatEigenNumber(topHybrid.detuningGHz, 3, "GHz")} · 2g (est.) ={" "}
+            {formatEigenNumber(topHybrid.anticrossingGap2gGHz, 3, "GHz")}
           </span>
         </footer>
       )}

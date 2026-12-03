@@ -40,6 +40,7 @@ export function Dispersion1DCutCard({ bundle }: Dispersion1DCutCardProps): JSX.E
   const pathKind = useDispersionSelector((s) => s.pathKind);
   const angleDeg = useDispersionSelector((s) => s.angleDeg);
   const showPssw = useDispersionSelector((s) => s.showPssw);
+  const showSignedVg = useDispersionSelector((s) => s.showSignedVg);
 
   const path = bundle.path1D;
 
@@ -51,11 +52,15 @@ export function Dispersion1DCutCard({ bundle }: Dispersion1DCutCardProps): JSX.E
       const peachTone = palette.series[3] ?? palette.warning;
 
       const fSeriesData = path.k.map((kVal, idx) => [kVal, path.fGHz[idx] ?? 0]);
-      const vgSeriesData = path.k.map((kVal, idx) => [kVal, path.vgKmPerS[idx] ?? 0]);
+      const vgSource = showSignedVg ? path.vgSignedKmPerS : path.vgKmPerS;
+      const vgSeriesData = path.k.map((kVal, idx) => [kVal, vgSource[idx] ?? 0]);
+      const vgSeriesLabel = showSignedVg ? "v_g(k) (km/s)" : "|v_g(k)| (km/s)";
 
       const series: NonNullable<EChartsOption["series"]> = [
         {
-          name: bundle.isAnalyticModel ? "f(k) [ANALYTIC MODEL]" : "f(k) [Sim]",
+          name: bundle.isAnalyticModel
+            ? `f(k) [${bundle.modelMeta.shortName}]`
+            : "f(k) [Sim]",
           type: "line",
           yAxisIndex: 0,
           showSymbol: false,
@@ -65,7 +70,7 @@ export function Dispersion1DCutCard({ bundle }: Dispersion1DCutCardProps): JSX.E
           itemStyle: { color: accentMauve },
         },
         {
-          name: "|v_g(k)| (km/s)",
+          name: vgSeriesLabel,
           type: "line",
           yAxisIndex: 1,
           showSymbol: false,
@@ -73,19 +78,59 @@ export function Dispersion1DCutCard({ bundle }: Dispersion1DCutCardProps): JSX.E
           data: vgSeriesData,
           lineStyle: { color: tealTone, width: 1.5, type: "dashed" },
           itemStyle: { color: tealTone },
+          ...(showSignedVg
+            ? {
+                markLine: {
+                  silent: true,
+                  symbol: "none",
+                  lineStyle: { color: palette.borderControl, type: "dotted", width: 1 },
+                  label: { show: false },
+                  data: [{ yAxis: 0 }],
+                },
+              }
+            : {}),
         },
       ];
 
       if (showPssw && path.psswFGHz) {
         series.push({
-          name: "PSSW n=1",
+          name: bundle.secondaryBranchLabel,
           type: "line",
           yAxisIndex: 0,
           showSymbol: false,
           data: path.k.map((kVal, idx) => [kVal, path.psswFGHz?.[idx] ?? 0]),
-          lineStyle: { color: skyTone, width: 1.4, type: "dotted" },
+          lineStyle: { color: skyTone, width: 1.5, type: "dotted" },
           itemStyle: { color: skyTone },
         });
+      }
+
+      if (bundle.simulated1DHeatmap && bundle.simulated1DHeatmap.nK > 0 && bundle.simulated1DHeatmap.nF > 0) {
+        const hm = bundle.simulated1DHeatmap;
+        const kStep = Math.max(1, Math.ceil(hm.nK / 48));
+        const fStep = Math.max(1, Math.ceil(hm.nF / 40));
+        const heatPts: [number, number, number][] = [];
+        for (let ik = 0; ik < hm.nK; ik += kStep) {
+          const kVal = hm.kAxisRadPerUm[ik]!;
+          for (let jf = 0; jf < hm.nF; jf += fStep) {
+            const w = hm.values[ik * hm.nF + jf] ?? 0;
+            if (w >= 0.12) {
+              heatPts.push([kVal, hm.freqAxisGHz[jf]!, w]);
+            }
+          }
+        }
+        if (heatPts.length > 0) {
+          series.push({
+            name: "S(k, f) Weight",
+            type: "scatter",
+            yAxisIndex: 0,
+            symbolSize: (val: unknown) => {
+              const weight = Array.isArray(val) && typeof val[2] === "number" ? val[2] : 0.3;
+              return 3 + weight * 7;
+            },
+            data: heatPts,
+            itemStyle: { color: peachTone, opacity: 0.42 },
+          });
+        }
       }
 
       if (bundle.simulated1DPoints.length > 0) {
@@ -111,13 +156,14 @@ export function Dispersion1DCutCard({ bundle }: Dispersion1DCutCardProps): JSX.E
         },
         legend: {
           top: 4,
-          left: 8,
+          right: 12,
+          type: "scroll",
           itemWidth: 8,
           itemHeight: 8,
           icon: "roundRect",
           textStyle: { color: palette.textSecondary, fontFamily: palette.fontFamily, fontSize: 11 },
         },
-        grid: { left: 54, right: 56, top: 32, bottom: 38 },
+        grid: { left: 56, right: 58, top: 46, bottom: 38 },
         xAxis: {
           type: "value",
           name: pathKind === "bz" ? "Path s (rad/μm)" : "k (rad/μm)",
@@ -132,6 +178,7 @@ export function Dispersion1DCutCard({ bundle }: Dispersion1DCutCardProps): JSX.E
           {
             type: "value",
             name: "f (GHz)",
+            nameGap: 14,
             nameTextStyle: { color: palette.textMuted, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
             axisLabel: { color: palette.textMuted, fontFamily: palette.fontFamily, fontSize: 11 },
             axisLine: { show: true, lineStyle: { color: palette.borderControl } },
@@ -139,7 +186,8 @@ export function Dispersion1DCutCard({ bundle }: Dispersion1DCutCardProps): JSX.E
           },
           {
             type: "value",
-            name: "|v_g| (km/s)",
+            name: showSignedVg ? "v_g (km/s)" : "|v_g| (km/s)",
+            nameGap: 14,
             nameTextStyle: { color: tealTone, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
             axisLabel: { color: tealTone, fontFamily: palette.fontFamily, fontSize: 11 },
             axisLine: { show: true, lineStyle: { color: tealTone } },
@@ -149,7 +197,17 @@ export function Dispersion1DCutCard({ bundle }: Dispersion1DCutCardProps): JSX.E
         series,
       };
     },
-    [bundle.isAnalyticModel, bundle.simulated1DPoints, path, pathKind, showPssw],
+    [
+      bundle.isAnalyticModel,
+      bundle.modelMeta.shortName,
+      bundle.secondaryBranchLabel,
+      bundle.simulated1DHeatmap,
+      bundle.simulated1DPoints,
+      path,
+      pathKind,
+      showPssw,
+      showSignedVg,
+    ],
   );
 
   const handlePointSelect = useCallback(
@@ -224,10 +282,10 @@ export function Dispersion1DCutCard({ bundle }: Dispersion1DCutCardProps): JSX.E
         </div>
       </header>
 
-      <div className="fm-analysis-plots__chart-frame" style={{ minHeight: 220 }}>
+      <div className="fm-analysis-plots__chart-frame fm-analysis-plots__chart-frame--fit">
         <ScientificEChart
           ariaLabel="1D dispersion relation f(k) and group velocity |v_g(k)| chart"
-          height={220}
+          height={236}
           optionBuilder={optionBuilder}
           onPointSelect={handlePointSelect}
         />

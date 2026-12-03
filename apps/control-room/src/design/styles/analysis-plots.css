@@ -39,8 +39,9 @@
 }
 
 .fm-analysis-plots__panel {
-  display: grid;
-  grid-template-rows: auto auto auto minmax(280px, 1fr) auto;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
   min-inline-size: 0;
   min-width: 0;
   min-height: 0;
@@ -52,6 +53,8 @@
 }
 
 .fm-analysis-plots__panel--primary {
+  display: grid;
+  grid-template-rows: auto auto auto minmax(280px, 1fr) auto;
   min-height: clamp(420px, 55vh, 580px);
 }
 
@@ -149,7 +152,7 @@
   white-space: nowrap;
 }
 
-.fm-analysis-plots__header span {
+.fm-analysis-plots__header span:not(.fm-badge) {
   color: var(--fm-text-muted);
   font-size: var(--fm-font-size-xs);
 }
@@ -164,6 +167,17 @@
   min-height: var(--fm-chart-height-analysis, 360px);
   flex-shrink: 0;
   overflow: hidden;
+}
+
+.fm-analysis-plots__chart-frame--fit {
+  height: auto;
+  min-height: 0;
+}
+
+.fm-analysis-plots__chart-frame .fm-scientific-echart {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .fm-analysis-chart-surface {
@@ -1024,9 +1038,9 @@
   margin-top: var(--fm-space-2);
   padding: var(--fm-space-2) var(--fm-space-3);
   border-radius: var(--fm-radius-sm);
-  background: color-mix(in srgb, var(--fm-chart-yellow) 15%, transparent);
-  border: 1px solid color-mix(in srgb, var(--fm-chart-yellow) 40%, transparent);
-  color: var(--fm-chart-yellow);
+  background: color-mix(in srgb, var(--fm-warning) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fm-warning) 40%, transparent);
+  color: var(--fm-warning-text);
   font-size: var(--fm-font-size-xs);
 }
 
@@ -1059,7 +1073,7 @@
 
 .fm-points-table-dialog__truncation {
   margin: 0 0 var(--fm-space-2);
-  color: var(--fm-chart-yellow);
+  color: var(--fm-warning-text);
   font-size: var(--fm-font-size-xs);
 }
 
@@ -1320,6 +1334,7 @@
 .fm-analyze-studio__card {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   min-inline-size: 0;
   min-block-size: 0;
   border: 1px solid var(--fm-border-default);

@@ -50,6 +50,7 @@ export const runsAnalysisPlugin: AnalyzeModulePlugin = {
     {
       id: "analysis.runs.pin-active-for-compare",
       title: "Pin Active Source for Comparison",
+      shortTitle: "Pin Compare",
       group: "analysis",
       category: "Analysis",
       scope: "global",
@@ -80,6 +81,7 @@ export const runsAnalysisPlugin: AnalyzeModulePlugin = {
     {
       id: "analysis.runs.activate-source",
       title: "Activate Run Source in Runs & Sweeps",
+      shortTitle: "Activate Run",
       group: "analysis",
       category: "Analysis",
       scope: "global",

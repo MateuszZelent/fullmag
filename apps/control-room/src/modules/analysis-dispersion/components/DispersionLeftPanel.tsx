@@ -111,8 +111,8 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
               color: "var(--fm-text-muted)",
             }}
           >
-            No 2D/1D dispersion datasets registered yet — displaying Kalinikos–Slavin + DMI{" "}
-            <strong>ANALYTIC MODEL</strong>.
+            No 2D/1D dispersion datasets registered yet — displaying{" "}
+            <strong>{bundle.modelMeta.shortName}</strong> <strong>ANALYTIC MODEL</strong>.
           </div>
         ) : (
           bundle.availableDerivedDatasets.map((ds) => {
@@ -168,6 +168,9 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
           color: "var(--fm-text-secondary)",
         }}
       >
+        <div style={{ fontWeight: 600, color: "var(--fm-text-primary)" }}>
+          {bundle.modelMeta.shortName} ({bundle.modelMeta.year})
+        </div>
         <div>
           Kittel <em style={{ fontFamily: "var(--fm-font-symbol)" }}>f</em>(0):{" "}
           {formatScientificNumber(bundle.fKittelGHz, 2, "GHz")}
@@ -176,6 +179,19 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
           Slice <em style={{ fontFamily: "var(--fm-font-symbol)" }}>f</em>₀:{" "}
           {formatScientificNumber(bundle.defaultF0GHz, 2, "GHz")}
         </div>
+        {bundle.safEquilibrium ? (
+          <div>
+            SAF: {bundle.safEquilibrium.stateLabel} (φ₁=
+            {formatScientificNumber(bundle.safEquilibrium.phi1Deg, 0, "°")}, φ₂=
+            {formatScientificNumber(bundle.safEquilibrium.phi2Deg, 0, "°")})
+          </div>
+        ) : (
+          <div>
+            Tilt <em style={{ fontFamily: "var(--fm-font-symbol)" }}>θ</em>_M:{" "}
+            {formatScientificNumber(bundle.equilibrium.thetaMDeg, 1, "°")} · μ₀M_eff:{" "}
+            {formatScientificNumber(bundle.equilibrium.mu0Meff_T * 1e3, 0, "mT")}
+          </div>
+        )}
         <div>
           Caustics:{" "}
           {bundle.caustics.meanConeHalfAngleDeg != null
