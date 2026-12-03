@@ -1197,6 +1197,8 @@ impl NativeStatsPolicy {
 }
 
 #[cfg(feature = "cuda")]
+mod demag_fft;
+#[cfg(feature = "cuda")]
 mod device;
 #[cfg(any(feature = "cuda", test))]
 pub(crate) mod residency;
@@ -2014,7 +2016,14 @@ impl NativeFdmBackend {
         stats_policy: NativeStatsPolicy,
     ) -> Result<Self, RunError> {
         let images = centered_periodic_xy_images(plan, false)?;
-        Self::create_single_grid(plan, stats_policy, images)
+        Self::create_single_grid(plan, stats_policy, images, true)
+    }
+
+    /// Keep the convolution layout expected by multilayer realizations that
+    /// lower their combined, individual-layer or observation grids to this ABI.
+    pub(super) fn create_for_multilayer_grid(plan: &fullmag_ir::FdmPlanIR) -> Result<Self, RunError> {
+        let images = centered_periodic_xy_images(plan, false)?;
+        Self::create_single_grid(plan, NativeStatsPolicy::full(1), images, false)
     }
 
     /// Use the centred multilayer XY kernel for a target-only observation.
@@ -2027,13 +2036,14 @@ impl NativeFdmBackend {
                 message: "periodic Airbox requires a demag-only CUDA FP64 XY target".into(),
             });
         }
-        Self::create_single_grid(plan, NativeStatsPolicy::full(1), images)
+        Self::create_single_grid(plan, NativeStatsPolicy::full(1), images, false)
     }
 
     fn create_single_grid(
         plan: &fullmag_ir::FdmPlanIR,
         stats_policy: NativeStatsPolicy,
         centered_periodic_xy_images: Option<[u32; 2]>,
+        allow_smooth_fft_padding: bool,
     ) -> Result<Self, RunError> {
         // This is the last typed boundary before the dense carrier is flattened
         // into nullable ABI pointers. Never let malformed or stale selection
@@ -2180,71 +2190,7 @@ impl NativeFdmBackend {
         } else {
             None
         };
-        let demag_nz = active_z_slab.map_or(plan.grid.cells[2] as usize, |(_, span)| span as usize);
-        let demag_kernel_spectra = if plan.enable_demag {
-            if let Some(images) = centered_periodic_xy_images {
-                let kernel = fullmag_fdm_demag::try_compute_periodic_xy_kernel(
-                    plan.grid.cells.map(|count| count as usize),
-                    plan.cell_size,
-                    0.0,
-                    images,
-                )
-                .map_err(|error| RunError {
-                    message: format!("centered periodic XY Newell kernel: {error}"),
-                })?;
-                let [px, py, pz] = kernel.fft_shape;
-                let flatten = |values: Vec<num_complex::Complex<f64>>| {
-                    values.into_iter().flat_map(|value| [value.re, value.im]).collect()
-                };
-                Some(fullmag_engine::DemagKernelSpectra {
-                    px,
-                    py,
-                    pz,
-                    n_xx: flatten(kernel.k_xx),
-                    n_yy: flatten(kernel.k_yy),
-                    n_zz: flatten(kernel.k_zz),
-                    n_xy: flatten(kernel.k_xy),
-                    n_xz: flatten(kernel.k_xz),
-                    n_yz: flatten(kernel.k_yz),
-                })
-            } else if let fullmag_engine::FdmDemagBoundary::PeriodicTruncatedImages { image_counts } =
-                resolved_demag_boundary
-            {
-                Some(fullmag_engine::try_compute_periodic_newell_kernel_spectra(
-                    plan.grid.cells[0] as usize,
-                    plan.grid.cells[1] as usize,
-                    plan.grid.cells[2] as usize,
-                    plan.cell_size[0],
-                    plan.cell_size[1],
-                    plan.cell_size[2],
-                    plan.periodicity
-                        .as_ref()
-                        .map(|pbc| [pbc.is_periodic(0), pbc.is_periodic(1), pbc.is_periodic(2)])
-                        .unwrap_or([false, false, false]),
-                    image_counts,
-                )
-                .map_err(|message| RunError { message })?)
-            } else if demag_nz == 1 {
-                Some(fullmag_engine::compute_newell_kernel_spectra_thin_film_2d(
-                    plan.grid.cells[0] as usize,
-                    plan.grid.cells[1] as usize,
-                    plan.cell_size[0],
-                    plan.cell_size[1],
-                    plan.cell_size[2],
-                ))
-            } else {
-                Some(fullmag_engine::compute_newell_kernel_spectra(
-                    plan.grid.cells[0] as usize,
-                    plan.grid.cells[1] as usize,
-                    demag_nz,
-                    plan.cell_size[0],
-                    plan.cell_size[1],
-                    plan.cell_size[2],
-                ))
-            }
-        } else {
-            None
-        };
+
         let adaptive = plan.adaptive_timestep.as_ref();
         let oersted_field_flat: Option<Vec<f64>> = plan.oersted_field_xyz.as_ref().map(|field| {
             field
@@ -2462,36 +2408,16 @@ impl NativeFdmBackend {
                 .and_then(|config| config.seed)
                 .unwrap_or(0),
 
-            demag_kernel_xx_spectrum: demag_kernel_spectra
-                .as_ref()
-                .map_or(std::ptr::null(), |kernels| kernels.n_xx.as_ptr()),
-            demag_kernel_yy_spectrum: demag_kernel_spectra
-                .as_ref()
-                .map_or(std::ptr::null(), |kernels| kernels.n_yy.as_ptr()),
-            demag_kernel_zz_spectrum: demag_kernel_spectra
-                .as_ref()
-                .map_or(std::ptr::null(), |kernels| kernels.n_zz.as_ptr()),
-            demag_kernel_xy_spectrum: demag_kernel_spectra
-                .as_ref()
-                .map_or(std::ptr::null(), |kernels| kernels.n_xy.as_ptr()),
-            demag_kernel_xz_spectrum: demag_kernel_spectra
-                .as_ref()
-                .map_or(std::ptr::null(), |kernels| kernels.n_xz.as_ptr()),
-            demag_kernel_yz_spectrum: demag_kernel_spectra
-                .as_ref()
-                .map_or(std::ptr::null(), |kernels| kernels.n_yz.as_ptr()),
-            demag_kernel_spectrum_len: demag_kernel_spectra
-                .as_ref()
-                .map_or(0, |kernels| kernels.n_xx.len() as u64),
-            demag_fft_nx: demag_kernel_spectra
-                .as_ref()
-                .map_or(0, |kernels| kernels.px as u32),
-            demag_fft_ny: demag_kernel_spectra
-                .as_ref()
-                .map_or(0, |kernels| kernels.py as u32),
-            demag_fft_nz: demag_kernel_spectra
-                .as_ref()
-                .map_or(0, |kernels| kernels.pz as u32),
+            demag_kernel_xx_spectrum: std::ptr::null(),
+            demag_kernel_yy_spectrum: std::ptr::null(),
+            demag_kernel_zz_spectrum: std::ptr::null(),
+            demag_kernel_xy_spectrum: std::ptr::null(),
+            demag_kernel_xz_spectrum: std::ptr::null(),
+            demag_kernel_yz_spectrum: std::ptr::null(),
+            demag_kernel_spectrum_len: 0,
+            demag_fft_nx: 0,
+            demag_fft_ny: 0,
+            demag_fft_nz: 0,
             active_mask: active_mask_flat
                 .as_ref()
                 .map_or(std::ptr::null(), |mask| mask.as_ptr()),
@@ -2672,43 +2598,14 @@ impl NativeFdmBackend {
             exchange_face_len: exchange_faces.map_or(0, |faces| faces.x_plus.len() as u64),
         };
 
-        let mut handle = std::ptr::null_mut();
-        let create_status = unsafe {
-            ffi::fullmag_fdm_backend_create_time_policy_v2_checked(&plan_desc_v2, &mut handle)
-        };
-        if create_status != ffi::FULLMAG_FDM_OK {
-            let message = match create_status {
-                ffi::FULLMAG_FDM_ERR_INVALID => "CUDA FDM plan descriptor is invalid",
-                ffi::FULLMAG_FDM_ERR_CUDA => "CUDA FDM backend initialization failed",
-                ffi::FULLMAG_FDM_ERR_INTERNAL => {
-                    "CUDA FDM backend initialization failed internally"
-                }
-                ffi::FULLMAG_FDM_ERR_INTERRUPTED => {
-                    "CUDA FDM backend initialization was interrupted"
-                }
-                ffi::FULLMAG_FDM_ERR_DT_MIN_EXHAUSTED => {
-                    "CUDA FDM backend exhausted dt_min during initialization"
-                }
-                ffi::FULLMAG_FDM_ERR_ABI => "CUDA FDM plan descriptor ABI mismatch",
-                _ => "CUDA FDM backend returned an unknown initialization status",
-            };
-            return Err(RunError {
-                message: format!("{message} (status {create_status})"),
-            });
-        }
-        if handle.is_null() {
-            return Err(RunError {
-                message: "CUDA FDM backend_create returned null".to_string(),
-            });
-        }
-
-        // Check for deferred creation errors
-        let err = unsafe { ffi::fullmag_fdm_backend_last_error(handle) };
-        if !err.is_null() {
-            let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().to_string();
-            unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
-            return Err(RunError { message: msg });
-        }
+        let handle = demag_fft::create_single_grid(
+            plan_desc_v2,
+            plan,
+            resolved_demag_boundary,
+            centered_periodic_xy_images,
+            active_z_slab.map(|(_, span)| span),
+            allow_smooth_fft_padding,
+        )?;
 
         let native_stats_policy = ffi::fullmag_fdm_stats_policy_v1 {
             abi_version: ffi::FULLMAG_FDM_STATS_POLICY_ABI_V1,
@@ -3582,6 +3479,34 @@ impl NativeFdmBackend {
 
     pub fn stage_completion(&self) -> Result<Option<fullmag_ir::StageCompletionIR>, RunError> {
         Ok(None)
+    }
+
+    fn demag_fft_shape(&self) -> Result<[u32; 3], RunError> {
+        let mut identity = ffi::fullmag_fdm_workspace_dependency_identity_v1 {
+            abi_version: ffi::FULLMAG_FDM_WORKSPACE_DEPENDENCY_IDENTITY_ABI_V1,
+            struct_size: std::mem::size_of::<ffi::fullmag_fdm_workspace_dependency_identity_v1>()
+                as u32,
+            ..Default::default()
+        };
+        let status = unsafe {
+            ffi::fullmag_fdm_backend_get_workspace_dependency_identity_v1(self.handle, &mut identity)
+        };
+        if status != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("reading the CUDA demag FFT shape failed"));
+        }
+        Ok([identity.fft_nx, identity.fft_ny, identity.fft_nz])
+    }
+
+    pub(crate) fn fft_execution_provenance(
+        &self,
+        plan: &fullmag_ir::FdmPlanIR,
+    ) -> Result<Option<crate::types::FdmFftExecutionProvenance>, RunError> {
+        let mut execution =
+            crate::fdm::resolve_cuda_fft_execution_for_demag(plan.enable_demag, plan.fft.as_ref())?;
+        if let Some(execution) = execution.as_mut() {
+            execution.padded_counts = Some(self.demag_fft_shape()?);
+        }
+        Ok(execution)
     }
 
     /// Copy a field observable from device to host as [f64; 3] AoS.
@@ -5818,6 +5743,66 @@ mod tests {
             Ok(_) => panic!("native batch constructor must reject J(t) before CUDA creation"),
         };
         assert!(error.message.contains("does not support time-dependent"));
+    }
+
+    #[test]
+    fn native_fdm_padded_fp64_demag_matches_cpu_in_2d_and_3d_when_cuda_is_available() {
+        if !is_cuda_available() {
+            eprintln!("skipping padded FP64 demag parity: CUDA is unavailable");
+            return;
+        }
+
+        for nz in [1, 3] {
+            let cells = [31, 30, nz];
+            let count = cells.iter().product::<u32>() as usize;
+            let mut plan = make_masked_test_plan(true, ExecutionPrecision::Double);
+            plan.grid.cells = cells;
+            plan.region_mask.clear();
+            plan.active_mask = Some((0..count).map(|i| i % 7 != 0).collect());
+            plan.initial_magnetization = (0..count)
+                .map(|i| {
+                    let (sin, cos) = (0.017 * i as f64).sin_cos();
+                    [0.8 * cos, 0.8 * sin, 0.6]
+                })
+                .collect();
+            plan.enable_exchange = false;
+            plan.external_field = None;
+
+            let problem = cpu_reference_problem(&plan);
+            let state = problem.new_state(plan.initial_magnetization.clone()).unwrap();
+            let expected = problem.observable_demag_field(&state).unwrap();
+            let mut backend = NativeFdmBackend::create(&plan).unwrap();
+            let shape = backend.demag_fft_shape().unwrap();
+            assert_eq!(shape, [64, 60, if nz == 1 { 1 } else { 6 }]);
+            let actual = backend.copy_h_demag(count).unwrap();
+            assert_vector_field_close("padded H_demag [A/m]", &actual, &expected, 1e-10, 1e-7);
+
+            let energy = |field: &[[f64; 3]]| {
+                let dot: f64 = field
+                    .iter()
+                    .zip(&plan.initial_magnetization)
+                    .zip(plan.active_mask.as_ref().unwrap())
+                    .filter(|(_, active)| **active)
+                    .map(|((h, m), _)| h.iter().zip(m).map(|(h, m)| h * m).sum::<f64>())
+                    .sum();
+                -0.5 * fullmag_engine::MU0 * plan.material.saturation_magnetisation
+                    * plan.cell_size.iter().product::<f64>() * dot
+            };
+            let actual_energy = backend.snapshot_step_stats(cells).unwrap().e_demag;
+            let expected_energy = energy(&expected);
+            assert!((actual_energy - expected_energy).abs() <= 1e-10 * expected_energy.abs());
+            println!("CUDA FP64 grid={cells:?} FFT={shape:?} E_demag={actual_energy:.16e} J");
+
+            drop(backend);
+            let multilayer_grid = NativeFdmBackend::create_for_multilayer_grid(&plan).unwrap();
+            assert_eq!(multilayer_grid.demag_fft_shape().unwrap(), [62, 60, shape[2]]);
+            drop(multilayer_grid);
+
+            plan.precision = ExecutionPrecision::Single;
+            plan.precision_policy = fullmag_ir::FdmPrecisionPolicyIR::resolve(plan.precision);
+            let fp32 = NativeFdmBackend::create(&plan).unwrap();
+            assert_eq!(fp32.demag_fft_shape().unwrap(), [62, 60, shape[2]]);
+        }
     }
 
     #[test]
