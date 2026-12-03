@@ -1365,10 +1365,7 @@ export type VisualizationClientAckRequest =
 export type VisualizationClientAckResource =
   components["schemas"]["VisualizationClientAckResource"];
 
-export type HysteresisPointSchema = components["schemas"]["HysteresisPointSchema"] & {
-  segment_id?: string | null;
-  loop_id?: string | null;
-};
+export type HysteresisPointSchema = components["schemas"]["HysteresisPointSchema"];
 export type HysteresisAdaptiveRefinementCandidateSchema =
   components["schemas"]["HysteresisAdaptiveRefinementCandidateSchema"];
 export type HysteresisAdaptiveRefinementSchema =
