@@ -96,7 +96,7 @@ export function TrajectoryInspectorStrip({
     >
       <div className="flex flex-wrap items-center justify-between gap-fm-2 min-w-0">
         <div className="flex min-w-0 flex-wrap items-center gap-fm-2">
-          <Database size={14} className="shrink-0 text-fm-stale-text" aria-hidden="true" />
+          <Database size={14} className="shrink-0 text-fm-analyze-accent-text" aria-hidden="true" />
           <span className="truncate font-fm-mono text-fm-sm font-semibold text-fm-primary">
             {inspectMeta
               ? basenameOfPath(inspectMeta.path)

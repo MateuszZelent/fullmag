@@ -320,7 +320,7 @@ pub(crate) fn runtime_fdm_policy(problem: &ProblemIR) -> &'static str {
     }
 }
 
-fn normalize_fdm_execution_policy(value: &str) -> Result<&str, RunError> {
+fn normalize_fdm_execution_policy(value: &str) -> Result<&'static str, RunError> {
     match value {
         "cpu" => Ok("cpu"),
         "fdm_cpu_native_hpc" | "cpu_native_hpc" | "native_hpc" => Ok("fdm_cpu_native_hpc"),
@@ -421,26 +421,42 @@ pub(crate) fn runtime_fem_policy(problem: &ProblemIR) -> &'static str {
     }
 }
 
+fn resolve_requested_fdm_policy(
+    problem: &ProblemIR,
+    env_val: Option<&str>,
+) -> Result<(&'static str, Option<String>), RunError> {
+    let ir_policy = runtime_fdm_policy(problem);
+    let authored_policy = match runtime_device(problem) {
+        Some("cpu") => "cpu",
+        Some("cuda") | Some("gpu") => "cuda",
+        _ => "auto",
+    };
+    match env_val {
+        Some(env_raw) => {
+            let normalized_env = normalize_fdm_execution_policy(env_raw)?;
+            let warning = (authored_policy != "auto" && normalized_env != authored_policy)
+                .then(|| {
+                    format!(
+                        "FULLMAG_FDM_EXECUTION={} overrides script runtime_selection.device={}",
+                        env_raw, authored_policy
+                    )
+                });
+            Ok((normalized_env, warning))
+        }
+        None => Ok((ir_policy, None)),
+    }
+}
+
 /// Resolve which FDM engine to use based on environment and availability.
 pub(crate) fn resolve_fdm_engine_with_trail(
     problem: &ProblemIR,
 ) -> Result<EngineResolution<FdmEngine>, RunError> {
     apply_runtime_gpu_index(problem, "fdm");
-    let ir_policy = runtime_fdm_policy(problem);
-    let requested_policy = match std::env::var("FULLMAG_FDM_EXECUTION") {
-        Ok(env_val) => {
-            if env_val != ir_policy {
-                let message = format!(
-                    "FULLMAG_FDM_EXECUTION={} overrides script runtime_selection.device={}",
-                    env_val, ir_policy
-                );
-                runtime_warn_once(&message);
-            }
-            env_val
-        }
-        Err(_) => ir_policy.to_string(),
-    };
-    let policy = normalize_fdm_execution_policy(&requested_policy)?;
+    let env_val = std::env::var("FULLMAG_FDM_EXECUTION").ok();
+    let (policy, override_warning) = resolve_requested_fdm_policy(problem, env_val.as_deref())?;
+    if let Some(message) = override_warning {
+        runtime_warn_once(&message);
+    }
 
     // Explicit ADR-0032 realization selection: never silently switches default
     // `device="cpu"` runs away from `fdm_cpu_reference`.
@@ -1373,5 +1389,52 @@ mod tests {
                 std::env::set_var("FULLMAG_CUDA_DEVICE_INDEX", value);
             }
         }
+    }
+
+    #[test]
+    fn fdm_env_override_suppresses_warning_for_auto_and_alias_match_but_warns_on_authored_conflict(
+    ) {
+        let mut auto_with_gpu_override = ProblemIR::bootstrap_example();
+        auto_with_gpu_override.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "auto"}),
+        );
+        auto_with_gpu_override
+            .problem_meta
+            .runtime_metadata
+            .insert(
+                "runtime_device_override".to_string(),
+                serde_json::json!({"device": "gpu", "source": "managed_launcher"}),
+            );
+        assert_eq!(
+            super::resolve_requested_fdm_policy(&auto_with_gpu_override, Some("gpu"))
+                .expect("auto + gpu resolves cleanly"),
+            ("cuda", None),
+        );
+
+        let mut authored_cuda = ProblemIR::bootstrap_example();
+        authored_cuda.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cuda"}),
+        );
+        assert_eq!(
+            super::resolve_requested_fdm_policy(&authored_cuda, Some("gpu"))
+                .expect("gpu alias matches authored cuda"),
+            ("cuda", None),
+        );
+
+        let mut authored_cpu = ProblemIR::bootstrap_example();
+        authored_cpu.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cpu"}),
+        );
+        let (policy, warning) =
+            super::resolve_requested_fdm_policy(&authored_cpu, Some("gpu"))
+                .expect("explicit gpu overrides authored cpu");
+        assert_eq!(policy, "cuda");
+        assert_eq!(
+            warning.as_deref(),
+            Some("FULLMAG_FDM_EXECUTION=gpu overrides script runtime_selection.device=cpu"),
+        );
     }
 }

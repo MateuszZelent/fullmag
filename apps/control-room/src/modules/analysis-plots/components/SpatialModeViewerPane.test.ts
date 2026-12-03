@@ -441,5 +441,102 @@ describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4
       expect(femField.triangles.length).toBe(36);
       expect(femField.vector.reX[0]).toBe(0.5);
     }
+
+    // Missing FEM topology must surface an explicit error instead of fabricating a regular grid
+    expect(() =>
+      resolveSpatialFieldDataFromPayload({
+        ...femPayload,
+        topology: null,
+      }),
+    ).toThrow(/topology is unavailable/i);
+  });
+
+  it("enforces physical coordinate matching in Mode A vs B difference and culls interior multilayer faces", () => {
+    const makeGridSlice = (x0: number, x1: number, val: number) =>
+      sliceComplexMode2D(
+        {
+          kind: "grid3d",
+          nx: 4,
+          ny: 4,
+          nz: 1,
+          bounds: [x0, x1, 0, 40e-9, 0, 5e-9],
+          vector: {
+            reX: new Float64Array(16).fill(val),
+            imX: new Float64Array(16),
+            reY: new Float64Array(16),
+            imY: new Float64Array(16),
+            reZ: new Float64Array(16),
+            imZ: new Float64Array(16),
+          },
+        },
+        "xy",
+        0.5,
+      );
+
+    const sliceA = makeGridSlice(0, 40e-9, 1);
+    const sliceDisjoint = makeGridSlice(100e-9, 140e-9, 2);
+    const disjointDiff = computeModeSliceDifference(sliceA, sliceDisjoint, "phasor", 0, [0, 0, 1], {
+      component: "x",
+      phasorConvention: "exp_minus_i_omega_t",
+    });
+    expect(disjointDiff.compatible).toBe(false);
+    expect(disjointDiff.overlapCellCount).toBe(0);
+    expect(Number.isNaN(disjointDiff.rmsDiff)).toBe(true);
+
+    const sliceOverlap = makeGridSlice(20e-9, 60e-9, 0.25);
+    const partialDiff = computeModeSliceDifference(sliceA, sliceOverlap, "phasor", 0, [0, 0, 1], {
+      component: "x",
+      phasorConvention: "exp_minus_i_omega_t",
+    });
+    expect(partialDiff.compatible).toBe(true);
+    expect(partialDiff.overlapCellCount).toBe(8);
+    expect(partialDiff.rmsDiff).toBeCloseTo(0.75, 6);
+
+    // Two 2x2x1 layers: each active cell has 4 exterior faces (top, bottom, 2 outer sides) = 16 quads/layer => 32 quads => 192 indices
+    const multilayerPayload = {
+      kind: "saved-study-stage-result" as const,
+      label: "multilayer-saf · case-0 · step 0",
+      topology: null,
+      support: null,
+      magnetization: new Float64Array(8 * 3).fill(1),
+      state: {
+        schema_version: 1,
+        stage_id: "relax",
+        case_index: 0,
+        step: 0,
+        time_s: 0,
+        sample_count: 8,
+        geometry: {
+          kind: "fdm_multilayer" as const,
+          layers: [
+            {
+              layer_id: "bottom",
+              grid_cells: [2, 2, 1] as [number, number, number],
+              cell_size_m: [5e-9, 5e-9, 2e-9] as [number, number, number],
+              origin_m: [0, 0, 0] as [number, number, number],
+              value_offset: 0,
+              value_count: 4,
+            },
+            {
+              layer_id: "top",
+              grid_cells: [2, 2, 1] as [number, number, number],
+              cell_size_m: [5e-9, 5e-9, 2e-9] as [number, number, number],
+              origin_m: [0, 0, 4e-9] as [number, number, number],
+              value_offset: 4,
+              value_count: 4,
+            },
+          ],
+        },
+        field_order: "xyz" as const,
+        value_dtype: "float64" as const,
+        components_per_sample: 3,
+      },
+    };
+    const multiField = resolveSpatialFieldDataFromPayload(multilayerPayload);
+    expect(multiField?.kind).toBe("fem-surface");
+    if (multiField?.kind === "fem-surface") {
+      expect(multiField.triangles.length).toBe(192);
+      expect(multiField.positions.length).toBe(32 * 4 * 3);
+    }
   });
 });

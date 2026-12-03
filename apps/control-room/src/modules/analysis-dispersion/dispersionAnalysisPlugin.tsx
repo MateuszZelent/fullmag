@@ -30,6 +30,12 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
 
   useEffect(() => derivedDatasetRegistry.subscribe(() => setRegistryRev((n) => n + 1)), []);
 
+  // Reset transient selected k* / f_0 slice whenever activeSource switches
+  const activeSourceId = activeSource?.id ?? null;
+  useEffect(() => {
+    dispersionModuleStore.clearTransientSelection();
+  }, [activeSourceId]);
+
   const uiRegime = useDispersionSelector((s) => s.uiRegime);
   const material = useDispersionSelector((s) => s.material);
   const showPssw = useDispersionSelector((s) => s.showPssw);
@@ -155,6 +161,7 @@ export const dispersionAnalysisPlugin: AnalyzeModulePlugin = {
     {
       id: "analysis.dispersion.toggle-analytic-model",
       title: "Toggle Analytic Dispersion Model",
+      shortTitle: "Analytic Model",
       group: "analysis.dispersion",
       category: "Analyze",
       scope: "workspace",
@@ -167,6 +174,7 @@ export const dispersionAnalysisPlugin: AnalyzeModulePlugin = {
     {
       id: "analysis.dispersion.reset-camera",
       title: "Reset 3D Dispersion View",
+      shortTitle: "Reset 3D View",
       group: "analysis.dispersion",
       category: "Analyze",
       scope: "workspace",

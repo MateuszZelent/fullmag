@@ -43,6 +43,10 @@ pub struct HysteresisPoint {
     pub snapshot_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -664,7 +668,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
     let u_H = hysteresis_field_axis(orientation.as_ref(), *direction);
     let u_meas = hysteresis_measurement_axis(measurement_axis, u_H, plan)?;
 
-    let sweep_values_mT = materialize_hysteresis_field_values(
+    let sweep_plan = materialize_hysteresis_field_plan(
         *field_min_mT,
         *field_max_mT,
         *field_step_mT,
@@ -673,6 +677,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
         schedule_refinements.as_deref(),
         branch_mode,
     );
+    let sweep_values_mT: Vec<f64> = sweep_plan.iter().map(|entry| entry.field_value_mT).collect();
 
     let mut current_m = match &plan.backend_plan {
         BackendPlanIR::Fdm(fdm) => fdm.initial_magnetization.clone(),
@@ -826,8 +831,15 @@ fn run_planned_hysteresis_with_live_preview_and_session(
             let H_Apm = field_mT_to_h_apm(H_mT);
             let H_ext = [H_Apm * u_H[0], H_Apm * u_H[1], H_Apm * u_H[2]];
             let field_vector_A_per_m = H_ext;
-            let index_metadata =
-                primary_hysteresis_snapshot_index_metadata(&sweep_values_mT, point_idx);
+            let planned_entry = sweep_plan.get(point_idx);
+            let index_metadata = planned_entry
+                .map(|entry| HysteresisSnapshotIndexMetadata {
+                    branch_id: Some(entry.branch_id),
+                    protocol_role: Some(entry.protocol_role),
+                })
+                .unwrap_or_else(|| {
+                    primary_hysteresis_snapshot_index_metadata(&sweep_values_mT, point_idx)
+                });
 
             let (
                 point_status,
@@ -1024,10 +1036,12 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                 terminal_settle_reason: point_quality.terminal_settle_reason,
                 warning_count: point_quality.warning_count,
                 snapshot_id,
-                protocol_role: None,
-                branch_id: None,
-                branch_ids: None,
-                branch_index: None,
+                protocol_role: planned_entry.map(|entry| entry.protocol_role.to_string()),
+                segment_id: planned_entry.map(|entry| entry.segment_id.clone()),
+                loop_id: planned_entry.map(|entry| entry.loop_id.clone()),
+                branch_id: planned_entry.map(|entry| entry.branch_id.to_string()),
+                branch_ids: planned_entry.and_then(|entry| entry.branch_ids.clone()),
+                branch_index: planned_entry.map(|entry| entry.branch_index),
                 parent_branch_id: None,
                 minor_loop_id: None,
                 snapshot_resource_ref: None,
@@ -4871,6 +4885,274 @@ fn hysteresis_point_measurement_axis_value(
     serde_json::to_value(measurement_axis).unwrap_or_else(|_| serde_json::Value::Null)
 }
 
+#[derive(Debug, Clone)]
+struct PlannedHysteresisFieldPoint {
+    field_value_mT: f64,
+    protocol_role: &'static str,
+    branch_id: &'static str,
+    branch_ids: Option<Vec<String>>,
+    branch_index: u32,
+    segment_id: String,
+    loop_id: String,
+}
+
+fn materialize_hysteresis_field_plan(
+    field_min_mT: Option<f64>,
+    field_max_mT: Option<f64>,
+    field_step_mT: Option<f64>,
+    field_values_mT: Option<&[f64]>,
+    field_schedule: Option<&FieldScheduleIR>,
+    schedule_refinements: Option<&[FieldWindowIR]>,
+    branch_mode: &str,
+) -> Vec<PlannedHysteresisFieldPoint> {
+    let windows = schedule_refinements.unwrap_or(&[]);
+    let refine_leg = |raw: Vec<f64>| {
+        if field_values_mT.is_some() {
+            raw
+        } else {
+            apply_dense_field_windows(raw, windows)
+        }
+    };
+
+    let mut plan: Vec<PlannedHysteresisFieldPoint> = Vec::new();
+    let push_leg = |plan: &mut Vec<PlannedHysteresisFieldPoint>,
+                    values: Vec<f64>,
+                    protocol_role: &'static str,
+                    branch_id: &'static str,
+                    branch_index: u32,
+                    segment_id: &str,
+                    loop_id: &str,
+                    skip_duplicate_first: bool,
+                    promote_shared_vertex: bool| {
+        for (idx, field_value_mT) in values.into_iter().enumerate() {
+            if idx == 0
+                && skip_duplicate_first
+                && plan
+                    .last()
+                    .is_some_and(|last| same_field_value(last.field_value_mT, field_value_mT))
+            {
+                if let Some(last) = plan.last_mut() {
+                    let mut ids = last
+                        .branch_ids
+                        .clone()
+                        .unwrap_or_else(|| vec![last.branch_id.to_string()]);
+                    if !ids.iter().any(|existing| existing == branch_id) {
+                        ids.push(branch_id.to_string());
+                        ids.sort();
+                    }
+                    last.branch_ids = Some(ids);
+                    if promote_shared_vertex {
+                        // Shared reversal peak between virgin leg and major descending leg belongs primarily to major_loop_0
+                        last.protocol_role = protocol_role;
+                        last.branch_id = branch_id;
+                        last.branch_index = branch_index;
+                        last.segment_id = segment_id.to_string();
+                        last.loop_id = loop_id.to_string();
+                    }
+                }
+                continue;
+            }
+            plan.push(PlannedHysteresisFieldPoint {
+                field_value_mT,
+                protocol_role,
+                branch_id,
+                branch_ids: Some(vec![branch_id.to_string()]),
+                branch_index,
+                segment_id: segment_id.to_string(),
+                loop_id: loop_id.to_string(),
+            });
+        }
+    };
+
+    if field_values_mT.is_none() && field_schedule.is_none() {
+        let min = field_min_mT.unwrap_or(-100.0);
+        let max = field_max_mT.unwrap_or(100.0);
+        let step = field_step_mT.unwrap_or(5.0).abs();
+
+        if branch_mode == "virgin_curve" {
+            let virgin = refine_leg(materialize_field_segment(0.0, max, step));
+            push_leg(
+                &mut plan,
+                virgin,
+                "virgin",
+                "virgin",
+                0,
+                "virgin_0",
+                "virgin",
+                false,
+                false,
+            );
+            return plan;
+        }
+        if branch_mode == "virgin_then_major_loop" {
+            let virgin = refine_leg(materialize_field_segment(0.0, max, step));
+            let desc = refine_leg(materialize_field_segment(max, min, -step));
+            let asc = refine_leg(materialize_field_segment(min, max, step));
+            push_leg(
+                &mut plan,
+                virgin,
+                "virgin",
+                "virgin",
+                0,
+                "virgin_0",
+                "virgin",
+                false,
+                false,
+            );
+            push_leg(
+                &mut plan,
+                desc,
+                "major_descending",
+                "descending",
+                1,
+                "major_descending_0",
+                "major_loop_0",
+                true,
+                true,
+            );
+            push_leg(
+                &mut plan,
+                asc,
+                "major_ascending",
+                "ascending",
+                2,
+                "major_ascending_0",
+                "major_loop_0",
+                true,
+                false,
+            );
+            return plan;
+        }
+        if branch_mode == "major_loop" || branch_mode == "major_with_minor_loops" {
+            let desc = refine_leg(materialize_field_segment(max, min, -step));
+            let asc = refine_leg(materialize_field_segment(min, max, step));
+            push_leg(
+                &mut plan,
+                desc,
+                "major_descending",
+                "descending",
+                0,
+                "major_descending_0",
+                "major_loop_0",
+                false,
+                false,
+            );
+            push_leg(
+                &mut plan,
+                asc,
+                "major_ascending",
+                "ascending",
+                1,
+                "major_ascending_0",
+                "major_loop_0",
+                true,
+                false,
+            );
+            return plan;
+        }
+    }
+
+    // Fallback for explicit field_values_mT, piecewise schedules, or single-sweep branch modes
+    let values = materialize_hysteresis_field_values(
+        field_min_mT,
+        field_max_mT,
+        field_step_mT,
+        field_values_mT,
+        field_schedule,
+        schedule_refinements,
+        branch_mode,
+    );
+    let segments = infer_hysteresis_field_value_branch_segments(&values);
+    let has_inferred_virgin =
+        is_inferred_virgin_then_major_field_segments(&values, &segments);
+    for (point_idx, field_value_mT) in values.iter().copied().enumerate() {
+        let seg = segments
+            .iter()
+            .find(|(_, _, start, end)| point_idx >= *start && point_idx <= *end)
+            .copied()
+            .unwrap_or((0, 0, 0, 0));
+        let (branch_index, direction, _, end) = seg;
+        let is_virgin_point = has_inferred_virgin && branch_index == 0 && point_idx < end;
+        let is_shared_virgin_peak = has_inferred_virgin && branch_index == 0 && point_idx == end;
+        let (protocol_role, branch_id, segment_id, loop_id, branch_ids, eff_branch_idx) =
+            if is_virgin_point {
+                (
+                    "virgin",
+                    "virgin",
+                    "virgin_0".to_string(),
+                    "virgin".to_string(),
+                    Some(vec!["virgin".to_string()]),
+                    0u32,
+                )
+            } else if is_shared_virgin_peak {
+                (
+                    "major_descending",
+                    "descending",
+                    "major_descending_0".to_string(),
+                    "major_loop_0".to_string(),
+                    Some(vec!["descending".to_string(), "virgin".to_string()]),
+                    1u32,
+                )
+            } else {
+                let role = branch_role_for_direction(direction);
+                let bid = branch_id_for_direction(direction);
+                (
+                    role,
+                    bid,
+                    format!("{role}_{branch_index}"),
+                    "major_loop_0".to_string(),
+                    Some(vec![bid.to_string()]),
+                    branch_index,
+                )
+            };
+        plan.push(PlannedHysteresisFieldPoint {
+            field_value_mT,
+            protocol_role,
+            branch_id,
+            branch_ids,
+            branch_index: eff_branch_idx,
+            segment_id,
+            loop_id,
+        });
+    }
+    plan
+}
+
+fn is_inferred_virgin_then_major_field_segments(
+    fields: &[f64],
+    segments: &[(u32, i32, usize, usize)],
+) -> bool {
+    if segments.len() < 3 || fields.len() < 4 {
+        return false;
+    }
+    let (_, dir0, start0, end0) = segments[0];
+    let (_, dir1, _, end1) = segments[1];
+    let (_, dir2, _, end2) = segments[2];
+    if dir0 == 0 || dir1 != -dir0 || dir2 != dir0 {
+        return false;
+    }
+    let max_abs = fields
+        .iter()
+        .copied()
+        .map(f64::abs)
+        .fold(0.0_f64, f64::max);
+    if max_abs <= 1e-12 {
+        return false;
+    }
+    let h_start = fields[start0];
+    let h_peak1 = fields[end0];
+    let h_peak2 = fields[end1];
+    let h_end = fields[end2];
+    let starts_near_zero = h_start.abs() <= 0.05 * max_abs;
+    let first_leg_reaches_extremum = h_peak1.abs() >= 0.8 * max_abs;
+    let crosses_opposite_sign = h_peak1 * h_peak2 < 0.0;
+    let returns_toward_first_extremum = (h_end - h_peak1).abs() <= 0.25 * (h_peak1 - h_peak2).abs();
+    starts_near_zero
+        && first_leg_reaches_extremum
+        && crosses_opposite_sign
+        && returns_toward_first_extremum
+}
+
 fn materialize_hysteresis_field_values(
     field_min_mT: Option<f64>,
     field_max_mT: Option<f64>,
@@ -5352,25 +5634,91 @@ fn materialize_settle_steps(pipeline: Option<&SettlePipelineIR>) -> Vec<PlannedS
     }
 }
 
+fn is_virgin_hysteresis_point(point: &HysteresisPoint) -> bool {
+    if let Some(role) = point.protocol_role.as_deref() {
+        let lower = role.to_ascii_lowercase();
+        if lower == "virgin" || lower == "initial" || lower.contains("virgin") {
+            return true;
+        }
+    }
+    if let Some(seg) = point.segment_id.as_deref() {
+        let lower = seg.to_ascii_lowercase();
+        if lower.starts_with("virgin") || lower.starts_with("initial") {
+            return true;
+        }
+    }
+    if let Some(branch) = point.branch_id.as_deref() {
+        let lower = branch.to_ascii_lowercase();
+        if lower.contains("virgin") || lower.contains("initial") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_minor_hysteresis_point(point: &HysteresisPoint) -> bool {
+    point.minor_loop_id.is_some()
+        || point
+            .protocol_role
+            .as_deref()
+            .is_some_and(|role| role.eq_ignore_ascii_case("minor"))
+}
+
 fn annotate_hysteresis_points_for_artifact(points: &mut [HysteresisPoint], stage_id: Option<&str>) {
+    let field_values: Vec<f64> = points.iter().map(|point| point.field_value_mT).collect();
+    let field_segments = infer_hysteresis_field_value_branch_segments(&field_values);
+    let inferred_virgin = is_inferred_virgin_then_major_field_segments(&field_values, &field_segments);
+
     let segments = infer_hysteresis_branch_segments(points);
     let mut branch_ids_by_point: std::collections::BTreeMap<usize, Vec<String>> =
         std::collections::BTreeMap::new();
-    let mut primary_branch_by_point: std::collections::BTreeMap<usize, (String, String, u32)> =
-        std::collections::BTreeMap::new();
+    let mut primary_branch_by_point: std::collections::BTreeMap<
+        usize,
+        (String, String, u32, String, String),
+    > = std::collections::BTreeMap::new();
 
     for (branch_index, direction, point_ids) in segments {
-        let branch_id = branch_id_for_direction(direction).to_string();
-        let branch_role = branch_role_for_direction(direction).to_string();
-        for point_id in point_ids {
+        let is_virgin_seg = inferred_virgin && branch_index == 0;
+        let branch_id = if is_virgin_seg {
+            "virgin".to_string()
+        } else {
+            branch_id_for_direction(direction).to_string()
+        };
+        let branch_role = if is_virgin_seg {
+            "virgin".to_string()
+        } else {
+            branch_role_for_direction(direction).to_string()
+        };
+        let segment_id = if is_virgin_seg {
+            "virgin_0".to_string()
+        } else {
+            format!("{branch_role}_{branch_index}")
+        };
+        let loop_id = if is_virgin_seg {
+            "virgin".to_string()
+        } else {
+            "major_loop_0".to_string()
+        };
+        let last_idx = point_ids.len().saturating_sub(1);
+        for (pos, point_id) in point_ids.into_iter().enumerate() {
             let branch_ids = branch_ids_by_point.entry(point_id).or_default();
             if !branch_ids.iter().any(|existing| existing == &branch_id) {
                 branch_ids.push(branch_id.clone());
                 branch_ids.sort();
             }
-            primary_branch_by_point
-                .entry(point_id)
-                .or_insert_with(|| (branch_id.clone(), branch_role.clone(), branch_index));
+            if is_virgin_seg && pos == last_idx {
+                // Shared reversal vertex between virgin and major descending will receive primary major_descending on the next segment
+                continue;
+            }
+            primary_branch_by_point.entry(point_id).or_insert_with(|| {
+                (
+                    branch_id.clone(),
+                    branch_role.clone(),
+                    branch_index,
+                    segment_id.clone(),
+                    loop_id.clone(),
+                )
+            });
         }
     }
 
@@ -5380,13 +5728,15 @@ fn annotate_hysteresis_points_for_artifact(points: &mut [HysteresisPoint], stage
                 point.branch_ids = Some(branch_ids.clone());
             }
         }
-        if let Some((branch_id, branch_role, branch_index)) =
+        if let Some((branch_id, branch_role, branch_index, segment_id, loop_id)) =
             primary_branch_by_point.get(&point.point_id)
         {
             point.branch_id.get_or_insert_with(|| branch_id.clone());
             point
                 .protocol_role
                 .get_or_insert_with(|| branch_role.clone());
+            point.segment_id.get_or_insert_with(|| segment_id.clone());
+            point.loop_id.get_or_insert_with(|| loop_id.clone());
             point.branch_index.get_or_insert(*branch_index);
         }
         if let Some(snapshot_id) = point.snapshot_id.clone() {
@@ -5702,6 +6052,8 @@ fn run_hysteresis_angular_family_variant(
             warning_count: point_quality.warning_count,
             snapshot_id,
             protocol_role: None,
+            segment_id: None,
+            loop_id: None,
             branch_id: None,
             branch_ids: None,
             branch_index: None,
@@ -5997,6 +6349,8 @@ fn run_hysteresis_adaptive_refinement(
                 warning_count: point_quality.warning_count,
                 snapshot_id,
                 protocol_role: Some("adaptive".to_string()),
+                segment_id: parent.point.segment_id.clone(),
+                loop_id: parent.point.loop_id.clone(),
                 branch_id: parent.point.branch_id.clone(),
                 branch_ids: parent.point.branch_ids.clone(),
                 branch_index: parent.point.branch_index,
@@ -6213,6 +6567,8 @@ fn run_hysteresis_minor_loops(
                     warning_count: point_quality.warning_count,
                     snapshot_id,
                     protocol_role: Some("minor".to_string()),
+                    segment_id: Some(format!("{loop_id}_reversal")),
+                    loop_id: Some(loop_id.clone()),
                     branch_id: parent.point.branch_id.clone(),
                     branch_ids: parent.point.branch_ids.clone(),
                     branch_index: parent.point.branch_index,
@@ -6369,6 +6725,8 @@ fn run_hysteresis_minor_loops(
                 warning_count: point_quality.warning_count,
                 snapshot_id,
                 protocol_role: Some("minor".to_string()),
+                segment_id: Some(format!("{loop_id}_return")),
+                loop_id: Some(loop_id.clone()),
                 branch_id: parent.point.branch_id.clone(),
                 branch_ids: parent.point.branch_ids.clone(),
                 branch_index: parent.point.branch_index,
@@ -6617,6 +6975,31 @@ pub fn calculate_metrics(
     )
 }
 
+fn extract_major_loop_slice_indices(points: &[HysteresisPoint]) -> Vec<usize> {
+    let explicit_has_virgin = points.iter().any(is_virgin_hysteresis_point);
+    if explicit_has_virgin {
+        return points
+            .iter()
+            .enumerate()
+            .filter(|(_, pt)| !is_virgin_hysteresis_point(pt) && !is_minor_hysteresis_point(pt))
+            .map(|(idx, _)| idx)
+            .collect();
+    }
+    let non_minor: Vec<usize> = points
+        .iter()
+        .enumerate()
+        .filter(|(_, pt)| !is_minor_hysteresis_point(pt))
+        .map(|(idx, _)| idx)
+        .collect();
+    let fields: Vec<f64> = non_minor.iter().map(|&i| points[i].field_value_mT).collect();
+    let segments = infer_hysteresis_field_value_branch_segments(&fields);
+    if is_inferred_virgin_then_major_field_segments(&fields, &segments) {
+        let virgin_end = segments[0].3;
+        return non_minor[virgin_end..].to_vec();
+    }
+    non_minor
+}
+
 fn calculate_metrics_with_weighting(
     points: &[HysteresisPoint],
     initial_protocol: &str,
@@ -6624,15 +7007,21 @@ fn calculate_metrics_with_weighting(
     preparation_field_mT: Option<f64>,
     magnetization_average_weighting: &str,
 ) -> HysteresisMetrics {
+    let major_indices = extract_major_loop_slice_indices(points);
+    let major_points: Vec<HysteresisPoint> = major_indices
+        .iter()
+        .map(|&idx| points[idx].clone())
+        .collect();
+
     let mut H_c_plus = None;
     let mut H_c_minus = None;
     let mut M_r_plus = None;
     let mut M_r_minus = None;
     let mut loop_area = 0.0;
 
-    for i in 1..points.len() {
-        let p0 = &points[i - 1];
-        let p1 = &points[i];
+    for i in 1..major_points.len() {
+        let p0 = &major_points[i - 1];
+        let p1 = &major_points[i];
 
         loop_area +=
             0.5 * (p0.m_parallel + p1.m_parallel) * (p1.field_value_mT - p0.field_value_mT);
@@ -6652,9 +7041,11 @@ fn calculate_metrics_with_weighting(
         {
             let t = (0.0 - p0.field_value_mT) / (p1.field_value_mT - p0.field_value_mT);
             let M_rem = p0.m_parallel + t * (p1.m_parallel - p0.m_parallel);
-            if p1.field_value_mT > p0.field_value_mT {
+            if p1.field_value_mT < p0.field_value_mT {
+                // Descending from +H_max passes H = 0 at upper remanence M_r+
                 M_r_plus = Some(M_rem);
             } else {
+                // Ascending from -H_max passes H = 0 at lower remanence M_r-
                 M_r_minus = Some(M_rem);
             }
         }
@@ -6670,14 +7061,24 @@ fn calculate_metrics_with_weighting(
         _ => None,
     };
 
+    let eval_points = if major_points.len() >= 2 {
+        major_points.as_slice()
+    } else {
+        points
+    };
     let (max_differential_susceptibility, switching_field_candidates) =
-        hysteresis_differential_susceptibility(points);
+        hysteresis_differential_susceptibility(eval_points);
     let convergence_quality_summary = hysteresis_convergence_quality_summary(points);
-    let loop_closure_summary = hysteresis_loop_closure_summary(points);
+    let loop_closure_summary = hysteresis_loop_closure_summary(major_points.as_slice());
+    if loop_closure_summary.status != "closed" {
+        loop_area = 0.0;
+    } else {
+        loop_area = loop_area.abs();
+    }
     let saturation_status =
         hysteresis_saturation_status(initial_protocol, saturation, preparation_field_mT);
     let warnings = hysteresis_metric_warnings(
-        points,
+        eval_points,
         H_c_plus,
         H_c_minus,
         M_r_plus,
@@ -6693,7 +7094,7 @@ fn calculate_metrics_with_weighting(
         H_eb,
         M_r_plus,
         M_r_minus,
-        if points.len() >= 2 {
+        if major_points.len() >= 2 {
             Some(loop_area)
         } else {
             None
@@ -7456,6 +7857,8 @@ mod tests {
             warning_count: 0,
             snapshot_id: snapshot_id.map(str::to_string),
             protocol_role: None,
+            segment_id: None,
+            loop_id: None,
             branch_id: None,
             branch_ids: None,
             branch_index: None,
@@ -11853,5 +12256,122 @@ mod tests {
             return;
         }
         assert_fem_hysteresis_persistent_reuse_and_parity("gpu");
+    }
+
+    #[test]
+    fn virgin_then_major_loop_preserves_protocol_roles_and_excludes_virgin_from_major_metrics() {
+        let plan = materialize_hysteresis_field_plan(
+            Some(-100.0),
+            Some(100.0),
+            Some(50.0),
+            None,
+            None,
+            None,
+            "virgin_then_major_loop",
+        );
+        // 0 -> 50 -> 100 (virgin), 50 -> 0 -> -50 -> -100 (major_descending), -50 -> 0 -> 50 -> 100 (major_ascending)
+        assert_eq!(plan.len(), 11);
+        assert_eq!(plan[0].field_value_mT, 0.0);
+        assert_eq!(plan[0].protocol_role, "virgin");
+        assert_eq!(plan[0].branch_id, "virgin");
+        assert_eq!(plan[0].loop_id, "virgin");
+        assert_eq!(plan[1].field_value_mT, 50.0);
+        assert_eq!(plan[1].protocol_role, "virgin");
+        assert_eq!(plan[2].field_value_mT, 100.0);
+        assert_eq!(plan[2].protocol_role, "major_descending");
+        assert!(plan[2]
+            .branch_ids
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|b| b == "virgin") && ids.iter().any(|b| b == "descending")));
+        assert_eq!(plan[3].field_value_mT, 50.0);
+        assert_eq!(plan[3].protocol_role, "major_descending");
+        assert_eq!(plan[3].loop_id, "major_loop_0");
+        assert_eq!(plan[6].field_value_mT, -100.0);
+        assert_eq!(plan[6].protocol_role, "major_descending");
+        assert_eq!(plan[7].field_value_mT, -50.0);
+        assert_eq!(plan[7].protocol_role, "major_ascending");
+        assert_eq!(plan[10].field_value_mT, 100.0);
+        assert_eq!(plan[10].protocol_role, "major_ascending");
+
+        // Verify metrics exclude virgin points and compute exact closed-loop coercivity/area on major branches
+        let synthetic_points: Vec<HysteresisPoint> = plan
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let m_proj = match p.protocol_role {
+                    "virgin" => 0.01 * p.field_value_mT, // linear virgin ramp crossing (0, 0)
+                    "major_descending" => {
+                        if p.field_value_mT >= 0.0 {
+                            1.0
+                        } else if p.field_value_mT <= -50.0 {
+                            -1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => {
+                        if p.field_value_mT <= 0.0 {
+                            -1.0
+                        } else if p.field_value_mT >= 50.0 {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                };
+                let mut pt = test_hysteresis_point(idx, p.field_value_mT, m_proj, None);
+                pt.branch_id = Some(p.branch_id.to_string());
+                pt.protocol_role = Some(p.protocol_role.to_string());
+                pt.segment_id = Some(p.segment_id.to_string());
+                pt.loop_id = Some(p.loop_id.to_string());
+                pt
+            })
+            .collect();
+
+        let metrics = calculate_metrics_with_weighting(
+            &synthetic_points,
+            "virgin_then_major_loop",
+            None,
+            None,
+            "uniform_sample_average",
+        );
+        assert_eq!(metrics.loop_closure_summary.status, "closed");
+        assert!(
+            metrics.loop_area > 0.0,
+            "closed virgin+major loop should have positive major loop area"
+        );
+        let h_c = metrics.H_c.expect("major-loop H_c must be computed");
+        assert!(
+            (h_c - 25.0).abs() < 1e-6,
+            "virgin crossing at H=0 must not corrupt major-loop H_c=25 mT, got {h_c}"
+        );
+        let m_r_plus = metrics.M_r_plus.expect("M_r_plus must be computed");
+        let m_r_minus = metrics.M_r_minus.expect("M_r_minus must be computed");
+        assert!(
+            (m_r_plus - 1.0).abs() < 1e-6 && (m_r_minus + 1.0).abs() < 1e-6,
+            "remanence must come from major descending (+1) and ascending (-1), not virgin (0): +{m_r_plus}, {m_r_minus}"
+        );
+
+        // Virgin-only slice (0..3 has only 1 major vertex) -> unavailable & loop_area == 0.0
+        let virgin_only_metrics = calculate_metrics_with_weighting(
+            &synthetic_points[..3],
+            "virgin_then_major_loop",
+            None,
+            None,
+            "uniform_sample_average",
+        );
+        assert_eq!(virgin_only_metrics.loop_closure_summary.status, "unavailable");
+        assert_eq!(virgin_only_metrics.loop_area, 0.0);
+
+        // Open half-major path (0..6 stops at -50 mT without closing) -> open & loop_area == 0.0
+        let open_metrics = calculate_metrics_with_weighting(
+            &synthetic_points[..6],
+            "virgin_then_major_loop",
+            None,
+            None,
+            "uniform_sample_average",
+        );
+        assert_eq!(open_metrics.loop_closure_summary.status, "open");
+        assert_eq!(open_metrics.loop_area, 0.0);
     }
 }

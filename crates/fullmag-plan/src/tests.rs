@@ -10180,6 +10180,138 @@ fn adaptive_fdm_geometry_guards_are_cuda_only_and_preserved() {
 }
 
 #[test]
+fn adaptive_fdm_accepts_auto_intent_with_managed_device_override_without_mutating_provenance() {
+    for override_device in ["gpu", "cpu"] {
+        let mut ir = ProblemIR::bootstrap_example();
+        set_adaptive_rk45(&mut ir, fullmag_ir::AdaptiveToleranceModeIR::Advanced);
+        ir.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(),
+            serde_json::json!({"device": "auto"}),
+        );
+        ir.problem_meta.runtime_metadata.insert(
+            "runtime_device_override".into(),
+            serde_json::json!({
+                "device": override_device,
+                "source": "managed_launcher",
+            }),
+        );
+        let planned = plan(&ir).expect("managed device override should qualify auto adaptive FDM");
+        assert_eq!(
+            ir.problem_meta.runtime_metadata["runtime_selection"]["device"],
+            "auto",
+            "authored runtime_selection.device='auto' must be preserved in provenance",
+        );
+        assert_eq!(
+            ir.problem_meta.runtime_metadata["runtime_device_override"]["device"],
+            override_device,
+        );
+        let BackendPlanIR::Fdm(fdm_plan) = planned.backend_plan else {
+            panic!("bootstrap fixture must plan to FDM");
+        };
+        assert!(fdm_plan.adaptive_timestep.is_some());
+        assert_eq!(
+            crate::util::runtime_device_request(&ir),
+            Some(override_device),
+        );
+        assert_eq!(
+            crate::util::runtime_requests_cuda(&ir),
+            override_device == "gpu",
+            "resolved lane must match managed override={override_device}",
+        );
+    }
+
+    let mut auto_cpu_with_cuda_guards = ProblemIR::bootstrap_example();
+    set_adaptive_rk45(
+        &mut auto_cpu_with_cuda_guards,
+        fullmag_ir::AdaptiveToleranceModeIR::Advanced,
+    );
+    auto_cpu_with_cuda_guards
+        .problem_meta
+        .runtime_metadata
+        .insert(
+            "runtime_selection".into(),
+            serde_json::json!({"device": "auto"}),
+        );
+    auto_cpu_with_cuda_guards
+        .problem_meta
+        .runtime_metadata
+        .insert(
+            "runtime_device_override".into(),
+            serde_json::json!({"device": "cpu", "source": "managed_launcher"}),
+        );
+    let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } =
+        &mut auto_cpu_with_cuda_guards.study
+    else {
+        unreachable!()
+    };
+    let fullmag_ir::DynamicsIR::Llg {
+        adaptive_timestep, ..
+    } = dynamics;
+    let adaptive = adaptive_timestep.as_mut().expect("adaptive policy");
+    adaptive.max_spin_rotation = Some(0.2);
+    adaptive.norm_tolerance = Some(1.0e-6);
+    let cpu_guard_err = plan(&auto_cpu_with_cuda_guards)
+        .expect_err("auto+CPU override must reject CUDA-only adaptive guards");
+    assert!(cpu_guard_err.reasons.iter().any(|reason| {
+        reason.contains("max_spin_rotation") && reason.contains("unsupported by CPU FDM")
+    }));
+    assert!(cpu_guard_err.reasons.iter().any(|reason| {
+        reason.contains("norm_tolerance") && reason.contains("unsupported by CPU FDM")
+    }));
+
+    let mut authored_gpu_with_cpu_override = ProblemIR::bootstrap_example();
+    set_adaptive_rk45(
+        &mut authored_gpu_with_cpu_override,
+        fullmag_ir::AdaptiveToleranceModeIR::Advanced,
+    );
+    authored_gpu_with_cpu_override
+        .problem_meta
+        .runtime_metadata
+        .insert(
+            "runtime_selection".into(),
+            serde_json::json!({"device": "gpu"}),
+        );
+    authored_gpu_with_cpu_override
+        .problem_meta
+        .runtime_metadata
+        .insert(
+            "runtime_device_override".into(),
+            serde_json::json!({"device": "cpu", "source": "managed_launcher"}),
+        );
+    let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } =
+        &mut authored_gpu_with_cpu_override.study
+    else {
+        unreachable!()
+    };
+    let fullmag_ir::DynamicsIR::Llg {
+        adaptive_timestep, ..
+    } = dynamics;
+    adaptive_timestep
+        .as_mut()
+        .expect("adaptive policy")
+        .max_spin_rotation = Some(0.2);
+    let planned_gpu = plan(&authored_gpu_with_cpu_override)
+        .expect("authored device='gpu' must not silently fall back to CPU from launcher override");
+    let BackendPlanIR::Fdm(gpu_fdm_plan) = planned_gpu.backend_plan else {
+        panic!("bootstrap fixture must plan to FDM");
+    };
+    assert_eq!(
+        gpu_fdm_plan
+            .adaptive_timestep
+            .as_ref()
+            .and_then(|policy| policy.max_spin_rotation),
+        Some(0.2),
+    );
+    assert_eq!(
+        crate::util::runtime_device_request(&authored_gpu_with_cpu_override),
+        Some("gpu"),
+    );
+    assert!(crate::util::runtime_requests_cuda(
+        &authored_gpu_with_cpu_override
+    ));
+}
+
+#[test]
 fn adaptive_fdm_rejects_brown_thermal_noise_until_sde_replay_is_qualified() {
     let mut ir = ProblemIR::bootstrap_example();
     set_adaptive_rk45(&mut ir, fullmag_ir::AdaptiveToleranceModeIR::Advanced);

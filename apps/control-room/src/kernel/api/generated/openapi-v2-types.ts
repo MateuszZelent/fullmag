@@ -14761,6 +14761,7 @@ export interface components {
             field_vector_A_per_m?: number[] | null;
             has_non_converged_steps?: boolean | null;
             is_reversal_field?: boolean | null;
+            loop_id?: string | null;
             m_avg: number[];
             /** Format: double */
             m_ip: number;
@@ -14797,6 +14798,7 @@ export interface components {
             /** Format: int32 */
             reversal_index?: number | null;
             run_status?: string | null;
+            segment_id?: string | null;
             settle_status?: string | null;
             snapshot_id?: string | null;
             snapshot_json_artifact_ref?: string | null;

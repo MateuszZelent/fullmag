@@ -16,7 +16,9 @@ import {
   buildModeThumbnailPixels,
   formatEigenNumber,
   generateEigensolvePythonSnippet,
+  loadNativeEigenModesForSource,
   openOverlapComparisonPair,
+  parseNativeEigenModesPayload,
   resolveEigensolveBundle,
   resolveSignedStiffnessState,
   selectEigenModeIntoContext,
@@ -159,14 +161,17 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     expect(unsupportedState.badge).toBe("UNSUPPORTED");
     expect(unsupportedState.terms).toHaveLength(0);
 
-    // 3. Explicit user opt-in with loaded vector returns strictly badged `APPROXIMATE (Client)`
+    // 3. Explicit user opt-in with loaded vector returns strictly dimensionless shape diagnostics (ZERO fabricated GHz/mT bars!)
     const approxState = resolveSignedStiffnessState(missingServerMode, vec, {
       allowClientEstimate: true,
       material: DEFAULT_PERMALLOY_PARAMS,
     });
-    expect(approxState.status).toBe("approximate_client");
-    expect(approxState.badge).toBe("APPROXIMATE (Client)");
-    expect(approxState.terms.length).toBeGreaterThanOrEqual(3);
+    expect(approxState.status).toBe("shape_diagnostics");
+    expect(approxState.badge).toBe("SHAPE DIAGNOSTICS (Client)");
+    expect(approxState.terms).toHaveLength(0);
+    expect(approxState.shapeDiagnostics).not.toBeNull();
+    expect(approxState.shapeDiagnostics!.inPlaneFraction).toBeCloseTo(1.0, 5);
+    expect(approxState.shapeDiagnostics!.outOfPlaneFraction).toBeCloseTo(0.0, 5);
 
     // 4. Opt-in WITHOUT a loaded vector stays safely `unsupported`
     const noVecState = resolveSignedStiffnessState(missingServerMode, undefined, {
@@ -281,12 +286,29 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     expect(bundle.overlapMatrix!.matrix[0]![0]).toBeCloseTo(1.0, 5);
     expect(bundle.overlapMatrix!.hybridizations[0]!.overlap).toBeGreaterThan(0.4);
 
-    // Enriched Verba-Korber circular precession ellipticity ~ 1.0 & valid thumbnail grid
+    // Published solver ellipticity (1.05) is PRESERVED instead of overwritten with client defaults,
+    // while modes with missing (NaN) metrics are enriched from their loaded spatial vector!
     const enrichedM0 = bundle.sortedModes.find((m) => m.id === "m-0")!;
-    expect(enrichedM0.ellipticityFactor).toBeCloseTo(1.0, 2);
+    expect(enrichedM0.ellipticityFactor).toBeCloseTo(1.05, 5);
     expect(enrichedM0.thumbnailGrid).not.toBeNull();
     const px = buildModeThumbnailPixels(enrichedM0.thumbnailGrid!);
     expect(px.rgba.length).toBe(px.width * px.height * 4);
+
+    // Mode with missing solver ellipticity gets enriched cleanly to ~1.0 from circular vector
+    const bundleMissingMetrics = resolveEigensolveBundle({
+      activeSource: null,
+      activeDerivedDatasetId: null,
+      registry,
+      loader,
+      sortBy: "frequency",
+      selectedModeId: "m-0",
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      explicitModes: [
+        { ...modes[1]!, ellipticityFactor: Number.NaN, veffRatio: Number.NaN, ipr: Number.NaN },
+      ],
+    });
+    expect(bundleMissingMetrics.sortedModes[0]!.ellipticityFactor).toBeCloseTo(1.0, 2);
 
     // Clicking overlap cell (modeA, modeB) opens Mode A vs B in AnalysisContextStore
     const pair = openOverlapComparisonPair(modes[0]!, modes[1]!, store);
@@ -300,5 +322,116 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     expect(formatEigenNumber(-1.6, 2, "GHz")).toBe("\u22121.60\u2009GHz");
     const py = generateEigensolvePythonSnippet(enrichedM0, 32, 256 * 1024 * 1024);
     expect(py).toContain("def hermitian_overlap");
+  });
+
+  it("loads saved-run native eigen_spectrum manifest with an empty derivedDatasetRegistry and maps frequency_imag_hz -> GHz", async () => {
+    const emptyRegistry = createDerivedDatasetRegistry();
+    const loader = createBoundedModeLruLoader();
+    const savedRun = {
+      kind: "saved-run" as const,
+      id: "saved-run:eig-99",
+      runId: "eig-99",
+      folderPath: "/runs/eig-99",
+      label: "Persisted Eigen Run",
+      discretization: "fem" as const,
+    };
+
+    const loaded = await loadNativeEigenModesForSource(savedRun, {
+      fetchDatasets: async () =>
+        ({
+          schema_version: "1",
+          run_id: "eig-99",
+          items: [
+            {
+              dataset_id: "modal-eigen-stage-0",
+              product_kind: "modal_eigen",
+              title: "Eigenmode Spectrum",
+            },
+          ],
+        }) as unknown as Awaited<ReturnType<NonNullable<Parameters<typeof loadNativeEigenModesForSource>[1]>["fetchDatasets"] extends (...a: never[]) => infer R ? () => R : never>>,
+      fetchDatasetItems: async () =>
+        ({
+          schema_version: "1",
+          run_id: "eig-99",
+          dataset_id: "modal-eigen-stage-0",
+          dataset_revision: "rev-1",
+          limit: 200,
+          total_count: 2,
+          items: [
+            {
+              item_id: "sample-0000/mode-0000",
+              item_kind: "eigen_mode",
+              sample_id: "sample-0000",
+              display_index: 0,
+              frequency_hz: 10.5e9,
+              frequency_imag_hz: 0.105e9,
+              field_ref: {
+                field_id: "mode_field_0",
+                field_revision: "rev-1",
+                resource_key: "m",
+                status: "ready",
+                quantity_id: "eigenmode_0",
+                mesh_ref: { mesh_id: "fem-mesh-1" },
+              },
+            },
+            {
+              item_id: "sample-0000/mode-0001",
+              item_kind: "eigen_mode",
+              sample_id: "sample-0000",
+              display_index: 1,
+              frequency_hz: 14.2e9,
+              frequency_imag_hz: 0.0, // lossless eigenmode!
+            },
+          ],
+        }) as unknown as Awaited<ReturnType<NonNullable<Parameters<typeof loadNativeEigenModesForSource>[1]>["fetchDatasetItems"] extends (...a: never[]) => infer R ? () => R : never>>,
+    });
+
+    expect(loaded.datasetId).toBe("modal-eigen-stage-0");
+    expect(loaded.modes).toHaveLength(2);
+    expect(loaded.modes[0]!.frequencyGHz).toBeCloseTo(10.5, 5);
+    expect(loaded.modes[0]!.imaginaryFrequencyGHz).toBeCloseTo(0.105, 6);
+    expect(loaded.modes[0]!.alphaEff).toBeCloseTo(0.01, 5);
+    expect(loaded.modes[0]!.meshId).toBe("fem-mesh-1");
+    expect(loaded.modes[1]!.imaginaryFrequencyGHz).toBe(0);
+    expect(loaded.modes[1]!.alphaEff).toBe(0);
+    expect(loaded.modes[1]!.lifetimeNs).toBe(Number.POSITIVE_INFINITY);
+
+    // Feeds directly into resolveEigensolveBundle even with empty derivedDatasetRegistry
+    const bundle = resolveEigensolveBundle({
+      activeSource: savedRun,
+      activeDerivedDatasetId: null,
+      registry: emptyRegistry,
+      loader,
+      sortBy: "frequency",
+      selectedModeId: null,
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      explicitModes: loaded.modes,
+    });
+    expect(bundle.hasRealModes).toBe(true);
+    expect(bundle.sortedModes).toHaveLength(2);
+
+    // Direct modal_manifest.rs `samples[].modes[]` parser also maps frequency_real_hz & frequency_imag_hz
+    const manifestModes = parseNativeEigenModesPayload({
+      samples: [
+        {
+          modes: [
+            {
+              mode_id: "sample-0000/mode-0000",
+              raw_mode_index: 0,
+              frequency_real_hz: 9.8e9,
+              frequency_imag_hz: 0.098e9,
+              mode_field_available: true,
+              mode_field_id: "sample_0_mode_0",
+              dominant_polarization: "in_plane",
+            },
+          ],
+        },
+      ],
+    });
+    expect(manifestModes).toHaveLength(1);
+    expect(manifestModes[0]!.frequencyGHz).toBeCloseTo(9.8, 5);
+    expect(manifestModes[0]!.imaginaryFrequencyGHz).toBeCloseTo(0.098, 6);
+    expect(manifestModes[0]!.alphaEff).toBeCloseTo(0.01, 5);
   });
 });

@@ -120,6 +120,12 @@ export interface ModeOverlapInput {
   vector: ComplexModeVector;
   frequencyGHz?: number;
   linewidthFwhmGHz?: number;
+  /** Optional unit equilibrium magnetization direction m_0 for symplectic (Krein-space) overlap. */
+  m0Dir?: readonly [number, number, number];
+  /** Optional mesh/topology identity used to validate that two modes live on the same space. */
+  meshId?: string | null;
+  /** Optional per-mode mass/volume integration weights (validated against vector length). */
+  weights?: ArrayLike<number> | null;
 }
 
 export interface ModeHybridizationPair {
@@ -127,20 +133,29 @@ export interface ModeHybridizationPair {
   j: number;
   idA: string | number;
   idB: string | number;
+  /** Normalized Hermitian Euclidean overlap |<m_i|m_j>| / (||m_i|| ||m_j||) in [0, 1], or NaN if spaces are incompatible. */
   overlap: number;
+  /** Normalized LLG symplectic (Krein-space) overlap |<m_i | i m_0 x m_j>| / sqrt(|Q_ii| |Q_jj|) (unclamped; null if norm vanishes or incompatible). */
+  symplecticOverlap: number | null;
+  /** Non-null when the two modes cannot be inner-producted (mismatched lengths, meshes, weights, or m0). */
+  incompatibleReason?: string | null;
   /** Frequency detuning |f_i - f_j| in GHz (null if frequencies unavailable). */
   detuningGHz: number | null;
-  /** Estimated anticrossing splitting 2g in GHz. */
+  /** Single-field heuristic upper-bound splitting estimate (not a sweep-fitted anticrossing). */
   anticrossingGap2gGHz: number | null;
-  /** Coupling cooperativity C = g^2 / (Gamma_i * Gamma_j) when linewidths are provided. */
+  /** Heuristic coupling cooperativity from single-field overlap estimate. */
   cooperativity: number | null;
+  /** True because anticrossingGap2gGHz is estimated from single-field overlap rather than an avoided-crossing sweep. */
+  isHeuristicGap: boolean;
 }
 
 export interface ModeOverlapMatrixResult {
   size: number;
   ids: Array<string | number>;
-  /** Symmetric N x N matrix of Hermitian overlaps |<m_i|m_j>| / (||m_i|| ||m_j||) in [0, 1]. */
+  /** Symmetric N x N matrix of Hermitian overlaps |<m_i|m_j>| / (||m_i|| ||m_j||) in [0, 1] (NaN for incompatible pairs). */
   matrix: number[][];
+  /** Symmetric N x N matrix of normalized LLG symplectic (Krein-space) overlaps (NaN when symplectic norm vanishes or incompatible). */
+  symplecticMatrix: number[][];
   /** Off-diagonal pairs sorted by descending overlap magnitude. */
   hybridizations: ModeHybridizationPair[];
 }
@@ -301,6 +316,44 @@ export function complexModeVectorFromInterleaved(
  *   - `"phasor"`: harmonic snapshot Re[m~(r) e^(+/- i phi)] (recommended colormap: `rdbu`)
  *   - `"chirality"`: local normalized Stokes s_3(r) in [-1, 1] + ellipticity b/a in [0, 1] (`rdbu`)
  */
+/**
+ * Single shared phasor rotation `(cos(s * phi), sin(s * phi))` for `Re[m~ * exp(i * s * phi)]`
+ * so scalar colormaps, vector arrows, direction maps, and 1D chord cuts always obey the exact
+ * same time-harmonic phasor convention (`exp_minus_i_omega_t` -> `s = -1`, `exp_plus_i_omega_t` -> `s = +1`).
+ */
+export function resolvePhasorTrig(
+  phaseRad: number,
+  phasorConvention: PhasorConvention = "exp_minus_i_omega_t",
+): { readonly phaseSign: 1 | -1; readonly cosP: number; readonly sinP: number } {
+  const phaseSign = phasorAdapter(phasorConvention).phaseAnimationDirection;
+  const rotAngle = phaseSign * phaseRad;
+  return {
+    phaseSign,
+    cosP: Math.cos(rotAngle),
+    sinP: Math.sin(rotAngle),
+  };
+}
+
+/**
+ * Evaluates instantaneous real 3D magnetization vectors `Re[m~ * exp(i * s * phi)]`
+ * packed into `[x0, y0, z0, ...]` using the canonical shared phasor convention.
+ */
+export function rotateComplexVectorsByPhasor(
+  vec: ComplexModeVector,
+  count: number,
+  phaseRad: number,
+  phasorConvention: PhasorConvention = "exp_minus_i_omega_t",
+): Float32Array {
+  const { cosP, sinP } = resolvePhasorTrig(phaseRad, phasorConvention);
+  const out = new Float32Array(count * 3);
+  for (let i = 0; i < count; i += 1) {
+    out[i * 3] = (vec.reX[i] ?? 0) * cosP - (vec.imX[i] ?? 0) * sinP;
+    out[i * 3 + 1] = (vec.reY[i] ?? 0) * cosP - (vec.imY[i] ?? 0) * sinP;
+    out[i * 3 + 2] = (vec.reZ[i] ?? 0) * cosP - (vec.imZ[i] ?? 0) * sinP;
+  }
+  return out;
+}
+
 export function computeModeScalarField(
   vec: ComplexModeVector,
   repr: ModeScalarRepresentation,
@@ -331,10 +384,10 @@ export function computeModeScalarField(
 
   const [e1, e2] = buildTransverseBasis(m0Dir);
   const component = options.component ?? "transverse_1";
-  const phaseSign = phasorAdapter(options.phasorConvention ?? "exp_minus_i_omega_t").phaseAnimationDirection;
-  const rotAngle = phaseSign * phaseRad;
-  const cosP = Math.cos(rotAngle);
-  const sinP = Math.sin(rotAngle);
+  const { cosP, sinP } = resolvePhasorTrig(
+    phaseRad,
+    options.phasorConvention ?? "exp_minus_i_omega_t",
+  );
   const maskGamma = options.phaseMaskGamma ?? 0.65;
 
   const ampArr = new Float64Array(n);
@@ -531,34 +584,46 @@ export function computeModeLocalization(
  * Computes the complete set of global physical diagnostics for a complex mode:
  * Verba-Korber ellipticity, IPR & V_eff/V, effective modal damping alpha_eff,
  * linewidth FWHM, Q factor, lifetime tau, and propagation decay length L_dec.
+ *
+ * Preserves singular symplectic norm (`ellipticityFactor = Infinity`) rather than
+ * clamping to circular `1`, and distinguishes explicit lossless `Im(f) === 0` from
+ * missing `Im(f)` (`null`/`undefined`).
  */
 export function computeGlobalModeMetrics(
   input: GlobalModeMetricsInput,
 ): GlobalModeMetrics {
   const alpha = Math.max(1e-6, input.alpha ?? 0.008);
   const fGHz = Math.max(1e-6, Math.abs(input.frequencyGHz));
-  const rawEllip = computeVerbaKorberEllipticity(
+  const ellipticityFactor = computeVerbaKorberEllipticity(
     input.vector,
     input.m0Dir ?? [0, 0, 1],
     input.weights,
   );
-  const ellipticityFactor = Number.isFinite(rawEllip) ? rawEllip : 1;
   const loc = computeModeLocalization(input.vector, input.weights);
 
-  const alphaEff =
-    input.imaginaryFrequencyGHz != null &&
-    Number.isFinite(input.imaginaryFrequencyGHz) &&
-    Math.abs(input.imaginaryFrequencyGHz) > 0
-      ? Math.abs(input.imaginaryFrequencyGHz) / fGHz
-      : alpha * ellipticityFactor;
+  const hasExplicitImag =
+    input.imaginaryFrequencyGHz != null && Number.isFinite(input.imaginaryFrequencyGHz);
+  const alphaEff = hasExplicitImag
+    ? Math.abs(input.imaginaryFrequencyGHz!) / fGHz
+    : Number.isFinite(ellipticityFactor)
+      ? alpha * ellipticityFactor
+      : Number.NaN;
 
-  const gammaRadPerNs = 2 * Math.PI * fGHz * alphaEff;
-  const linewidthFwhmGHz = 2 * alphaEff * fGHz;
-  const qualityFactor = linewidthFwhmGHz > 0 ? fGHz / linewidthFwhmGHz : Number.POSITIVE_INFINITY;
-  const lifetimeNs = gammaRadPerNs > 0 ? 1 / gammaRadPerNs : Number.POSITIVE_INFINITY;
-  const energyLifetimeNs = 0.5 * lifetimeNs;
+  const gammaRadPerNs = Number.isFinite(alphaEff) ? 2 * Math.PI * fGHz * alphaEff : Number.NaN;
+  const linewidthFwhmGHz = Number.isFinite(alphaEff) ? 2 * alphaEff * fGHz : Number.NaN;
+  const qualityFactor = !Number.isFinite(linewidthFwhmGHz)
+    ? Number.NaN
+    : linewidthFwhmGHz > 0
+      ? fGHz / linewidthFwhmGHz
+      : Number.POSITIVE_INFINITY;
+  const lifetimeNs = !Number.isFinite(gammaRadPerNs)
+    ? Number.NaN
+    : gammaRadPerNs > 0
+      ? 1 / gammaRadPerNs
+      : Number.POSITIVE_INFINITY;
+  const energyLifetimeNs = Number.isFinite(lifetimeNs) ? 0.5 * lifetimeNs : lifetimeNs;
   const decayLengthUm =
-    input.vgKmPerS != null && Number.isFinite(input.vgKmPerS)
+    input.vgKmPerS != null && Number.isFinite(input.vgKmPerS) && Number.isFinite(lifetimeNs)
       ? Math.abs(input.vgKmPerS) * lifetimeNs // km/s * ns = um
       : null;
 
@@ -604,48 +669,200 @@ export function buildSignedStiffnessBreakdown(
 }
 
 /**
- * Computes the symmetric N x N Hermitian mode overlap matrix |<m_i|m_j>| / (||m_i|| ||m_j||),
- * along with estimated anticrossing gaps 2g and cooperativity C for hybridized mode pairs.
+ * Computes the LLG symplectic (Krein-space) sesquilinear inner product:
+ *   Q(m_a, m_b) = <m_a | i * m_0 x m_b> = sum_p w_p * conj(m_a(p)) . (i * m_0 x m_b(p)).
+ * Distinct lossless LLG eigenmodes are strictly symplectically orthogonal (Q = 0),
+ * whereas Hermitian Euclidean overlap is non-zero for elliptical modes.
+ */
+export function computeSymplecticInnerProduct(
+  va: ComplexModeVector,
+  vb: ComplexModeVector,
+  m0Dir: readonly [number, number, number] = [0, 0, 1],
+  weights?: ArrayLike<number> | null,
+): { re: number; im: number; abs: number } {
+  const nPts = Math.min(vectorPointCount(va), vectorPointCount(vb));
+  const m0Len = Math.hypot(m0Dir[0], m0Dir[1], m0Dir[2]);
+  const nx = m0Len > 1e-12 ? m0Dir[0] / m0Len : 0;
+  const ny = m0Len > 1e-12 ? m0Dir[1] / m0Len : 0;
+  const nz = m0Len > 1e-12 ? m0Dir[2] / m0Len : 1;
+
+  let re = 0;
+  let im = 0;
+  for (let p = 0; p < nPts; p++) {
+    const w = weights && p < weights.length ? weights[p]! : 1;
+    const brx = vb.reX[p]!;
+    const bix = vb.imX[p]!;
+    const bry = vb.reY[p]!;
+    const biy = vb.imY[p]!;
+    const brz = vb.reZ[p]!;
+    const biz = vb.imZ[p]!;
+
+    // c = m_0 x m_b
+    const crx = ny * brz - nz * bry;
+    const cix = ny * biz - nz * biy;
+    const cry = nz * brx - nx * brz;
+    const ciy = nz * bix - nx * biz;
+    const crz = nx * bry - ny * brx;
+    const ciz = nx * biy - ny * bix;
+
+    // d = i * c => re(d) = -im(c), im(d) = +re(c)
+    const drx = -cix;
+    const dix = crx;
+    const dry = -ciy;
+    const diy = cry;
+    const drz = -ciz;
+    const diz = crz;
+
+    const arx = va.reX[p]!;
+    const aix = va.imX[p]!;
+    const ary = va.reY[p]!;
+    const aiy = va.imY[p]!;
+    const arz = va.reZ[p]!;
+    const aiz = va.imZ[p]!;
+
+    // conj(a) . d
+    re += w * (arx * drx + aix * dix + ary * dry + aiy * diy + arz * drz + aiz * diz);
+    im += w * (arx * dix - aix * drx + ary * diy - aiy * dry + arz * diz - aiz * drz);
+  }
+  return { re, im, abs: Math.hypot(re, im) };
+}
+
+function normalizeM0Tuple(dir?: readonly [number, number, number]): readonly [number, number, number] {
+  const d = dir ?? [0, 0, 1];
+  const len = Math.hypot(d[0], d[1], d[2]);
+  return len > 1e-12 ? [d[0] / len, d[1] / len, d[2] / len] : [0, 0, 1];
+}
+
+function validateModePairCompatibility(
+  a: ModeOverlapInput,
+  b: ModeOverlapInput,
+  sharedWeights: ArrayLike<number> | null | undefined,
+): string | null {
+  const nA = vectorPointCount(a.vector);
+  const nB = vectorPointCount(b.vector);
+  if (nA === 0 || nB === 0) {
+    return "Empty mode vector.";
+  }
+  if (nA !== nB) {
+    return `Vector length mismatch (${nA} vs ${nB} nodes).`;
+  }
+  if (a.meshId && b.meshId && a.meshId !== b.meshId) {
+    return `Mesh identity mismatch (${a.meshId} vs ${b.meshId}).`;
+  }
+  const wA = a.weights ?? sharedWeights;
+  const wB = b.weights ?? sharedWeights;
+  if (wA && wA.length !== nA) {
+    return `Weight array length (${wA.length}) does not match node count (${nA}).`;
+  }
+  if (wB && wB.length !== nB) {
+    return `Weight array length (${wB.length}) does not match node count (${nB}).`;
+  }
+  if (a.m0Dir && b.m0Dir) {
+    const uA = normalizeM0Tuple(a.m0Dir);
+    const uB = normalizeM0Tuple(b.m0Dir);
+    const diff = Math.hypot(uA[0] - uB[0], uA[1] - uB[1], uA[2] - uB[2]);
+    if (diff > 1e-4) {
+      return "Equilibrium magnetization m0 direction mismatch between modes.";
+    }
+  }
+  return null;
+}
+
+/**
+ * Computes the symmetric N x N Hermitian Euclidean overlap matrix AND the exact
+ * LLG symplectic (Krein-space) overlap matrix |<m_i | i m_0 x m_j>| / sqrt(|Q_ii| |Q_jj|).
+ *
+ * Strictly validates vector length, mesh identity, weight length, and equilibrium `m0Dir`
+ * (never truncates mismatched vectors to a common prefix), keeps singular/missing symplectic
+ * norms as `NaN` (never conflating them with `0` orthogonality), and does not artificially
+ * clamp indefinite Krein-space symplectic overlaps to `1`.
  */
 export function computeModeOverlapMatrix(
   modes: readonly ModeOverlapInput[],
   weights?: ArrayLike<number> | null,
+  defaultM0Dir: readonly [number, number, number] = [0, 0, 1],
 ): ModeOverlapMatrixResult {
   const N = modes.length;
   const ids = modes.map((m) => m.id);
   const norms = new Float64Array(N);
+  const sympNorms = new Float64Array(N);
 
   for (let i = 0; i < N; i++) {
-    const v = modes[i]!.vector;
+    const mode = modes[i]!;
+    const v = mode.vector;
     const nPts = vectorPointCount(v);
+    const wArr = mode.weights ?? weights;
+    const weightsValid = !wArr || wArr.length === nPts;
     let normSq = 0;
-    for (let p = 0; p < nPts; p++) {
-      const w = weights && p < weights.length ? weights[p]! : 1;
-      normSq +=
-        w *
-        (v.reX[p]! * v.reX[p]! +
-          v.imX[p]! * v.imX[p]! +
-          v.reY[p]! * v.reY[p]! +
-          v.imY[p]! * v.imY[p]! +
-          v.reZ[p]! * v.reZ[p]! +
-          v.imZ[p]! * v.imZ[p]!);
+    if (weightsValid) {
+      for (let p = 0; p < nPts; p++) {
+        const w = wArr ? wArr[p]! : 1;
+        normSq +=
+          w *
+          (v.reX[p]! * v.reX[p]! +
+            v.imX[p]! * v.imX[p]! +
+            v.reY[p]! * v.reY[p]! +
+            v.imY[p]! * v.imY[p]! +
+            v.reZ[p]! * v.reZ[p]! +
+            v.imZ[p]! * v.imZ[p]!);
+      }
+      norms[i] = Math.sqrt(normSq);
+      const m0 = mode.m0Dir ?? defaultM0Dir;
+      const qii = computeSymplecticInnerProduct(v, v, m0, wArr);
+      sympNorms[i] = Math.sqrt(qii.abs);
+    } else {
+      norms[i] = Number.NaN;
+      sympNorms[i] = Number.NaN;
     }
-    norms[i] = Math.sqrt(normSq);
   }
 
-  const matrix: number[][] = Array.from({ length: N }, () => new Array<number>(N).fill(0));
+  const matrix: number[][] = Array.from({ length: N }, () => new Array<number>(N).fill(Number.NaN));
+  const symplecticMatrix: number[][] = Array.from({ length: N }, () =>
+    new Array<number>(N).fill(Number.NaN),
+  );
   const hybridizations: ModeHybridizationPair[] = [];
 
   for (let i = 0; i < N; i++) {
-    matrix[i]![i] = norms[i]! > 1e-30 ? 1.0 : 0.0;
-    const va = modes[i]!.vector;
+    matrix[i]![i] = Number.isFinite(norms[i]) && norms[i]! > 1e-30 ? 1.0 : Number.NaN;
+    symplecticMatrix[i]![i] =
+      Number.isFinite(sympNorms[i]) && sympNorms[i]! > 1e-30 ? 1.0 : Number.NaN;
+    const modeA = modes[i]!;
+    const va = modeA.vector;
+    const m0 = modeA.m0Dir ?? defaultM0Dir;
     for (let j = i + 1; j < N; j++) {
-      const vb = modes[j]!.vector;
-      const nPts = Math.min(vectorPointCount(va), vectorPointCount(vb));
+      const modeB = modes[j]!;
+      const vb = modeB.vector;
+      const incompatibleReason = validateModePairCompatibility(modeA, modeB, weights);
+      if (incompatibleReason) {
+        matrix[i]![j] = Number.NaN;
+        matrix[j]![i] = Number.NaN;
+        symplecticMatrix[i]![j] = Number.NaN;
+        symplecticMatrix[j]![i] = Number.NaN;
+        hybridizations.push({
+          i,
+          j,
+          idA: modeA.id,
+          idB: modeB.id,
+          overlap: Number.NaN,
+          symplecticOverlap: null,
+          incompatibleReason,
+          detuningGHz:
+            modeA.frequencyGHz != null && modeB.frequencyGHz != null
+              ? Math.abs(modeA.frequencyGHz - modeB.frequencyGHz)
+              : null,
+          anticrossingGap2gGHz: null,
+          cooperativity: null,
+          isHeuristicGap: true,
+        });
+        continue;
+      }
+
+      const nPts = vectorPointCount(va);
+      const wArr = modeA.weights ?? modeB.weights ?? weights;
       let dotRe = 0;
       let dotIm = 0;
       for (let p = 0; p < nPts; p++) {
-        const w = weights && p < weights.length ? weights[p]! : 1;
+        const w = wArr ? wArr[p]! : 1;
         // Hermitian inner product <va | vb> = sum va^* . vb
         dotRe +=
           w *
@@ -667,48 +884,65 @@ export function computeModeOverlapMatrix(
 
       const denom = norms[i]! * norms[j]!;
       const overlap =
-        denom > 1e-30 ? Math.min(1.0, Math.hypot(dotRe, dotIm) / denom) : 0.0;
+        Number.isFinite(denom) && denom > 1e-30
+          ? Math.min(1.0, Math.hypot(dotRe, dotIm) / denom)
+          : Number.NaN;
+
+      const qij = computeSymplecticInnerProduct(va, vb, m0, wArr);
+      const sympDenom = sympNorms[i]! * sympNorms[j]!;
+      // Do NOT clamp indefinite Krein-space symplectic overlap to 1.0; represent vanished norm as null/NaN.
+      const symplecticOverlap =
+        Number.isFinite(sympDenom) && sympDenom > 1e-30 ? qij.abs / sympDenom : null;
 
       matrix[i]![j] = overlap;
       matrix[j]![i] = overlap;
+      symplecticMatrix[i]![j] = symplecticOverlap ?? Number.NaN;
+      symplecticMatrix[j]![i] = symplecticOverlap ?? Number.NaN;
 
-      const fA = modes[i]!.frequencyGHz;
-      const fB = modes[j]!.frequencyGHz;
+      const fA = modeA.frequencyGHz;
+      const fB = modeB.frequencyGHz;
       const detuningGHz = fA != null && fB != null ? Math.abs(fA - fB) : null;
-      // For two coupled oscillators at finite mixing overlap O = |<A|B>|, minimal anticrossing 2g
-      // scales with detuning & mixing weight: 2g ~ detuning * (2 * O * sqrt(1 - O^2)) when nearly degenerate,
-      // or bounded by detuning * O.
+      // Single-field heuristic upper-bound estimate (exact anticrossing requires a field/k sweep).
       const anticrossingGap2gGHz =
-        detuningGHz != null
-          ? detuningGHz * Math.min(1, 2 * overlap * Math.sqrt(Math.max(0.05, 1 - overlap * overlap)))
+        detuningGHz != null && Number.isFinite(overlap)
+          ? detuningGHz *
+            Math.min(1, 2 * overlap * Math.sqrt(Math.max(0.05, 1 - overlap * overlap)))
           : null;
 
-      const lwA = modes[i]!.linewidthFwhmGHz;
-      const lwB = modes[j]!.linewidthFwhmGHz;
+      const lwA = modeA.linewidthFwhmGHz;
+      const lwB = modeB.linewidthFwhmGHz;
       const cooperativity =
         anticrossingGap2gGHz != null && lwA != null && lwB != null && lwA > 0 && lwB > 0
-          ? Math.pow(0.5 * anticrossingGap2gGHz, 2) / ((0.5 * lwA) * (0.5 * lwB))
+          ? Math.pow(0.5 * anticrossingGap2gGHz, 2) / (0.5 * lwA * (0.5 * lwB))
           : null;
 
       hybridizations.push({
         i,
         j,
-        idA: modes[i]!.id,
-        idB: modes[j]!.id,
+        idA: modeA.id,
+        idB: modeB.id,
         overlap,
+        symplecticOverlap,
+        incompatibleReason: null,
         detuningGHz,
         anticrossingGap2gGHz,
         cooperativity,
+        isHeuristicGap: true,
       });
     }
   }
 
-  hybridizations.sort((a, b) => b.overlap - a.overlap);
+  hybridizations.sort((a, b) => {
+    const oa = Number.isFinite(a.overlap) ? a.overlap : Number.NEGATIVE_INFINITY;
+    const ob = Number.isFinite(b.overlap) ? b.overlap : Number.NEGATIVE_INFINITY;
+    return ob - oa;
+  });
 
   return {
     size: N,
     ids,
     matrix,
+    symplecticMatrix,
     hybridizations,
   };
 }
@@ -1129,11 +1363,18 @@ export function extractModeChordCut(
   positionFraction = 0.5,
   phaseRad = 0,
   m0Dir: readonly [number, number, number] = [0, 0, 1],
+  options: ModeScalarFieldOptions = {},
 ): ModeChordCutResult {
   const frac = Math.max(0, Math.min(1, positionFraction));
-  const phasor = computeModeScalarField(slice.vector, "phasor", phaseRad, m0Dir);
-  const amp = computeModeScalarField(slice.vector, "amplitude", phaseRad, m0Dir);
-  const imField = computeModeScalarField(slice.vector, "phasor", phaseRad + Math.PI / 2, m0Dir);
+  const phasor = computeModeScalarField(slice.vector, "phasor", phaseRad, m0Dir, options);
+  const amp = computeModeScalarField(slice.vector, "amplitude", phaseRad, m0Dir, options);
+  const imField = computeModeScalarField(
+    slice.vector,
+    "phasor",
+    phaseRad + Math.PI / 2,
+    m0Dir,
+    options,
+  );
 
   const count = axis === "u" ? slice.nu : slice.nv;
   const fixedIdx =
