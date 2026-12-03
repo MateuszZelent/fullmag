@@ -20,6 +20,8 @@ pub(crate) mod accepted_terminal_charge;
 mod charge_transport;
 mod eigen;
 mod frequency_domain;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+mod mtj_interfaces;
 mod plan;
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
 mod object_average;
@@ -51,6 +53,9 @@ pub(crate) use charge_transport::{
 pub(crate) use eigen::{gpu_eigen_dense_solve, GpuEigenResult};
 #[cfg(test)]
 pub(crate) use frequency_domain::measured_modal_gpu_attestation_fixture;
+#[allow(unused_imports)]
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) use frequency_domain::solve_native_modal_eigen_with_mtj_extension;
 #[allow(unused_imports)]
 pub(crate) use frequency_domain::{
     solve_native_driven_frequency_response, solve_native_driven_response_contract,
@@ -614,6 +619,94 @@ impl PackedNativeMesh {
         }
     }
 
+    pub(crate) fn normalize_v3_one_owner_material_interfaces(
+        &mut self,
+        mesh: &fullmag_ir::MeshIR,
+    ) {
+        use std::collections::HashMap;
+        fn tri_key(a: u32, b: u32, c: u32) -> [u32; 4] {
+            let mut k = [a, b, c, u32::MAX];
+            k[..3].sort_unstable();
+            k
+        }
+        fn quad_key(a: u32, b: u32, c: u32, d: u32) -> [u32; 4] {
+            let mut k = [a, b, c, d];
+            k.sort_unstable();
+            k
+        }
+
+        let mut face_owners: HashMap<[u32; 4], u32> = HashMap::new();
+        for (cell_idx, cell_type) in mesh.cells.types.iter().enumerate() {
+            let Some(nodes) = mesh.cells.item_nodes(cell_idx) else {
+                continue;
+            };
+            match cell_type {
+                fullmag_ir::FemCellTypeIR::Tet4 if nodes.len() == 4 => {
+                    for f in [
+                        tri_key(nodes[0], nodes[1], nodes[2]),
+                        tri_key(nodes[0], nodes[1], nodes[3]),
+                        tri_key(nodes[1], nodes[2], nodes[3]),
+                        tri_key(nodes[2], nodes[0], nodes[3]),
+                    ] {
+                        *face_owners.entry(f).or_insert(0) += 1;
+                    }
+                }
+                fullmag_ir::FemCellTypeIR::Prism6 if nodes.len() == 6 => {
+                    for f in [
+                        tri_key(nodes[0], nodes[1], nodes[2]),
+                        tri_key(nodes[3], nodes[4], nodes[5]),
+                        quad_key(nodes[0], nodes[1], nodes[4], nodes[3]),
+                        quad_key(nodes[1], nodes[2], nodes[5], nodes[4]),
+                        quad_key(nodes[2], nodes[0], nodes[3], nodes[5]),
+                    ] {
+                        *face_owners.entry(f).or_insert(0) += 1;
+                    }
+                }
+                fullmag_ir::FemCellTypeIR::Pyramid5 if nodes.len() == 5 => {
+                    for f in [
+                        quad_key(nodes[0], nodes[1], nodes[2], nodes[3]),
+                        tri_key(nodes[0], nodes[1], nodes[4]),
+                        tri_key(nodes[1], nodes[2], nodes[4]),
+                        tri_key(nodes[2], nodes[3], nodes[4]),
+                        tri_key(nodes[3], nodes[0], nodes[4]),
+                    ] {
+                        *face_owners.entry(f).or_insert(0) += 1;
+                    }
+                }
+                fullmag_ir::FemCellTypeIR::Hex8 if nodes.len() == 8 => {
+                    for f in [
+                        quad_key(nodes[0], nodes[1], nodes[2], nodes[3]),
+                        quad_key(nodes[4], nodes[5], nodes[6], nodes[7]),
+                        quad_key(nodes[0], nodes[1], nodes[5], nodes[4]),
+                        quad_key(nodes[1], nodes[2], nodes[6], nodes[5]),
+                        quad_key(nodes[2], nodes[3], nodes[7], nodes[6]),
+                        quad_key(nodes[3], nodes[0], nodes[4], nodes[7]),
+                    ] {
+                        *face_owners.entry(f).or_insert(0) += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (facet_idx, role) in self.facet_roles.iter_mut().enumerate() {
+            if *role != ffi::FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE {
+                continue;
+            }
+            let Some(nodes) = mesh.facets.item_nodes(facet_idx) else {
+                continue;
+            };
+            let key = match nodes.len() {
+                3 => tri_key(nodes[0], nodes[1], nodes[2]),
+                4 => quad_key(nodes[0], nodes[1], nodes[2], nodes[3]),
+                _ => continue,
+            };
+            if face_owners.get(&key).copied().unwrap_or(0) == 1 {
+                *role = ffi::FULLMAG_FEM_FACET_ROLE_EXTERIOR;
+            }
+        }
+    }
+
     pub(crate) fn descriptor(&self, mesh: &fullmag_ir::MeshIR) -> ffi::fullmag_fem_mesh_desc {
         ffi::fullmag_fem_mesh_desc {
             abi_version: ffi::FULLMAG_FEM_MESH_DESC_ABI_VERSION,
@@ -696,9 +789,57 @@ fn pack_native_mixed_body_certificate(
     let Some(report) = plan.mesh_build_report.as_ref() else {
         return Ok(None);
     };
-    let Some(certificate) = report.mixed_layer_topology_certificate_v2.as_ref() else {
-        return Ok(None);
-    };
+    let (regions, pairs): (Vec<(&str, u32)>, Vec<(&str, &str, &str, f64)>) =
+        if let Some(certificate) = report.mixed_layer_topology_certificate_v2.as_ref() {
+            (
+                certificate
+                    .magnetic_regions
+                    .iter()
+                    .map(|r| (r.object_id.as_str(), r.body_marker))
+                    .collect(),
+                certificate
+                    .body_separation_pairs
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.body_a.as_str(),
+                            p.body_b.as_str(),
+                            p.contact_state.as_str(),
+                            p.min_gap_m,
+                        )
+                    })
+                    .collect(),
+            )
+        } else if let Some(v3) = report.mixed_layer_topology_certificate_v3.as_ref() {
+            if !v3.body_separation_pairs.iter().all(|pair| {
+                matches!(
+                    pair.contact_state.as_str(),
+                    "separated" | "spacer_coupled"
+                ) && pair.shared_node_count == 0
+                    && pair.min_gap_m > 0.0
+            }) {
+                return Ok(None);
+            }
+            (
+                v3.magnetic_regions
+                    .iter()
+                    .map(|r| (r.object_id.as_str(), r.body_marker))
+                    .collect(),
+                v3.body_separation_pairs
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.body_a.as_str(),
+                            p.body_b.as_str(),
+                            "separated",
+                            p.min_gap_m,
+                        )
+                    })
+                    .collect(),
+            )
+        } else {
+            return Ok(None);
+        };
     if plan.mesh.element_markers.len() != plan.mesh.cells.types.len() {
         return Err(RunError {
             message: "mixed-body certificate requires one element marker per realized cell"
@@ -706,26 +847,25 @@ fn pack_native_mixed_body_certificate(
         });
     }
 
-    let mut body_markers = Vec::with_capacity(certificate.magnetic_regions.len());
+    let mut body_markers = Vec::with_capacity(regions.len());
     let mut body_node_offsets = vec![0u64];
     let mut body_node_indices = Vec::new();
     let mut body_index_by_object = HashMap::new();
-    for (body_index, region) in certificate.magnetic_regions.iter().enumerate() {
+    for (body_index, &(object_id, body_marker)) in regions.iter().enumerate() {
         if body_index_by_object
-            .insert(region.object_id.as_str(), body_index as u32)
+            .insert(object_id, body_index as u32)
             .is_some()
         {
             return Err(RunError {
                 message: format!(
-                    "mixed-body certificate repeats magnetic object '{}'",
-                    region.object_id
+                    "mixed-body certificate repeats magnetic object '{object_id}'"
                 ),
             });
         }
-        body_markers.push(region.body_marker);
+        body_markers.push(body_marker);
         let mut nodes = BTreeSet::new();
         for cell in 0..plan.mesh.cells.types.len() {
-            if plan.mesh.element_markers[cell] != region.body_marker {
+            if plan.mesh.element_markers[cell] != body_marker {
                 continue;
             }
             let cell_nodes = plan.mesh.cells.item_nodes(cell).ok_or_else(|| RunError {
@@ -738,8 +878,7 @@ fn pack_native_mixed_body_certificate(
         if nodes.is_empty() {
             return Err(RunError {
                 message: format!(
-                    "mixed-body certificate body marker {} has no realized cells",
-                    region.body_marker
+                    "mixed-body certificate body marker {body_marker} has no realized cells"
                 ),
             });
         }
@@ -747,21 +886,19 @@ fn pack_native_mixed_body_certificate(
         body_node_offsets.push(body_node_indices.len() as u64);
     }
 
-    let mut pair_body_a = Vec::with_capacity(certificate.body_separation_pairs.len());
-    let mut pair_body_b = Vec::with_capacity(certificate.body_separation_pairs.len());
-    let mut pair_min_gap_m = Vec::with_capacity(certificate.body_separation_pairs.len());
-    let mut pair_contact_state = Vec::with_capacity(certificate.body_separation_pairs.len());
-    for pair in &certificate.body_separation_pairs {
-        let body_a = *body_index_by_object.get(pair.body_a.as_str()).ok_or_else(|| RunError {
+    let mut pair_body_a = Vec::with_capacity(pairs.len());
+    let mut pair_body_b = Vec::with_capacity(pairs.len());
+    let mut pair_min_gap_m = Vec::with_capacity(pairs.len());
+    let mut pair_contact_state = Vec::with_capacity(pairs.len());
+    for (raw_a, raw_b, contact_state, min_gap_m) in pairs {
+        let body_a = *body_index_by_object.get(raw_a).ok_or_else(|| RunError {
             message: format!(
-                "mixed-body separation pair references unknown body '{}'",
-                pair.body_a
+                "mixed-body separation pair references unknown body '{raw_a}'"
             ),
         })?;
-        let body_b = *body_index_by_object.get(pair.body_b.as_str()).ok_or_else(|| RunError {
+        let body_b = *body_index_by_object.get(raw_b).ok_or_else(|| RunError {
             message: format!(
-                "mixed-body separation pair references unknown body '{}'",
-                pair.body_b
+                "mixed-body separation pair references unknown body '{raw_b}'"
             ),
         })?;
         if body_a == body_b {
@@ -776,8 +913,8 @@ fn pack_native_mixed_body_certificate(
         };
         pair_body_a.push(body_a);
         pair_body_b.push(body_b);
-        pair_min_gap_m.push(pair.min_gap_m);
-        pair_contact_state.push(if pair.contact_state == "separated" {
+        pair_min_gap_m.push(min_gap_m);
+        pair_contact_state.push(if contact_state == "separated" {
             ffi::FULLMAG_FEM_MIXED_BODY_CONTACT_SEPARATED
         } else {
             0
@@ -1319,6 +1456,8 @@ pub(crate) struct NativeFemBackend {
     adaptive_max_error: Option<f64>,
     backend_create_wall_time_ns: Option<u64>,
     rotated_dmi_only: bool,
+    has_mtj_interfaces: bool,
+    is_gpu_device: bool,
     /// (core periodic map revision, local node count, map SHA-256); the map is
     /// copied and hashed again only when its native revision changes.
     local_node_map_identity: std::sync::Mutex<Option<(u64, u64, String)>>,
@@ -2692,6 +2831,7 @@ fn make_test_plan() -> fullmag_ir::FemPlanIR {
         gpu_device_index: None,
         mfem_device_string: None,
         use_consistent_mass: None,
+        mtj_interfaces: None,
     }
 }
 
@@ -3113,6 +3253,14 @@ fn project_element_scalars_to_nodes(
     mesh: &fullmag_ir::MeshIR,
     element_values: &[f64],
 ) -> Result<Vec<f64>, RunError> {
+    if mesh
+        .cells
+        .types
+        .iter()
+        .any(|cell_type| *cell_type != fullmag_ir::FemCellTypeIR::Tet4)
+    {
+        return mtj_interfaces::project_mixed_element_scalars_to_nodes(mesh, element_values);
+    }
     let elements = mesh.require_tet4_elements().map_err(|error| RunError {
         message: format!(
             "native FEM DG0 projection requires tet4 cells; mixed-cell execution is unavailable: {error}"
@@ -3198,7 +3346,7 @@ fn project_element_scalars_to_nodes(
 fn resolved_saturation_magnetisation_by_node(
     plan: &fullmag_ir::FemPlanIR,
 ) -> Result<Vec<f64>, RunError> {
-    let values = if let Some(element_values) = plan.ms_element_field.as_deref() {
+    let values = if let Some(element_values) = mtj_interfaces::effective_ms_element_field(plan) {
         project_element_scalars_to_nodes(&plan.mesh, element_values)?
     } else if let Some(node_values) = plan.material.ms_field.as_ref() {
         if node_values.len() != plan.mesh.nodes.len() {
@@ -3771,11 +3919,11 @@ impl NativeFemBackend {
             });
         }
         let backend_create_started = std::time::Instant::now();
+        let has_mtj_interfaces = mtj_interfaces::plan_has_mtj_interfaces(plan);
+        let is_gpu_device = native_fem_plan_requests_gpu_mfem_device(plan);
         // Resolve ownership before runtime marker normalization can merge
         // authored domain markers into magnetic/nonmagnetic attributes.
-        let object_element_indices = plan
-            .ms_element_field
-            .as_ref()
+        let object_element_indices = mtj_interfaces::effective_ms_element_field(plan)
             .map(|_| object_average::object_element_indices(plan))
             .transpose()?;
         configure_managed_openmpi_environment();
@@ -3814,38 +3962,52 @@ impl NativeFemBackend {
             });
         }
         let saturation_magnetisation_by_node = resolved_saturation_magnetisation_by_node(plan)?;
-        let dg0_energy_projection =
-            if plan.enable_exchange && plan.use_consistent_mass == Some(true) {
-                plan.ms_element_field
-                    .as_ref()
-                    .map(|values| -> Result<_, RunError> {
-                        let elements =
-                            plan.mesh
-                                .require_tet4_elements()
-                                .map_err(|error| RunError {
-                                    message: format!(
-                                        "DG0 consistent-mass projection is tet4-only: {error}"
-                                    ),
-                                })?;
-                        Ok(Arc::new(Dg0EnergyProjection {
-                            nodes: plan.mesh.nodes.clone().into(),
-                            elements: elements.into(),
-                            magnetic_elements: plan
-                                .mesh
-                                .element_markers
-                                .iter()
-                                .map(|marker| *marker != 0)
-                                .collect::<Vec<_>>()
-                                .into(),
-                            saturation_magnetisation_by_element: values.clone().into(),
-                        }))
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
+        let dg0_energy_projection = if plan.enable_exchange
+            && plan.use_consistent_mass == Some(true)
+            && plan
+                .mesh
+                .cells
+                .types
+                .iter()
+                .all(|cell_type| *cell_type == fullmag_ir::FemCellTypeIR::Tet4)
+        {
+            mtj_interfaces::effective_ms_element_field(plan)
+                .map(|values| -> Result<_, RunError> {
+                    let elements =
+                        plan.mesh
+                            .require_tet4_elements()
+                            .map_err(|error| RunError {
+                                message: format!(
+                                    "DG0 consistent-mass projection is tet4-only: {error}"
+                                ),
+                            })?;
+                    Ok(Arc::new(Dg0EnergyProjection {
+                        nodes: plan.mesh.nodes.clone().into(),
+                        elements: elements.into(),
+                        magnetic_elements: plan
+                            .mesh
+                            .element_markers
+                            .iter()
+                            .map(|marker| *marker != 0)
+                            .collect::<Vec<_>>()
+                            .into(),
+                        saturation_magnetisation_by_element: values.to_vec().into(),
+                    }))
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let cubic_energy_density = resolved_cubic_energy_density(plan)?;
-        let packed_mesh = PackedNativeMesh::new(&plan.mesh);
+        let mut packed_mesh = PackedNativeMesh::new(&plan.mesh);
+        if plan
+            .mesh_build_report
+            .as_ref()
+            .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+            .is_some()
+        {
+            packed_mesh.normalize_v3_one_owner_material_interfaces(&plan.mesh);
+        }
         let m_flat: Vec<f64> = plan
             .initial_magnetization
             .iter()
@@ -4258,16 +4420,14 @@ impl NativeFemBackend {
                 .kc3_field
                 .as_ref()
                 .map_or(0, |v| v.len() as u64),
-            ms_element_field: plan
-                .ms_element_field
-                .as_deref()
+            ms_element_field: mtj_interfaces::effective_ms_element_field(plan)
                 .map_or(std::ptr::null(), |s| s.as_ptr()),
-            ms_element_field_len: plan.ms_element_field.as_ref().map_or(0, |v| v.len() as u64),
-            a_element_field: plan
-                .a_element_field
-                .as_deref()
+            ms_element_field_len: mtj_interfaces::effective_ms_element_field(plan)
+                .map_or(0, |v| v.len() as u64),
+            a_element_field: mtj_interfaces::effective_a_element_field(plan)
                 .map_or(std::ptr::null(), |s| s.as_ptr()),
-            a_element_field_len: plan.a_element_field.as_ref().map_or(0, |v| v.len() as u64),
+            a_element_field_len: mtj_interfaces::effective_a_element_field(plan)
+                .map_or(0, |v| v.len() as u64),
             has_zhang_li_stt: if has_zhang_li_stt(plan) { 1 } else { 0 },
             has_slonczewski_stt: if has_slonczewski_stt(plan) { 1 } else { 0 },
             stt_current_density_am2: plan.current_density.unwrap_or([0.0, 0.0, 0.0]),
@@ -4380,7 +4540,8 @@ impl NativeFemBackend {
             // FEM-030 fix: pass explicit MFEM device string from plan.
             mfem_device_string: std::ptr::null(), // set below if present
             gpu_demag_mode: native_fem_gpu_demag_mode(plan),
-            // FND-013: pass consistent-mass flag.
+            // FND-013: default to lumped-moment mass even for DG0 Ms so GPU,
+            // relaxation, and MTJ interfaces remain variationally consistent.
             use_consistent_mass: if plan.use_consistent_mass.unwrap_or(false) {
                 1
             } else {
@@ -4535,8 +4696,11 @@ impl NativeFemBackend {
                 && plan.bulk_dmi.is_none()
                 && plan.dind_field.is_none()
                 && plan.dbulk_field.is_none(),
+            has_mtj_interfaces,
+            is_gpu_device,
             local_node_map_identity: std::sync::Mutex::new(None),
         };
+        mtj_interfaces::configure_from_plan(backend.handle, plan)?;
         if let Some(policy) = plan.gpu_bb_preconditioner {
             let rc = unsafe {
                 ffi::fullmag_fem_backend_set_gpu_bb_preconditioner(backend.handle, policy.native_id())
@@ -7333,6 +7497,7 @@ struct NativeFemSessionKey {
     ms_bits: u64,
     a_bits: u64,
     alpha_bits: u64,
+    alpha_field_hash: u64,
     gamma_bits: u64,
     ku1_bits: Option<u64>,
     ku2_bits: Option<u64>,
@@ -7343,6 +7508,7 @@ struct NativeFemSessionKey {
     has_magnetoelastic: bool,
     has_oersted: bool,
     has_spin_torque: bool,
+    mtj_interfaces_signature: u64,
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -7375,6 +7541,18 @@ impl NativeFemSessionKey {
             ms_bits: plan.material.saturation_magnetisation.to_bits(),
             a_bits: plan.material.exchange_stiffness.to_bits(),
             alpha_bits: plan.material.damping.to_bits(),
+            alpha_field_hash: {
+                let mut h: u64 = 0xcbf29ce484222325;
+                if let Some(alpha_field) = plan.material.alpha_field.as_ref() {
+                    h ^= alpha_field.len() as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                    for v in alpha_field {
+                        h ^= v.to_bits();
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                }
+                h
+            },
             gamma_bits: plan.gyromagnetic_ratio.to_bits(),
             ku1_bits: plan.material.uniaxial_anisotropy.map(f64::to_bits),
             ku2_bits: plan.material.uniaxial_anisotropy_k2.map(f64::to_bits),
@@ -7391,6 +7569,7 @@ impl NativeFemSessionKey {
             has_spin_torque: plan.spin_torque_contract.is_some()
                 || has_zhang_li_stt(plan)
                 || has_slonczewski_stt(plan),
+            mtj_interfaces_signature: mtj_interfaces::session_key_signature(plan),
         }
     }
 }
@@ -10072,6 +10251,7 @@ mod tests {
             gpu_device_index: None,
             mfem_device_string: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
         }
     }
 

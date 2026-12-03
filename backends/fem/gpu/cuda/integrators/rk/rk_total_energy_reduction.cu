@@ -10,6 +10,7 @@
 
 #include "context.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_stats.hpp"
+#include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -82,7 +83,13 @@ bool gpu_rk_reduce_total_energy_scalar(
         ctx.dmi.bulk_enabled,
         ctx.magnetoelastic.enabled,
         output);
-    return cuda_ok(cudaPeekAtLastError(), "launch GPU RK total energy scalar reduction", reason);
+    if (!cuda_ok(
+            cudaPeekAtLastError(),
+            "launch GPU RK total energy scalar reduction",
+            reason)) {
+        return false;
+    }
+    return gpu_mtj_reduce_total_energy_inplace(ctx, stream, output, reason);
 }
 
 } // namespace fullmag::fem

@@ -72,8 +72,11 @@ def test_exchange_bias_and_interfacial_anisotropy_validation() -> None:
 
     with pytest.raises(ValueError, match="barrier_thickness"):
         fm.InterfacialAnisotropy(target="fl_cofeb", K_s=1e-3, vcma_xi=30e-15, tunnel_barrier_id="mgo")
-    with pytest.raises(ValueError, match="tunnel_barrier_id"):
-        fm.InterfacialAnisotropy(target="fl_cofeb", K_s=1e-3, vcma_xi=30e-15, barrier_thickness=1e-9)
+    static_vcma = fm.InterfacialAnisotropy(
+        target="fl_cofeb", K_s=1e-3, vcma_xi=30e-15, barrier_thickness=1e-9
+    )
+    assert static_vcma.tunnel_barrier_id is None
+    assert static_vcma.to_ir()["tunnel_barrier_id"] is None
 
 
 def test_tunnel_barrier_and_external_circuit_validations() -> None:

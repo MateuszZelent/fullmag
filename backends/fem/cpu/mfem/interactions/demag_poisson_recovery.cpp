@@ -135,6 +135,9 @@ static void build_recovery_transfer(Context &ctx, DemagRecoveryWorkspace &worksp
     std::array<std::unique_ptr<mfem::SparseMatrix>, 6> staged;
     std::vector<double> physical_weight(static_cast<size_t>(node_count), 0.0);
     std::vector<double> visual_weight(static_cast<size_t>(node_count), 0.0);
+    const bool dg0_lumped = ctx.material_fields.runtime &&
+        ctx.material_fields.runtime->has_elementwise_ms() &&
+        !ctx.exchange.mfem.use_consistent_mass;
     uint64_t bytes = 0, nnz = 0;
     for (int family = 0; family < 2; ++family) {
         for (int component = 0; component < 3; ++component) {
@@ -148,6 +151,9 @@ static void build_recovery_transfer(Context &ctx, DemagRecoveryWorkspace &worksp
                 const bool magnetic = ctx.mesh.magnetic_element_mask.empty() ||
                     ctx.mesh.magnetic_element_mask[static_cast<size_t>(element)] != 0u;
                 if (family == 0 && !magnetic) continue;
+                const double ms_scale = (family == 0 && dg0_lumped)
+                    ? ctx.material_fields.runtime->realization().ms_a_per_m(static_cast<size_t>(element))
+                    : 1.0;
                 cpu_transfer_element_dofs(state_fes, element, state_dofs);
                 cpu_transfer_element_dofs(potential_fes, element, potential_dofs);
                 const auto *state_fe = state_fes.GetFE(element);
@@ -172,9 +178,9 @@ static void build_recovery_transfer(Context &ctx, DemagRecoveryWorkspace &worksp
                     if (!center_tetra) state_fe->CalcShape(point, shape);
                     for (int j = 0; j < state_dofs.Size(); ++j) {
                         const int node = transfer_dof_index(state_dofs[j]);
-                        const double weight = center_tetra
+                        const double weight = (center_tetra
                             ? jacobian / 6.0 / state_dofs.Size()
-                            : point.weight * jacobian * shape(j);
+                            : point.weight * jacobian * shape(j)) * ms_scale;
                         if (!std::isfinite(weight)) {
                             throw std::runtime_error("Poisson demag recovery requires finite combined quadrature weights");
                         }
@@ -325,6 +331,10 @@ static bool recover_demag_poisson_field_impl(
         }
     };
 
+    const bool dg0_lumped = ctx.material_fields.runtime &&
+        ctx.material_fields.runtime->has_elementwise_ms() &&
+        !ctx.exchange.mfem.use_consistent_mass;
+
     auto accumulate_element = [&](int elem,
                                   std::vector<double> &field_accum,
                                   std::vector<double> &weight_accum,
@@ -383,6 +393,9 @@ static bool recover_demag_poisson_field_impl(
             }
 
             const double node_weight = elem_volume / static_cast<double>(state_ndof);
+            const double phys_ms = (magnetic_element && dg0_lumped)
+                ? ctx.material_fields.runtime->realization().ms_a_per_m(static_cast<size_t>(elem))
+                : 1.0;
             for (int i = 0; i < state_ndof; ++i) {
                 const int gdof = state_dofs[i] >= 0
                     ? state_dofs[i] : -1 - state_dofs[i];
@@ -407,10 +420,10 @@ static bool recover_demag_poisson_field_impl(
                         field_accum,
                         weight_accum,
                         node,
-                        hx,
-                        hy,
-                        hz,
-                        node_weight,
+                        hx * phys_ms,
+                        hy * phys_ms,
+                        hz * phys_ms,
+                        node_weight * phys_ms,
                         atomic_updates);
                 }
             }
@@ -420,6 +433,9 @@ static bool recover_demag_poisson_field_impl(
         // General path for higher-order elements: quadrature-based recovery.
         const mfem::IntegrationRule &ir =
             *demag_recovery_workspace->rules_by_element[elem];
+        const double phys_ms = (magnetic_element && dg0_lumped)
+            ? ctx.material_fields.runtime->realization().ms_a_per_m(static_cast<size_t>(elem))
+            : 1.0;
 
         state_shape.SetSize(state_ndof);
         dshape.SetSize(potential_ndof, 3);
@@ -472,10 +488,10 @@ static bool recover_demag_poisson_field_impl(
                         field_accum,
                         weight_accum,
                         node,
-                        hx,
-                        hy,
-                        hz,
-                        phi_w,
+                        hx * phys_ms,
+                        hy * phys_ms,
+                        hz * phys_ms,
+                        phi_w * phys_ms,
                         atomic_updates);
                 }
             }

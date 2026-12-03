@@ -166,6 +166,7 @@ std::uint64_t hash_material_membership(const Context &ctx)
     hash_scalar(state, ctx.material_fields.material.saturation_magnetisation);
     hash_vector(state, ctx.material_fields.Ms_field);
     hash_vector(state, ctx.material_fields.Ms_element_field);
+    hash_scalar(state, ctx.exchange.mfem.use_consistent_mass);
     if (ctx.material_fields.runtime && ctx.material_fields.runtime->has_elementwise_ms()) {
         for (size_t element = 0; element < ctx.mesh.n_elements; ++element) {
             hash_scalar(state, ctx.material_fields.runtime->realization().ms_a_per_m(element));

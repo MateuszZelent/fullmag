@@ -473,6 +473,7 @@ fn exact_producer_fixture_for_plan(modal_plan: FemEigenPlanIR) -> ExactProducerF
             max_h_demag_difference_a_per_m: 0.0,
             max_h_ext_difference_a_per_m: 0.0,
             max_h_anisotropy_difference_a_per_m: with_declared_ku.then_some(0.0),
+            max_h_mtj_difference_a_per_m: None,
             max_h_eff_difference_a_per_m: 0.0,
             max_phi_difference_a: 0.0,
             field_absolute_tolerance_a_per_m:
@@ -865,6 +866,7 @@ fn relax_source_plan_from_eigen(plan: &FemEigenPlanIR) -> fullmag_ir::FemPlanIR 
         gpu_device_index: None,
         mfem_device_string: None,
         use_consistent_mass: None,
+        mtj_interfaces: plan.mtj_interfaces.clone(),
     }
 }
 
@@ -4113,6 +4115,7 @@ pub(super) fn minimal_native_modal_plan() -> FemEigenPlanIR {
         k0_kittel_validation: None,
         solver_policy: None,
         magnetostatic_bc: Default::default(),
+        mtj_interfaces: None,
     }
 }
 

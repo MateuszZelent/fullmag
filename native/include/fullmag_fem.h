@@ -4831,4 +4831,7 @@ FULLMAG_FEM_API void fullmag_fem_steady_transport_session_destroy_v1(
 }
 #endif
 
+#include "fullmag_fem_mtj_interfaces.h"
+#include "fullmag_fem_mtj_eigen.h"
+
 #endif

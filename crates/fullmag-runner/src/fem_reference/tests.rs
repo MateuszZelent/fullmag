@@ -111,6 +111,7 @@ fn make_test_plan(enable_demag: bool) -> FemPlanIR {
         mfem_device_string: None,
         dmi_interface_normal: None,
         use_consistent_mass: None,
+        mtj_interfaces: None,
     }
 }
 
@@ -290,6 +291,7 @@ fn make_box_demag_plan() -> FemPlanIR {
         mfem_device_string: None,
         dmi_interface_normal: None,
         use_consistent_mass: None,
+        mtj_interfaces: None,
     }
 }
 
@@ -484,6 +486,7 @@ fn make_shared_domain_airbox_demag_plan() -> FemPlanIR {
         mfem_device_string: None,
         dmi_interface_normal: None,
         use_consistent_mass: None,
+        mtj_interfaces: None,
     }
 }
 

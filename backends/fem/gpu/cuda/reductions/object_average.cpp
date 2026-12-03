@@ -21,21 +21,25 @@ bool prepare_membership_shape(
         return false;
     }
     const uint64_t extent = std::max(node_count, element_count);
-    if (extent > state.membership.max_size() || extent > state.preparation.max_size()) {
+    if (extent > state.membership.max_size() || extent > state.preparation.max_size() ||
+        node_count > state.node_weights_scratch.max_size()) {
         error = "GPU object average membership extent exceeds vector max_size";
         return false;
     }
     const size_t size = static_cast<size_t>(extent);
     const bool reshape = state.membership_node_count != node_count ||
-        state.membership_element_count != element_count || state.membership.size() != size;
+        state.membership_element_count != element_count || state.membership.size() != size ||
+        state.node_weights_scratch.size() != static_cast<size_t>(node_count);
     if (!reshape) {
         std::fill(state.membership.begin(), state.membership.end(), uint8_t{0});
         return true;
     }
     try {
         std::vector<uint8_t> membership(size, uint8_t{0});
+        std::vector<double> node_weights_scratch(static_cast<size_t>(node_count), 0.0);
         state.preparation.reserve(size);
         state.membership.swap(membership);
+        state.node_weights_scratch.swap(node_weights_scratch);
         state.preparation_limit = size;
     } catch (const std::exception &exception) {
         error = std::string("GPU object average membership setup failed: ") + exception.what();
@@ -45,6 +49,7 @@ bool prepare_membership_shape(
     state.membership_element_count = element_count;
     for (auto &entry : state.entries) { entry.valid = false; }
     state.dependencies_valid = false;
+    state.dependency_material_hash = 0;
     return true;
 }
 
@@ -67,7 +72,9 @@ void gpu_object_average_free(GpuObjectAverageState &state)
     std::vector<double>().swap(state.dependency_weights);
     std::vector<uint64_t>().swap(state.dependency_ordinals);
     std::vector<GpuObjectAverageRecord>().swap(state.dependency_records);
+    std::vector<double>().swap(state.node_weights_scratch);
     state.dependencies_valid = false;
+    state.dependency_material_hash = 0;
     state.record_generation_passes = 0;
     state.membership_node_count = 0;
     state.membership_element_count = 0;
@@ -212,7 +219,8 @@ int gpu_object_average(Context &ctx, const uint32_t *indices, uint64_t count,
             return FULLMAG_FEM_ERR_INTERNAL;
         }
         if (state.membership_node_count != nodes || state.membership_element_count != elements ||
-            state.membership.size() != std::max(nodes, elements)) {
+            state.membership.size() != std::max(nodes, elements) ||
+            state.node_weights_scratch.size() != nodes) {
             error = std::string(prefix) + " requires setup-prepared node/element membership shape";
             return FULLMAG_FEM_ERR_INTERNAL;
         }
@@ -232,18 +240,23 @@ int gpu_object_average(Context &ctx, const uint32_t *indices, uint64_t count,
                 }
             } else {
                 const auto &realization = runtime->realization();
-                const auto &active = realization.active_element_ordinals();
-                if (active.size() != state.dependency_ordinals.size()) { return false; }
-                for (size_t i = 0; i < active.size(); ++i) {
-                    if (active[i] != state.dependency_ordinals[i]) { return false; }
-                    const auto &topology = realization.element_topology(active[i]);
-                    const auto &record = state.dependency_records[i];
-                    // Keep volume and Ms separately: products alone can hide
-                    // a topology/material change in direct Context callers.
-                    if (record.weight != topology.volume_m3 ||
-                        state.dependency_weights[i] != realization.ms_a_per_m(active[i])) { return false; }
-                    for (size_t local = 0; local < 4; ++local) {
-                        if (record.nodes[local] != topology.node_ids[local]) { return false; }
+                if (state.dependency_material_hash != realization.material_realization_hash()) {
+                    return false;
+                }
+                if (!realization.has_mixed_topology()) {
+                    const auto &active = realization.active_element_ordinals();
+                    if (active.size() != state.dependency_ordinals.size()) { return false; }
+                    for (size_t i = 0; i < active.size(); ++i) {
+                        if (active[i] != state.dependency_ordinals[i]) { return false; }
+                        const auto &topology = realization.element_topology(active[i]);
+                        const auto &record = state.dependency_records[i];
+                        // Keep volume and Ms separately: products alone can hide
+                        // a topology/material change in direct Context callers.
+                        if (record.weight != topology.volume_m3 ||
+                            state.dependency_weights[i] != realization.ms_a_per_m(active[i])) { return false; }
+                        for (size_t local = 0; local < 4; ++local) {
+                            if (record.nodes[local] != topology.node_ids[local]) { return false; }
+                        }
                     }
                 }
             }
@@ -290,18 +303,46 @@ int gpu_object_average(Context &ctx, const uint32_t *indices, uint64_t count,
                 }
             } else {
                 const auto &realization = runtime->realization();
-                for (size_t element : realization.active_element_ordinals()) {
-                    const auto &topology = realization.element_topology(element);
-                    bool included = element_set ? member(element) : true;
-                    if (!element_set) {
-                        for (auto node : topology.node_ids) { included = included && member(node); }
+                if (realization.has_mixed_topology()) {
+                    std::fill_n(state.node_weights_scratch.begin(), nodes, 0.0);
+                    for (size_t element : realization.active_element_ordinals()) {
+                        const auto &topology = realization.mixed_element_topology(element);
+                        bool included = element_set ? member(element) : true;
+                        if (!element_set) {
+                            for (size_t local = 0; local < topology.arity; ++local) {
+                                included = included && member(topology.node_ids[local]);
+                            }
+                        }
+                        if (!included) { continue; }
+                        const double ms_e = realization.ms_a_per_m(element);
+                        for (size_t local = 0; local < topology.arity; ++local) {
+                            const size_t node = static_cast<size_t>(topology.node_ids[local]);
+                            state.node_weights_scratch[node] += ms_e * topology.nodal_volumes_m3[local];
+                        }
                     }
-                    if (!included) { continue; }
-                    GpuObjectAverageRecord record{};
-                    record.count = 4;
-                    record.weight = realization.ms_a_per_m(element) * topology.volume_m3;
-                    for (int local = 0; local < 4; ++local) { record.nodes[local] = static_cast<uint32_t>(topology.node_ids[local]); }
-                    if (!emit(record)) { return false; }
+                    for (size_t node = 0; node < nodes; ++node) {
+                        const double weight = state.node_weights_scratch[node];
+                        if (!std::isfinite(weight) || weight <= 0.0) { continue; }
+                        GpuObjectAverageRecord record{};
+                        record.nodes[0] = static_cast<uint32_t>(node);
+                        record.count = 1;
+                        record.weight = weight;
+                        if (!emit(record)) { return false; }
+                    }
+                } else {
+                    for (size_t element : realization.active_element_ordinals()) {
+                        const auto &topology = realization.element_topology(element);
+                        bool included = element_set ? member(element) : true;
+                        if (!element_set) {
+                            for (auto node : topology.node_ids) { included = included && member(node); }
+                        }
+                        if (!included) { continue; }
+                        GpuObjectAverageRecord record{};
+                        record.count = 4;
+                        record.weight = realization.ms_a_per_m(element) * topology.volume_m3;
+                        for (int local = 0; local < 4; ++local) { record.nodes[local] = static_cast<uint32_t>(topology.node_ids[local]); }
+                        if (!emit(record)) { return false; }
+                    }
                 }
             }
             return true;
@@ -358,6 +399,9 @@ int gpu_object_average(Context &ctx, const uint32_t *indices, uint64_t count,
                 hit->element_set = element_set;
                 if (!state.dependencies_valid) {
                     state.dependencies_dg0 = dg0;
+                    state.dependency_material_hash = dg0
+                        ? runtime->realization().material_realization_hash()
+                        : 0;
                     if (!dg0) {
                         state.dependency_weights.resize(nodes);
                         state.dependency_ordinals.clear();
@@ -365,6 +409,10 @@ int gpu_object_average(Context &ctx, const uint32_t *indices, uint64_t count,
                         for (size_t node = 0; node < nodes; ++node) {
                             state.dependency_weights[node] = nodal_weight(node);
                         }
+                    } else if (runtime->realization().has_mixed_topology()) {
+                        state.dependency_ordinals.clear();
+                        state.dependency_records.clear();
+                        state.dependency_weights.clear();
                     } else {
                         const auto &realization = runtime->realization();
                         const auto &active = realization.active_element_ordinals();

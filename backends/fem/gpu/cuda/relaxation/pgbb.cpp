@@ -29,6 +29,7 @@
 #include "cpu/mfem/relaxation/relaxation_math.hpp"
 #include "gpu/cuda/relaxation/direct_energy_increment.hpp"
 #include "gpu/cuda/relaxation/pgbb_kernels.hpp"
+#include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 #include "gpu/cuda/reductions/reduction_kernels.hpp"
 #include "src/relaxation_numerics.hpp"
 
@@ -63,7 +64,9 @@ bool gpu_relax_pgbb_field_reuse_key(
         ctx.oersted.has_stage_callback ||
         ctx.stage_transport.has_stage_callback ||
         (ctx.oersted.has_cylinder && ctx.oersted.time_dep_kind != 0u) ||
-        (ctx.sot.enabled && ctx.sot.envelope_kind != FULLMAG_FEM_TIME_CONSTANT)) {
+        (ctx.sot.enabled && ctx.sot.envelope_kind != FULLMAG_FEM_TIME_CONSTANT) ||
+        (ctx.interfacial_anisotropy.enabled &&
+         ctx.interfacial_anisotropy.m_dependent_nonvariational)) {
         return false;
     }
     if (ctx.demag.enabled &&
@@ -194,7 +197,9 @@ bool gpu_relax_pgbb_field_reuse_key(
     material_fields_digest = mix(material_fields_digest, bits(ctx.material_fields.material.saturation_magnetisation));
     material_fields_digest = mix(material_fields_digest, bits(ctx.material_fields.material.exchange_stiffness));
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Ms_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Ms_element_field);
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.A_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.A_element_field);
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Ku_field);
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Ku2_field);
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Kc1_field);
@@ -287,6 +292,7 @@ bool gpu_relax_pgbb_field_reuse_key(
         bits(ctx.oersted.current),
         oersted_digest,
         material_fields_digest,
+        gpu_mtj_interfaces_signature(ctx),
     };
     return true;
 #else
@@ -677,12 +683,15 @@ bool gpu_relax_compute_current_metrics(
     }
 
     std::array<double, FEM_GPU_SCALAR_RESULT_SLOTS> packed_scalars{};
+    const size_t current_read_count = gpu_mtj_any_variational_active(ctx)
+        ? FEM_GPU_SCALAR_RESULT_SLOTS
+        : kGpuPgbbCurrentPackedScalarCount;
     if (!gpu_rk_read_control_scalar_results(
             ctx,
             stream,
             "cudaMemcpyAsync GPU projected-gradient BB packed current snapshot/gradient metrics device->host",
             packed_scalars.data(),
-            kGpuPgbbCurrentPackedScalarCount,
+            current_read_count,
             reason)) {
         return false;
     }
@@ -901,6 +910,12 @@ int gpu_relax_projected_gradient_bb_step(
         error = reason;
         return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
+    if (ctx.interfacial_anisotropy.enabled &&
+        ctx.interfacial_anisotropy.m_dependent_nonvariational) {
+        error =
+            "GPU projected-gradient BB relaxation refuses m-dependent non-variational BarrierVoltageView";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
 
     auto &gpu = ctx.gpu_state.device;
     gpu_relax_reset_step_diagnostics(gpu.relaxation);
@@ -962,6 +977,9 @@ int gpu_relax_projected_gradient_bb_step(
             error = reason;
             return FULLMAG_FEM_ERR_INTERNAL;
         }
+        if (gpu_mtj_any_variational_active(ctx)) {
+            out_stats.total_energy_joules = current_snapshot.total_energy_j;
+        }
         gpu_rk_note_completed_final_reductions(ctx);
         out_stats.step = ctx.state.step_count;
         out_stats.time_seconds = 0.0;
@@ -990,6 +1008,9 @@ int gpu_relax_projected_gradient_bb_step(
         if (!gpu_rk_finalize_step_stats_control_readback(ctx, out_stats, reason)) {
             error = reason;
             return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        if (gpu_mtj_any_variational_active(ctx)) {
+            out_stats.total_energy_joules = current_snapshot.total_energy_j;
         }
         out_stats.max_rhs_amplitude = 0.0;
         const bool degenerate_gradient_stagnation =
@@ -1260,6 +1281,9 @@ int gpu_relax_projected_gradient_bb_step(
                 error = reason;
                 return FULLMAG_FEM_ERR_INTERNAL;
             }
+            if (gpu_mtj_any_variational_active(ctx)) {
+                out_stats.total_energy_joules = current_snapshot.total_energy_j;
+            }
             out_stats.step = ctx.state.step_count;
             out_stats.time_seconds = 0.0;
             out_stats.dt_seconds = 0.0;
@@ -1398,6 +1422,9 @@ int gpu_relax_projected_gradient_bb_step(
     out_stats.rejected_attempts = backtracks;
     out_stats.rhs_evaluations =
         logical_rhs_evaluations + refinement_rhs_evaluations;
+    if (gpu_mtj_any_variational_active(ctx)) {
+        out_stats.total_energy_joules = accepted_trial_snapshot.total_energy_j;
+    }
     const double accepted_energy_delta_upper_j =
         last_direct_difference.delta_joules +
         last_direct_difference.roundoff_bound_joules;

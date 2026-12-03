@@ -3332,14 +3332,25 @@ impl MeshIR {
         allow_identity: bool,
     ) -> Result<PeriodicMeshCertificateV6IR, Vec<String>> {
         let mut errors = Vec::new();
-        let boundary_faces = match self.require_tri3_boundary_faces() {
-            Ok(faces) => faces,
-            Err(error) => {
-                errors.push(format!("periodic v6 certification is tri3-only: {error}"));
-                Vec::new()
+        let boundary_faces = if !allow_identity {
+            match self.require_tri3_boundary_faces() {
+                Ok(faces) => faces,
+                Err(error) => {
+                    errors.push(format!("periodic v6 certification is tri3-only: {error}"));
+                    Vec::new()
+                }
             }
+        } else {
+            Vec::new()
         };
-        if let Err(error) = self.require_tet4_elements() {
+        if allow_identity {
+            if self.cells.types.is_empty() || self.element_markers.len() != self.cells.types.len() {
+                errors.push(
+                    "open identity v6 certification requires non-empty cells and matching element_markers"
+                        .to_string(),
+                );
+            }
+        } else if let Err(error) = self.require_tet4_elements() {
             errors.push(format!("periodic v6 certification is tet4-only: {error}"));
         }
         if !allow_identity && self.periodic_boundary_pairs.is_empty() {
@@ -3586,35 +3597,34 @@ impl MeshIR {
 
         let (classes, class_errors) = periodic_equivalence_classes(self);
         errors.extend(class_errors);
-        let magnetic_node_count = self
-            .require_tet4_elements()
-            .ok()
-            .filter(|cells| cells.len() == self.element_markers.len())
-            .map(|cells| {
-                let mut magnetic_mask = vec![false; self.nodes.len()];
-                for (cell, marker) in cells.iter().zip(&self.element_markers) {
-                    if *marker != 0 {
-                        for node in cell {
+        let magnetic_node_count = if self.cells.types.len() == self.element_markers.len() {
+            let mut magnetic_mask = vec![false; self.nodes.len()];
+            for (cell_idx, marker) in self.element_markers.iter().enumerate() {
+                if *marker != 0 {
+                    if let Some(cell_nodes) = self.cells.item_nodes(cell_idx) {
+                        for node in cell_nodes {
                             if let Some(value) = magnetic_mask.get_mut(*node as usize) {
                                 *value = true;
                             }
                         }
                     }
                 }
-                let prefix = magnetic_mask.iter().take_while(|value| **value).count();
-                if magnetic_mask[prefix..].iter().any(|value| *value) {
-                    errors.push(
-                        "periodic v6 magnetic nodes do not form an exact leading prefix"
-                            .to_string(),
-                    );
-                }
-                if prefix == 0 && !self.nodes.is_empty() {
-                    self.nodes.len()
-                } else {
-                    prefix
-                }
-            })
-            .unwrap_or(self.nodes.len());
+            }
+            let prefix = magnetic_mask.iter().take_while(|value| **value).count();
+            if magnetic_mask[prefix..].iter().any(|value| *value) {
+                errors.push(
+                    "periodic v6 magnetic nodes do not form an exact leading prefix"
+                        .to_string(),
+                );
+            }
+            if prefix == 0 && !self.nodes.is_empty() {
+                self.nodes.len()
+            } else {
+                prefix
+            }
+        } else {
+            self.nodes.len()
+        };
         let (magnetic_classes, magnetic_class_errors) =
             periodic_equivalence_classes_with_node_limit(self, magnetic_node_count);
         errors.extend(magnetic_class_errors);
@@ -4337,7 +4347,7 @@ fn mapped_jacobian_scaled_jacobian(coordinates: &[[f64; 3]], derivatives: &[[f64
     }
 }
 
-pub(crate) fn cell_jacobian_determinants(
+pub fn cell_jacobian_determinants(
     cell_type: FemCellTypeIR,
     coordinates: &[[f64; 3]],
 ) -> Vec<f64> {
@@ -4458,7 +4468,7 @@ pub(crate) fn cell_jacobian_determinants(
 /// Return the normalized mapped-Jacobian samples used by the mixed-topology
 /// quality certificate. Non-tetrahedral cells are evaluated in their native
 /// isoparametric topology rather than decomposed into substitute tetrahedra.
-pub(crate) fn cell_scaled_jacobians(
+pub fn cell_scaled_jacobians(
     cell_type: FemCellTypeIR,
     coordinates: &[[f64; 3]],
 ) -> Vec<f64> {

@@ -43,6 +43,8 @@ struct GpuObjectAverageState {
     std::vector<double> dependency_weights;
     std::vector<uint64_t> dependency_ordinals;
     std::vector<GpuObjectAverageRecord> dependency_records;
+    std::vector<double> node_weights_scratch;
+    uint64_t dependency_material_hash = 0;
     bool dependencies_valid = false;
     bool dependencies_dg0 = false;
     uint64_t membership_node_count = 0;

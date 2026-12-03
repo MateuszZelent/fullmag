@@ -137,7 +137,155 @@ void require_coefficient(
     }
 }
 
+constexpr std::array<std::array<double, 3>, 6> kTriangleDegree4Barycentric = {{
+    {0.108103018168070227362, 0.445948490915964886319, 0.445948490915964886319},
+    {0.445948490915964886319, 0.108103018168070227362, 0.445948490915964886319},
+    {0.445948490915964886319, 0.445948490915964886319, 0.108103018168070227362},
+    {0.816847572980458513081, 0.091576213509770743459, 0.091576213509770743459},
+    {0.091576213509770743459, 0.816847572980458513081, 0.091576213509770743459},
+    {0.091576213509770743459, 0.091576213509770743459, 0.816847572980458513081},
+}};
+constexpr std::array<double, 6> kTriangleDegree4Weights = {
+    0.223381589678011465695,
+    0.223381589678011465695,
+    0.223381589678011465695,
+    0.109951743655321867638,
+    0.109951743655321867638,
+    0.109951743655321867638,
+};
+// 3-point Gauss-Legendre on [0, 1], exact up to degree 5.
+constexpr std::array<double, 3> kIntervalGl3Nodes = {
+    0.112701665379258311482073460021760,
+    0.5,
+    0.887298334620741688517926539978240,
+};
+constexpr std::array<double, 3> kIntervalGl3Weights = {
+    0.277777777777777777777777777777778,
+    0.444444444444444444444444444444444,
+    0.277777777777777777777777777777778,
+};
+
+double det3_cols(
+    const std::array<double, 3> &c0,
+    const std::array<double, 3> &c1,
+    const std::array<double, 3> &c2) noexcept
+{
+    return c0[0] * (c1[1] * c2[2] - c1[2] * c2[1])
+         - c0[1] * (c1[0] * c2[2] - c1[2] * c2[0])
+         + c0[2] * (c1[0] * c2[1] - c1[1] * c2[0]);
+}
+
 } // namespace
+
+bool build_mixed_p1_element_topology(
+    MixedElementKind kind,
+    const std::uint64_t *node_ids,
+    std::size_t arity,
+    const double *nodes_xyz,
+    std::size_t node_count,
+    MixedP1ElementMaterialTopology &out_topology)
+{
+    out_topology = {};
+    out_topology.kind = kind;
+    out_topology.arity = arity;
+    if (node_ids == nullptr || nodes_xyz == nullptr || arity == 0u || arity > 8u) {
+        return false;
+    }
+    for (std::size_t i = 0; i < arity; ++i) {
+        if (node_ids[i] >= node_count) {
+            return false;
+        }
+        out_topology.node_ids[i] = node_ids[i];
+    }
+    const auto pt = [nodes_xyz](std::uint64_t id) -> std::array<double, 3> {
+        const std::size_t b = static_cast<std::size_t>(id) * 3u;
+        return {nodes_xyz[b + 0u], nodes_xyz[b + 1u], nodes_xyz[b + 2u]};
+    };
+
+    if (kind == MixedElementKind::tet4) {
+        if (arity != 4u) {
+            return false;
+        }
+        const auto p0 = pt(node_ids[0]), p1 = pt(node_ids[1]),
+                   p2 = pt(node_ids[2]), p3 = pt(node_ids[3]);
+        const double vol = std::abs(det3_cols(
+            {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]},
+            {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]},
+            {p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]})) / 6.0;
+        if (!std::isfinite(vol) || vol <= 0.0) {
+            return false;
+        }
+        out_topology.volume_m3 = vol;
+        for (std::size_t a = 0; a < 4u; ++a) {
+            out_topology.nodal_volumes_m3[a] = vol * 0.25;
+            for (std::size_t b = 0; b < 4u; ++b) {
+                out_topology.mass_matrix_m3[a * 4u + b] =
+                    (a == b ? 2.0 : 1.0) * vol / 20.0;
+            }
+        }
+        return true;
+    }
+
+    if (kind == MixedElementKind::prism6) {
+        if (arity != 6u) {
+            return false;
+        }
+        std::array<std::array<double, 3>, 6> verts{};
+        for (std::size_t a = 0; a < 6u; ++a) {
+            verts[a] = pt(node_ids[a]);
+        }
+        double total_vol = 0.0;
+        for (std::size_t t = 0; t < kTriangleDegree4Barycentric.size(); ++t) {
+            const double l0 = kTriangleDegree4Barycentric[t][0];
+            const double l1 = kTriangleDegree4Barycentric[t][1];
+            const double l2 = kTriangleDegree4Barycentric[t][2];
+            const double wt = kTriangleDegree4Weights[t];
+            for (std::size_t z = 0; z < kIntervalGl3Nodes.size(); ++z) {
+                const double zeta = kIntervalGl3Nodes[z];
+                const double omz = 1.0 - zeta;
+                const std::array<double, 6> n = {
+                    l0 * omz, l1 * omz, l2 * omz,
+                    l0 * zeta, l1 * zeta, l2 * zeta,
+                };
+                const std::array<double, 6> dn_xi = {
+                    -omz, omz, 0.0, -zeta, zeta, 0.0,
+                };
+                const std::array<double, 6> dn_eta = {
+                    -omz, 0.0, omz, -zeta, 0.0, zeta,
+                };
+                const std::array<double, 6> dn_zeta = {
+                    -l0, -l1, -l2, l0, l1, l2,
+                };
+                std::array<double, 3> j_xi{}, j_eta{}, j_zeta{};
+                for (std::size_t a = 0; a < 6u; ++a) {
+                    for (std::size_t c = 0; c < 3u; ++c) {
+                        j_xi[c] += dn_xi[a] * verts[a][c];
+                        j_eta[c] += dn_eta[a] * verts[a][c];
+                        j_zeta[c] += dn_zeta[a] * verts[a][c];
+                    }
+                }
+                const double det_j = std::abs(det3_cols(j_xi, j_eta, j_zeta));
+                const double wq = 0.5 * wt * kIntervalGl3Weights[z] * det_j;
+                total_vol += wq;
+                for (std::size_t a = 0; a < 6u; ++a) {
+                    out_topology.nodal_volumes_m3[a] += wq * n[a];
+                    for (std::size_t b = 0; b < 6u; ++b) {
+                        out_topology.mass_matrix_m3[a * 6u + b] += wq * n[a] * n[b];
+                    }
+                }
+            }
+        }
+        if (!std::isfinite(total_vol) || total_vol <= 0.0) {
+            return false;
+        }
+        out_topology.volume_m3 = total_vol;
+        return true;
+    }
+
+    // Nonmagnetic air transition elements (e.g. pyramid5/hex8) stay inactive.
+    out_topology.volume_m3 = 0.0;
+    return true;
+}
 
 P1TetrahedralMaterialRealization::P1TetrahedralMaterialRealization(
     std::size_t node_count,
@@ -234,12 +382,105 @@ P1TetrahedralMaterialRealization::P1TetrahedralMaterialRealization(
     material_realization_hash_ = digest;
 }
 
+P1TetrahedralMaterialRealization::P1TetrahedralMaterialRealization(
+    std::size_t node_count,
+    std::vector<MixedP1ElementMaterialTopology> elements,
+    std::vector<std::size_t> active_element_ordinals,
+    MaterialCoefficientValues ms,
+    MaterialCoefficientValues a)
+    : node_count_(node_count),
+      mixed_elements_(std::move(elements)),
+      is_mixed_(true),
+      active_element_ordinals_(std::move(active_element_ordinals)),
+      ms_(std::move(ms)),
+      a_(std::move(a))
+{
+    active_element_ordinals_sorted_ = std::is_sorted(
+        active_element_ordinals_.begin(), active_element_ordinals_.end());
+    if (node_count_ == 0u) {
+        throw std::invalid_argument("material realization requires node_count > 0");
+    }
+    if (mixed_elements_.empty()) {
+        throw std::invalid_argument("mixed material realization requires at least one element");
+    }
+    if (active_element_ordinals_.empty()) {
+        throw std::invalid_argument("material realization requires a non-empty active-element scope");
+    }
+    for (std::size_t element = 0; element < mixed_elements_.size(); ++element) {
+        const auto &topo = mixed_elements_[element];
+        if (topo.arity == 0u || topo.arity > 8u) {
+            throw std::invalid_argument("mixed element has invalid arity");
+        }
+        for (std::size_t a = 0; a < topo.arity; ++a) {
+            if (topo.node_ids[a] >= node_count_) {
+                throw std::invalid_argument("mixed element references node outside node_count");
+            }
+            for (std::size_t p = 0; p < a; ++p) {
+                if (topo.node_ids[a] == topo.node_ids[p]) {
+                    throw std::invalid_argument("mixed element has duplicate node ID");
+                }
+            }
+        }
+    }
+    for (std::size_t i = 0; i < active_element_ordinals_.size(); ++i) {
+        const std::size_t ordinal = active_element_ordinals_[i];
+        if (ordinal >= mixed_elements_.size()) {
+            throw std::invalid_argument("active-element scope ordinal out of bounds");
+        }
+        const auto &topo = mixed_elements_[ordinal];
+        if (topo.kind == MixedElementKind::inactive_nonmagnetic ||
+            !std::isfinite(topo.volume_m3) || topo.volume_m3 <= 0.0) {
+            throw std::invalid_argument(
+                "active mixed element requires tet4 or prism6 geometry with positive volume");
+        }
+        for (std::size_t p = 0; p < i; ++p) {
+            if (ordinal == active_element_ordinals_[p]) {
+                throw std::invalid_argument("active-element scope contains a duplicate ordinal");
+            }
+        }
+    }
+
+    require_coefficient(
+        ms_, node_count_, mixed_elements_.size(), active_element_ordinals_, true, "Ms");
+    require_coefficient(
+        a_, node_count_, mixed_elements_.size(), active_element_ordinals_, false, "A");
+
+    std::uint64_t digest = kFnvOffsetBasis;
+    hash_u64(digest, kMaterialRealizationContractVersion + 1ULL);
+    hash_u64(digest, static_cast<std::uint64_t>(node_count_));
+    hash_u64(digest, static_cast<std::uint64_t>(mixed_elements_.size()));
+    for (std::size_t element = 0; element < mixed_elements_.size(); ++element) {
+        const auto &topo = mixed_elements_[element];
+        hash_u64(digest, static_cast<std::uint64_t>(element));
+        hash_u64(digest, static_cast<std::uint64_t>(topo.kind));
+        hash_u64(digest, static_cast<std::uint64_t>(topo.arity));
+        for (std::size_t a = 0; a < topo.arity; ++a) {
+            hash_u64(digest, topo.node_ids[a]);
+        }
+        hash_double(digest, topo.volume_m3);
+    }
+    hash_u64(digest, static_cast<std::uint64_t>(active_element_ordinals_.size()));
+    for (const std::size_t ordinal : active_element_ordinals_) {
+        hash_u64(digest, static_cast<std::uint64_t>(ordinal));
+    }
+    const auto hash_coefficient = [&digest](const MaterialCoefficientValues &coefficient) {
+        hash_u64(digest, static_cast<std::uint64_t>(coefficient.location));
+        hash_u64(digest, static_cast<std::uint64_t>(coefficient.values.size()));
+        for (const double value : coefficient.values) {
+            hash_double(digest, value);
+        }
+    };
+    hash_coefficient(ms_);
+    hash_coefficient(a_);
+    material_realization_hash_ = digest;
+}
+
 std::size_t P1TetrahedralMaterialRealization::node_count() const noexcept {
     return node_count_;
 }
 
 std::size_t P1TetrahedralMaterialRealization::element_count() const noexcept {
-    return elements_.size();
+    return is_mixed_ ? mixed_elements_.size() : elements_.size();
 }
 
 const std::vector<std::size_t> &P1TetrahedralMaterialRealization::active_element_ordinals() const noexcept {
@@ -249,7 +490,55 @@ const std::vector<std::size_t> &P1TetrahedralMaterialRealization::active_element
 const P1TetrahedronMaterialTopology &P1TetrahedralMaterialRealization::element_topology(
     std::size_t element_ordinal) const
 {
+    if (is_mixed_) {
+        throw std::logic_error("tetrahedral element_topology accessor unavailable on mixed realization");
+    }
     return elements_.at(element_ordinal);
+}
+
+bool P1TetrahedralMaterialRealization::has_mixed_topology() const noexcept {
+    return is_mixed_;
+}
+
+const MixedP1ElementMaterialTopology &P1TetrahedralMaterialRealization::mixed_element_topology(
+    std::size_t element_ordinal) const
+{
+    if (!is_mixed_) {
+        throw std::logic_error("mixed_element_topology accessor unavailable on tetrahedral-only realization");
+    }
+    return mixed_elements_.at(element_ordinal);
+}
+
+std::vector<double> P1TetrahedralMaterialRealization::ms_weighted_nodal_mass() const {
+    std::vector<double> weights(node_count_, 0.0);
+    for (const std::size_t element : active_element_ordinals_) {
+        const auto get_ms = [&](std::uint64_t node) -> double {
+            switch (ms_.location) {
+            case MaterialCoefficientLocation::element_dg0:
+                return ms_.values[element];
+            case MaterialCoefficientLocation::nodal_p1:
+                return ms_.values[static_cast<std::size_t>(node)];
+            case MaterialCoefficientLocation::uniform:
+                return ms_.values[0];
+            }
+            return 0.0;
+        };
+        if (is_mixed_) {
+            const auto &topo = mixed_elements_[element];
+            for (std::size_t a = 0; a < topo.arity; ++a) {
+                const std::uint64_t node = topo.node_ids[a];
+                weights[static_cast<std::size_t>(node)] += get_ms(node) * topo.nodal_volumes_m3[a];
+            }
+        } else {
+            const auto &topo = elements_[element];
+            const double nodal_vol = topo.volume_m3 * 0.25;
+            for (std::size_t a = 0; a < 4u; ++a) {
+                const std::uint64_t node = topo.node_ids[a];
+                weights[static_cast<std::size_t>(node)] += get_ms(node) * nodal_vol;
+            }
+        }
+    }
+    return weights;
 }
 
 MaterialCoefficientLocation P1TetrahedralMaterialRealization::ms_location() const noexcept {
@@ -293,17 +582,30 @@ double P1TetrahedralMaterialRealization::ms_weighted_mass_bilinear(
     require_p1_extent(right_p1_nodal_values, node_count_, "right P1 nodal values");
     double result = 0.0;
     for (const std::size_t element : active_element_ordinals_) {
-        double local = 0.0;
-        for (std::size_t i = 0; i < 4; ++i) {
-            const double left = left_p1_nodal_values[
-                static_cast<std::size_t>(elements_[element].node_ids[i])];
-            for (std::size_t j = 0; j < 4; ++j) {
-                const double right = right_p1_nodal_values[
-                    static_cast<std::size_t>(elements_[element].node_ids[j])];
-                local += (i == j ? 2.0 : 1.0) * left * right;
+        if (is_mixed_) {
+            const auto &topo = mixed_elements_[element];
+            double local = 0.0;
+            for (std::size_t i = 0; i < topo.arity; ++i) {
+                const double left = left_p1_nodal_values[static_cast<std::size_t>(topo.node_ids[i])];
+                for (std::size_t j = 0; j < topo.arity; ++j) {
+                    const double right = right_p1_nodal_values[static_cast<std::size_t>(topo.node_ids[j])];
+                    local += topo.mass_matrix_m3[i * topo.arity + j] * left * right;
+                }
             }
+            result += ms_.values[element] * local;
+        } else {
+            double local = 0.0;
+            for (std::size_t i = 0; i < 4; ++i) {
+                const double left = left_p1_nodal_values[
+                    static_cast<std::size_t>(elements_[element].node_ids[i])];
+                for (std::size_t j = 0; j < 4; ++j) {
+                    const double right = right_p1_nodal_values[
+                        static_cast<std::size_t>(elements_[element].node_ids[j])];
+                    local += (i == j ? 2.0 : 1.0) * left * right;
+                }
+            }
+            result += ms_.values[element] * elements_[element].volume_m3 * local / 20.0;
         }
-        result += ms_.values[element] * elements_[element].volume_m3 * local / 20.0;
     }
     return result;
 }
@@ -328,20 +630,40 @@ P1TetrahedralMaterialRealization::ms_weighted_aos3_mass_bilinear_termwise(
     require_aos3_extent(right_aos3_nodal_values, node_count_, "right AOS-3 nodal values");
     Aos3MassBilinearTermwiseResult result;
     for (const std::size_t element : active_element_ordinals_) {
-        const double element_weight =
-            ms_.values[element] * elements_[element].volume_m3 / 20.0;
-        for (std::size_t i = 0; i < 4; ++i) {
-            const std::size_t left_base = static_cast<std::size_t>(elements_[element].node_ids[i]) * 3u;
-            for (std::size_t j = 0; j < 4; ++j) {
-                const std::size_t right_base = static_cast<std::size_t>(elements_[element].node_ids[j]) * 3u;
-                const double pair_weight = element_weight * (i == j ? 2.0 : 1.0);
-                for (std::size_t component = 0; component < 3u; ++component) {
-                    const double term = pair_weight *
-                        left_aos3_nodal_values[left_base + component] *
-                        right_aos3_nodal_values[right_base + component];
-                    result.value += term;
-                    result.absolute_term_sum += std::abs(term);
-                    ++result.scalar_term_count;
+        if (is_mixed_) {
+            const auto &topo = mixed_elements_[element];
+            const double element_ms = ms_.values[element];
+            for (std::size_t i = 0; i < topo.arity; ++i) {
+                const std::size_t left_base = static_cast<std::size_t>(topo.node_ids[i]) * 3u;
+                for (std::size_t j = 0; j < topo.arity; ++j) {
+                    const std::size_t right_base = static_cast<std::size_t>(topo.node_ids[j]) * 3u;
+                    const double pair_weight = element_ms * topo.mass_matrix_m3[i * topo.arity + j];
+                    for (std::size_t component = 0; component < 3u; ++component) {
+                        const double term = pair_weight *
+                            left_aos3_nodal_values[left_base + component] *
+                            right_aos3_nodal_values[right_base + component];
+                        result.value += term;
+                        result.absolute_term_sum += std::abs(term);
+                        ++result.scalar_term_count;
+                    }
+                }
+            }
+        } else {
+            const double element_weight =
+                ms_.values[element] * elements_[element].volume_m3 / 20.0;
+            for (std::size_t i = 0; i < 4; ++i) {
+                const std::size_t left_base = static_cast<std::size_t>(elements_[element].node_ids[i]) * 3u;
+                for (std::size_t j = 0; j < 4; ++j) {
+                    const std::size_t right_base = static_cast<std::size_t>(elements_[element].node_ids[j]) * 3u;
+                    const double pair_weight = element_weight * (i == j ? 2.0 : 1.0);
+                    for (std::size_t component = 0; component < 3u; ++component) {
+                        const double term = pair_weight *
+                            left_aos3_nodal_values[left_base + component] *
+                            right_aos3_nodal_values[right_base + component];
+                        result.value += term;
+                        result.absolute_term_sum += std::abs(term);
+                        ++result.scalar_term_count;
+                    }
                 }
             }
         }
@@ -376,10 +698,10 @@ P1TetrahedralMaterialRealization::ms_weighted_aos3_average_reduction_for_element
     std::vector<std::size_t> element_ordinals) const
 {
     for (const std::size_t element : element_ordinals) {
-        if (element >= elements_.size()) {
+        if (element >= element_count()) {
             throw std::invalid_argument(
                 "element-set membership contains an element outside element_count=" +
-                std::to_string(elements_.size()));
+                std::to_string(element_count()));
         }
     }
     std::sort(element_ordinals.begin(), element_ordinals.end());
@@ -409,6 +731,34 @@ P1TetrahedralMaterialRealization::reduce_ms_weighted_aos3_average(
 
     MsWeightedAos3AverageReduction result;
     const auto accumulate_element = [&](const std::size_t element) {
+        if (is_mixed_) {
+            const auto &topo = mixed_elements_[element];
+            if (node_member_mask != nullptr) {
+                bool inside = true;
+                for (std::size_t a = 0; a < topo.arity; ++a) {
+                    inside = inside && (*node_member_mask)[static_cast<std::size_t>(topo.node_ids[a])] != 0u;
+                }
+                if (!inside) {
+                    return;
+                }
+            }
+            const double element_ms = ms_.values[element];
+            result.denominator += element_ms * topo.volume_m3;
+            for (std::size_t a = 0; a < topo.arity; ++a) {
+                const std::size_t base = static_cast<std::size_t>(topo.node_ids[a]) * 3u;
+                const double nodal_weight = element_ms * topo.nodal_volumes_m3[a];
+                for (std::size_t component = 0; component < 3u; ++component) {
+                    const double value = aos3_nodal_values[base + component];
+                    if (!std::isfinite(value)) {
+                        throw std::invalid_argument(
+                            "AOS-3 nodal values contain NaN/Inf at value " +
+                            std::to_string(base + component));
+                    }
+                    result.weighted_component_integrals[component] += nodal_weight * value;
+                }
+            }
+            return;
+        }
         if (node_member_mask != nullptr) {
             bool inside = true;
             for (const std::uint64_t node : elements_[element].node_ids) {

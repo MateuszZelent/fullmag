@@ -580,6 +580,7 @@ mod tests {
             k0_kittel_validation: None,
             solver_policy: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
         }
     }
 

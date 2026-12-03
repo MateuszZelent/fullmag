@@ -31,6 +31,7 @@ pub mod mesh_hints;
 pub mod mesh_policy;
 pub mod mixed_certificate;
 pub mod mixed_certificate_v2;
+pub mod mixed_certificate_v3;
 pub mod native_indexed_geometry;
 pub mod model;
 pub mod mtj;
@@ -38,9 +39,11 @@ pub use mtj::{
     AxialCapSelectorIR, BoxFaceSelectorIR, ExchangeBiasAfModelIR, ExchangeBiasInterfaceIR,
     ExternalCircuitIR, ExternalCircuitTopologyIR, InterfacialAnisotropyIR,
     InterlayerExchangeCouplingIR, MultilayerAxisIR, ResolvedFdmExchangeBiasIR,
-    ResolvedFdmInterfacialAnisotropyIR, ResolvedFdmInterlayerCouplingIR, SurfaceSelectorIR,
-    TunnelBarrierFormulationIR, TunnelBarrierInterfaceIR, TunnelBreakdownPolicyIR,
-    TunnelRefreshModeIR, VoronoiAxisDistributionIR, VoronoiParameterFieldIR, MTJ_SCHEMA_VERSION,
+    ResolvedFdmInterfacialAnisotropyIR, ResolvedFdmInterlayerCouplingIR,
+    ResolvedFemExchangeBiasIR, ResolvedFemInterfacialAnisotropyIR, ResolvedFemInterlayerCouplingIR,
+    ResolvedFemMtjInterfacesIR, SurfaceSelectorIR, TunnelBarrierFormulationIR,
+    TunnelBarrierInterfaceIR, TunnelBreakdownPolicyIR, TunnelRefreshModeIR,
+    VoronoiAxisDistributionIR, VoronoiParameterFieldIR, MTJ_SCHEMA_VERSION,
 };
 pub mod output_storage;
 pub mod object_binding;
@@ -95,6 +98,17 @@ pub use mesh_policy::*;
 pub use mixed_certificate::*;
 pub use mixed_certificate_v2::{
     mixed_v2_body_material_field_digest, mixed_v2_node_order_digest,
+};
+pub use mixed_certificate_v3::{
+    cell_volume, mixed_v3_body_material_field_digest, mixed_v3_body_material_values_are_valid,
+    mixed_v3_certificate_digest, mixed_v3_deterministic_inputs, mixed_v3_element_order_digest,
+    mixed_v3_interface_marker_digest, mixed_v3_node_order_digest,
+    mixed_v3_scalar_tie_pairs_digest, validate_mixed_layer_topology_certificate_v3_against_mesh,
+    BodyMaterialFieldV3IR, BodyPairContactV3IR, ExactSweepEvidenceV3IR, InterfaceFacetPairV3IR,
+    InterfaceMarkerV3IR, InterfaceSingleFacetV3IR, MagneticRegionV3IR,
+    MixedLayerTopologyCertificateV3IR, SpacerRegionV3IR, MIXED_CERTIFICATE_V3_SCHEMA_VERSION,
+    MIXED_V3_GMSH_VERSION, MIXED_V3_QUALITY_METRIC, MIXED_V3_SCALED_JACOBIAN_P05_MIN,
+    MIXED_V3_STRATEGY_BODY_ONLY, MIXED_V3_STRATEGY_SHARED_AIRBOX,
 };
 pub use model::*;
 pub use output_storage::*;
@@ -4855,9 +4869,24 @@ fn validate_mtj_problem_extensions(problem: &ProblemIR, errors: &mut Vec<String>
             ));
         }
     }
+    let allow_fem_prescribed_vcma = problem.backend_policy.requested_backend == BackendTarget::Fem
+        && problem
+            .problem_meta
+            .runtime_metadata
+            .get("mtj_prescribed_barrier_voltage_v")
+            .is_some_and(|raw| {
+                raw.as_f64().is_some_and(f64::is_finite)
+                    || raw.as_object().is_some_and(|map| {
+                        map.values().any(|v| v.as_f64().is_some_and(f64::is_finite))
+                    })
+            });
     let mut ipma_ids = std::collections::HashSet::new();
     for (idx, ipma) in problem.interfacial_anisotropies.iter().enumerate() {
-        ipma.validate(&format!("interfacial_anisotropies[{idx}]"), errors);
+        ipma.validate_with_context(
+            &format!("interfacial_anisotropies[{idx}]"),
+            allow_fem_prescribed_vcma,
+            errors,
+        );
         if !ipma_ids.insert(ipma.id.as_str()) {
             errors.push(format!(
                 "duplicate interfacial_anisotropies id '{}'",

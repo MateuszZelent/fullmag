@@ -272,6 +272,9 @@ struct CpuPublishedFieldBuffers {
     std::vector<double> transport;
     std::vector<double> thermal_draw;
     std::vector<double> thermal_field;
+    std::vector<double> mtj_iec;
+    std::vector<double> mtj_eb;
+    std::vector<double> mtj_ipma;
 
     uint64_t prepare_like(const Context &ctx)
     {
@@ -299,6 +302,9 @@ struct CpuPublishedFieldBuffers {
         resize(transport, ctx.stage_transport.torque_xyz_per_s);
         resize(thermal_draw, ctx.thermal_brown.xi_xyz);
         resize(thermal_field, ctx.thermal_brown.h_xyz);
+        resize(mtj_iec, ctx.interlayer_exchange.h_xyz);
+        resize(mtj_eb, ctx.exchange_bias.h_xyz);
+        resize(mtj_ipma, ctx.interfacial_anisotropy.h_xyz);
         return allocations;
     }
 
@@ -321,6 +327,9 @@ struct CpuPublishedFieldBuffers {
         transport.swap(ctx.stage_transport.torque_xyz_per_s);
         thermal_draw.swap(ctx.thermal_brown.xi_xyz);
         thermal_field.swap(ctx.thermal_brown.h_xyz);
+        mtj_iec.swap(ctx.interlayer_exchange.h_xyz);
+        mtj_eb.swap(ctx.exchange_bias.h_xyz);
+        mtj_ipma.swap(ctx.interfacial_anisotropy.h_xyz);
     }
 };
 
@@ -337,6 +346,12 @@ struct CpuStepScalarSnapshot {
     double anisotropy_energy_joules = 0.0;
     double magnetoelastic_energy_joules = 0.0;
     double dmi_energy_joules = 0.0;
+    double mtj_iec_energy_joules = 0.0;
+    double mtj_iec_max_field_apm = 0.0;
+    double mtj_eb_energy_joules = 0.0;
+    double mtj_eb_max_field_apm = 0.0;
+    double mtj_ipma_energy_joules = 0.0;
+    double mtj_ipma_max_field_apm = 0.0;
     double zeeman_last_evaluation_time_s = 0.0;
     uint64_t zeeman_regional_drive_revision = 0;
     uint64_t oersted_stage_identity = 0;
@@ -393,6 +408,12 @@ struct RkStepTransaction::Impl {
         cpu_scalars.magnetoelastic_energy_joules =
             ctx.magnetoelastic.energy_joules;
         cpu_scalars.dmi_energy_joules = ctx.dmi.energy_joules;
+        cpu_scalars.mtj_iec_energy_joules = ctx.interlayer_exchange.energy_joules;
+        cpu_scalars.mtj_iec_max_field_apm = ctx.interlayer_exchange.max_field_apm;
+        cpu_scalars.mtj_eb_energy_joules = ctx.exchange_bias.energy_joules;
+        cpu_scalars.mtj_eb_max_field_apm = ctx.exchange_bias.max_field_apm;
+        cpu_scalars.mtj_ipma_energy_joules = ctx.interfacial_anisotropy.energy_joules;
+        cpu_scalars.mtj_ipma_max_field_apm = ctx.interfacial_anisotropy.max_field_apm;
         cpu_scalars.zeeman_last_evaluation_time_s =
             ctx.zeeman.last_evaluation_time_s;
         cpu_scalars.zeeman_regional_drive_revision =
@@ -454,6 +475,15 @@ struct RkStepTransaction::Impl {
         oersted = ctx.oersted;
         stage_transport = ctx.stage_transport;
         thermal_brown = ctx.thermal_brown;
+        mtj_iec_h_xyz = ctx.interlayer_exchange.h_xyz;
+        mtj_iec_energy_joules = ctx.interlayer_exchange.energy_joules;
+        mtj_iec_max_field_apm = ctx.interlayer_exchange.max_field_apm;
+        mtj_eb_h_xyz = ctx.exchange_bias.h_xyz;
+        mtj_eb_energy_joules = ctx.exchange_bias.energy_joules;
+        mtj_eb_max_field_apm = ctx.exchange_bias.max_field_apm;
+        mtj_ipma_h_xyz = ctx.interfacial_anisotropy.h_xyz;
+        mtj_ipma_energy_joules = ctx.interfacial_anisotropy.energy_joules;
+        mtj_ipma_max_field_apm = ctx.interfacial_anisotropy.max_field_apm;
         transfer_audit = ctx.transfer_audit.audit;
         gpu_residency = ctx.gpu_state.device.residency;
         gpu_fsal_valid = ctx.gpu_state.device.rk.fsal_valid;
@@ -560,6 +590,9 @@ struct RkStepTransaction::Impl {
         add(vector_payload_bytes(stage_transport.torque_xyz_per_s));
         add(vector_payload_bytes(thermal_brown.xi_xyz));
         add(vector_payload_bytes(thermal_brown.h_xyz));
+        add(vector_payload_bytes(mtj_iec_h_xyz));
+        add(vector_payload_bytes(mtj_eb_h_xyz));
+        add(vector_payload_bytes(mtj_ipma_h_xyz));
         add(vector_payload_bytes(gpu_hybrid_stage_m));
         add(vector_payload_bytes(gpu_hybrid_demag));
         add(vector_payload_bytes(cpu_k0));
@@ -601,6 +634,12 @@ struct RkStepTransaction::Impl {
             ctx.magnetoelastic.energy_joules =
                 cpu_scalars.magnetoelastic_energy_joules;
             ctx.dmi.energy_joules = cpu_scalars.dmi_energy_joules;
+            ctx.interlayer_exchange.energy_joules = cpu_scalars.mtj_iec_energy_joules;
+            ctx.interlayer_exchange.max_field_apm = cpu_scalars.mtj_iec_max_field_apm;
+            ctx.exchange_bias.energy_joules = cpu_scalars.mtj_eb_energy_joules;
+            ctx.exchange_bias.max_field_apm = cpu_scalars.mtj_eb_max_field_apm;
+            ctx.interfacial_anisotropy.energy_joules = cpu_scalars.mtj_ipma_energy_joules;
+            ctx.interfacial_anisotropy.max_field_apm = cpu_scalars.mtj_ipma_max_field_apm;
             ctx.zeeman.last_evaluation_time_s =
                 cpu_scalars.zeeman_last_evaluation_time_s;
             ctx.zeeman.regional_drive_revision =
@@ -666,6 +705,15 @@ struct RkStepTransaction::Impl {
         ctx.oersted = oersted;
         ctx.stage_transport = stage_transport;
         ctx.thermal_brown = thermal_brown;
+        ctx.interlayer_exchange.h_xyz = mtj_iec_h_xyz;
+        ctx.interlayer_exchange.energy_joules = mtj_iec_energy_joules;
+        ctx.interlayer_exchange.max_field_apm = mtj_iec_max_field_apm;
+        ctx.exchange_bias.h_xyz = mtj_eb_h_xyz;
+        ctx.exchange_bias.energy_joules = mtj_eb_energy_joules;
+        ctx.exchange_bias.max_field_apm = mtj_eb_max_field_apm;
+        ctx.interfacial_anisotropy.h_xyz = mtj_ipma_h_xyz;
+        ctx.interfacial_anisotropy.energy_joules = mtj_ipma_energy_joules;
+        ctx.interfacial_anisotropy.max_field_apm = mtj_ipma_max_field_apm;
         ctx.transfer_audit.audit = transfer_audit;
         ctx.gpu_state.device.residency = gpu_residency;
         ctx.gpu_state.device.rk.fsal_valid = gpu_fsal_valid;
@@ -740,6 +788,15 @@ struct RkStepTransaction::Impl {
     OerstedRuntimeState oersted;
     TransportStageRuntimeState stage_transport;
     ThermalBrownRuntimeState thermal_brown;
+    std::vector<double> mtj_iec_h_xyz;
+    double mtj_iec_energy_joules = 0.0;
+    double mtj_iec_max_field_apm = 0.0;
+    std::vector<double> mtj_eb_h_xyz;
+    double mtj_eb_energy_joules = 0.0;
+    double mtj_eb_max_field_apm = 0.0;
+    std::vector<double> mtj_ipma_h_xyz;
+    double mtj_ipma_energy_joules = 0.0;
+    double mtj_ipma_max_field_apm = 0.0;
     TransferAudit transfer_audit;
     FemGpuResidencyDeviceState gpu_residency;
     bool gpu_fsal_valid = false;

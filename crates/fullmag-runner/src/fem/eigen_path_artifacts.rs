@@ -283,6 +283,7 @@ mod output_publication_tests {
             k0_kittel_validation: None,
             solver_policy: None,
             magnetostatic_bc: Default::default(),
+            mtj_interfaces: None,
         }
     }
 
@@ -970,7 +971,7 @@ mod output_publication_tests {
             k0_kittel_validation: None, solver_policy: None,
             dispersion_analytic_reference: None, k0_kittel_periodic_airbox_demag: None,
         };
-        for version in ["v1", "v2"] {
+        for version in ["v1", "v2", "v3"] {
             let mut artifacts = Vec::new();
             for sample_index in [0, 2, 7] {
                 for stem in ["accepted_fem_equilibrium_fields", "certified_fem_equilibrium_fields",
@@ -1034,9 +1035,12 @@ mod output_publication_tests {
                     format!("eigen/metadata/sample_{sample_index:04}/{stem}.{version}.json")
                 });
                 assert_eq!(manifest["artifacts"][&key], serde_json::json!(expected));
-                let other_version = if version == "v1" { "v2" } else { "v1" };
-                let other_key = format!("{stem}_{other_version}_paths");
-                assert_eq!(manifest["artifacts"][&other_key], serde_json::json!([]));
+                for other_version in ["v1", "v2", "v3"] {
+                    if other_version != version {
+                        let other_key = format!("{stem}_{other_version}_paths");
+                        assert_eq!(manifest["artifacts"][&other_key], serde_json::json!([]));
+                    }
+                }
             }
             for (stem, expected) in [
                 (
@@ -4397,16 +4401,22 @@ fn single_k_signed_state_artifact(relative_path: &str) -> bool {
         | "eigen/metadata/nonshared_floquet_source_state.v1.json"
         | "eigen/metadata/accepted_fem_equilibrium_fields.v1.json"
         | "eigen/metadata/accepted_fem_equilibrium_fields.v2.json"
+        | "eigen/metadata/accepted_fem_equilibrium_fields.v3.json"
         | "equilibrium/accepted_fem_equilibrium_fields.v1.json"
         | "equilibrium/accepted_fem_equilibrium_fields.v2.json"
+        | "equilibrium/accepted_fem_equilibrium_fields.v3.json"
         | "equilibrium/certified_fem_equilibrium_fields.v1.json"
         | "equilibrium/certified_fem_equilibrium_fields.v2.json"
+        | "equilibrium/certified_fem_equilibrium_fields.v3.json"
         | "equilibrium/recomputed_fem_linearization_certificate.v1.json"
         | "equilibrium/recomputed_fem_linearization_certificate.v2.json"
+        | "equilibrium/recomputed_fem_linearization_certificate.v3.json"
         | "eigen/metadata/certified_fem_equilibrium_fields.v1.json"
         | "eigen/metadata/certified_fem_equilibrium_fields.v2.json"
+        | "eigen/metadata/certified_fem_equilibrium_fields.v3.json"
         | "eigen/metadata/recomputed_fem_linearization_certificate.v1.json"
-        | "eigen/metadata/recomputed_fem_linearization_certificate.v2.json")
+        | "eigen/metadata/recomputed_fem_linearization_certificate.v2.json"
+        | "eigen/metadata/recomputed_fem_linearization_certificate.v3.json")
 }
 
 pub(super) fn remap_single_k_mode_artifact_path(

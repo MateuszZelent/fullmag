@@ -12,11 +12,15 @@ use fullmag_ir::{
     },
     AxialCapSelectorIR, BackendTarget, BoxFaceSelectorIR, ChargeBoundaryIR, CouplingEndpointIR,
     CouplingKindIR, CouplingParametersIR, CurrentModuleIR, EnergyTermIR, ExchangeBiasAfModelIR,
-    ExecutionPrecision, ExternalCircuitTopologyIR, FdmLayerPlanIR, MaterialParameterFieldIR,
-    MultilayerAxisIR, OerstedFieldModelIR, ProblemIR, ResolvedFdmExchangeBiasIR,
-    ResolvedFdmInterfacialAnisotropyIR, ResolvedFdmInterlayerCouplingIR, RfPowerSpecIR,
-    SettlePipelineIR, SettleStepIR, StudyIR, SurfaceSelectorIR, TimeEnvelopeIR,
-    TunnelBarrierFormulationIR, TunnelBarrierInterfaceIR, TunnelRefreshModeIR,
+    ExecutionPrecision, ExternalCircuitTopologyIR, FdmLayerPlanIR, FemFacetTypeIR,
+    FemObjectSegmentIR, FemSharedDomainBuildReportIR, InterfaceMarkerV3IR,
+    InterfaceSingleFacetV3IR, MaterialIR, MaterialParameterFieldIR, MeshIR,
+    MixedLayerTopologyCertificateV3IR, MultilayerAxisIR, OerstedFieldModelIR, ProblemIR,
+    ResolvedFdmExchangeBiasIR, ResolvedFdmInterfacialAnisotropyIR, ResolvedFdmInterlayerCouplingIR,
+    ResolvedFemExchangeBiasIR, ResolvedFemInterfacialAnisotropyIR, ResolvedFemInterlayerCouplingIR,
+    ResolvedFemMtjInterfacesIR, RfPowerSpecIR, SettlePipelineIR, SettleStepIR, StudyIR,
+    SurfaceSelectorIR, TimeEnvelopeIR, TunnelBarrierFormulationIR, TunnelBarrierInterfaceIR,
+    TunnelRefreshModeIR,
 };
 
 // §8 Canonical Fail-Closed Planner/Runtime Error Codes
@@ -129,6 +133,151 @@ fn magnet_or_object_exists(problem: &ProblemIR, id: &str) -> bool {
     problem.magnets.iter().any(|magnet| {
         magnet.name == id || magnet.object_id.as_deref().is_some_and(|oid| oid == id)
     })
+}
+
+fn fem_mixed_certificate_v3(problem: &ProblemIR) -> Option<&MixedLayerTopologyCertificateV3IR> {
+    problem
+        .geometry_assets
+        .as_ref()
+        .and_then(|assets| assets.fem_domain_mesh_asset.as_ref())
+        .and_then(|asset| asset.build_report.as_ref())
+        .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+}
+
+fn prescribed_fem_vcma_voltage_v(problem: &ProblemIR, ipma_id: &str) -> Option<f64> {
+    let raw = problem
+        .problem_meta
+        .runtime_metadata
+        .get("mtj_prescribed_barrier_voltage_v")?;
+    if let Some(scalar) = raw.as_f64() {
+        return scalar.is_finite().then_some(scalar);
+    }
+    raw.as_object()
+        .and_then(|map| map.get(ipma_id))
+        .and_then(|value| value.as_f64())
+        .filter(|value| value.is_finite())
+}
+
+fn resolve_v3_object_id<'a>(
+    problem: &ProblemIR,
+    cert: &'a MixedLayerTopologyCertificateV3IR,
+    target: &str,
+) -> Option<&'a str> {
+    if let Some(region) = cert
+        .magnetic_regions
+        .iter()
+        .find(|region| region.object_id == target)
+    {
+        return Some(region.object_id.as_str());
+    }
+    let magnet = problem.magnets.iter().find(|magnet| {
+        magnet.name == target
+            || magnet.object_id.as_deref() == Some(target)
+            || problem
+                .regions
+                .iter()
+                .any(|region| region.name == magnet.region && region.geometry == target)
+    })?;
+    cert.magnetic_regions
+        .iter()
+        .find(|region| {
+            region.object_id == magnet.name
+                || magnet.object_id.as_deref() == Some(region.object_id.as_str())
+        })
+        .map(|region| region.object_id.as_str())
+}
+
+fn is_explicit_interface_marker_selector(selector: &str) -> bool {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "auto"
+            | "auto_facing"
+            | "top"
+            | "bottom"
+            | "left"
+            | "right"
+            | "front"
+            | "back"
+            | "axial_cap:top"
+            | "axial_cap:bottom"
+    )
+}
+
+fn resolve_v3_pair_interface<'a>(
+    cert: &'a MixedLayerTopologyCertificateV3IR,
+    src_obj: &str,
+    dst_obj: &str,
+    src_sel: &str,
+    dst_sel: &str,
+    coupling_id: &str,
+) -> Result<(&'a InterfaceMarkerV3IR, bool), String> {
+    if src_obj == dst_obj {
+        return Err(format!(
+            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' cannot connect body '{src_obj}' to itself"
+        ));
+    }
+    if cert
+        .body_pair_contact(src_obj, dst_obj)
+        .is_some_and(|pair| pair.contact_state == "touching_conformal")
+    {
+        return Err(format!(
+            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' forbids touching_conformal pair '{src_obj}'/'{dst_obj}'; use a spacer_coupled or touching_split_interface pair"
+        ));
+    }
+    let explicit_name = if is_explicit_interface_marker_selector(src_sel) {
+        Some(src_sel.trim())
+    } else if is_explicit_interface_marker_selector(dst_sel) {
+        Some(dst_sel.trim())
+    } else {
+        None
+    };
+    let matches_pair = |marker: &InterfaceMarkerV3IR| -> Option<bool> {
+        if !matches!(
+            marker.pairing_kind.as_str(),
+            "matched_facet_pair" | "split_coincident_pair"
+        ) {
+            return None;
+        }
+        let plus = marker.plus_object_id.as_deref()?;
+        if marker.minus_object_id == src_obj && plus == dst_obj {
+            Some(false)
+        } else if marker.minus_object_id == dst_obj && plus == src_obj {
+            Some(true)
+        } else {
+            None
+        }
+    };
+    if let Some(name) = explicit_name {
+        let Some(marker) = cert.interface_marker_by_name(name) else {
+            return Err(format!(
+                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' references missing v3 interface marker '{name}'"
+            ));
+        };
+        let Some(flipped) = matches_pair(marker) else {
+            return Err(format!(
+                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' marker '{name}' is not a paired interface connecting '{src_obj}' and '{dst_obj}'"
+            ));
+        };
+        return Ok((marker, flipped));
+    }
+    let candidates = cert
+        .interface_markers
+        .iter()
+        .filter_map(|marker| matches_pair(marker).map(|flipped| (marker, flipped)))
+        .collect::<Vec<_>>();
+    match candidates.as_slice() {
+        [single] => Ok(*single),
+        [] => Err(format!(
+            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' found no paired v3 interface marker between '{src_obj}' and '{dst_obj}'"
+        )),
+        _ => Err(format!(
+            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' is ambiguous across multiple v3 interface markers between '{src_obj}' and '{dst_obj}'; specify the interface marker name explicitly"
+        )),
+    }
 }
 
 fn selector_target_object(selector: &SurfaceSelectorIR) -> Vec<&str> {
@@ -737,10 +886,28 @@ pub fn validate_mtj_problem_legality(
     }
 
     let has_m1 = has_mtj_m1_fdm_interfaces(problem);
-    if has_m1 && (!is_multilayer_fdm || resolved_backend != BackendTarget::Fdm) {
-        errors.push(format!(
-            "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: Slice M1.1 MTJ interfaces (IEC, EB, iPMA) require the multilayer FDM lane; single-grid FDM and FEM are not yet qualified",
-        ));
+    let cert_v3 = fem_mixed_certificate_v3(problem);
+    let is_fem_m2_1_fp64 = resolved_backend == BackendTarget::Fem
+        && problem.backend_policy.execution_precision == ExecutionPrecision::Double
+        && cert_v3.is_some();
+
+    if has_m1 {
+        if resolved_backend == BackendTarget::Fem {
+            if problem.backend_policy.execution_precision != ExecutionPrecision::Double {
+                errors.push(format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM MTJ interfaces (IEC, EB, iPMA) require FP64 (ExecutionPrecision::Double)",
+                ));
+            }
+            if cert_v3.is_none() {
+                errors.push(format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM MTJ interfaces (IEC, EB, iPMA) require a valid mixed_layer_topology_certificate.v3 on fem_domain_mesh_asset.build_report",
+                ));
+            }
+        } else if !is_multilayer_fdm {
+            errors.push(format!(
+                "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: Slice M1.1 MTJ interfaces (IEC, EB, iPMA) require the multilayer FDM lane or a mixed_layer_topology_certificate.v3 FEM lane",
+            ));
+        }
     }
 
     for (idx, eb) in problem.exchange_bias_interfaces.iter().enumerate() {
@@ -761,6 +928,19 @@ pub fn validate_mtj_problem_legality(
                 ));
             }
         }
+        if resolved_backend == BackendTarget::Fem {
+            if let Some(cert) = cert_v3 {
+                if let SurfaceSelectorIR::InterfaceMarker { marker_name, .. } = &eb.surface_selector
+                {
+                    if cert.interface_marker_by_name(marker_name).is_none() {
+                        errors.push(format!(
+                            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: exchange_bias_interfaces[{idx}] ('{}') references missing v3 interface marker '{marker_name}'",
+                            eb.id
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     for (idx, ipma) in problem.interfacial_anisotropies.iter().enumerate() {
@@ -776,28 +956,58 @@ pub fn validate_mtj_problem_legality(
                 ));
             }
         }
+        if resolved_backend == BackendTarget::Fem {
+            if let Some(cert) = cert_v3 {
+                if let SurfaceSelectorIR::InterfaceMarker { marker_name, .. } =
+                    &ipma.surface_selector
+                {
+                    if cert.interface_marker_by_name(marker_name).is_none() {
+                        errors.push(format!(
+                            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: interfacial_anisotropies[{idx}] ('{}') references missing v3 interface marker '{marker_name}'",
+                            ipma.id
+                        ));
+                    }
+                }
+            }
+        }
         if ipma.vcma_xi != 0.0 {
-            let bound_tb = ipma
-                .tunnel_barrier_id
-                .as_deref()
-                .and_then(|id| enabled_barrier_ids.get(id).copied());
-            let target_matches_barrier = bound_tb.is_some_and(|tb| {
-                let tb_objects = selector_target_object(&tb.surface_selector);
-                target_objects
-                    .iter()
-                    .all(|oid| tb_objects.iter().any(|tb_oid| tb_oid == oid))
-            });
-            if !is_multilayer_fdm_fp64
-                || bound_tb.is_none()
-                || !target_matches_barrier
-                || !ipma
-                    .barrier_thickness
-                    .is_some_and(|t| t.is_finite() && t > 0.0)
-            {
-                errors.push(format!(
-                    "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: interfacial_anisotropies[{idx}] ('{}') nonzero vcma_xi requires multilayer FDM FP64, barrier_thickness > 0, and a matching enabled tunnel_barrier_id on the same layer interface",
-                    ipma.id
-                ));
+            let valid_thickness = ipma
+                .barrier_thickness
+                .is_some_and(|t| t.is_finite() && t > 0.0);
+            if resolved_backend == BackendTarget::Fem {
+                let has_prescribed_voltage =
+                    prescribed_fem_vcma_voltage_v(problem, &ipma.id).is_some();
+                if !is_fem_m2_1_fp64
+                    || !valid_thickness
+                    || ipma.tunnel_barrier_id.is_some()
+                    || !has_prescribed_voltage
+                {
+                    errors.push(format!(
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: interfacial_anisotropies[{idx}] ('{}') nonzero vcma_xi on FEM M2.1 requires mixed_layer_topology_certificate.v3, FP64, barrier_thickness > 0, no M2.2 tunnel_barrier_id, and finite runtime_metadata.mtj_prescribed_barrier_voltage_v",
+                        ipma.id
+                    ));
+                }
+            } else {
+                let bound_tb = ipma
+                    .tunnel_barrier_id
+                    .as_deref()
+                    .and_then(|id| enabled_barrier_ids.get(id).copied());
+                let target_matches_barrier = bound_tb.is_some_and(|tb| {
+                    let tb_objects = selector_target_object(&tb.surface_selector);
+                    target_objects
+                        .iter()
+                        .all(|oid| tb_objects.iter().any(|tb_oid| tb_oid == oid))
+                });
+                if !is_multilayer_fdm_fp64
+                    || bound_tb.is_none()
+                    || !target_matches_barrier
+                    || !valid_thickness
+                {
+                    errors.push(format!(
+                        "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: interfacial_anisotropies[{idx}] ('{}') nonzero vcma_xi requires multilayer FDM FP64, barrier_thickness > 0, and a matching enabled tunnel_barrier_id on the same layer interface",
+                        ipma.id
+                    ));
+                }
             }
         }
     }
@@ -813,8 +1023,16 @@ pub fn validate_mtj_problem_legality(
             ));
             continue;
         };
-        let (CouplingEndpointIR::Surface { object: src, .. }, CouplingEndpointIR::Surface { object: dst, .. }) =
-            (&coupling.source, &coupling.target)
+        let (
+            CouplingEndpointIR::Surface {
+                object: src,
+                selector: src_sel,
+            },
+            CouplingEndpointIR::Surface {
+                object: dst,
+                selector: dst_sel,
+            },
+        ) = (&coupling.source, &coupling.target)
         else {
             errors.push(format!(
                 "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: couplings[{idx}] ('{}') requires surface endpoints",
@@ -827,6 +1045,32 @@ pub fn validate_mtj_problem_legality(
                 "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: couplings[{idx}] ('{}') references missing layer object ('{src}' / '{dst}')",
                 coupling.coupling_id
             ));
+            continue;
+        }
+        if resolved_backend == BackendTarget::Fem {
+            if let Some(cert) = cert_v3 {
+                match (
+                    resolve_v3_object_id(problem, cert, src),
+                    resolve_v3_object_id(problem, cert, dst),
+                ) {
+                    (Some(src_obj), Some(dst_obj)) => {
+                        if let Err(err) = resolve_v3_pair_interface(
+                            cert,
+                            src_obj,
+                            dst_obj,
+                            src_sel,
+                            dst_sel,
+                            &coupling.coupling_id,
+                        ) {
+                            errors.push(err);
+                        }
+                    }
+                    _ => errors.push(format!(
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: couplings[{idx}] ('{}') endpoints ('{src}' / '{dst}') do not resolve to certified v3 magnetic_regions",
+                        coupling.coupling_id
+                    )),
+                }
+            }
         }
     }
 
@@ -1889,6 +2133,742 @@ impl AxisAsStr for MultilayerAxisIR {
     }
 }
 
+struct ResolvedV3SingleSurface {
+    marker_name: String,
+    target_object_id: String,
+    target_body_marker: u32,
+    facet_nodes: Vec<[u32; 3]>,
+    facet_areas_m2: Vec<f64>,
+    interface_topology_digest: String,
+}
+
+fn fem_triangle_area_m2(mesh: &MeshIR, nodes: [u32; 3]) -> Result<f64, String> {
+    let a = mesh
+        .nodes
+        .get(nodes[0] as usize)
+        .copied()
+        .ok_or_else(|| format!("FEM MTJ facet references missing node {}", nodes[0]))?;
+    let b = mesh
+        .nodes
+        .get(nodes[1] as usize)
+        .copied()
+        .ok_or_else(|| format!("FEM MTJ facet references missing node {}", nodes[1]))?;
+    let c = mesh
+        .nodes
+        .get(nodes[2] as usize)
+        .copied()
+        .ok_or_else(|| format!("FEM MTJ facet references missing node {}", nodes[2]))?;
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let cross = [
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0],
+    ];
+    let area = 0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+    if !area.is_finite() || area <= 0.0 {
+        return Err(format!(
+            "FEM MTJ facet {:?} has non-positive or non-finite area",
+            nodes
+        ));
+    }
+    Ok(area)
+}
+
+fn fem_body_nodes_and_bounds(
+    mesh: &MeshIR,
+    body_marker: u32,
+) -> Result<(BTreeSet<u32>, [f64; 3], [f64; 3]), String> {
+    let mut nodes = BTreeSet::new();
+    for (ordinal, &marker) in mesh.element_markers.iter().enumerate() {
+        if marker != body_marker {
+            continue;
+        }
+        if let Some(cell_nodes) = mesh.cells.item_nodes(ordinal) {
+            nodes.extend(cell_nodes.iter().copied());
+        }
+    }
+    let Some(&first) = nodes.iter().next() else {
+        return Err(format!(
+            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: body_marker {body_marker} has no nodes in packed FEM mesh"
+        ));
+    };
+    let mut bmin = mesh.nodes[first as usize];
+    let mut bmax = bmin;
+    for &node in &nodes {
+        let pt = mesh.nodes[node as usize];
+        for axis in 0..3 {
+            bmin[axis] = bmin[axis].min(pt[axis]);
+            bmax[axis] = bmax[axis].max(pt[axis]);
+        }
+    }
+    Ok((nodes, bmin, bmax))
+}
+
+fn facets_lie_on_axis_plane(
+    mesh: &MeshIR,
+    tris: &[[u32; 3]],
+    axis: usize,
+    target_coord: f64,
+    tol: f64,
+) -> bool {
+    !tris.is_empty()
+        && tris.iter().all(|tri| {
+            tri.iter().all(|&n| {
+                mesh.nodes
+                    .get(n as usize)
+                    .is_some_and(|p| (p[axis] - target_coord).abs() <= tol)
+            })
+        })
+}
+
+fn resolve_v3_single_surface(
+    problem: &ProblemIR,
+    cert: &MixedLayerTopologyCertificateV3IR,
+    mesh: &MeshIR,
+    selector: &SurfaceSelectorIR,
+    context_id: &str,
+) -> Result<ResolvedV3SingleSurface, String> {
+    let region_by_object: BTreeMap<&str, u32> = cert
+        .magnetic_regions
+        .iter()
+        .map(|r| (r.object_id.as_str(), r.body_marker))
+        .collect();
+
+    match selector {
+        SurfaceSelectorIR::InterfaceMarker {
+            marker_name,
+            minus_object_id,
+            ..
+        } => {
+            let Some(marker) = cert.interface_marker_by_name(marker_name) else {
+                return Err(format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM MTJ interface '{context_id}' references missing v3 interface marker '{marker_name}'"
+                ));
+            };
+            let req_obj = resolve_v3_object_id(problem, cert, minus_object_id).ok_or_else(|| {
+                format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM MTJ interface '{context_id}' target object '{minus_object_id}' does not match any v3 region"
+                )
+            })?;
+            if matches!(
+                marker.pairing_kind.as_str(),
+                "single_sided" | "conformal_shared"
+            ) {
+                let valid_target = marker.minus_object_id == req_obj
+                    || marker.plus_object_id.as_deref() == Some(req_obj);
+                if !valid_target {
+                    return Err(format!(
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM MTJ interface '{context_id}' marker '{marker_name}' does not belong to '{req_obj}'"
+                    ));
+                }
+                let body_marker = *region_by_object.get(req_obj).ok_or_else(|| {
+                    format!(
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: missing body_marker for '{req_obj}'"
+                    )
+                })?;
+                let facet_nodes = marker
+                    .single_sided_facets
+                    .iter()
+                    .map(|f| f.nodes)
+                    .collect::<Vec<_>>();
+                let facet_areas_m2 = marker
+                    .single_sided_facets
+                    .iter()
+                    .map(|f| f.area_m2)
+                    .collect::<Vec<_>>();
+                if facet_nodes.is_empty() {
+                    return Err(format!(
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM MTJ interface '{context_id}' marker '{marker_name}' has no facets"
+                    ));
+                }
+                Ok(ResolvedV3SingleSurface {
+                    marker_name: marker.marker_name.clone(),
+                    target_object_id: req_obj.to_string(),
+                    target_body_marker: body_marker,
+                    facet_nodes,
+                    facet_areas_m2,
+                    interface_topology_digest: marker.interface_topology_digest.clone(),
+                })
+            } else if marker.minus_object_id == req_obj {
+                let body_marker = *region_by_object.get(req_obj).ok_or_else(|| {
+                    format!(
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: missing body_marker for '{req_obj}'"
+                    )
+                })?;
+                let facet_nodes = marker
+                    .facet_pairs
+                    .iter()
+                    .map(|p| p.minus_nodes)
+                    .collect::<Vec<_>>();
+                let facet_areas_m2 = marker
+                    .facet_pairs
+                    .iter()
+                    .map(|p| p.area_m2)
+                    .collect::<Vec<_>>();
+                Ok(ResolvedV3SingleSurface {
+                    marker_name: marker.marker_name.clone(),
+                    target_object_id: req_obj.to_string(),
+                    target_body_marker: body_marker,
+                    facet_nodes,
+                    facet_areas_m2,
+                    interface_topology_digest: marker.interface_topology_digest.clone(),
+                })
+            } else if marker.plus_object_id.as_deref() == Some(req_obj) {
+                let body_marker = *region_by_object.get(req_obj).ok_or_else(|| {
+                    format!(
+                        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: missing body_marker for '{req_obj}'"
+                    )
+                })?;
+                let facet_nodes = marker
+                    .facet_pairs
+                    .iter()
+                    .map(|p| p.plus_nodes)
+                    .collect::<Vec<_>>();
+                let facet_areas_m2 = marker
+                    .facet_pairs
+                    .iter()
+                    .map(|p| p.area_m2)
+                    .collect::<Vec<_>>();
+                Ok(ResolvedV3SingleSurface {
+                    marker_name: marker.marker_name.clone(),
+                    target_object_id: req_obj.to_string(),
+                    target_body_marker: body_marker,
+                    facet_nodes,
+                    facet_areas_m2,
+                    interface_topology_digest: marker.interface_topology_digest.clone(),
+                })
+            } else {
+                Err(format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM MTJ interface '{context_id}' marker '{marker_name}' does not reference '{req_obj}'"
+                ))
+            }
+        }
+        SurfaceSelectorIR::AxialCap { object_id, cap } => {
+            let face = match cap {
+                AxialCapSelectorIR::Top => BoxFaceSelectorIR::Top,
+                AxialCapSelectorIR::Bottom => BoxFaceSelectorIR::Bottom,
+            };
+            resolve_v3_cap_or_box_face(problem, cert, mesh, object_id, face, context_id)
+        }
+        SurfaceSelectorIR::BoxFace { object_id, face } => {
+            resolve_v3_cap_or_box_face(problem, cert, mesh, object_id, *face, context_id)
+        }
+        SurfaceSelectorIR::MultilayerFacePair { .. } => Err(format!(
+            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM MTJ single-sided interface '{context_id}' does not accept multilayer_face_pair; use interface_marker, axial_cap, or box_face"
+        )),
+    }
+}
+
+fn resolve_v3_cap_or_box_face(
+    problem: &ProblemIR,
+    cert: &MixedLayerTopologyCertificateV3IR,
+    mesh: &MeshIR,
+    object_id: &str,
+    face: BoxFaceSelectorIR,
+    context_id: &str,
+) -> Result<ResolvedV3SingleSurface, String> {
+    let target_obj = resolve_v3_object_id(problem, cert, object_id).ok_or_else(|| {
+        format!(
+            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM MTJ interface '{context_id}' target object '{object_id}' does not match any v3 region"
+        )
+    })?;
+    let body_marker = cert
+        .magnetic_regions
+        .iter()
+        .find(|r| r.object_id == target_obj)
+        .map(|r| r.body_marker)
+        .ok_or_else(|| {
+            format!(
+                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: missing body_marker for '{target_obj}'"
+            )
+        })?;
+    let (axis, is_max, normal, face_tag) = match face {
+        BoxFaceSelectorIR::Left => (0usize, false, [-1.0, 0.0, 0.0], "left"),
+        BoxFaceSelectorIR::Right => (0usize, true, [1.0, 0.0, 0.0], "right"),
+        BoxFaceSelectorIR::Front => (1usize, false, [0.0, -1.0, 0.0], "front"),
+        BoxFaceSelectorIR::Back => (1usize, true, [0.0, 1.0, 0.0], "back"),
+        BoxFaceSelectorIR::Bottom => (2usize, false, [0.0, 0.0, -1.0], "bottom"),
+        BoxFaceSelectorIR::Top => (2usize, true, [0.0, 0.0, 1.0], "top"),
+    };
+    let (body_nodes, bmin, bmax) = fem_body_nodes_and_bounds(mesh, body_marker)?;
+    let target_coord = if is_max { bmax[axis] } else { bmin[axis] };
+    let extent = (bmax[axis] - bmin[axis]).abs().max(1.0e-12);
+    let tol = (1.0e-6 * extent).max(1.0e-14);
+
+    // Prefer an explicit certified v3 interface marker matching this cap/face.
+    for marker in &cert.interface_markers {
+        if matches!(
+            marker.pairing_kind.as_str(),
+            "single_sided" | "conformal_shared"
+        ) && (marker.minus_object_id == target_obj
+            || marker.plus_object_id.as_deref() == Some(target_obj))
+        {
+            let tris = marker
+                .single_sided_facets
+                .iter()
+                .map(|f| f.nodes)
+                .collect::<Vec<_>>();
+            if facets_lie_on_axis_plane(mesh, &tris, axis, target_coord, tol) {
+                let areas = marker
+                    .single_sided_facets
+                    .iter()
+                    .map(|f| f.area_m2)
+                    .collect::<Vec<_>>();
+                return Ok(ResolvedV3SingleSurface {
+                    marker_name: marker.marker_name.clone(),
+                    target_object_id: target_obj.to_string(),
+                    target_body_marker: body_marker,
+                    facet_nodes: tris,
+                    facet_areas_m2: areas,
+                    interface_topology_digest: marker.interface_topology_digest.clone(),
+                });
+            }
+        } else if marker.minus_object_id == target_obj {
+            let tris = marker
+                .facet_pairs
+                .iter()
+                .map(|p| p.minus_nodes)
+                .collect::<Vec<_>>();
+            if facets_lie_on_axis_plane(mesh, &tris, axis, target_coord, tol) {
+                let areas = marker
+                    .facet_pairs
+                    .iter()
+                    .map(|p| p.area_m2)
+                    .collect::<Vec<_>>();
+                return Ok(ResolvedV3SingleSurface {
+                    marker_name: marker.marker_name.clone(),
+                    target_object_id: target_obj.to_string(),
+                    target_body_marker: body_marker,
+                    facet_nodes: tris,
+                    facet_areas_m2: areas,
+                    interface_topology_digest: marker.interface_topology_digest.clone(),
+                });
+            }
+        } else if marker.plus_object_id.as_deref() == Some(target_obj) {
+            let tris = marker
+                .facet_pairs
+                .iter()
+                .map(|p| p.plus_nodes)
+                .collect::<Vec<_>>();
+            if facets_lie_on_axis_plane(mesh, &tris, axis, target_coord, tol) {
+                let areas = marker
+                    .facet_pairs
+                    .iter()
+                    .map(|p| p.area_m2)
+                    .collect::<Vec<_>>();
+                return Ok(ResolvedV3SingleSurface {
+                    marker_name: marker.marker_name.clone(),
+                    target_object_id: target_obj.to_string(),
+                    target_body_marker: body_marker,
+                    facet_nodes: tris,
+                    facet_areas_m2: areas,
+                    interface_topology_digest: marker.interface_topology_digest.clone(),
+                });
+            }
+        }
+    }
+
+    // Fallback to certified packed Tri3 facets on the requested cap/face of the body.
+    let mut matched = Vec::<(u64, [u32; 3], f64, u32)>::new();
+    for facet in mesh.facets.iter() {
+        if facet.facet_type != FemFacetTypeIR::Tri3 || facet.nodes.len() != 3 {
+            continue;
+        }
+        let tri = [facet.nodes[0], facet.nodes[1], facet.nodes[2]];
+        if !tri.iter().all(|n| body_nodes.contains(n)) {
+            continue;
+        }
+        if !tri.iter().all(|&n| {
+            mesh.nodes
+                .get(n as usize)
+                .is_some_and(|p| (p[axis] - target_coord).abs() <= tol)
+        }) {
+            continue;
+        }
+        let area = fem_triangle_area_m2(mesh, tri)?;
+        let marker_val = mesh
+            .boundary_markers
+            .get(facet.ordinal)
+            .copied()
+            .unwrap_or(cert.interface_marker);
+        matched.push((facet.global_ordinal, tri, area, marker_val));
+    }
+    if matched.is_empty() {
+        return Err(format!(
+            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM MTJ interface '{context_id}' cap/face '{face_tag}' on '{target_obj}' matched zero Tri3 facets"
+        ));
+    }
+    matched.sort_by_key(|entry| entry.0);
+    let marker_name = format!("{target_obj}:cap_{face_tag}");
+    let facet_marker = matched[0].3;
+    let total_area: f64 = matched.iter().map(|entry| entry.2).sum();
+    let single_sided_facets = matched
+        .iter()
+        .map(|&(go, nodes, area_m2, _)| InterfaceSingleFacetV3IR {
+            facet_global_ordinal: go,
+            nodes,
+            area_m2,
+        })
+        .collect::<Vec<_>>();
+    let synthetic_marker = InterfaceMarkerV3IR {
+        marker_name: marker_name.clone(),
+        minus_facet_marker: facet_marker,
+        plus_facet_marker: None,
+        minus_object_id: target_obj.to_string(),
+        plus_object_id: None,
+        unit_normal: normal,
+        pairing_kind: "single_sided".to_string(),
+        facet_count: single_sided_facets.len() as u64,
+        area_m2: total_area,
+        max_in_plane_offset_m: 0.0,
+        facet_pairs: Vec::new(),
+        single_sided_facets,
+        interface_topology_digest: String::new(),
+    };
+    let digest = fullmag_ir::mixed_v3_interface_marker_digest(&synthetic_marker)?;
+    Ok(ResolvedV3SingleSurface {
+        marker_name,
+        target_object_id: target_obj.to_string(),
+        target_body_marker: body_marker,
+        facet_nodes: matched.iter().map(|entry| entry.1).collect(),
+        facet_areas_m2: matched.iter().map(|entry| entry.2).collect(),
+        interface_topology_digest: digest,
+    })
+}
+
+fn build_fem_mtj_dg0_material_fields(
+    problem: &ProblemIR,
+    mesh: &MeshIR,
+    cert: Option<&MixedLayerTopologyCertificateV3IR>,
+    object_segments: &[FemObjectSegmentIR],
+    magnet_materials: &BTreeMap<String, MaterialIR>,
+) -> Result<(Option<Vec<f64>>, Option<Vec<f64>>), String> {
+    let element_count = mesh.cell_count();
+    if element_count == 0 || mesh.element_markers.len() != element_count {
+        return Ok((None, None));
+    }
+    let has_dg0_region = cert.is_some_and(|c| {
+        c.magnetic_regions
+            .iter()
+            .any(|region| region.material_basis == "element_dg0")
+    });
+    let mut distinct_ms = BTreeSet::<u64>::new();
+    let mut distinct_a = BTreeSet::<u64>::new();
+    for mat in magnet_materials.values() {
+        distinct_ms.insert(mat.saturation_magnetisation.to_bits());
+        distinct_a.insert(mat.exchange_stiffness.to_bits());
+    }
+    let heterogeneous = distinct_ms.len() > 1 || distinct_a.len() > 1;
+    if !has_dg0_region && !heterogeneous {
+        return Ok((None, None));
+    }
+
+    let lookup_material = |target: &str| -> Option<&MaterialIR> {
+        if let Some(mat) = magnet_materials.get(target) {
+            return Some(mat);
+        }
+        let magnet = problem.magnets.iter().find(|m| {
+            m.name == target
+                || m.object_id.as_deref() == Some(target)
+                || problem
+                    .regions
+                    .iter()
+                    .any(|r| r.name == m.region && r.geometry == target)
+        })?;
+        magnet_materials.get(&magnet.name).or_else(|| {
+            problem
+                .materials
+                .iter()
+                .find(|mat| mat.name == magnet.material)
+        })
+    };
+
+    let mut ms_field = vec![0.0_f64; element_count];
+    let mut a_field = vec![0.0_f64; element_count];
+    if let Some(c) = cert {
+        let mut mat_by_marker = BTreeMap::<u32, &MaterialIR>::new();
+        for region in &c.magnetic_regions {
+            let mat = lookup_material(&region.object_id).ok_or_else(|| {
+                format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: cannot resolve material for v3 region '{}'",
+                    region.object_id
+                )
+            })?;
+            mat_by_marker.insert(region.body_marker, mat);
+        }
+        for (ordinal, &marker) in mesh.element_markers.iter().enumerate() {
+            if let Some(mat) = mat_by_marker.get(&marker) {
+                ms_field[ordinal] = mat.saturation_magnetisation;
+                a_field[ordinal] = mat.exchange_stiffness;
+            }
+        }
+    } else {
+        for segment in object_segments {
+            if segment.object_id == crate::mesh::AIR_OBJECT_SEGMENT_ID {
+                continue;
+            }
+            let Some(mat) = lookup_material(&segment.object_id) else {
+                continue;
+            };
+            let start = segment.element_start as usize;
+            let end = start
+                .saturating_add(segment.element_count as usize)
+                .min(element_count);
+            for ordinal in start..end {
+                ms_field[ordinal] = mat.saturation_magnetisation;
+                a_field[ordinal] = mat.exchange_stiffness;
+            }
+        }
+    }
+    Ok((Some(ms_field), Some(a_field)))
+}
+
+/// Resolve enabled Milestone 2.1 MTJ interfaces (IEC, EB, iPMA/VCMA) and sharp DG0
+/// multi-material arrays onto packed FEM mesh facets/elements using the certified
+/// `mixed_layer_topology_certificate.v3`.
+pub fn resolve_fem_mtj_interfaces(
+    problem: &ProblemIR,
+    mesh: &MeshIR,
+    build_report: Option<&FemSharedDomainBuildReportIR>,
+    object_segments: &[FemObjectSegmentIR],
+    magnet_materials: &BTreeMap<String, MaterialIR>,
+) -> Result<Option<ResolvedFemMtjInterfacesIR>, PlanError> {
+    let cert_v3 = build_report.and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref());
+    let has_interfaces = has_mtj_m1_fdm_interfaces(problem);
+
+    let mut errors = Vec::new();
+    let mut resolved = ResolvedFemMtjInterfacesIR::default();
+
+    if has_interfaces {
+        let Some(cert) = cert_v3 else {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM MTJ interface resolution requires a packed mixed_layer_topology_certificate.v3"
+                )],
+            });
+        };
+        let body_marker_by_object: BTreeMap<&str, u32> = cert
+            .magnetic_regions
+            .iter()
+            .map(|r| (r.object_id.as_str(), r.body_marker))
+            .collect();
+
+        for coupling in &problem.couplings {
+            if !coupling.enabled || coupling.kind != CouplingKindIR::InterlayerExchange {
+                continue;
+            }
+            let CouplingParametersIR::InterlayerExchange { j1, j2 } = coupling.parameters else {
+                continue;
+            };
+            let (
+                CouplingEndpointIR::Surface {
+                    object: src,
+                    selector: src_sel,
+                },
+                CouplingEndpointIR::Surface {
+                    object: dst,
+                    selector: dst_sel,
+                },
+            ) = (&coupling.source, &coupling.target)
+            else {
+                errors.push(format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM coupling '{}' requires surface endpoints",
+                    coupling.coupling_id
+                ));
+                continue;
+            };
+            let (Some(src_obj), Some(dst_obj)) = (
+                resolve_v3_object_id(problem, cert, src),
+                resolve_v3_object_id(problem, cert, dst),
+            ) else {
+                errors.push(format!(
+                    "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM coupling '{}' endpoints ('{src}' / '{dst}') do not resolve to v3 regions",
+                    coupling.coupling_id
+                ));
+                continue;
+            };
+            match resolve_v3_pair_interface(
+                cert,
+                src_obj,
+                dst_obj,
+                src_sel,
+                dst_sel,
+                &coupling.coupling_id,
+            ) {
+                Ok((marker, _flipped)) => {
+                    let plus_obj = match marker.plus_object_id.as_deref() {
+                        Some(id) => id,
+                        None => {
+                            errors.push(format!(
+                                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interface '{}' is missing plus_object_id",
+                                marker.marker_name
+                            ));
+                            continue;
+                        }
+                    };
+                    let (Some(&minus_body_marker), Some(&plus_body_marker)) = (
+                        body_marker_by_object.get(marker.minus_object_id.as_str()),
+                        body_marker_by_object.get(plus_obj),
+                    ) else {
+                        errors.push(format!(
+                            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interface '{}' body markers could not be resolved",
+                            marker.marker_name
+                        ));
+                        continue;
+                    };
+                    let minus_facet_nodes = marker
+                        .facet_pairs
+                        .iter()
+                        .map(|p| p.minus_nodes)
+                        .collect::<Vec<_>>();
+                    let plus_facet_nodes = marker
+                        .facet_pairs
+                        .iter()
+                        .map(|p| p.plus_nodes)
+                        .collect::<Vec<_>>();
+                    let facet_areas_m2 = marker
+                        .facet_pairs
+                        .iter()
+                        .map(|p| p.area_m2)
+                        .collect::<Vec<_>>();
+                    resolved
+                        .interlayer_couplings
+                        .push(ResolvedFemInterlayerCouplingIR {
+                            coupling_id: coupling.coupling_id.clone(),
+                            marker_name: marker.marker_name.clone(),
+                            minus_object_id: marker.minus_object_id.clone(),
+                            plus_object_id: plus_obj.to_string(),
+                            minus_body_marker,
+                            plus_body_marker,
+                            unit_normal: marker.unit_normal,
+                            minus_facet_nodes,
+                            plus_facet_nodes,
+                            facet_areas_m2,
+                            j1_j_per_m2: j1,
+                            j2_j_per_m2: j2.unwrap_or(0.0),
+                            interface_topology_digest: marker.interface_topology_digest.clone(),
+                        });
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+
+        for eb in &problem.exchange_bias_interfaces {
+            if !eb.enabled {
+                continue;
+            }
+            let surface = match resolve_v3_single_surface(
+                problem,
+                cert,
+                mesh,
+                &eb.surface_selector,
+                &eb.id,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    errors.push(err);
+                    continue;
+                }
+            };
+            let direction_unit = match normalize_unit_vec3(eb.direction, &eb.id) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    errors.push(err);
+                    continue;
+                }
+            };
+            resolved
+                .exchange_bias_interfaces
+                .push(ResolvedFemExchangeBiasIR {
+                    id: eb.id.clone(),
+                    marker_name: surface.marker_name,
+                    target_object_id: surface.target_object_id,
+                    target_body_marker: surface.target_body_marker,
+                    facet_nodes: surface.facet_nodes,
+                    facet_areas_m2: surface.facet_areas_m2,
+                    j_eb_j_per_m2: eb.j_eb,
+                    k_rot_j_per_m2: eb.k_rot,
+                    direction_unit,
+                    interface_topology_digest: surface.interface_topology_digest,
+                });
+        }
+
+        for ipma in &problem.interfacial_anisotropies {
+            if !ipma.enabled {
+                continue;
+            }
+            let surface = match resolve_v3_single_surface(
+                problem,
+                cert,
+                mesh,
+                &ipma.surface_selector,
+                &ipma.id,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    errors.push(err);
+                    continue;
+                }
+            };
+            let normal_unit = match normalize_unit_vec3(ipma.normal, &ipma.id) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    errors.push(err);
+                    continue;
+                }
+            };
+            let prescribed_delta_phi_v = if ipma.vcma_xi != 0.0 {
+                prescribed_fem_vcma_voltage_v(problem, &ipma.id)
+            } else {
+                None
+            };
+            resolved
+                .interfacial_anisotropies
+                .push(ResolvedFemInterfacialAnisotropyIR {
+                    id: ipma.id.clone(),
+                    marker_name: surface.marker_name,
+                    target_object_id: surface.target_object_id,
+                    target_body_marker: surface.target_body_marker,
+                    facet_nodes: surface.facet_nodes,
+                    facet_areas_m2: surface.facet_areas_m2,
+                    k_s_j_per_m2: ipma.k_s,
+                    vcma_xi_j_per_v_m: ipma.vcma_xi,
+                    barrier_thickness_m: ipma.barrier_thickness,
+                    prescribed_delta_phi_v,
+                    tunnel_barrier_id: ipma.tunnel_barrier_id.clone(),
+                    normal_unit,
+                    interface_topology_digest: surface.interface_topology_digest,
+                });
+        }
+    }
+
+    if cert_v3.is_some() {
+        match build_fem_mtj_dg0_material_fields(
+            problem,
+            mesh,
+            cert_v3,
+            object_segments,
+            magnet_materials,
+        ) {
+            Ok((ms_field, a_field)) => {
+                resolved.ms_element_field = ms_field;
+                resolved.a_element_field = a_field;
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+    if resolved.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(resolved))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2738,5 +3718,588 @@ mod tests {
             }
         }
         plan(&scalar_ir).expect("all 13 MTJ/spin-diode/vortex scalars must plan");
+    }
+
+    fn test_prism6_jacobian_and_volume(pts: &[[f64; 3]]) -> (Vec<f64>, Vec<f64>, f64) {
+        let q = 1.0 / 3.0_f64.sqrt();
+        let gauss = [
+            (1.0 / 6.0, 1.0 / 6.0, -q),
+            (2.0 / 3.0, 1.0 / 6.0, -q),
+            (1.0 / 6.0, 2.0 / 3.0, -q),
+            (1.0 / 6.0, 1.0 / 6.0, q),
+            (2.0 / 3.0, 1.0 / 6.0, q),
+            (1.0 / 6.0, 2.0 / 3.0, q),
+        ];
+        let mut dets = Vec::with_capacity(6);
+        let mut scaled = Vec::with_capacity(6);
+        for (r, s, t) in gauss {
+            let derivs = [
+                [-(1.0 - t) / 2.0, -(1.0 - t) / 2.0, -(1.0 - r - s) / 2.0],
+                [(1.0 - t) / 2.0, 0.0, -r / 2.0],
+                [0.0, (1.0 - t) / 2.0, -s / 2.0],
+                [-(1.0 + t) / 2.0, -(1.0 + t) / 2.0, (1.0 - r - s) / 2.0],
+                [(1.0 + t) / 2.0, 0.0, r / 2.0],
+                [0.0, (1.0 + t) / 2.0, s / 2.0],
+            ];
+            let mut jac = [[0.0; 3]; 3];
+            for (coord, d) in pts.iter().zip(&derivs) {
+                for pa in 0..3 {
+                    for ra in 0..3 {
+                        jac[pa][ra] += coord[pa] * d[ra];
+                    }
+                }
+            }
+            let det = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1])
+                - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
+                + jac[0][2] * (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0]);
+            let denom: f64 = (0..3)
+                .map(|ra| (0..3).map(|pa| jac[pa][ra].powi(2)).sum::<f64>().sqrt())
+                .product();
+            dets.push(det);
+            scaled.push(if denom == 0.0 { 0.0 } else { det.abs() / denom });
+        }
+        let vol = dets.iter().sum::<f64>().abs() / 6.0;
+        (dets, scaled, vol)
+    }
+
+    fn test_p05(mut values: Vec<f64>) -> f64 {
+        values.sort_by(f64::total_cmp);
+        let pos = (values.len() - 1) as f64 * 0.05;
+        let lo = pos.floor() as usize;
+        let hi = pos.ceil() as usize;
+        let w = pos - lo as f64;
+        values[lo] * (1.0 - w) + values[hi] * w
+    }
+
+    fn fem_m21_v3_spacer_problem() -> ProblemIR {
+        let mut ir = saf_two_layer_problem();
+        ir.backend_policy.requested_backend = BackendTarget::Fem;
+        ir.backend_policy.execution_precision = ExecutionPrecision::Double;
+        ir.backend_policy.discretization_hints = Some(DiscretizationHintsIR {
+            fdm: None,
+            fem: Some(
+                serde_json::from_value(serde_json::json!({"order": 1, "hmax": 5.0e-9}))
+                    .expect("valid FemHintsIR"),
+            ),
+            hybrid: None,
+        });
+        ir.energy_terms = vec![
+            EnergyTermIR::Exchange,
+            EnergyTermIR::Zeeman {
+                b: [0.0, 0.01, 0.0],
+            },
+        ];
+        ir.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cpu"}),
+        );
+        ir.problem_meta.runtime_metadata.insert(
+            "mtj_prescribed_barrier_voltage_v".to_string(),
+            serde_json::json!(0.4),
+        );
+        // Enable static prescribed VCMA on ipma_rl
+        ir.interfacial_anisotropies[0].vcma_xi = 30.0e-15;
+        ir.interfacial_anisotropies[0].barrier_thickness = Some(1.0e-9);
+        ir.interfacial_anisotropies[0].tunnel_barrier_id = None;
+
+        // Build tapered 2-layer frustum stack + 1-layer nonmagnetic prism6 spacer
+        let s = 1.0e-8;
+        let nodes = vec![
+            [0.0, 0.0, 0.0],
+            [s, 0.0, 0.0],
+            [0.0, s, 0.0],
+            [0.0, 0.0, 0.2 * s],
+            [0.95 * s, 0.0, 0.2 * s],
+            [0.0, 0.95 * s, 0.2 * s],
+            [0.0, 0.0, 0.3 * s],
+            [0.925 * s, 0.0, 0.3 * s],
+            [0.0, 0.925 * s, 0.3 * s],
+            [0.0, 0.0, 0.56 * s],
+            [0.86 * s, 0.0, 0.56 * s],
+            [0.0, 0.86 * s, 0.56 * s],
+        ];
+        let cells = fullmag_ir::FemConnectivityIR {
+            types: vec![
+                fullmag_ir::FemCellTypeIR::Prism6,
+                fullmag_ir::FemCellTypeIR::Prism6,
+                fullmag_ir::FemCellTypeIR::Prism6,
+            ],
+            offsets: vec![0, 6, 12, 18],
+            nodes: vec![0, 1, 2, 3, 4, 5, 3, 4, 5, 6, 7, 8, 6, 7, 8, 9, 10, 11],
+            global_ordinals: vec![0, 1, 2],
+            mesh_parts: vec![
+                fullmag_ir::FemCellMeshPartIR::Magnetic,
+                fullmag_ir::FemCellMeshPartIR::TransitionAir,
+                fullmag_ir::FemCellMeshPartIR::Magnetic,
+            ],
+        };
+        let facets = fullmag_ir::FemFacetConnectivityIR {
+            types: vec![
+                FemFacetTypeIR::Tri3,
+                FemFacetTypeIR::Tri3,
+                FemFacetTypeIR::Tri3,
+                FemFacetTypeIR::Tri3,
+                FemFacetTypeIR::Quad4,
+                FemFacetTypeIR::Quad4,
+                FemFacetTypeIR::Quad4,
+                FemFacetTypeIR::Quad4,
+                FemFacetTypeIR::Quad4,
+                FemFacetTypeIR::Quad4,
+                FemFacetTypeIR::Quad4,
+                FemFacetTypeIR::Quad4,
+                FemFacetTypeIR::Quad4,
+            ],
+            roles: vec![
+                fullmag_ir::FemFacetRoleIR::MaterialInterface,
+                fullmag_ir::FemFacetRoleIR::MaterialInterface,
+                fullmag_ir::FemFacetRoleIR::MaterialInterface,
+                fullmag_ir::FemFacetRoleIR::Exterior,
+                fullmag_ir::FemFacetRoleIR::Exterior,
+                fullmag_ir::FemFacetRoleIR::Exterior,
+                fullmag_ir::FemFacetRoleIR::Exterior,
+                fullmag_ir::FemFacetRoleIR::Exterior,
+                fullmag_ir::FemFacetRoleIR::Exterior,
+                fullmag_ir::FemFacetRoleIR::Exterior,
+                fullmag_ir::FemFacetRoleIR::Exterior,
+                fullmag_ir::FemFacetRoleIR::Exterior,
+                fullmag_ir::FemFacetRoleIR::Exterior,
+            ],
+            offsets: vec![0, 3, 6, 9, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48],
+            nodes: vec![
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 4, 3, 1, 2, 5, 4, 2, 0, 3, 5, 3, 4,
+                7, 6, 4, 5, 8, 7, 5, 3, 6, 8, 6, 7, 10, 9, 7, 8, 11, 10, 8, 6, 9, 11,
+            ],
+            global_ordinals: (0..13).collect(),
+        };
+        let mesh = MeshIR {
+            mesh_name: "fem-m21-v3-tapered".to_string(),
+            nodes,
+            cells,
+            element_markers: vec![1, 0, 2],
+            facets,
+            boundary_markers: vec![101, 102, 103, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            per_domain_quality: std::collections::HashMap::new(),
+        };
+        let topo = mesh.mixed_topology_fingerprint_v3().unwrap();
+        let nodes_pl: BTreeSet<u32> = [0, 1, 2, 3, 4, 5].into_iter().collect();
+        let nodes_rl: BTreeSet<u32> = [6, 7, 8, 9, 10, 11].into_iter().collect();
+        let nod_pl = fullmag_ir::mixed_v3_node_order_digest(&nodes_pl);
+        let nod_rl = fullmag_ir::mixed_v3_node_order_digest(&nodes_rl);
+        let eod_pl = fullmag_ir::mixed_v3_element_order_digest(&[0]);
+        let eod_rl = fullmag_ir::mixed_v3_element_order_digest(&[2]);
+
+        let (d0, s0, v0) = test_prism6_jacobian_and_volume(
+            &mesh.cells.item_nodes(0).unwrap().iter().map(|&n| mesh.nodes[n as usize]).collect::<Vec<_>>(),
+        );
+        let (ds, ss, vs) = test_prism6_jacobian_and_volume(
+            &mesh.cells.item_nodes(1).unwrap().iter().map(|&n| mesh.nodes[n as usize]).collect::<Vec<_>>(),
+        );
+        let (d1, s1, v1) = test_prism6_jacobian_and_volume(
+            &mesh.cells.item_nodes(2).unwrap().iter().map(|&n| mesh.nodes[n as usize]).collect::<Vec<_>>(),
+        );
+        let all_d: Vec<f64> = d0.into_iter().chain(ds).chain(d1).collect();
+        let all_s: Vec<f64> = s0.into_iter().chain(ss).chain(s1).collect();
+        let jmin = all_d.iter().copied().min_by(f64::total_cmp).unwrap();
+        let sjmin = all_s.iter().copied().min_by(f64::total_cmp).unwrap();
+        let sjp05 = test_p05(all_s);
+
+        let area0 = fem_triangle_area_m2(&mesh, [0, 1, 2]).unwrap();
+        let area_ru = 0.5
+            * (fem_triangle_area_m2(&mesh, [3, 4, 5]).unwrap()
+                + fem_triangle_area_m2(&mesh, [6, 7, 8]).unwrap());
+        let mut gamma_irmn = InterfaceMarkerV3IR {
+            marker_name: "Gamma_IrMn".to_string(),
+            minus_facet_marker: 101,
+            plus_facet_marker: None,
+            minus_object_id: "pl".to_string(),
+            plus_object_id: None,
+            unit_normal: [0.0, 0.0, -1.0],
+            pairing_kind: "single_sided".to_string(),
+            facet_count: 1,
+            area_m2: area0,
+            max_in_plane_offset_m: 0.0,
+            facet_pairs: Vec::new(),
+            single_sided_facets: vec![InterfaceSingleFacetV3IR {
+                facet_global_ordinal: 0,
+                nodes: [0, 1, 2],
+                area_m2: area0,
+            }],
+            interface_topology_digest: String::new(),
+        };
+        gamma_irmn.interface_topology_digest =
+            fullmag_ir::mixed_v3_interface_marker_digest(&gamma_irmn).unwrap();
+
+        let mut gamma_ru = InterfaceMarkerV3IR {
+            marker_name: "Gamma_Ru".to_string(),
+            minus_facet_marker: 102,
+            plus_facet_marker: Some(103),
+            minus_object_id: "pl".to_string(),
+            plus_object_id: Some("rl".to_string()),
+            unit_normal: [0.0, 0.0, 1.0],
+            pairing_kind: "matched_facet_pair".to_string(),
+            facet_count: 1,
+            area_m2: area_ru,
+            max_in_plane_offset_m: 0.025 * s,
+            facet_pairs: vec![fullmag_ir::InterfaceFacetPairV3IR {
+                minus_facet_global_ordinal: 1,
+                plus_facet_global_ordinal: 2,
+                minus_nodes: [3, 4, 5],
+                plus_nodes: [6, 7, 8],
+                area_m2: area_ru,
+            }],
+            single_sided_facets: Vec::new(),
+            interface_topology_digest: String::new(),
+        };
+        gamma_ru.interface_topology_digest =
+            fullmag_ir::mixed_v3_interface_marker_digest(&gamma_ru).unwrap();
+
+        let make_mat = |object_id: &str, nod: &str, eod: &str, marker: u32, mat: &MaterialIR| {
+            let mut field = fullmag_ir::BodyMaterialFieldV3IR {
+                object_id: object_id.to_string(),
+                field_basis: "body_owned_p1".to_string(),
+                coefficient_domains: vec![
+                    "Ms".to_string(),
+                    "Aex".to_string(),
+                    "alpha".to_string(),
+                    "Ku1".to_string(),
+                    "anisotropy_axis".to_string(),
+                ],
+                air_interpolation_policy: "forbidden".to_string(),
+                cross_body_interpolation_policy: "forbidden".to_string(),
+                node_order_digest: nod.to_string(),
+                element_order_digest: eod.to_string(),
+                field_digest: String::new(),
+                values: BTreeMap::from([
+                    ("Ms".to_string(), serde_json::json!(mat.saturation_magnetisation)),
+                    ("Aex".to_string(), serde_json::json!(mat.exchange_stiffness)),
+                    ("alpha".to_string(), serde_json::json!(mat.damping)),
+                    ("Ku1".to_string(), serde_json::json!(mat.uniaxial_anisotropy.unwrap_or(0.0))),
+                    (
+                        "anisotropy_axis".to_string(),
+                        serde_json::json!(mat.anisotropy_axis.unwrap_or([0.0, 0.0, 1.0])),
+                    ),
+                ]),
+            };
+            field.field_digest = fullmag_ir::mixed_v3_body_material_field_digest(
+                &field, "v3", &topo, marker, marker,
+            )
+            .unwrap();
+            field
+        };
+
+        let mut cert = MixedLayerTopologyCertificateV3IR {
+            schema_version: fullmag_ir::MIXED_CERTIFICATE_V3_SCHEMA_VERSION.to_string(),
+            certificate_status: "accepted".to_string(),
+            magnetic_regions: vec![
+                fullmag_ir::MagneticRegionV3IR {
+                    object_id: "pl".to_string(),
+                    body_marker: 1,
+                    material_marker: 1,
+                    geometry_kind: "cone_frustum".to_string(),
+                    frustum_radii_m: Some([s, 0.95 * s]),
+                    material_basis: "body_owned_p1".to_string(),
+                    cell_family_counts: BTreeMap::from([("prism6".to_string(), 1)]),
+                    node_count: 6,
+                    element_count: 1,
+                    volume_m3: v0,
+                    node_order_digest: nod_pl.clone(),
+                    element_order_digest: eod_pl.clone(),
+                    exact_sweep: Some(fullmag_ir::ExactSweepEvidenceV3IR {
+                        sweep_direction_requested: "z".to_string(),
+                        sweep_direction_resolved: "z".to_string(),
+                        requested_layer_count: 1,
+                        realized_layer_count: 1,
+                        magnetic_plane_coordinates_m: vec![0.0, 0.2 * s],
+                        plane_tolerance_m: 1.0e-12,
+                        topology_fingerprint_version: "v3".to_string(),
+                        topology_fingerprint: topo.clone(),
+                        node_order_digest: nod_pl.clone(),
+                    }),
+                },
+                fullmag_ir::MagneticRegionV3IR {
+                    object_id: "rl".to_string(),
+                    body_marker: 2,
+                    material_marker: 2,
+                    geometry_kind: "cone_frustum".to_string(),
+                    frustum_radii_m: Some([0.925 * s, 0.86 * s]),
+                    material_basis: "body_owned_p1".to_string(),
+                    cell_family_counts: BTreeMap::from([("prism6".to_string(), 1)]),
+                    node_count: 6,
+                    element_count: 1,
+                    volume_m3: v1,
+                    node_order_digest: nod_rl.clone(),
+                    element_order_digest: eod_rl.clone(),
+                    exact_sweep: Some(fullmag_ir::ExactSweepEvidenceV3IR {
+                        sweep_direction_requested: "z".to_string(),
+                        sweep_direction_resolved: "z".to_string(),
+                        requested_layer_count: 1,
+                        realized_layer_count: 1,
+                        magnetic_plane_coordinates_m: vec![0.3 * s, 0.56 * s],
+                        plane_tolerance_m: 1.0e-12,
+                        topology_fingerprint_version: "v3".to_string(),
+                        topology_fingerprint: topo.clone(),
+                        node_order_digest: nod_rl.clone(),
+                    }),
+                },
+            ],
+            spacer_regions: vec![fullmag_ir::SpacerRegionV3IR {
+                spacer_id: "ru_spacer".to_string(),
+                spacer_kind: "metallic_ohmic".to_string(),
+                lower_object_id: "pl".to_string(),
+                upper_object_id: "rl".to_string(),
+                thickness_m: 0.1 * s,
+                z_bounds_m: [0.2 * s, 0.3 * s],
+                prism_element_count: 1,
+                volume_m3: vs,
+                interface_marker_name: "Gamma_Ru".to_string(),
+            }],
+            body_separation_pairs: vec![fullmag_ir::BodyPairContactV3IR {
+                body_a: "pl".to_string(),
+                body_b: "rl".to_string(),
+                contact_state: "spacer_coupled".to_string(),
+                min_gap_m: 0.1 * s,
+                shared_node_count: 0,
+                spacer_id: Some("ru_spacer".to_string()),
+                interface_marker_name: Some("Gamma_Ru".to_string()),
+            }],
+            interface_markers: vec![gamma_irmn, gamma_ru],
+            body_material_fields: vec![
+                make_mat("pl", &nod_pl, &eod_pl, 1, &ir.materials[0]),
+                make_mat("rl", &nod_rl, &eod_rl, 2, &ir.materials[1]),
+            ],
+            scalar_potential_tie_pairs: Vec::new(),
+            scalar_potential_tie_pairs_digest: None,
+            requested_algorithm_3d: 1,
+            transition_algorithm_3d: 1,
+            tetrahedral_algorithm_3d: 1,
+            optimizer: None,
+            optimizer_iterations: 0,
+            requested_sweep_direction: "z".to_string(),
+            resolved_sweep_direction: "z".to_string(),
+            transition_shell_thickness_m: 0.0,
+            transition_shell_interface_tri3_count: 0,
+            interface_marker: 10,
+            outer_boundary_marker: 2,
+            magnetic_bounds_min_m: [0.0, 0.0, 0.0],
+            magnetic_bounds_max_m: [s, s, 0.56 * s],
+            airbox_bounds_min_m: [0.0, 0.0, 0.0],
+            airbox_bounds_max_m: [s, s, 0.56 * s],
+            magnetic_bounds_relative_error: 0.0,
+            airbox_bounds_relative_error: 0.0,
+            jacobian_minima_m3_by_family: BTreeMap::from([("prism6".to_string(), jmin)]),
+            quality_metric: fullmag_ir::MIXED_V3_QUALITY_METRIC.to_string(),
+            scaled_jacobian_minima_by_family: BTreeMap::from([("prism6".to_string(), sjmin)]),
+            scaled_jacobian_p05_by_family: BTreeMap::from([("prism6".to_string(), sjp05)]),
+            magnetic_volume_m3: v0 + v1,
+            expected_magnetic_volume_m3: v0 + v1,
+            magnetic_relative_volume_error: 0.0,
+            air_volume_m3: vs,
+            shared_domain_volume_m3: v0 + vs + v1,
+            expected_shared_domain_volume_m3: v0 + vs + v1,
+            shared_domain_relative_volume_error: 0.0,
+            marker_coverage_complete: true,
+            nonconforming_face_count: 0,
+            orphan_face_count: 0,
+            nonmanifold_face_count: 0,
+            coincident_interface_face_count: 0,
+            deterministic_inputs: fullmag_ir::mixed_v3_deterministic_inputs(
+                fullmag_ir::MIXED_V3_STRATEGY_BODY_ONLY,
+                1,
+                1,
+                1,
+                None,
+                0,
+            ),
+            fallbacks_triggered: Vec::new(),
+            topology_fingerprint_version: "v3".to_string(),
+            topology_fingerprint: topo,
+            certificate_digest: String::new(),
+            gmsh_version: fullmag_ir::MIXED_V3_GMSH_VERSION.to_string(),
+            strategy: fullmag_ir::MIXED_V3_STRATEGY_BODY_ONLY.to_string(),
+            effective_gmsh_thread_count: 1,
+            cell_family_counts_by_marker: BTreeMap::from([
+                ("0".to_string(), BTreeMap::from([("prism6".to_string(), 1)])),
+                ("1".to_string(), BTreeMap::from([("prism6".to_string(), 1)])),
+                ("2".to_string(), BTreeMap::from([("prism6".to_string(), 1)])),
+            ]),
+            cell_family_counts_by_part: BTreeMap::from([
+                (
+                    "magnetic".to_string(),
+                    BTreeMap::from([("prism6".to_string(), 2)]),
+                ),
+                (
+                    "transition_air".to_string(),
+                    BTreeMap::from([("prism6".to_string(), 1)]),
+                ),
+            ]),
+            facet_family_counts_by_role_marker: BTreeMap::from([
+                (
+                    "exterior:2".to_string(),
+                    BTreeMap::from([("quad4".to_string(), 9), ("tri3".to_string(), 1)]),
+                ),
+                (
+                    "material_interface:101".to_string(),
+                    BTreeMap::from([("tri3".to_string(), 1)]),
+                ),
+                (
+                    "material_interface:102".to_string(),
+                    BTreeMap::from([("tri3".to_string(), 1)]),
+                ),
+                (
+                    "material_interface:103".to_string(),
+                    BTreeMap::from([("tri3".to_string(), 1)]),
+                ),
+            ]),
+        };
+        cert.certificate_digest = fullmag_ir::mixed_v3_certificate_digest(&cert).unwrap();
+
+        let region_markers = vec![
+            fullmag_ir::FemDomainRegionMarkerIR {
+                geometry_name: "pl".to_string(),
+                marker: 1,
+            },
+            fullmag_ir::FemDomainRegionMarkerIR {
+                geometry_name: "rl".to_string(),
+                marker: 2,
+            },
+        ];
+        ir.geometry_assets = Some(fullmag_ir::GeometryAssetsIR {
+            fem_mesh_assets: Vec::new(),
+            fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
+                mesh_source: None,
+                mesh: Some(mesh),
+                region_markers: region_markers.clone(),
+                object_region_markers: Vec::new(),
+                build_report: Some(FemSharedDomainBuildReportIR {
+                    build_mode: "shared_domain".to_string(),
+                    fallbacks_triggered: Some(Vec::new()),
+                    effective_airbox_target: None,
+                    effective_airbox_hmax: None,
+                    effective_per_object_targets: std::collections::HashMap::new(),
+                    region_markers,
+                    object_region_markers: Vec::new(),
+                    used_size_field_kinds: Vec::new(),
+                    size_fields_realized: Vec::new(),
+                    operation_statuses: Vec::new(),
+                    thin_film_diagnostics: Vec::new(),
+                    magnetic_submesh_signatures: Vec::new(),
+                    selector_resolution: Vec::new(),
+                    orphan_entities: Vec::new(),
+                    rejected_element_types: Vec::new(),
+                    degraded: false,
+                    authored_regions_count: Some(2),
+                    realized_regions_count: Some(2),
+                    mixed_layer_topology_certificate: None,
+                    mixed_layer_topology_certificate_v2: None,
+                    mixed_layer_topology_certificate_v3: Some(cert),
+                    pure_prism_topology_certificate: None,
+                    mixed_topology_provenance: None,
+                    mesh_statistics: None,
+                }),
+            }),
+            fdm_grid_assets: Vec::new(),
+        });
+        ir
+    }
+
+    #[test]
+    fn mtj_m21_fem_admits_v3_tapered_spacer_stack_and_resolves_interfaces() {
+        let ir = fem_m21_v3_spacer_problem();
+        let execution = plan(&ir).expect("FEM M2.1 tapered v3 MTJ stack should plan");
+        let fullmag_ir::BackendPlanIR::Fem(fem_plan) = execution.backend_plan else {
+            panic!("expected BackendPlanIR::Fem");
+        };
+        let mtj = fem_plan
+            .mtj_interfaces
+            .expect("FEM M2.1 plan must carry resolved mtj_interfaces");
+        assert_eq!(mtj.interlayer_couplings.len(), 1);
+        assert_eq!(mtj.interlayer_couplings[0].marker_name, "Gamma_Ru");
+        assert_eq!(mtj.interlayer_couplings[0].minus_facet_nodes.len(), 1);
+        assert_eq!(mtj.interlayer_couplings[0].plus_facet_nodes.len(), 1);
+        assert!((mtj.interlayer_couplings[0].j1_j_per_m2 + 0.65e-3).abs() < 1e-18);
+        assert_eq!(mtj.exchange_bias_interfaces.len(), 1);
+        assert_eq!(mtj.exchange_bias_interfaces[0].marker_name, "Gamma_IrMn");
+        assert_eq!(mtj.interfacial_anisotropies.len(), 1);
+        assert_eq!(
+            mtj.interfacial_anisotropies[0].prescribed_delta_phi_v,
+            Some(0.4)
+        );
+        let ms_elem = mtj
+            .ms_element_field
+            .as_ref()
+            .expect("heterogeneous v3 stack should carry DG0 ms_element_field");
+        assert_eq!(ms_elem.len(), 3);
+        assert!(ms_elem.iter().any(|&v| v == 0.0));
+        assert!(ms_elem.iter().any(|&v| (v - 1.25e6).abs() < 1.0));
+        assert!(ms_elem.iter().any(|&v| (v - 1.10e6).abs() < 1.0));
+    }
+
+    #[test]
+    fn mtj_m21_fem_rejects_missing_v3_and_preserves_m22_broken_h1_fail_closed() {
+        let mut no_v3 = fem_m21_v3_spacer_problem();
+        no_v3
+            .geometry_assets
+            .as_mut()
+            .unwrap()
+            .fem_domain_mesh_asset
+            .as_mut()
+            .unwrap()
+            .build_report
+            .as_mut()
+            .unwrap()
+            .mixed_layer_topology_certificate_v3 = None;
+        let err = validate_mtj_problem_legality(&no_v3, BackendTarget::Fem, false)
+            .expect_err("FEM MTJ without v3 certificate must fail closed");
+        assert!(
+            err.reasons
+                .iter()
+                .any(|r| r.contains(ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED)),
+            "expected {ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}, got {:?}",
+            err.reasons
+        );
+
+        let mut with_barrier = fem_m21_v3_spacer_problem();
+        with_barrier.tunnel_barriers.push(TunnelBarrierInterfaceIR {
+            id: "mgo".to_string(),
+            schema_version: "mtj_tunnel_barrier.v1".to_string(),
+            formula_version: "tunnel_barrier_bdr_torkance.fullmag.v1".to_string(),
+            surface_selector: SurfaceSelectorIR::MultilayerFacePair {
+                lower_object_id: "pl".to_string(),
+                upper_object_id: "rl".to_string(),
+                axis: MultilayerAxisIR::Z,
+            },
+            ra_p: Some(8.0e-12),
+            tmr_0: Some(1.5),
+            g_p: None,
+            g_ap: None,
+            v_half: Some(0.5),
+            bdr_c1_p: 0.0,
+            bdr_c2_p: 0.0,
+            bdr_c1_ap: 0.0,
+            bdr_c2_ap: 0.0,
+            torkance_dl_a1: 0.0,
+            torkance_dl_a2: 0.0,
+            torkance_fl_b0: 0.0,
+            torkance_fl_b1: 0.0,
+            torkance_fl_b2: 0.0,
+            v_breakdown: 1.0,
+            breakdown_policy: TunnelBreakdownPolicyIR::AbortStage,
+            refresh_mode: TunnelRefreshModeIR::PerRkStage,
+            refresh_epsilon_m: None,
+            barrier_formulation: TunnelBarrierFormulationIR::BrokenH1Robin,
+            barrier_thickness_m: Some(1.0e-9),
+            reaction_on_reference: true,
+            enabled: true,
+        });
+        let err = plan(&with_barrier).expect_err("FEM broken-H1 must stay fail-closed in M2.1");
+        assert!(
+            err.reasons
+                .iter()
+                .any(|r| r.contains(ERR_MTJ_BROKEN_H1_UNIMPLEMENTED)),
+            "expected {ERR_MTJ_BROKEN_H1_UNIMPLEMENTED}, got {:?}",
+            err.reasons
+        );
     }
 }

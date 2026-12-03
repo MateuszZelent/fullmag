@@ -71,7 +71,11 @@ pub fn validate_recomputed_fem_linearization_certificate(
         message: format!("recomputed_linearization_certificate_invalid: {reason}"),
     };
     let has_uniaxial = plan.material.uniaxial_anisotropy.is_some();
-    let (schema, provider, field_schema) = if has_uniaxial {
+    let has_mtj_surface = crate::types::plan_has_mtj_surface_terms(plan.mtj_interfaces.as_ref());
+    let (schema, provider, field_schema) = if has_mtj_surface {
+        ("RecomputedFemLinearizationCertificate.v3", "native_fem_final_state_refresh.v3",
+         "CertifiedFemEquilibriumFields.v3")
+    } else if has_uniaxial {
         ("RecomputedFemLinearizationCertificate.v2", "native_fem_final_state_refresh.v2",
          "CertifiedFemEquilibriumFields.v2")
     } else {
@@ -86,6 +90,9 @@ pub fn validate_recomputed_fem_linearization_certificate(
         || accepted_fields.h_anisotropy_a_per_m.is_some() != has_uniaxial
         || certified_fields.h_anisotropy_a_per_m.is_some() != has_uniaxial
         || certificate.max_h_anisotropy_difference_a_per_m.is_some() != has_uniaxial
+        || accepted_fields.h_mtj_a_per_m.is_some() != has_mtj_surface
+        || certified_fields.h_mtj_a_per_m.is_some() != has_mtj_surface
+        || certificate.max_h_mtj_difference_a_per_m.is_some() != has_mtj_surface
     {
         return Err(reject("schema, status, provider, or material field mismatch"));
     }
@@ -99,6 +106,11 @@ pub fn validate_recomputed_fem_linearization_certificate(
         .is_some_and(|value| !value.is_finite() || value < 0.0)
     {
         return Err(reject("anisotropy comparison evidence is non-finite or negative"));
+    }
+    if certificate.max_h_mtj_difference_a_per_m
+        .is_some_and(|value| !value.is_finite() || value < 0.0)
+    {
+        return Err(reject("MTJ comparison evidence is non-finite or negative"));
     }
     if certificate.node_count != source_mesh.nodes.len()
         || certificate.node_count != equilibrium_magnetization.len()
@@ -233,6 +245,20 @@ pub fn validate_recomputed_fem_linearization_certificate(
             max_vector_difference(accepted_anisotropy, certified_anisotropy),
             max_vector_amplitude(accepted_anisotropy)
                 .max(max_vector_amplitude(certified_anisotropy)),
+        )?;
+    }
+    if let (Some(accepted_mtj), Some(certified_mtj)) = (
+        &accepted_fields.h_mtj_a_per_m,
+        &certified_fields.h_mtj_a_per_m,
+    ) {
+        let recorded_mtj = certificate
+            .max_h_mtj_difference_a_per_m
+            .ok_or_else(|| reject("V3 certificate is missing MTJ surface field difference"))?;
+        validate_field_difference(
+            "h_mtj0",
+            recorded_mtj,
+            max_vector_difference(accepted_mtj, certified_mtj),
+            max_vector_amplitude(accepted_mtj).max(max_vector_amplitude(certified_mtj)),
         )?;
     }
     let max_phi_difference = max_scalar_difference(&accepted_fields.phi_a, &certified_fields.phi_a)

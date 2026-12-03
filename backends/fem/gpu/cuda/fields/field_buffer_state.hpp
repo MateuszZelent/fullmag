@@ -33,6 +33,9 @@ struct FemGpuFieldBufferDeviceState {
     FemGpuComponentField h_oe;
     FemGpuComponentField h_therm;
     FemGpuComponentField h_mel;
+    FemGpuComponentField h_iec;
+    FemGpuComponentField h_eb;
+    FemGpuComponentField h_ipma;
     FemGpuComponentField h_eff;
     FemGpuComponentField regional_drive_basis;
     RegionalFieldDriveDeviceDesc *regional_drive_descs = nullptr;

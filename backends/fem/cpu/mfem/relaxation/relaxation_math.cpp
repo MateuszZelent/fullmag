@@ -618,9 +618,20 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
         return {invalid_metric_value(), invalid_metric_value()};
     }
     const size_t nodes = a.size() / 3u;
-    if (ctx.integration_weights.mfem_lumped_mass.size() != nodes ||
-        (!ctx.mesh.magnetic_node_mask.empty() &&
-         ctx.mesh.magnetic_node_mask.size() != nodes)) {
+    const bool dg0_lumped = ctx.material_fields.runtime &&
+        ctx.material_fields.runtime->has_elementwise_ms() &&
+        !ctx.exchange.mfem.use_consistent_mass;
+    std::vector<double> dg0_w_ms;
+    if (dg0_lumped) {
+        dg0_w_ms = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+        if (dg0_w_ms.size() != nodes) {
+            return {invalid_metric_value(), invalid_metric_value()};
+        }
+    } else if (ctx.integration_weights.mfem_lumped_mass.size() != nodes) {
+        return {invalid_metric_value(), invalid_metric_value()};
+    }
+    if (!ctx.mesh.magnetic_node_mask.empty() &&
+        ctx.mesh.magnetic_node_mask.size() != nodes) {
         return {invalid_metric_value(), invalid_metric_value()};
     }
 
@@ -629,16 +640,25 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
         if (!magnetic_node(ctx, node)) {
             continue;
         }
-        const double mass = ctx.integration_weights.mfem_lumped_mass[node];
-        const double ms = scalar_field_value(
-            ctx.material_fields.Ms_field,
-            node,
-            ctx.material_fields.material.saturation_magnetisation);
-        if (!std::isfinite(mass) || mass <= 0.0 || !std::isfinite(ms) || ms <= 0.0) {
-            return {invalid_metric_value(), invalid_metric_value()};
+        double moment_weight = 0.0;
+        if (dg0_lumped) {
+            moment_weight = dg0_w_ms[node];
+            if (!std::isfinite(moment_weight) || moment_weight <= 0.0) {
+                return {invalid_metric_value(), invalid_metric_value()};
+            }
+        } else {
+            const double mass = ctx.integration_weights.mfem_lumped_mass[node];
+            const double ms = scalar_field_value(
+                ctx.material_fields.Ms_field,
+                node,
+                ctx.material_fields.material.saturation_magnetisation);
+            if (!std::isfinite(mass) || mass <= 0.0 || !std::isfinite(ms) || ms <= 0.0) {
+                return {invalid_metric_value(), invalid_metric_value()};
+            }
+            moment_weight = ms * mass;
         }
         const size_t base = node * 3u;
-        const double energy_weight = kMu0 * ms * mass;
+        const double energy_weight = kMu0 * moment_weight;
         result.value += energy_weight * dot3(a, b, base);
         for (size_t component = 0; component < 3u; ++component) {
             result.absolute_term_sum +=

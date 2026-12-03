@@ -115,16 +115,26 @@ bool validate_elementwise_ms_values(const Context &ctx, std::string &error)
     return true;
 }
 
-const char *first_unsupported_elementwise_ms_cpu_owner(const Context &ctx)
+const char *first_unsupported_elementwise_ms_owner(const Context &ctx, bool gpu)
 {
-    // Keep this order aligned with the planner. Exchange, Poisson demag, and
-    // Zeeman already consume the common CPU element/quadrature adapter, but
-    // consistent-mass exchange is the required owner for DG0 Ms.
+    // Keep this order aligned with the planner. Both CPU and GPU support
+    // lumped-moment DG0 Ms across exchange, Poisson demag, Zeeman, relaxation,
+    // MTJ interfaces, and observable reductions; consistent-mass DG0 Ms remains
+    // CPU-only.
     if (!ctx.exchange.enabled) {
         return "exchange-disabled plan";
     }
-    if (!ctx.exchange.mfem.use_consistent_mass) {
-        return "lumped-mass exchange projection";
+    if (gpu && ctx.exchange.mfem.use_consistent_mass) {
+        return "GPU consistent-mass exchange projection";
+    }
+    const bool fem_bem_demag = ctx.demag.enabled && (
+        ctx.demag.realization == FULLMAG_FEM_DEMAG_FREDKIN_KOEHLER
+#if FULLMAG_HAS_MFEM_STACK
+        || ctx.poisson_demag.gpu_demag_mode == FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM
+#endif
+    );
+    if (fem_bem_demag) {
+        return "FEM-BEM demag";
     }
     if (ctx.anisotropy.uniaxial_enabled) {
         return "uniaxial anisotropy";
@@ -320,8 +330,7 @@ bool validate_elementwise_ms_runtime_support(const Context &ctx, std::string &er
     const bool gpu = mfem_device_requests_gpu(ctx);
     const char *device = gpu ? "gpu" : "cpu";
     if (has_ms) {
-        const char *owner = gpu ? "GPU material-state upload" :
-            first_unsupported_elementwise_ms_cpu_owner(ctx);
+        const char *owner = first_unsupported_elementwise_ms_owner(ctx, gpu);
         if (owner != nullptr) {
             error = std::string("Ms_element_field") + " is unsupported for " + owner +
                 " on resolved device '" +
@@ -331,30 +340,32 @@ bool validate_elementwise_ms_runtime_support(const Context &ctx, std::string &er
         }
     }
 
-    // A_e enters only the exchange weak form.  Unlike Ms_e it is not read by
-    // the local-field, torque, thermal, or observable owners above.
-    if (has_a && gpu) {
-        error = std::string("A_element_field") + " is unsupported for GPU material-state upload" +
-            " on resolved device '" + device +
-            "': this runtime has no common element/quadrature material accessor";
-        return false;
-    }
+    // A_e enters only the exchange weak form (and its assembled CSR matrix on
+    // GPU). Unlike Ms_e it is not read by local-field, torque, or observable
+    // owners.
     if (has_a && !ctx.exchange.enabled) {
         error = std::string("A_element_field") + " is unsupported for exchange-disabled plan" +
             " on resolved device '" + device +
             "': this runtime has no exchange weak form to consume the sharp coefficient";
         return false;
     }
+    if (has_a && gpu && ctx.exchange.mfem.use_consistent_mass) {
+        error = std::string("A_element_field") +
+            " is unsupported for GPU consistent-mass exchange projection" +
+            " on resolved device '" + device +
+            "': consistent-mass exchange is CPU-only";
+        return false;
+    }
     return true;
 }
 
 bool validate_elementwise_ms_relaxation_support(const Context &ctx, std::string &error) {
-    if (ctx.material_fields.Ms_element_field.empty()) {
+    if (ctx.material_fields.Ms_element_field.empty() || !ctx.exchange.mfem.use_consistent_mass) {
         return true;
     }
     error =
-        "Ms_element_field is unsupported for native FEM relaxation: "
-        "element-DG0 Ms is qualified only for ordinary explicit-RK time evolution";
+        "Ms_element_field with consistent-mass exchange is unsupported for native FEM relaxation: "
+        "consistent-mass DG0 Ms is qualified only for ordinary explicit-RK time evolution";
     return false;
 }
 

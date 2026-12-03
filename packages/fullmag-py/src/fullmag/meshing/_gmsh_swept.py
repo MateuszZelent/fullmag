@@ -38,6 +38,7 @@ from fullmag._progress import emit_progress, indeterminate_progress_phase
 from fullmag.model.geometry import (
     ArchWaveguide,
     Box,
+    Cone,
     Cylinder,
     Difference,
     Geometry,
@@ -58,7 +59,27 @@ from ._gmsh_types import (
     ExactSweepEvidenceV2,
     MagneticRegionV2,
     MixedLayerTopologyCertificateV2,
+    BodyMaterialFieldV3,
+    BodyPairContactV3,
+    ExactSweepEvidenceV3,
+    InterfaceFacetPairV3,
+    InterfaceMarkerV3,
+    InterfaceSingleFacetV3,
+    MagneticRegionV3,
+    MixedLayerTopologyCertificateV3,
+    SpacerRegionV3,
+    MIXED_CERTIFICATE_V3_SCHEMA_VERSION,
+    MIXED_ANALYTIC_GENERATOR_VERSION,
+    MIXED_V3_STRATEGY_BODY_ONLY,
+    MIXED_V3_STRATEGY_SHARED_AIRBOX,
     _body_material_field_digest,
+    _mixed_v3_body_material_field_digest,
+    _mixed_v3_certificate_digest_from_summary,
+    _mixed_v3_deterministic_inputs,
+    _mixed_v3_element_order_digest,
+    _mixed_v3_interface_marker_digest,
+    _mixed_v3_node_order_digest,
+    _mixed_v3_scalar_tie_pairs_digest,
     _MIXED_CELL_LOCAL_FACETS,
     _infer_axis_aligned_periodic_pairs,
     _count_exact_layer_planes,
@@ -111,6 +132,7 @@ from ._gmsh_airbox import (
     _add_geo_box_surface_loop,
     _add_partitioned_transition_shell_geo,
     _add_conforming_swept_box_airbox_geo,
+    _add_conforming_frustum_stack_airbox_gmsh,
     _attach_mixed_layer_topology_certificate,
     _gmsh_cell_parts_in_extraction_order,
     _gmsh_cell_family_counts_for_entities,
@@ -158,6 +180,21 @@ def _reject_unresolved_sweep_selectors(options: MeshOptions | None) -> None:
             )
 
 
+def _unwrap_translated_geometry(
+    geometry: Geometry,
+) -> tuple[Geometry, tuple[float, float, float]]:
+    """Unwrap nested Translate nodes into (primitive, total_offset_m)."""
+    ox, oy, oz = 0.0, 0.0, 0.0
+    current = geometry
+    while isinstance(current, Translate):
+        dx, dy, dz = current.offset
+        ox += float(dx)
+        oy += float(dy)
+        oz += float(dz)
+        current = current.geometry
+    return current, (ox, oy, oz)
+
+
 def _resolve_sweep_axis(
     geometry: Geometry,
     *,
@@ -180,11 +217,16 @@ def _resolve_sweep_axis(
         raise ValueError(
             "sweep_direction must be one of 'auto', 'x', 'y', or 'z'"
         ) from exc
-    if isinstance(geometry, Cylinder) and axis != 2:
+    inner, _offset = _unwrap_translated_geometry(geometry)
+    if isinstance(inner, Cylinder) and axis != 2:
         raise ValueError(
             "swept cylinder meshing supports only sweep_direction='z'"
         )
-    if isinstance(geometry, ArchWaveguide) and axis != 2:
+    if isinstance(inner, Cone) and axis != 2:
+        raise ValueError(
+            "swept cone frustum meshing supports only sweep_direction='z'"
+        )
+    if isinstance(inner, ArchWaveguide) and axis != 2:
         raise ValueError(
             "layered ArchWaveguide meshing supports only sweep_direction='z'"
         )
@@ -3279,6 +3321,49 @@ def classify_sweepability(geometry: Geometry) -> SweepabilityResult:
             thickness=h,
             aspect_ratio=ar,
             reason=f"Cylinder aspect ratio {ar:.1f} < 2.0; not a thin disk",
+        )
+
+    inner, _offset = _unwrap_translated_geometry(geometry)
+    if isinstance(inner, Cone):
+        h = inner.height
+        d_max = 2.0 * max(inner.radius_bottom, inner.radius_top)
+        ar = d_max / h if h > 0 else float("inf")
+        if inner.axis != (0.0, 0.0, 1.0):
+            return SweepabilityResult(
+                sweepable=False,
+                thin_axis=None,
+                thickness=h,
+                aspect_ratio=ar,
+                reason="Arbitrary-axis cones require the OCC free-tetrahedral path",
+            )
+        if inner.radius_bottom <= 0.0 or inner.radius_top <= 0.0:
+            return SweepabilityResult(
+                sweepable=False,
+                thin_axis=None,
+                thickness=h,
+                aspect_ratio=ar,
+                reason=(
+                    "Apex cones (radius_bottom <= 0 or radius_top <= 0) are not "
+                    "sweepable into prisms; use free_tetrahedral"
+                ),
+            )
+        if ar >= 2.0:
+            return SweepabilityResult(
+                sweepable=True,
+                thin_axis=2,
+                thickness=h,
+                aspect_ratio=ar,
+                reason=f"Tapered cone frustum: max_diameter/height={ar:.1f}",
+            )
+        return SweepabilityResult(
+            sweepable=False,
+            thin_axis=None,
+            thickness=h,
+            aspect_ratio=ar,
+            reason=(
+                f"Cone frustum aspect ratio {ar:.1f} < 2.0; pass "
+                "mesh_strategy='swept_prism' explicitly for tall frustums"
+            ),
         )
 
     if isinstance(geometry, Box):
@@ -7549,6 +7634,1366 @@ def _compute_swept_quality(
 
 
 # ---------------------------------------------------------------------------
+# Frustum Cone & Coaxial Multilayer MTJ Swept-Prism Meshing + V3 Certificate
+# ---------------------------------------------------------------------------
+
+_DEFAULT_V3_MATERIAL_VALUES: dict[str, object] = {
+    "Ms": 8.0e5,
+    "Aex": 1.3e-11,
+    "alpha": 0.01,
+    "Ku1": 0.0,
+    "anisotropy_axis": [0.0, 0.0, 1.0],
+}
+
+
+@dataclass(frozen=True)
+class CoaxialStackLayerSpec:
+    """One coaxial cylindrical or conical-frustum layer in a swept MTJ pillar."""
+
+    object_id: str
+    z_bottom_m: float
+    z_top_m: float
+    radius_bottom_m: float
+    radius_top_m: float
+    n_layers: int = 1
+    body_marker: int = 1
+    material_marker: int = 1
+    is_spacer: bool = False
+    spacer_kind: str = "metallic_ohmic"
+    material_values: Mapping[str, object] | None = None
+    material_basis: str | None = None
+    bottom_interface_name: str | None = None
+    top_interface_name: str | None = None
+    contact_with_below: str | None = None
+    distribution: str = DISTRIBUTION_FIXED
+    element_ratio: float = 1.0
+    symmetric: bool = False
+
+
+def _build_unit_disk_triangulation_rings(
+    radius_ref_m: float,
+    hmax_m: float,
+) -> tuple[NDArray[np.float64], NDArray[np.int32], NDArray[np.int32]]:
+    """Deterministic C4v concentric-ring unit-disk triangulation with exact r=1 cardinal points."""
+    n_rings = max(2, int(math.ceil(float(radius_ref_m) / float(hmax_m))))
+    coords: list[tuple[float, float]] = [(0.0, 0.0)]
+    ring_indices: list[list[int]] = [[0]]
+    for ring in range(1, n_rings + 1):
+        radius = float(ring) / float(n_rings)
+        count = 8 * ring
+        indices: list[int] = []
+        for idx in range(count):
+            if idx == 0:
+                x_val, y_val = radius, 0.0
+            elif idx == 2 * ring:
+                x_val, y_val = 0.0, radius
+            elif idx == 4 * ring:
+                x_val, y_val = -radius, 0.0
+            elif idx == 6 * ring:
+                x_val, y_val = 0.0, -radius
+            else:
+                theta = (2.0 * math.pi * idx) / float(count)
+                x_val = radius * math.cos(theta)
+                y_val = radius * math.sin(theta)
+            coords.append((x_val, y_val))
+            indices.append(len(coords) - 1)
+        ring_indices.append(indices)
+
+    tris: list[tuple[int, int, int]] = []
+    ring1 = ring_indices[1]
+    for j in range(8):
+        tris.append((0, ring1[j], ring1[(j + 1) % 8]))
+    for ring in range(2, n_rings + 1):
+        inner = ring_indices[ring - 1]
+        outer = ring_indices[ring]
+        n_inner = len(inner)
+        n_outer = len(outer)
+        for sector in range(8):
+            in_pts = [inner[(sector * (ring - 1) + p) % n_inner] for p in range(ring)]
+            out_pts = [outer[(sector * ring + q) % n_outer] for q in range(ring + 1)]
+            for i in range(ring):
+                tris.append((in_pts[i], out_pts[i], out_pts[i + 1]))
+                if i < ring - 1:
+                    tris.append((in_pts[i], out_pts[i + 1], in_pts[i + 1]))
+
+    outer_ring = ring_indices[-1]
+    n_outer = len(outer_ring)
+    boundary_edges = [(outer_ring[j], outer_ring[(j + 1) % n_outer]) for j in range(n_outer)]
+    return (
+        np.asarray(coords, dtype=np.float64),
+        np.asarray(tris, dtype=np.int32),
+        np.asarray(boundary_edges, dtype=np.int32),
+    )
+
+
+def _extract_ccw_boundary_edges(
+    tris: NDArray[np.int32],
+) -> NDArray[np.int32]:
+    """Extract oriented CCW boundary edges appearing in exactly one CCW triangle."""
+    edge_counts: dict[tuple[int, int], int] = {}
+    directed_edges: dict[tuple[int, int], tuple[int, int]] = {}
+    for a, b, c in tris.tolist():
+        for u, v in ((int(a), int(b)), (int(b), int(c)), (int(c), int(a))):
+            key = (u, v) if u < v else (v, u)
+            edge_counts[key] = edge_counts.get(key, 0) + 1
+            directed_edges[key] = (u, v)
+    boundary = [directed_edges[key] for key, count in edge_counts.items() if count == 1]
+    if not boundary:
+        raise RuntimeError("unit-disk triangulation has no boundary edges")
+    return np.asarray(boundary, dtype=np.int32)
+
+
+def _build_unit_disk_triangulation(
+    radius_ref_m: float,
+    hmax_m: float,
+    *,
+    options: MeshOptions | None = None,
+    use_gmsh: bool = True,
+) -> tuple[NDArray[np.float64], NDArray[np.int32], NDArray[np.int32], str]:
+    """Generate a deterministic CCW unit-disk triangulation (Gmsh 2D or concentric rings)."""
+    if not math.isfinite(float(radius_ref_m)) or float(radius_ref_m) <= 0.0:
+        raise ValueError("unit-disk radius_ref_m must be finite and positive")
+    if not math.isfinite(float(hmax_m)) or float(hmax_m) <= 0.0:
+        raise ValueError("unit-disk hmax_m must be finite and positive")
+    if not use_gmsh:
+        xy, tris, edges = _build_unit_disk_triangulation_rings(radius_ref_m, hmax_m)
+        return xy, tris, edges, MIXED_ANALYTIC_GENERATOR_VERSION
+
+    opts = options or MeshOptions()
+    h_unit = min(float(hmax_m) / float(radius_ref_m), 0.5)
+    gmsh = _import_gmsh()
+    gmsh_version = str(getattr(gmsh, "__version__", "unknown"))
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    try:
+        _configure_gmsh_threads(gmsh, requested_threads=1, honor_environment=False)
+        gmsh.model.add("fullmag_swept_unit_disk_2d")
+        center = gmsh.model.geo.addPoint(0.0, 0.0, 0.0, h_unit)
+        p_e = gmsh.model.geo.addPoint(1.0, 0.0, 0.0, h_unit)
+        p_n = gmsh.model.geo.addPoint(0.0, 1.0, 0.0, h_unit)
+        p_w = gmsh.model.geo.addPoint(-1.0, 0.0, 0.0, h_unit)
+        p_s = gmsh.model.geo.addPoint(0.0, -1.0, 0.0, h_unit)
+        arcs = [
+            gmsh.model.geo.addCircleArc(p_e, center, p_n),
+            gmsh.model.geo.addCircleArc(p_n, center, p_w),
+            gmsh.model.geo.addCircleArc(p_w, center, p_s),
+            gmsh.model.geo.addCircleArc(p_s, center, p_e),
+        ]
+        loop = gmsh.model.geo.addCurveLoop(arcs)
+        surf = gmsh.model.geo.addPlaneSurface([loop])
+        gmsh.model.geo.synchronize()
+        gmsh.option.setNumber("Mesh.CharacteristicLengthMax", h_unit)
+        if opts.hmin is not None:
+            gmsh.option.setNumber("Mesh.CharacteristicLengthMin", float(opts.hmin) / float(radius_ref_m))
+        gmsh.option.setNumber("Mesh.Algorithm", 6)
+        gmsh.option.setNumber("Mesh.RandomFactor", 0.0)
+        gmsh.option.setNumber("Mesh.ElementOrder", 1)
+        gmsh.model.mesh.generate(2)
+
+        elem_tags, elem_nodes = gmsh.model.mesh.getElementsByType(2, surf)
+        if len(elem_tags) == 0:
+            raise RuntimeError("Gmsh 2D unit-disk triangulation produced zero triangles")
+        raw_tris = np.asarray(elem_nodes, dtype=np.int64).reshape((-1, 3))
+        node_tags, node_coords, _ = gmsh.model.mesh.getNodes()
+        tag_arr = np.asarray(node_tags, dtype=np.int64)
+        coords_3d = np.asarray(node_coords, dtype=np.float64).reshape((-1, 3))
+        order = np.argsort(tag_arr)
+        sorted_tags = tag_arr[order]
+        sorted_xy = coords_3d[order, :2]
+
+        used_tags = np.unique(raw_tris.reshape(-1))
+        used_pos = np.searchsorted(sorted_tags, used_tags)
+        xy_unit = sorted_xy[used_pos].copy()
+        tris = np.searchsorted(used_tags, raw_tris).astype(np.int32)
+
+        # Enforce strict CCW orientation on every triangle.
+        v0 = xy_unit[tris[:, 0]]
+        v1 = xy_unit[tris[:, 1]]
+        v2 = xy_unit[tris[:, 2]]
+        cross_z = (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1]) - (v1[:, 1] - v0[:, 1]) * (v2[:, 0] - v0[:, 0])
+        flip = cross_z < 0.0
+        if np.any(flip):
+            tris[flip, 1], tris[flip, 2] = tris[flip, 2].copy(), tris[flip, 1].copy()
+
+        boundary_edges = _extract_ccw_boundary_edges(tris)
+        # Snap perimeter nodes onto exact r = 1.0 unit circle so frustum radii match to < 1e-15.
+        perim_nodes = np.unique(boundary_edges.reshape(-1))
+        radii = np.linalg.norm(xy_unit[perim_nodes], axis=1)
+        xy_unit[perim_nodes] /= radii[:, np.newaxis]
+        return xy_unit, tris, boundary_edges, gmsh_version
+    finally:
+        gmsh.finalize()
+
+
+def _mixed_v3_conformity_counts(
+    mesh: MeshData,
+    *,
+    interface_marker: int,
+    outer_boundary_marker: int,
+    allowed_interface_markers: set[int],
+    conformal_marker_pairs: set[tuple[int, int]],
+    split_facet_ordinals: set[int],
+    has_airbox: bool,
+    magnetic_markers: set[int],
+) -> tuple[dict[str, int], int]:
+    """Audit full v3 face conformity mirroring Rust validate_mixed_layer_topology_certificate_v3_against_mesh."""
+    adjacency: dict[tuple[int, ...], list[tuple[int, int, str]]] = {}
+    for ordinal, (family, marker, part) in enumerate(
+        zip(
+            mesh.cell_types.tolist(),
+            mesh.element_markers.tolist(),
+            mesh.cell_mesh_parts.tolist(),
+            strict=True,
+        )
+    ):
+        cell = mesh.cell_node_ids(ordinal)
+        for local_face in _MIXED_CELL_LOCAL_FACETS[str(family)]:
+            key = tuple(sorted(int(cell[idx]) for idx in local_face))
+            adjacency.setdefault(key, []).append((ordinal, int(marker), str(part)))
+
+    explicit: dict[tuple[int, ...], list[tuple[int, str, int]]] = {}
+    for ordinal in range(mesh.n_boundary_faces):
+        nodes = mesh.facet_node_ids(ordinal)
+        key = tuple(sorted(int(n) for n in nodes.tolist()))
+        g_ord = (
+            int(mesh.facet_global_ordinals[ordinal])
+            if ordinal < len(mesh.facet_global_ordinals)
+            else ordinal
+        )
+        explicit.setdefault(key, []).append(
+            (g_ord, str(mesh.facet_roles[ordinal]), int(mesh.boundary_markers[ordinal]))
+        )
+
+    nonconforming = 0
+    orphan = 0
+    nonmanifold = 0
+    coincident = 0
+    shell_faces = 0
+    for key, owners in adjacency.items():
+        if len(owners) > 2:
+            nonmanifold += 1
+        role_entries = explicit.get(key, ())
+        ext_count = sum(1 for _go, role, _m in role_entries if role == "exterior")
+        iface_count = sum(1 for _go, role, _m in role_entries if role == "material_interface")
+        if len(owners) == 1:
+            is_split = any(
+                role == "material_interface" and go in split_facet_ordinals
+                for go, role, _m in role_entries
+            )
+            is_body_only_iface = (not has_airbox) and iface_count == 1
+            if ext_count != 1 and not is_split and not is_body_only_iface:
+                nonconforming += 1
+        elif len(owners) == 2:
+            markers = {o[1] for o in owners}
+            parts = {o[2] for o in owners}
+            if parts == {"transition_air", "far_air"}:
+                if len(key) == 3:
+                    shell_faces += 1
+                else:
+                    nonconforming += 1
+            elif len(markers) > 1 or len(parts) > 1:
+                mag_air = any(o[2] == "magnetic" and o[1] in magnetic_markers for o in owners) and any(
+                    o[1] == 0 for o in owners
+                )
+                mpair = (owners[0][1], owners[1][1])
+                if mpair[0] > mpair[1]:
+                    mpair = (mpair[1], mpair[0])
+                certified_conf = all(o[2] == "magnetic" for o in owners) and (mpair in conformal_marker_pairs)
+                if mag_air or certified_conf:
+                    if iface_count != 1:
+                        nonconforming += 1
+                else:
+                    nonconforming += 1
+        if len(role_entries) > 1:
+            iface_dups = sum(1 for _go, role, _m in role_entries if role == "material_interface")
+            coincident += max(0, iface_dups - 1)
+
+    for key, role_entries in explicit.items():
+        owners = adjacency.get(key, [])
+        if not owners:
+            orphan += len(role_entries)
+        for go, role, marker in role_entries:
+            if role == "exterior":
+                if len(owners) != 1 or marker != outer_boundary_marker:
+                    nonconforming += 1
+            elif role == "material_interface":
+                if marker not in allowed_interface_markers:
+                    nonconforming += 1
+                valid_owners = (len(owners) in (1, 2)) if (go in split_facet_ordinals or not has_airbox) else (len(owners) == 2)
+                if not valid_owners:
+                    nonconforming += 1
+
+    return (
+        {
+            "nonconforming_face_count": int(nonconforming),
+            "orphan_face_count": int(orphan),
+            "nonmanifold_face_count": int(nonmanifold),
+            "coincident_interface_face_count": int(coincident),
+        },
+        int(shell_faces),
+    )
+
+
+def attach_mixed_p1_certificate_v3(
+    mesh: MeshData,
+    *,
+    strategy: str,
+    magnetic_layer_specs: Sequence[tuple[CoaxialStackLayerSpec, str]],
+    spacer_regions: Sequence[SpacerRegionV3],
+    interface_markers: Sequence[InterfaceMarkerV3],
+    adjacent_contacts: Mapping[tuple[str, str], tuple[str, str | None, str | None]],
+    scalar_potential_tie_pairs: Sequence[tuple[int, int]],
+    expected_magnetic_volume_m3: float,
+    expected_shared_domain_volume_m3: float,
+    expected_magnetic_bounds_min_m: tuple[float, float, float] | None = None,
+    expected_magnetic_bounds_max_m: tuple[float, float, float] | None = None,
+    airbox_bounds_min_m: tuple[float, float, float],
+    airbox_bounds_max_m: tuple[float, float, float],
+    transition_shell_thickness_m: float,
+    transition_shell_interface_tri3_count: int,
+    interface_marker: int = MIXED_INTERFACE_MARKER,
+    outer_boundary_marker: int = 2,
+    requested_direction: str = "z",
+    resolved_direction: str = "z",
+    gmsh_version: str = _MIXED_SHARED_GMSH_VERSION,
+    effective_gmsh_thread_count: int = 1,
+    requested_algorithm_3d: int = 1,
+    transition_algorithm_3d: int = 1,
+    tetrahedral_algorithm_3d: int = 1,
+    optimizer: str | None = None,
+    optimizer_iterations: int = 0,
+) -> MeshData:
+    """Compute and attach a fully validated mixed_layer_topology_certificate.v3 to *mesh*."""
+    if mesh.cell_mesh_parts.shape != (mesh.n_elements,):
+        raise RuntimeError("mixed v3 certificate requires cell_mesh_parts for every cell")
+    has_airbox = strategy == MIXED_V3_STRATEGY_SHARED_AIRBOX
+    topology_fingerprint = mesh.topology_fingerprint_v3()
+
+    marker_counts = _cell_counts_by_marker(mesh)
+    part_counts = _cell_counts_by_part(mesh)
+    facet_counts = _facet_counts_by_role_marker(mesh)
+
+    cell_volumes = np.zeros(mesh.n_elements, dtype=np.float64)
+    jacobians: dict[str, list[NDArray[np.float64]]] = {}
+    scaled: dict[str, list[NDArray[np.float64]]] = {}
+    for family, ordinals, coordinates in _iter_cell_family_batches(mesh):
+        determinants = _cell_jacobian_determinants_batch(family, coordinates)
+        cell_volumes[ordinals] = _mixed_v2_cell_volume_batch(family, coordinates, determinants)
+        jacobians.setdefault(family, []).append(determinants.reshape(-1))
+        scaled.setdefault(family, []).append(_mixed_cell_scaled_jacobians_batch(family, coordinates).reshape(-1))
+
+    if not np.all(np.isfinite(cell_volumes)) or np.any(cell_volumes <= 0.0):
+        raise RuntimeError("mixed v3 mesh contains nonpositive cell volume")
+    jacobian_values = {family: np.concatenate(blocks) for family, blocks in sorted(jacobians.items())}
+    scaled_values = {family: np.concatenate(blocks) for family, blocks in sorted(scaled.items())}
+    jacobian_minima = {family: float(np.min(values)) for family, values in jacobian_values.items()}
+    scaled_minima = {family: float(np.min(values)) for family, values in scaled_values.items()}
+    scaled_p05 = {family: float(np.percentile(values, 5.0)) for family, values in scaled_values.items()}
+    if any(value <= 0.0 for value in jacobian_minima.values()):
+        raise RuntimeError("mixed v3 mesh contains non-positive Jacobian determinant")
+    if any(value < MIXED_SCALED_JACOBIAN_P05_MIN for value in scaled_p05.values()):
+        raise RuntimeError(
+            f"mixed v3 scaled Jacobian p05 below {MIXED_SCALED_JACOBIAN_P05_MIN}: {scaled_p05}"
+        )
+
+    axis_idx = _SWEEP_AXIS_INDEX[resolved_direction]
+    magnetic_markers = {int(spec.body_marker) for spec, _basis in magnetic_layer_specs}
+    magnetic_mask = np.isin(mesh.element_markers, np.asarray(sorted(magnetic_markers), dtype=np.uint32))
+    magnetic_nodes = _mixed_v2_cell_nodes_where(mesh, magnetic_mask)
+    realized_mag_min = tuple(float(v) for v in np.min(mesh.nodes[magnetic_nodes], axis=0))
+    realized_mag_max = tuple(float(v) for v in np.max(mesh.nodes[magnetic_nodes], axis=0))
+    realized_all_min = tuple(float(v) for v in np.min(mesh.nodes, axis=0))
+    realized_all_max = tuple(float(v) for v in np.max(mesh.nodes, axis=0))
+    expected_mag_min = (
+        expected_magnetic_bounds_min_m
+        if expected_magnetic_bounds_min_m is not None
+        else realized_mag_min
+    )
+    expected_mag_max = (
+        expected_magnetic_bounds_max_m
+        if expected_magnetic_bounds_max_m is not None
+        else realized_mag_max
+    )
+    mag_bounds_err = _bounds_relative_error(realized_mag_min, realized_mag_max, expected_mag_min, expected_mag_max)
+    if mag_bounds_err > 1.0e-8:
+        raise RuntimeError(f"mixed v3 magnetic bounds error {mag_bounds_err:.3e} exceeds 1e-8")
+    air_bounds_err = _bounds_relative_error(realized_all_min, realized_all_max, airbox_bounds_min_m, airbox_bounds_max_m)
+    if air_bounds_err > 1.0e-8:
+        raise RuntimeError(f"mixed v3 airbox bounds error {air_bounds_err:.3e} exceeds 1e-8")
+
+    regions: list[MagneticRegionV3] = []
+    material_fields: list[BodyMaterialFieldV3] = []
+    body_nodes_by_obj: dict[str, set[int]] = {}
+    body_bounds_by_obj: dict[str, tuple[NDArray[np.float64], NDArray[np.float64]]] = {}
+    body_marker_by_obj: dict[str, int] = {}
+
+    for spec, basis in magnetic_layer_specs:
+        bm = int(spec.body_marker)
+        mm = int(spec.material_marker)
+        body_marker_by_obj[spec.object_id] = bm
+        cell_ords = np.flatnonzero(mesh.element_markers == bm)
+        g_ords = [
+            int(mesh.cell_global_ordinals[int(o)]) if int(o) < len(mesh.cell_global_ordinals) else int(o)
+            for o in cell_ords.tolist()
+        ]
+        nodes = _mixed_v2_cell_nodes_where(mesh, mesh.element_markers == bm)
+        body_nodes_by_obj[spec.object_id] = set(int(n) for n in nodes.tolist())
+        pts = mesh.nodes[nodes]
+        body_bounds_by_obj[spec.object_id] = (np.min(pts, axis=0), np.max(pts, axis=0))
+        node_digest = _mixed_v3_node_order_digest(nodes)
+        elem_digest = _mixed_v3_element_order_digest(g_ords)
+        region_vol = float(np.sum(cell_volumes[cell_ords]))
+
+        coords_axis = sorted(float(v) for v in pts[:, axis_idx].tolist())
+        span = coords_axis[-1] - coords_axis[0]
+        plane_tol = max(FEM_EXACT_LAYER_PLANE_ABS_TOLERANCE_M, FEM_EXACT_LAYER_PLANE_REL_TOLERANCE * span)
+        planes: list[float] = []
+        for c in coords_axis:
+            if not planes or abs(c - planes[-1]) > plane_tol:
+                planes.append(c)
+        if len(planes) != int(spec.n_layers) + 1:
+            raise RuntimeError(
+                f"mixed v3 region {spec.object_id!r} expected {spec.n_layers + 1} z-planes, got {len(planes)}"
+            )
+        sweep = ExactSweepEvidenceV3(
+            sweep_direction_requested=requested_direction,
+            sweep_direction_resolved=resolved_direction,
+            requested_layer_count=int(spec.n_layers),
+            realized_layer_count=int(spec.n_layers),
+            magnetic_plane_coordinates_m=tuple(float(v) for v in planes),
+            plane_tolerance_m=float(plane_tol),
+            topology_fingerprint_version="v3",
+            topology_fingerprint=topology_fingerprint,
+            node_order_digest=node_digest,
+        )
+        geom_kind = (
+            "cylinder"
+            if math.isclose(spec.radius_bottom_m, spec.radius_top_m, rel_tol=1.0e-12, abs_tol=1.0e-15)
+            else "cone_frustum"
+        )
+        regions.append(
+            MagneticRegionV3(
+                object_id=spec.object_id,
+                body_marker=bm,
+                material_marker=mm,
+                geometry_kind=geom_kind,
+                frustum_radii_m=(float(spec.radius_bottom_m), float(spec.radius_top_m)),
+                material_basis=basis,
+                cell_family_counts=dict(sorted(marker_counts[str(bm)].items())),
+                node_count=int(len(nodes)),
+                element_count=int(len(g_ords)),
+                volume_m3=region_vol,
+                node_order_digest=node_digest,
+                element_order_digest=elem_digest,
+                exact_sweep=sweep,
+            )
+        )
+        mat_vals = dict(spec.material_values) if spec.material_values is not None else dict(_DEFAULT_V3_MATERIAL_VALUES)
+        draft_field = BodyMaterialFieldV3(
+            object_id=spec.object_id,
+            field_basis=basis,
+            coefficient_domains=("Ms", "Aex", "alpha", "Ku1", "anisotropy_axis"),
+            air_interpolation_policy="forbidden",
+            cross_body_interpolation_policy="forbidden",
+            node_order_digest=node_digest,
+            element_order_digest=elem_digest,
+            field_digest="sha256:" + "0" * 64,
+            values=mat_vals,
+        )
+        signed_digest = _mixed_v3_body_material_field_digest(
+            draft_field,
+            topology_fingerprint_version="v3",
+            topology_fingerprint=topology_fingerprint,
+            body_marker=bm,
+            material_marker=mm,
+        )
+        material_fields.append(_dc_replace(draft_field, field_digest=signed_digest))
+
+    sorted_regions = tuple(sorted(regions, key=lambda r: r.object_id))
+    sorted_fields = tuple(sorted(material_fields, key=lambda f: f.object_id))
+    sorted_spacers = tuple(sorted(spacer_regions, key=lambda s: s.spacer_id))
+    sorted_ifaces = tuple(sorted(interface_markers, key=lambda m: m.marker_name))
+
+    # Build complete unordered pair table across all magnetic bodies.
+    ordered_ids = [r.object_id for r in sorted_regions]
+    pair_contacts: list[BodyPairContactV3] = []
+    conformal_marker_pairs: set[tuple[int, int]] = set()
+    for i in range(len(ordered_ids)):
+        for j in range(i + 1, len(ordered_ids)):
+            a_id, b_id = ordered_ids[i], ordered_ids[j]
+            bmin_a, bmax_a = body_bounds_by_obj[a_id]
+            bmin_b, bmax_b = body_bounds_by_obj[b_id]
+            gap = float(np.linalg.norm(np.maximum(np.maximum(bmin_a - bmax_b, bmin_b - bmax_a), 0.0)))
+            shared_count = len(body_nodes_by_obj[a_id] & body_nodes_by_obj[b_id])
+            contact_info = adjacent_contacts.get((a_id, b_id))
+            if contact_info is not None:
+                c_state, s_id, iface_name = contact_info
+                if c_state == "touching_conformal":
+                    ma, mb = body_marker_by_obj[a_id], body_marker_by_obj[b_id]
+                    conformal_marker_pairs.add((ma, mb) if ma <= mb else (mb, ma))
+                pair_contacts.append(
+                    BodyPairContactV3(
+                        body_a=a_id,
+                        body_b=b_id,
+                        contact_state=c_state,
+                        min_gap_m=0.0 if c_state in {"touching_conformal", "touching_split_interface"} else gap,
+                        shared_node_count=shared_count,
+                        spacer_id=s_id,
+                        interface_marker_name=iface_name,
+                    )
+                )
+            else:
+                pair_contacts.append(
+                    BodyPairContactV3(
+                        body_a=a_id,
+                        body_b=b_id,
+                        contact_state="separated",
+                        min_gap_m=gap,
+                        shared_node_count=shared_count,
+                        spacer_id=None,
+                        interface_marker_name=None,
+                    )
+                )
+    sorted_pairs = tuple(pair_contacts)
+
+    allowed_iface_markers = {int(interface_marker)}
+    split_ordinals: set[int] = set()
+    for iface in sorted_ifaces:
+        allowed_iface_markers.add(int(iface.minus_facet_marker))
+        if iface.plus_facet_marker is not None:
+            allowed_iface_markers.add(int(iface.plus_facet_marker))
+        if iface.pairing_kind == "split_coincident_pair":
+            for fp in iface.facet_pairs:
+                split_ordinals.add(int(fp.minus_facet_global_ordinal))
+                split_ordinals.add(int(fp.plus_facet_global_ordinal))
+
+    conformity, actual_shell_faces = _mixed_v3_conformity_counts(
+        mesh,
+        interface_marker=int(interface_marker),
+        outer_boundary_marker=int(outer_boundary_marker),
+        allowed_interface_markers=allowed_iface_markers,
+        conformal_marker_pairs=conformal_marker_pairs,
+        split_facet_ordinals=split_ordinals,
+        has_airbox=has_airbox,
+        magnetic_markers=magnetic_markers,
+    )
+    if any(conformity.values()):
+        raise RuntimeError(f"mixed v3 conformity audit failed: {conformity}")
+    if has_airbox and actual_shell_faces != int(transition_shell_interface_tri3_count):
+        raise RuntimeError(
+            f"mixed v3 transition shell face count {actual_shell_faces} disagrees with {transition_shell_interface_tri3_count}"
+        )
+
+    shared_vol = float(np.sum(cell_volumes))
+    magnetic_vol = float(np.sum(cell_volumes[magnetic_mask]))
+    air_vol = max(0.0, shared_vol - magnetic_vol)
+    mag_vol_err = abs(magnetic_vol - expected_magnetic_volume_m3) / expected_magnetic_volume_m3
+    shared_vol_err = abs(shared_vol - expected_shared_domain_volume_m3) / expected_shared_domain_volume_m3
+    if mag_vol_err > 1.0e-8 or shared_vol_err > 1.0e-8:
+        raise RuntimeError(
+            f"mixed v3 volume closure failed: mag_err={mag_vol_err:.3e}, shared_err={shared_vol_err:.3e}"
+        )
+
+    ties_tuple = tuple(sorted({(int(a), int(b)) for a, b in scalar_potential_tie_pairs}))
+    ties_digest = _mixed_v3_scalar_tie_pairs_digest(ties_tuple) if ties_tuple else None
+    cert_digest = _mixed_v3_certificate_digest_from_summary(
+        schema_version=MIXED_CERTIFICATE_V3_SCHEMA_VERSION,
+        strategy=strategy,
+        topology_fingerprint_version="v3",
+        topology_fingerprint=topology_fingerprint,
+        magnetic_regions=sorted_regions,
+        spacer_regions=sorted_spacers,
+        body_separation_pairs=sorted_pairs,
+        interface_markers=sorted_ifaces,
+        body_material_fields=sorted_fields,
+        scalar_potential_tie_pairs_digest=ties_digest,
+    )
+    certificate = MixedLayerTopologyCertificateV3(
+        certificate_status="accepted",
+        magnetic_regions=sorted_regions,
+        spacer_regions=sorted_spacers,
+        body_separation_pairs=sorted_pairs,
+        interface_markers=sorted_ifaces,
+        body_material_fields=sorted_fields,
+        scalar_potential_tie_pairs=ties_tuple,
+        scalar_potential_tie_pairs_digest=ties_digest,
+        requested_algorithm_3d=int(requested_algorithm_3d),
+        transition_algorithm_3d=int(transition_algorithm_3d),
+        tetrahedral_algorithm_3d=int(tetrahedral_algorithm_3d),
+        optimizer=optimizer,
+        optimizer_iterations=int(optimizer_iterations),
+        requested_sweep_direction=requested_direction,
+        resolved_sweep_direction=resolved_direction,
+        transition_shell_thickness_m=float(transition_shell_thickness_m) if has_airbox else 0.0,
+        transition_shell_interface_tri3_count=int(actual_shell_faces) if has_airbox else 0,
+        interface_marker=int(interface_marker),
+        outer_boundary_marker=int(outer_boundary_marker),
+        magnetic_bounds_min_m=realized_mag_min,
+        magnetic_bounds_max_m=realized_mag_max,
+        airbox_bounds_min_m=airbox_bounds_min_m,
+        airbox_bounds_max_m=airbox_bounds_max_m,
+        magnetic_bounds_relative_error=float(mag_bounds_err),
+        airbox_bounds_relative_error=float(air_bounds_err),
+        jacobian_minima_m3_by_family=jacobian_minima,
+        quality_metric=MIXED_QUALITY_METRIC,
+        scaled_jacobian_minima_by_family=scaled_minima,
+        scaled_jacobian_p05_by_family=scaled_p05,
+        magnetic_volume_m3=magnetic_vol,
+        expected_magnetic_volume_m3=float(expected_magnetic_volume_m3),
+        magnetic_relative_volume_error=float(mag_vol_err),
+        air_volume_m3=air_vol,
+        shared_domain_volume_m3=shared_vol,
+        expected_shared_domain_volume_m3=float(expected_shared_domain_volume_m3),
+        shared_domain_relative_volume_error=float(shared_vol_err),
+        marker_coverage_complete=True,
+        nonconforming_face_count=conformity["nonconforming_face_count"],
+        orphan_face_count=conformity["orphan_face_count"],
+        nonmanifold_face_count=conformity["nonmanifold_face_count"],
+        coincident_interface_face_count=conformity["coincident_interface_face_count"],
+        deterministic_inputs=_mixed_v3_deterministic_inputs(
+            strategy=strategy,
+            requested_algorithm_3d=int(requested_algorithm_3d),
+            transition_algorithm_3d=int(transition_algorithm_3d),
+            tetrahedral_algorithm_3d=int(tetrahedral_algorithm_3d),
+            optimizer=optimizer,
+            optimizer_iterations=int(optimizer_iterations),
+            gmsh_version=gmsh_version,
+        ),
+        topology_fingerprint_version="v3",
+        topology_fingerprint=topology_fingerprint,
+        certificate_digest=cert_digest,
+        gmsh_version=gmsh_version,
+        strategy=strategy,
+        effective_gmsh_thread_count=int(effective_gmsh_thread_count),
+        cell_family_counts_by_marker=marker_counts,
+        cell_family_counts_by_part=part_counts,
+        facet_family_counts_by_role_marker=facet_counts,
+    )
+    return _dc_replace(mesh, mixed_layer_topology_certificate=certificate)
+
+
+def generate_swept_frustum_stack_mesh(
+    layers: Sequence[CoaxialStackLayerSpec],
+    *,
+    hmax: float,
+    center_xy: tuple[float, float] = (0.0, 0.0),
+    airbox: AirboxOptions | None = None,
+    options: MeshOptions | None = None,
+    interface_marker: int = MIXED_INTERFACE_MARKER,
+    outer_boundary_marker: int = 2,
+    first_named_interface_marker: int = 101,
+    use_gmsh_2d: bool = True,
+    requested_direction: str = "z",
+) -> MeshData:
+    """Build a certified swept-prism coaxial frustum/cylinder multilayer MTJ mesh (v3).
+
+    Supports arbitrary per-layer ``n_layers >= 1``, tapered ``Cone`` frustums with
+    exact top/bottom radii, physical nonmagnetic ``prism6`` spacer slabs with 1-to-1
+    ``matched_facet_pair`` interface markers, ``touching_conformal`` sharp DG0 material
+    jumps, ``touching_split_interface`` coincident slits with ``scalar_potential_tie_pairs``,
+    named single-sided outer cap markers (e.g. ``Gamma_IrMn``), and optional conforming
+    ``pyramid5`` + ``tet4`` airbox wrapping.
+    """
+    if not layers:
+        raise ValueError("swept frustum stack requires at least one layer")
+    if isinstance(hmax, bool) or not math.isfinite(float(hmax)) or float(hmax) <= 0.0:
+        raise ValueError("swept frustum stack hmax must be finite and positive")
+    hmax_f = float(hmax)
+    cx, cy = float(center_xy[0]), float(center_xy[1])
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        raise ValueError("swept frustum stack center_xy must be finite")
+
+    opts = options or MeshOptions()
+    req_algo_3d = int(opts.algorithm_3d) if opts.algorithm_3d in (1, 10) else 1
+    opt_name = opts.optimize
+    opt_iters = int(opts.optimize_iters) if opt_name == "Gmsh" else 0
+    if opt_name not in (None, "Gmsh"):
+        raise ValueError("swept frustum stack supports only optimizer None or 'Gmsh'")
+    if airbox is not None:
+        outer_boundary_marker = int(airbox.boundary_marker)
+    if outer_boundary_marker < 1 or outer_boundary_marker == int(interface_marker):
+        raise ValueError("swept frustum stack interface and outer boundary markers must be positive and distinct")
+
+    # Validate stack geometry, contiguity, and contact specs fail-closed.
+    layer_list = list(layers)
+    if layer_list[0].is_spacer or layer_list[-1].is_spacer:
+        raise ValueError("swept frustum stack bottom-most and top-most layers must be magnetic")
+    seen_ids: set[str] = set()
+    seen_body_markers: set[int] = set()
+    seen_mat_markers: set[int] = set()
+    for idx, layer in enumerate(layer_list):
+        if not layer.object_id.strip() or layer.object_id in seen_ids:
+            raise ValueError(f"swept frustum stack layer object_id {layer.object_id!r} is empty or duplicated")
+        seen_ids.add(layer.object_id)
+        if not (
+            math.isfinite(layer.z_bottom_m)
+            and math.isfinite(layer.z_top_m)
+            and layer.z_top_m > layer.z_bottom_m
+            and math.isfinite(layer.radius_bottom_m)
+            and math.isfinite(layer.radius_top_m)
+            and layer.radius_bottom_m > 0.0
+            and layer.radius_top_m > 0.0
+        ):
+            raise ValueError(
+                f"swept frustum stack layer {layer.object_id!r} requires finite z_top > z_bottom and strictly positive radii"
+            )
+        if isinstance(layer.n_layers, bool) or not isinstance(layer.n_layers, int) or layer.n_layers < 1:
+            raise ValueError(f"swept frustum stack layer {layer.object_id!r} requires integer n_layers >= 1")
+        if layer.is_spacer:
+            if layer.spacer_kind not in {"metallic_ohmic", "tunnel_barrier", "insulating"}:
+                raise ValueError(f"swept frustum stack spacer {layer.object_id!r} has invalid spacer_kind")
+            if layer_list[idx - 1].is_spacer:
+                raise ValueError("swept frustum stack does not allow two consecutive spacer layers")
+        else:
+            if layer.body_marker < 1 or layer.body_marker in seen_body_markers:
+                raise ValueError(f"swept frustum stack magnetic layer {layer.object_id!r} requires unique positive body_marker")
+            if layer.material_marker < 1 or layer.material_marker in seen_mat_markers:
+                raise ValueError(f"swept frustum stack magnetic layer {layer.object_id!r} requires unique positive material_marker")
+            seen_body_markers.add(layer.body_marker)
+            seen_mat_markers.add(layer.material_marker)
+        if idx > 0:
+            prev = layer_list[idx - 1]
+            if not math.isclose(prev.z_top_m, layer.z_bottom_m, rel_tol=1.0e-12, abs_tol=1.0e-15):
+                raise ValueError(
+                    f"swept frustum stack layers {prev.object_id!r} and {layer.object_id!r} are not contiguous in z"
+                )
+            if not math.isclose(prev.radius_top_m, layer.radius_bottom_m, rel_tol=1.0e-12, abs_tol=1.0e-15):
+                raise ValueError(
+                    f"swept frustum stack conformal radii at {prev.object_id!r}/{layer.object_id!r} interface must match"
+                )
+            if not prev.is_spacer and not layer.is_spacer:
+                if layer.contact_with_below not in {"touching_conformal", "touching_split_interface"}:
+                    raise ValueError(
+                        f"adjacent magnetic layers {prev.object_id!r}/{layer.object_id!r} must declare "
+                        "contact_with_below='touching_conformal' or 'touching_split_interface'"
+                    )
+
+    radius_ref = max(max(layer.radius_bottom_m, layer.radius_top_m) for layer in layer_list)
+    xy_unit, tris_2d, boundary_edges_2d, gmsh_version = _build_unit_disk_triangulation(
+        radius_ref,
+        hmax_f,
+        options=opts,
+        use_gmsh=use_gmsh_2d,
+    )
+    n2 = len(xy_unit)
+    t2 = len(tris_2d)
+    unit_disk_area = float(
+        np.sum(
+            0.5
+            * np.abs(
+                (xy_unit[tris_2d[:, 1], 0] - xy_unit[tris_2d[:, 0], 0])
+                * (xy_unit[tris_2d[:, 2], 1] - xy_unit[tris_2d[:, 0], 1])
+                - (xy_unit[tris_2d[:, 1], 1] - xy_unit[tris_2d[:, 0], 1])
+                * (xy_unit[tris_2d[:, 2], 0] - xy_unit[tris_2d[:, 0], 0])
+            )
+        )
+    )
+
+    node_blocks: list[NDArray[np.float64]] = []
+    next_node = 0
+
+    def allocate_plane(z_m: float, radius_m: float) -> NDArray[np.int32]:
+        nonlocal next_node
+        pts = np.empty((n2, 3), dtype=np.float64)
+        pts[:, 0] = cx + radius_m * xy_unit[:, 0]
+        pts[:, 1] = cy + radius_m * xy_unit[:, 1]
+        pts[:, 2] = z_m
+        ids = np.arange(next_node, next_node + n2, dtype=np.int32)
+        node_blocks.append(pts)
+        next_node += n2
+        return ids
+
+    prism_blocks: list[NDArray[np.int32]] = []
+    marker_blocks: list[NDArray[np.uint32]] = []
+    part_blocks: list[NDArray[np.str_]] = []
+    lat_quad_blocks: list[NDArray[np.int32]] = []
+    lat_quad_is_magnetic: list[NDArray[np.bool_]] = []
+    layer_bottom_planes: list[NDArray[np.int32]] = []
+    layer_top_planes: list[NDArray[np.int32]] = []
+    tie_pairs: list[tuple[int, int]] = []
+    touching_conformal_ids: set[str] = set()
+    expected_mag_vol = 0.0
+    expected_total_vol = 0.0
+
+    prev_top_plane: NDArray[np.int32] | None = None
+    for idx, layer in enumerate(layer_list):
+        if idx == 0:
+            bottom_plane = allocate_plane(layer.z_bottom_m, layer.radius_bottom_m)
+        elif not layer.is_spacer and not layer_list[idx - 1].is_spacer and layer.contact_with_below == "touching_split_interface":
+            assert prev_top_plane is not None
+            bottom_plane = allocate_plane(layer.z_bottom_m, layer.radius_bottom_m)
+            tie_pairs.extend(
+                (int(u), int(v)) for u, v in zip(prev_top_plane.tolist(), bottom_plane.tolist(), strict=True)
+            )
+        else:
+            assert prev_top_plane is not None
+            bottom_plane = prev_top_plane
+            if not layer.is_spacer and not layer_list[idx - 1].is_spacer:
+                touching_conformal_ids.add(layer_list[idx - 1].object_id)
+                touching_conformal_ids.add(layer.object_id)
+
+        layer_heights = _compute_layer_heights(
+            layer.n_layers,
+            layer.z_top_m - layer.z_bottom_m,
+            distribution=layer.distribution,
+            element_ratio=layer.element_ratio,
+            symmetric=layer.symmetric,
+        )
+        cum_fracs = [0.0]
+        acc = 0.0
+        for frac in layer_heights:
+            acc += frac
+            cum_fracs.append(acc)
+        cum_fracs[-1] = 1.0
+
+        planes = [bottom_plane]
+        for k in range(1, layer.n_layers + 1):
+            frac = cum_fracs[k]
+            z_k = layer.z_top_m if k == layer.n_layers else (layer.z_bottom_m + frac * (layer.z_top_m - layer.z_bottom_m))
+            r_k = layer.radius_top_m if k == layer.n_layers else (layer.radius_bottom_m + frac * (layer.radius_top_m - layer.radius_bottom_m))
+            planes.append(allocate_plane(z_k, r_k))
+
+        layer_bottom_planes.append(planes[0])
+        layer_top_planes.append(planes[-1])
+        prev_top_plane = planes[-1]
+
+        slab_prisms = np.empty((layer.n_layers * t2, 6), dtype=np.int32)
+        slab_quads = np.empty((layer.n_layers * len(boundary_edges_2d), 4), dtype=np.int32)
+        for k in range(layer.n_layers):
+            p_lo = planes[k]
+            p_hi = planes[k + 1]
+            c_slice = slice(k * t2, (k + 1) * t2)
+            slab_prisms[c_slice, 0:3] = p_lo[tris_2d]
+            slab_prisms[c_slice, 3:6] = p_hi[tris_2d]
+            q_slice = slice(k * len(boundary_edges_2d), (k + 1) * len(boundary_edges_2d))
+            slab_quads[q_slice, 0] = p_lo[boundary_edges_2d[:, 0]]
+            slab_quads[q_slice, 1] = p_lo[boundary_edges_2d[:, 1]]
+            slab_quads[q_slice, 2] = p_hi[boundary_edges_2d[:, 1]]
+            slab_quads[q_slice, 3] = p_hi[boundary_edges_2d[:, 0]]
+
+        prism_blocks.append(slab_prisms)
+        bm = 0 if layer.is_spacer else int(layer.body_marker)
+        marker_blocks.append(np.full(len(slab_prisms), bm, dtype=np.uint32))
+        part_blocks.append(np.full(len(slab_prisms), "transition_air" if layer.is_spacer else "magnetic", dtype="<U16"))
+        lat_quad_blocks.append(slab_quads)
+        lat_quad_is_magnetic.append(np.full(len(slab_quads), not layer.is_spacer, dtype=np.bool_))
+
+        exact_vol = (
+            unit_disk_area
+            * (layer.z_top_m - layer.z_bottom_m)
+            * (layer.radius_bottom_m**2 + layer.radius_bottom_m * layer.radius_top_m + layer.radius_top_m**2)
+            / 3.0
+        )
+        expected_total_vol += exact_vol
+        if not layer.is_spacer:
+            expected_mag_vol += exact_vol
+
+    pillar_nodes = np.vstack(node_blocks)
+    pillar_prisms = np.vstack(prism_blocks)
+    pillar_markers = np.concatenate(marker_blocks)
+    pillar_parts = np.concatenate(part_blocks)
+    all_lat_quads = np.vstack(lat_quad_blocks)
+    all_lat_is_mag = np.concatenate(lat_quad_is_magnetic)
+
+    # Validate explicit material_basis choices (touching_conformal requires element_dg0).
+    magnetic_layer_specs: list[tuple[CoaxialStackLayerSpec, str]] = []
+    for layer in layer_list:
+        if layer.is_spacer:
+            continue
+        if layer.object_id in touching_conformal_ids:
+            if layer.material_basis is not None and layer.material_basis != "element_dg0":
+                raise ValueError(
+                    f"touching_conformal body {layer.object_id!r} requires material_basis='element_dg0', "
+                    f"got {layer.material_basis!r}"
+                )
+            resolved_basis = "element_dg0"
+        else:
+            resolved_basis = layer.material_basis or "body_owned_p1"
+            if resolved_basis not in {"body_owned_p1", "element_dg0"}:
+                raise ValueError(f"unsupported material_basis {resolved_basis!r}")
+        magnetic_layer_specs.append((layer, resolved_basis))
+
+    # Build facets + InterfaceMarkerV3 + SpacerRegionV3 records.
+    facet_types_list: list[str] = []
+    facet_roles_list: list[str] = []
+    facet_nodes_list: list[int] = []
+    facet_offsets_list: list[int] = [0]
+    boundary_markers_list: list[int] = []
+
+    def append_facets(
+        ftype: str,
+        role: str,
+        marker_id: int,
+        conn: NDArray[np.int32],
+    ) -> list[int]:
+        ordinals: list[int] = []
+        for row in conn.tolist():
+            ordinals.append(len(facet_types_list))
+            facet_types_list.append(ftype)
+            facet_roles_list.append(role)
+            boundary_markers_list.append(int(marker_id))
+            facet_nodes_list.extend(int(n) for n in row)
+            facet_offsets_list.append(len(facet_nodes_list))
+        return ordinals
+
+    def tri_areas(nodes_arr: NDArray[np.float64], tri_conn: NDArray[np.int32]) -> NDArray[np.float64]:
+        pa = nodes_arr[tri_conn[:, 0]]
+        pb = nodes_arr[tri_conn[:, 1]]
+        pc = nodes_arr[tri_conn[:, 2]]
+        return 0.5 * np.linalg.norm(np.cross(pb - pa, pc - pa), axis=1)
+
+    next_named_marker = int(first_named_interface_marker)
+    reserved_markers = {int(interface_marker), int(outer_boundary_marker)}
+
+    def alloc_named_marker() -> int:
+        nonlocal next_named_marker
+        while next_named_marker in reserved_markers:
+            next_named_marker += 1
+        val = next_named_marker
+        next_named_marker += 1
+        return val
+
+    interface_markers_list: list[InterfaceMarkerV3] = []
+    spacer_regions_list: list[SpacerRegionV3] = []
+    adjacent_contacts: dict[tuple[str, str], tuple[str, str | None, str | None]] = {}
+
+    def record_contact(obj_a: str, obj_b: str, state: str, spacer_id: str | None, iface_name: str | None) -> None:
+        key = (obj_a, obj_b) if obj_a < obj_b else (obj_b, obj_a)
+        adjacent_contacts[key] = (state, spacer_id, iface_name)
+
+    # Bottom cap of pillar.
+    bot_tris = layer_bottom_planes[0][tris_2d][:, [0, 2, 1]]  # outward -z
+    if layer_list[0].bottom_interface_name is not None:
+        m_bot = alloc_named_marker()
+        ords = append_facets("tri3", "material_interface", m_bot, bot_tris)
+        areas = tri_areas(pillar_nodes, bot_tris)
+        singles = tuple(
+            InterfaceSingleFacetV3(
+                facet_global_ordinal=int(o),
+                nodes=(int(r[0]), int(r[1]), int(r[2])),
+                area_m2=float(a),
+            )
+            for o, r, a in zip(ords, bot_tris.tolist(), areas.tolist(), strict=True)
+        )
+        interface_markers_list.append(
+            InterfaceMarkerV3(
+                marker_name=layer_list[0].bottom_interface_name,
+                minus_facet_marker=m_bot,
+                plus_facet_marker=None,
+                minus_object_id=layer_list[0].object_id,
+                plus_object_id=None,
+                unit_normal=(0.0, 0.0, -1.0),
+                pairing_kind="single_sided",
+                facet_count=len(singles),
+                area_m2=float(np.sum(areas)),
+                max_in_plane_offset_m=0.0,
+                single_sided_facets=singles,
+            )
+        )
+    else:
+        append_facets(
+            "tri3",
+            "material_interface" if airbox is not None else "exterior",
+            int(interface_marker) if airbox is not None else int(outer_boundary_marker),
+            bot_tris,
+        )
+
+    # Top cap of pillar.
+    top_tris = layer_top_planes[-1][tris_2d]  # outward +z
+    if layer_list[-1].top_interface_name is not None:
+        m_top = alloc_named_marker()
+        ords = append_facets("tri3", "material_interface", m_top, top_tris)
+        areas = tri_areas(pillar_nodes, top_tris)
+        singles = tuple(
+            InterfaceSingleFacetV3(
+                facet_global_ordinal=int(o),
+                nodes=(int(r[0]), int(r[1]), int(r[2])),
+                area_m2=float(a),
+            )
+            for o, r, a in zip(ords, top_tris.tolist(), areas.tolist(), strict=True)
+        )
+        interface_markers_list.append(
+            InterfaceMarkerV3(
+                marker_name=layer_list[-1].top_interface_name,
+                minus_facet_marker=m_top,
+                plus_facet_marker=None,
+                minus_object_id=layer_list[-1].object_id,
+                plus_object_id=None,
+                unit_normal=(0.0, 0.0, 1.0),
+                pairing_kind="single_sided",
+                facet_count=len(singles),
+                area_m2=float(np.sum(areas)),
+                max_in_plane_offset_m=0.0,
+                single_sided_facets=singles,
+            )
+        )
+    else:
+        append_facets(
+            "tri3",
+            "material_interface" if airbox is not None else "exterior",
+            int(interface_marker) if airbox is not None else int(outer_boundary_marker),
+            top_tris,
+        )
+
+    # Internal interfaces (spacers, touching_conformal, touching_split_interface).
+    for idx, layer in enumerate(layer_list):
+        if layer.is_spacer:
+            lower = layer_list[idx - 1]
+            upper = layer_list[idx + 1]
+            iface_name = (
+                layer.top_interface_name
+                or layer.bottom_interface_name
+                or f"Gamma_{layer.object_id}"
+            )
+            m_minus = alloc_named_marker()
+            m_plus = alloc_named_marker()
+            minus_tris = layer_bottom_planes[idx][tris_2d]
+            plus_tris = layer_top_planes[idx][tris_2d]
+            minus_ords = append_facets("tri3", "material_interface", m_minus, minus_tris)
+            plus_ords = append_facets("tri3", "material_interface", m_plus, plus_tris)
+            a_minus = tri_areas(pillar_nodes, minus_tris)
+            a_plus = tri_areas(pillar_nodes, plus_tris)
+            c_minus = np.mean(pillar_nodes[minus_tris], axis=1)
+            c_plus = np.mean(pillar_nodes[plus_tris], axis=1)
+            max_offset = float(np.max(np.linalg.norm(c_plus[:, :2] - c_minus[:, :2], axis=1)))
+            pairs = tuple(
+                InterfaceFacetPairV3(
+                    minus_facet_global_ordinal=int(mo),
+                    plus_facet_global_ordinal=int(po),
+                    minus_nodes=(int(mr[0]), int(mr[1]), int(mr[2])),
+                    plus_nodes=(int(pr[0]), int(pr[1]), int(pr[2])),
+                    area_m2=float(0.5 * (am + ap)),
+                )
+                for mo, po, mr, pr, am, ap in zip(
+                    minus_ords, plus_ords, minus_tris.tolist(), plus_tris.tolist(), a_minus.tolist(), a_plus.tolist(), strict=True
+                )
+            )
+            interface_markers_list.append(
+                InterfaceMarkerV3(
+                    marker_name=iface_name,
+                    minus_facet_marker=m_minus,
+                    plus_facet_marker=m_plus,
+                    minus_object_id=lower.object_id,
+                    plus_object_id=upper.object_id,
+                    unit_normal=(0.0, 0.0, 1.0),
+                    pairing_kind="matched_facet_pair",
+                    facet_count=len(pairs),
+                    area_m2=float(sum(p.area_m2 for p in pairs)),
+                    max_in_plane_offset_m=max_offset,
+                    facet_pairs=pairs,
+                )
+            )
+            spacer_vol = (
+                unit_disk_area
+                * (layer.z_top_m - layer.z_bottom_m)
+                * (layer.radius_bottom_m**2 + layer.radius_bottom_m * layer.radius_top_m + layer.radius_top_m**2)
+                / 3.0
+            )
+            spacer_regions_list.append(
+                SpacerRegionV3(
+                    spacer_id=layer.object_id,
+                    spacer_kind=layer.spacer_kind,
+                    lower_object_id=lower.object_id,
+                    upper_object_id=upper.object_id,
+                    thickness_m=float(layer.z_top_m - layer.z_bottom_m),
+                    z_bounds_m=(float(layer.z_bottom_m), float(layer.z_top_m)),
+                    prism_element_count=int(layer.n_layers * t2),
+                    volume_m3=float(spacer_vol),
+                    interface_marker_name=iface_name,
+                )
+            )
+            record_contact(lower.object_id, upper.object_id, "spacer_coupled", layer.object_id, iface_name)
+        elif idx > 0 and not layer_list[idx - 1].is_spacer:
+            lower = layer_list[idx - 1]
+            iface_name = (
+                layer.bottom_interface_name
+                or lower.top_interface_name
+                or f"Gamma_{lower.object_id}_{layer.object_id}"
+            )
+            if layer.contact_with_below == "touching_conformal":
+                m_shared = alloc_named_marker()
+                shared_tris = layer_bottom_planes[idx][tris_2d]
+                ords = append_facets("tri3", "material_interface", m_shared, shared_tris)
+                areas = tri_areas(pillar_nodes, shared_tris)
+                singles = tuple(
+                    InterfaceSingleFacetV3(
+                        facet_global_ordinal=int(o),
+                        nodes=(int(r[0]), int(r[1]), int(r[2])),
+                        area_m2=float(a),
+                    )
+                    for o, r, a in zip(ords, shared_tris.tolist(), areas.tolist(), strict=True)
+                )
+                interface_markers_list.append(
+                    InterfaceMarkerV3(
+                        marker_name=iface_name,
+                        minus_facet_marker=m_shared,
+                        plus_facet_marker=None,
+                        minus_object_id=lower.object_id,
+                        plus_object_id=layer.object_id,
+                        unit_normal=(0.0, 0.0, 1.0),
+                        pairing_kind="conformal_shared",
+                        facet_count=len(singles),
+                        area_m2=float(np.sum(areas)),
+                        max_in_plane_offset_m=0.0,
+                        single_sided_facets=singles,
+                    )
+                )
+                record_contact(lower.object_id, layer.object_id, "touching_conformal", None, iface_name)
+            else:
+                m_minus = alloc_named_marker()
+                m_plus = alloc_named_marker()
+                minus_tris = layer_top_planes[idx - 1][tris_2d]
+                plus_tris = layer_bottom_planes[idx][tris_2d]
+                minus_ords = append_facets("tri3", "material_interface", m_minus, minus_tris)
+                plus_ords = append_facets("tri3", "material_interface", m_plus, plus_tris)
+                a_minus = tri_areas(pillar_nodes, minus_tris)
+                a_plus = tri_areas(pillar_nodes, plus_tris)
+                pairs = tuple(
+                    InterfaceFacetPairV3(
+                        minus_facet_global_ordinal=int(mo),
+                        plus_facet_global_ordinal=int(po),
+                        minus_nodes=(int(mr[0]), int(mr[1]), int(mr[2])),
+                        plus_nodes=(int(pr[0]), int(pr[1]), int(pr[2])),
+                        area_m2=float(0.5 * (am + ap)),
+                    )
+                    for mo, po, mr, pr, am, ap in zip(
+                        minus_ords, plus_ords, minus_tris.tolist(), plus_tris.tolist(), a_minus.tolist(), a_plus.tolist(), strict=True
+                    )
+                )
+                interface_markers_list.append(
+                    InterfaceMarkerV3(
+                        marker_name=iface_name,
+                        minus_facet_marker=m_minus,
+                        plus_facet_marker=m_plus,
+                        minus_object_id=lower.object_id,
+                        plus_object_id=layer.object_id,
+                        unit_normal=(0.0, 0.0, 1.0),
+                        pairing_kind="split_coincident_pair",
+                        facet_count=len(pairs),
+                        area_m2=float(sum(p.area_m2 for p in pairs)),
+                        max_in_plane_offset_m=0.0,
+                        facet_pairs=pairs,
+                    )
+                )
+                record_contact(lower.object_id, layer.object_id, "touching_split_interface", None, iface_name)
+
+    # Assemble volume cells & outer lateral/airbox facets.
+    if airbox is not None:
+        # Only magnetic lateral quads cross magnetic/air (marker!=0 vs marker=0).
+        mag_lat_quads = all_lat_quads[all_lat_is_mag]
+        append_facets("quad4", "material_interface", int(interface_marker), mag_lat_quads)
+        air_result = _add_conforming_frustum_stack_airbox_gmsh(
+            pillar_nodes=pillar_nodes,
+            pillar_bottom_cap_tris=bot_tris,
+            pillar_top_cap_tris=top_tris,
+            pillar_lateral_quads=all_lat_quads,
+            airbox=airbox,
+            hmax=hmax_f,
+            tetrahedral_algorithm_3d=req_algo_3d,
+            optimizer=opt_name,
+            optimizer_iterations=opt_iters,
+        )
+        final_nodes = air_result["nodes"]
+        pyr_cells = air_result["pyramid_cells"]
+        trans_tet_cells = air_result["transition_tet_cells"]
+        tet_cells = air_result["far_air_tet_cells"]
+        append_facets("tri3", "exterior", int(outer_boundary_marker), air_result["outer_boundary_tris"])
+
+        n_prism = len(pillar_prisms)
+        n_pyr = len(pyr_cells)
+        n_trans_tet = len(trans_tet_cells)
+        n_tet = len(tet_cells)
+        cell_types = np.asarray(
+            ["prism6"] * n_prism + ["pyramid5"] * n_pyr + ["tet4"] * (n_trans_tet + n_tet),
+            dtype="<U10",
+        )
+        cell_offsets = np.concatenate(
+            [
+                np.arange(0, 6 * n_prism, 6, dtype=np.int64),
+                6 * n_prism + np.arange(0, 5 * n_pyr, 5, dtype=np.int64),
+                6 * n_prism + 5 * n_pyr + np.arange(0, 4 * (n_trans_tet + n_tet) + 1, 4, dtype=np.int64),
+            ]
+        )
+        cell_nodes = np.concatenate(
+            [pillar_prisms.ravel(), pyr_cells.ravel(), trans_tet_cells.ravel(), tet_cells.ravel()]
+        ).astype(np.int32)
+        element_markers = np.concatenate(
+            [pillar_markers, np.zeros(n_pyr + n_trans_tet + n_tet, dtype=np.uint32)]
+        )
+        cell_mesh_parts = np.concatenate(
+            [
+                pillar_parts,
+                np.full(n_pyr + n_trans_tet, "transition_air", dtype="<U16"),
+                np.full(n_tet, "far_air", dtype="<U16"),
+            ]
+        )
+        air_min_m = air_result["airbox_bounds_min_m"]
+        air_max_m = air_result["airbox_bounds_max_m"]
+        expected_shared_vol = float(np.prod(np.asarray(air_max_m) - np.asarray(air_min_m)))
+        strategy = MIXED_V3_STRATEGY_SHARED_AIRBOX
+        shell_thickness = float(air_result["transition_shell_thickness_m"])
+        shell_tri3_count = int(air_result["transition_shell_interface_tri3_count"])
+        gmsh_version = str(air_result["gmsh_version"])
+        eff_threads = int(air_result["effective_gmsh_thread_count"])
+    else:
+        append_facets("quad4", "exterior", int(outer_boundary_marker), all_lat_quads)
+        final_nodes = pillar_nodes
+        n_prism = len(pillar_prisms)
+        cell_types = np.full(n_prism, "prism6", dtype="<U10")
+        cell_offsets = np.arange(0, 6 * n_prism + 1, 6, dtype=np.int64)
+        cell_nodes = pillar_prisms.ravel().astype(np.int32)
+        element_markers = pillar_markers
+        cell_mesh_parts = pillar_parts
+        air_min_m = tuple(float(v) for v in np.min(final_nodes, axis=0))
+        air_max_m = tuple(float(v) for v in np.max(final_nodes, axis=0))
+        expected_shared_vol = expected_total_vol
+        strategy = MIXED_V3_STRATEGY_BODY_ONLY
+        shell_thickness = 0.0
+        shell_tri3_count = 0
+        eff_threads = 1
+
+    unsigned_mesh = MeshData(
+        nodes=final_nodes,
+        cell_types=cell_types,
+        cell_offsets=cell_offsets,
+        cell_nodes=cell_nodes,
+        element_markers=element_markers,
+        facet_types=np.asarray(facet_types_list, dtype="<U8"),
+        facet_roles=np.asarray(facet_roles_list, dtype="<U24"),
+        facet_offsets=np.asarray(facet_offsets_list, dtype=np.int64),
+        facet_nodes=np.asarray(facet_nodes_list, dtype=np.int32),
+        boundary_markers=np.asarray(boundary_markers_list, dtype=np.uint32),
+        cell_global_ordinals=np.arange(len(cell_types), dtype=np.int64),
+        facet_global_ordinals=np.arange(len(facet_types_list), dtype=np.int64),
+        cell_mesh_parts=cell_mesh_parts,
+    )
+    max_mag_radius = max(
+        max(spec.radius_bottom_m, spec.radius_top_m) for spec, _basis in magnetic_layer_specs
+    )
+    expected_mag_min_m = (
+        cx - max_mag_radius,
+        cy - max_mag_radius,
+        min(spec.z_bottom_m for spec, _basis in magnetic_layer_specs),
+    )
+    expected_mag_max_m = (
+        cx + max_mag_radius,
+        cy + max_mag_radius,
+        max(spec.z_top_m for spec, _basis in magnetic_layer_specs),
+    )
+    return attach_mixed_p1_certificate_v3(
+        unsigned_mesh,
+        strategy=strategy,
+        magnetic_layer_specs=magnetic_layer_specs,
+        spacer_regions=spacer_regions_list,
+        interface_markers=interface_markers_list,
+        adjacent_contacts=adjacent_contacts,
+        scalar_potential_tie_pairs=tie_pairs,
+        expected_magnetic_volume_m3=expected_mag_vol,
+        expected_shared_domain_volume_m3=expected_shared_vol,
+        expected_magnetic_bounds_min_m=expected_mag_min_m,
+        expected_magnetic_bounds_max_m=expected_mag_max_m,
+        airbox_bounds_min_m=air_min_m,
+        airbox_bounds_max_m=air_max_m,
+        transition_shell_thickness_m=shell_thickness,
+        transition_shell_interface_tri3_count=shell_tri3_count,
+        interface_marker=int(interface_marker),
+        outer_boundary_marker=int(outer_boundary_marker),
+        requested_direction=requested_direction if requested_direction in {"auto", "x", "y", "z"} else "z",
+        resolved_direction="z",
+        gmsh_version=gmsh_version,
+        effective_gmsh_thread_count=eff_threads,
+        requested_algorithm_3d=req_algo_3d,
+        transition_algorithm_3d=1,
+        tetrahedral_algorithm_3d=req_algo_3d,
+        optimizer=opt_name,
+        optimizer_iterations=opt_iters,
+    )
+
+
+def generate_swept_cone_mesh(
+    radius_bottom: float,
+    radius_top: float,
+    height: float,
+    hmax: float,
+    n_layers: int,
+    *,
+    center: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    order: int = 1,
+    distribution: str = DISTRIBUTION_FIXED,
+    element_ratio: float = 1.0,
+    symmetric: bool = False,
+    airbox: AirboxOptions | None = None,
+    options: MeshOptions | None = None,
+    geometry_name: str | None = None,
+    material_values: Mapping[str, object] | None = None,
+    use_gmsh_2d: bool = True,
+) -> MeshData:
+    """Generate a certified swept-prism mesh for a right circular conical frustum ``Cone``."""
+    rb = float(radius_bottom)
+    rt = float(radius_top)
+    h = float(height)
+    if not (math.isfinite(rb) and math.isfinite(rt) and rb > 0.0 and rt > 0.0):
+        raise ValueError(
+            "swept cone frustum meshing requires strictly positive finite radius_bottom and radius_top "
+            "(apex cones with r == 0 are not sweepable into prisms)"
+        )
+    if not math.isfinite(h) or h <= 0.0:
+        raise ValueError("swept cone frustum height must be finite and positive")
+    if isinstance(order, bool) or int(order) != 1:
+        raise ValueError(f"swept cone frustum meshing supports order=1; got order={order}")
+    if isinstance(n_layers, bool) or not isinstance(n_layers, int) or n_layers < 1:
+        raise ValueError("swept cone frustum n_layers must be an integer >= 1")
+    cx, cy, cz = (float(center[0]), float(center[1]), float(center[2]))
+    obj_id = (geometry_name or "cone").strip() or "cone"
+    spec = CoaxialStackLayerSpec(
+        object_id=obj_id,
+        z_bottom_m=cz - 0.5 * h,
+        z_top_m=cz + 0.5 * h,
+        radius_bottom_m=rb,
+        radius_top_m=rt,
+        n_layers=int(n_layers),
+        body_marker=1,
+        material_marker=1,
+        is_spacer=False,
+        material_values=material_values,
+        distribution=distribution,
+        element_ratio=element_ratio,
+        symmetric=symmetric,
+    )
+    req_dir = (
+        options.sweep_direction
+        if options is not None and options.sweep_direction in {"auto", "x", "y", "z"}
+        else "z"
+    )
+    mesh = generate_swept_frustum_stack_mesh(
+        [spec],
+        hmax=hmax,
+        center_xy=(cx, cy),
+        airbox=airbox,
+        options=options,
+        use_gmsh_2d=use_gmsh_2d,
+        requested_direction=req_dir,
+    )
+    if airbox is None:
+        mesh = _dc_replace(
+            mesh,
+            realization_report=MeshRealizationReport(
+                requested_topology="prism6",
+                resolved_topology="prism6",
+                requested_layers=int(n_layers),
+                resolved_layers=int(n_layers),
+                requested_axis="z",
+                resolved_axis="z",
+                requested_order=1,
+                resolved_order=1,
+                fallbacks_triggered=(),
+                requested_direction=req_dir,
+            ),
+        )
+    return mesh
+
+
+# ---------------------------------------------------------------------------
 # Public dispatch
 # ---------------------------------------------------------------------------
 
@@ -7557,11 +9002,22 @@ def should_use_swept(geometry: Geometry, opts: MeshOptions) -> bool:
     strategy = opts.mesh_strategy
     if strategy == SWEEP_STRATEGY_FREE_TET:
         return False
+    inner, _offset = _unwrap_translated_geometry(geometry)
     if strategy in (SWEEP_STRATEGY_PRISM, SWEEP_STRATEGY_HEX):
-        if isinstance(geometry, Cylinder) and geometry.axis != (0.0, 0.0, 1.0):
+        if isinstance(inner, Cylinder) and inner.axis != (0.0, 0.0, 1.0):
             raise ValueError(
                 "explicit swept meshing requires a Z-axis cylinder; use free_tet for arbitrary axes"
             )
+        if isinstance(inner, Cone):
+            if inner.axis != (0.0, 0.0, 1.0):
+                raise ValueError(
+                    "explicit swept meshing requires a Z-axis cone frustum; use free_tetrahedral for arbitrary axes"
+                )
+            if inner.radius_bottom <= 0.0 or inner.radius_top <= 0.0:
+                raise ValueError(
+                    "explicit swept meshing requires strictly positive radius_bottom and radius_top; "
+                    "apex cones cannot be swept into prisms"
+                )
         return True
     if strategy == "thin_film_tetrahedral":
         # The public thin-film recipe keeps tetrahedral topology.  The
@@ -7596,13 +9052,42 @@ def generate_swept_mesh(
         raise ValueError(
             "explicit swept_hex realization is not implemented in the body-only prism path"
         )
+    inner, offset = _unwrap_translated_geometry(geometry)
     if (
         options is not None
         and options.mesh_strategy == SWEEP_STRATEGY_PRISM
-        and not isinstance(geometry, (Box, Difference))
+        and not isinstance(inner, (Box, Difference, Cone))
     ):
         raise TypeError(
-            "body-only swept prism meshing supports only axis-aligned Box or canonical Box-Cylinder ring geometry"
+            "body-only swept prism meshing supports only axis-aligned Box, "
+            "canonical Box-Cylinder ring, or Z-axis Cone frustum geometry"
+        )
+    if isinstance(inner, Cone):
+        _resolve_sweep_axis(geometry, options=options, fallback_axis=2)
+        if inner.axis != (0.0, 0.0, 1.0):
+            raise ValueError(
+                "swept cone frustum meshing supports only the canonical Z axis; "
+                "use free tetrahedral meshing for arbitrary axes"
+            )
+        if inner.radius_bottom <= 0.0 or inner.radius_top <= 0.0:
+            raise ValueError(
+                "swept cone frustum meshing requires strictly positive radius_bottom and radius_top; "
+                "apex cones are unsupported"
+            )
+        return generate_swept_cone_mesh(
+            inner.radius_bottom,
+            inner.radius_top,
+            inner.height,
+            hmax,
+            n_layers,
+            center=offset,
+            order=order,
+            distribution=distribution,
+            element_ratio=element_ratio,
+            symmetric=symmetric,
+            airbox=airbox,
+            options=options,
+            geometry_name=geometry.geometry_name,
         )
     if isinstance(geometry, Difference):
         return generate_swept_box_cylinder_ring_mesh(

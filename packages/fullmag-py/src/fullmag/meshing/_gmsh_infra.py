@@ -17,8 +17,10 @@ from ._gmsh_types import (
     MeshData,
     MeshQualityReport,
     MixedLayerTopologyCertificateV2,
+    MixedLayerTopologyCertificateV3,
     _rebuild_mixed_layer_topology_certificate,
     _rebuild_mixed_layer_topology_certificate_v2,
+    _rebuild_mixed_layer_topology_certificate_v3,
 )
 
 
@@ -136,6 +138,12 @@ def _scale_mesh_nodes(mesh: MeshData, scale_xyz: NDArray[np.float64]) -> MeshDat
         realization_report=mesh.realization_report,
     )
     if certificate is not None:
+        if isinstance(certificate, MixedLayerTopologyCertificateV3):
+            return _rebuild_mixed_layer_topology_certificate_v3(
+                scaled,
+                certificate,
+                authored_scale=float(scale_xyz[0]),
+            )
         if isinstance(certificate, MixedLayerTopologyCertificateV2):
             return _rebuild_mixed_layer_topology_certificate_v2(
                 scaled,

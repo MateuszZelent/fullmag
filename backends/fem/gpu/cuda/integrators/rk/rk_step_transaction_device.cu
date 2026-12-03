@@ -2,6 +2,7 @@
 
 #include "context.hpp"
 #include "gpu/cuda/integrators/rk/rk_component_copy.hpp"
+#include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -143,10 +144,12 @@ bool record_event(void *event, cudaStream_t stream, const char *label, std::stri
 
 uint64_t transaction_payload_bytes(const Context &ctx)
 {
-    // Authoritative m plus the FSAL endpoint k0: two three-component fields.
-    return saturating_mul(
+    // Authoritative m plus the FSAL endpoint k0: two three-component fields, plus MTJ device scalars when enabled.
+    const uint64_t base_bytes = saturating_mul(
         saturating_mul(ctx.gpu_state.device.lifecycle.node_count, 2u * 3u),
         sizeof(double));
+    const uint64_t mtj_bytes = gpu_mtj_any_enabled(ctx) ? 7u * sizeof(double) : 0u;
+    return saturating_add(base_bytes, mtj_bytes);
 }
 
 bool collect_event_pairs(
@@ -225,7 +228,8 @@ bool copy_authoritative_device_state(
 
     auto &rk = gpu.rk;
     if (!copy_component(gpu.magnetization.m, rk.transaction_m, "GPU RK transaction magnetization copy") ||
-        !copy_component(rk.k[0], rk.transaction_k0, "GPU RK transaction FSAL copy")) {
+        !copy_component(rk.k[0], rk.transaction_k0, "GPU RK transaction FSAL copy") ||
+        !gpu_mtj_copy_transaction_scalars(ctx, restore, stream, error)) {
         return false;
     }
 

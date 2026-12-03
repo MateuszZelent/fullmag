@@ -383,12 +383,14 @@ fn fem_relaxation_producer_provenance_artifact(
         return Ok(None);
     };
 
-    let accepted_path = crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_material(
+    let accepted_path = crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
         &source_plan.material,
+        source_plan.mtj_interfaces.as_ref(),
     );
     let (certified_path, recomputed_path) =
-        crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_material(
+        crate::types::CertifiedFemEquilibriumFields::artifact_paths_for_plan(
             &source_plan.material,
+            source_plan.mtj_interfaces.as_ref(),
         );
     let exact_bytes = |path: &str, label: &str| -> std::io::Result<&[u8]> {
         let mut matches = executed
@@ -9171,6 +9173,7 @@ mod tests {
                 gpu_device_index: None,
                 mfem_device_string: None,
                 use_consistent_mass: None,
+                mtj_interfaces: None,
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
@@ -9319,6 +9322,7 @@ mod tests {
                 k0_kittel_validation: None,
                 solver_policy: None,
                 magnetostatic_bc: Default::default(),
+                mtj_interfaces: None,
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),

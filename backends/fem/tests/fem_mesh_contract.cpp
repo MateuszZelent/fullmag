@@ -375,6 +375,22 @@ void native_physics_gate_accepts_only_qualified_explicit_cpu_or_cuda_mixed_p1_op
     check(fullmag::fem::validate_supported_physics_topology(ctx, cuda_dmi, error),
           error.c_str());
     ctx.dmi.rotated_interfacial_enabled = false;
+
+    {
+        auto dg0_plan = qualified_mixed_operator_plan(source);
+        std::vector<double> ms_elem(dg0_plan.mesh.cell_types_len, 8.0e5);
+        dg0_plan.ms_element_field = ms_elem.data();
+        dg0_plan.ms_element_field_len = ms_elem.size();
+        dg0_plan.use_consistent_mass = 0;
+        for (const char *device : {"cpu", "cuda"}) {
+            dg0_plan.mfem_device_string = device;
+            error.clear();
+            check(fullmag::fem::validate_supported_physics_topology(
+                      ctx, dg0_plan, error),
+                  error.c_str());
+        }
+    }
+
     struct Case {
         const char *name;
         void (*mutate)(fullmag_fem_plan_desc &, MeshBuffers &);
@@ -410,7 +426,9 @@ void native_physics_gate_accepts_only_qualified_explicit_cpu_or_cuda_mixed_p1_op
         {"thermal", [](fullmag_fem_plan_desc &value, MeshBuffers &) {
              value.temperature = 300.0;
          }},
-        {"DG0", [](fullmag_fem_plan_desc &value, MeshBuffers &buffers) {
+        {"DG0 GPU consistent mass", [](fullmag_fem_plan_desc &value, MeshBuffers &buffers) {
+             value.mfem_device_string = "cuda";
+             value.use_consistent_mass = 1;
              buffers.ms_element_field.assign(value.mesh.cell_types_len, 8.0e5);
              value.ms_element_field = buffers.ms_element_field.data();
              value.ms_element_field_len = buffers.ms_element_field.size();
@@ -504,7 +522,7 @@ void native_mixed_body_certificate_preserves_legacy_multibody_tet_lane() {
     source.cell_nodes = {
         0u, 1u, 2u, 3u,
         4u, 5u, 6u, 7u,
-        10u, 11u, 12u, 13u,
+        10u, 11u, 12u, 14u,
     };
     source.cell_global_ordinals = {100u, 101u, 102u};
     source.cell_markers = {7u, 11u, 0u};
@@ -526,9 +544,9 @@ void native_mixed_body_certificate_preserves_legacy_multibody_tet_lane() {
     auto plan = qualified_mixed_operator_plan(source);
     plan.mesh = source.desc();
     std::string error;
-    check(
-        fullmag::fem::validate_mixed_body_certificate_v2(plan, nullptr, error),
-        error.c_str());
+    const bool legacy_tet_valid =
+        fullmag::fem::validate_mixed_body_certificate_v2(plan, nullptr, error);
+    check(legacy_tet_valid, error.c_str());
 }
 
 void native_mixed_body_certificate_rejects_shared_nodes_bridges_and_contact() {
@@ -708,6 +726,40 @@ void native_physics_gate_accepts_bounded_cpu_pure_prism_p2_shared_domain() {
     error.clear();
     check(!fullmag::fem::validate_supported_physics_topology(ctx, cuda_fem_bem, error),
           "pure prism P2 FEM-BEM must fail closed");
+    check(error.find("poisson_robin_or_dirichlet") != std::string::npos, error.c_str());
+    check(error.find("fallback=none") != std::string::npos, error.c_str());
+
+    auto cuda_no_demag = cuda;
+    cuda_no_demag.enable_demag = 0;
+    error.clear();
+    check(!fullmag::fem::validate_supported_physics_topology(ctx, cuda_no_demag, error),
+          "pure prism P2 without MATERIAL_INTERFACE facets must reject enable_demag = 0");
+    check(error.find("poisson_robin_or_dirichlet") != std::string::npos, error.c_str());
+    check(error.find("fallback=none") != std::string::npos, error.c_str());
+
+    MeshBuffers mtj_prism = source;
+    for (size_t i = 0; i < mtj_prism.facet_types.size(); ++i) {
+        if (mtj_prism.facet_types[i] == FULLMAG_FEM_FACET_TRI3) {
+            mtj_prism.facet_roles[i] = FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE;
+        }
+    }
+    fullmag::fem::Context mtj_ctx;
+    error.clear();
+    check(fullmag::fem::initialize_mesh_plan_fields(mtj_ctx, mtj_prism.desc(), error), error.c_str());
+    auto mtj_no_demag = qualified_mixed_operator_plan(mtj_prism);
+    mtj_no_demag.enable_demag = 0;
+    for (const char *device : {"cpu", "cuda"}) {
+        mtj_no_demag.mfem_device_string = device;
+        error.clear();
+        check(fullmag::fem::validate_supported_physics_topology(mtj_ctx, mtj_no_demag, error),
+              error.c_str());
+    }
+    auto mtj_fem_bem = mtj_no_demag;
+    mtj_fem_bem.enable_demag = 1;
+    mtj_fem_bem.demag_realization = FULLMAG_FEM_DEMAG_FREDKIN_KOEHLER;
+    error.clear();
+    check(!fullmag::fem::validate_supported_physics_topology(mtj_ctx, mtj_fem_bem, error),
+          "MTJ pure prism FEM-BEM must fail closed");
     check(error.find("poisson_robin_or_dirichlet") != std::string::npos, error.c_str());
     check(error.find("fallback=none") != std::string::npos, error.c_str());
 

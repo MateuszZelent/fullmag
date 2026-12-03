@@ -19,9 +19,10 @@ use crate::mesh::{
     build_air_box_config, build_mesh_parts_from_segments, compatible_fem_material,
     geometry_object_translation, geometry_texture_target_bounds_in_object_space,
     initial_vectors_for_magnet, load_mesh_from_source,
-    merge_fem_meshes, mesh_bounds, object_space_sample_points, reject_unsupported_mixed_topology,
-    resolve_fem_domain_mesh_asset, resolve_object_region_marker, resolved_domain_mesh_mode,
-    study_universe_planner_note, MagnetPlanningEntry, AIR_OBJECT_SEGMENT_ID,
+    merge_fem_meshes, mesh_bounds, mesh_has_air_elements_for_report, object_space_sample_points,
+    reject_unsupported_mixed_topology, resolve_fem_domain_mesh_asset, resolve_object_region_marker,
+    resolved_domain_mesh_mode_for_report, study_universe_planner_note, MagnetPlanningEntry,
+    AIR_OBJECT_SEGMENT_ID,
 };
 use crate::oersted::{resolve_fem_oersted_term, ResolvedOerstedTerm};
 use crate::spin_torque::{
@@ -1140,19 +1141,23 @@ fn fem_plan_has_prescribed_sot(plan: &FemPlanIR) -> bool {
         .is_some_and(|contract| contract.formula_version == PRESCRIBED_SOT_FORMULA_VERSION)
 }
 
-fn first_unsupported_elementwise_ms_cpu_owner(plan: &FemPlanIR) -> Option<&'static str> {
-    // This is intentionally the same precedence as the native Context
-    // diagnostic. Consistent-mass exchange is the required CPU owner;
-    // Poisson demag and Zeeman may be additional consumers. The remaining
-    // owners must continue to fail closed until they migrate to the common
-    // element/quadrature adapter.
+fn first_unsupported_elementwise_ms_owner(plan: &FemPlanIR, gpu: bool) -> Option<&'static str> {
+    // Keep this order aligned with fem_material_fields.cpp. Lumped-moment DG0
+    // Ms is supported on both CPU and GPU across exchange, Poisson demag,
+    // Zeeman, relaxation, MTJ interfaces, and observable reductions; consistent-mass
+    // exchange remains CPU-only without native relaxation.
     if !plan.enable_exchange {
         return Some("exchange-disabled plan");
     }
-    if plan.use_consistent_mass != Some(true) {
-        return Some("lumped-mass exchange projection");
+    if gpu && plan.use_consistent_mass == Some(true) {
+        return Some("GPU consistent-mass exchange projection");
     }
-    if plan.relaxation.is_some() {
+    if plan.enable_demag
+        && plan.demag_realization == Some(fullmag_ir::ResolvedFemDemagIR::FredkinKoehler)
+    {
+        return Some("FEM-BEM demag");
+    }
+    if plan.relaxation.is_some() && plan.use_consistent_mass == Some(true) {
         return Some("native FEM relaxation algorithms");
     }
     if fem_plan_has_uniaxial_anisotropy(plan) {
@@ -1208,33 +1213,24 @@ pub(crate) fn elementwise_material_legality_error(
     let device = if gpu { "gpu" } else { "cpu" };
 
     if fem_plan.ms_element_field.is_some() {
-        let owner = if gpu {
-            Some("GPU material-state upload")
-        } else {
-            first_unsupported_elementwise_ms_cpu_owner(fem_plan)
-        };
-        if let Some(owner) = owner {
+        if let Some(owner) = first_unsupported_elementwise_ms_owner(fem_plan, gpu) {
             return Some(format!(
                 "Ms_element_field is unsupported for {owner} on resolved device '{device}': this owner does not consume the common element/quadrature material accessor"
             ));
         }
     }
 
-    if gpu {
-        let field = if fem_plan.a_element_field.is_some() {
-            Some("A_element_field")
-        } else {
-            None
-        }?;
-        return Some(format!(
-            "{field} is unsupported for GPU material-state upload on resolved device '{device}': this runtime has no common element/quadrature material accessor"
-        ));
-    }
-
-    if fem_plan.a_element_field.is_some() && !fem_plan.enable_exchange {
-        return Some(format!(
-            "A_element_field is unsupported for exchange-disabled plan on resolved device '{device}': this runtime has no exchange weak form to consume the sharp coefficient"
-        ));
+    if fem_plan.a_element_field.is_some() {
+        if !fem_plan.enable_exchange {
+            return Some(format!(
+                "A_element_field is unsupported for exchange-disabled plan on resolved device '{device}': this runtime has no exchange weak form to consume the sharp coefficient"
+            ));
+        }
+        if gpu && fem_plan.use_consistent_mass == Some(true) {
+            return Some(format!(
+                "A_element_field is unsupported for GPU consistent-mass exchange projection on resolved device '{device}': consistent-mass exchange is CPU-only"
+            ));
+        }
     }
     None
 }
@@ -4044,6 +4040,49 @@ fn sharp_constant_region_parameter(
     Ok(Some(value))
 }
 
+fn detect_conformal_shared_node_jumps(
+    mesh: &fullmag_ir::MeshIR,
+    object_segments: &[fullmag_ir::FemObjectSegmentIR],
+    magnet_materials: &BTreeMap<String, fullmag_ir::MaterialIR>,
+) -> Result<(bool, bool), PlanError> {
+    let mut node_body_materials = BTreeMap::<usize, BTreeMap<&str, (u64, u64)>>::new();
+    for segment in object_segments {
+        if segment.object_id == AIR_OBJECT_SEGMENT_ID {
+            continue;
+        }
+        let Some(material) = magnet_materials.get(&segment.object_id) else {
+            continue;
+        };
+        let ms_bits = material.saturation_magnetisation.to_bits();
+        let a_bits = material.exchange_stiffness.to_bits();
+        for node_idx in segment_element_node_indices(mesh, segment)? {
+            node_body_materials
+                .entry(node_idx)
+                .or_default()
+                .insert(segment.object_id.as_str(), (ms_bits, a_bits));
+        }
+    }
+    let mut shared_ms_jump = false;
+    let mut shared_a_jump = false;
+    for bodies in node_body_materials.values() {
+        if bodies.len() <= 1 {
+            continue;
+        }
+        let mut iter = bodies.values().copied();
+        if let Some((first_ms, first_a)) = iter.next() {
+            for (ms_bits, a_bits) in iter {
+                if ms_bits != first_ms {
+                    shared_ms_jump = true;
+                }
+                if a_bits != first_a {
+                    shared_a_jump = true;
+                }
+            }
+        }
+    }
+    Ok((shared_ms_jump, shared_a_jump))
+}
+
 fn build_conformal_region_element_fields(
     problem: &ProblemIR,
     base_material: &fullmag_ir::MaterialIR,
@@ -4055,6 +4094,9 @@ fn build_conformal_region_element_fields(
     if element_count == 0 || mesh.element_markers.len() != element_count {
         return Ok((None, None));
     }
+
+    let (shared_ms_jump, shared_a_jump) =
+        detect_conformal_shared_node_jumps(mesh, object_segments, magnet_materials)?;
 
     let mut ms_values = vec![base_material.saturation_magnetisation; element_count];
     let mut a_values = vec![base_material.exchange_stiffness; element_count];
@@ -4109,41 +4151,40 @@ fn build_conformal_region_element_fields(
             }
         }
     }
-    if marker_to_region.is_empty() {
-        return Ok((None, None));
-    }
 
-    let mut ms_changed = false;
-    let mut a_changed = false;
-    for (element_index, marker) in mesh.element_markers.iter().copied().enumerate() {
-        let Some(region) = marker_to_region.get(&marker) else {
-            continue;
-        };
-        let owner_material = magnet_materials
-            .get(&region.owner_object)
-            .unwrap_or(base_material);
-        ms_values[element_index] = owner_material.saturation_magnetisation;
-        a_values[element_index] = owner_material.exchange_stiffness;
-        // Explicit Project remains a nodal approximation even if a conformal
-        // marker is available. DG0 is reserved for non-Project conformal
-        // realizations, otherwise one authored coefficient acquires both
-        // public realizations.
-        if region.realization_policy != fullmag_ir::RegionRealizationPolicyIR::Project {
-            if let Some(value) = sharp_constant_region_parameter(
-                problem,
-                region,
-                fullmag_ir::MaterialParameterNameIR::Ms,
-            )? {
-                ms_values[element_index] = value;
-                ms_changed = true;
-            }
-            if let Some(value) = sharp_constant_region_parameter(
-                problem,
-                region,
-                fullmag_ir::MaterialParameterNameIR::Aex,
-            )? {
-                a_values[element_index] = value;
-                a_changed = true;
+    let mut ms_changed = shared_ms_jump;
+    let mut a_changed = shared_a_jump;
+    if !marker_to_region.is_empty() {
+        for (element_index, marker) in mesh.element_markers.iter().copied().enumerate() {
+            let Some(region) = marker_to_region.get(&marker) else {
+                continue;
+            };
+            let owner_material = magnet_materials
+                .get(&region.owner_object)
+                .unwrap_or(base_material);
+            ms_values[element_index] = owner_material.saturation_magnetisation;
+            a_values[element_index] = owner_material.exchange_stiffness;
+            // Explicit Project remains a nodal approximation even if a conformal
+            // marker is available. DG0 is reserved for non-Project conformal
+            // realizations, otherwise one authored coefficient acquires both
+            // public realizations.
+            if region.realization_policy != fullmag_ir::RegionRealizationPolicyIR::Project {
+                if let Some(value) = sharp_constant_region_parameter(
+                    problem,
+                    region,
+                    fullmag_ir::MaterialParameterNameIR::Ms,
+                )? {
+                    ms_values[element_index] = value;
+                    ms_changed = true;
+                }
+                if let Some(value) = sharp_constant_region_parameter(
+                    problem,
+                    region,
+                    fullmag_ir::MaterialParameterNameIR::Aex,
+                )? {
+                    a_values[element_index] = value;
+                    a_changed = true;
+                }
             }
         }
     }
@@ -4864,7 +4905,24 @@ pub(crate) fn plan_fem(
     let n_nodes = mesh.nodes.len();
     let n_elements = mesh.cell_count();
     let mesh_name = mesh.mesh_name.clone();
-    let domain_mesh_mode = resolved_domain_mesh_mode(&mesh);
+    let domain_mesh_mode = resolved_domain_mesh_mode_for_report(&mesh, mesh_build_report.as_ref());
+    if enable_demag
+        && mesh_build_report
+            .as_ref()
+            .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+            .is_some_and(|cert| {
+                cert.body_separation_pairs
+                    .iter()
+                    .any(|pair| pair.contact_state == "touching_split_interface")
+            })
+    {
+        return Err(PlanError {
+            reasons: vec![
+                "fem_mtj_touching_split_interface_demag_unsupported: touching_split_interface requires scalar-potential tie reduction for H1 magnetostatic continuity; fallback=none"
+                    .to_string(),
+            ],
+        });
+    }
     let mut periodic_mesh_certificate_v6 = None;
     if !requested_static_pbc && !mesh.periodic_node_pairs.is_empty() {
         return Err(PlanError {
@@ -5019,7 +5077,7 @@ pub(crate) fn plan_fem(
         Vec::new()
     };
 
-    let (material, anisotropy_axis_field) = build_region_material_fields(
+    let (mut material, anisotropy_axis_field) = build_region_material_fields(
         problem,
         &base_material,
         &mesh,
@@ -5033,6 +5091,26 @@ pub(crate) fn plan_fem(
         &object_segments,
         &magnet_materials,
     )?;
+    let (shared_ms_jump, shared_a_jump) =
+        detect_conformal_shared_node_jumps(&mesh, &object_segments, &magnet_materials)?;
+    let has_explicit_nodal_override = |parameter: fullmag_ir::MaterialParameterNameIR| {
+        problem
+            .material_parameter_fields
+            .iter()
+            .any(|assignment| assignment.region_id.is_none() && assignment.parameter == parameter)
+    };
+    if shared_ms_jump
+        && ms_element_field.is_some()
+        && !has_explicit_nodal_override(fullmag_ir::MaterialParameterNameIR::Ms)
+    {
+        material.ms_field = None;
+    }
+    if shared_a_jump
+        && a_element_field.is_some()
+        && !has_explicit_nodal_override(fullmag_ir::MaterialParameterNameIR::Aex)
+    {
+        material.a_field = None;
+    }
     if let Some(reason) =
         exclusive_coefficient_realization_error(&material, &ms_element_field, &a_element_field)
     {
@@ -5052,7 +5130,7 @@ pub(crate) fn plan_fem(
             reasons: vec![reason],
         });
     }
-    let requires_consistent_mass_exchange = ms_element_field.is_some();
+    let requires_consistent_mass_exchange = false;
 
     if periodic_mesh_certificate_v6.is_some() {
         periodic_mesh_certificate_v6 = Some(
@@ -5115,7 +5193,7 @@ pub(crate) fn plan_fem(
     }
 
     let resolved_demag_realization: Option<fullmag_ir::ResolvedFemDemagIR> = if enable_demag {
-        let has_air_elements = mesh.element_markers.iter().any(|&m| m == 0);
+        let has_air_elements = mesh_has_air_elements_for_report(&mesh, mesh_build_report.as_ref());
         if demag_realization.requires_airbox() && !has_air_elements {
             return Err(PlanError {
                 reasons: vec![format!(
@@ -5302,6 +5380,16 @@ pub(crate) fn plan_fem(
         &initial_magnetization,
         fem_hints.order,
     )?;
+    let mut mtj_interfaces = crate::mtj::resolve_fem_mtj_interfaces(
+        problem,
+        &mesh,
+        mesh_build_report.as_ref(),
+        &object_segments,
+        &magnet_materials,
+    )?;
+    if let Some(mtj) = mtj_interfaces.as_mut() {
+        mtj.use_consistent_mass = Some(false);
+    }
 
     let mut fem_plan = FemPlanIR {
         gpu_bb_preconditioner: fem_hints.gpu_bb_preconditioner,
@@ -5384,6 +5472,7 @@ pub(crate) fn plan_fem(
         } else {
             None
         },
+        mtj_interfaces,
     };
 
     // Hand-written mask terms at the mesh nodes (physics note 0922, section 8.3).
@@ -6114,6 +6203,18 @@ pub(crate) fn plan_fem_eigen(
 ) -> Result<ExecutionPlanIR, PlanError> {
     let mut errors = Vec::new();
     crate::mtj::validate_mtj_problem_legality(problem, resolved_backend, false)?;
+    if crate::mtj::has_mtj_m1_fdm_interfaces(problem)
+        && (problem.current_density.is_some()
+            || !problem.spin_torque_modules.is_empty()
+            || problem.stt_degree.is_some()
+            || problem.stt_spin_polarization.is_some())
+    {
+        return Err(PlanError {
+            reasons: vec![
+                "FEM MTJ shared-domain modal Eigenmodes do not yet support current-driven STT without linearized stt_facets; fallback=none".to_string(),
+            ],
+        });
+    }
 
     let fem_hints = match &problem.backend_policy.discretization_hints {
         Some(DiscretizationHintsIR { fem: Some(fem), .. }) => fem,
@@ -6270,7 +6371,13 @@ pub(crate) fn plan_fem_eigen(
     let mut mesh_parts = Vec::with_capacity(problem.magnets.len());
     let mut mesh_sources = Vec::with_capacity(problem.magnets.len());
     let mut selected_material: Option<fullmag_ir::MaterialIR> = None;
+    let mut magnet_materials = BTreeMap::<String, fullmag_ir::MaterialIR>::new();
     let mut magnet_entries = Vec::with_capacity(problem.magnets.len());
+    let has_mixed_v3 = resolved_domain_mesh_asset
+        .as_ref()
+        .and_then(|asset| asset.build_report.as_ref())
+        .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+        .is_some();
 
     for magnet in &problem.magnets {
         let Some(geometry_name) = region_to_geometry.get(magnet.region.as_str()).copied() else {
@@ -6299,8 +6406,9 @@ pub(crate) fn plan_fem_eigen(
             ));
             continue;
         };
+        magnet_materials.insert(magnet.name.clone(), material.clone());
         if let Some(reference_material) = selected_material.as_ref() {
-            if !compatible_fem_material(reference_material, &material) {
+            if !has_mixed_v3 && !compatible_fem_material(reference_material, &material) {
                 errors.push(format!(
                     "current multi-body FEM eigen baseline requires identical material law across magnets; '{}' is incompatible with '{}'",
                     magnet.name,
@@ -6718,7 +6826,7 @@ pub(crate) fn plan_fem_eigen(
         return Err(PlanError { reasons: errors });
     }
 
-    let material =
+    let mut material =
         selected_material.expect("validation should have caught missing FEM eigen material");
     if floquet_airbox_dynamic_demag_cpu_path || floquet_airbox_dynamic_demag_gpu_path {
         if let Some(interaction) = first_unsupported_floquet_airbox_local_interaction(
@@ -6797,7 +6905,25 @@ pub(crate) fn plan_fem_eigen(
     let mesh_name = mesh.mesh_name.clone();
     let n_nodes = mesh.nodes.len();
     let n_elements = mesh.cell_count();
-    let domain_mesh_mode = resolved_domain_mesh_mode(&mesh);
+    let domain_mesh_mode = resolved_domain_mesh_mode_for_report(&mesh, mesh_build_report.as_ref());
+    if enable_demag
+        && operator.include_demag
+        && mesh_build_report
+            .as_ref()
+            .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+            .is_some_and(|cert| {
+                cert.body_separation_pairs
+                    .iter()
+                    .any(|pair| pair.contact_state == "touching_split_interface")
+            })
+    {
+        return Err(PlanError {
+            reasons: vec![
+                "fem_mtj_touching_split_interface_demag_unsupported: touching_split_interface requires scalar-potential tie reduction for H1 magnetostatic continuity; fallback=none"
+                    .to_string(),
+            ],
+        });
+    }
     if shared_domain_mesh_requested(problem, demag_realization)
         && domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
     {
@@ -6809,14 +6935,60 @@ pub(crate) fn plan_fem_eigen(
         });
     }
     let mut resolved_mesh_parts = if let Some(domain_asset) = resolved_domain_mesh_asset.as_ref() {
-        domain_asset.mesh_parts.clone()
+        let mut parts = domain_asset.mesh_parts.clone();
+        for part in &mut parts {
+            if let Some(ref geo_id) = part.object_id.clone() {
+                let mut mapped = geometry_to_object_id.get(geo_id.as_str()).copied();
+                if mapped.is_none() && geo_id.ends_with("_geom") {
+                    mapped = geometry_to_object_id
+                        .get(&geo_id[..geo_id.len() - 5])
+                        .copied();
+                }
+                if let Some(mapped) = mapped {
+                    part.object_id = Some(mapped.to_string());
+                }
+            }
+        }
+        parts
     } else {
         build_mesh_parts_from_segments(&mesh, &object_segments, domain_mesh_mode)
     };
-    let mesh_part_materials = magnet_entries
-        .iter()
-        .map(|entry| (entry.magnet_name.clone(), material.clone()))
-        .collect::<BTreeMap<_, _>>();
+    if has_mixed_v3 && !magnet_materials.is_empty() {
+        let (mut region_material, _) = build_region_material_fields(
+            problem,
+            &material,
+            &mesh,
+            &object_segments,
+            &magnet_materials,
+        )?;
+        let (shared_ms_jump, shared_a_jump) =
+            detect_conformal_shared_node_jumps(&mesh, &object_segments, &magnet_materials)?;
+        let has_explicit_nodal_override = |parameter: fullmag_ir::MaterialParameterNameIR| {
+            problem
+                .material_parameter_fields
+                .iter()
+                .any(|assignment| assignment.region_id.is_none() && assignment.parameter == parameter)
+        };
+        if shared_ms_jump
+            && !has_explicit_nodal_override(fullmag_ir::MaterialParameterNameIR::Ms)
+        {
+            region_material.ms_field = None;
+        }
+        if shared_a_jump
+            && !has_explicit_nodal_override(fullmag_ir::MaterialParameterNameIR::Aex)
+        {
+            region_material.a_field = None;
+        }
+        material = region_material;
+    }
+    let mesh_part_materials = if has_mixed_v3 && !magnet_materials.is_empty() {
+        magnet_materials.clone()
+    } else {
+        magnet_entries
+            .iter()
+            .map(|entry| (entry.magnet_name.clone(), material.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
     assign_material_ids_to_mesh_parts(
         &mut resolved_mesh_parts,
         &magnet_entries,
@@ -6848,7 +7020,7 @@ pub(crate) fn plan_fem_eigen(
     let resolved_demag_realization: Option<fullmag_ir::ResolvedFemDemagIR> = if enable_demag
         && operator.include_demag
     {
-        let has_air_elements = mesh.element_markers.iter().any(|&m| m == 0);
+        let has_air_elements = mesh_has_air_elements_for_report(&mesh, mesh_build_report.as_ref());
         if demag_realization.requires_airbox() && !has_air_elements {
             return Err(PlanError {
                 reasons: vec![format!(
@@ -6944,6 +7116,17 @@ pub(crate) fn plan_fem_eigen(
         })
         .unwrap_or_default();
 
+    let mut mtj_interfaces = crate::mtj::resolve_fem_mtj_interfaces(
+        problem,
+        &mesh,
+        mesh_build_report.as_ref(),
+        &object_segments,
+        &magnet_materials,
+    )?;
+    if let Some(mtj) = mtj_interfaces.as_mut() {
+        mtj.use_consistent_mass = Some(false);
+    }
+
     let fem_plan = FemEigenPlanIR {
         mesh_name: mesh_name.clone(),
         mesh_source,
@@ -6982,6 +7165,7 @@ pub(crate) fn plan_fem_eigen(
         k0_kittel_validation,
         solver_policy,
         magnetostatic_bc: *magnetostatic_bc,
+        mtj_interfaces,
     };
 
     if (floquet_airbox_dynamic_demag_cpu_path || floquet_airbox_dynamic_demag_gpu_path)

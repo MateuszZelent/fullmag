@@ -471,6 +471,17 @@ bool add_local_zeeman_tangent_curvature(
         return false;
     }
 
+    const bool dg0_lumped = ctx.material_fields.runtime &&
+        ctx.material_fields.runtime->has_elementwise_ms() &&
+        !ctx.exchange.mfem.use_consistent_mass;
+    std::vector<double> dg0_w_ms;
+    if (dg0_lumped) {
+        dg0_w_ms = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+        if (dg0_w_ms.size() < frames.size()) {
+            return false;
+        }
+    }
+
     bool added = false;
     for (size_t node = 0; node < frames.size(); ++node) {
         const TangentFrame &frame = frames[node];
@@ -493,10 +504,12 @@ bool add_local_zeeman_tangent_curvature(
             ctx.zeeman.h_ext_xyz[base + 2u],
         };
         const double curvature = dot_array3(m, h_ext);
-        const double ms = scalar_field_value(
-            ctx.material_fields.Ms_field,
-            node,
-            ctx.material_fields.material.saturation_magnetisation);
+        const double ms = dg0_lumped
+            ? (dg0_w_ms[node] / mass)
+            : scalar_field_value(
+                  ctx.material_fields.Ms_field,
+                  node,
+                  ctx.material_fields.material.saturation_magnetisation);
         const double value = relaxation::local_field_curvature_operator_entry(
             implicit_weight, ms, mass, curvature);
         if (!std::isfinite(value) || value == 0.0) {

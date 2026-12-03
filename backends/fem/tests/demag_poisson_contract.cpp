@@ -1162,6 +1162,7 @@ void sharp_ms_demag_context(fullmag::fem::Context &ctx) {
     ctx.material_fields.material.saturation_magnetisation = 800e3;
     ctx.material_fields.Ms_element_field = {0.7e6, 1.1e6, 0.0};
     ctx.material_fields.A_element_field = {0.0, 0.0, 0.0};
+    ctx.exchange.mfem.use_consistent_mass = true;
     std::string error;
     check(fullmag::fem::initialize_material_runtime(ctx, error),
           "sharp demag fixture must build the typed material runtime");

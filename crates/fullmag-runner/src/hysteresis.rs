@@ -3069,6 +3069,33 @@ fn run_settle_at_field_with_session(
     let mut previous_non_converged = false;
     let mut pending_fallback_reason: Option<String> = None;
     let mut terminal_completion: Option<StageCompletionIR> = None;
+    let pipeline_common_alpha: Option<f64> = {
+        let mut common_bits: Option<u64> = None;
+        let mut mismatch = false;
+        for planned_step in &steps {
+            let alpha_opt = match &planned_step.step {
+                SettleStepIR::Relax { alpha, .. } => Some(*alpha),
+                SettleStepIR::DynamicsSettle { damping, .. } => Some(*damping),
+                SettleStepIR::Minimize { .. } => None,
+            };
+            if let Some(alpha) = alpha_opt.filter(|v| v.is_finite() && *v > 0.0) {
+                let bits = alpha.to_bits();
+                if let Some(prev) = common_bits {
+                    if prev != bits {
+                        mismatch = true;
+                        break;
+                    }
+                } else {
+                    common_bits = Some(bits);
+                }
+            }
+        }
+        if mismatch {
+            None
+        } else {
+            common_bits.map(f64::from_bits)
+        }
+    };
 
     for (settle_idx, planned_step) in steps.into_iter().enumerate() {
         if planned_step.run_condition == PlannedSettleStepCondition::OnPreviousNonConverged
@@ -3166,6 +3193,15 @@ fn run_settle_at_field_with_session(
                 resolved_settle_timestep(backend_plan, &step, retry_timestep_override);
             let timestep_override =
                 retry_timestep_override.or_else(|| settle_step_timestep_s(&step));
+            let step_alpha_override = match &step {
+                SettleStepIR::Relax { alpha, .. } => {
+                    Some(*alpha).filter(|v| v.is_finite() && *v > 0.0)
+                }
+                SettleStepIR::DynamicsSettle { damping, .. } => {
+                    Some(*damping).filter(|v| v.is_finite() && *v > 0.0)
+                }
+                SettleStepIR::Minimize { .. } => pipeline_common_alpha,
+            };
             let mut executed_run = execute_settle_step_at_field(
                 backend_plan,
                 fem_mesh_generation_id,
@@ -3175,6 +3211,7 @@ fn run_settle_at_field_with_session(
                 control.clone(),
                 step_until_seconds,
                 timestep_override,
+                step_alpha_override,
                 field_every_n,
                 display_selection,
                 interrupt_requested,
@@ -3547,6 +3584,7 @@ fn execute_settle_step_at_field(
     control: RelaxationControlIR,
     until_seconds: f64,
     timestep_override: Option<f64>,
+    step_alpha_override: Option<f64>,
     field_every_n: u64,
     display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
     interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
@@ -3634,6 +3672,10 @@ fn execute_settle_step_at_field(
                 ),
             );
             let mut mutated_fem = fem.clone();
+            if let Some(alpha) = step_alpha_override.filter(|v| v.is_finite() && *v > 0.0) {
+                mutated_fem.material.damping = alpha;
+                mutated_fem.material.alpha_field = None;
+            }
             mutated_fem.initial_magnetization = initial_magnetization.to_vec();
             mutated_fem.external_field = Some(H_ext);
             mutated_fem.relaxation = Some(control);
@@ -4466,57 +4508,224 @@ fn compute_per_layer_m_avg(
     magnetization: &[[f64; 3]],
     weights: Option<&[f64]>,
 ) -> Option<BTreeMap<String, [f64; 3]>> {
-    let BackendPlanIR::FdmMultilayer(multilayer) = backend_plan else {
+    match backend_plan {
+        BackendPlanIR::FdmMultilayer(multilayer) => {
+            let mut per_layer = BTreeMap::new();
+            let mut offset = 0usize;
+            for layer in &multilayer.layers {
+                let count = layer.initial_magnetization.len();
+                let end = offset.checked_add(count)?;
+                let slice = magnetization.get(offset..end)?;
+                let avg = if let Some(lw) = weights.and_then(|w| w.get(offset..end)) {
+                    let mut total = [0.0; 3];
+                    let mut weight_sum = 0.0;
+                    for (m, weight) in slice.iter().zip(lw.iter()) {
+                        if !weight.is_finite()
+                            || *weight <= 0.0
+                            || !m[0].is_finite()
+                            || !m[1].is_finite()
+                            || !m[2].is_finite()
+                        {
+                            continue;
+                        }
+                        total[0] += m[0] * weight;
+                        total[1] += m[1] * weight;
+                        total[2] += m[2] * weight;
+                        weight_sum += weight;
+                    }
+                    if weight_sum > 0.0 {
+                        [
+                            total[0] / weight_sum,
+                            total[1] / weight_sum,
+                            total[2] / weight_sum,
+                        ]
+                    } else {
+                        crate::scalar_metrics::average_magnetization_components_with_active_mask(
+                            slice,
+                            layer.native_active_mask.as_deref(),
+                        )
+                    }
+                } else {
+                    crate::scalar_metrics::average_magnetization_components_with_active_mask(
+                        slice,
+                        layer.native_active_mask.as_deref(),
+                    )
+                };
+                let key = if layer.magnet_name.is_empty() {
+                    layer.object_id.clone()
+                } else {
+                    layer.magnet_name.clone()
+                };
+                per_layer.insert(key, avg);
+                offset = end;
+            }
+            Some(per_layer)
+        }
+        BackendPlanIR::Fem(fem) => compute_fem_v3_per_layer_m_avg(fem, magnetization),
+        _ => None,
+    }
+}
+
+fn fem_accumulate_moment_weights(
+    fem: &fullmag_ir::FemPlanIR,
+    marker_filter: Option<u32>,
+    weights: &mut [f64],
+    mut region_nodes: Option<&mut [bool]>,
+) -> Option<()> {
+    let node_count = weights.len();
+    let element_count = fem.mesh.cell_count();
+    let base_ms = fem.material.saturation_magnetisation;
+    if !base_ms.is_finite() || base_ms <= 0.0 {
         return None;
+    }
+    if marker_filter.is_some() && fem.mesh.element_markers.len() != element_count {
+        return None;
+    }
+    let elem_ms_field = fem.ms_element_field.as_deref();
+    let nodal_ms_field = if elem_ms_field.is_none() {
+        fem.material.ms_field.as_deref()
+    } else {
+        None
     };
-    let mut per_layer = BTreeMap::new();
-    let mut offset = 0usize;
-    for layer in &multilayer.layers {
-        let count = layer.initial_magnetization.len();
-        let end = offset.checked_add(count)?;
-        let slice = magnetization.get(offset..end)?;
-        let avg = if let Some(lw) = weights.and_then(|w| w.get(offset..end)) {
-            let mut total = [0.0; 3];
-            let mut weight_sum = 0.0;
-            for (m, weight) in slice.iter().zip(lw.iter()) {
-                if !weight.is_finite()
-                    || *weight <= 0.0
-                    || !m[0].is_finite()
-                    || !m[1].is_finite()
-                    || !m[2].is_finite()
+    let effective_elem_ms = elem_ms_field.or_else(|| {
+        if nodal_ms_field.is_some() {
+            None
+        } else {
+            fem.mtj_interfaces
+                .as_ref()
+                .and_then(|m| m.ms_element_field.as_deref())
+        }
+    });
+    if let Some(nodal_ms) = nodal_ms_field {
+        if nodal_ms.len() != node_count {
+            return None;
+        }
+    }
+    if let Some(elem_ms) = effective_elem_ms {
+        if elem_ms.len() != element_count {
+            return None;
+        }
+    }
+
+    for element_idx in 0..element_count {
+        match marker_filter {
+            Some(target_marker) => {
+                if fem.mesh.element_markers[element_idx] != target_marker {
+                    continue;
+                }
+            }
+            None => {
+                if fem
+                    .mesh
+                    .element_markers
+                    .get(element_idx)
+                    .is_some_and(|marker| *marker == 0)
                 {
                     continue;
                 }
-                total[0] += m[0] * weight;
-                total[1] += m[1] * weight;
-                total[2] += m[2] * weight;
-                weight_sum += weight;
             }
-            if weight_sum > 0.0 {
-                [
-                    total[0] / weight_sum,
-                    total[1] / weight_sum,
-                    total[2] / weight_sum,
-                ]
+        }
+        let cell_type = fem.mesh.cells.types.get(element_idx).copied()?;
+        let elem_nodes = fem.mesh.cells.item_nodes(element_idx)?;
+        if let Some(flags) = region_nodes.as_deref_mut() {
+            for &nid in elem_nodes {
+                if let Some(flag) = flags.get_mut(nid as usize) {
+                    *flag = true;
+                }
+            }
+        }
+        let ms = if nodal_ms_field.is_some() {
+            1.0
+        } else {
+            effective_elem_ms
+                .map(|values| values[element_idx])
+                .unwrap_or(base_ms)
+        };
+        if !ms.is_finite() || ms <= 0.0 {
+            continue;
+        }
+        fem_accumulate_cell_nodal_moment_weights(
+            &fem.mesh.nodes,
+            cell_type,
+            elem_nodes,
+            ms,
+            weights,
+        )?;
+    }
+
+    if let Some(nodal_ms) = nodal_ms_field {
+        for (weight, &ms) in weights.iter_mut().zip(nodal_ms.iter()) {
+            *weight = if ms.is_finite() && ms > 0.0 {
+                *weight * ms
             } else {
-                crate::scalar_metrics::average_magnetization_components_with_active_mask(
-                    slice,
-                    layer.native_active_mask.as_deref(),
-                )
+                0.0
+            };
+        }
+    }
+    Some(())
+}
+
+fn compute_fem_v3_per_layer_m_avg(
+    fem: &fullmag_ir::FemPlanIR,
+    magnetization: &[[f64; 3]],
+) -> Option<BTreeMap<String, [f64; 3]>> {
+    let cert = fem
+        .mesh_build_report
+        .as_ref()
+        .and_then(|r| r.mixed_layer_topology_certificate_v3.as_ref())?;
+    let node_count = fem.mesh.nodes.len();
+    if magnetization.len() != node_count
+        || fem.mesh.element_markers.len() != fem.mesh.cell_count()
+        || cert.magnetic_regions.is_empty()
+    {
+        return None;
+    }
+    let mut per_layer = BTreeMap::new();
+    for region in &cert.magnetic_regions {
+        let mut region_weights = vec![0.0_f64; node_count];
+        let mut region_nodes = vec![false; node_count];
+        fem_accumulate_moment_weights(
+            fem,
+            Some(region.body_marker),
+            &mut region_weights,
+            Some(&mut region_nodes),
+        )?;
+        let mut total = [0.0_f64; 3];
+        let mut weight_sum = 0.0_f64;
+        for (m, &w) in magnetization.iter().zip(region_weights.iter()) {
+            if w > 0.0 && w.is_finite() && m[0].is_finite() && m[1].is_finite() && m[2].is_finite()
+            {
+                total[0] += m[0] * w;
+                total[1] += m[1] * w;
+                total[2] += m[2] * w;
+                weight_sum += w;
             }
+        }
+        let avg = if weight_sum > 0.0 {
+            [
+                total[0] / weight_sum,
+                total[1] / weight_sum,
+                total[2] / weight_sum,
+            ]
         } else {
-            crate::scalar_metrics::average_magnetization_components_with_active_mask(
-                slice,
-                layer.native_active_mask.as_deref(),
-            )
+            let mut sum = [0.0_f64; 3];
+            let mut count = 0usize;
+            for (m, &active) in magnetization.iter().zip(region_nodes.iter()) {
+                if active && m[0].is_finite() && m[1].is_finite() && m[2].is_finite() {
+                    sum[0] += m[0];
+                    sum[1] += m[1];
+                    sum[2] += m[2];
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let inv = 1.0 / count as f64;
+                [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
         };
-        let key = if layer.magnet_name.is_empty() {
-            layer.object_id.clone()
-        } else {
-            layer.magnet_name.clone()
-        };
-        per_layer.insert(key, avg);
-        offset = end;
+        per_layer.insert(region.object_id.clone(), avg);
     }
     Some(per_layer)
 }
@@ -4581,6 +4790,126 @@ fn fdm_hysteresis_averaging_context(fdm: &fullmag_ir::FdmPlanIR) -> HysteresisAv
     }
 }
 
+fn fem_prism6_nodal_volumes(nodes: &[[f64; 3]], elem_nodes: &[u32]) -> Option<[f64; 6]> {
+    if elem_nodes.len() != 6 {
+        return None;
+    }
+    let mut coords = [[0.0_f64; 3]; 6];
+    for i in 0..6 {
+        coords[i] = *nodes.get(elem_nodes[i] as usize)?;
+    }
+    // Exact 6-pt degree-4 triangle rule x 3-pt Gauss-Legendre rule on Prism6.
+    const A1: f64 = 0.816_847_572_980_459;
+    const B1: f64 = 0.091_576_213_509_771;
+    const W1: f64 = 0.109_951_743_655_322;
+    const A2: f64 = 0.108_103_018_168_070;
+    const B2: f64 = 0.445_948_490_915_965;
+    const W2: f64 = 0.223_381_589_678_011;
+    const TRI_BARY: [[f64; 3]; 6] = [
+        [A1, B1, B1],
+        [B1, A1, B1],
+        [B1, B1, A1],
+        [A2, B2, B2],
+        [B2, A2, B2],
+        [B2, B2, A2],
+    ];
+    const TRI_W: [f64; 6] = [W1, W1, W1, W2, W2, W2];
+    const Z_SQRT35: f64 = 0.774_596_669_241_483_4;
+    const ZETA_PTS: [f64; 3] = [-Z_SQRT35, 0.0, Z_SQRT35];
+    const ZETA_W: [f64; 3] = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
+
+    let mut lumped = [0.0_f64; 6];
+    for (ti, &[l0, l1, l2]) in TRI_BARY.iter().enumerate() {
+        for (zi, &zeta) in ZETA_PTS.iter().enumerate() {
+            let zm = 0.5 * (1.0 - zeta);
+            let zp = 0.5 * (1.0 + zeta);
+            let phi = [l0 * zm, l1 * zm, l2 * zm, l0 * zp, l1 * zp, l2 * zp];
+            let dphi = [
+                [-zm, -zm, -0.5 * l0],
+                [zm, 0.0, -0.5 * l1],
+                [0.0, zm, -0.5 * l2],
+                [-zp, -zp, 0.5 * l0],
+                [zp, 0.0, 0.5 * l1],
+                [0.0, zp, 0.5 * l2],
+            ];
+            let mut jac = [[0.0_f64; 3]; 3];
+            for k in 0..6 {
+                for row in 0..3 {
+                    for col in 0..3 {
+                        jac[row][col] += coords[k][row] * dphi[k][col];
+                    }
+                }
+            }
+            let det = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1])
+                - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
+                + jac[0][2] * (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0]);
+            let dvol = det.abs() * (0.5 * TRI_W[ti] * ZETA_W[zi]);
+            for k in 0..6 {
+                lumped[k] += dvol * phi[k];
+            }
+        }
+    }
+    Some(lumped)
+}
+
+fn fem_accumulate_cell_nodal_moment_weights(
+    nodes: &[[f64; 3]],
+    cell_type: fullmag_ir::FemCellTypeIR,
+    elem_nodes: &[u32],
+    ms: f64,
+    weights: &mut [f64],
+) -> Option<()> {
+    match cell_type {
+        fullmag_ir::FemCellTypeIR::Tet4 => {
+            if elem_nodes.len() != 4 {
+                return None;
+            }
+            let vol = tetra_volume(
+                nodes,
+                [elem_nodes[0], elem_nodes[1], elem_nodes[2], elem_nodes[3]],
+            )?;
+            if vol > 0.0 && vol.is_finite() {
+                let contribution = ms * vol / 4.0;
+                for &nid in elem_nodes {
+                    *weights.get_mut(nid as usize)? += contribution;
+                }
+            }
+            Some(())
+        }
+        fullmag_ir::FemCellTypeIR::Prism6 => {
+            let lumped = fem_prism6_nodal_volumes(nodes, elem_nodes)?;
+            for (&nid, &vol_i) in elem_nodes.iter().zip(lumped.iter()) {
+                if vol_i > 0.0 && vol_i.is_finite() {
+                    *weights.get_mut(nid as usize)? += ms * vol_i;
+                }
+            }
+            Some(())
+        }
+        fullmag_ir::FemCellTypeIR::Pyramid5 => {
+            if elem_nodes.len() != 5 {
+                return None;
+            }
+            let t0 = tetra_volume(
+                nodes,
+                [elem_nodes[0], elem_nodes[1], elem_nodes[2], elem_nodes[4]],
+            )?;
+            let t1 = tetra_volume(
+                nodes,
+                [elem_nodes[0], elem_nodes[2], elem_nodes[3], elem_nodes[4]],
+            )?;
+            let vol = t0 + t1;
+            if vol > 0.0 && vol.is_finite() {
+                let contribution = ms * vol / 5.0;
+                for &nid in elem_nodes {
+                    *weights.get_mut(nid as usize)? += contribution;
+                }
+            }
+            Some(())
+        }
+        fullmag_ir::FemCellTypeIR::Hex8 => None,
+    }
+}
+
 fn fem_hysteresis_averaging_context(fem: &fullmag_ir::FemPlanIR) -> HysteresisAveragingContext {
     let node_count = fem.initial_magnetization.len();
     let base_ms = fem.material.saturation_magnetisation;
@@ -4591,45 +4920,10 @@ fn fem_hysteresis_averaging_context(fem: &fullmag_ir::FemPlanIR) -> HysteresisAv
     {
         return uniform_hysteresis_averaging_context();
     }
-    if fem
-        .ms_element_field
-        .as_ref()
-        .is_some_and(|values| values.len() != fem.mesh.cell_count())
-    {
-        return uniform_hysteresis_averaging_context();
-    }
-    let Ok(elements) = fem.mesh.require_tet4_elements() else {
-        return uniform_hysteresis_averaging_context();
-    };
 
     let mut weights = vec![0.0; node_count];
-    for (element_idx, element) in elements.iter().enumerate() {
-        if fem
-            .mesh
-            .element_markers
-            .get(element_idx)
-            .is_some_and(|marker| *marker == 0)
-        {
-            continue;
-        }
-        let ms = fem
-            .ms_element_field
-            .as_ref()
-            .map(|values| values[element_idx])
-            .unwrap_or(base_ms);
-        if !ms.is_finite() || ms <= 0.0 {
-            continue;
-        }
-        let Some(volume) = tetra_volume(&fem.mesh.nodes, *element) else {
-            return uniform_hysteresis_averaging_context();
-        };
-        if volume <= 0.0 {
-            continue;
-        }
-        let contribution = ms * volume / 4.0;
-        for node_idx in element {
-            weights[*node_idx as usize] += contribution;
-        }
+    if fem_accumulate_moment_weights(fem, None, &mut weights, None).is_none() {
+        return uniform_hysteresis_averaging_context();
     }
 
     if weights.iter().any(|weight| *weight > 0.0) {
@@ -7977,6 +8271,7 @@ mod tests {
             gpu_device_index: None,
             mfem_device_string: None,
             use_consistent_mass: None,
+            mtj_interfaces: None,
         };
 
         crate::types::reset_fem_mesh_fingerprint_count();
@@ -11851,5 +12146,307 @@ mod tests {
             return;
         }
         assert_fem_hysteresis_persistent_reuse_and_parity("gpu");
+    }
+
+    #[test]
+    fn fem_hysteresis_and_v3_per_layer_ms_precedence_prefers_nodal_ms_over_mtj_element_ms() {
+        use fullmag_ir::{
+            mixed_v3_body_material_field_digest, mixed_v3_certificate_digest,
+            mixed_v3_deterministic_inputs, mixed_v3_element_order_digest,
+            mixed_v3_interface_marker_digest, mixed_v3_node_order_digest,
+            BodyMaterialFieldV3IR, FemCellMeshPartIR, FemCellTypeIR, FemConnectivityIR,
+            FemFacetConnectivityIR, FemFacetRoleIR, FemFacetTypeIR,
+            FemSharedDomainBuildReportIR, InterfaceMarkerV3IR, InterfaceSingleFacetV3IR,
+            MagneticRegionV3IR, MeshIR, MixedLayerTopologyCertificateV3IR,
+            ResolvedFemMtjInterfacesIR, MIXED_CERTIFICATE_V3_SCHEMA_VERSION,
+            MIXED_V3_GMSH_VERSION, MIXED_V3_QUALITY_METRIC, MIXED_V3_STRATEGY_BODY_ONLY,
+        };
+        use serde_json::json;
+
+        let mut problem = minimal_fdm_hysteresis_problem();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "cpu", "precision": "double"}),
+        );
+        problem.geometry = fullmag_ir::GeometryIR {
+            entries: vec![fullmag_ir::GeometryEntryIR::Box {
+                name: "tet_sample".to_string(),
+                size: [5.0e-9, 5.0e-9, 5.0e-9],
+            }],
+        };
+        problem.regions = vec![fullmag_ir::RegionIR {
+            name: "tet_sample".to_string(),
+            geometry: "tet_sample".to_string(),
+        }];
+        problem.magnets = vec![fullmag_ir::MagnetIR {
+            object_id: Some("tet_sample".to_string()),
+            name: "tet_sample".to_string(),
+            region: "tet_sample".to_string(),
+            material: "Py".to_string(),
+            absorbing_boundary: None,
+            initial_magnetization: Some(fullmag_ir::InitialMagnetizationIR::Uniform {
+                value: [1.0, 0.0, 0.0],
+            }),
+        }];
+        problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fem;
+        problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
+            fdm: None,
+            fem: Some(fullmag_ir::FemHintsIR {
+                gpu_bb_preconditioner: None,
+                order: 1,
+                hmax: 5.0e-9,
+                mesh: Some("meshes/unit_tet.msh".to_string()),
+                demag_solver_policy: None,
+            }),
+            hybrid: None,
+        });
+        let tet_mesh = MeshIR::from_legacy_tet4(
+            "tet_sample".to_string(),
+            vec![
+                [0.0, 0.0, 0.0],
+                [5.0e-9, 0.0, 0.0],
+                [0.0, 5.0e-9, 0.0],
+                [0.0, 0.0, 5.0e-9],
+                [5.0e-9, 5.0e-9, 5.0e-9],
+            ],
+            vec![[0, 1, 2, 3], [1, 2, 3, 4]],
+            vec![1, 1],
+            vec![
+                [0, 1, 2],
+                [0, 1, 3],
+                [0, 2, 3],
+                [1, 2, 4],
+                [1, 3, 4],
+                [2, 3, 4],
+            ],
+            vec![1; 6],
+            Vec::new(),
+            Vec::new(),
+            std::collections::HashMap::new(),
+        );
+        problem.geometry_assets = Some(fullmag_ir::GeometryAssetsIR {
+            fdm_grid_assets: Vec::new(),
+            fem_mesh_assets: vec![fullmag_ir::FemMeshAssetIR {
+                geometry_name: "tet_sample".to_string(),
+                mesh_source: Some("meshes/unit_tet.msh".to_string()),
+                mesh: Some(tet_mesh),
+            }],
+            fem_domain_mesh_asset: None,
+        });
+        let fullmag_ir::BackendPlanIR::Fem(mut fem) =
+            fullmag_plan::plan(&problem).expect("plan").backend_plan
+        else {
+            panic!("expected FEM plan");
+        };
+
+        let nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        let mesh = MeshIR {
+            mesh_name: "ms-precedence-probe".to_string(),
+            nodes,
+            cells: FemConnectivityIR {
+                types: vec![FemCellTypeIR::Prism6],
+                offsets: vec![0, 6],
+                nodes: vec![0, 1, 2, 3, 4, 5],
+                global_ordinals: vec![0],
+                mesh_parts: vec![FemCellMeshPartIR::Magnetic],
+            },
+            element_markers: vec![1],
+            facets: FemFacetConnectivityIR {
+                types: vec![FemFacetTypeIR::Tri3],
+                roles: vec![FemFacetRoleIR::MaterialInterface],
+                offsets: vec![0, 3],
+                nodes: vec![0, 1, 2],
+                global_ordinals: vec![0],
+            },
+            boundary_markers: vec![101],
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            per_domain_quality: std::collections::HashMap::new(),
+        };
+        let topo = mesh.mixed_topology_fingerprint_v3().unwrap();
+        let nod = mixed_v3_node_order_digest(&[0, 1, 2, 3, 4, 5].into_iter().collect());
+        let eod = mixed_v3_element_order_digest(&[0]);
+        let mut cap = InterfaceMarkerV3IR {
+            marker_name: "Gamma_bot".to_string(),
+            minus_facet_marker: 101,
+            plus_facet_marker: None,
+            minus_object_id: "body1".to_string(),
+            plus_object_id: None,
+            unit_normal: [0.0, 0.0, -1.0],
+            pairing_kind: "single_sided".to_string(),
+            facet_count: 1,
+            area_m2: 0.5,
+            max_in_plane_offset_m: 0.0,
+            facet_pairs: Vec::new(),
+            single_sided_facets: vec![InterfaceSingleFacetV3IR {
+                facet_global_ordinal: 0,
+                nodes: [0, 1, 2],
+                area_m2: 0.5,
+            }],
+            interface_topology_digest: String::new(),
+        };
+        cap.interface_topology_digest = mixed_v3_interface_marker_digest(&cap).unwrap();
+        let mut field = BodyMaterialFieldV3IR {
+            object_id: "body1".to_string(),
+            field_basis: "body_owned_p1".to_string(),
+            coefficient_domains: vec![
+                "Ms".to_string(),
+                "Aex".to_string(),
+                "alpha".to_string(),
+                "Ku1".to_string(),
+                "anisotropy_axis".to_string(),
+            ],
+            air_interpolation_policy: "forbidden".to_string(),
+            cross_body_interpolation_policy: "forbidden".to_string(),
+            node_order_digest: nod.clone(),
+            element_order_digest: eod.clone(),
+            field_digest: String::new(),
+            values: BTreeMap::from([
+                ("Ms".to_string(), json!(8.0e5)),
+                ("Aex".to_string(), json!(1.5e-11)),
+                ("alpha".to_string(), json!(0.01)),
+                ("Ku1".to_string(), json!(0.0)),
+                ("anisotropy_axis".to_string(), json!([0.0, 0.0, 1.0])),
+            ]),
+        };
+        field.field_digest =
+            mixed_v3_body_material_field_digest(&field, "v3", &topo, 1, 1).unwrap();
+        let mut cert = MixedLayerTopologyCertificateV3IR {
+            schema_version: MIXED_CERTIFICATE_V3_SCHEMA_VERSION.to_string(),
+            certificate_status: "accepted".to_string(),
+            magnetic_regions: vec![MagneticRegionV3IR {
+                object_id: "body1".to_string(),
+                body_marker: 1,
+                material_marker: 1,
+                geometry_kind: "cylinder".to_string(),
+                frustum_radii_m: None,
+                material_basis: "body_owned_p1".to_string(),
+                cell_family_counts: BTreeMap::from([("prism6".to_string(), 1)]),
+                node_count: 6,
+                element_count: 1,
+                volume_m3: 0.5,
+                node_order_digest: nod.clone(),
+                element_order_digest: eod.clone(),
+                exact_sweep: None,
+            }],
+            spacer_regions: Vec::new(),
+            body_separation_pairs: Vec::new(),
+            interface_markers: vec![cap],
+            body_material_fields: vec![field],
+            scalar_potential_tie_pairs: Vec::new(),
+            scalar_potential_tie_pairs_digest: None,
+            requested_algorithm_3d: 1,
+            transition_algorithm_3d: 1,
+            tetrahedral_algorithm_3d: 1,
+            optimizer: None,
+            optimizer_iterations: 0,
+            requested_sweep_direction: "z".to_string(),
+            resolved_sweep_direction: "z".to_string(),
+            transition_shell_thickness_m: 0.0,
+            transition_shell_interface_tri3_count: 0,
+            interface_marker: 10,
+            outer_boundary_marker: 2,
+            magnetic_bounds_min_m: [0.0, 0.0, 0.0],
+            magnetic_bounds_max_m: [1.0, 1.0, 1.0],
+            airbox_bounds_min_m: [0.0, 0.0, 0.0],
+            airbox_bounds_max_m: [1.0, 1.0, 1.0],
+            magnetic_bounds_relative_error: 0.0,
+            airbox_bounds_relative_error: 0.0,
+            jacobian_minima_m3_by_family: BTreeMap::from([("prism6".to_string(), 1.0)]),
+            quality_metric: MIXED_V3_QUALITY_METRIC.to_string(),
+            scaled_jacobian_minima_by_family: BTreeMap::from([("prism6".to_string(), 0.7)]),
+            scaled_jacobian_p05_by_family: BTreeMap::from([("prism6".to_string(), 0.7)]),
+            magnetic_volume_m3: 0.5,
+            expected_magnetic_volume_m3: 0.5,
+            magnetic_relative_volume_error: 0.0,
+            air_volume_m3: 0.0,
+            shared_domain_volume_m3: 0.5,
+            expected_shared_domain_volume_m3: 0.5,
+            shared_domain_relative_volume_error: 0.0,
+            marker_coverage_complete: true,
+            nonconforming_face_count: 0,
+            orphan_face_count: 0,
+            nonmanifold_face_count: 0,
+            coincident_interface_face_count: 0,
+            deterministic_inputs: mixed_v3_deterministic_inputs(
+                MIXED_V3_STRATEGY_BODY_ONLY,
+                1,
+                1,
+                1,
+                None,
+                0,
+            ),
+            fallbacks_triggered: Vec::new(),
+            topology_fingerprint_version: "v3".to_string(),
+            topology_fingerprint: topo,
+            certificate_digest: String::new(),
+            gmsh_version: MIXED_V3_GMSH_VERSION.to_string(),
+            strategy: MIXED_V3_STRATEGY_BODY_ONLY.to_string(),
+            effective_gmsh_thread_count: 1,
+            cell_family_counts_by_marker: BTreeMap::new(),
+            cell_family_counts_by_part: BTreeMap::new(),
+            facet_family_counts_by_role_marker: BTreeMap::new(),
+        };
+        cert.certificate_digest = mixed_v3_certificate_digest(&cert).unwrap();
+
+        fem.mesh = mesh;
+        fem.initial_magnetization = vec![[1.0, 0.0, 0.0]; 6];
+        fem.ms_element_field = None;
+        fem.material.ms_field = Some(vec![3.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        fem.mtj_interfaces = Some(ResolvedFemMtjInterfacesIR {
+            ms_element_field: Some(vec![99.0]),
+            ..Default::default()
+        });
+        fem.mesh_build_report = Some(FemSharedDomainBuildReportIR {
+            build_mode: MIXED_V3_STRATEGY_BODY_ONLY.to_string(),
+            fallbacks_triggered: None,
+            effective_airbox_target: None,
+            effective_airbox_hmax: None,
+            effective_per_object_targets: std::collections::HashMap::new(),
+            region_markers: Vec::new(),
+            object_region_markers: Vec::new(),
+            used_size_field_kinds: Vec::new(),
+            size_fields_realized: Vec::new(),
+            operation_statuses: Vec::new(),
+            thin_film_diagnostics: Vec::new(),
+            magnetic_submesh_signatures: Vec::new(),
+            selector_resolution: Vec::new(),
+            orphan_entities: Vec::new(),
+            rejected_element_types: Vec::new(),
+            degraded: false,
+            authored_regions_count: None,
+            realized_regions_count: None,
+            mixed_layer_topology_certificate: None,
+            mixed_layer_topology_certificate_v2: None,
+            mixed_layer_topology_certificate_v3: Some(cert),
+            pure_prism_topology_certificate: None,
+            mixed_topology_provenance: None,
+            mesh_statistics: None,
+        });
+
+        let mag = vec![
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ];
+        // Equal lumped prism nodal volumes V_i = 0.5/6, nodal ms = [3, 1, 1, 1, 1, 1] -> avg mx = 5/8 = 0.625, my = 3/8 = 0.375.
+        let ctx = fem_hysteresis_averaging_context(&fem);
+        let avg = average_hysteresis_magnetization(&mag, &ctx);
+        assert!((avg[0] - 0.625).abs() < 1.0e-12, "avg[0]={}", avg[0]);
+        assert!((avg[1] - 0.375).abs() < 1.0e-12, "avg[1]={}", avg[1]);
+        let per_layer = compute_fem_v3_per_layer_m_avg(&fem, &mag).expect("per_layer");
+        let layer = per_layer.get("body1").expect("body1");
+        assert!((layer[0] - 0.625).abs() < 1.0e-12, "layer[0]={}", layer[0]);
+        assert!((layer[1] - 0.375).abs() < 1.0e-12, "layer[1]={}", layer[1]);
     }
 }

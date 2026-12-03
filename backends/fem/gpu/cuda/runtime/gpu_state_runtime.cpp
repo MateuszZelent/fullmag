@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace fullmag::fem {
 
@@ -101,12 +102,37 @@ bool initialize_context_gpu_state(Context &ctx, std::string &error) {
         return gpu_bootstrap_failed(ctx, error);
     }
 #endif
+    std::vector<double> dg0_effective_ms;
+    const double *upload_ms_ptr = ctx.material_fields.Ms_field.data();
+    uint64_t upload_ms_len = static_cast<uint64_t>(ctx.material_fields.Ms_field.size());
+    if (ctx.material_fields.runtime &&
+        ctx.material_fields.runtime->has_elementwise_ms() &&
+        !ctx.exchange.mfem.use_consistent_mass) {
+        const auto w_ms = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+        const auto &volumes = !ctx.integration_weights.mfem_lumped_mass.empty()
+            ? ctx.integration_weights.mfem_lumped_mass
+            : ctx.mesh.node_volumes;
+        if (w_ms.size() == ctx.mesh.n_nodes && volumes.size() == ctx.mesh.n_nodes) {
+            dg0_effective_ms.assign(
+                static_cast<size_t>(ctx.mesh.n_nodes),
+                ctx.material_fields.material.saturation_magnetisation);
+            for (size_t i = 0; i < static_cast<size_t>(ctx.mesh.n_nodes); ++i) {
+                if (volumes[i] > 0.0) {
+                    dg0_effective_ms[i] = w_ms[i] > 0.0
+                        ? (w_ms[i] / volumes[i])
+                        : 0.0;
+                }
+            }
+            upload_ms_ptr = dg0_effective_ms.data();
+            upload_ms_len = static_cast<uint64_t>(dg0_effective_ms.size());
+        }
+    }
     if (!gpu_state_upload_runtime_coefficients(
             ctx.gpu_state.device,
             ctx.mesh.node_volumes.data(),
             static_cast<uint64_t>(ctx.mesh.node_volumes.size()),
-            ctx.material_fields.Ms_field.data(),
-            static_cast<uint64_t>(ctx.material_fields.Ms_field.size()),
+            upload_ms_ptr,
+            upload_ms_len,
             ctx.material_fields.material.saturation_magnetisation,
             ctx.material_fields.A_field.data(),
             static_cast<uint64_t>(ctx.material_fields.A_field.size()),

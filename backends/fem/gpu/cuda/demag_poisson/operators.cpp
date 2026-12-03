@@ -596,9 +596,13 @@ bool build_mixed_demag_operator_fingerprint(
     }
     fnv1a_integral_vector(hash, ctx.poisson_demag.ess_tdof_list);
 
+    const bool dg0_ms = ctx.material_fields.runtime &&
+        ctx.material_fields.runtime->has_elementwise_ms();
     fnv1a_string(
         hash,
-        ctx.material_fields.Ms_field.empty() ? "uniform-Ms" : "nodal-P1-Ms");
+        dg0_ms
+            ? (ctx.exchange.mfem.use_consistent_mass ? "element-DG0-consistent-Ms" : "element-DG0-lumped-Ms")
+            : (ctx.material_fields.Ms_field.empty() ? "uniform-Ms" : "nodal-P1-Ms"));
     if (!fnv1a_double(
             hash,
             ctx.material_fields.material.saturation_magnetisation,
@@ -608,9 +612,15 @@ bool build_mixed_demag_operator_fingerprint(
             hash,
             ctx.material_fields.Ms_field,
             "nodal Ms",
+            error) ||
+        !fnv1a_double_vector(
+            hash,
+            ctx.material_fields.Ms_element_field,
+            "element DG0 Ms",
             error)) {
         return false;
     }
+    fnv1a_u64(hash, ctx.exchange.mfem.use_consistent_mass ? 1u : 0u);
 
     const auto *poisson_matrix = static_cast<const mfem::SparseMatrix *>(
         ctx.poisson_demag.periodic_reduced_ready
@@ -681,12 +691,17 @@ bool build_mixed_demag_operators(
         error = "strict FEM GPU demag requires unconstrained serial potential true DOFs";
         return false;
     }
-    if (!ctx.material_fields.Ms_element_field.empty() ||
+    const bool has_dg0_ms = !ctx.material_fields.Ms_element_field.empty() ||
         (ctx.material_fields.runtime &&
-         ctx.material_fields.runtime->has_elementwise_ms())) {
-        error = "strict FEM GPU mixed-P1 demag does not support elementwise-DG0 Ms";
+         ctx.material_fields.runtime->has_elementwise_ms());
+    if (has_dg0_ms &&
+        (!ctx.material_fields.runtime ||
+         !ctx.material_fields.runtime->has_elementwise_ms() ||
+         ctx.exchange.mfem.use_consistent_mass)) {
+        error = "strict FEM GPU mixed-P1 demag requires lumped-moment elementwise-DG0 Ms with initialized material runtime";
         return false;
     }
+    const bool dg0_lumped = has_dg0_ms;
 
     const uint64_t state_rows = static_cast<uint64_t>(state_fes->GetTrueVSize());
     const uint64_t potential_rows = static_cast<uint64_t>(potential_fes->GetTrueVSize());
@@ -842,7 +857,12 @@ bool build_mixed_demag_operators(
             potential_fe->CalcPhysDShape(*T, potential_dshape);
 
             double ms = ctx.material_fields.material.saturation_magnetisation;
-            if (!ctx.material_fields.Ms_field.empty()) {
+            if (dg0_lumped) {
+                ms = magnetic_element
+                    ? ctx.material_fields.runtime->realization().ms_a_per_m(
+                          static_cast<size_t>(elem))
+                    : 0.0;
+            } else if (!ctx.material_fields.Ms_field.empty()) {
                 ms = 0.0;
                 for (int k = 0; k < state_ndof; ++k) {
                     ms += state_shape(k) * scalar_ms_value(
@@ -861,9 +881,12 @@ bool build_mixed_demag_operators(
                 }
                 if (magnetic_element) {
                     magnetic_state_node[static_cast<size_t>(node_i)] = true;
+                    const double phys_projection_weight = dg0_lumped
+                        ? projection_weight * ms
+                        : projection_weight;
                     if (!add_finite(
                             recovery_weight[static_cast<size_t>(node_i)],
-                            projection_weight,
+                            phys_projection_weight,
                             "magnetic recovery weight")) {
                         return false;
                     }
@@ -922,17 +945,20 @@ bool build_mixed_demag_operators(
                         return false;
                     }
                     if (magnetic_element) {
+                        const double phys_weight = dg0_lumped
+                            ? -signed_weight * ms
+                            : -signed_weight;
                         if (!add_finite(
                                 rec_x[static_cast<size_t>(row)][scalar_col],
-                                -signed_weight * potential_dshape(k, 0),
+                                phys_weight * potential_dshape(k, 0),
                                 "magnetic recovery x value") ||
                             !add_finite(
                                 rec_y[static_cast<size_t>(row)][scalar_col],
-                                -signed_weight * potential_dshape(k, 1),
+                                phys_weight * potential_dshape(k, 1),
                                 "magnetic recovery y value") ||
                             !add_finite(
                                 rec_z[static_cast<size_t>(row)][scalar_col],
-                                -signed_weight * potential_dshape(k, 2),
+                                phys_weight * potential_dshape(k, 2),
                                 "magnetic recovery z value")) {
                             return false;
                         }

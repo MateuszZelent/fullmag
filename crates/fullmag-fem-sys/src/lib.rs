@@ -7,6 +7,58 @@
 
 pub mod node_map;
 pub mod cuda_trace;
+pub mod mtj_interfaces;
+pub mod mtj_eigen;
+
+#[repr(C, align(8))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullmagAbiPrefixV1 {
+    pub abi_version: u32,
+    pub struct_version: u32,
+    pub struct_size: u32,
+    pub reserved_flags: u32,
+    pub required_features: u64,
+    pub reserved0: u64,
+}
+
+pub const FULLMAG_MTJ_ABI_V1: u32 = 1;
+pub const FULLMAG_MTJ_STRUCT_VERSION_V1: u32 = 1;
+pub const FULLMAG_MTJ_PREFIX_V1_MIN_SIZE: u32 = 32;
+
+pub const FULLMAG_MTJ_FEAT_STRICT_RESIDENCY: u64 = 1 << 0;
+pub const FULLMAG_MTJ_FEAT_INTERLAYER_EXCHANGE: u64 = 1 << 1;
+pub const FULLMAG_MTJ_FEAT_EXCHANGE_BIAS: u64 = 1 << 2;
+pub const FULLMAG_MTJ_FEAT_IPMA_VCMA: u64 = 1 << 3;
+pub const FULLMAG_MTJ_FEAT_TUNNEL_BARRIER_ROBIN: u64 = 1 << 4;
+pub const FULLMAG_MTJ_FEAT_DYNAMIC_RL_STT: u64 = 1 << 5;
+pub const FULLMAG_MTJ_FEAT_EXTERNAL_CIRCUIT_DAE: u64 = 1 << 6;
+pub const FULLMAG_MTJ_FEAT_MULTI_OERSTED_SUPER: u64 = 1 << 7;
+pub const FULLMAG_MTJ_FEAT_VORONOI_GRANULAR: u64 = 1 << 8;
+pub const FULLMAG_MTJ_FEAT_CHECKPOINT_V1: u64 = 1 << 9;
+pub const FULLMAG_MTJ_KNOWN_FEATURES_V1: u64 = (1 << 10) - 1;
+
+impl FullmagAbiPrefixV1 {
+    pub const fn new(struct_size: usize, required_features: u64) -> Self {
+        Self {
+            abi_version: FULLMAG_MTJ_ABI_V1,
+            struct_version: FULLMAG_MTJ_STRUCT_VERSION_V1,
+            struct_size: struct_size as u32,
+            reserved_flags: 0,
+            required_features,
+            reserved0: 0,
+        }
+    }
+}
+
+impl Default for FullmagAbiPrefixV1 {
+    fn default() -> Self {
+        Self::new(FULLMAG_MTJ_PREFIX_V1_MIN_SIZE as usize, 0)
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<FullmagAbiPrefixV1>() == 32);
+};
 
 use std::ffi::c_void;
 use std::os::raw::c_char;
@@ -3778,6 +3830,10 @@ extern "C" {
     pub fn fullmag_fem_modal_eigen_solve(
         request: *const FullmagFemModalEigenRequest,
     ) -> FullmagFemFrequencyDomainResult;
+    pub fn fullmag_fem_modal_eigen_solve_with_mtj_extension(
+        request: *const FullmagFemModalEigenRequest,
+        mtj_extension: *const crate::mtj_eigen::FullmagFemModalMtjExtensionV1,
+    ) -> FullmagFemFrequencyDomainResult;
     pub fn fullmag_fem_modal_eigen_solve_v20(
         request: *const FullmagFemModalEigenRequest,
         out_result: *mut FullmagFemFrequencyDomainResultV20,
@@ -3791,6 +3847,13 @@ extern "C" {
     #[cfg(target_os = "linux")]
     pub fn fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
         request: *const FullmagFemModalEigenRequest,
+        out_result: *mut FullmagFemFrequencyDomainResultV20,
+        runtime_manifest_sha256: *const u8,
+        stage_session_sha256: *const u8,
+    ) -> i32;
+    pub fn fullmag_fem_modal_eigen_solve_v20_with_mtj_extension_and_scope(
+        request: *const FullmagFemModalEigenRequest,
+        mtj_extension: *const crate::mtj_eigen::FullmagFemModalMtjExtensionV1,
         out_result: *mut FullmagFemFrequencyDomainResultV20,
         runtime_manifest_sha256: *const u8,
         stage_session_sha256: *const u8,

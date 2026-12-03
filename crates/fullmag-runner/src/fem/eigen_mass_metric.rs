@@ -212,39 +212,59 @@ impl SharedDomainSparseMass {
             .collect();
         let mut diagonal = vec![0.0; topology.n_nodes];
         let mut entries = Vec::new();
-        for (element_index, nodes) in topology.elements.iter().enumerate() {
-            if !topology.magnetic_element_mask[element_index] {
-                continue;
-            }
-            let volume = topology.element_volumes[element_index];
-            if !volume.is_finite() || volume <= 0.0 {
-                return Err(error(
-                    "shared-domain sparse mass requires positive finite element volumes",
-                ));
-            }
-            for (i, node_i) in nodes.iter().enumerate() {
-                let ni = *node_i as usize;
+        if topology.is_mixed_topology() {
+            for &ni in &active_nodes {
                 let row = classes[ni] as usize;
+                let vol = topology.magnetic_node_volumes[ni];
                 if row >= class_count
+                    || !vol.is_finite()
+                    || vol <= 0.0
                     || !phases[ni].re.is_finite()
                     || !phases[ni].im.is_finite()
                     || (phases[ni].norm_sqr() - 1.0).abs() > 1.0e-10
                 {
                     return Err(error(
-                        "shared-domain sparse mass has invalid magnetic class or Bloch phase",
+                        "shared-domain mixed lumped mass has invalid magnetic class, volume, or phase",
                     ));
                 }
-                diagonal[ni] += volume / 10.0;
-                for (j, node_j) in nodes.iter().enumerate() {
-                    let nj = *node_j as usize;
-                    let col = classes[nj] as usize;
-                    if col >= class_count {
+                diagonal[ni] = vol;
+                entries.push((row, row, Complex64::new(vol, 0.0)));
+            }
+        } else {
+            for (element_index, nodes) in topology.elements.iter().enumerate() {
+                if !topology.magnetic_element_mask[element_index] {
+                    continue;
+                }
+                let volume = topology.element_volumes[element_index];
+                if !volume.is_finite() || volume <= 0.0 {
+                    return Err(error(
+                        "shared-domain sparse mass requires positive finite element volumes",
+                    ));
+                }
+                for (i, node_i) in nodes.iter().enumerate() {
+                    let ni = *node_i as usize;
+                    let row = classes[ni] as usize;
+                    if row >= class_count
+                        || !phases[ni].re.is_finite()
+                        || !phases[ni].im.is_finite()
+                        || (phases[ni].norm_sqr() - 1.0).abs() > 1.0e-10
+                    {
                         return Err(error(
-                            "shared-domain sparse mass has invalid magnetic class",
+                            "shared-domain sparse mass has invalid magnetic class or Bloch phase",
                         ));
                     }
-                    let local = volume * if i == j { 0.1 } else { 0.05 };
-                    entries.push((row, col, phases[ni].conj() * local * phases[nj]));
+                    diagonal[ni] += volume / 10.0;
+                    for (j, node_j) in nodes.iter().enumerate() {
+                        let nj = *node_j as usize;
+                        let col = classes[nj] as usize;
+                        if col >= class_count {
+                            return Err(error(
+                                "shared-domain sparse mass has invalid magnetic class",
+                            ));
+                        }
+                        let local = volume * if i == j { 0.1 } else { 0.05 };
+                        entries.push((row, col, phases[ni].conj() * local * phases[nj]));
+                    }
                 }
             }
         }

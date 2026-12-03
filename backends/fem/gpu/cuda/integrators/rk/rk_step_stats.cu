@@ -15,6 +15,7 @@
 #include "gpu/cuda/integrators/rk/rk_scalar_readback.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_transaction_device.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_stats_publication.hpp"
+#include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 #include "gpu/cuda/demag_poisson/hypre_stream_interop.hpp"
 #include "gpu/cuda/runtime/performance_counters.hpp"
 
@@ -471,8 +472,11 @@ bool finalize_step_stats_impl(
         return false;
     }
 
-    const size_t read_count =
+    const size_t min_read_count =
         tail_count > 0 ? (kGpuFinalScalarSlots + tail_count) : kGpuFinalScalarSlots;
+    const size_t read_count = gpu_mtj_any_variational_active(ctx)
+        ? FEM_GPU_SCALAR_RESULT_SLOTS
+        : min_read_count;
     const bool read_ok = control_scalar_readback
         ? gpu_rk_read_control_scalar_results(
               ctx,
@@ -520,7 +524,12 @@ bool finalize_step_stats_impl(
     for (size_t i = 0; i < tail_count; ++i) {
         tail_scalars[i] = scalar_storage[kGpuFinalScalarSlots + i];
     }
-    gpu_rk_publish_final_step_stats(ctx, scalars, stats);
+    if (gpu_mtj_any_variational_active(ctx)) {
+        gpu_rk_publish_final_step_stats_with_mtj(
+            ctx, scalars, scalar_storage[kGpuFinalMtjVariationalEnergySlot], stats);
+    } else {
+        gpu_rk_publish_final_step_stats(ctx, scalars, stats);
+    }
     return true;
 }
 
