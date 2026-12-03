@@ -1460,6 +1460,173 @@ class ApiBearerAuthHeaderTests(unittest.TestCase):
         self.assertEqual(captured[0].get_header("Authorization"), "Bearer remote-api-secret")
         self.assertEqual(captured[0].get_header("X-fullmag-operator-token"), op_token)
 
+    def test_unpinned_loopback_or_foreign_healthz_listener_never_receives_auth_token(self) -> None:
+        import http.server
+        import threading
+
+        received_requests: list[tuple[str, str | None]] = []
+
+        class ForeignHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                received_requests.append((self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok","active_session":false}')
+
+            def do_POST(self) -> None:
+                received_requests.append((self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ForeignHandler)
+        foreign_port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        auth = {
+            "schema": startup.AUTHORIZATION_SCHEMA,
+            "authorization": startup.AUTHORIZATION_KIND,
+            "request_id": "unpinned-test-req",
+            "source_sha256": "a" * 64,
+            "source_relative": "models/scene.py",
+            "source_size_bytes": 12,
+            "container_script_path": "/opt/fullmag/source/models/scene.py",
+            "container_source_root": "/opt/fullmag/source",
+        }
+        try:
+            env = {"FULLMAG_API_AUTH_TOKEN": "secret-must-not-leak"}
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("FULLMAG_API_PORT", None)
+                bad_urls = [
+                    f"http://127.0.0.1:{foreign_port}",
+                    f"http://localhost:{foreign_port}",
+                    "http://127.0.0.1:8081/extra",
+                    "http://user@127.0.0.1:8081",
+                    "http://127.0.0.1:8081?q=1",
+                    "https://127.0.0.1:8081",
+                    "http://example.org:8081",
+                ]
+                for url in bad_urls:
+                    with self.subTest(url=url):
+                        with self.assertRaises(startup.StartupScriptError):
+                            startup._assert_no_active_session(url)
+                        with self.assertRaises(startup.StartupScriptError):
+                            startup.activate(auth, api_base=url)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+        self.assertEqual(
+            received_requests,
+            [],
+            f"unpinned/foreign loopback listener MUST NEVER receive any request or auth token: {received_requests!r}",
+        )
+
+    def test_runtime_service_and_healthcheck_attach_bearer_token_on_pinned_probes(self) -> None:
+        import importlib.util
+        import http.server
+        import sys
+        import threading
+        import urllib.request
+
+        docker_dir = Path(__file__).resolve().parent.parent / "docker" / "all-in-one"
+        rs_spec = importlib.util.spec_from_file_location(
+            "fullmag_test_runtime_service", docker_dir / "runtime_service.py"
+        )
+        assert rs_spec is not None and rs_spec.loader is not None
+        runtime_service = importlib.util.module_from_spec(rs_spec)
+        sys.modules[rs_spec.name] = runtime_service
+        rs_spec.loader.exec_module(runtime_service)
+
+        hc_spec = importlib.util.spec_from_file_location(
+            "fullmag_test_healthcheck", docker_dir / "healthcheck.py"
+        )
+        assert hc_spec is not None and hc_spec.loader is not None
+        healthcheck = importlib.util.module_from_spec(hc_spec)
+        sys.modules[hc_spec.name] = healthcheck
+        hc_spec.loader.exec_module(healthcheck)
+
+        # 1. Verify runtime_service._http_json sends Authorization on /v2/platform/runtime-service
+        #    and omits it on /healthz or when FULLMAG_API_AUTH_TOKEN is unset.
+        rs_captured: list[tuple[str, str | None]] = []
+
+        class ProbeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                rs_captured.append((self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}')
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProbeHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with mock.patch.dict(
+                os.environ, {"FULLMAG_API_AUTH_TOKEN": "  supervisor-secret  "}, clear=False
+            ):
+                status, _, payload = runtime_service._http_json(port, "/v2/platform/runtime-service")
+                self.assertEqual(status, 200)
+                self.assertEqual(payload, {"status": "ok"})
+                runtime_service._http_json(port, "/healthz")
+            with mock.patch.dict(os.environ, {"FULLMAG_API_AUTH_TOKEN": "   "}, clear=False):
+                runtime_service._http_json(port, "/v2/platform/runtime-service")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+        self.assertEqual(
+            rs_captured,
+            [
+                ("/v2/platform/runtime-service", "Bearer supervisor-secret"),
+                ("/healthz", None),
+                ("/v2/platform/runtime-service", None),
+            ],
+        )
+
+        # 2. Verify healthcheck._check_backend_readiness attaches Authorization to its
+        #    pinned http://127.0.0.1:8081/v2/platform/runtime-service probe.
+        hc_captured: list[object] = []
+
+        def fake_urlopen(req, timeout=None):
+            hc_captured.append(req)
+            if isinstance(req, str):
+                return self._mock_response({"status": "ok"})
+            return self._mock_response({
+                "schema_version": "application_service_status.v1",
+                "configured": True,
+                "state": "ready",
+            })
+
+        with tempfile.TemporaryDirectory(prefix="fullmag-hc-auth-") as tmpdir:
+            receipt = Path(tmpdir) / "process-tree.json"
+            receipt.write_text(
+                json.dumps({"schema": "fullmag.docker-process-tree.v1", "state": "ready"}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ, {"FULLMAG_API_AUTH_TOKEN": "  healthcheck-secret  "}, clear=False
+            ), mock.patch.object(healthcheck.urllib.request, "urlopen", side_effect=fake_urlopen):
+                healthcheck._check_backend_readiness(receipt)
+
+        self.assertEqual(len(hc_captured), 2)
+        self.assertEqual(hc_captured[0], "http://127.0.0.1:8081/healthz")
+        runtime_req = hc_captured[1]
+        assert isinstance(runtime_req, urllib.request.Request)
+        self.assertEqual(runtime_req.full_url, "http://127.0.0.1:8081/v2/platform/runtime-service")
+        self.assertEqual(runtime_req.get_header("Authorization"), "Bearer healthcheck-secret")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Mapping, Optional
 from urllib.parse import quote
 
 from fullmag.client import ApiError, Client, CommandHandle, NotFoundError, Target
+from fullmag.client._transport import validate_transport_security
 from fullmag.client.events import EventStream, LiveEvent, Subscription
 from fullmag.client.fmtb import TableRows
 from fullmag.client.fmvp import FieldVector
@@ -164,6 +165,7 @@ class LiveSession:
         if self.events is None:
             token = getattr(self.client.transport, "token", None)
             headers = {"Authorization": f"Bearer {token}"} if token else None
+            validate_transport_security(self.client.url, has_auth=bool(token))
             self.events = EventStream(self.client.url, headers=headers).start()
             self.client.command_waiter = lambda _command_id, pause: self.events.wait_for_change(pause) if self.events else time.sleep(pause)
         return self.events

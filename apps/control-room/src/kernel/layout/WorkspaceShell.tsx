@@ -9,7 +9,7 @@ import {
   type CSSProperties,
 } from "react";
 
-import { ConnectRemoteBackendDialog } from "@/modules/start/home/ConnectRemoteBackendDialog";
+import { ConnectRemoteBackendDialog } from "./ConnectRemoteBackendDialog";
 import { KernelContext } from "../KernelContext";
 import { useSetLocalActivitySuspended } from "../KernelProvider";
 import { remoteBackends, useRemoteBackends } from "../remote/remoteBackends";

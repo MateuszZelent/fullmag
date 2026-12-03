@@ -1706,7 +1706,19 @@ async fn get_current_session(State(state): State<Arc<AppState>>) -> Result<Json<
     let guard = state.current_live_state.read().await;
     let snapshot = guard
         .as_ref()
-        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        .ok_or_else(crate::missing_current_live_workspace_error)?;
+    crate::ensure_current_live_request_context(
+        snapshot,
+        &request_context,
+        state
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire),
+    )?;
+    let current_id = state.current_session_id();
+    let is_current = match current_id.as_deref() {
+        Some(active_id) => active_id == snapshot.session.session_id.as_str(),
+        None => true,
+    };
     let script = crate::script::session_script_summary(
         state.current_workspace_root.as_path(),
         &snapshot.session.session_id,
@@ -1720,7 +1732,7 @@ async fn get_current_session(State(state): State<Arc<AppState>>) -> Result<Json<
         "status": snapshot.session.status,
         "script_path": snapshot.session.script_path,
         "script": script,
-        "current": true,
+        "current": is_current,
     })))
 }
 

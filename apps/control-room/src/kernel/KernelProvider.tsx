@@ -1028,11 +1028,19 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
     kernel.api.getBaseUrl(),
     sessionScopeKey,
   );
+  const activeErrorScopeKeyRef = useRef<string | null>(null);
   const seenCommandIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
+    activeErrorScopeKeyRef.current = errorScopeKey;
     sessionErrorStore.setSessionScope(sessionIdentity?.sessionId ?? null, errorScopeKey);
   }, [sessionIdentity?.sessionId, errorScopeKey]);
+
+  useEffect(() => {
+    return () => {
+      sessionErrorStore.clearSessionScopeIfActive(activeErrorScopeKeyRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const sessionId = sessionIdentity?.sessionId;
@@ -1323,7 +1331,9 @@ export function KernelProvider({
       <KernelContext.Provider value={kernel}>
         <SessionRuntimeConnectors kernel={kernel} suspended={connectorsSuspended} />
         {connectorsSuspended ? null : <BrowserAuditConnector kernel={kernel} />}
-        {localActivitySuspended ? null : <DiagnosticRecorderConnector kernel={kernel} />}
+        {!localActivitySuspended && sessionRuntimeEnabled ? (
+          <DiagnosticRecorderConnector kernel={kernel} />
+        ) : null}
         <PerformanceDiagnosticsConnector kernel={kernel} />
         <Viewport3DResourceLifecycleConnector kernel={kernel} />
         <InstanceTabVisibilityConnector />

@@ -198,7 +198,7 @@ where
     }
     let session_epoch = {
         let mut current = state.current_live_state.write().await;
-        let _ = state.bound_session.closed_tx.send(false);
+        state.bound_session.closed_tx.send_replace(false);
         let epoch = state
             .current_live_session_epoch
             .fetch_add(1, Ordering::AcqRel)

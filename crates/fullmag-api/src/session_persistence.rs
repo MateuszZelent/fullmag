@@ -2871,7 +2871,12 @@ async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExpor
             return Ok(script);
         }
     }
-    let script_path = Path::new(&snapshot.session.script_path);
+    let (resolved_script_path, _, _, _) = crate::script::resolve_canonical_script_path(
+        &state.current_workspace_root,
+        &snapshot.session.session_id,
+        Path::new(&snapshot.session.script_path),
+    );
+    let script_path = resolved_script_path.as_path();
     let metadata = std::fs::symlink_metadata(script_path).map_err(|_| {
         ApiError::unprocessable(
             "invalid_script: session script_path must name a readable regular Python file",
@@ -3894,52 +3899,122 @@ pub(crate) async fn import_session_commit_with_context(
         .await
         .as_ref()
         .map(|existing| existing.session.session_id.clone());
-    crate::reset_current_live_session_resources(&state).await;
-    {
-        let mut current = state.current_live_state.write().await;
-        let _ = state.bound_session.closed_tx.send(false);
-        state
-            .current_live_session_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        *current = Some(restored.clone());
-    }
-    state.register_or_rekey_live_session(
-        previous_session_id.as_deref(),
-        restored.session.session_id.clone(),
-        state.bound_session.clone(),
-        false,
-    );
-    state.ensure_session_projector(
-        restored.session.session_id.clone(),
-        state.bound_session.clone(),
-    );
-    {
-        let mut selection = state.current_display_selection.write().await;
-        *selection = restored.display_selection.clone();
-    }
-    {
-        let mut presentation = state.current_display_presentation.write().await;
-        *presentation = restored_display_presentation;
-    }
-    {
-        let mut selection = state.current_workspace_selection.write().await;
-        *selection = persisted.workspace_selection.clone();
-    }
-    {
-        let mut ribbon = state.current_workspace_ribbon.write().await;
-        *ribbon = persisted.workspace_ribbon.clone();
-    }
-    {
-        let mut layout = state.current_workspace_layout.write().await;
-        *layout = persisted.workspace_layout.clone();
-    }
+    let rekeying_to_new_id = previous_session_id
+        .as_deref()
+        .is_some_and(|prev_id| prev_id != restored.session.session_id.as_str());
+
+    let target_state = if rekeying_to_new_id {
+        let prev_id = previous_session_id
+            .as_deref()
+            .expect("rekeying_to_new_id requires previous_session_id");
+        let old_was_current = state.current_session_id().as_deref() == Some(prev_id)
+            || state.current_session_id().is_none();
+        // Allocate a fresh LiveSessionContext for imported session B so any
+        // in-flight request already dispatched to old context A can never
+        // observe session B's snapshot.
+        let new_ctx = state.new_live_session_context(
+            256,
+            u64::try_from(crate::unix_time_millis_now()).unwrap_or(u64::MAX),
+        );
+        let new_state = state.with_live_session(new_ctx.clone());
+        {
+            let mut current = new_state.current_live_state.write().await;
+            new_state.bound_session.closed_tx.send_replace(false);
+            new_state
+                .current_live_session_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            *current = Some(restored.clone());
+        }
+        {
+            let mut selection = new_state.current_display_selection.write().await;
+            *selection = restored.display_selection.clone();
+        }
+        {
+            let mut presentation = new_state.current_display_presentation.write().await;
+            *presentation = restored_display_presentation;
+        }
+        {
+            let mut selection = new_state.current_workspace_selection.write().await;
+            *selection = persisted.workspace_selection.clone();
+        }
+        {
+            let mut ribbon = new_state.current_workspace_ribbon.write().await;
+            *ribbon = persisted.workspace_ribbon.clone();
+        }
+        {
+            let mut layout = new_state.current_workspace_layout.write().await;
+            *layout = persisted.workspace_layout.clone();
+        }
+
+        // Clear and close old context A before atomically swapping A -> B in
+        // the registry, cancelling A's projector, and evicting A's router cache.
+        crate::reset_current_live_session_resources(&state).await;
+        {
+            let mut old_current = state.bound_session.current_live_state.write().await;
+            *old_current = None;
+            state
+                .bound_session
+                .current_live_session_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            state.bound_session.closed_tx.send_replace(true);
+        }
+        state.register_or_rekey_live_session(
+            Some(prev_id),
+            restored.session.session_id.clone(),
+            new_ctx.clone(),
+            old_was_current,
+        );
+        state.ensure_session_projector(restored.session.session_id.clone(), new_ctx);
+        new_state
+    } else {
+        crate::reset_current_live_session_resources(&state).await;
+        {
+            let mut current = state.current_live_state.write().await;
+            state.bound_session.closed_tx.send_replace(false);
+            state
+                .current_live_session_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            *current = Some(restored.clone());
+        }
+        state.register_or_rekey_live_session(
+            previous_session_id.as_deref(),
+            restored.session.session_id.clone(),
+            state.bound_session.clone(),
+            false,
+        );
+        state.ensure_session_projector(
+            restored.session.session_id.clone(),
+            state.bound_session.clone(),
+        );
+        {
+            let mut selection = state.current_display_selection.write().await;
+            *selection = restored.display_selection.clone();
+        }
+        {
+            let mut presentation = state.current_display_presentation.write().await;
+            *presentation = restored_display_presentation;
+        }
+        {
+            let mut selection = state.current_workspace_selection.write().await;
+            *selection = persisted.workspace_selection.clone();
+        }
+        {
+            let mut ribbon = state.current_workspace_ribbon.write().await;
+            *ribbon = persisted.workspace_ribbon.clone();
+        }
+        {
+            let mut layout = state.current_workspace_layout.write().await;
+            *layout = persisted.workspace_layout.clone();
+        }
+        Arc::clone(&state)
+    };
     let realtime_state = current_live_realtime_state_from_snapshot(
-        &state,
+        &target_state,
         &restored,
         restored.display_selection.revision,
     )
     .await;
-    publish_current_live_realtime_batch_changed(&state, &realtime_state, false, 0).await?;
+    publish_current_live_realtime_batch_changed(&target_state, &realtime_state, false, 0).await?;
 
     Ok(Json(SessionImportCommitResponse {
         session_id: preflight.session.session_id.clone(),

@@ -1,6 +1,10 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
+import {
+  normalizeControlRoomApiBase,
+  resolveControlRoomApiBase,
+} from "../api/apiRuntimeTarget";
 import type {
   SessionErrorAppendRequest,
   SessionErrorEntry as ApiSessionErrorEntry,
@@ -76,6 +80,7 @@ export interface SessionErrorStorage {
 interface StoreOptions {
   readonly storage?: SessionErrorStorage | null;
   readonly createEventId?: (timestampMs: number, sequence: number) => string;
+  readonly localApiBaseUrl?: string | null;
 }
 
 interface PendingOccurrence {
@@ -123,6 +128,14 @@ export function buildSessionErrorScopeKey(
   return `${backend}::${normalizedRequestScope}`;
 }
 
+function scopeKeyIncludesSessionId(scopeKey: string, sessionId: string): boolean {
+  if (scopeKey === sessionId) return true;
+  const separatorIndex = scopeKey.indexOf("::");
+  const requestScope = separatorIndex >= 0 ? scopeKey.slice(separatorIndex + 2) : scopeKey;
+  if (!requestScope.includes("session=")) return false;
+  return new URLSearchParams(requestScope).get("session") === sessionId;
+}
+
 function outboxStorageIdentity(
   sessionId: string | null,
   scopeKey: string | null,
@@ -130,16 +143,45 @@ function outboxStorageIdentity(
   const normalizedSession = sessionId?.trim() || null;
   if (!normalizedSession) return null;
   const trimmedScope = scopeKey?.trim() || null;
-  if (trimmedScope) {
-    const separatorIndex = trimmedScope.indexOf("::");
-    if (separatorIndex > 0) {
-      const backendPrefix = trimmedScope.slice(0, separatorIndex).trim();
-      if (backendPrefix) {
-        return `${backendPrefix}::${normalizedSession}`;
-      }
+  if (!trimmedScope) return normalizedSession;
+  return scopeKeyIncludesSessionId(trimmedScope, normalizedSession)
+    ? trimmedScope
+    : `${normalizedSession}::${trimmedScope}`;
+}
+
+function isLegacyLocalScope(
+  scopeKey: string,
+  localApiBaseUrl?: string | null,
+): boolean {
+  const separatorIndex = scopeKey.indexOf("::");
+  if (separatorIndex < 0) return true;
+  const backend = scopeKey.slice(0, separatorIndex).trim();
+  if (!backend || backend === "local") return true;
+  const normalizedBackend = normalizeControlRoomApiBase(backend) ?? backend;
+  if (localApiBaseUrl !== undefined && localApiBaseUrl !== null) {
+    const normalizedLocal =
+      normalizeControlRoomApiBase(localApiBaseUrl) ?? localApiBaseUrl.trim();
+    return normalizedBackend === normalizedLocal;
+  }
+  const resolvedLocal = normalizeControlRoomApiBase(resolveControlRoomApiBase());
+  if (resolvedLocal && normalizedBackend === resolvedLocal) {
+    return true;
+  }
+  if (typeof window === "undefined") {
+    try {
+      const parsed = new URL(normalizedBackend);
+      const isLoopback =
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "::1" ||
+        parsed.hostname === "[::1]";
+      const hasNoPathPrefix = parsed.pathname === "" || parsed.pathname === "/";
+      return parsed.protocol === "http:" && isLoopback && hasNoPathPrefix;
+    } catch {
+      return false;
     }
   }
-  return normalizedSession;
+  return false;
 }
 
 function emptyOutbox(): Outbox {
@@ -439,6 +481,7 @@ function visibleEntries(
 class SessionErrorStore {
   private readonly storage: SessionErrorStorage | null;
   private readonly createEventId: (timestampMs: number, sequence: number) => string;
+  private readonly localApiBaseUrl?: string | null;
   private sessionId: string | null = null;
   private scopeKey: string | null = null;
   private globalOutbox = emptyOutbox();
@@ -453,6 +496,7 @@ class SessionErrorStore {
 
   constructor(options: StoreOptions) {
     this.storage = options.storage === undefined ? browserStorage() : options.storage;
+    this.localApiBaseUrl = options.localApiBaseUrl;
     this.createEventId = options.createEventId ?? ((time, sequence) => {
       const id = typeof crypto?.randomUUID === "function" ? crypto.randomUUID() : Math.random().toString(36).slice(2, 14);
       return `event-${time}-${sequence}-${id}`;
@@ -473,6 +517,12 @@ class SessionErrorStore {
 
   getActiveScopeKey = (): string | null => this.scopeKey;
 
+  clearSessionScopeIfActive(expectedScopeKey: string | null): void {
+    const normalized = expectedScopeKey?.trim() || null;
+    if (!normalized || this.scopeKey !== normalized) return;
+    this.setSessionScope(null, null);
+  }
+
   setSessionScope(sessionId: string | null, scopeKey: string | null): void {
     const nextId = sessionId?.trim() || null;
     const nextScope = nextId ? scopeKey?.trim() || null : null;
@@ -482,6 +532,7 @@ class SessionErrorStore {
     this.sessionId = nextId;
     this.scopeKey = nextScope;
     if (nextId && nextScope) {
+      const allowLegacy = isLegacyLocalScope(nextScope, this.localApiBaseUrl);
       let state = this.scopeStates.get(nextScope);
       if (!state) {
         const storageId = outboxStorageIdentity(nextId, nextScope) ?? nextId;
@@ -496,15 +547,15 @@ class SessionErrorStore {
           syncStatus: "loading",
         };
         this.scopeStates.set(nextScope, state);
-        if (storageId === nextId) {
-          this.migrateLegacy(state, nextId);
+        if (allowLegacy) {
+          this.migrateLegacy(state, nextId, true);
         }
       }
+      if (allowLegacy) {
+        this.migrateLegacy(state, null, previousId === null);
+      }
       if (previousId === null) {
-        if (state.storageId === nextId) {
-          this.migrateLegacy(state, null);
-        }
-        this.mergeEarlyOutbox(state, earlyOutbox);
+        this.mergeEarlyOutbox(state, earlyOutbox, allowLegacy);
         this.globalOutbox = emptyOutbox();
       }
     }
@@ -756,17 +807,36 @@ class SessionErrorStore {
     };
   }
 
-  private migrateLegacy(state: ScopeState, readSessionId: string | null): void {
+  private migrateLegacy(
+    state: ScopeState,
+    readSessionId: string | null,
+    includeUnowned: boolean,
+  ): void {
     if (!this.storage) return;
+    const legacyKey = storageKey(LEGACY_PREFIX, readSessionId);
     let legacy: SessionErrorEntry[];
     try {
-      legacy = parseLegacyEntries(this.storage.getItem(storageKey(LEGACY_PREFIX, readSessionId)));
+      legacy = parseLegacyEntries(this.storage.getItem(legacyKey));
     } catch {
       return;
     }
     if (legacy.length === 0) return;
+    const matching: SessionErrorEntry[] = [];
+    const remaining: SessionErrorEntry[] = [];
+    for (const entry of legacy) {
+      const ownerMatches =
+        entry.sessionId === null
+          ? includeUnowned
+          : entry.sessionId === state.sessionId;
+      if (ownerMatches) {
+        matching.push(entry);
+      } else {
+        remaining.push(entry);
+      }
+    }
+    if (matching.length === 0) return;
     const known = new Set(state.outbox.occurrences.map((item) => item.event.eventId));
-    const additions = legacy.flatMap((entry): PendingOccurrence[] => {
+    const additions = matching.flatMap((entry): PendingOccurrence[] => {
       const eventId = normalizeEventId(`legacy-${entry.id}`);
       if (known.has(eventId)) return [];
       known.add(eventId);
@@ -776,15 +846,32 @@ class SessionErrorStore {
         event: occurrenceFromEntry(entry, eventId),
       }];
     });
-    const prior = state.outbox;
-    state.outbox = { ...prior, occurrences: [...prior.occurrences, ...additions].slice(-MAX_OUTBOX_EVENTS) };
+    if (additions.length > 0) {
+      const prior = state.outbox;
+      state.outbox = {
+        ...prior,
+        occurrences: [...prior.occurrences, ...additions].slice(-MAX_OUTBOX_EVENTS),
+      };
+    }
     if (writeOutbox(this.storage, state.storageId, state.outbox)) {
-      removeItem(this.storage, storageKey(LEGACY_PREFIX, readSessionId));
+      if (remaining.length === 0) {
+        removeItem(this.storage, legacyKey);
+      } else {
+        try {
+          this.storage.setItem(legacyKey, JSON.stringify(remaining));
+        } catch {
+          /* Storage may be disabled. */
+        }
+      }
     }
   }
 
-  private mergeEarlyOutbox(state: ScopeState, memoryOutbox: Outbox): void {
-    const diskOutbox = readOutbox(this.storage, null);
+  private mergeEarlyOutbox(
+    state: ScopeState,
+    memoryOutbox: Outbox,
+    allowDiskGlobal: boolean,
+  ): void {
+    const diskOutbox = allowDiskGlobal ? readOutbox(this.storage, null) : emptyOutbox();
     const known = new Set(state.outbox.occurrences.map((item) => item.event.eventId));
     const early: PendingOccurrence[] = [];
     for (const item of [...memoryOutbox.occurrences, ...diskOutbox.occurrences]) {
@@ -799,8 +886,9 @@ class SessionErrorStore {
     if (early.length === 0) return;
     state.outbox = { ...state.outbox, occurrences: [...state.outbox.occurrences, ...early].slice(-MAX_OUTBOX_EVENTS) };
     if (writeOutbox(this.storage, state.storageId, state.outbox)) {
-      removeItem(this.storage, storageKey(OUTBOX_PREFIX, null));
-      removeItem(this.storage, storageKey(LEGACY_PREFIX, null));
+      if (allowDiskGlobal || memoryOutbox.occurrences.length > 0) {
+        removeItem(this.storage, storageKey(OUTBOX_PREFIX, null));
+      }
     }
   }
 

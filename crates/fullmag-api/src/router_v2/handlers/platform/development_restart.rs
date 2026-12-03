@@ -77,6 +77,7 @@ pub(crate) struct RestartableWorkspaceIdentity {
 pub(crate) struct WorkspaceRestartAcquisition {
     _freeze: DevelopmentFreeze,
     _transition: OwnedMutexGuard<()>,
+    pub(crate) primary_state: std::sync::Arc<AppState>,
     pub(crate) workspace: RestartableWorkspace,
 }
 
@@ -338,6 +339,7 @@ async fn acquire_workspace_for_restart_inner(
     Ok(WorkspaceRestartAcquisition {
         _freeze: freeze,
         _transition: transition,
+        primary_state,
         workspace,
     })
 }

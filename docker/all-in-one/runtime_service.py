@@ -5333,14 +5333,28 @@ def initialize_accepted_store(
     return result
 
 
+def _api_auth_token() -> str | None:
+    token = os.environ.get("FULLMAG_API_AUTH_TOKEN", "").strip()
+    if not token:
+        return None
+    if "\r" in token or "\n" in token:
+        _fail("FULLMAG_API_AUTH_TOKEN contains invalid header characters")
+    return token
+
+
 def _http_json(
     port: int, path: str, *, timeout: float = 5.0
 ) -> tuple[int, list[tuple[str, str]], dict[str, Any]]:
     if not 1 <= port <= 65535 or not path.startswith("/"):
         _fail("invalid loopback API probe")
+    headers = {"Host": "localhost", "Connection": "close"}
+    if path != "/healthz":
+        api_auth_token = _api_auth_token()
+        if api_auth_token:
+            headers["Authorization"] = f"Bearer {api_auth_token}"
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        connection.request("GET", path, headers={"Host": "localhost", "Connection": "close"})
+        connection.request("GET", path, headers=headers)
         response = connection.getresponse()
         body = response.read(MAX_HTTP_BYTES + 1)
         if len(body) > MAX_HTTP_BYTES:

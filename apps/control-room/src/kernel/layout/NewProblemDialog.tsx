@@ -30,8 +30,10 @@ import type {
   PlatformCapabilitiesResource,
 } from "../api/apiTypes";
 import { useKernel } from "../KernelContext";
+import { remoteBackends } from "../remote/remoteBackends";
 import { analyzeSessionTabs } from "./analyzeSessionTabs";
 import { createProblemWithPendingFormGuard } from "./createProblemWithPendingFormGuard";
+import { markPendingTabSessionReplacement } from "./tabRoutes";
 import {
   SESSION_STATUS_RESOURCE_KEY,
   useSessionResourceIdentity,
@@ -396,6 +398,9 @@ export function NewProblemDialog({
       // focus to the newly created live simulation tab.
       analyzeSessionTabs.deactivate();
       const response = outcome.response;
+      if (replaceCurrent && remoteBackends.getSnapshot().activeRemoteId === null) {
+        markPendingTabSessionReplacement(targetSessionId, response.session_id);
+      }
       if (typeof kernel.api.setActiveSessionId === "function") {
         kernel.api.setActiveSessionId(response.session_id);
       }

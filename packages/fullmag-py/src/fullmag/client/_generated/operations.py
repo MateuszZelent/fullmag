@@ -30,7 +30,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=(),
         request_schema=None,
-        responses={'200': (('application/json', 'HealthResponse'), ), '401': ()},
+        responses={'200': (('application/json', 'HealthResponse'), ), '401': (('application/json', 'ApiErrorResponse'), )},
     ),
     'workspace_get_workspace_material_library': Operation(
         operation_id='workspace_get_workspace_material_library',
@@ -40,7 +40,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=(),
         request_schema=None,
-        responses={'200': (('application/json', 'MaterialLibraryResource'), ), '401': (), '500': (('application/json', 'ApiErrorResponse'), )},
+        responses={'200': (('application/json', 'MaterialLibraryResource'), ), '401': (('application/json', 'ApiErrorResponse'), ), '500': (('application/json', 'ApiErrorResponse'), )},
     ),
     'sessions_get_sessions': Operation(
         operation_id='sessions_get_sessions',
@@ -50,7 +50,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=(),
         request_schema=None,
-        responses={'200': (('application/json', 'SessionListResource'), ), '401': ()},
+        responses={'200': (('application/json', 'SessionListResource'), ), '401': (('application/json', 'ApiErrorResponse'), )},
     ),
     'sessions_post_sessions': Operation(
         operation_id='sessions_post_sessions',
@@ -60,7 +60,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=(),
         request_schema='CreateSessionRequest',
-        responses={'201': (('application/json', 'CreateSessionResponse'), ), '400': (), '401': (), '409': ()},
+        responses={'201': (('application/json', 'CreateSessionResponse'), ), '400': (), '401': (('application/json', 'ApiErrorResponse'), ), '409': ()},
     ),
     'sessions_get_sessions_current': Operation(
         operation_id='sessions_get_sessions_current',
@@ -70,7 +70,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (), '401': ()},
+        responses={'200': (), '401': (('application/json', 'ApiErrorResponse'), )},
     ),
     'sessions_get_sessions_current_status': Operation(
         operation_id='sessions_get_sessions_current_status',
@@ -80,7 +80,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'LiveStatus'), ), '401': (), '404': ()},
+        responses={'200': (('application/json', 'LiveStatus'), ), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
     ),
     'sessions_get_sessions_current_clients': Operation(
         operation_id='sessions_get_sessions_current_clients',
@@ -90,7 +90,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'SessionClientsResource'), ), '401': ()},
+        responses={'200': (('application/json', 'SessionClientsResource'), ), '401': (('application/json', 'ApiErrorResponse'), )},
     ),
     'sessions_put_sessions_current_clients_client_id': Operation(
         operation_id='sessions_put_sessions_current_clients_client_id',
@@ -100,7 +100,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema='SessionClientHeartbeatRequest',
-        responses={'200': (('application/json', 'SessionClientEntry'), ), '400': (), '401': ()},
+        responses={'200': (('application/json', 'SessionClientEntry'), ), '400': (), '401': (('application/json', 'ApiErrorResponse'), )},
     ),
     'sessions_delete_sessions_current_clients_client_id': Operation(
         operation_id='sessions_delete_sessions_current_clients_client_id',
@@ -110,7 +110,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'204': (), '401': ()},
+        responses={'204': (), '401': (('application/json', 'ApiErrorResponse'), )},
     ),
     'model_get_sessions_current_model_scene': Operation(
         operation_id='model_get_sessions_current_model_scene',
@@ -120,7 +120,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'SceneResource'), ), '401': (), '404': ()},
+        responses={'200': (('application/json', 'SceneResource'), ), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
     ),
     'model_put_sessions_current_model_scene': Operation(
         operation_id='model_put_sessions_current_model_scene',
@@ -130,7 +130,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema='SceneResource',
-        responses={'200': (('application/json', 'SceneResource'), ), '400': (), '401': (), '404': (), '409': ()},
+        responses={'200': (('application/json', 'SceneResource'), ), '400': (), '401': (('application/json', 'ApiErrorResponse'), ), '404': (), '409': ()},
     ),
     'model_patch_sessions_current_model_scene': Operation(
         operation_id='model_patch_sessions_current_model_scene',
@@ -140,7 +140,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema='ScenePatchRequest',
-        responses={'200': (('application/json', 'SceneResource'), ), '400': (), '401': (), '404': (), '409': ()},
+        responses={'200': (('application/json', 'SceneResource'), ), '400': (), '401': (('application/json', 'ApiErrorResponse'), ), '404': (), '409': ()},
     ),
     'model_post_sessions_current_model_transactions': Operation(
         operation_id='model_post_sessions_current_model_transactions',
@@ -150,7 +150,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('idempotency-key', 'x-fullmag-session-scope'),
         request_schema='AuthoringTransactionRequest',
-        responses={'200': (('application/json', 'AuthoringTransactionResponse'), ), '400': (), '401': (), '404': (), '409': ()},
+        responses={'200': (('application/json', 'AuthoringTransactionResponse'), ), '400': (), '401': (('application/json', 'ApiErrorResponse'), ), '404': (), '409': ()},
     ),
     'model_get_sessions_current_model_script': Operation(
         operation_id='model_get_sessions_current_model_script',
@@ -160,7 +160,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'ScriptSourceResponse'), ), '401': (), '404': ()},
+        responses={'200': (('application/json', 'ScriptSourceResponse'), ), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
     ),
     'model_post_sessions_current_model_syncs': Operation(
         operation_id='model_post_sessions_current_model_syncs',
@@ -170,7 +170,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema='ScriptSyncRequest',
-        responses={'200': (('application/json', 'ScriptSyncResponse'), ), '400': (), '401': (), '404': ()},
+        responses={'200': (('application/json', 'ScriptSyncResponse'), ), '400': (), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
     ),
     'simulation_get_sessions_current_simulation_commands': Operation(
         operation_id='simulation_get_sessions_current_simulation_commands',
@@ -180,7 +180,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'CommandQueueStatusResource'), ), '401': (), '404': ()},
+        responses={'200': (('application/json', 'CommandQueueStatusResource'), ), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
     ),
     'simulation_post_sessions_current_simulation_commands': Operation(
         operation_id='simulation_post_sessions_current_simulation_commands',
@@ -190,7 +190,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema='StructuredCommandRequest',
-        responses={'200': (('application/json', 'CommandResponse'), ), '401': (), '404': ()},
+        responses={'200': (('application/json', 'CommandResponse'), ), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
     ),
     'simulation_get_sessions_current_simulation_commands_command_id': Operation(
         operation_id='simulation_get_sessions_current_simulation_commands_command_id',
@@ -200,7 +200,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'CommandDetailResource'), ), '401': (), '404': ()},
+        responses={'200': (('application/json', 'CommandDetailResource'), ), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
     ),
     'simulation_get_sessions_current_simulation_runs_current': Operation(
         operation_id='simulation_get_sessions_current_simulation_runs_current',
@@ -210,7 +210,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'CurrentRunResource'), ), '401': (), '404': ()},
+        responses={'200': (('application/json', 'CurrentRunResource'), ), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
     ),
     'simulation_get_sessions_current_simulation_stages_execution': Operation(
         operation_id='simulation_get_sessions_current_simulation_stages_execution',
@@ -220,7 +220,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'StageExecutionResource'), ), '204': (), '401': (), '404': ()},
+        responses={'200': (('application/json', 'StageExecutionResource'), ), '204': (), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
     ),
     'data_get_sessions_current_data_quantities': Operation(
         operation_id='data_get_sessions_current_data_quantities',
@@ -230,7 +230,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=('stage_id',),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'QuantityCatalogResponse'), ), '401': ()},
+        responses={'200': (('application/json', 'QuantityCatalogResponse'), ), '401': (('application/json', 'ApiErrorResponse'), )},
     ),
     'data_get_sessions_current_data_fields': Operation(
         operation_id='data_get_sessions_current_data_fields',
@@ -240,7 +240,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=('stage_id',),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'FieldCatalog'), ), '401': (), '404': ()},
+        responses={'200': (('application/json', 'FieldCatalog'), ), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
     ),
     'data_get_sessions_current_data_fields_quantity_id_meta': Operation(
         operation_id='data_get_sessions_current_data_fields_quantity_id_meta',
@@ -250,7 +250,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=('carrier_id', 'component', 'expected_carrier_revision', 'owner_object_id', 'scope_id', 'scope_kind', 'snapshot_id', 'stage_id', 'view'),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'FieldMeta'), ), '400': (), '401': (), '404': (), '409': ()},
+        responses={'200': (('application/json', 'FieldMeta'), ), '400': (), '401': (('application/json', 'ApiErrorResponse'), ), '404': (), '409': ()},
     ),
     'data_get_sessions_current_data_fields_quantity_id_samples_vector': Operation(
         operation_id='data_get_sessions_current_data_fields_quantity_id_samples_vector',
@@ -260,7 +260,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=('carrier_id', 'component', 'expected_artifact_generation_id', 'expected_carrier_revision', 'expected_generation_id', 'geometry_scope', 'max_samples', 'owner_object_id', 'phase_rad', 'scope_id', 'scope_kind', 'snapshot_id', 'stage_id', 'view'),
         header_params=('If-None-Match', 'x-fullmag-expected-observation-frame-id', 'x-fullmag-session-scope'),
         request_schema=None,
-        responses={'200': (('application/octet-stream', None), ), '202': (('application/json', 'FieldVectorPendingResponse'), ), '204': (), '304': (), '400': (('application/json', 'ApiErrorResponse'), ), '401': (), '404': (('application/json', 'ApiErrorResponse'), ), '409': (('application/json', 'ApiErrorResponse'), )},
+        responses={'200': (('application/octet-stream', None), ), '202': (('application/json', 'FieldVectorPendingResponse'), ), '204': (), '304': (), '400': (('application/json', 'ApiErrorResponse'), ), '401': (('application/json', 'ApiErrorResponse'), ), '404': (('application/json', 'ApiErrorResponse'), ), '409': (('application/json', 'ApiErrorResponse'), )},
     ),
     'data_get_sessions_current_data_scalars': Operation(
         operation_id='data_get_sessions_current_data_scalars',
@@ -270,7 +270,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=('columns', 'limit', 'since_revision', 'tail'),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'ScalarWindow'), ), '401': ()},
+        responses={'200': (('application/json', 'ScalarWindow'), ), '401': (('application/json', 'ApiErrorResponse'), )},
     ),
     'data_get_sessions_current_data_observation_frames': Operation(
         operation_id='data_get_sessions_current_data_observation_frames',
@@ -280,7 +280,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=('cursor', 'limit', 'run_id', 'stage_id'),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'ObservationFrameListResource'), ), '400': (), '401': (), '404': (), '409': ()},
+        responses={'200': (('application/json', 'ObservationFrameListResource'), ), '400': (), '401': (('application/json', 'ApiErrorResponse'), ), '404': (), '409': ()},
     ),
     'data_get_sessions_current_data_observation_frames_frame_id_magnetization': Operation(
         operation_id='data_get_sessions_current_data_observation_frames_frame_id_magnetization',
@@ -290,7 +290,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/octet-stream', None), ), '304': (), '401': (), '404': (), '422': ()},
+        responses={'200': (('application/octet-stream', None), ), '304': (), '401': (('application/json', 'ApiErrorResponse'), ), '404': (), '422': ()},
     ),
     'data_get_sessions_current_data_tables': Operation(
         operation_id='data_get_sessions_current_data_tables',
@@ -300,7 +300,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=(),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'TableListResource'), ), '401': ()},
+        responses={'200': (('application/json', 'TableListResource'), ), '401': (('application/json', 'ApiErrorResponse'), )},
     ),
     'data_get_sessions_current_data_tables_table_id_rows': Operation(
         operation_id='data_get_sessions_current_data_tables_table_id_rows',
@@ -310,7 +310,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=('columns', 'cursor', 'decimation', 'from_row', 'from_t', 'include_tail', 'limit', 'target_points', 'to_row', 'to_t'),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/json', 'TableRowsResource'), ), '401': (), '404': ()},
+        responses={'200': (('application/json', 'TableRowsResource'), ), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
     ),
     'data_get_sessions_current_data_tables_table_id_rows_bin': Operation(
         operation_id='data_get_sessions_current_data_tables_table_id_rows_bin',
@@ -320,7 +320,7 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=('columns', 'cursor', 'decimation', 'from_row', 'from_t', 'include_tail', 'limit', 'target_points', 'to_row', 'to_t'),
         header_params=('x-fullmag-session-scope',),
         request_schema=None,
-        responses={'200': (('application/vnd.fullmag.table-rows.v1+octet-stream', 'TableRowsBinaryDescriptor'), ), '401': (), '404': ()},
+        responses={'200': (('application/vnd.fullmag.table-rows.v1+octet-stream', 'TableRowsBinaryDescriptor'), ), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
     ),
     'platform_get_sessions_current_events_ws': Operation(
         operation_id='platform_get_sessions_current_events_ws',
@@ -330,6 +330,6 @@ OPERATIONS: Dict[str, Operation] = {
         query_params=('after_seq',),
         header_params=(),
         request_schema=None,
-        responses={'101': (), '400': (), '401': (), '404': ()},
+        responses={'101': (), '400': (), '401': (('application/json', 'ApiErrorResponse'), ), '404': ()},
     ),
 }

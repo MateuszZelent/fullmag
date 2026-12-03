@@ -101,6 +101,42 @@ def test_event_stream_and_live_session_send_bearer_token_header() -> None:
         assert server.connections[0]["headers"].get("authorization") == "Bearer remote-secret-99"
 
 
+def test_cleartext_non_loopback_url_with_auth_token_is_rejected(monkeypatch) -> None:
+    from fullmag.client import Client
+
+    monkeypatch.delenv("FULLMAG_URL", raising=False)
+    monkeypatch.delenv("FULLMAG_TOKEN", raising=False)
+
+    # Non-loopback cleartext http:// or ws:// with token / Authorization header MUST raise ValueError.
+    for bad_url in ("http://example.org", "http://example.org:8081", "http://192.168.1.5:8081"):
+        with pytest.raises(ValueError, match="cleartext"):
+            Client(bad_url, token="remote-secret")
+        with pytest.raises(ValueError, match="cleartext"):
+            fm.connect(bad_url, token="remote-secret", events=False)
+        with pytest.raises(ValueError, match="cleartext"):
+            EventStream(bad_url, token="remote-secret")
+        with pytest.raises(ValueError, match="cleartext"):
+            EventStream(bad_url, headers={"Authorization": "Bearer remote-secret"})
+
+    for bad_ws_url in ("ws://example.org", "ws://example.org:8081"):
+        with pytest.raises(ValueError, match="cleartext"):
+            EventStream(bad_ws_url, token="remote-secret")
+        with pytest.raises(ValueError, match="cleartext"):
+            EventStream(bad_ws_url, headers={"Authorization": "Bearer remote-secret"})
+
+    # HTTPS / WSS remote URLs and loopback HTTP / WS URLs with tokens are accepted.
+    assert Client("https://example.org", token="remote-secret").url == "https://example.org"
+    assert Client("http://127.0.0.1:8081", token="remote-secret").url == "http://127.0.0.1:8081"
+    assert Client("http://localhost:8081", token="remote-secret").url == "http://localhost:8081"
+    assert Client("http://[::1]:8081", token="remote-secret").url == "http://[::1]:8081"
+
+    assert EventStream("https://example.org", token="remote-secret").headers["Authorization"] == "Bearer remote-secret"
+    assert EventStream("wss://example.org", token="remote-secret").headers["Authorization"] == "Bearer remote-secret"
+    assert EventStream("http://127.0.0.1:8081", token="remote-secret").headers["Authorization"] == "Bearer remote-secret"
+    assert EventStream("http://localhost:8081", headers={"Authorization": "Bearer remote-secret"}).headers["Authorization"] == "Bearer remote-secret"
+    assert EventStream("ws://[::1]:8081", token="remote-secret").headers["Authorization"] == "Bearer remote-secret"
+
+
 @pytest.fixture()
 def live(monkeypatch):
     monkeypatch.delenv("FULLMAG_URL", raising=False)

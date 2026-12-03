@@ -1779,6 +1779,252 @@ mod live_retirement_router_tests {
         .expect("admission must reopen after retirement failure");
         drop(permit);
     }
+
+    #[tokio::test]
+    async fn live_retirement_get_and_post_operate_on_scratch_session_in_fresh_context() {
+        let dir = tempfile::tempdir().expect("tempdir for retirement store");
+        let store_root = dir.path().join("accepted-store");
+        let ledger_root = dir.path().join("host-ledger");
+        let app_state_root = dir.path().join("app-state");
+        std::fs::create_dir_all(&app_state_root).unwrap();
+        let store = fullmag_session::SessionStore::open(&store_root).unwrap();
+        let budget = fullmag_session::FmsResourceBudget {
+            cpu_millis: 1000,
+            memory_bytes: 1024,
+            storage_bytes: 1024,
+            gpu_memory_bytes: 0,
+        };
+        let policy = fullmag_session::host_resource_ledger::HostResourceLedgerPolicy {
+            schema_version:
+                fullmag_session::host_resource_ledger::HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V1.into(),
+            host_id: "host-scratch-retire-test".into(),
+            topology_sha256: "b".repeat(64),
+            revision: 1,
+            owner_epoch: 1,
+            total_budget: fullmag_session::FmsResourceBudget {
+                cpu_millis: 4000,
+                memory_bytes: 8192,
+                storage_bytes: 8192,
+                gpu_memory_bytes: 0,
+            },
+            allowed_cpu_ids: std::collections::BTreeSet::new(),
+            gpu_vram_bytes_by_uuid: std::collections::BTreeMap::new(),
+        };
+        let _ledger = fullmag_session::host_resource_ledger::HostResourceLedger::initialize_for_application(
+            &app_state_root,
+            &ledger_root,
+            policy.clone(),
+        )
+        .unwrap();
+        let config_path = store.root().join("runtime-services/APPLICATION.json");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let config = fullmag_session::runtime_service::RuntimeServiceConfig {
+            schema_version: "runtime_service_config.v2".into(),
+            store_root: store.root().to_owned(),
+            target_id: "desktop".into(),
+            compute_pool_id: "compute.scratch-retire-test".into(),
+            preparation_pool_id: "prep.scratch-retire-test".into(),
+            compute_resources: vec![fullmag_session::FmsSchedulerResourceOffer {
+                resource_id: "compute.scratch-retire-test".into(),
+                kind: fullmag_session::FmsResourceKind::Cpu,
+                budget: budget.clone(),
+            }],
+            preparation_resources: vec![fullmag_session::FmsPreparationResourceOffer {
+                resource_id: "prep.scratch-retire-test".into(),
+                budget,
+            }],
+            worker_timeout_seconds: 30,
+            preparation_timeout_seconds: 30,
+            heartbeat_interval_milliseconds: 1000,
+            startup_timeout_seconds: 10,
+            drain_timeout_seconds: 30,
+            host_execution: Some(
+                fullmag_session::runtime_service_host::RuntimeServiceHostExecution {
+                    schema_version:
+                        fullmag_session::runtime_service_host::RUNTIME_SERVICE_HOST_EXECUTION_SCHEMA_V1
+                            .into(),
+                    ledger_root,
+                    policy,
+                    runtime_generation_sha256: None,
+                    compute_max_concurrency: 1,
+                    preparation_max_concurrency: 1,
+                    compute_placements: std::collections::BTreeMap::from([(
+                        "compute.scratch-retire-test".into(),
+                        fullmag_session::runtime_service_host::RuntimeServiceHostPlacement {
+                            cpu_ids: std::collections::BTreeSet::new(),
+                            gpu_uuid: None,
+                        },
+                    )]),
+                    preparation_cpu_ids: std::collections::BTreeMap::from([(
+                        "prep.scratch-retire-test".into(),
+                        std::collections::BTreeSet::new(),
+                    )]),
+                },
+            ),
+        };
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+
+        struct EnvRestore {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match self.prev.as_ref() {
+                    Some(val) => std::env::set_var(self.key, val),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+        let _state_root_guard = EnvRestore {
+            key: "FULLMAG_STATE_ROOT",
+            prev: std::env::var_os("FULLMAG_STATE_ROOT"),
+        };
+        std::env::set_var("FULLMAG_STATE_ROOT", &app_state_root);
+
+        let mut state = operator_state();
+        Arc::get_mut(&mut state)
+            .expect("test state has one owner")
+            .submit_store_root = Some(store_root.clone());
+
+        // Create a scratch session (lives in a fresh LiveSessionContext, NOT bound_session).
+        let (_, Json(created)) = crate::router_v2::handlers::sessions::create(
+            State(state.clone()),
+            Json(crate::schemas::sessions::CreateSessionRequest {
+                name: "Scratch For Retirement".to_string(),
+                backend: "fdm".to_string(),
+                device: "cpu".to_string(),
+                precision: "double".to_string(),
+                replace_current: false,
+                replace_session_id: None,
+                replace_session_epoch: None,
+                create_new_slot: false,
+                output_storage: None,
+            }),
+        )
+        .await
+        .expect("scratch session must be created");
+        assert!(
+            state.bound_session.current_live_state.read().await.is_none(),
+            "scratch session must live in a fresh context, not startup bound_session"
+        );
+        let scratch_ctx = state
+            .get_live_session(&created.session_id)
+            .expect("scratch session must be registered in live_sessions");
+        assert!(!Arc::ptr_eq(&scratch_ctx, &state.bound_session));
+
+        // 1. GET /v1/internal/live/current/retire must see the scratch session's ID and run_id.
+        let (header_name, header_value) = operator_header();
+        let get_resp = retirement_app(state.clone())
+            .oneshot(
+                Request::get(live_retirement::RETIREMENT_ENDPOINT)
+                    .header(header_name, header_value.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_bytes = axum::body::to_bytes(get_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let get_json: serde_json::Value = serde_json::from_slice(&get_bytes).unwrap();
+        assert_eq!(
+            get_json["session_id"].as_str(),
+            Some(created.session_id.as_str()),
+            "GET retirement context must see scratch session ID, got: {get_json:?}"
+        );
+        let scratch_run_id = get_json["run_id"]
+            .as_str()
+            .expect("GET retirement context must expose non-empty run_id")
+            .to_string();
+        let scratch_scope = get_json["request_scope_epoch"]
+            .as_str()
+            .expect("GET retirement context must expose request_scope_epoch")
+            .to_string();
+
+        // Mark the scratch session as an unadmitted terminal startup_failed workspace with
+        // a valid authored scene so POST retirement exercises the full archive export
+        // (including rendered main.py) + pointer clear + registry removal.
+        {
+            let mut scene = crate::router_v2::tests::sample_scene_document();
+            scene.scene.id = created.session_id.clone();
+            let mut guard = scratch_ctx.current_live_state.write().await;
+            let snap = guard.as_mut().unwrap();
+            snap.scene_document = Some(scene);
+            snap.session.status = "startup_failed".to_string();
+            snap.runtime_status = crate::session::build_runtime_status_view("startup_failed");
+            snap.run = None;
+            snap.stage_execution = None;
+            snap.live_state = None;
+        }
+
+        // 2. POST /v1/internal/live/current/retire must archive and remove the scratch session.
+        let post_body = serde_json::json!({
+            "schema": "fullmag.live-workspace-retirement-request.v1",
+            "operation_id": "0123456789abcdef0123456789abcdef",
+            "session_id": created.session_id,
+            "run_id": scratch_run_id,
+            "request_scope_epoch": scratch_scope,
+        });
+        let post_resp = retirement_app(state.clone())
+            .oneshot(
+                Request::post(live_retirement::RETIREMENT_ENDPOINT)
+                    .header(header_name, header_value.clone())
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&post_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let post_status = post_resp.status();
+        let post_bytes = axum::body::to_bytes(post_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let post_json: serde_json::Value = serde_json::from_slice(&post_bytes).unwrap();
+        assert_eq!(
+            post_status,
+            StatusCode::OK,
+            "POST retirement on scratch session must succeed (not live_retirement_current_missing): {post_json:?}"
+        );
+        assert_eq!(post_json["state"], "retired");
+        assert_eq!(post_json["session_id"], created.session_id);
+        assert!(
+            scratch_ctx.current_live_state.read().await.is_none(),
+            "scratch context live state must be cleared after retirement"
+        );
+        assert!(
+            state.get_live_session(&created.session_id).is_none(),
+            "retired scratch session must be removed from live_sessions"
+        );
+        assert!(
+            state.current_session_id().is_none(),
+            "current_session_id must be cleared after retiring the only session"
+        );
+        let manifest_rel = post_json["archive_manifest_path"].as_str().unwrap();
+        assert!(
+            store_root.join(manifest_rel).is_file(),
+            "retirement archive manifest must be written at {manifest_rel}"
+        );
+
+        // 3. Subsequent GET returns empty workspace (null session_id & run_id).
+        let after_get = retirement_app(state.clone())
+            .oneshot(
+                Request::get(live_retirement::RETIREMENT_ENDPOINT)
+                    .header(header_name, header_value)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_get.status(), StatusCode::OK);
+        let after_bytes = axum::body::to_bytes(after_get.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let after_json: serde_json::Value = serde_json::from_slice(&after_bytes).unwrap();
+        assert!(after_json["session_id"].is_null());
+        assert!(after_json["run_id"].is_null());
+    }
 }
 
 #[cfg(test)]
@@ -1839,7 +2085,7 @@ mod scratch_session_lifecycle_tests {
         // Send a FULL delayed runner snapshot (with `session: Some(...)`, `run`, `metadata`)
         // for replaced session A against the root unpinned v1 snapshot path where
         // `bound_session` is empty. It MUST be rejected and must NOT reinstall A.
-        let full_stale_request = CurrentLiveSnapshotRequest {
+        let build_stale_request = || CurrentLiveSnapshotRequest {
             frozen_spins_runtime_status: None,
             session_id: first.session_id.clone(),
             session: Some(first_snapshot.session.clone()),
@@ -1878,7 +2124,7 @@ mod scratch_session_lifecycle_tests {
 
         let stale = sync_current_live_snapshot(
             State(state.clone()),
-            Json(full_stale_request),
+            Json(build_stale_request()),
         )
         .await;
 
@@ -1911,6 +2157,7 @@ mod scratch_session_lifecycle_tests {
 
         let app = crate::router_v2::build_v2_app(state.clone());
         let list_resp = app
+            .clone()
             .oneshot(
                 axum::http::Request::get("/v2/sessions")
                     .body(axum::body::Body::empty())
@@ -1936,6 +2183,77 @@ mod scratch_session_lifecycle_tests {
         assert!(
             listed_ids.contains(&replacement.session_id.as_str()),
             "GET /v2/sessions must contain replacement session B: {listed_ids:?}"
+        );
+
+        // Now delete the remaining replacement session so live_sessions is empty.
+        let del_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::delete(format!("/v2/sessions/{}", replacement.session_id))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+        assert!(state.all_live_sessions().is_empty());
+
+        // Even with live_sessions empty, a delayed full snapshot for retired session A
+        // MUST STILL be rejected with 409 because A is in retired_session_ids!
+        let stale_after_empty = sync_current_live_snapshot(
+            State(state.clone()),
+            Json(build_stale_request()),
+        )
+        .await;
+        assert_eq!(
+            stale_after_empty
+                .expect_err("delayed full snapshot for retired session A must still fail with 409 when registry is empty")
+                .status,
+            StatusCode::CONFLICT
+        );
+
+        // By contrast, a brand-new CLI runner publishing a fresh session ID B
+        // succeeds (200) and registers cleanly on the empty running API!
+        let fresh_runner_id = "fresh-cli-runner-session-b".to_string();
+        let mut fresh_manifest = first_snapshot.session.clone();
+        fresh_manifest.session_id = fresh_runner_id.clone();
+        fresh_manifest.run_id = format!("run-{fresh_runner_id}");
+        let fresh_runner_req = CurrentLiveSnapshotRequest {
+            frozen_spins_runtime_status: None,
+            session_id: fresh_runner_id.clone(),
+            session: Some(fresh_manifest),
+            session_status: Some("running".to_string()),
+            metadata: Some(json!({ "source": "fresh-cli-runner" })),
+            mesh_workspace: None,
+            stage_execution: None,
+            simulation_preparation: None,
+            run: None,
+            live_state: None,
+            coupled_checkpoint: None,
+            latest_scalar_row: None,
+            latest_fields: None,
+            replace_latest_fields: false,
+            field_generation: None,
+            preview_fields: None,
+            clear_preview_cache: false,
+            engine_log: None,
+            solver_profile: None,
+            fem_mesh: None,
+        };
+        let fresh_resp = sync_current_live_snapshot(
+            State(state.clone()),
+            Json(fresh_runner_req),
+        )
+        .await
+        .expect("fresh runner with new session ID B must bootstrap cleanly after deleting all sessions");
+        assert_eq!(fresh_resp.0["status"], "ok");
+        assert!(
+            state.get_live_session(&fresh_runner_id).is_some(),
+            "fresh runner session B must be registered in live_sessions"
+        );
+        assert_eq!(
+            state.current_session_id().as_deref(),
+            Some(fresh_runner_id.as_str())
         );
     }
 
@@ -2789,7 +3107,7 @@ async fn run_api_server() {
         feature_flags,
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
-        has_hosted_live_session: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
         current_session_id: Arc::new(std::sync::RwLock::new(None)),
         live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -3175,11 +3493,14 @@ fn resolve_static_web_root(repo_root: &Path) -> Option<PathBuf> {
         .find(|path| path.join("index.html").is_file())
 }
 
-async fn healthz() -> Json<HealthResponse> {
-    Json(HealthResponse {
+async fn healthz() -> Response {
+    let mut response = Json(HealthResponse {
         status: "ok",
         service: "fullmag-api",
     })
+    .into_response();
+    router_v2::middleware::version::add_contract_headers(&mut response);
+    response
 }
 
 async fn vision() -> Json<VisionResponse> {
@@ -4749,12 +5070,12 @@ where
             }
             Some(_) => return Err(ApiError::conflict("current_live_session_mismatch")),
             _ => {
-                let has_hosted = state.has_hosted_live_session.load(Ordering::Acquire);
+                let is_retired = state.is_session_id_retired(session_id);
                 let registry_non_empty = !state.all_live_sessions().is_empty();
                 if !matches!(kind, CurrentLiveSyncKind::Snapshot)
                     || router_v2::middleware::session_scope::current_expected_session_scope()
                         .is_some()
-                    || has_hosted
+                    || is_retired
                     || registry_non_empty
                 {
                     return Err(ApiError::conflict(
@@ -4979,7 +5300,7 @@ where
             }
         }
         if let Some(epoch) = first_session_epoch {
-            let _ = state.bound_session.closed_tx.send(false);
+            state.bound_session.closed_tx.send_replace(false);
             state
                 .current_live_session_epoch
                 .store(epoch, Ordering::Release);
@@ -5606,6 +5927,21 @@ pub(crate) async fn capture_current_live_request_context(
     capture_current_live_read_context(state).await
 }
 
+pub(crate) fn missing_current_live_workspace_error() -> ApiError {
+    if let Some(
+        crate::router_v2::middleware::session_target::RequestedSessionTarget::Explicit(
+            requested_id,
+        ),
+    ) = crate::router_v2::middleware::session_target::current_requested_session_target()
+    {
+        return ApiError::not_found_with_code(
+            "session_not_found",
+            format!("live session '{requested_id}' was not found"),
+        );
+    }
+    ApiError::not_found("no active local live workspace")
+}
+
 /// Capture a committed snapshot identity for read-only resources without
 /// waiting behind long mutation commits. Consumers must validate this context
 /// against the snapshot they actually read; mutation callers retain the
@@ -5618,7 +5954,7 @@ pub(crate) async fn capture_current_live_read_context(
     let request_scope_epoch = format!("{}:{session_epoch}", state.request_scope_instance_id);
     let snapshot = current
         .as_ref()
-        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        .ok_or_else(missing_current_live_workspace_error)?;
     ensure_current_live_request_scope(snapshot, &request_scope_epoch)?;
     Ok(CurrentLiveRequestContext {
         session_id: snapshot.session.session_id.clone(),
@@ -5649,6 +5985,19 @@ fn ensure_current_live_request_scope(
     snapshot: &SessionStateResponse,
     request_scope_epoch: &str,
 ) -> Result<(), ApiError> {
+    if let Some(
+        crate::router_v2::middleware::session_target::RequestedSessionTarget::Explicit(
+            ref requested_id,
+        ),
+    ) = crate::router_v2::middleware::session_target::current_requested_session_target()
+    {
+        if snapshot.session.session_id != *requested_id {
+            return Err(ApiError::not_found_with_code(
+                "session_not_found",
+                format!("live session '{requested_id}' was not found"),
+            ));
+        }
+    }
     let Some(expected) =
         crate::router_v2::middleware::session_scope::current_expected_session_scope()
     else {
@@ -5688,7 +6037,7 @@ pub(crate) async fn validate_current_live_request_context(
     let current = state.current_live_state.read().await;
     let snapshot = current
         .as_ref()
-        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        .ok_or_else(missing_current_live_workspace_error)?;
     ensure_current_live_request_context(snapshot, context, session_epoch)
 }
 

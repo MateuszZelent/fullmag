@@ -447,6 +447,25 @@ fn ensure_expected_scene_revision(
     }
 }
 
+/// Resolve the canonical script path for a session using the same rule as
+/// `GET /model/script`: for `user_file` sessions, prefer the per-session
+/// managed export copy when present; otherwise fall back to `script_path`.
+pub(crate) fn resolve_canonical_script_path(
+    workspace_root: &Path,
+    session_id: &str,
+    script_path: &Path,
+) -> (PathBuf, &'static str, Option<PathBuf>, bool) {
+    let origin = script_origin(workspace_root, &script_path.to_string_lossy());
+    if origin == SCRIPT_ORIGIN_USER_FILE {
+        let copy = managed_export_copy_path(workspace_root, session_id, script_path);
+        if copy.is_file() {
+            return (copy.clone(), origin, Some(copy), true);
+        }
+        return (script_path.to_path_buf(), origin, None, false);
+    }
+    (script_path.to_path_buf(), origin, None, true)
+}
+
 pub(crate) async fn get_current_live_script_source(
     state: &Arc<AppState>,
 ) -> Result<ScriptSourceResponse, ApiError> {
@@ -463,26 +482,16 @@ pub(crate) async fn get_current_live_script_source(
         }
         (snapshot.session.session_id.clone(), PathBuf::from(script_path))
     };
-    let origin = script_origin(
-        &state.current_workspace_root,
-        &script_path.to_string_lossy(),
-    );
-    let mut managed_copy_path = None;
     // For `user_file` sessions only the managed export copy is canonical.
     // Without a copy the user's original is returned for viewing, flagged as
     // non-canonical and without a managed copy path, so callers cannot
     // mistake it for a Fullmag rendering.
-    let (script_path, canonical) = if origin == SCRIPT_ORIGIN_USER_FILE {
-        let copy = managed_export_copy_path(&state.current_workspace_root, &session_id, &script_path);
-        if copy.is_file() {
-            managed_copy_path = Some(copy.display().to_string());
-            (copy, true)
-        } else {
-            (script_path, false)
-        }
-    } else {
-        (script_path, true)
-    };
+    let (script_path, origin, managed_copy_path, canonical) = resolve_canonical_script_path(
+        &state.current_workspace_root,
+        &session_id,
+        &script_path,
+    );
+    let managed_copy_path = managed_copy_path.map(|copy| copy.display().to_string());
 
     if !script_path.is_file() {
         return Err(ApiError::bad_request(format!(

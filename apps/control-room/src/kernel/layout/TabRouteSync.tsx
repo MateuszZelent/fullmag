@@ -16,6 +16,7 @@ import { instanceTabs, isEmbeddedInstanceTab, useInstanceTabs } from "./instance
 import {
   activeTabRoute,
   bindShownTabRouteSessionId,
+  consumePendingTabSessionReplacement,
   parseTabRoute,
   resolveTabRoute,
   tabRouteChangePushes,
@@ -203,11 +204,28 @@ export function TabRouteSync() {
       route.kind === "session" && route.port === null && route.sessionId
         ? { href, sessionId: route.sessionId }
         : null;
+    const replacedSession =
+      shown.kind === "session" &&
+      shown.port === null &&
+      route.kind === "session" &&
+      route.port === null &&
+      Boolean(route.sessionId) &&
+      consumePendingTabSessionReplacement(shown.sessionId ?? null, route.sessionId!);
     if (href === currentHref) {
       lastShownLocalSessionRef.current = nextLocalSessionRecord;
       return;
     }
-    if (!correction && tabRouteChangePushes(shown, route, openPorts, closedPreview, closedAnalyzeTab)) {
+    if (
+      !correction &&
+      tabRouteChangePushes(
+        shown,
+        route,
+        openPorts,
+        closedPreview,
+        closedAnalyzeTab,
+        replacedSession,
+      )
+    ) {
       window.history.pushState(null, "", href);
     } else {
       window.history.replaceState(null, "", href);

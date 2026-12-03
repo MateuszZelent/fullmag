@@ -179,8 +179,9 @@ pub(crate) async fn retirement_context(
     if api_instance_id.trim().is_empty() {
         return Err(ApiError::internal("the API request scope instance is unavailable"));
     }
-    let request_scope_epoch = current_request_scope(&state);
-    let current = state.current_live_state.read().await.clone();
+    let primary_state = state.with_live_session(state.current_live_session());
+    let request_scope_epoch = current_request_scope(&primary_state);
+    let current = primary_state.current_live_state.read().await.clone();
     let (session_id, run_id) = match current {
         Some(current) => {
             let session_id = current.session.session_id.clone();
@@ -281,8 +282,14 @@ async fn retire_current_live_checked(
         .await
         .map_err(map_workspace_acquisition_error)?,
     );
-    let current_scope = current_request_scope(&state);
-    let archive_root = retirement_store_root(&state)?;
+    let primary_state = Arc::clone(
+        &acquisition
+            .as_ref()
+            .expect("retirement acquisition must remain held")
+            .primary_state,
+    );
+    let current_scope = current_request_scope(&primary_state);
+    let archive_root = retirement_store_root(&primary_state)?;
     let existing = match read_existing_archive(&archive_root, &request.operation_id) {
         Ok(existing) => existing,
         Err(error) => {
@@ -293,7 +300,7 @@ async fn retire_current_live_checked(
         }
     };
 
-    let current = state.current_live_state.read().await.clone();
+    let current = primary_state.current_live_state.read().await.clone();
     let Some(current) = current else {
         let Some((proof, bytes)) = existing else {
             return Err(ApiError::conflict_with_code(
@@ -304,8 +311,8 @@ async fn retire_current_live_checked(
         validate_archive_replay(&proof, &bytes, &request, &current_scope).map_err(|error| {
             ApiError::conflict_with_code("live_retirement_predecessor_required", error.to_string())
         })?;
-        let authority = RetirementAuthority::from_proof(&state, &proof)?;
-        authority.read_evidence(&state, &request.run_id, Some(&proof.terminal_outcome), |evidence| {
+        let authority = RetirementAuthority::from_proof(&primary_state, &proof)?;
+        authority.read_evidence(&primary_state, &request.run_id, Some(&proof.terminal_outcome), |evidence| {
             validate_evidence_for_proof(&proof, &evidence)
         })
         .map_err(|error| {
@@ -326,17 +333,17 @@ async fn retire_current_live_checked(
         )));
     };
 
-    validate_current_request(&state, &current, &request, &current_scope).map_err(|error| {
+    validate_current_request(&primary_state, &current, &request, &current_scope).map_err(|error| {
         ApiError::conflict_with_code("live_retirement_current_mismatch", error.to_string())
     })?;
 
-    let accepted_proof_sha256 = state
+    let accepted_proof_sha256 = primary_state
         .accepted_run_reattach_identity
         .read()
         .await
         .as_ref()
         .map(|identity| identity.proof_sha256.clone());
-    let authority = RetirementAuthority::from_current(&state, &current)?;
+    let authority = RetirementAuthority::from_current(&primary_state, &current)?;
     let terminal_outcome = if matches!(&authority, RetirementAuthority::Imported(_)) {
         "observation_closed"
     } else {
@@ -344,7 +351,7 @@ async fn retire_current_live_checked(
             ApiError::conflict_with_code("live_retirement_runtime_not_terminal", error.to_string())
         })?
     };
-    let current_fence = current_retirement_fence(&state, &current);
+    let current_fence = current_retirement_fence(&primary_state, &current);
 
     // A publication may have succeeded immediately before a process failure.
     // Validate that immutable archive against the still-current owner, then
@@ -360,14 +367,14 @@ async fn retire_current_live_checked(
         )
         .map_err(|error| ApiError::conflict_with_code("live_retirement_proof_mismatch", error.to_string()))?;
         let realtime = crate::current_live_realtime_state_from_snapshot(
-            &state,
+            &primary_state,
             &current,
             current.display_selection.revision,
         )
         .await;
-        let replay_result = authority.with_evidence(&state, &request.run_id, Some(&proof.terminal_outcome), |evidence| {
+        let replay_result = authority.with_evidence(&primary_state, &request.run_id, Some(&proof.terminal_outcome), |evidence| {
             validate_evidence_for_proof(&proof, &evidence)?;
-            clear_current_workspace_pointer(&state, &current_fence)
+            clear_current_workspace_pointer(&primary_state, &current_fence)
         });
         if let Err(error) = replay_result {
             return Err(ApiError::conflict_with_code(
@@ -375,7 +382,7 @@ async fn retire_current_live_checked(
                 format!("current workspace changed or durable evidence drifted before replay: {error}"),
             ));
         }
-        if let Err(error) = finish_current_workspace_clear(&state, &realtime).await {
+        if let Err(error) = finish_current_workspace_clear(&primary_state, &realtime).await {
             return Err(error);
         }
         acquisition
@@ -390,7 +397,7 @@ async fn retire_current_live_checked(
         )));
     }
 
-    let initial_evidence = authority.read_evidence(&state, &request.run_id, Some(terminal_outcome), Ok)
+    let initial_evidence = authority.read_evidence(&primary_state, &request.run_id, Some(terminal_outcome), Ok)
     .map_err(|error| {
         ApiError::conflict_with_code(
             "live_retirement_terminal_evidence_unknown",
@@ -398,7 +405,7 @@ async fn retire_current_live_checked(
         )
     })?;
 
-    let captured = crate::session_persistence::capture_live_retirement_documents(&state, &current)
+    let captured = crate::session_persistence::capture_live_retirement_documents(&primary_state, &current)
         .await
         .map_err(|error| {
             tracing::warn!(operation_id = %request.operation_id, error = %error,
@@ -419,7 +426,7 @@ async fn retire_current_live_checked(
         session_id: request.session_id.clone(),
         run_id: request.run_id.clone(),
         request_scope_epoch: request.request_scope_epoch.clone(),
-        session_epoch: state.current_live_session_epoch.load(Ordering::Acquire),
+        session_epoch: primary_state.current_live_session_epoch.load(Ordering::Acquire),
         scene_revision: current.scene_document.as_ref().map(|scene| scene.revision).unwrap_or(0),
         state_version: current.state_version,
         artifact_catalog_sha256: artifact_catalog_sha256(&current),
@@ -444,7 +451,7 @@ async fn retire_current_live_checked(
     };
 
     let realtime = crate::current_live_realtime_state_from_snapshot(
-        &state,
+        &primary_state,
         &current,
         current.display_selection.revision,
     )
@@ -456,7 +463,7 @@ async fn retire_current_live_checked(
     let fence_deadline = std::time::Instant::now() + RETIREMENT_EVIDENCE_WRITER_WAIT;
     let final_result = loop {
         let attempt = authority.with_evidence(
-            &state,
+            &primary_state,
             &request.run_id,
             Some(&proof.terminal_outcome),
             |final_evidence| {
@@ -464,7 +471,7 @@ async fn retire_current_live_checked(
                 if final_evidence != initial_evidence {
                     bail!("terminal evidence changed after archive publication");
                 }
-                clear_current_workspace_pointer(&state, &current_fence)
+                clear_current_workspace_pointer(&primary_state, &current_fence)
             },
         );
         match attempt {
@@ -486,7 +493,7 @@ async fn retire_current_live_checked(
             format!("retirement archive is durable but current workspace changed: {error}"),
         ));
     }
-    if let Err(error) = finish_current_workspace_clear(&state, &realtime).await {
+    if let Err(error) = finish_current_workspace_clear(&primary_state, &realtime).await {
         return Err(error);
     }
     acquisition
@@ -1249,6 +1256,7 @@ fn clear_current_workspace_pointer(
     }
     *current = None;
     *reattach = None;
+    state.bound_session.closed_tx.send_replace(true);
     state.remove_live_session(&expected.session_id);
     Ok(())
 }

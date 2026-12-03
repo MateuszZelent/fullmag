@@ -797,6 +797,40 @@ def build_activation_request(authorization: Mapping[str, Any]) -> dict[str, Any]
     return request
 
 
+PINNED_CONTAINER_API_PORT = 8081
+
+
+def _expected_local_api_port() -> int:
+    raw = os.environ.get("FULLMAG_API_PORT")
+    if raw is None or not raw.strip():
+        return PINNED_CONTAINER_API_PORT
+    text = raw.strip()
+    if not text.isascii() or not text.isdecimal():
+        raise StartupScriptError("FULLMAG_API_PORT must be a valid TCP port")
+    port = int(text, 10)
+    if not 1 <= port <= 65535:
+        raise StartupScriptError("FULLMAG_API_PORT must be a valid TCP port")
+    return port
+
+
+def _pinned_local_api_base(api_base: str, label: str) -> str:
+    """Validate that api_base targets the exact pinned container backend port."""
+
+    parsed = urllib.parse.urlsplit(api_base)
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise StartupScriptError(f"{label} API port is invalid") from error
+    expected_port = _expected_local_api_port()
+    if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}
+            or port != expected_port or parsed.username is not None or parsed.password is not None
+            or parsed.path not in {"", "/"} or parsed.query or parsed.fragment):
+        raise StartupScriptError(
+            f"{label} API must be the pinned local backend on port {expected_port}"
+        )
+    return f"http://{parsed.hostname}:{expected_port}"
+
+
 def _api_auth_token() -> str | None:
     token = os.environ.get("FULLMAG_API_AUTH_TOKEN", "").strip()
     if not token:
@@ -811,15 +845,13 @@ def _assert_no_active_session(
 ) -> dict[str, Any]:
     """Require a definitive empty workspace before creating a new marker."""
 
-    parsed = urllib.parse.urlparse(api_base)
-    if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}:
-        raise StartupScriptError("startup health API must be the local backend")
+    pinned_base = _pinned_local_api_base(api_base, "startup health")
     headers = {"Accept": "application/json"}
     api_auth_token = _api_auth_token()
     if api_auth_token:
         headers["Authorization"] = f"Bearer {api_auth_token}"
     request = urllib.request.Request(
-        api_base.rstrip("/") + "/v2/platform/health",
+        pinned_base + "/v2/platform/health",
         headers=headers,
         method="GET",
     )
@@ -1581,15 +1613,13 @@ def activate(
             "startup activation timeout must be between 0 and "
             f"{STARTUP_ACTIVATION_TIMEOUT_SECONDS:g} seconds"
         )
-    parsed = urllib.parse.urlparse(api_base)
-    if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}:
-        raise StartupScriptError("startup activation API must be the local backend")
+    pinned_base = _pinned_local_api_base(api_base, "startup activation")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     api_auth_token = _api_auth_token()
     if api_auth_token:
         headers["Authorization"] = f"Bearer {api_auth_token}"
     request = urllib.request.Request(
-        api_base.rstrip("/") + STARTUP_ENDPOINT,
+        pinned_base + STARTUP_ENDPOINT,
         data=json.dumps(build_activation_request(authorization), separators=(",", ":")).encode("utf-8"),
         headers=headers,
         method="POST",

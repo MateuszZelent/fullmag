@@ -47,11 +47,20 @@ tokio::task_local! {
 }
 
 /// Returns the session target resolved for the current request task, if any.
-#[allow(dead_code)]
 pub(crate) fn current_requested_session_target() -> Option<RequestedSessionTarget> {
     REQUESTED_SESSION_TARGET
         .try_with(Clone::clone)
         .ok()
+}
+
+#[cfg(test)]
+pub(crate) async fn with_explicit_session_target_for_test<F: std::future::Future>(
+    session_id: String,
+    fut: F,
+) -> F::Output {
+    REQUESTED_SESSION_TARGET
+        .scope(RequestedSessionTarget::Explicit(session_id), fut)
+        .await
 }
 
 struct SessionTargetDispatcher {

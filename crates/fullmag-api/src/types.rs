@@ -28,7 +28,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use utoipa::ToSchema;
@@ -322,13 +322,14 @@ pub(crate) struct AppState {
     /// Concurrent live session registry keyed by `session_id`.
     /// Only locked synchronously to clone an `Arc<LiveSessionContext>` or insert/remove; never held across `.await`.
     pub live_sessions: Arc<std::sync::RwLock<HashMap<String, Arc<LiveSessionContext>>>>,
-    /// Set to `true` once any live session has been created, imported, restored,
-    /// started, or bootstrapped in this API process. Prevents delayed unpinned v1
-    /// runner snapshots from reinstalling a replaced or deleted session.
-    pub has_hosted_live_session: Arc<AtomicBool>,
+    /// Set of `session_id`s that have been replaced, deleted, retired, or rekeyed
+    /// away in this API process. Prevents delayed unpinned v1 runner snapshots
+    /// from reinstalling an old session while still allowing a fresh runner
+    /// session ID to bootstrap after the last active session is deleted.
+    pub retired_session_ids: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
     /// Process-level transition lock serializing session creation, replacement, rekeying, and deletion.
     /// Lock order: `session_registry_transition` precedes per-session `current_live_session_transition`,
-    /// which precedes sync locks `live_sessions` -> `current_session_id` -> `session_router_cache` -> `live_session_projectors`.
+    /// which precedes sync locks `live_sessions` -> `current_session_id` -> `retired_session_ids` -> `session_router_cache` -> `live_session_projectors`.
     pub session_registry_transition: Arc<Mutex<()>>,
     /// Default/current `session_id` targeted by `/v2/sessions/current/...` aliases.
     pub current_session_id: Arc<std::sync::RwLock<Option<String>>>,
@@ -436,8 +437,18 @@ impl AppState {
             .remove(session_id);
     }
 
+    /// Returns `true` if `session_id` has previously been replaced, deleted,
+    /// retired, or rekeyed away in this API process.
+    pub(crate) fn is_session_id_retired(&self, session_id: &str) -> bool {
+        self.retired_session_ids
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(session_id)
+    }
+
     /// Central helper to register a new live session or rekey an existing one,
-    /// keeping `live_sessions`, `current_session_id`, router cache, and projectors in sync.
+    /// keeping `live_sessions`, `current_session_id`, `retired_session_ids`,
+    /// router cache, and projectors in sync.
     pub(crate) fn register_or_rekey_live_session(
         &self,
         old_id: Option<&str>,
@@ -445,7 +456,6 @@ impl AppState {
         ctx: Arc<LiveSessionContext>,
         make_current: bool,
     ) {
-        self.has_hosted_live_session.store(true, Ordering::Release);
         let new_ctx_id = ctx.context_id;
         let mut map = self
             .live_sessions
@@ -453,6 +463,10 @@ impl AppState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut current = self
             .current_session_id
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut retired = self
+            .retired_session_ids
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut cache = self
@@ -467,6 +481,7 @@ impl AppState {
         if let Some(old) = old_id {
             if old != new_id {
                 map.remove(old);
+                retired.insert(old.to_string());
                 cache.remove(old);
                 if let Some((_, cancel_tx)) = projectors.remove(old) {
                     let _ = cancel_tx.send(true);
@@ -487,9 +502,9 @@ impl AppState {
         }
     }
 
-    /// Atomically claim the initial empty-API bootstrap slot for a legacy v1
-    /// runner publisher. Succeeds only when no live session has ever been hosted
-    /// and the registry is empty.
+    /// Atomically claim the empty-API bootstrap slot for a legacy v1 runner
+    /// publisher. Succeeds only when the registry is empty and `session_id` has
+    /// not been retired (replaced, deleted, retired, or rekeyed away).
     pub(crate) fn try_claim_initial_bootstrap_session(
         &self,
         session_id: String,
@@ -502,17 +517,18 @@ impl AppState {
         if !map.is_empty() {
             return false;
         }
-        if self
-            .has_hosted_live_session
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return false;
-        }
         let mut current = self
             .current_session_id
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let retired = self
+            .retired_session_ids
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if retired.contains(&session_id) {
+            return false;
+        }
+        drop(retired);
         let mut cache = self
             .session_router_cache
             .write()
@@ -536,8 +552,9 @@ impl AppState {
         self.register_or_rekey_live_session(None, session_id, ctx, make_current);
     }
 
-    /// Remove a live session from the registry, cancel its projector, evict its
-    /// cached router, and update `current_session_id` if it pointed to the removed session.
+    /// Remove a live session from the registry, record its ID as retired, cancel
+    /// its projector, evict its cached router, and update `current_session_id`
+    /// if it pointed to the removed session.
     pub(crate) fn remove_live_session(&self, session_id: &str) -> Option<Arc<LiveSessionContext>> {
         let mut map = self
             .live_sessions
@@ -545,6 +562,10 @@ impl AppState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut current = self
             .current_session_id
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut retired = self
+            .retired_session_ids
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut cache = self
@@ -556,6 +577,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+        retired.insert(session_id.to_string());
         cache.remove(session_id);
         if let Some((_, cancel_tx)) = projectors.remove(session_id) {
             let _ = cancel_tx.send(true);

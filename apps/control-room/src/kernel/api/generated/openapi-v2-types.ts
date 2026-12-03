@@ -23279,9 +23279,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -23317,9 +23321,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -23355,9 +23363,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -23393,9 +23405,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Project identity, revision, or read-only conflict */
             409: {
@@ -23445,9 +23461,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Script text exceeds 1 MiB */
             413: {
@@ -23497,9 +23517,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -23539,9 +23563,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -23589,9 +23617,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Project identity, batch identity or idempotency conflict */
             409: {
@@ -23640,9 +23672,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Accepted batch is missing */
             404: {
@@ -23713,9 +23749,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Accepted batch is missing */
             404: {
@@ -23775,9 +23815,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Project identity or revision conflict; read-only archive */
             409: {
@@ -23824,9 +23868,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -23874,9 +23922,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Project identity or idempotency conflict */
             409: {
@@ -23920,9 +23972,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Accepted run intent is missing */
             404: {
@@ -23983,9 +24039,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Accepted run or catalogs are missing */
             404: {
@@ -24062,9 +24122,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Selected step has no published inspection */
             404: {
@@ -24154,9 +24218,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Selected step has no published inspection */
             404: {
@@ -24221,9 +24289,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Accepted run intent is missing */
             404: {
@@ -24276,9 +24348,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Missing accepted run storage or intent */
             404: {
@@ -24330,9 +24406,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Missing run or solution revision */
             404: {
@@ -24387,9 +24467,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Missing run or solution revision */
             404: {
@@ -24445,9 +24529,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Missing revision or member */
             404: {
@@ -24501,9 +24589,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Missing run, solution revision, member, or artifact */
             404: {
@@ -24577,9 +24669,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Missing accepted run, revision, member or artifact */
             404: {
@@ -24651,9 +24747,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Pinned geometry or dataset manifest is missing */
             404: {
@@ -24740,9 +24840,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Pinned geometry or dataset manifest is missing */
             404: {
@@ -24836,9 +24940,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Pinned geometry or dataset manifest is missing */
             404: {
@@ -24922,9 +25030,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Missing pinned source */
             404: {
@@ -25001,9 +25113,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Missing pinned source */
             404: {
@@ -25083,9 +25199,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Missing pinned source */
             404: {
@@ -25162,9 +25282,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Missing pinned source */
             404: {
@@ -25241,9 +25365,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Missing pinned source */
             404: {
@@ -25304,9 +25432,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Missing run, revision, member or artifact */
             404: {
@@ -25371,9 +25503,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown run */
             404: {
@@ -25416,9 +25552,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown result */
             404: {
@@ -25483,9 +25623,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown result */
             404: {
@@ -25532,9 +25676,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Qualified archived scalars unavailable */
             404: {
@@ -25597,9 +25745,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -25648,9 +25800,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description FEM topology is unavailable */
             404: {
@@ -25709,9 +25865,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Accepted run intent is missing */
             404: {
@@ -25777,9 +25937,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Accepted run intent is missing */
             404: {
@@ -25818,9 +25982,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -25845,9 +26013,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Invalid runtime package root configuration */
             500: {
@@ -25889,9 +26061,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The allocation is not present in the configured local host ledger */
             404: {
@@ -25937,9 +26113,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Configured host inventory could not be safely observed */
             503: {
@@ -25981,9 +26161,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The requested compute node is not currently observable */
             404: {
@@ -26025,9 +26209,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The requested compute node is not configured */
             404: {
@@ -26085,9 +26273,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description A local desktop-operator capability is required */
             403: {
@@ -26165,9 +26357,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Profile revision or immutable reference conflict */
             409: {
@@ -26227,9 +26423,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Catalogue revision changed while paging */
             409: {
@@ -26291,9 +26491,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description A local desktop-operator capability is required */
             403: {
@@ -26358,9 +26562,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The queue changed while paging; refresh from the first page */
             409: {
@@ -26397,9 +26605,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -26424,9 +26636,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -26451,9 +26667,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The discovery port window is misconfigured */
             500: {
@@ -26483,9 +26703,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -26510,9 +26734,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Storage defaults could not be read */
             500: {
@@ -26555,9 +26783,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Output storage defaults could not be saved */
             500: {
@@ -26596,9 +26828,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -26623,9 +26859,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -26661,9 +26901,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description An active local session already exists */
             409: {
@@ -26696,9 +26940,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -26728,9 +26976,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -26756,9 +27008,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No branches v2 data */
             404: {
@@ -26791,9 +27047,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No dispersion CSV */
             404: {
@@ -26831,9 +27091,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Mode not found */
             404: {
@@ -26866,9 +27130,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No eigen spectrum v2 artifact */
             404: {
@@ -26901,9 +27169,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No branches data */
             404: {
@@ -26936,9 +27208,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No dispersion data */
             404: {
@@ -26976,9 +27252,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Mode not found */
             404: {
@@ -27011,9 +27291,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No eigen spectrum artifact */
             404: {
@@ -27058,9 +27342,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27088,9 +27376,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27118,9 +27410,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27148,9 +27444,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27178,9 +27478,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27213,9 +27517,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27248,9 +27556,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27278,9 +27590,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27308,9 +27624,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27338,9 +27658,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27368,9 +27692,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27398,9 +27726,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27428,9 +27760,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27458,9 +27794,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27488,9 +27828,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27518,9 +27862,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27551,9 +27899,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27584,9 +27936,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27614,9 +27970,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27644,9 +28004,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -27672,9 +28036,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No magnetic response sweep artifact */
             404: {
@@ -27712,9 +28080,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Angular hysteresis family not found */
             404: {
@@ -27754,9 +28126,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Angular hysteresis family variant not found */
             404: {
@@ -27794,9 +28170,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis adaptive refinement artifact not found */
             404: {
@@ -27834,9 +28214,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis stage not found */
             404: {
@@ -27878,9 +28262,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis stage or point not found */
             404: {
@@ -27918,9 +28306,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis points not found */
             404: {
@@ -27958,9 +28350,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis metrics not found */
             404: {
@@ -27998,9 +28394,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28031,9 +28431,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis points not found */
             404: {
@@ -28071,9 +28475,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28104,9 +28512,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis saturation probe result not found */
             404: {
@@ -28144,9 +28556,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Settle trace not found */
             404: {
@@ -28186,9 +28602,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis point not found */
             404: {
@@ -28228,9 +28648,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28257,9 +28681,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28297,9 +28725,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Revision or identity conflict */
             409: {
@@ -28335,9 +28767,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Definition missing */
             404: {
@@ -28377,9 +28813,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Definition missing */
             404: {
@@ -28433,9 +28873,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Definition missing */
             404: {
@@ -28476,9 +28920,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28528,9 +28976,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28561,9 +29013,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28615,9 +29071,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28668,9 +29128,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28702,9 +29166,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28756,9 +29224,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28809,9 +29281,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28843,9 +29319,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28877,9 +29357,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28930,9 +29414,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -28964,9 +29452,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -29017,9 +29509,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -29047,9 +29543,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No finite-k spin-wave artifact */
             404: {
@@ -29084,9 +29584,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No Γ spin-wave response artifact */
             404: {
@@ -29121,9 +29625,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -29165,9 +29673,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -29196,9 +29708,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -29236,9 +29752,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field solution artifact not found */
             404: {
@@ -29319,9 +29839,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field solution or payload not found; missing payload uses code missing_payload */
             404: {
@@ -29384,9 +29908,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Source spectrum artifact or payload not found; missing payloads use code missing_payload */
             404: {
@@ -29466,9 +29994,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Source-spectrum payload not found; code missing_payload */
             404: {
@@ -29542,9 +30074,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No registered inspection result */
             404: {
@@ -29632,9 +30168,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No registered inspection */
             404: {
@@ -29735,9 +30275,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No registered result */
             404: {
@@ -29820,9 +30364,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Antenna stage output catalog not found */
             404: {
@@ -29871,9 +30419,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -29909,9 +30461,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Artifact not found */
             404: {
@@ -29975,9 +30531,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Layer or materialized native active mask is not applicable */
             404: {
@@ -30055,9 +30615,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Layer or native region membership is not materialized */
             404: {
@@ -30109,9 +30673,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Layer or native membership was not materialized */
             404: {
@@ -30153,9 +30721,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -30197,9 +30769,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -30252,9 +30828,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -30327,9 +30907,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -30410,9 +30994,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No realized FDM region membership artifact */
             404: {
@@ -30499,9 +31087,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No realized FDM membership or unknown region ID */
             404: {
@@ -30557,9 +31149,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -30603,9 +31199,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -30670,9 +31270,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or unknown quantity */
             404: {
@@ -30743,9 +31347,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -30843,9 +31451,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -30963,9 +31575,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -31077,9 +31693,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -31184,9 +31804,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -31293,9 +31917,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -31399,9 +32027,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -31512,9 +32144,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -31625,9 +32261,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -31739,9 +32379,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -31853,9 +32497,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -31968,9 +32616,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -32076,9 +32728,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -32186,9 +32842,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -32293,9 +32953,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -32407,9 +33071,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -32521,9 +33189,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -32623,9 +33295,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -32693,9 +33369,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -32775,9 +33455,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -32836,9 +33520,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -32922,9 +33610,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -33004,9 +33696,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -33081,9 +33777,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -33156,9 +33856,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -33240,9 +33944,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -33326,9 +34034,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -33410,9 +34122,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -33628,9 +34344,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown quantity or scope, or a requested field source is missing or invalid for the current domain */
             404: {
@@ -33723,9 +34443,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Resolved mask missing */
             404: {
@@ -33782,9 +34506,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -33822,9 +34550,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No material-parameter field with this assignment id */
             404: {
@@ -33868,9 +34600,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active mesh or membership for the region */
             404: {
@@ -33921,9 +34657,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active mesh or scene document */
             404: {
@@ -33983,9 +34723,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active durable run or run storage */
             404: {
@@ -34030,9 +34774,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Observation frame was not found */
             404: {
@@ -34077,9 +34825,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Observation frame was not found */
             404: {
@@ -34123,9 +34875,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -34162,9 +34918,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -34192,9 +34952,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -34225,9 +34989,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown table id */
             404: {
@@ -34265,9 +35033,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown table id */
             404: {
@@ -34326,9 +35098,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown table id */
             404: {
@@ -34389,9 +35165,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown table id */
             404: {
@@ -34423,9 +35203,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -34460,9 +35244,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -34494,9 +35282,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -34531,9 +35323,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -34584,9 +35380,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active session */
             404: {
@@ -34641,9 +35441,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active session */
             404: {
@@ -34694,9 +35498,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active session */
             404: {
@@ -34745,9 +35553,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -34782,9 +35594,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -34823,9 +35639,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -34858,9 +35678,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -34902,9 +35726,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or mesh summary */
             404: {
@@ -34946,9 +35774,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or mesh summary */
             404: {
@@ -34990,9 +35822,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or mesh summary */
             404: {
@@ -35027,9 +35863,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or mesh summary */
             404: {
@@ -35078,9 +35918,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -35142,9 +35986,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -35189,9 +36037,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -35229,9 +36081,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -35269,9 +36125,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object */
             404: {
@@ -35309,9 +36169,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object */
             404: {
@@ -35349,9 +36213,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object */
             404: {
@@ -35416,9 +36284,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object mesh */
             404: {
@@ -35497,9 +36369,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or mesh part */
             404: {
@@ -35551,9 +36427,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, mesh, scene, or region membership */
             404: {
@@ -35616,9 +36496,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -35696,9 +36580,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -35760,9 +36648,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -35820,9 +36712,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -35857,9 +36753,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -35894,9 +36794,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -35947,9 +36851,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -35984,9 +36892,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -36021,9 +36933,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -36085,9 +37001,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -36136,9 +37056,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -36173,9 +37097,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -36233,9 +37161,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, mesh, or mesh part */
             404: {
@@ -36282,9 +37214,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -36333,9 +37269,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -36373,9 +37313,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -36424,9 +37368,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object */
             404: {
@@ -36461,9 +37409,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -36509,9 +37461,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -36546,9 +37502,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -36594,9 +37554,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -36638,9 +37602,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -36682,9 +37650,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or mesh summary */
             404: {
@@ -36719,9 +37691,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -36767,9 +37743,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Revision conflict or duplicate coupling */
             409: {
@@ -36811,9 +37791,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Coupling not found */
             404: {
@@ -36869,9 +37853,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Coupling not found */
             404: {
@@ -36912,9 +37900,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -36945,9 +37937,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -36982,9 +37978,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             404: {
                 headers: {
@@ -37023,9 +38023,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -37064,9 +38068,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -37100,9 +38108,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -37148,9 +38160,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Revision conflict or duplicate field drive */
             409: {
@@ -37199,9 +38215,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field drive not found */
             404: {
@@ -37250,9 +38270,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field drive not found */
             404: {
@@ -37293,9 +38317,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -37326,9 +38354,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Revision or identity conflict */
             409: {
@@ -37377,9 +38409,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Stale source-state or topology revision */
             409: {
@@ -37426,9 +38462,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Preview missing */
             404: {
@@ -37479,9 +38519,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Preview or definition missing */
             404: {
@@ -37537,9 +38581,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Definition missing */
             404: {
@@ -37581,9 +38629,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Definition missing */
             404: {
@@ -37643,9 +38695,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Definition missing */
             404: {
@@ -37700,9 +38756,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -37737,9 +38797,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -37777,9 +38841,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, or diagnostic */
             404: {
@@ -37825,9 +38893,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -37862,9 +38934,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -37899,9 +38975,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -37939,9 +39019,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or magnetization asset not found */
             404: {
@@ -37990,9 +39074,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or magnetization asset not found */
             404: {
@@ -38034,9 +39122,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -38082,9 +39174,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Revision conflict or duplicate field drive */
             409: {
@@ -38133,9 +39229,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Mask antenna not found */
             404: {
@@ -38184,9 +39284,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Mask antenna not found */
             404: {
@@ -38228,9 +39332,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -38268,9 +39376,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or material not found */
             404: {
@@ -38312,9 +39424,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or material not found */
             404: {
@@ -38360,9 +39476,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -38400,9 +39520,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -38444,9 +39568,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -38495,9 +39623,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object not found */
             404: {
@@ -38544,9 +39676,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, object not found, or optional interaction missing */
             404: {
@@ -38597,9 +39733,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object not found */
             404: {
@@ -38655,9 +39795,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -38706,9 +39850,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, object, or region */
             404: {
@@ -38748,9 +39896,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, object, or region */
             404: {
@@ -38801,9 +39953,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, object, or region */
             404: {
@@ -38854,9 +40010,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, object, or region */
             404: {
@@ -38892,9 +40052,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Source or object unavailable */
             404: {
@@ -38955,9 +40119,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Stale scene or source */
             409: {
@@ -38991,9 +40159,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -39024,9 +40196,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -39061,9 +40237,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             404: {
                 headers: {
@@ -39102,9 +40282,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -39143,9 +40327,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -39179,9 +40367,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -39222,9 +40414,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -39262,9 +40458,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Revision or identity conflict */
             409: {
@@ -39300,9 +40500,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Monitor missing */
             404: {
@@ -39342,9 +40546,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Monitor missing */
             404: {
@@ -39391,9 +40599,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Monitor missing */
             404: {
@@ -39440,9 +40652,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Monitor missing */
             404: {
@@ -39484,9 +40700,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -39521,9 +40741,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -39562,9 +40786,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -39592,9 +40820,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -39629,9 +40861,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -39666,9 +40902,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -39710,9 +40950,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, or region */
             404: {
@@ -39754,9 +40998,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -39802,9 +41050,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -39857,9 +41109,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -39901,9 +41157,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -39937,9 +41197,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -39966,9 +41230,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -39999,9 +41267,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -40036,9 +41308,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             404: {
                 headers: {
@@ -40077,9 +41353,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -40118,9 +41398,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -40153,9 +41437,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -40186,9 +41474,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -40223,9 +41515,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             404: {
                 headers: {
@@ -40264,9 +41560,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -40305,9 +41605,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -40341,9 +41645,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -40382,9 +41690,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -40430,9 +41742,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -40480,9 +41796,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -40527,9 +41847,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -40563,9 +41887,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -40611,9 +41939,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -40666,9 +41998,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -40714,9 +42050,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -40751,9 +42091,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -40799,9 +42143,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -40839,9 +42187,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or checkpoint not found */
             404: {
@@ -40877,9 +42229,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or checkpoint not found */
             404: {
@@ -40935,9 +42291,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or checkpoint not found */
             404: {
@@ -40976,9 +42336,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -41024,9 +42388,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -41072,9 +42440,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or artifact not found */
             404: {
@@ -41120,9 +42492,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or artifact not found */
             404: {
@@ -41168,9 +42544,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -41198,9 +42578,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -41228,9 +42612,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -41258,9 +42646,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -41299,9 +42691,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -41339,9 +42735,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Command not found */
             404: {
@@ -41383,9 +42783,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Command or workspace not found */
             404: {
@@ -41423,9 +42827,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Object or workspace not found */
             404: {
@@ -41460,9 +42868,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Simulation preparation is not available */
             404: {
@@ -41503,9 +42915,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Current Live preparation or scene is not available */
             404: {
@@ -41551,9 +42967,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active run */
             404: {
@@ -41591,9 +43011,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Run not found */
             404: {
@@ -41635,9 +43059,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -41675,9 +43103,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -41712,9 +43144,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -41756,9 +43192,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -41809,9 +43249,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Workspace or requested run is unavailable */
             404: {
@@ -41870,9 +43314,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Qualified scalar history unavailable */
             404: {
@@ -41917,9 +43365,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage execution tree */
             404: {
@@ -41957,9 +43409,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage orientation */
             404: {
@@ -41997,9 +43453,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage plan */
             404: {
@@ -42037,9 +43497,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage progress */
             404: {
@@ -42077,9 +43541,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage protocol */
             404: {
@@ -42117,9 +43585,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage saturation resource */
             404: {
@@ -42157,9 +43629,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage settle pipeline */
             404: {
@@ -42194,9 +43670,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42231,9 +43711,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -42272,9 +43756,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -42302,9 +43790,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42343,9 +43835,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42384,9 +43880,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42421,9 +43921,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -42462,9 +43966,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Composition revision or dataset conflict */
             409: {
@@ -42499,9 +44007,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42540,9 +44052,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42581,9 +44097,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42618,9 +44138,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42659,9 +44183,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42696,9 +44224,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42737,9 +44269,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42774,9 +44310,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42815,9 +44355,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42852,9 +44396,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42893,9 +44441,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -42938,9 +44490,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Preview scene exceeds 8 MiB */
             413: {
@@ -42990,9 +44546,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Script or preview scene exceeds its size bound */
             413: {
@@ -43041,9 +44601,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Preview session not found */
             404: {
@@ -43076,9 +44640,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Preview session not found */
             404: {
@@ -43114,9 +44682,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43142,9 +44714,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Live session not found */
             404: {
@@ -43184,9 +44760,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43215,9 +44795,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No branches v2 data */
             404: {
@@ -43253,9 +44837,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No dispersion CSV */
             404: {
@@ -43295,9 +44883,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Mode not found */
             404: {
@@ -43333,9 +44925,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No eigen spectrum v2 artifact */
             404: {
@@ -43371,9 +44967,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No branches data */
             404: {
@@ -43409,9 +45009,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No dispersion data */
             404: {
@@ -43452,9 +45056,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Mode not found */
             404: {
@@ -43490,9 +45098,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No eigen spectrum artifact */
             404: {
@@ -43539,9 +45151,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43572,9 +45188,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43605,9 +45225,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43638,9 +45262,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43671,9 +45299,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43708,9 +45340,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43745,9 +45381,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43778,9 +45418,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43811,9 +45455,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43844,9 +45492,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43877,9 +45529,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43910,9 +45566,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43943,9 +45603,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -43976,9 +45640,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -44009,9 +45677,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -44042,9 +45714,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -44077,9 +45753,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -44112,9 +45792,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -44145,9 +45829,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -44178,9 +45866,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -44209,9 +45901,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No magnetic response sweep artifact */
             404: {
@@ -44251,9 +45947,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Angular hysteresis family not found */
             404: {
@@ -44295,9 +45995,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Angular hysteresis family variant not found */
             404: {
@@ -44337,9 +46041,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis adaptive refinement artifact not found */
             404: {
@@ -44379,9 +46087,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis stage not found */
             404: {
@@ -44425,9 +46137,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis stage or point not found */
             404: {
@@ -44467,9 +46183,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis points not found */
             404: {
@@ -44509,9 +46229,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis metrics not found */
             404: {
@@ -44551,9 +46275,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -44586,9 +46314,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis points not found */
             404: {
@@ -44628,9 +46360,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -44663,9 +46399,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis saturation probe result not found */
             404: {
@@ -44705,9 +46445,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Settle trace not found */
             404: {
@@ -44749,9 +46493,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Hysteresis point not found */
             404: {
@@ -44793,9 +46541,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -44825,9 +46577,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -44868,9 +46624,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Revision or identity conflict */
             409: {
@@ -44908,9 +46668,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Definition missing */
             404: {
@@ -44952,9 +46716,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Definition missing */
             404: {
@@ -45010,9 +46778,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Definition missing */
             404: {
@@ -45056,9 +46828,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45110,9 +46886,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45145,9 +46925,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45201,9 +46985,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45256,9 +47044,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45292,9 +47084,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45348,9 +47144,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45403,9 +47203,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45439,9 +47243,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45475,9 +47283,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45530,9 +47342,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45566,9 +47382,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45621,9 +47441,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45654,9 +47478,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No finite-k spin-wave artifact */
             404: {
@@ -45694,9 +47522,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No Γ spin-wave response artifact */
             404: {
@@ -45734,9 +47566,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45780,9 +47616,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45813,9 +47653,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -45855,9 +47699,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field solution artifact not found */
             404: {
@@ -45940,9 +47788,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field solution or payload not found; missing payload uses code missing_payload */
             404: {
@@ -46007,9 +47859,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Source spectrum artifact or payload not found; missing payloads use code missing_payload */
             404: {
@@ -46091,9 +47947,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Source-spectrum payload not found; code missing_payload */
             404: {
@@ -46169,9 +48029,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No registered inspection result */
             404: {
@@ -46261,9 +48125,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No registered inspection */
             404: {
@@ -46366,9 +48234,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No registered result */
             404: {
@@ -46453,9 +48325,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Antenna stage output catalog not found */
             404: {
@@ -46507,9 +48383,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -46547,9 +48427,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Artifact not found */
             404: {
@@ -46615,9 +48499,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Layer or materialized native active mask is not applicable */
             404: {
@@ -46697,9 +48585,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Layer or native region membership is not materialized */
             404: {
@@ -46753,9 +48645,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Layer or native membership was not materialized */
             404: {
@@ -46800,9 +48696,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -46847,9 +48747,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -46905,9 +48809,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -46983,9 +48891,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -47069,9 +48981,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No realized FDM region membership artifact */
             404: {
@@ -47160,9 +49076,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No realized FDM membership or unknown region ID */
             404: {
@@ -47221,9 +49141,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -47270,9 +49194,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -47339,9 +49267,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or unknown quantity */
             404: {
@@ -47414,9 +49346,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -47516,9 +49452,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -47638,9 +49578,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -47754,9 +49698,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -47863,9 +49811,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -47974,9 +49926,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -48082,9 +50038,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -48197,9 +50157,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -48312,9 +50276,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or domain missing */
             404: {
@@ -48428,9 +50396,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -48544,9 +50516,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -48661,9 +50637,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -48771,9 +50751,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -48883,9 +50867,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -48992,9 +50980,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -49108,9 +51100,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -49224,9 +51220,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field or monitor missing */
             404: {
@@ -49328,9 +51328,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -49400,9 +51404,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -49484,9 +51492,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -49547,9 +51559,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -49635,9 +51651,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -49719,9 +51739,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -49798,9 +51822,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -49875,9 +51903,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -49961,9 +51993,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -50049,9 +52085,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -50135,9 +52175,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field not found */
             404: {
@@ -50355,9 +52399,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown quantity or scope, or a requested field source is missing or invalid for the current domain */
             404: {
@@ -50452,9 +52500,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Resolved mask missing */
             404: {
@@ -50514,9 +52566,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -50556,9 +52612,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No material-parameter field with this assignment id */
             404: {
@@ -50604,9 +52664,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active mesh or membership for the region */
             404: {
@@ -50660,9 +52724,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active mesh or scene document */
             404: {
@@ -50725,9 +52793,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active durable run or run storage */
             404: {
@@ -50774,9 +52846,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Observation frame was not found */
             404: {
@@ -50823,9 +52899,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Observation frame was not found */
             404: {
@@ -50872,9 +52952,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -50914,9 +52998,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -50947,9 +53035,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -50982,9 +53074,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown table id */
             404: {
@@ -51024,9 +53120,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown table id */
             404: {
@@ -51087,9 +53187,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown table id */
             404: {
@@ -51152,9 +53256,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown table id */
             404: {
@@ -51189,9 +53297,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -51229,9 +53341,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -51266,9 +53382,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -51306,9 +53426,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -51362,9 +53486,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active session */
             404: {
@@ -51422,9 +53550,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active session */
             404: {
@@ -51478,9 +53610,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active session */
             404: {
@@ -51532,9 +53668,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -51572,9 +53712,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -51616,9 +53760,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -51654,9 +53802,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -51701,9 +53853,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or mesh summary */
             404: {
@@ -51748,9 +53904,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or mesh summary */
             404: {
@@ -51795,9 +53955,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or mesh summary */
             404: {
@@ -51835,9 +53999,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or mesh summary */
             404: {
@@ -51889,9 +54057,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -51956,9 +54128,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -52005,9 +54181,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -52047,9 +54227,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -52089,9 +54273,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object */
             404: {
@@ -52131,9 +54319,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object */
             404: {
@@ -52173,9 +54365,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object */
             404: {
@@ -52242,9 +54438,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object mesh */
             404: {
@@ -52325,9 +54525,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or mesh part */
             404: {
@@ -52381,9 +54585,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, mesh, scene, or region membership */
             404: {
@@ -52449,9 +54657,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -52532,9 +54744,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -52599,9 +54815,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -52662,9 +54882,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -52702,9 +54926,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -52742,9 +54970,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -52798,9 +55030,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -52838,9 +55074,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -52878,9 +55118,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -52945,9 +55189,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -52999,9 +55247,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -53039,9 +55291,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -53101,9 +55357,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, mesh, or mesh part */
             404: {
@@ -53152,9 +55412,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -53205,9 +55469,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -53247,9 +55515,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -53300,9 +55572,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object */
             404: {
@@ -53340,9 +55616,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -53391,9 +55671,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -53431,9 +55715,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -53482,9 +55770,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -53529,9 +55821,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -53576,9 +55872,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or mesh summary */
             404: {
@@ -53616,9 +55916,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -53667,9 +55971,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Revision conflict or duplicate coupling */
             409: {
@@ -53713,9 +56021,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Coupling not found */
             404: {
@@ -53773,9 +56085,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Coupling not found */
             404: {
@@ -53819,9 +56135,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -53855,9 +56175,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -53894,9 +56218,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             404: {
                 headers: {
@@ -53937,9 +56265,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -53980,9 +56312,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -54019,9 +56355,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -54070,9 +56410,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Revision conflict or duplicate field drive */
             409: {
@@ -54123,9 +56467,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field drive not found */
             404: {
@@ -54176,9 +56524,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Field drive not found */
             404: {
@@ -54222,9 +56574,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -54258,9 +56614,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Revision or identity conflict */
             409: {
@@ -54312,9 +56672,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Stale source-state or topology revision */
             409: {
@@ -54363,9 +56727,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Preview missing */
             404: {
@@ -54418,9 +56786,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Preview or definition missing */
             404: {
@@ -54478,9 +56850,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Definition missing */
             404: {
@@ -54524,9 +56900,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Definition missing */
             404: {
@@ -54588,9 +56968,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Definition missing */
             404: {
@@ -54648,9 +57032,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -54688,9 +57076,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -54730,9 +57122,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, or diagnostic */
             404: {
@@ -54781,9 +57177,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -54821,9 +57221,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -54861,9 +57265,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -54903,9 +57311,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or magnetization asset not found */
             404: {
@@ -54956,9 +57368,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or magnetization asset not found */
             404: {
@@ -55003,9 +57419,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -55054,9 +57474,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Revision conflict or duplicate field drive */
             409: {
@@ -55107,9 +57531,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Mask antenna not found */
             404: {
@@ -55160,9 +57588,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Mask antenna not found */
             404: {
@@ -55207,9 +57639,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -55249,9 +57685,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or material not found */
             404: {
@@ -55295,9 +57735,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or material not found */
             404: {
@@ -55346,9 +57790,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -55388,9 +57836,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -55434,9 +57886,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -55487,9 +57943,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object not found */
             404: {
@@ -55538,9 +57998,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, object not found, or optional interaction missing */
             404: {
@@ -55593,9 +58057,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or object not found */
             404: {
@@ -55653,9 +58121,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, or object */
             404: {
@@ -55706,9 +58178,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, object, or region */
             404: {
@@ -55750,9 +58226,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, object, or region */
             404: {
@@ -55805,9 +58285,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, object, or region */
             404: {
@@ -55860,9 +58344,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, object, or region */
             404: {
@@ -55900,9 +58388,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Source or object unavailable */
             404: {
@@ -55965,9 +58457,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Stale scene or source */
             409: {
@@ -56004,9 +58500,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -56040,9 +58540,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -56079,9 +58583,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             404: {
                 headers: {
@@ -56122,9 +58630,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -56165,9 +58677,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -56204,9 +58720,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -56250,9 +58770,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -56293,9 +58817,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Revision or identity conflict */
             409: {
@@ -56333,9 +58861,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Monitor missing */
             404: {
@@ -56377,9 +58909,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Monitor missing */
             404: {
@@ -56428,9 +58964,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Monitor missing */
             404: {
@@ -56479,9 +59019,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Monitor missing */
             404: {
@@ -56526,9 +59070,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -56566,9 +59114,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -56610,9 +59162,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -56643,9 +59199,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -56683,9 +59243,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -56723,9 +59287,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -56769,9 +59337,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace, scene document, or region */
             404: {
@@ -56816,9 +59388,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -56867,9 +59443,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -56925,9 +59505,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -56972,9 +59556,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -57011,9 +59599,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -57043,9 +59635,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -57079,9 +59675,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -57118,9 +59718,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             404: {
                 headers: {
@@ -57161,9 +59765,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -57204,9 +59812,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -57242,9 +59854,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -57278,9 +59894,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -57317,9 +59937,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             404: {
                 headers: {
@@ -57360,9 +59984,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -57403,9 +60031,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -57442,9 +60074,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -57486,9 +60122,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -57537,9 +60177,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -57590,9 +60234,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -57640,9 +60288,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             409: {
                 headers: {
@@ -57679,9 +60331,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or scene document */
             404: {
@@ -57730,9 +60386,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -57788,9 +60448,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -57839,9 +60503,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -57879,9 +60547,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -57930,9 +60602,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -57972,9 +60648,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or checkpoint not found */
             404: {
@@ -58012,9 +60692,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or checkpoint not found */
             404: {
@@ -58072,9 +60756,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or checkpoint not found */
             404: {
@@ -58116,9 +60804,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -58167,9 +60859,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -58218,9 +60914,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or artifact not found */
             404: {
@@ -58269,9 +60969,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace or artifact not found */
             404: {
@@ -58320,9 +61024,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -58353,9 +61061,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -58386,9 +61098,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -58419,9 +61135,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -58463,9 +61183,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -58505,9 +61229,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Command not found */
             404: {
@@ -58551,9 +61279,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Command or workspace not found */
             404: {
@@ -58593,9 +61325,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Object or workspace not found */
             404: {
@@ -58633,9 +61369,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Simulation preparation is not available */
             404: {
@@ -58679,9 +61419,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Current Live preparation or scene is not available */
             404: {
@@ -58730,9 +61474,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active run */
             404: {
@@ -58772,9 +61520,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Run not found */
             404: {
@@ -58819,9 +61571,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -58862,9 +61618,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -58902,9 +61662,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -58949,9 +61713,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -59005,9 +61773,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Workspace or requested run is unavailable */
             404: {
@@ -59069,9 +61841,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Qualified scalar history unavailable */
             404: {
@@ -59118,9 +61894,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage execution tree */
             404: {
@@ -59160,9 +61940,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage orientation */
             404: {
@@ -59202,9 +61986,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage plan */
             404: {
@@ -59244,9 +62032,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage progress */
             404: {
@@ -59286,9 +62078,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage protocol */
             404: {
@@ -59328,9 +62124,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage saturation resource */
             404: {
@@ -59370,9 +62170,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No matching hysteresis stage settle pipeline */
             404: {
@@ -59410,9 +62214,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -59450,9 +62258,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -59494,9 +62306,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -59527,9 +62343,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -59571,9 +62391,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -59615,9 +62439,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -59655,9 +62483,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -59699,9 +62531,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Composition revision or dataset conflict */
             409: {
@@ -59739,9 +62575,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -59783,9 +62623,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -59827,9 +62671,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -59867,9 +62715,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -59911,9 +62763,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -59951,9 +62807,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -59995,9 +62855,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -60035,9 +62899,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -60079,9 +62947,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -60119,9 +62991,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -60163,9 +63039,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description No active workspace */
             404: {
@@ -60215,9 +63095,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The workspace database could not be opened */
             500: {
@@ -60260,9 +63144,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The database is read-only (newer schema) */
             409: {
@@ -60297,9 +63185,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown or forgotten item */
             404: {
@@ -60341,9 +63233,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown, forgotten or missing item */
             404: {
@@ -60392,9 +63288,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown item */
             404: {
@@ -60448,9 +63348,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown, forgotten or missing item */
             404: {
@@ -60488,9 +63392,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown item */
             404: {
@@ -60529,9 +63437,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Unknown item */
             404: {
@@ -60580,9 +63492,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The registered item or playback files are missing */
             404: {
@@ -60645,9 +63561,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The item, selected stage, frame, or chunk is missing */
             404: {
@@ -60708,9 +63628,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The item or geometry file is missing */
             404: {
@@ -60766,9 +63690,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The item has no preview */
             404: {
@@ -60800,9 +63728,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Material catalog storage is unavailable */
             500: {
@@ -60849,9 +63781,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Material identity already exists or is read-only */
             409: {
@@ -60907,9 +63843,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Source material does not exist */
             404: {
@@ -60979,9 +63919,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Published version does not exist */
             404: {
@@ -61049,9 +63993,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Material does not exist */
             404: {
@@ -61119,9 +64067,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Material does not exist */
             404: {
@@ -61173,9 +64125,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -61211,9 +64167,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The database is read-only (newer schema) */
             409: {
@@ -61257,9 +64217,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description A scan is already running, or the database is read-only */
             409: {
@@ -61294,9 +64258,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The key is not an allow-listed setting */
             404: {
@@ -61342,9 +64310,13 @@ export interface operations {
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description The key is not an allow-listed setting */
             404: {

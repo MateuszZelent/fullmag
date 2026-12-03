@@ -1346,7 +1346,23 @@ fn add_bearer_security_scheme(doc: &mut Value) {
                 if let Some(responses_obj) = responses.as_object_mut() {
                     responses_obj.entry("401".to_string()).or_insert_with(|| {
                         json!({
-                            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured"
+                            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+                            "headers": {
+                                "WWW-Authenticate": {
+                                    "description": "Authentication challenge scheme",
+                                    "schema": {
+                                        "type": "string",
+                                        "example": "Bearer"
+                                    }
+                                }
+                            },
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$ref": "#/components/schemas/ApiErrorResponse"
+                                    }
+                                }
+                            }
                         })
                     });
                 }
@@ -1972,5 +1988,39 @@ mod tests {
             resource["properties"]["schema_version"]["example"],
             serde_json::json!("topological_charge.v2")
         );
+    }
+
+    #[test]
+    fn openapi_401_responses_include_error_schema_and_www_authenticate_header() {
+        let document = openapi_json();
+        let paths = document["paths"]
+            .as_object()
+            .expect("OpenAPI paths must be an object");
+        let mut checked = 0usize;
+        for (path, path_item) in paths {
+            if path == "/healthz" {
+                continue;
+            }
+            let Some(item_obj) = path_item.as_object() else {
+                continue;
+            };
+            for method in ["get", "post", "put", "patch", "delete", "head"] {
+                let Some(operation) = item_obj.get(method) else {
+                    continue;
+                };
+                let resp_401 = &operation["responses"]["401"];
+                assert_eq!(
+                    resp_401["content"]["application/json"]["schema"]["$ref"],
+                    "#/components/schemas/ApiErrorResponse",
+                    "{method} {path} 401 response must reference ApiErrorResponse"
+                );
+                assert!(
+                    resp_401["headers"]["WWW-Authenticate"].is_object(),
+                    "{method} {path} 401 response must declare WWW-Authenticate header"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "expected to verify >100 OpenAPI operations, checked {checked}");
     }
 }

@@ -52,7 +52,7 @@ use fullmag_runner::{FemMeshObjectSegment, FemMeshPartPayload, FemMeshPayload, R
 use super::build_v2_router;
 // ─── helpers ────────────────────────────────────────────────────────────────
 
-fn sample_scene_document() -> fullmag_authoring::SceneDocument {
+pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
     let builder = fullmag_authoring::ScriptBuilderState {
         shared_domain_mesh_source: None,
         interactive_session_requested: None,
@@ -713,7 +713,7 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
-        has_hosted_live_session: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
         current_session_id: Arc::new(std::sync::RwLock::new(None)),
         live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -3502,7 +3502,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         feature_flags: FeatureFlags::default(),
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
-        has_hosted_live_session: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
         current_session_id: Arc::new(std::sync::RwLock::new(None)),
         live_session_projectors: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -38649,6 +38649,23 @@ async fn test_router_with_live_magnetization() -> axum::Router {
             },
         });
     }
+    state.register_or_rekey_live_session(
+        None,
+        "test-session".to_string(),
+        state.bound_session.clone(),
+        true,
+    );
+    let disposable_ctx = state.new_live_session_context(64, 1_700_000_000_000);
+    if let Some(mut disposable_snap) = state.current_live_state.read().await.clone() {
+        disposable_snap.session.session_id = "test-delete-session".to_string();
+        *disposable_ctx.current_live_state.write().await = Some(disposable_snap);
+    }
+    state.register_or_rekey_live_session(
+        None,
+        "test-delete-session".to_string(),
+        disposable_ctx,
+        false,
+    );
     super::build_v2_app(state)
 }
 
@@ -50569,15 +50586,21 @@ async fn router_v2_mounts_every_openapi_endpoint() {
         .and_then(|p| p.as_object())
         .expect("OpenAPI v2 paths must be an object");
 
+    let mut verified_explicit_session_routes = 0usize;
     for (template, path_item) in paths {
         let Some(path_item) = path_item.as_object() else {
             continue;
         };
-        let uri = v2_test_uri(template);
+        let is_explicit_session_route = template.contains("{session_id}");
         for method in ["get", "post", "put", "patch", "delete"] {
             if !path_item.contains_key(method) {
                 continue;
             }
+            let uri = if template == "/v2/sessions/{session_id}" && method == "delete" {
+                "/v2/sessions/test-delete-session".to_string()
+            } else {
+                v2_test_uri(template)
+            };
             let method_value = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
                 .expect("test method should be valid");
             let mut builder = Request::builder().method(method_value).uri(&uri);
@@ -50607,9 +50630,28 @@ async fn router_v2_mounts_every_openapi_endpoint() {
                         .is_some(),
                     "{method} {uri} returned an unhandled 404 instead of a mounted ApiError"
                 );
+                if is_explicit_session_route {
+                    assert_ne!(
+                        payload.get("code").and_then(|value| value.as_str()),
+                        Some("session_not_found"),
+                        "{method} {uri} bounced at session_target middleware instead of entering handler: {payload:?}"
+                    );
+                    assert_ne!(
+                        payload.get("error").and_then(|value| value.as_str()),
+                        Some("session_not_found"),
+                        "{method} {uri} returned session_not_found instead of entering handler: {payload:?}"
+                    );
+                }
+            }
+            if is_explicit_session_route {
+                verified_explicit_session_routes += 1;
             }
         }
     }
+    assert!(
+        verified_explicit_session_routes >= 200,
+        "expected >= 200 explicit {{session_id}} operations to enter real handlers, verified {verified_explicit_session_routes}"
+    );
 }
 
 fn schema_property_names(
@@ -55176,6 +55218,7 @@ fn set_intersection_without_revision(
 
 fn v2_test_uri(template: &str) -> String {
     template
+        .replace("{session_id}", "test-session")
         .replace("{quantity_id}", "m")
         .replace("{command_id}", "missing-command")
         .replace("{run_id}", "test-run")
@@ -57856,6 +57899,43 @@ async fn multi_session_concurrent_slots_isolate_status_objects_and_delete() {
         .iter()
         .any(|s| s["session_id"] == id_b && s["current"] == false));
 
+    // 3b. GET /v2/sessions/{id} matches list_sessions' `current` flag
+    let session_a_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{id_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session_a_resp.status(), StatusCode::OK);
+    let session_a_json = body_json(session_a_resp).await;
+    assert_eq!(session_a_json["session_id"], id_a);
+    assert_eq!(
+        session_a_json["current"], true,
+        "GET /v2/sessions/{{session_a}} must report current: true"
+    );
+
+    let session_b_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{id_b}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session_b_resp.status(), StatusCode::OK);
+    let session_b_json = body_json(session_b_resp).await;
+    assert_eq!(session_b_json["session_id"], id_b);
+    assert_eq!(
+        session_b_json["current"], false,
+        "GET /v2/sessions/{{session_b}} must report current: false"
+    );
+
     // 4. Explicit /v2/sessions/{id}/status returns each session's isolated state
     let status_a = app
         .clone()
@@ -59407,4 +59487,682 @@ study.run(1e-12)
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn multi_session_explicit_target_never_returns_imported_session_b() {
+    let mut state = test_app_state();
+    let root = std::env::temp_dir().join(format!(
+        "fullmag-explicit-target-import-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let workspace_dir = root.join("local-live").join("current");
+    fs::create_dir_all(&workspace_dir).unwrap();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test state");
+        state_mut.repo_root = crate::script::repo_root();
+        state_mut.current_workspace_root = workspace_dir.clone();
+        state_mut.current_command_journal_store_root = Some(root.join("session-store"));
+        state_mut.force_session_projector_for_test = true;
+    }
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    // Create Session A and Session B, export B to `.fms`, then delete B so its ID is free.
+    let resp_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Session A Original",
+                        "backend": "fdm",
+                        "device": "cpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), StatusCode::CREATED);
+    let id_a = body_json(resp_a).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Session B Archive",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double",
+                        "create_new_slot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), StatusCode::CREATED);
+    let id_b = body_json(resp_b).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(id_a, id_b);
+
+    let ctx_b = state.get_live_session(&id_b).unwrap();
+    {
+        let mut scene_b = sample_scene_document();
+        scene_b.scene.id = id_b.clone();
+        scene_b.scene.name = "Session B Archive".to_string();
+        ctx_b
+            .current_live_state
+            .write()
+            .await
+            .as_mut()
+            .unwrap()
+            .scene_document = Some(scene_b);
+    }
+    let sync_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{id_b}/model/syncs"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_b.status(), StatusCode::OK);
+
+    let export_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{id_b}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_b.status(), StatusCode::OK);
+    let fms_b = body_json(export_b).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Delete B so importing B into A changes A -> B (a free session ID).
+    let del_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{id_b}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_b.status(), StatusCode::NO_CONTENT);
+
+    let old_ctx_a = state.get_live_session(&id_a).unwrap();
+
+    // Race concurrent `GET /v2/sessions/A/status` (with NO `x-fullmag-session-scope` header!)
+    // against `POST /v2/sessions/A/persistence/imports` importing B.
+    let import_fut = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri(format!("/v2/sessions/{id_a}/persistence/imports"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "fms_base64": fms_b,
+                    "restore_mode": "visualization_only"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    );
+    let mut racers = Vec::new();
+    for _ in 0..8 {
+        let app_clone = app.clone();
+        let id_a_clone = id_a.clone();
+        racers.push(tokio::spawn(async move {
+            let mut results = Vec::new();
+            for _ in 0..4 {
+                let resp = app_clone
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("GET")
+                            .uri(format!("/v2/sessions/{id_a_clone}/status"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let body = body_json(resp).await;
+                results.push((status, body));
+                tokio::task::yield_now().await;
+            }
+            results
+        }));
+    }
+
+    let import_resp = import_fut.await.unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let import_json = body_json(import_resp).await;
+    assert_eq!(import_json["session_id"], id_b);
+
+    for racer in racers {
+        for (status, body) in racer.await.unwrap() {
+            if status == StatusCode::OK {
+                assert_eq!(
+                    body["session"]["session_id"], id_a,
+                    "GET /v2/sessions/A/status MUST NEVER return session B: {body:?}"
+                );
+            } else {
+                assert_eq!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "post-import GET /v2/sessions/A/status should return 404, got {status}: {body:?}"
+                );
+            }
+        }
+    }
+
+    // Layer (a): fresh LiveSessionContext allocated for B, old context A cleared & closed.
+    let new_ctx_b = state.get_live_session(&id_b).expect("imported session B must be registered");
+    assert_ne!(
+        new_ctx_b.context_id, old_ctx_a.context_id,
+        "archive import A -> B must allocate a fresh LiveSessionContext"
+    );
+    assert!(old_ctx_a.current_live_state.read().await.is_none());
+    assert!(*old_ctx_a.closed_tx.borrow());
+    assert!(state.get_live_session(&id_a).is_none());
+
+    // Immediately after import: GET /v2/sessions/A/status (no scope header) returns 404,
+    // while GET /v2/sessions/B/status returns 200 with session_id == B.
+    let after_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v2/sessions/{id_a}/status"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_a.status(), StatusCode::NOT_FOUND);
+    let after_a_json = body_json(after_a).await;
+    assert_eq!(after_a_json["code"], "session_not_found");
+
+    let after_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v2/sessions/{id_b}/status"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_b.status(), StatusCode::OK);
+    let after_b_json = body_json(after_b).await;
+    assert_eq!(after_b_json["session"]["session_id"], id_b);
+
+    // Layer (b) defense-in-depth: even if a request scoped to Explicit(A) somehow hits a
+    // state holding snapshot B, capture_current_live_read_context and get_status reject with 404.
+    let b_state = state.with_live_session(new_ctx_b.clone());
+    let mismatch_err = crate::router_v2::middleware::session_target::with_explicit_session_target_for_test(
+        id_a.clone(),
+        crate::capture_current_live_read_context(&b_state),
+    )
+    .await
+    .expect_err("explicit target A against snapshot B must fail with 404 session_not_found");
+    assert_eq!(mismatch_err.status, StatusCode::NOT_FOUND);
+    assert_eq!(mismatch_err.code.as_deref(), Some("session_not_found"));
+
+    let status_mismatch_err =
+        crate::router_v2::middleware::session_target::with_explicit_session_target_for_test(
+            id_a.clone(),
+            crate::router_v2::handlers::sessions::status::get_status(axum::extract::State(
+                b_state.clone(),
+            )),
+        )
+        .await
+        .expect_err("get_status scoped to Explicit(A) against snapshot B must return 404");
+    assert_eq!(status_mismatch_err.status, StatusCode::NOT_FOUND);
+    assert_eq!(status_mismatch_err.code.as_deref(), Some("session_not_found"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn multi_session_fms_export_without_accepted_run_uses_synced_canonical_script() {
+    let mut state = test_app_state();
+    let root = std::env::temp_dir().join(format!(
+        "fullmag-fms-export-canonical-script-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let user_dir = root.join("user");
+    let workspace_dir = root.join("local-live").join("current");
+    fs::create_dir_all(&user_dir).unwrap();
+    fs::create_dir_all(&workspace_dir).unwrap();
+    let user_script = user_dir.join("model.py");
+    let original_user_script = r#"
+# Original older user-owned script (must stay untouched)
+import fullmag as fm
+
+study = fm.study("export_canonical_test")
+study.engine("fem")
+
+body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name="body")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.1
+body.m = fm.texture.uniform(1, 0, 0)
+
+study.run(1e-12)
+"#;
+    fs::write(&user_script, original_user_script).unwrap();
+    {
+        let state_mut = Arc::get_mut(&mut state).expect("uniquely owned test state");
+        state_mut.repo_root = crate::script::repo_root();
+        state_mut.current_workspace_root = workspace_dir.clone();
+        state_mut.current_command_journal_store_root = Some(root.join("session-store"));
+    }
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "User File Export Test",
+                        "backend": "fem",
+                        "device": "cpu",
+                        "precision": "double"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let session_id = body_json(create_resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Point the session at the user_file script with an edited scene (`Ms = 910e3`),
+    // then sync so the per-session canonical export copy diverges from the untouched user file.
+    let ctx = state.get_live_session(&session_id).unwrap();
+    {
+        let mut scene = sample_scene_document();
+        scene.scene.id = session_id.clone();
+        scene.scene.name = "Edited User File Scene".to_string();
+        if let Some(material) = scene.materials.first_mut() {
+            material.properties.ms = Some(910e3);
+            material.properties.alpha = 0.07;
+        }
+        let mut guard = ctx.current_live_state.write().await;
+        let snap = guard.as_mut().unwrap();
+        snap.session.script_path = user_script.display().to_string();
+        snap.scene_document = Some(scene);
+    }
+
+    let sync_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{session_id}/model/syncs"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.status(), StatusCode::OK);
+    let sync_json = body_json(sync_resp).await;
+    assert_eq!(sync_json["written_to"], "export_copy");
+    let canonical_copy_path = PathBuf::from(sync_json["script_path"].as_str().unwrap());
+    let synced_canonical_bytes = fs::read(&canonical_copy_path).unwrap();
+    assert_ne!(
+        synced_canonical_bytes.as_slice(),
+        original_user_script.as_bytes(),
+        "synced canonical copy must differ from the stale original user file"
+    );
+    assert_eq!(
+        fs::read_to_string(&user_script).unwrap(),
+        original_user_script,
+        "original user script must remain untouched"
+    );
+
+    // Export `.fms` without any accepted run, then import `.fms` back.
+    let export_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{session_id}/persistence/exports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "profile": "compact" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    let fms_base64 = body_json(export_resp).await["fms_base64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let import_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sessions/{session_id}/persistence/imports"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "fms_base64": fms_base64,
+                        "restore_mode": "visualization_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+
+    // Verify imported `project/main.py` matches the synced canonical copy byte-for-byte.
+    let restored_ctx = state.get_live_session(&session_id).unwrap();
+    let imported_script_path = PathBuf::from(
+        restored_ctx
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .session
+            .script_path
+            .clone(),
+    );
+    assert!(
+        imported_script_path.ends_with("project/main.py"),
+        "imported snapshot should point to project/main.py, got {}",
+        imported_script_path.display()
+    );
+    let imported_bytes = fs::read(&imported_script_path).unwrap();
+    assert_eq!(
+        imported_bytes, synced_canonical_bytes,
+        "imported project/main.py MUST match synced canonical script byte-for-byte"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn multi_session_closed_tx_send_replace_survives_zero_receiver_delete_and_reactivation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let state = test_app_state_with_live_session().await;
+    let id_a = "test-session".to_string();
+    state.register_or_rekey_live_session(
+        None,
+        id_a.clone(),
+        state.bound_session.clone(),
+        true,
+    );
+    state
+        .bound_session
+        .current_live_realtime_policy
+        .write()
+        .await
+        .effective
+        .ws_heartbeat_ms = 30_000;
+
+    let app = crate::router_v2::build_v2_app(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Connect WS to bound_session (session A), read hello, then disconnect cleanly so
+    //    `closed_tx` has 0 attached receivers.
+    {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /v2/sessions/{id_a}/events/ws HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Protocol: fullmag.live.v1\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            }
+        })
+        .await
+        .expect("initial WS upgrade must succeed");
+        assert!(std::str::from_utf8(&buf[..header_end])
+            .unwrap()
+            .starts_with("HTTP/1.1 101"));
+        let mut ws_bytes = buf[header_end..].to_vec();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some((opcode, (start, end))) = parse_ws_frame_header_and_len(&ws_bytes) {
+                    if ws_bytes.len() >= end {
+                        assert_eq!(opcode, 0x1);
+                        let text = std::str::from_utf8(&ws_bytes[start..end]).unwrap();
+                        assert!(text.contains("\"hello\"") && text.contains(&id_a));
+                        break;
+                    }
+                }
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                ws_bytes.extend_from_slice(&tmp[..n]);
+            }
+        })
+        .await
+        .expect("initial WS hello must arrive");
+        // Drop `stream` so server observes disconnect and drops `closed_rx`.
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        state.bound_session.closed_tx.receiver_count(),
+        0,
+        "expected 0 closed_tx receivers after WS disconnect"
+    );
+
+    // 2. DELETE session A while 0 receivers are attached: `send_replace(true)` MUST update
+    //    the stored watch value to `true`.
+    let del_status = crate::router_v2::handlers::sessions::delete_session(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(id_a.clone()),
+    )
+    .await
+    .expect("DELETE session A should succeed");
+    assert_eq!(del_status, StatusCode::NO_CONTENT);
+    assert!(
+        *state.bound_session.closed_tx.borrow(),
+        "send_replace(true) must update closed_tx even with 0 receivers"
+    );
+
+    // 3. Reactivate bound_session with a fresh runner session ID B while 0 receivers are
+    //    attached: `send_replace(false)` MUST clear `closed_tx` back to `false`!
+    let id_b = "reactivated-session-b".to_string();
+    let mut session_b = crate::session::default_current_live_state(
+        &crate::types::CurrentLiveSnapshotRequest {
+            frozen_spins_runtime_status: None,
+            session_id: id_b.clone(),
+            session: None,
+            session_status: Some("running".to_string()),
+            metadata: None,
+            mesh_workspace: None,
+            stage_execution: None,
+            simulation_preparation: None,
+            run: None,
+            live_state: None,
+            coupled_checkpoint: None,
+            latest_scalar_row: None,
+            latest_fields: None,
+            replace_latest_fields: false,
+            field_generation: None,
+            preview_fields: None,
+            clear_preview_cache: false,
+            engine_log: None,
+            solver_profile: None,
+            fem_mesh: None,
+        },
+    )
+    .session;
+    session_b.run_id = "run-reactivated-session-b".to_string();
+    let bootstrap_req = crate::types::CurrentLiveSnapshotRequest {
+        frozen_spins_runtime_status: None,
+        session_id: id_b.clone(),
+        session: Some(session_b),
+        session_status: Some("running".to_string()),
+        metadata: Some(serde_json::json!({ "source": "reactivated-runner" })),
+        mesh_workspace: None,
+        stage_execution: None,
+        simulation_preparation: None,
+        run: None,
+        live_state: None,
+        coupled_checkpoint: None,
+        latest_scalar_row: None,
+        latest_fields: None,
+        replace_latest_fields: false,
+        field_generation: None,
+        preview_fields: None,
+        clear_preview_cache: false,
+        engine_log: None,
+        solver_profile: None,
+        fem_mesh: None,
+    };
+    crate::sync_current_live_snapshot(
+        axum::extract::State(state.clone()),
+        axum::Json(bootstrap_req),
+    )
+    .await
+    .expect("reactivating bound_session with fresh session ID B must succeed");
+    assert!(
+        !*state.bound_session.closed_tx.borrow(),
+        "send_replace(false) must clear closed_tx back to false even with 0 receivers"
+    );
+
+    // 4. Connect a new WS to session B -> MUST receive `hello` cleanly and stay open!
+    let mut stream_b = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req_b = format!(
+        "GET /v2/sessions/{id_b}/events/ws HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: fullmag.live.v1\r\n\r\n"
+    );
+    stream_b.write_all(req_b.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let n = stream_b.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "reactivated WS closed before 101");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        }
+    })
+    .await
+    .expect("reactivated WS upgrade must succeed");
+    assert!(std::str::from_utf8(&buf[..header_end])
+        .unwrap()
+        .starts_with("HTTP/1.1 101"));
+
+    let mut ws_bytes = buf[header_end..].to_vec();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Some((opcode, (start, end))) = parse_ws_frame_header_and_len(&ws_bytes) {
+                if ws_bytes.len() >= end {
+                    assert_eq!(opcode, 0x1, "reactivated WS first frame must be text hello");
+                    let text = std::str::from_utf8(&ws_bytes[start..end]).unwrap();
+                    assert!(
+                        text.contains("\"hello\"") && text.contains(&id_b),
+                        "expected hello for {id_b}, got: {text}"
+                    );
+                    ws_bytes.drain(..end);
+                    break;
+                }
+            }
+            let n = stream_b.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "reactivated WS closed before hello frame");
+            ws_bytes.extend_from_slice(&tmp[..n]);
+        }
+    })
+    .await
+    .expect("reactivated WS must receive hello frame");
+
+    // Verify the WS stays open (no immediate close frame or EOF within 150ms).
+    let stay_open = tokio::time::timeout(std::time::Duration::from_millis(150), stream_b.read(&mut tmp)).await;
+    assert!(
+        stay_open.is_err(),
+        "reactivated WS must remain open instead of closing immediately: {stay_open:?}"
+    );
+
+    server.abort();
 }

@@ -21,7 +21,18 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional
 
+from ._transport import validate_transport_security
+
 __all__ = ["EventStream", "LiveEvent", "Subscription", "WebSocketConnection", "WebSocketError"]
+
+
+def _has_auth_header(headers: Optional[Mapping[str, str]]) -> bool:
+    if not headers:
+        return False
+    return any(
+        name.lower() == "authorization" and str(value).strip()
+        for name, value in headers.items()
+    )
 
 SUBPROTOCOL = "fullmag.live.v1"
 EVENTS_PATH = "/v2/sessions/current/events/ws"
@@ -70,8 +81,12 @@ class WebSocketConnection:
 
     @classmethod
     def connect(cls, base_url: str, path: str, *, subprotocol: str, timeout: float, headers: Optional[Mapping[str, str]] = None) -> "WebSocketConnection":
-        parsed = urllib.parse.urlsplit(base_url)
-        secure = parsed.scheme == "https"
+        parsed = urllib.parse.urlsplit(base_url.strip())
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https", "ws", "wss"} or not parsed.hostname:
+            raise ValueError(f"Fullmag WebSocket URL must be http(s):// or ws(s)://host[:port], got {base_url!r}")
+        validate_transport_security(base_url, has_auth=_has_auth_header(headers))
+        secure = scheme in {"https", "wss"}
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or (443 if secure else 80)
         raw = socket.create_connection((host, port), timeout=timeout)
@@ -231,11 +246,15 @@ class EventStream:
         connect_timeout: float = 10.0,
         reconnect_max_s: float = 5.0,
         headers: Optional[Mapping[str, str]] = None,
+        token: Optional[str] = None,
     ) -> None:
         self.base_url = base_url
         self.connect_timeout = connect_timeout
         self.reconnect_max_s = reconnect_max_s
         self.headers: dict[str, str] = dict(headers) if headers else {}
+        if token is not None and token.strip() and not _has_auth_header(self.headers):
+            self.headers["Authorization"] = f"Bearer {token.strip()}"
+        validate_transport_security(self.base_url, has_auth=_has_auth_header(self.headers))
         self.last_seq: Optional[int] = None
         self.hello: Optional[LiveEvent] = None
         self._subscriptions: list[Subscription] = []

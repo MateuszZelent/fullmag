@@ -14,6 +14,7 @@ import {
 import { sessionErrorStore } from "../diagnostics/sessionErrorStore";
 import {
   remoteBackends,
+  useRemoteBackends,
   type RemoteBackendConnection,
 } from "../remote/remoteBackends";
 import type { KernelApi } from "../types";
@@ -701,6 +702,176 @@ describe("RemoteBackendWorkspaceHost & remote session isolation", () => {
       expect(cpuButton.getAttribute("aria-checked")).toBe("true");
       expect(singleButton.disabled).toBe(true);
       expect(doubleButton.getAttribute("aria-checked")).toBe("true");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("disables diagnostic console/page capture and detaches active error scope when returning to remote lobby", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const windowListeners = new Map<string, Set<EventListener>>();
+    const mockConsoleError = vi.fn();
+    const mockConsoleWarn = vi.fn();
+    const testWindow = globalThis.window as unknown as {
+      addEventListener: (type: string, listener: EventListener) => void;
+      console: { error: (...args: unknown[]) => void; warn: (...args: unknown[]) => void };
+      dispatchEvent: (event: Event) => boolean;
+      location: { origin: string; pathname: string; search: string };
+      removeEventListener: (type: string, listener: EventListener) => void;
+    };
+    testWindow.location = { origin: "http://127.0.0.1:3000", pathname: "/workspace", search: "" };
+    testWindow.console = { error: mockConsoleError, warn: mockConsoleWarn };
+    testWindow.addEventListener = (type, listener) => {
+      let bucket = windowListeners.get(type);
+      if (!bucket) {
+        bucket = new Set();
+        windowListeners.set(type, bucket);
+      }
+      bucket.add(listener);
+    };
+    testWindow.removeEventListener = (type, listener) => {
+      windowListeners.get(type)?.delete(listener);
+    };
+    testWindow.dispatchEvent = (event) => {
+      for (const listener of windowListeners.get(event.type) ?? []) {
+        listener(event);
+      }
+      return true;
+    };
+    vi.stubGlobal("WebSocket", undefined);
+
+    const postedSessionErrorUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      const method = (
+        init?.method ??
+        (input instanceof Request ? input.method : "GET")
+      ).toUpperCase();
+
+      if (url.endsWith("/v2/sessions")) {
+        return jsonResponse({
+          schema_version: "2.0",
+          sessions: [
+            {
+              current: true,
+              name: "Remote Sim A",
+              session_id: "remote-sess-lobby-iso",
+              status: "awaiting_command",
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/v2/platform/capabilities")) {
+        return jsonResponse(
+          makeCapabilities([makeEngine("fdm", "cpu", "double", "available")]),
+        );
+      }
+      if (url.includes("/v2/sessions/remote-sess-lobby-iso/status")) {
+        return jsonResponse(makeLiveStatus("remote-sess-lobby-iso", "ep-lobby-1"));
+      }
+      if (url.includes("/simulation/preparation")) {
+        return jsonResponse({
+          log_tail: [],
+          revision: 1,
+          stages: [],
+          status: "ready",
+        });
+      }
+      if (url.includes("/diagnostics/session-errors")) {
+        if (method === "POST") {
+          postedSessionErrorUrls.push(url);
+        }
+        return jsonResponse({
+          clearGeneration: 0,
+          entries: [],
+          revision: 0,
+          sessionId: "remote-sess-lobby-iso",
+        } satisfies SessionErrorHistoryResource);
+      }
+      return jsonResponse({ revision: 1 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const initialConn = remoteBackends.connect({
+      kind: "microlab",
+      baseUrl: "https://hpc.example.org/backend_lobby_iso",
+      useCredentials: true,
+      activeSessionId: "remote-sess-lobby-iso",
+    });
+
+    function ReactiveRemoteHost() {
+      const snapshot = useRemoteBackends();
+      const active = snapshot.connections.find((item) => item.id === initialConn.id);
+      if (!active) return null;
+      return <RemoteBackendWorkspaceHost connection={active} />;
+    }
+
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    try {
+      // 1. Mount remote host with an active remote session and wait for hydration.
+      await act(async () => {
+        root.render(<ReactiveRemoteHost />);
+      });
+      await settleAsyncEffects();
+
+      const previousScopeKey = sessionErrorStore.getActiveScopeKey();
+      expect(sessionErrorStore.getSnapshot().sessionId).toBe("remote-sess-lobby-iso");
+      expect(previousScopeKey).toContain("remote-sess-lobby-iso");
+      expect(windowListeners.get("error")?.size ?? 0).toBeGreaterThan(0);
+
+      // 2. Navigate back to the remote lobby via the "Remote sessions" button.
+      const backToLobbyButton = findElement(
+        container,
+        (el) => el.tagName === "BUTTON" && el.textContent.includes("Remote sessions"),
+        "Remote sessions button",
+      );
+      await act(async () => {
+        backToLobbyButton.click();
+      });
+      await settleAsyncEffects();
+
+      // Active scope must be detached and window diagnostic capture uninstalled in lobby.
+      expect(sessionErrorStore.getActiveScopeKey()).toBeNull();
+      expect(sessionErrorStore.getSnapshot().sessionId).toBeNull();
+      expect(windowListeners.get("error")?.size ?? 0).toBe(0);
+      expect(testWindow.console.error).toBe(mockConsoleError);
+
+      // 3. Emit both a console error and a page error while in the remote lobby.
+      await act(async () => {
+        testWindow.console.error("Lobby console failure");
+        const pageError = Object.assign(new TestEvent("error"), {
+          message: "Lobby uncaught page error",
+        });
+        testWindow.dispatchEvent(pageError as unknown as Event);
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 260));
+      });
+      await settleAsyncEffects();
+
+      expect(sessionErrorStore.getSnapshot().entries).toEqual([]);
+      expect(sessionErrorStore.getSnapshot().pendingCount).toBe(0);
+      expect(sessionErrorStore.getAppendBatch(previousScopeKey!)).toBeNull();
+      expect(postedSessionErrorUrls).toHaveLength(0);
+
+      // 4. Re-open the previous remote session and confirm its outbox received 0 lobby errors.
+      const openButton = findElement(
+        container,
+        (el) => el.tagName === "BUTTON" && el.textContent.trim() === "Open",
+        "Open remote session button",
+      );
+      await act(async () => {
+        openButton.click();
+      });
+      await settleAsyncEffects();
+
+      expect(sessionErrorStore.getSnapshot().sessionId).toBe("remote-sess-lobby-iso");
+      expect(sessionErrorStore.getSnapshot().entries).toEqual([]);
+      expect(sessionErrorStore.getSnapshot().pendingCount).toBe(0);
+      expect(sessionErrorStore.getAppendBatch(previousScopeKey!)).toBeNull();
+      expect(postedSessionErrorUrls).toHaveLength(0);
     } finally {
       await act(async () => root.unmount());
       dom.restore();

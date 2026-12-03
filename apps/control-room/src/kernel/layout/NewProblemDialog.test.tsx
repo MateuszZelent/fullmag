@@ -25,6 +25,10 @@ import {
 
 import { cancelDomainSetupNavigation, pendingDomainSetupNavigation } from "./domainSetupNavigation";
 import { NewProblemDialog } from "./NewProblemDialog";
+import {
+  clearPendingTabSessionReplacement,
+  consumePendingTabSessionReplacement,
+} from "./tabRoutes";
 
 const DEFAULT_STORAGE_RESOURCE = {
   data: {
@@ -104,6 +108,7 @@ vi.mock("@/shared/ui/Select", () => ({
 
 afterEach(() => {
   vi.restoreAllMocks();
+  clearPendingTabSessionReplacement();
   testMockState.identity = null;
   testMockState.sessions = null;
   testMockState.storageDefaults = null;
@@ -457,6 +462,7 @@ describe("NewProblemDialog", () => {
       }));
       expect(create.mock.calls[0]?.[0]).not.toHaveProperty("replace_session_id");
       expect(create.mock.calls[0]?.[0]).not.toHaveProperty("replace_session_epoch");
+      expect(consumePendingTabSessionReplacement("session-a", "session-b")).toBe(false);
     } finally {
       await dispose();
     }
@@ -499,6 +505,8 @@ describe("NewProblemDialog", () => {
         replace_session_id: "session-active-b",
         replace_session_epoch: 7,
       }));
+      expect(consumePendingTabSessionReplacement("session-active-b", "scratch-session")).toBe(true);
+      expect(consumePendingTabSessionReplacement("session-active-b", "scratch-session")).toBe(false);
     } finally {
       await dispose();
     }

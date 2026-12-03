@@ -295,10 +295,65 @@ export function bindShownTabRouteSessionId(
   return shown;
 }
 
+interface PendingTabSessionReplacement {
+  readonly fromSessionId: string | null;
+  readonly toSessionId: string;
+}
+
+let pendingTabSessionReplacement: PendingTabSessionReplacement | null = null;
+
+/**
+ * Records a one-shot in-place session replacement (`replace_current: true`)
+ * so `TabRouteSync` updates the address bar with `replaceState` instead of
+ * pushing the retired session's URL onto browser history.
+ */
+export function markPendingTabSessionReplacement(
+  fromSessionId: string | null,
+  toSessionId: string,
+): void {
+  const normalizedTo = toSessionId.trim();
+  if (!normalizedTo) {
+    pendingTabSessionReplacement = null;
+    return;
+  }
+  pendingTabSessionReplacement = {
+    fromSessionId: fromSessionId?.trim() || null,
+    toSessionId: normalizedTo,
+  };
+}
+
+/**
+ * Consumes a pending in-place session replacement when the transition from
+ * `fromSessionId` to `toSessionId` matches the recorded replacement.
+ */
+export function consumePendingTabSessionReplacement(
+  fromSessionId: string | null,
+  toSessionId: string,
+): boolean {
+  const pending = pendingTabSessionReplacement;
+  if (!pending) return false;
+  const normalizedTo = toSessionId.trim();
+  if (!normalizedTo || pending.toSessionId !== normalizedTo) return false;
+  const normalizedFrom = fromSessionId?.trim() || null;
+  if (
+    pending.fromSessionId !== null &&
+    normalizedFrom !== null &&
+    pending.fromSessionId !== normalizedFrom
+  ) {
+    return false;
+  }
+  pendingTabSessionReplacement = null;
+  return true;
+}
+
+export function clearPendingTabSessionReplacement(): void {
+  pendingTabSessionReplacement = null;
+}
+
 /**
  * Whether moving from the address in the bar to `next` adds a history entry.
- * Switching tabs does; resolving an alias, a session renamed in place, or
- * leaving a tab that was closed only corrects the address.
+ * Switching tabs does; resolving an alias, a session renamed or replaced in
+ * place, or leaving a tab that was closed only corrects the address.
  */
 export function tabRouteChangePushes(
   current: TabRoute,
@@ -306,7 +361,9 @@ export function tabRouteChangePushes(
   openPorts: readonly number[],
   closedPreview: string | null = null,
   closedAnalyzeTab: string | null = null,
+  replacedSession = false,
 ): boolean {
+  if (replacedSession) return false;
   if (current.kind === "preview" && current.id === closedPreview) return false;
   if (current.kind === "analyze" && current.id === closedAnalyzeTab) return false;
   const currentKey = tabRouteKey(current);

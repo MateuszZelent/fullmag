@@ -117,7 +117,7 @@ pub async fn create(
             old_ctx
                 .current_live_session_epoch
                 .fetch_add(1, Ordering::AcqRel);
-            let _ = old_ctx.closed_tx.send(true);
+            old_ctx.closed_tx.send_replace(true);
             state.cancel_session_projector(&old_id);
             state.evict_session_router(&old_id);
             replaced_old_id = Some(old_id);
@@ -276,7 +276,7 @@ pub async fn delete_session(
     *ctx.current_live_state.write().await = None;
     ctx.current_live_session_epoch
         .fetch_add(1, Ordering::AcqRel);
-    let _ = ctx.closed_tx.send(true);
+    ctx.closed_tx.send_replace(true);
     state.remove_live_session(&session_id);
     Ok(StatusCode::NO_CONTENT)
 }

@@ -32,6 +32,7 @@ const DEFAULT_API_HOST: &str = "127.0.0.1";
 const DEFAULT_API_HOST: &str = LOCALHOST_HTTP_HOST;
 
 static RESOLVED_API_PORT: OnceLock<u16> = OnceLock::new();
+static RESOLVED_API_PORT_EXPLICIT: OnceLock<bool> = OnceLock::new();
 
 /// Private manager input is legal only for a fresh development authoring hub.
 /// Check before preparing a script or touching startup state.
@@ -55,6 +56,10 @@ const EXE_SUFFIX: &str = "";
 
 pub(crate) fn api_port() -> u16 {
     *RESOLVED_API_PORT.get().expect("API port not yet resolved")
+}
+
+fn api_port_is_explicit() -> bool {
+    RESOLVED_API_PORT_EXPLICIT.get().copied().unwrap_or(false)
 }
 
 fn api_host_from_configured(configured: Option<&str>) -> String {
@@ -142,51 +147,57 @@ pub(crate) fn internal_live_api_url(path: &str) -> String {
     )
 }
 
-pub(crate) fn resolve_api_port() -> Result<u16> {
+fn resolve_api_port_with_origin() -> Result<(u16, bool)> {
     if let Ok(raw) = std::env::var("FULLMAG_API_PORT") {
         let raw = raw.trim();
         let port = raw
             .parse::<u16>()
             .with_context(|| format!("FULLMAG_API_PORT must be a valid u16 port, got '{raw}'"))?;
         if port == 0 {
-            return Ok(0);
+            return Ok((0, true));
         }
         if std::env::var_os("FULLMAG_ATTACHED_SESSION_ID").is_some() {
             // The scratch supervisor already verified this API before spawning
             // the attached child.  Re-reading the large OpenAPI document here
             // races with the first live snapshot on busy local Windows hosts.
-            return Ok(port);
+            return Ok((port, true));
         }
-        if api_bridge_is_ready(port) || port_is_bindable(port) {
-            return Ok(port);
+        if api_bridge_is_ready_explicit(port) || port_is_bindable(port) {
+            return Ok((port, true));
         }
         bail!("requested FULLMAG_API_PORT={port} is not bindable and does not serve a compatible fullmag-api");
     }
 
-    if api_bridge_is_ready(8081) || port_is_bindable(8081) {
-        return Ok(8081);
+    // Auto port discovery: never transmit FULLMAG_API_AUTH_TOKEN while scanning
+    // unpinned candidate ports. Only unauthenticated discovery probes are sent
+    // during port selection.
+    if api_bridge_is_ready_for_discovery(8081) || port_is_bindable(8081) {
+        return Ok((8081, false));
     }
 
     const CANDIDATE_API_PORTS: &[u16] = &[8080, 8082, 8083, 8084, 8085, 8086, 8087, 8088, 8089];
     for &port in CANDIDATE_API_PORTS {
-        if api_bridge_is_ready(port) {
-            return Ok(port);
+        if api_bridge_is_ready_for_discovery(port) {
+            return Ok((port, false));
         }
         if port_is_bindable(port) {
-            return Ok(port);
+            return Ok((port, false));
         }
     }
-    allocate_ephemeral_api_port().with_context(|| {
+    let port = allocate_ephemeral_api_port().with_context(|| {
         format!(
             "no free API port found in {:?}, and ephemeral loopback port allocation failed",
             CANDIDATE_API_PORTS
         )
-    })
+    })?;
+    Ok((port, false))
 }
 
 pub(crate) fn init_api_port() -> Result<()> {
+    let (port, explicit) = resolve_api_port_with_origin()?;
+    let _ = RESOLVED_API_PORT_EXPLICIT.set(explicit);
     RESOLVED_API_PORT
-        .set(resolve_api_port()?)
+        .set(port)
         .map_err(|_| anyhow::anyhow!("API port already resolved"))
 }
 
@@ -214,12 +225,13 @@ fn resolve_headless_api_port_with(
 pub(crate) fn init_headless_api_port() -> Result<()> {
     let port = resolve_headless_api_port_with(
         std::env::var_os("FULLMAG_API_PORT").as_deref(),
-        api_bridge_is_ready,
+        api_bridge_is_ready_explicit,
     )?;
     init_api_port_explicit(port)
 }
 
 pub(crate) fn init_api_port_explicit(port: u16) -> Result<()> {
+    let _ = RESOLVED_API_PORT_EXPLICIT.set(true);
     RESOLVED_API_PORT
         .set(port)
         .map_err(|_| anyhow::anyhow!("API port already resolved"))
@@ -1506,7 +1518,7 @@ mod control_room_guard_tests {
             }
         });
 
-        let _ = super::api_openapi_is_compatible_with_identity(port, true);
+        let _ = super::api_openapi_is_compatible_with_policy(port, true, true, None);
         let resp = super::with_api_auth(
             super::current_live_api_client().get(format!("http://127.0.0.1:{port}/v2/sessions/current/status")),
         )
@@ -1529,6 +1541,160 @@ mod control_room_guard_tests {
                 "backend request missing expected Bearer header: {req}"
             );
         }
+    }
+
+    #[test]
+    fn api_auth_token_never_sent_to_foreign_healthz_or_unpinned_discovery_listener() {
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os(super::API_AUTH_TOKEN_ENV);
+        std::env::set_var(super::API_AUTH_TOKEN_ENV, "cli-secret-must-not-leak");
+
+        // 1. A foreign server that answers HTTP 200 on /healthz without Fullmag's
+        //    /healthz payload/identity MUST NEVER receive Authorization under any probe mode.
+        let foreign_listener =
+            TcpListener::bind((std::net::Ipv4Addr::from(super::LOOPBACK_V4_OCTETS), 0))
+                .expect("foreign listener should bind");
+        foreign_listener.set_nonblocking(true).unwrap();
+        let foreign_port = foreign_listener.local_addr().unwrap().port();
+        let foreign_stop = Arc::new(AtomicBool::new(false));
+        let foreign_stop_srv = Arc::clone(&foreign_stop);
+        let foreign_captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let foreign_captured_srv = Arc::clone(&foreign_captured);
+        let foreign_server = thread::spawn(move || {
+            while !foreign_stop_srv.load(Ordering::Acquire) {
+                match foreign_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0_u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        foreign_captured_srv
+                            .lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        assert!(!super::api_is_ready(foreign_port));
+        assert!(!super::api_bridge_is_ready_for_discovery(foreign_port));
+        assert!(!super::api_bridge_is_ready_explicit(foreign_port));
+        assert!(!super::api_bridge_is_ready_for_startup(foreign_port));
+
+        foreign_stop.store(true, Ordering::Release);
+        let _ = foreign_server.join();
+        {
+            let requests = foreign_captured.lock().unwrap();
+            assert!(!requests.is_empty(), "foreign server should have seen /healthz probes");
+            for req in requests.iter() {
+                assert!(
+                    req.starts_with("GET /healthz "),
+                    "foreign /healthz listener must not receive follow-up probes: {req}"
+                );
+                assert!(
+                    !req.to_ascii_lowercase().contains("authorization:"),
+                    "foreign /healthz listener MUST NEVER receive Authorization header: {req}"
+                );
+            }
+        }
+
+        // 2. Even a listener that mimics Fullmag's /healthz headers + JSON on an
+        //    unpinned candidate port scanned during auto-discovery MUST NEVER receive
+        //    the Authorization header.
+        let spoof_listener =
+            TcpListener::bind((std::net::Ipv4Addr::from(super::LOOPBACK_V4_OCTETS), 0))
+                .expect("spoof listener should bind");
+        spoof_listener.set_nonblocking(true).unwrap();
+        let spoof_port = spoof_listener.local_addr().unwrap().port();
+        let spoof_stop = Arc::new(AtomicBool::new(false));
+        let spoof_stop_srv = Arc::clone(&spoof_stop);
+        let spoof_captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let spoof_captured_srv = Arc::clone(&spoof_captured);
+        let spoof_server = thread::spawn(move || {
+            while !spoof_stop_srv.load(Ordering::Acquire) {
+                match spoof_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0_u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let is_healthz = req.starts_with("GET /healthz ");
+                        spoof_captured_srv.lock().unwrap().push(req);
+                        if is_healthz {
+                            let body = r#"{"status":"ok","service":"fullmag-api"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-api-contract-version: 1.0.0\r\nx-fullmag-api-instance: spoof-instance-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            );
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        assert!(super::api_is_ready(spoof_port));
+        assert!(!super::api_bridge_is_ready_for_discovery(spoof_port));
+
+        // By contrast, an explicitly configured / launcher-owned probe DOES authenticate
+        // after verifying /healthz identity (still keeping /healthz itself unauthenticated).
+        assert!(!super::api_bridge_is_ready_explicit(spoof_port));
+
+        spoof_stop.store(true, Ordering::Release);
+        let _ = spoof_server.join();
+
+        match previous {
+            Some(val) => std::env::set_var(super::API_AUTH_TOKEN_ENV, val),
+            None => std::env::remove_var(super::API_AUTH_TOKEN_ENV),
+        }
+
+        let spoof_requests = spoof_captured.lock().unwrap();
+        // Requests seen:
+        // [0] api_is_ready -> GET /healthz (no auth)
+        // [1] discovery -> GET /healthz (no auth)
+        // [2] discovery -> GET /v2/platform/openapi.json (NO auth!)
+        // [3] explicit -> GET /healthz (no auth)
+        // [4] explicit -> GET /v2/platform/openapi.json (WITH auth)
+        assert!(
+            spoof_requests.len() >= 5,
+            "expected discovery + explicit probes, got {:?}",
+            *spoof_requests
+        );
+        for req in &spoof_requests[..3] {
+            assert!(
+                !req.to_ascii_lowercase().contains("authorization:"),
+                "unpinned discovery probe MUST NEVER send Authorization header: {req}"
+            );
+        }
+        assert!(
+            spoof_requests[3].starts_with("GET /healthz ")
+                && !spoof_requests[3].to_ascii_lowercase().contains("authorization:"),
+            "explicit /healthz pre-check must remain unauthenticated: {}",
+            spoof_requests[3]
+        );
+        assert!(
+            spoof_requests[4].starts_with("GET /v2/platform/openapi.json ")
+                && spoof_requests[4]
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer cli-secret-must-not-leak"),
+            "explicit pinned probe after /healthz verification must send Authorization: {}",
+            spoof_requests[4]
+        );
     }
 
     #[test]
@@ -1738,7 +1904,7 @@ pub(crate) fn bootstrap_control_plane(
 
     let web_port = resolve_web_port(requested_port, &listen_port_file)?;
     let mut development_owner = None;
-    let api_child = if api_port() != 0 && api_bridge_is_ready(api_port()) {
+    let api_child = if api_port() != 0 && api_bridge_is_ready_for_resolved_port(api_port()) {
         if restore_from_stdin {
             bail!("private development restore requires a newly owned API; refusing API reuse");
         }
@@ -2346,29 +2512,83 @@ fn stop_control_room_frontend_processes(port: u16) {
     }
 }
 
-pub(crate) fn api_is_ready(port: u16) -> bool {
-    let addr = std::net::SocketAddr::from((LOOPBACK_V4_OCTETS, port));
-    let mut stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
-        Ok(stream) => stream,
-        Err(_) => return false,
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    if stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
-        return false;
-    }
-    let mut response = String::new();
-    if stream.read_to_string(&mut response).is_err() {
-        return false;
-    }
-    response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200")
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FullmagApiHealthIdentity {
+    instance_id: Option<String>,
 }
 
-fn api_bridge_is_ready(port: u16) -> bool {
-    api_bridge_is_ready_with_identity(port, false)
+fn header_value_case_insensitive<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    for line in headers.lines().skip(1) {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case(name) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn parse_fullmag_api_health_response(response: &str) -> Option<FullmagApiHealthIdentity> {
+    if !(response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200")) {
+        return None;
+    }
+    let (headers, body) = response.split_once("\r\n\r\n")?;
+    let document = serde_json::from_str::<serde_json::Value>(body.trim()).ok()?;
+    let object = document.as_object()?;
+    if object.get("status").and_then(serde_json::Value::as_str) != Some("ok")
+        || object.get("service").and_then(serde_json::Value::as_str) != Some("fullmag-api")
+    {
+        return None;
+    }
+    if let Some(contract) = header_value_case_insensitive(headers, "x-api-contract-version") {
+        if contract != "1.0.0" {
+            return None;
+        }
+    }
+    let instance_id =
+        header_value_case_insensitive(headers, "x-fullmag-api-instance").map(str::to_string);
+    Some(FullmagApiHealthIdentity { instance_id })
+}
+
+fn probe_fullmag_api_health(port: u16) -> Option<FullmagApiHealthIdentity> {
+    let addr = std::net::SocketAddr::from((LOOPBACK_V4_OCTETS, port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    parse_fullmag_api_health_response(&response)
+}
+
+pub(crate) fn api_is_ready(port: u16) -> bool {
+    probe_fullmag_api_health(port).is_some()
+}
+
+/// Probe an unpinned candidate port during auto-discovery. Never transmits
+/// `FULLMAG_API_AUTH_TOKEN` to an unverified listener.
+fn api_bridge_is_ready_for_discovery(port: u16) -> bool {
+    api_bridge_is_ready_with_policy(port, false, false)
+}
+
+/// Probe an explicitly configured `FULLMAG_API_PORT` backend. Still requires
+/// unauthenticated `/healthz` to confirm Fullmag identity before sending auth.
+fn api_bridge_is_ready_explicit(port: u16) -> bool {
+    api_bridge_is_ready_with_policy(port, false, true)
+}
+
+fn api_bridge_is_ready_for_resolved_port(port: u16) -> bool {
+    if api_port_is_explicit() {
+        api_bridge_is_ready_explicit(port)
+    } else {
+        api_bridge_is_ready_for_discovery(port)
+    }
 }
 
 // A freshly spawned API may be compiled directly with `cargo run` and thus
@@ -2376,7 +2596,7 @@ fn api_bridge_is_ready(port: u16) -> bool {
 // when its commit matches the launcher and the complete API contract matches;
 // reuse of an already listening process remains strict and fail-closed.
 fn api_bridge_is_ready_for_startup(port: u16) -> bool {
-    api_bridge_is_ready_with_identity(port, true)
+    api_bridge_is_ready_with_policy(port, true, true)
 }
 
 pub(crate) const API_AUTH_TOKEN_ENV: &str = "FULLMAG_API_AUTH_TOKEN";
@@ -2421,15 +2641,21 @@ pub(crate) fn with_api_auth(
     }
 }
 
-fn api_bridge_is_ready_with_identity(port: u16, allow_unknown_snapshot: bool) -> bool {
-    if !api_is_ready(port) {
+fn api_bridge_is_ready_with_policy(
+    port: u16,
+    allow_unknown_snapshot: bool,
+    allow_auth: bool,
+) -> bool {
+    let Some(health) = probe_fullmag_api_health(port) else {
         return false;
-    }
-    let openapi_ready = if allow_unknown_snapshot {
-        api_openapi_is_compatible_with_identity(port, true)
-    } else {
-        api_openapi_is_compatible(port)
     };
+    let send_auth = allow_auth && health.instance_id.is_some();
+    let openapi_ready = api_openapi_is_compatible_with_policy(
+        port,
+        allow_unknown_snapshot,
+        send_auth,
+        health.instance_id.as_deref(),
+    );
     if !openapi_ready {
         return false;
     }
@@ -2441,7 +2667,7 @@ fn api_bridge_is_ready_with_identity(port: u16, allow_unknown_snapshot: bool) ->
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
-    let token = api_auth_token_from_env();
+    let token = send_auth.then(api_auth_token_from_env).flatten();
     let request = build_api_bridge_probe_request(token.as_deref());
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
@@ -2458,11 +2684,12 @@ fn api_bridge_is_ready_with_identity(port: u16, allow_unknown_snapshot: bool) ->
         || response.starts_with("HTTP/1.0 422")
 }
 
-fn api_openapi_is_compatible(port: u16) -> bool {
-    api_openapi_is_compatible_with_identity(port, false)
-}
-
-fn api_openapi_is_compatible_with_identity(port: u16, allow_unknown_snapshot: bool) -> bool {
+fn api_openapi_is_compatible_with_policy(
+    port: u16,
+    allow_unknown_snapshot: bool,
+    allow_auth: bool,
+    expected_instance_id: Option<&str>,
+) -> bool {
     let addr = std::net::SocketAddr::from((LOOPBACK_V4_OCTETS, port));
     let mut stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
         Ok(stream) => stream,
@@ -2474,14 +2701,26 @@ fn api_openapi_is_compatible_with_identity(port: u16, allow_unknown_snapshot: bo
     // healthy API as incompatible.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
-    let token = api_auth_token_from_env();
+    let token = allow_auth.then(api_auth_token_from_env).flatten();
     let request = build_api_openapi_probe_request(token.as_deref());
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
     let mut response = String::new();
-    stream.read_to_string(&mut response).is_ok()
-        && api_openapi_response_is_compatible_with_identity(&response, allow_unknown_snapshot)
+    if stream.read_to_string(&mut response).is_err() {
+        return false;
+    }
+    if let Some(expected_instance) = expected_instance_id {
+        let Some((headers, _)) = response.split_once("\r\n\r\n") else {
+            return false;
+        };
+        if header_value_case_insensitive(headers, "x-fullmag-api-instance")
+            != Some(expected_instance)
+        {
+            return false;
+        }
+    }
+    api_openapi_response_is_compatible_with_identity(&response, allow_unknown_snapshot)
 }
 
 #[cfg(test)]

@@ -224,6 +224,15 @@ def _check_frontend_dev_liveness(
         raise RuntimeError(f"frontend TCP liveness failed: {error}") from error
 
 
+def _api_auth_token() -> str | None:
+    token = os.environ.get("FULLMAG_API_AUTH_TOKEN", "").strip()
+    if not token:
+        return None
+    if "\r" in token or "\n" in token:
+        raise RuntimeError("FULLMAG_API_AUTH_TOKEN contains invalid header characters")
+    return token
+
+
 def _check_backend_readiness(receipt_path: Path = BACKEND_RECEIPT_PATH) -> None:
     receipt = _read_bounded_json(
         receipt_path, "backend process-tree receipt", MAX_BACKEND_RECEIPT_BYTES
@@ -234,8 +243,17 @@ def _check_backend_readiness(receipt_path: Path = BACKEND_RECEIPT_PATH) -> None:
     with urllib.request.urlopen("http://127.0.0.1:8081/healthz", timeout=2) as response:
         if response.status != 200:
             raise RuntimeError("backend API is unavailable")
-    with urllib.request.urlopen(
+    headers = {"Accept": "application/json"}
+    api_auth_token = _api_auth_token()
+    if api_auth_token:
+        headers["Authorization"] = f"Bearer {api_auth_token}"
+    runtime_request = urllib.request.Request(
         "http://127.0.0.1:8081/v2/platform/runtime-service",
+        headers=headers,
+        method="GET",
+    )
+    with urllib.request.urlopen(
+        runtime_request,
         timeout=BACKEND_LIVENESS_TIMEOUT_SECONDS,
     ) as response:
         status = json.load(response)
