@@ -218,6 +218,14 @@ def observe_backend(process_sha, fence_sha, config_sha, group_host_id, commit, s
             raise ValueError("Invalid group ledger lock inode")
 
         def ledger_owner():
+            # The service can release the writer while idle. Keep a shared lock
+            # whenever it is available, otherwise authenticate the current writer.
+            try:
+                fcntl.flock(ledger_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                return
             owner_proc = proc / str(expected["pid"])
             device_inode = (
                 f"{os.major(lock_stat.st_dev):02x}:{os.minor(lock_stat.st_dev):02x}:{lock_stat.st_ino}"
