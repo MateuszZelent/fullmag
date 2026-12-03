@@ -7,15 +7,38 @@ import {
   Magnet,
   Sliders,
 } from "lucide-react";
-import { useCallback, useContext, useMemo } from "react";
+import { useCallback, useContext, useMemo, useState } from "react";
 
-import type { SceneResource } from "@/kernel/api/apiTypes";
+import {
+  PLATFORM_GPUS_PATH,
+  SESSION_GPU_RESERVATION_PATH,
+} from "@/kernel/api/apiPaths";
+import type {
+  GpuReservationResource,
+  PlatformGpuInventoryResource,
+  SceneResource,
+} from "@/kernel/api/apiTypes";
 import {
   runFdmGridRefreshOperation,
 } from "@/kernel/authoring/geometryLifecycleCommandContributions";
 import { KernelContext } from "@/kernel/KernelContext";
-import { usePlatformCapabilitiesResource } from "@/kernel/resources/runtimeExplorerResources";
+import {
+  usePlatformCapabilitiesResource,
+  usePlatformGpuInventoryResource,
+  useSessionGpuReservationResource,
+} from "@/kernel/resources/runtimeExplorerResources";
 import { useGpuTelemetryResource } from "@/kernel/resources/studyRuntimeResources";
+import {
+  SESSION_STATUS_RESOURCE_KEY,
+  useSessionResourceIdentity,
+} from "@/kernel/resources/useSessionStatus";
+import { GpuAllocationModeControl } from "@/shared/compute/GpuAllocationModeControl";
+import {
+  parseMinVramGiB,
+  validateGpuSelectionDraft,
+  type GpuSelectionDraft,
+} from "@/shared/compute/gpuSelectionModel";
+import { GpuTargetPicker } from "@/shared/compute/GpuTargetPicker";
 
 import type { InspectorPanelProps } from "../../inspectorTypes";
 import type { InspectorFact, InspectorNotice, InspectorSpec } from "../../template";
@@ -81,6 +104,8 @@ function ConnectedStudyExecutionInspectorPanel({
   selection,
 }: InspectorPanelProps) {
   const kernel = useContext(KernelContext);
+  const sessionIdentity = useSessionResourceIdentity();
+  const canSubscribeResources = hasSubscribableResourceStore(kernel);
   const {
     commitExecutionProfile,
     commitGlobalDraft,
@@ -94,9 +119,76 @@ function ConnectedStudyExecutionInspectorPanel({
     sessionScopeKey,
     stageDrafts,
   } = useKernelStudyAuthoring(selection);
+  const gpuInventory = usePlatformGpuInventoryResource({
+    enabled: canSubscribeResources,
+  });
+  const sessionGpuReservation = useSessionGpuReservationResource({
+    enabled: canSubscribeResources,
+  });
+  const [gpuReservationBusy, setGpuReservationBusy] = useState(false);
+  const [gpuReservationError, setGpuReservationError] = useState<string | null>(null);
 
-  const gpuTelemetry = useGpuTelemetryResource();
-  const platformCapabilities = usePlatformCapabilitiesResource();
+  const invalidateGpuViews = useCallback(() => {
+    if (!kernel) return;
+    const revision = `gpu-res:${Date.now()}`;
+    kernel.resources.invalidate(PLATFORM_GPUS_PATH, revision);
+    kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
+    kernel.resources.invalidatePrefix(SESSION_GPU_RESERVATION_PATH, revision);
+  }, [kernel]);
+
+  const handleReserveSessionGpu = useCallback(
+    async (gpuDraft: GpuSelectionDraft) => {
+      if (!kernel) return;
+      setGpuReservationBusy(true);
+      setGpuReservationError(null);
+      try {
+        const vram = parseMinVramGiB(gpuDraft.minVramGiB);
+        await kernel.api.sessions.current.reserveGpu(
+          {
+            selector: gpuDraft.selector,
+            device_uuids:
+              gpuDraft.selector === "any_compatible" ? [] : [...gpuDraft.deviceUuids],
+            selection_policy: gpuDraft.selectionPolicy,
+            min_vram_bytes: vram.bytes ?? null,
+          },
+          { sessionScopeKey: sessionScopeKey ?? undefined },
+        );
+        invalidateGpuViews();
+      } catch (cause) {
+        setGpuReservationError(
+          cause instanceof Error ? cause.message : "Unable to reserve GPU for session.",
+        );
+      } finally {
+        setGpuReservationBusy(false);
+      }
+    },
+    [invalidateGpuViews, kernel, sessionScopeKey],
+  );
+
+  const handleReleaseSessionGpu = useCallback(async () => {
+    if (!kernel) return;
+    setGpuReservationBusy(true);
+    setGpuReservationError(null);
+    try {
+      await kernel.api.sessions.current.releaseGpu({
+        sessionScopeKey: sessionScopeKey ?? undefined,
+      });
+      invalidateGpuViews();
+    } catch (cause) {
+      setGpuReservationError(
+        cause instanceof Error ? cause.message : "Unable to release GPU reservation.",
+      );
+    } finally {
+      setGpuReservationBusy(false);
+    }
+  }, [invalidateGpuViews, kernel, sessionScopeKey]);
+
+  const gpuTelemetry = useGpuTelemetryResource({
+    enabled: canSubscribeResources,
+  });
+  const platformCapabilities = usePlatformCapabilitiesResource({
+    enabled: canSubscribeResources,
+  });
 
   const hydratedBaseline = useMemo<StudyExecutionDraft>(
     () =>
@@ -142,7 +234,13 @@ function ConnectedStudyExecutionInspectorPanel({
 
   return (
     <StudyExecutionInspectorPanelView
+      activeGpuReservation={sessionGpuReservation.data?.reservation ?? null}
+      currentSessionId={sessionIdentity?.sessionId ?? null}
       globalDraftForPreview={globalDraft}
+      gpuInventory={gpuInventory.data}
+      gpuInventoryLoading={gpuInventory.status === "loading"}
+      gpuReservationBusy={gpuReservationBusy}
+      gpuReservationError={gpuReservationError}
       hydratedBaseline={hydratedBaseline}
       lastAuthoringError={lastAuthoringError}
       sceneData={sceneData}
@@ -157,28 +255,46 @@ function ConnectedStudyExecutionInspectorPanel({
           commitGlobalDraft,
         )
       }
+      onReleaseSessionGpu={handleReleaseSessionGpu}
+      onReserveSessionGpu={handleReserveSessionGpu}
     />
   );
 }
 
 function StudyExecutionInspectorPanelView({
+  activeGpuReservation = null,
+  currentSessionId = null,
   globalDraftForPreview,
+  gpuInventory = null,
+  gpuInventoryLoading = false,
+  gpuReservationBusy = false,
+  gpuReservationError = null,
   hydratedBaseline,
   lastAuthoringError = null,
   onApplyFdmGrid,
   onApplyProfile,
   onCommitExecution,
+  onReleaseSessionGpu,
+  onReserveSessionGpu,
   sceneData = null,
   selection,
   stageDrafts = [],
   testSnapshot,
 }: InspectorPanelProps & {
+  activeGpuReservation?: GpuReservationResource | null;
+  currentSessionId?: string | null;
   globalDraftForPreview?: StudyGlobalDraft;
+  gpuInventory?: PlatformGpuInventoryResource | null;
+  gpuInventoryLoading?: boolean;
+  gpuReservationBusy?: boolean;
+  gpuReservationError?: string | null;
   hydratedBaseline?: StudyExecutionDraft;
   lastAuthoringError?: string | null;
   onApplyFdmGrid?: () => Promise<void>;
   onApplyProfile?: (assignment: StudyExecutionProfileAssignment) => Promise<boolean>;
   onCommitExecution?: (draft: StudyExecutionDraft) => Promise<boolean>;
+  onReleaseSessionGpu?: () => Promise<void>;
+  onReserveSessionGpu?: (draft: GpuSelectionDraft) => Promise<void>;
   sceneData?: SceneResource | null;
   stageDrafts?: readonly StudyStageDraft[];
   testSnapshot?: StudyExecutionTestSnapshot;
@@ -338,6 +454,27 @@ function StudyExecutionInspectorPanelView({
             },
           });
         }
+        if (draft.requestedDevice !== "cpu" && gpuInventory) {
+          const gpuErr = validateGpuSelectionDraft(
+            draft.gpuSelection,
+            gpuInventory,
+            currentSessionId,
+          );
+          if (gpuErr) {
+            list.push({
+              id: "gpu-selection-invalid",
+              tone: "err",
+              text: gpuErr,
+            });
+          }
+        }
+        if (gpuReservationError) {
+          list.push({
+            id: "gpu-reservation-err",
+            tone: "err",
+            text: gpuReservationError,
+          });
+        }
         return list;
       },
       sections: [
@@ -405,6 +542,48 @@ function StudyExecutionInspectorPanelView({
               type: "readonly",
               showWhen: (d) => d.requestedDevice === "auto" || d.requestedDevice === "gpu",
               format: (d) => resolveEffectiveDeviceDisplay(d).readoutValue,
+            },
+            {
+              type: "custom",
+              wide: true,
+              showWhen: (d) =>
+                d.requestedDevice !== "cpu" &&
+                (gpuInventory !== null || gpuInventoryLoading || activeGpuReservation !== null),
+              render: (ctx) => (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <GpuTargetPicker
+                    value={ctx.draft.gpuSelection}
+                    onChange={(next) => ctx.setField("gpuSelection", next)}
+                    inventory={gpuInventory}
+                    loading={gpuInventoryLoading}
+                    disabled={ctx.draft.executionProfileBound}
+                    currentSessionId={currentSessionId}
+                    legend="CUDA GPU selection"
+                  />
+                  <GpuAllocationModeControl
+                    mode={ctx.draft.gpuSelection.allocationMode}
+                    onModeChange={(allocationMode) =>
+                      ctx.setField("gpuSelection", {
+                        ...ctx.draft.gpuSelection,
+                        allocationMode,
+                      })
+                    }
+                    disabled={ctx.draft.executionProfileBound}
+                    activeReservation={activeGpuReservation}
+                    busy={gpuReservationBusy}
+                    onReserveNow={
+                      onReserveSessionGpu
+                        ? () => void onReserveSessionGpu(ctx.draft.gpuSelection)
+                        : undefined
+                    }
+                    onReleaseNow={
+                      onReleaseSessionGpu
+                        ? () => void onReleaseSessionGpu()
+                        : undefined
+                    }
+                  />
+                </div>
+              ),
             },
             {
               key: "precision",
@@ -754,16 +933,24 @@ function StudyExecutionInspectorPanelView({
       },
     }),
     [
+      activeGpuReservation,
       adaptiveWorkflowError,
       baseline.executionProfileBound,
       baseline.sessionDiscretization,
       canSubscribeResources,
+      currentSessionId,
       formatDiscretizationFact,
       globalDraftForPreview,
+      gpuInventory,
+      gpuInventoryLoading,
+      gpuReservationBusy,
+      gpuReservationError,
       lastAuthoringError,
       onApplyFdmGrid,
       onApplyProfile,
       onCommitExecution,
+      onReleaseSessionGpu,
+      onReserveSessionGpu,
       sceneData,
       stageDrafts,
       testSnapshot,

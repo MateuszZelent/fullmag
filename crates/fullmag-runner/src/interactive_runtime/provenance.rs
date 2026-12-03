@@ -87,6 +87,7 @@ pub(crate) fn cpu_execution_provenance(plan: &FdmPlanIR) -> Result<ExecutionProv
         resolved_realization: None,
         resolved_linear_solver: None,
         fdm_cpu_native_hpc: None,
+        gpu_selection: None,
     })
 }
 
@@ -189,6 +190,7 @@ pub(crate) fn cuda_execution_provenance(
         resolved_realization: None,
         resolved_linear_solver: None,
         fdm_cpu_native_hpc: None,
+        gpu_selection: None,
     })
 }
 
@@ -339,6 +341,7 @@ pub(crate) fn fem_gpu_execution_provenance(
         resolved_realization: None,
         resolved_linear_solver: None,
         fdm_cpu_native_hpc: None,
+        gpu_selection: None,
     };
     crate::relaxation::apply_energy_minimizer_provenance(&mut provenance, plan.relaxation.as_ref());
     Ok(provenance)

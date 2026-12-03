@@ -83,7 +83,7 @@ pub fn plan_antenna_field_only_carrier(
             notes: if retained {
                 vec!["antenna_retained_current_field_inspection:no_fresh_transport:no_magnetic_dofs:no_llg_execution".into()]
             } else { vec!["antenna_field_only_carrier:no_magnetic_dofs:no_llg_execution".into()] },
-            integrator_resolution: None, physics_graph: None, fem_eigen_execution_resolution: None,
+            integrator_resolution: None, physics_graph: None, fem_eigen_execution_resolution: None, gpu_selection: None,
         },
     })
 }

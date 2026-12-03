@@ -962,6 +962,8 @@ podglądu. Tensor zachowuje dziewięć komponentów i dotychczasowe projekcje.
 Capability resources have distinct scopes:
 
 - `platform/capabilities`: process/runtime/server-level capability matrix.
+- `platform/gpus` & `platform/gpus/recommend` (ADR 0090): live host physical GPU inventory (canonical UUID, CUDA visibility ordinal, compute capability, compiled CUDA architecture compatibility, VRAM/utilization/temperature telemetry, active reservations) and stateless deterministic placement recommendation preview.
+- `sessions/current/gpu-reservation` (`GET`, `PUT`, `DELETE`, ADR 0090): active session GPU reservation resource (acquire/update/release exclusive session GPU lease, invalidating subscribers via WebSocket `resource.batch_changed`). `GET /v2/sessions/current/status` carries only a thin `gpu_reservation` summary and `run.resolved_gpu_*` fields, keeping full GPU telemetry and candidate evaluations in `platform/gpus`.
 - `sessions/current/status.capabilities`: the only UI gating source for the active session.
 - `meshing/capabilities`: meshing policy/build feature matrix only; it must not drive global UI gating.
 

@@ -8,6 +8,7 @@ import { tauriInvoke } from "@/kernel/persistence/ProjectDocumentController";
 import {
   usePlatformCapabilitiesResource,
   usePlatformComputeNodesResource,
+  usePlatformGpuInventoryResource,
 } from "@/kernel/resources/runtimeExplorerResources";
 import { useCpuTelemetryResource, useGpuTelemetryResource } from "@/kernel/resources/studyRuntimeResources";
 
@@ -57,6 +58,7 @@ export function useComputeProbe(): ComputeProbeController {
   const cpu = useCpuTelemetryResource();
   const gpu = useGpuTelemetryResource();
   const capabilities = usePlatformCapabilitiesResource();
+  const platformGpus = usePlatformGpuInventoryResource();
   const nodeInventoryResource = usePlatformComputeNodesResource();
   const nodeInventoryData = nodeInventoryResource.data;
   const nodeInventoryStatus = nodeInventoryResource.status;
@@ -164,6 +166,7 @@ export function useComputeProbe(): ComputeProbeController {
   const { refetch: refetchCpu } = cpu;
   const { refetch: refetchGpu } = gpu;
   const { refetch: refetchCapabilities } = capabilities;
+  const { refetch: refetchPlatformGpus } = platformGpus;
   const { refetch: refetchNodeInventory } = nodeInventoryResource;
   const updateNodePolicy = useCallback(async (
     nodeId: string,
@@ -192,9 +195,10 @@ export function useComputeProbe(): ComputeProbeController {
     refetchCpu();
     refetchGpu();
     refetchCapabilities();
+    refetchPlatformGpus();
     refetchNodeInventory();
     setDesktopRefreshId((id) => id + 1);
-  }, [refetchCpu, refetchGpu, refetchCapabilities, refetchNodeInventory]);
+  }, [refetchCpu, refetchGpu, refetchCapabilities, refetchPlatformGpus, refetchNodeInventory]);
 
   // Sampling owns no extra cache or transport. Hidden windows do not request samples.
   useEffect(() => {
@@ -224,7 +228,12 @@ export function useComputeProbe(): ComputeProbeController {
 
   const compute = useMemo<ComputeProbeState>(() => {
     if (!gpu.data && gpu.status === "loading" && !desktop) return undefined;
-    const runtime = computeFromTelemetry(cpu.data, gpu.data, capabilities.data);
+    const runtime = computeFromTelemetry(
+      cpu.data,
+      gpu.data,
+      capabilities.data,
+      platformGpus.data,
+    );
     if (runtime) return runtime;
     if (desktop) return {
       ...desktop,
@@ -236,7 +245,7 @@ export function useComputeProbe(): ComputeProbeController {
     if (cpu.status === "loading" || gpu.status === "loading" ||
       (needsDesktop && desktop === undefined)) return undefined;
     return null;
-  }, [cpu.data, cpu.status, gpu.data, gpu.status, capabilities.data, desktop, needsDesktop]);
+  }, [cpu.data, cpu.status, gpu.data, gpu.status, capabilities.data, platformGpus.data, desktop, needsDesktop]);
 
   const resources = [cpu, gpu, capabilities];
   const usingDesktop = needsDesktop && Boolean(desktop);

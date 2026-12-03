@@ -1900,6 +1900,7 @@ mod live_retirement_router_tests {
                 replace_session_epoch: None,
                 create_new_slot: false,
                 output_storage: None,
+                gpu_selection: None,
             }),
         )
         .await
@@ -2048,6 +2049,7 @@ mod scratch_session_lifecycle_tests {
                 replace_session_epoch: None,
                 create_new_slot: false,
                 output_storage: None,
+                gpu_selection: None,
             }),
         )
         .await
@@ -2073,6 +2075,7 @@ mod scratch_session_lifecycle_tests {
                 replace_session_epoch: None,
                 create_new_slot: false,
                 output_storage: None,
+                gpu_selection: None,
             }),
         )
         .await
@@ -2272,6 +2275,7 @@ mod scratch_session_lifecycle_tests {
                 replace_session_epoch: None,
                 create_new_slot: false,
                 output_storage: None,
+                gpu_selection: None,
             }),
         )
         .await
@@ -2370,6 +2374,7 @@ mod scratch_session_lifecycle_tests {
                     replace_session_epoch: None,
                     create_new_slot: false,
                     output_storage: None,
+                    gpu_selection: None,
                 }),
             )
             .await
@@ -3091,6 +3096,7 @@ async fn run_api_server() {
         development_restart_transport: router_v2::handlers::platform::development_transport::DevelopmentRestartTransportConfig::from_environment(),
         development_consumer_readiness: Default::default(),
         local_compute_operator_token: router_v2::middleware::compute_operator_auth::local_compute_operator_token_from_environment().map(Arc::<str>::from),
+        gpu_reservations: fullmag_runner::gpu_reservations::GpuReservationRegistry::open_default(),
         repo_root: repo_root.clone(),
         submit_store_root: run_intent_persistence::configured_submit_store_root(
             &repo_root,
@@ -4423,6 +4429,18 @@ mod authoring_grid_heartbeat_tests {
 }
 
 pub(crate) async fn reset_current_live_session_resources(state: &AppState) {
+    let outgoing_session_id = state
+        .current_live_state
+        .read()
+        .await
+        .as_ref()
+        .map(|snap| snap.session.session_id.clone());
+    if let Some(session_id) = outgoing_session_id {
+        let _ = state.gpu_reservations.release_by_owner(
+            fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
+            &session_id,
+        );
+    }
     *state.current_display_selection.write().await = CurrentDisplaySelection::default();
     *state.current_display_presentation.write().await = DisplayPresentationState::default();
     state

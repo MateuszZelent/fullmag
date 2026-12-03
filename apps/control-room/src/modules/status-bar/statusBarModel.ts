@@ -13,6 +13,9 @@ export interface StatusBarRunReadback {
   resolved_precision?: string | null;
   resolved_engine_id?: string | null;
   resolved_runtime_family?: string | null;
+  resolved_gpu_uuid?: string | null;
+  resolved_gpu_name?: string | null;
+  resolved_gpu_ordinal?: number | null;
   resolved_fallback?: {
     occurred?: boolean | null;
     original_engine?: string | null;
@@ -20,6 +23,12 @@ export interface StatusBarRunReadback {
     reason?: string | null;
     message?: string | null;
   } | null;
+}
+
+export interface StatusBarGpuReservationReadback {
+  gpu_name?: string | null;
+  gpu_uuid?: string | null;
+  gpu_ordinal_hint?: number | null;
 }
 
 export interface StatusBarMethodReadback {
@@ -178,21 +187,29 @@ export function buildStatusBarEngineModel(
   run: StatusBarRunReadback | null | undefined,
   solverState?: string | null,
   userSolvePhase?: RuntimeUserSolvePhase | null,
+  gpuReservation?: StatusBarGpuReservationReadback | null,
 ): StatusBarEngineModel {
   const phase = userSolvePhase ?? null;
   const awaitingCompute = phase === "awaiting_user_solve";
+  const reservedGpuShort = formatShortGpuBadge(gpuReservation?.gpu_name);
   if (!run) {
     if (phase) {
+      const baseDetail = phase === "preparing_model"
+        ? "Compute held until preparation is published"
+        : "explicit Compute required";
       return {
         awaitingCompute,
-        detail: phase === "preparing_model"
-          ? "Compute held until preparation is published"
-          : "explicit Compute required",
+        detail: reservedGpuShort ? `${baseDetail} · ${reservedGpuShort} reserved` : baseDetail,
         label: formatRuntimeUserSolvePhaseLabel(phase),
         state: "pending",
-        title: phase === "preparing_model"
-          ? "The runtime reported accepted_preparation_pending. Compute stays held until the prepared model is published."
-          : "The model is materialized and the runtime waits for an explicit Compute. Nothing is solved automatically.",
+        title: [
+          phase === "preparing_model"
+            ? "The runtime reported accepted_preparation_pending. Compute stays held until the prepared model is published."
+            : "The model is materialized and the runtime waits for an explicit Compute. Nothing is solved automatically.",
+          ...(gpuReservation?.gpu_uuid
+            ? [`reserved_gpu=${gpuReservation.gpu_name ?? gpuReservation.gpu_uuid} (${gpuReservation.gpu_uuid})`]
+            : []),
+        ].join("\n"),
         tone: "neutral",
       };
     }
@@ -209,10 +226,15 @@ export function buildStatusBarEngineModel(
     }
     return {
       awaitingCompute: false,
-      detail: "no active run",
+      detail: reservedGpuShort ? `${reservedGpuShort} reserved` : "no active run",
       label: "Engine not started",
       state: "pending",
-      title: "The simulation method is selected separately. No active engine run has started.",
+      title: [
+        "The simulation method is selected separately. No active engine run has started.",
+        ...(gpuReservation?.gpu_uuid
+          ? [`reserved_gpu=${gpuReservation.gpu_name ?? gpuReservation.gpu_uuid} (${gpuReservation.gpu_uuid})`]
+          : []),
+      ].join("\n"),
       tone: "neutral",
     };
   }
@@ -221,6 +243,8 @@ export function buildStatusBarEngineModel(
   const resolvedBackend = normalizeToken(run.resolved_backend);
   const resolvedDevice = normalizeToken(run.resolved_device);
   const resolvedPrecision = normalizeToken(run.resolved_precision);
+  const resolvedGpuName = formatShortGpuBadge(run.resolved_gpu_name);
+  const resolvedGpuUuid = normalizeToken(run.resolved_gpu_uuid);
   const requestedBackend = normalizeToken(run.requested_backend);
   const requestedDevice = normalizeToken(run.requested_device);
   const requestedPrecision = normalizeToken(run.requested_precision);
@@ -239,7 +263,7 @@ export function buildStatusBarEngineModel(
   };
   const mismatch = describeExecutionMismatch(tokens);
   const label = formatRequestedResolvedLabel(tokens, hasResolvedRuntime);
-  const executionDetail =
+  const baseExecutionDetail =
     fallback?.detail ??
     mismatch?.detail ??
     engine?.detail ??
@@ -248,6 +272,12 @@ export function buildStatusBarEngineModel(
       : hasResolvedRuntime
         ? "runtime resolved"
         : pendingRuntimeDetail(requestedBackend, requestedDevice));
+  const gpuTag = resolvedGpuName
+    ? `${resolvedGpuName}${run.resolved_gpu_ordinal != null ? ` (#${run.resolved_gpu_ordinal})` : ""}`
+    : reservedGpuShort
+      ? `${reservedGpuShort} reserved`
+      : null;
+  const executionDetail = gpuTag ? `${baseExecutionDetail} · ${gpuTag}` : baseExecutionDetail;
   const detail = phase
     ? `${formatRuntimeUserSolvePhaseLabel(phase)} · ${executionDetail}`
     : executionDetail;
@@ -272,12 +302,27 @@ export function buildStatusBarEngineModel(
       `resolved_precision=${resolvedPrecision ?? "unpublished"}`,
       `resolved_engine_id=${engineId ?? "unresolved"}`,
       `resolved_runtime_family=${family ?? "unresolved"}`,
+      ...(resolvedGpuUuid
+        ? [`resolved_gpu=${run.resolved_gpu_name ?? resolvedGpuUuid} (${resolvedGpuUuid})`]
+        : []),
+      ...(gpuReservation?.gpu_uuid
+        ? [`reserved_gpu=${gpuReservation.gpu_name ?? gpuReservation.gpu_uuid} (${gpuReservation.gpu_uuid})`]
+        : []),
       `resolved_fallback=${fallback?.title ?? "none"}`,
       ...(mismatch ? [`execution_mismatch=${mismatch.title}`] : []),
       ...(phase ? [`user_solve_phase=${phase}`] : []),
     ].join("\n"),
     tone: mismatch || fallback ? "warning" : "neutral",
   };
+}
+
+function formatShortGpuBadge(name: string | null | undefined): string | null {
+  const token = normalizeToken(name);
+  if (!token) return null;
+  return token
+    .replace(/^NVIDIA\s+GeForce\s+/i, "")
+    .replace(/^NVIDIA\s+/i, "")
+    .trim();
 }
 
 interface ExecutionIntentTokens {

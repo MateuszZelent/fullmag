@@ -699,6 +699,7 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         development_restart_transport: Default::default(),
         development_consumer_readiness: Default::default(),
         local_compute_operator_token: None,
+        gpu_reservations: fullmag_runner::gpu_reservations::GpuReservationRegistry::in_memory(),
         repo_root: PathBuf::from("."),
         submit_store_root: None,
         readonly_result_archive: None,
@@ -1221,6 +1222,7 @@ async fn session_previews_coexist_with_live_run_and_close_independently() {
                 replace_session_epoch: None,
                 create_new_slot: false,
                 output_storage: None,
+                gpu_selection: None,
             },
         )
         .unwrap();
@@ -1412,6 +1414,7 @@ async fn model_readiness_reports_all_empty_scene_blockers_in_stable_order() {
                     replace_session_epoch: None,
                     create_new_slot: false,
                     output_storage: None,
+                    gpu_selection: None,
                 },
             )
             .expect("empty scratch scene"),
@@ -1998,8 +2001,8 @@ async fn create_scratch_session_preserves_fdm_gpu_precision_without_runtime_clai
 async fn create_scratch_session_rejects_unsupported_precision_lanes_without_state() {
     for (backend, device, precision) in [
         ("fdm", "cpu", "single"), ("fem", "cpu", "single"),
-        ("fem", "gpu", "single"),
-        ("fdm", "gpu", "mixed"), ("fdm", "auto", "single"),
+        ("fem", "gpu", "single"), ("fem", "auto", "single"),
+        ("fdm", "gpu", "mixed"),
     ] {
         let state = test_app_state();
         let app = build_v2_router().with_state(state.clone());
@@ -2143,6 +2146,7 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
                 replace_session_epoch: None,
                 create_new_slot: false,
                 output_storage: None,
+                gpu_selection: None,
             }),
         )
         .await
@@ -2167,6 +2171,7 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
                 replace_session_epoch: None,
                 create_new_slot: false,
                 output_storage: None,
+                gpu_selection: None,
             }),
         )
         .await
@@ -3223,6 +3228,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 fixed_timestep: Some(1.0e-13),
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: None,
                 relax_alpha: None,
                 mesh_options: None,
@@ -3267,6 +3273,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 fixed_timestep: None,
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: None,
                 relax_alpha: None,
                 mesh_options: None,
@@ -3311,6 +3318,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 fixed_timestep: None,
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: None,
                 relax_alpha: None,
                 mesh_options: None,
@@ -3489,6 +3497,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         development_restart_transport: Default::default(),
         development_consumer_readiness: Default::default(),
         local_compute_operator_token: None,
+        gpu_reservations: fullmag_runner::gpu_reservations::GpuReservationRegistry::in_memory(),
         repo_root: repo_root.clone(),
         submit_store_root: Some(repo_root.join("submit-store")),
         readonly_result_archive: None,
@@ -9804,6 +9813,7 @@ async fn completed_rotated_dmi_scalar_preview_uses_plan_gated_manifest_fallback(
             integrator_resolution: None,
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
         },
     };
     snapshot.metadata = Some(serde_json::json!({ "execution_plan": plan }).into());
@@ -26469,6 +26479,7 @@ async fn commands_endpoint_rejects_resource_revision_precondition_mismatches() {
                 fixed_timestep: None,
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: None,
                 relax_alpha: None,
                 mesh_options: None,
@@ -27012,6 +27023,7 @@ async fn command_detail_endpoint_exposes_stage_state_linkage() {
                 fixed_timestep: None,
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: Some("llg_overdamped".into()),
                 relax_alpha: None,
                 mesh_options: None,
@@ -49306,7 +49318,7 @@ fn openapi_session_creation_declares_typed_request_and_outcomes() {
     );
     assert_eq!(
         schemas["ScratchSessionDevice"]["enum"],
-        serde_json::json!(["cpu", "gpu"])
+        serde_json::json!(["auto", "cpu", "gpu"])
     );
     assert_eq!(
         schemas["ScratchSessionPrecision"]["enum"],
@@ -50287,6 +50299,7 @@ fn openapi_status_schema_remains_thin_and_owned() {
         "energies".to_string(),
         "metrics".to_string(),
         "solver_energy_current_available".to_string(),
+        "gpu_reservation".to_string(),
     ]);
     assert_eq!(
         status_props, expected,
@@ -60815,3 +60828,440 @@ async fn multi_session_unsynced_user_file_fms_export_renders_edited_scene_not_st
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn multi_session_concurrent_create_and_targeted_replace_preserve_gpu_selection_and_reservations() {
+    use fullmag_runner::gpu_reservations::{GpuReservationOwnerKind, GpuReservationRequest};
+    use std::sync::atomic::Ordering;
+
+    let state = test_app_state();
+    let app = crate::router_v2::build_v2_app(state.clone());
+
+    let gpu_uuid_a = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
+    let gpu_uuid_b = "GPU-29800bbf-865d-2464-c143-8caef386f74a";
+    let missing_gpu_uuid = "GPU-00000000-0000-0000-0000-000000000099";
+
+    // 1. Create Session A (FEM GPU double) with required GPU UUID A
+    let resp_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Concurrent GPU A",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "create_new_slot": true,
+                        "gpu_selection": {
+                            "selector": "required",
+                            "device_uuids": [gpu_uuid_a],
+                            "selection_policy": "most_free_vram",
+                            "allocation_mode": "on_compute"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), StatusCode::CREATED);
+    let session_a = body_json(resp_a).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Create Session B concurrently (FDM auto single) with allow_list GPU selection
+    let resp_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Concurrent GPU B",
+                        "backend": "fdm",
+                        "device": "auto",
+                        "precision": "single",
+                        "create_new_slot": true,
+                        "gpu_selection": {
+                            "selector": "allow_list",
+                            "device_uuids": [gpu_uuid_a, gpu_uuid_b],
+                            "selection_policy": "least_utilized",
+                            "allocation_mode": "on_compute",
+                            "vram_per_device_bytes": 4_294_967_296_u64
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), StatusCode::CREATED);
+    let session_b = body_json(resp_b).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(session_a, session_b);
+
+    // 3. Verify both sessions maintain isolated gpu_selection in their study resources
+    let study_a_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{session_a}/model/study"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(study_a_res.status(), StatusCode::OK);
+    let study_a = body_json(study_a_res).await;
+    assert_eq!(study_a["gpu_selection"]["selector"], "required");
+    assert_eq!(study_a["gpu_selection"]["device_uuids"], serde_json::json!([gpu_uuid_a]));
+    assert_eq!(study_a["gpu_selection"]["selection_policy"], "most_free_vram");
+
+    let study_b_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{session_b}/model/study"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(study_b_res.status(), StatusCode::OK);
+    let study_b = body_json(study_b_res).await;
+    assert_eq!(study_b["gpu_selection"]["selector"], "allow_list");
+    assert_eq!(
+        study_b["gpu_selection"]["device_uuids"],
+        serde_json::json!([gpu_uuid_a, gpu_uuid_b])
+    );
+    assert_eq!(study_b["gpu_selection"]["selection_policy"], "least_utilized");
+    assert_eq!(
+        study_b["gpu_selection"]["vram_per_device_bytes"],
+        4_294_967_296_u64
+    );
+
+    // 4. Register distinct session-scoped GPU reservations for Session A and Session B
+    state
+        .gpu_reservations
+        .reserve(GpuReservationRequest {
+            gpu_uuid: gpu_uuid_a.to_string(),
+            gpu_name: "Test GPU A".to_string(),
+            gpu_ordinal_hint: Some(0),
+            owner_kind: GpuReservationOwnerKind::Session,
+            owner_id: session_a.clone(),
+            owner_label: "Session A".to_string(),
+            api_instance_id: Some(state.request_scope_instance_id.clone()),
+            ttl_ms: None,
+            replace_owner_reservations: true,
+        })
+        .expect("reserve GPU A for Session A");
+    state
+        .gpu_reservations
+        .reserve(GpuReservationRequest {
+            gpu_uuid: gpu_uuid_b.to_string(),
+            gpu_name: "Test GPU B".to_string(),
+            gpu_ordinal_hint: Some(1),
+            owner_kind: GpuReservationOwnerKind::Session,
+            owner_id: session_b.clone(),
+            owner_label: "Session B".to_string(),
+            api_instance_id: Some(state.request_scope_instance_id.clone()),
+            ttl_ms: None,
+            replace_owner_reservations: true,
+        })
+        .expect("reserve GPU B for Session B");
+
+    let res_a_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{session_a}/gpu-reservation"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_a_get.status(), StatusCode::OK);
+    let res_a_body = body_json(res_a_get).await;
+    assert_eq!(res_a_body["session_id"], session_a);
+    assert_eq!(res_a_body["reservation"]["gpu_uuid"], gpu_uuid_a);
+
+    let res_b_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{session_b}/gpu-reservation"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_b_get.status(), StatusCode::OK);
+    let res_b_body = body_json(res_b_get).await;
+    assert_eq!(res_b_body["session_id"], session_b);
+    assert_eq!(res_b_body["reservation"]["gpu_uuid"], gpu_uuid_b);
+
+    let session_b_ctx = state
+        .get_live_session(&session_b)
+        .expect("session B must be registered");
+    let session_b_epoch = session_b_ctx
+        .current_live_session_epoch
+        .load(Ordering::Acquire);
+
+    // 5. Targeted replacement with STALE epoch must fail closed and keep Session B + its GPU reservation intact
+    let stale_replace = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Stale Replace B",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "replace_current": true,
+                        "replace_session_id": session_b,
+                        "replace_session_epoch": session_b_epoch + 42,
+                        "gpu_selection": {
+                            "selector": "required",
+                            "device_uuids": [gpu_uuid_b],
+                            "selection_policy": "highest_compute_capability",
+                            "allocation_mode": "session_reserved"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_replace.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        state
+            .gpu_reservations
+            .find_for_owner(GpuReservationOwnerKind::Session, &session_b)
+            .unwrap()
+            .expect("stale epoch conflict must not release Session B's GPU reservation")
+            .gpu_uuid,
+        gpu_uuid_b
+    );
+
+    // 6. Targeted replacement whose session_reserved GPU acquisition fails MUST restore Session B's reservation and keep Session B alive
+    let failed_gpu_replace = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Failed Reserve Replace B",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "replace_current": true,
+                        "replace_session_id": session_b,
+                        "replace_session_epoch": session_b_epoch,
+                        "gpu_selection": {
+                            "selector": "required",
+                            "device_uuids": [missing_gpu_uuid],
+                            "selection_policy": "auto",
+                            "allocation_mode": "session_reserved"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            failed_gpu_replace.status(),
+            StatusCode::BAD_REQUEST | StatusCode::SERVICE_UNAVAILABLE
+        ),
+        "expected deterministic failure reserving nonexistent GPU, got {}",
+        failed_gpu_replace.status()
+    );
+    assert_eq!(
+        state
+            .gpu_reservations
+            .find_for_owner(GpuReservationOwnerKind::Session, &session_b)
+            .unwrap()
+            .expect("failed GPU reservation on replace must restore Session B's prior reservation")
+            .gpu_uuid,
+        gpu_uuid_b
+    );
+    let b_still_alive = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{session_b}/status"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_still_alive.status(), StatusCode::OK);
+    assert_eq!(
+        session_b_ctx
+            .current_live_session_epoch
+            .load(Ordering::Acquire),
+        session_b_epoch
+    );
+
+    // 7. Targeted replacement of Session B with matching epoch + new GPU selection succeeds,
+    //    releases Session B's old GPU reservation, leaves Session A and its GPU reservation untouched
+    let replaced_b_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Replaced GPU B2",
+                        "backend": "fem",
+                        "device": "gpu",
+                        "precision": "double",
+                        "create_new_slot": false,
+                        "replace_current": true,
+                        "replace_session_id": session_b,
+                        "replace_session_epoch": session_b_epoch,
+                        "gpu_selection": {
+                            "selector": "required",
+                            "device_uuids": [gpu_uuid_b],
+                            "selection_policy": "highest_compute_capability",
+                            "allocation_mode": "on_compute"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replaced_b_res.status(), StatusCode::CREATED);
+    let session_b2 = body_json(replaced_b_res).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(session_b2, session_b);
+    assert_ne!(session_b2, session_a);
+
+    // Old Session B is gone and its GPU reservation was released
+    assert!(state
+        .gpu_reservations
+        .find_for_owner(GpuReservationOwnerKind::Session, &session_b)
+        .unwrap()
+        .is_none());
+    let old_b_status = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{session_b}/status"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_b_status.status(), StatusCode::NOT_FOUND);
+
+    // Session A and its GPU reservation + study gpu_selection are untouched
+    assert_eq!(
+        state
+            .gpu_reservations
+            .find_for_owner(GpuReservationOwnerKind::Session, &session_a)
+            .unwrap()
+            .expect("replacing Session B must not release Session A's GPU reservation")
+            .gpu_uuid,
+        gpu_uuid_a
+    );
+    let study_a_after = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v2/sessions/{session_a}/model/study"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(study_a_after["gpu_selection"]["selection_policy"], "most_free_vram");
+    assert_eq!(
+        study_a_after["gpu_selection"]["device_uuids"],
+        serde_json::json!([gpu_uuid_a])
+    );
+
+    // Replacement Session B2 carries the new GPU selection
+    let study_b2_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{session_b2}/model/study"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(study_b2_res.status(), StatusCode::OK);
+    let study_b2 = body_json(study_b2_res).await;
+    assert_eq!(study_b2["gpu_selection"]["selector"], "required");
+    assert_eq!(
+        study_b2["gpu_selection"]["device_uuids"],
+        serde_json::json!([gpu_uuid_b])
+    );
+    assert_eq!(
+        study_b2["gpu_selection"]["selection_policy"],
+        "highest_compute_capability"
+    );
+
+    // 8. Deleting Session A releases Session A's GPU reservation while leaving Session B2 active
+    let del_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v2/sessions/{session_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_a.status(), StatusCode::NO_CONTENT);
+    assert!(state
+        .gpu_reservations
+        .find_for_owner(GpuReservationOwnerKind::Session, &session_a)
+        .unwrap()
+        .is_none());
+    let b2_status = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/{session_b2}/status"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b2_status.status(), StatusCode::OK);
+}
+
+#[path = "tests_multi_gpu.rs"]
+mod multi_gpu_tests;

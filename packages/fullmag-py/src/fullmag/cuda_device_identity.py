@@ -207,4 +207,12 @@ def legacy_cuda_binding(ordinal: int) -> dict[str, object]:
     return result
 
 
-__all__ = ["legacy_cuda_binding"]
+def discover_cuda_device_uuids() -> tuple[str, ...] | None:
+    """Return process-visible CUDA device UUIDs in ordinal order, or None if unavailable."""
+    discovery = _get_discovery()
+    if discovery.resolution_error is not None:
+        return None
+    return discovery.device_uuids
+
+
+__all__ = ["discover_cuda_device_uuids", "legacy_cuda_binding"]

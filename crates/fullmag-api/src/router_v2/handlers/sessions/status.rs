@@ -83,7 +83,7 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Result<Json<LiveS
         state.current_live_session_epoch.load(Ordering::Acquire),
     )?;
 
-    let response = build_live_status(
+    let mut response = build_live_status(
         state.current_workspace_root.as_path(),
         snapshot,
         &display_sel,
@@ -96,6 +96,12 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Result<Json<LiveS
         command_completion_revision,
         connectivity,
     );
+    response.gpu_reservation =
+        crate::router_v2::handlers::sessions::gpu_reservation::session_gpu_reservation_summary(
+            &state,
+            &snapshot.session.session_id,
+            snapshot.scene_document.as_ref(),
+        );
     drop(guard);
     crate::validate_current_live_request_context(&state, &request_context).await?;
     Ok(Json(response))
@@ -287,6 +293,9 @@ pub(crate) fn build_live_status(
                 .unwrap_or_else(|| "explicit_device_request".to_string()),
             calibration_id: crossover.and_then(|decision| decision.calibration_id.clone()),
             selection_confidence: crossover.and_then(|decision| decision.confidence),
+            resolved_gpu_uuid: extract_run_gpu_field(snapshot, "resolved_gpu_uuid"),
+            resolved_gpu_name: extract_run_gpu_field(snapshot, "resolved_gpu_name"),
+            resolved_gpu_ordinal: extract_run_gpu_ordinal(snapshot),
         }
     });
 
@@ -457,7 +466,30 @@ pub(crate) fn build_live_status(
         energies,
         solver_energy_current_available,
         metrics,
+        gpu_reservation: None,
     }
+}
+
+fn extract_run_gpu_selection_meta(snapshot: &SessionStateResponse) -> Option<&serde_json::Map<String, Value>> {
+    let meta = snapshot.metadata.as_deref()?;
+    meta.get("execution")
+        .and_then(|exec| exec.get("gpu_selection"))
+        .or_else(|| meta.get("gpu_selection"))
+        .and_then(Value::as_object)
+}
+
+fn extract_run_gpu_field(snapshot: &SessionStateResponse, field: &str) -> Option<String> {
+    extract_run_gpu_selection_meta(snapshot)
+        .and_then(|obj| obj.get(field))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn extract_run_gpu_ordinal(snapshot: &SessionStateResponse) -> Option<u32> {
+    extract_run_gpu_selection_meta(snapshot)
+        .and_then(|obj| obj.get("resolved_cuda_ordinal"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
 }
 
 pub(crate) fn lifecycle_contract(

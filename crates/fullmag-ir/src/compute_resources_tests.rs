@@ -137,3 +137,38 @@ fn tagged_resource_variants_preserve_valid_wire_round_trips() {
         assert_eq!(serde_json::to_value(decoded).unwrap(), value);
     }
 }
+
+#[test]
+fn gpu_selection_policy_and_allocation_mode_round_trip_and_omit_defaults() {
+    let default_gpu: GpuResourcesIR = serde_json::from_value(json!({
+        "selector": "any_compatible",
+        "device_uuids": [],
+        "devices_per_task": 1
+    }))
+    .unwrap();
+    assert_eq!(default_gpu.selection_policy, GpuSelectionPolicyIR::Auto);
+    assert_eq!(default_gpu.allocation_mode, GpuAllocationModeIR::OnCompute);
+    let encoded_default = serde_json::to_value(&default_gpu).unwrap();
+    assert!(encoded_default.get("selection_policy").is_none());
+    assert!(encoded_default.get("allocation_mode").is_none());
+
+    let custom_value = json!({
+        "schema_version": COMPUTE_RESOURCES_SCHEMA,
+        "gpu": {
+            "selector": "allow_list",
+            "device_uuids": ["GPU-00000000-0000-4000-8000-000000000001", "GPU-00000000-0000-4000-8000-000000000002"],
+            "devices_per_task": 1,
+            "vram_per_device_bytes": 4294967296_u64,
+            "selection_policy": "most_free_vram",
+            "allocation_mode": "session_reserved"
+        }
+    });
+    let decoded: ComputeResourcesIR = serde_json::from_value(custom_value.clone()).unwrap();
+    decoded.validate().unwrap();
+    let gpu = decoded.gpu.as_ref().unwrap();
+    assert_eq!(gpu.selection_policy, GpuSelectionPolicyIR::MostFreeVram);
+    assert_eq!(gpu.allocation_mode, GpuAllocationModeIR::SessionReserved);
+    let reencoded = serde_json::to_value(&decoded).unwrap();
+    assert_eq!(reencoded["gpu"]["selection_policy"], "most_free_vram");
+    assert_eq!(reencoded["gpu"]["allocation_mode"], "session_reserved");
+}

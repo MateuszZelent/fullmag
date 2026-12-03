@@ -11,9 +11,11 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  Cpu,
   Database,
   FolderOpen,
   Layers,
+  Lock,
   ShieldCheck,
   XCircle,
 } from "lucide-react";
@@ -21,6 +23,7 @@ import {
 import {
   MODEL_READINESS_PATH,
   MODEL_SCENE_PATH,
+  PLATFORM_GPUS_PATH,
   PLATFORM_OUTPUT_STORAGE_PATH,
   SESSION_CURRENT_PATH,
   SESSIONS_PATH,
@@ -28,6 +31,7 @@ import {
 import type {
   OutputStorageDefaultsRequest,
   PlatformCapabilitiesResource,
+  PlatformGpuInventoryResource,
 } from "../api/apiTypes";
 import { useKernel } from "../KernelContext";
 import { remoteBackends } from "../remote/remoteBackends";
@@ -50,9 +54,19 @@ import {
   resolveNewProblemBlockingReasons,
   resolveNewProblemExecution,
   type NewProblemBackend,
+  type NewProblemDevicePreference,
   type NewProblemPrecision,
   type NewProblemQuickAction,
 } from "./newProblemExecution";
+import { GpuAllocationModeControl } from "@/shared/compute/GpuAllocationModeControl";
+import {
+  DEFAULT_GPU_SELECTION_DRAFT,
+  formatGpuShortName,
+  gpuSelectionDraftToWire,
+  validateGpuSelectionDraft,
+  type GpuSelectionDraft,
+} from "@/shared/compute/gpuSelectionModel";
+import { GpuTargetPicker } from "@/shared/compute/GpuTargetPicker";
 import {
   joinStoragePath,
   newSimulationStorage,
@@ -150,6 +164,33 @@ function useNewProblemCapabilities(open: boolean): PlatformCapabilitiesResource 
   return open ? capabilities : null;
 }
 
+function useNewProblemGpuInventory(open: boolean): PlatformGpuInventoryResource | null {
+  const kernel = useKernel();
+  const [inventory, setInventory] = useState<PlatformGpuInventoryResource | null>(null);
+  const fetchGpus = kernel.api?.platform?.gpus;
+
+  useEffect(() => {
+    if (!open || typeof fetchGpus !== "function") return;
+    const controller = new AbortController();
+    let active = true;
+    void fetchGpus({ signal: controller.signal })
+      .then((result) => {
+        if (active && result && Array.isArray(result.devices)) {
+          setInventory(result);
+        }
+      })
+      .catch(() => {
+        // Keep GPU picker optional when the endpoint is unavailable or unserved in mocks.
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [open, fetchGpus]);
+
+  return open ? inventory : null;
+}
+
 export function NewProblemDialog({
   hasActiveSession,
   initialBackend = "fdm",
@@ -165,11 +206,18 @@ export function NewProblemDialog({
   const activeSessionIdentity = useSessionResourceIdentity();
   const defaults = useOutputStorageDefaults(open);
   const capabilities = useNewProblemCapabilities(open);
+  const gpuInventory = useNewProblemGpuInventory(open);
   const projectDocument = useProjectDocumentSnapshot();
   const blockingSummaryId = useId();
   const [timestamp] = useState(() => simulationTimestamp(new Date()));
   const [backend, setBackend] = useState<NewProblemBackend>(initialBackend);
   const [precision, setPrecision] = useState<NewProblemPrecision>("double");
+  const [preferredDevice, setPreferredDevice] = useState<
+    NewProblemDevicePreference | undefined
+  >(undefined);
+  const [gpuSelection, setGpuSelection] = useState<GpuSelectionDraft>(
+    DEFAULT_GPU_SELECTION_DRAFT,
+  );
   const [name, setName] = useState(() => `Simulation ${timestamp.replace("_", " ")}`);
   const [nameTouched, setNameTouched] = useState(false);
   const [outputTouched, setOutputTouched] = useState(false);
@@ -237,15 +285,39 @@ export function NewProblemDialog({
   const hasDirtyProject =
     projectDocument.state === "ready" && projectDocument.resource.dirty;
   const replaceCurrent = hasActiveSession && sessionMode === "replace";
+  const targetSessionId =
+    activeSessionIdentity?.sessionId ??
+    (typeof kernel.api.getActiveSessionId === "function"
+      ? kernel.api.getActiveSessionId()
+      : null);
+  const gpuReservationOwnerId = replaceCurrent ? targetSessionId : null;
   const mustConfirmReplacement = replaceCurrent || hasDirtyProject;
   const disabled = pending || browsing || creationAccepted;
-  const execution = resolveNewProblemExecution(backend, precision, capabilities);
+  const execution = resolveNewProblemExecution(
+    backend,
+    precision,
+    capabilities,
+    preferredDevice,
+  );
+  const detectedGpuCount = gpuInventory?.devices.length ?? 0;
+  const recommendedGpuDevice = gpuInventory?.devices.find(
+    (d) => d.uuid === gpuInventory.recommended_gpu_uuid,
+  );
+  const gpuControlsActive =
+    preferredDevice === "gpu" ||
+    preferredDevice === "auto" ||
+    (execution.creationDevice === "gpu" && detectedGpuCount > 0);
+  const gpuSelectionError =
+    gpuControlsActive && execution.canCreate
+      ? validateGpuSelectionDraft(gpuSelection, gpuInventory, gpuReservationOwnerId)
+      : null;
 
   const blockingReasons = resolveNewProblemBlockingReasons({
     creationAccepted,
     execution,
     folderError,
     formatAvailable,
+    gpuSelectionError,
     hasManualOutputParent,
     hasStorageBase: Boolean(base),
     mustConfirmReplacement,
@@ -358,11 +430,6 @@ export function NewProblemDialog({
     setPending(true);
     setError(null);
     try {
-      const targetSessionId =
-        activeSessionIdentity?.sessionId ??
-        (typeof kernel.api.getActiveSessionId === "function"
-          ? kernel.api.getActiveSessionId()
-          : null);
       const rawScopeEpoch = activeSessionIdentity?.requestScopeEpoch ?? null;
       const scopeEpochTail =
         rawScopeEpoch && rawScopeEpoch.includes(":")
@@ -371,12 +438,22 @@ export function NewProblemDialog({
       const parsedEpoch = scopeEpochTail ? Number(scopeEpochTail.trim()) : Number.NaN;
       const targetSessionEpoch =
         Number.isSafeInteger(parsedEpoch) && parsedEpoch >= 0 ? parsedEpoch : null;
+      const requestDevice = execution.sessionRequestDevice ?? execution.creationDevice;
+      const includeGpuSelection =
+        requestDevice !== "cpu" &&
+        (preferredDevice === "gpu" ||
+          preferredDevice === "auto" ||
+          gpuSelection.selector !== "any_compatible" ||
+          gpuSelection.allocationMode === "session_reserved" ||
+          gpuSelection.selectionPolicy !== "auto" ||
+          gpuSelection.minVramGiB.trim().length > 0);
+      const gpuWire = includeGpuSelection ? gpuSelectionDraftToWire(gpuSelection) : null;
       const outcome = await createProblemWithPendingFormGuard(
         kernel.api.sessions,
         kernel.pendingForms,
         {
           backend,
-          device: execution.creationDevice,
+          device: requestDevice,
           name: name.trim(),
           precision,
           create_new_slot: !replaceCurrent,
@@ -386,6 +463,19 @@ export function NewProblemDialog({
             ? {
                 ...(targetSessionId ? { replace_session_id: targetSessionId } : {}),
                 ...(targetSessionEpoch !== null ? { replace_session_epoch: targetSessionEpoch } : {}),
+              }
+            : {}),
+          ...(gpuWire
+            ? {
+                gpu_selection: {
+                  selector: gpuWire.selector,
+                  device_uuids: gpuWire.device_uuids,
+                  selection_policy: gpuWire.selection_policy,
+                  allocation_mode: gpuWire.allocation_mode,
+                  ...(gpuWire.vram_per_device_bytes !== undefined
+                    ? { vram_per_device_bytes: gpuWire.vram_per_device_bytes }
+                    : {}),
+                },
               }
             : {}),
         },
@@ -417,6 +507,9 @@ export function NewProblemDialog({
       kernel.resources.invalidatePrefix(SESSION_CURRENT_PATH, revision);
       kernel.resources.invalidate(MODEL_SCENE_PATH, revision);
       kernel.resources.invalidate(MODEL_READINESS_PATH, revision);
+      if (gpuWire) {
+        kernel.resources.invalidate(PLATFORM_GPUS_PATH, revision);
+      }
       const warnings: string[] = [];
       if (outcome.draftsPreserved || outcome.finalizationError) {
         warnings.push("Review your preserved Inspector changes before continuing.");
@@ -600,7 +693,12 @@ export function NewProblemDialog({
                       { label: "Single (f32)", value: "single" },
                     ]}
                     value={precision}
-                    onValueChange={setPrecision}
+                    onValueChange={(nextPrecision) => {
+                      setPrecision(nextPrecision);
+                      if (nextPrecision === "single" && preferredDevice === "cpu") {
+                        setPreferredDevice(undefined);
+                      }
+                    }}
                   />
                   <div
                     className="fm-new-problem__precision-overview"
@@ -663,6 +761,96 @@ export function NewProblemDialog({
                     <p className="fm-new-problem__field-error" role="status">
                       {execution.blockingTitle} {execution.blockingDetail}
                     </p>
+                  ) : null}
+                </fieldset>
+                <fieldset className="fm-new-problem__field fm-new-problem__fieldset">
+                  <legend className="fm-new-problem__legend">Execution device</legend>
+                  <SegmentedControl
+                    aria-label="Execution device"
+                    disabled={disabled}
+                    options={[
+                      {
+                        label: "CPU",
+                        value: "cpu",
+                        disabled: !execution.devices[0].available,
+                      },
+                      { label: "Auto", value: "auto" },
+                      {
+                        label: "GPU (CUDA)",
+                        value: "gpu",
+                        disabled: !execution.devices[1].available,
+                      },
+                    ]}
+                    value={preferredDevice ?? execution.sessionRequestDevice ?? "cpu"}
+                    onValueChange={(value) =>
+                      setPreferredDevice(value as NewProblemDevicePreference)
+                    }
+                  />
+                  {!gpuControlsActive && detectedGpuCount > 0 ? (
+                    <div className="fm-gpu-picker__recommendation" role="status">
+                      <Cpu size={14} className="fm-gpu-picker__recommendation-icon" aria-hidden="true" />
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6, flex: 1 }}>
+                        <span>
+                          {detectedGpuCount} NVIDIA {detectedGpuCount === 1 ? "GPU" : "GPUs"} detected
+                          {recommendedGpuDevice
+                            ? ` (recommended: ${formatGpuShortName(recommendedGpuDevice.name)})`
+                            : ""}
+                          .
+                        </span>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            disabled={disabled}
+                            onClick={() => {
+                              setPreferredDevice("auto");
+                              setGpuSelection((current) => ({
+                                ...current,
+                                allocationMode: "on_compute",
+                              }));
+                            }}
+                          >
+                            Use GPU (Auto)
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            disabled={disabled}
+                            onClick={() => {
+                              setPreferredDevice("gpu");
+                              setGpuSelection((current) => ({
+                                ...current,
+                                allocationMode: "session_reserved",
+                              }));
+                            }}
+                          >
+                            <Lock size={11} aria-hidden="true" />
+                            Reserve GPU for session
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+                  {gpuControlsActive ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      <GpuTargetPicker
+                        value={gpuSelection}
+                        onChange={setGpuSelection}
+                        inventory={gpuInventory}
+                        disabled={disabled}
+                        currentSessionId={gpuReservationOwnerId}
+                        legend="CUDA GPU selection"
+                      />
+                      <GpuAllocationModeControl
+                        mode={gpuSelection.allocationMode}
+                        onModeChange={(allocationMode) =>
+                          setGpuSelection((current) => ({ ...current, allocationMode }))
+                        }
+                        disabled={disabled}
+                      />
+                    </div>
                   ) : null}
                 </fieldset>
                 <fieldset className="fm-new-problem__field fm-new-problem__fieldset">

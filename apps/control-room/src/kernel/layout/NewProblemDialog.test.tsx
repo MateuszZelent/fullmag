@@ -4,11 +4,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MODEL_READINESS_PATH,
   MODEL_SCENE_PATH,
+  PLATFORM_GPUS_PATH,
   SESSIONS_PATH,
   SESSION_CURRENT_PATH,
   PLATFORM_OUTPUT_STORAGE_PATH,
 } from "../api/apiPaths";
-import type { PlatformCapabilitiesResource } from "../api/apiTypes";
+import type {
+  PlatformCapabilitiesResource,
+  PlatformGpuInventoryResource,
+} from "../api/apiTypes";
 import { PendingFormRegistry } from "../authoring/PendingFormRegistry";
 import { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
@@ -569,6 +573,356 @@ describe("NewProblemDialog", () => {
       await dispose();
     }
   });
+
+  it("surfaces multi-GPU hardware banner and submits session_reserved GPU selection when reserved", async () => {
+    const create = vi.fn(async () => createResponse(3, "session-gpu-reserved"));
+    const gpus: PlatformGpuInventoryResource = {
+      schema_version: "fullmag.platform_gpus.v1",
+      status: "available",
+      sample_time_unix_ms: 1_700_000_000_000,
+      compiled_cuda_architectures: ["86-real"],
+      devices: [
+        {
+          uuid: "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f",
+          host_index: 0,
+          cuda_ordinal: 0,
+          name: "NVIDIA GeForce RTX 3080",
+          pci_bus_id: "0000:09:00.0",
+          compute_capability: "8.6",
+          compute_capability_major: 8,
+          compute_capability_minor: 6,
+          memory_total_bytes: 10 * 1024 ** 3,
+          memory_free_bytes: 9 * 1024 ** 3,
+          memory_used_bytes: 1 * 1024 ** 3,
+          utilization_gpu_percent: 2,
+          utilization_memory_percent: 1,
+          temperature_c: 42,
+          arch_compatible: true,
+          policy_allowed: true,
+          eligibility: "available",
+          eligibility_reason: "Eligible",
+          score: 85,
+        },
+        {
+          uuid: "GPU-29800bbf-865d-2464-c143-8caef386f74a",
+          host_index: 1,
+          cuda_ordinal: null,
+          name: "NVIDIA GeForce RTX 2080 Ti",
+          pci_bus_id: "0000:41:00.0",
+          compute_capability: "7.5",
+          compute_capability_major: 7,
+          compute_capability_minor: 5,
+          memory_total_bytes: 11 * 1024 ** 3,
+          memory_free_bytes: 11 * 1024 ** 3,
+          memory_used_bytes: 0,
+          utilization_gpu_percent: 0,
+          utilization_memory_percent: 0,
+          temperature_c: 32,
+          arch_compatible: false,
+          arch_compatibility_reason: "sm_75 is incompatible with 86-real",
+          policy_allowed: true,
+          eligibility: "incompatible_architecture",
+          eligibility_reason: "sm_75 is incompatible with 86-real",
+          score: 0,
+        },
+      ],
+      active_reservations: [],
+      recommended_gpu_uuid: "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f",
+      recommendation_reason: "Selected GPU 0 (RTX 3080)",
+    };
+
+    const { body, dispose, invalidations } = await mountDialog({ create, gpus });
+
+    try {
+      expect(body.textContent).toContain("2 NVIDIA GPUs detected (recommended: RTX 3080)");
+
+      await act(async () => findButton(body, "Reserve GPU for session").click());
+
+      expect(body.textContent).toContain("Preparation preview · GPU · Double precision");
+      expect(body.textContent).toContain("RTX 3080");
+      expect(body.textContent).toContain("sm_75 incompatible");
+
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          backend: "fdm",
+          device: "gpu",
+          precision: "double",
+          gpu_selection: expect.objectContaining({
+            selector: "any_compatible",
+            selection_policy: "auto",
+            allocation_mode: "session_reserved",
+          }),
+        }),
+      );
+      expect(invalidations.invalidate).toHaveBeenCalledWith(
+        PLATFORM_GPUS_PATH,
+        "session:session-gpu-reserved",
+      );
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("creates a concurrent session slot with explicit GPU selection without targeting active session replacement", async () => {
+    testMockState.identity = {
+      requestScopeEpoch: "api-1:4",
+      sessionEpoch: "epoch-a",
+      sessionId: "session-a",
+    };
+    const create = vi.fn(async () => createResponse(2, "session-concurrent-gpu"));
+    const gpu0Uuid = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
+    const gpu1Uuid = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const gpus: PlatformGpuInventoryResource = {
+      schema_version: "fullmag.platform_gpus.v1",
+      status: "available",
+      sample_time_unix_ms: 1_700_000_000_000,
+      compiled_cuda_architectures: ["86-real", "89-real"],
+      devices: [
+        {
+          uuid: gpu0Uuid,
+          host_index: 0,
+          cuda_ordinal: 0,
+          name: "NVIDIA GeForce RTX 3080",
+          pci_bus_id: "0000:09:00.0",
+          compute_capability: "8.6",
+          compute_capability_major: 8,
+          compute_capability_minor: 6,
+          memory_total_bytes: 10 * 1024 ** 3,
+          memory_free_bytes: 9 * 1024 ** 3,
+          memory_used_bytes: 1 * 1024 ** 3,
+          utilization_gpu_percent: 4,
+          utilization_memory_percent: 2,
+          temperature_c: 42,
+          arch_compatible: true,
+          policy_allowed: true,
+          eligibility: "reserved_by_other",
+          eligibility_reason: "Reserved by Session A",
+          score: 0,
+          reservation: {
+            reservation_id: "res-a",
+            gpu_uuid: gpu0Uuid,
+            gpu_name: "NVIDIA GeForce RTX 3080",
+            gpu_ordinal_hint: 0,
+            owner_kind: "session",
+            owner_id: "session-a",
+            owner_label: "Session A",
+            created_at_unix_ms: 1_700_000_000_000,
+            heartbeat_at_unix_ms: 1_700_000_000_000,
+            expires_at_unix_ms: 1_700_000_900_000,
+          },
+        },
+        {
+          uuid: gpu1Uuid,
+          host_index: 1,
+          cuda_ordinal: 1,
+          name: "NVIDIA GeForce RTX 4090",
+          pci_bus_id: "0000:41:00.0",
+          compute_capability: "8.9",
+          compute_capability_major: 8,
+          compute_capability_minor: 9,
+          memory_total_bytes: 24 * 1024 ** 3,
+          memory_free_bytes: 23 * 1024 ** 3,
+          memory_used_bytes: 1 * 1024 ** 3,
+          utilization_gpu_percent: 1,
+          utilization_memory_percent: 1,
+          temperature_c: 35,
+          arch_compatible: true,
+          policy_allowed: true,
+          eligibility: "available",
+          eligibility_reason: "Eligible",
+          score: 96,
+        },
+      ],
+      active_reservations: [
+        {
+          reservation_id: "res-a",
+          gpu_uuid: gpu0Uuid,
+          gpu_name: "NVIDIA GeForce RTX 3080",
+          gpu_ordinal_hint: 0,
+          owner_kind: "session",
+          owner_id: "session-a",
+          owner_label: "Session A",
+          created_at_unix_ms: 1_700_000_000_000,
+          heartbeat_at_unix_ms: 1_700_000_000_000,
+          expires_at_unix_ms: 1_700_000_900_000,
+        },
+      ],
+      recommended_gpu_uuid: gpu1Uuid,
+      recommendation_reason: "Selected GPU 1 (RTX 4090)",
+    };
+
+    const { body, dispose, invalidations } = await mountDialog({
+      create,
+      gpus,
+      hasActiveSession: true,
+    });
+
+    try {
+      await act(async () => findButton(body, "Reserve GPU for session").click());
+      await act(async () => findRadio(body, "Specific GPU").click());
+
+      expect(findButton(body, "Create simulation").disabled).toBe(false);
+
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          backend: "fdm",
+          device: "gpu",
+          precision: "double",
+          create_new_slot: true,
+          replace_current: false,
+          gpu_selection: {
+            selector: "required",
+            device_uuids: [gpu1Uuid],
+            selection_policy: "auto",
+            allocation_mode: "session_reserved",
+          },
+        }),
+      );
+      expect(create.mock.calls[0]?.[0]).not.toHaveProperty("replace_session_id");
+      expect(create.mock.calls[0]?.[0]).not.toHaveProperty("replace_session_epoch");
+      expect(consumePendingTabSessionReplacement("session-a", "session-concurrent-gpu")).toBe(
+        false,
+      );
+      expect(invalidations.invalidate).toHaveBeenCalledWith(
+        PLATFORM_GPUS_PATH,
+        "session:session-concurrent-gpu",
+      );
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("submits targeted session replacement with GPU selection and allows self-replacing the session's reserved GPU", async () => {
+    testMockState.identity = {
+      requestScopeEpoch: "api-1:7",
+      sessionEpoch: "epoch-active-7",
+      sessionId: "session-active-b",
+    };
+    const create = vi.fn(async () => createResponse(4, "session-replaced-gpu"));
+    const gpu0Uuid = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
+    const gpus: PlatformGpuInventoryResource = {
+      schema_version: "fullmag.platform_gpus.v1",
+      status: "available",
+      sample_time_unix_ms: 1_700_000_000_000,
+      compiled_cuda_architectures: ["86-real"],
+      devices: [
+        {
+          uuid: gpu0Uuid,
+          host_index: 0,
+          cuda_ordinal: 0,
+          name: "NVIDIA GeForce RTX 3080",
+          pci_bus_id: "0000:09:00.0",
+          compute_capability: "8.6",
+          compute_capability_major: 8,
+          compute_capability_minor: 6,
+          memory_total_bytes: 10 * 1024 ** 3,
+          memory_free_bytes: 9 * 1024 ** 3,
+          memory_used_bytes: 1 * 1024 ** 3,
+          utilization_gpu_percent: 4,
+          utilization_memory_percent: 2,
+          temperature_c: 42,
+          arch_compatible: true,
+          policy_allowed: true,
+          eligibility: "reserved_by_other",
+          eligibility_reason: "Reserved by Session B",
+          score: 0,
+          reservation: {
+            reservation_id: "res-b",
+            gpu_uuid: gpu0Uuid,
+            gpu_name: "NVIDIA GeForce RTX 3080",
+            gpu_ordinal_hint: 0,
+            owner_kind: "session",
+            owner_id: "session-active-b",
+            owner_label: "Session B",
+            created_at_unix_ms: 1_700_000_000_000,
+            heartbeat_at_unix_ms: 1_700_000_000_000,
+            expires_at_unix_ms: 1_700_000_900_000,
+          },
+        },
+      ],
+      active_reservations: [
+        {
+          reservation_id: "res-b",
+          gpu_uuid: gpu0Uuid,
+          gpu_name: "NVIDIA GeForce RTX 3080",
+          gpu_ordinal_hint: 0,
+          owner_kind: "session",
+          owner_id: "session-active-b",
+          owner_label: "Session B",
+          created_at_unix_ms: 1_700_000_000_000,
+          heartbeat_at_unix_ms: 1_700_000_000_000,
+          expires_at_unix_ms: 1_700_000_900_000,
+        },
+      ],
+      recommended_gpu_uuid: null,
+      recommendation_reason: "All compatible GPUs are currently reserved.",
+    };
+
+    const { body, dispose, invalidations } = await mountDialog({
+      create,
+      gpus,
+      hasActiveSession: true,
+    });
+
+    try {
+      // In concurrent mode, the sole GPU is held by session-active-b so creation is blocked.
+      await act(async () => findButton(body, "Reserve GPU for session").click());
+      expect(findButton(body, "Create simulation").disabled).toBe(true);
+
+      // Switching to targeted replacement hands off session-active-b's GPU reservation.
+      await act(async () => findRadio(body, "Replace current").click());
+      await act(async () => findRadio(body, "Specific GPU").click());
+
+      const replaceCheckbox = findElement(
+        body,
+        (element) => element.getAttribute("id") === "fm-new-problem-replace",
+        "replacement confirmation checkbox",
+      );
+      expect(findButton(body, "Create simulation").disabled).toBe(true);
+
+      Object.assign(replaceCheckbox, { checked: true });
+      await act(async () => {
+        replaceCheckbox.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      expect(findButton(body, "Create simulation").disabled).toBe(false);
+
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          backend: "fdm",
+          device: "gpu",
+          precision: "double",
+          create_new_slot: false,
+          replace_current: true,
+          replace_session_id: "session-active-b",
+          replace_session_epoch: 7,
+          gpu_selection: {
+            selector: "required",
+            device_uuids: [gpu0Uuid],
+            selection_policy: "auto",
+            allocation_mode: "session_reserved",
+          },
+        }),
+      );
+      expect(
+        consumePendingTabSessionReplacement("session-active-b", "session-replaced-gpu"),
+      ).toBe(true);
+      expect(invalidations.invalidate).toHaveBeenCalledWith(
+        PLATFORM_GPUS_PATH,
+        "session:session-replaced-gpu",
+      );
+    } finally {
+      await dispose();
+    }
+  });
 });
 
 interface CreateResponse {
@@ -614,10 +968,12 @@ function createResponse(
 async function mountDialog({
   capabilities,
   create,
+  gpus,
   hasActiveSession = false,
 }: {
   capabilities?: PlatformCapabilitiesResource;
   create: (input: unknown) => Promise<CreateResponse>;
+  gpus?: PlatformGpuInventoryResource;
   hasActiveSession?: boolean;
 }) {
   const dom = installSimulationPreparationTestDom();
@@ -641,6 +997,9 @@ async function mountDialog({
   };
   if (capabilities) {
     platformApi.capabilities = vi.fn(async () => capabilities);
+  }
+  if (gpus) {
+    platformApi.gpus = vi.fn(async () => gpus);
   }
   const kernel = {
     api: { sessions: { create }, platform: platformApi },

@@ -1,4 +1,5 @@
 use crate::schemas::authoring::{SceneMetadataResource, SceneObjectResource};
+use crate::schemas::gpu::{GpuReservationResource, GpuSelectionRequestSchema};
 use crate::schemas::output_storage::OutputStorageSettingsSchema;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -15,6 +16,7 @@ pub enum ScratchSessionBackend {
 #[serde(rename_all = "lowercase")]
 #[expect(dead_code, reason = "OpenAPI describes the legal values of the existing wire string")]
 pub enum ScratchSessionDevice {
+    Auto,
     Cpu,
     Gpu,
 }
@@ -59,6 +61,8 @@ pub struct CreateSessionRequest {
     pub create_new_slot: bool,
     #[serde(default)]
     pub output_storage: Option<OutputStorageSettingsSchema>,
+    #[serde(default)]
+    pub gpu_selection: Option<GpuSelectionRequestSchema>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -115,4 +119,6 @@ pub struct CreateSessionResponse {
     pub status: ScratchSessionStatusResource,
     pub scene_document: ScratchSceneDocumentResource,
     pub revisions: ScratchSessionRevisionsResource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_reservation: Option<GpuReservationResource>,
 }
