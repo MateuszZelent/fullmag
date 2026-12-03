@@ -808,7 +808,7 @@ def _extract_sweep_m_complex(out_dir: Path) -> list[np.ndarray]:
 
 def _check_planned_anisotropy(certified_eq: dict[str, Any]) -> None:
     inputs = (
-        _build_coupled_relax_ir("cpu"),
+        _build_coupled_relax_ir("cpu", clamped_base=False),
         _build_coupled_eigen_ir(name="nodal_eigen", device="cpu", equilibrium_mechanics=certified_eq),
         _build_audit_p02_fr_ir(name="nodal_response", device="cpu", include_mechanics=True,
                                frequencies_hz=[5e9], equilibrium_mechanics=certified_eq),
