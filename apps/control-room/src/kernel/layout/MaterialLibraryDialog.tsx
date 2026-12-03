@@ -210,7 +210,7 @@ function requestFromDraft(draft: EditorDraft): { request: MaterialLibraryWriteRe
   };
 }
 
-function useInModelCompatibilityReason(
+function resolveUseInModelCompatibilityReason(
   materialClass: MaterialClass,
   targetObjectRole?: string | null,
 ): string | null {
@@ -702,8 +702,8 @@ function MaterialLibraryContent({
   const selectedClass = selected ? resolveMaterialClass(selected) : "ferromagnet";
   const selectedVersionClass = selectedVersion ? resolveMaterialClass(selectedVersion.source) : "ferromagnet";
   const publishBlock = selected ? publicationRequirement(selected) : null;
-  const selectedUseBlock = selected ? useInModelCompatibilityReason(selectedClass, targetObjectRole) : null;
-  const selectedVersionUseBlock = selectedVersion ? useInModelCompatibilityReason(selectedVersionClass, targetObjectRole) : null;
+  const selectedUseBlock = selected ? resolveUseInModelCompatibilityReason(selectedClass, targetObjectRole) : null;
+  const selectedVersionUseBlock = selectedVersion ? resolveUseInModelCompatibilityReason(selectedVersionClass, targetObjectRole) : null;
   const draftBornError = draft ? liveDraftBornError(draft) : null;
 
   return <>
