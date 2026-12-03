@@ -26,16 +26,4 @@ mod tests {
             key == OsStr::new(SCRIPT_AUTHORING_PIN_ENV) && value.is_none()
         }));
     }
-
-    #[test]
-    fn python_command_scrubs_operator_token_and_script_authoring_pin() {
-        let command = crate::script::python_command(&crate::script::repo_root())
-            .expect("python command should resolve");
-        assert!(command.get_envs().any(|(key, value)| {
-            key == OsStr::new(LOCAL_COMPUTE_OPERATOR_TOKEN_ENV) && value.is_none()
-        }));
-        assert!(command.get_envs().any(|(key, value)| {
-            key == OsStr::new(SCRIPT_AUTHORING_PIN_ENV) && value.is_none()
-        }));
-    }
 }

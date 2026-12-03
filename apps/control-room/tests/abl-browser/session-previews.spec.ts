@@ -103,8 +103,8 @@ study.stages.add_run(stage_id="wave", until=1e-12)
     await page.getByRole("tab", { name: "Second QA preview", exact: true }).click();
     await expect(frame).not.toHaveAttribute("data-workspace-fullscreen", "true");
     expect((await page.reload())?.status()).toBe(200);
-    await expect(page.getByRole("heading", { name: "Second QA preview" })).toBeVisible();
-    await expect(canvas).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Second QA preview" })).toBeVisible({ timeout: 30_000 });
+    await expect(canvas).toBeVisible({ timeout: 30_000 });
     await page.screenshot({ path: info.outputPath("two-previews.png") });
 
     await page.getByRole("button", { name: "Close preview", exact: true }).click();

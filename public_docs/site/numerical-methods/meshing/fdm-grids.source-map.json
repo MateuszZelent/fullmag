@@ -298,7 +298,7 @@
     },
     {
       "id": "round_trip",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/extractors/extract_physics.py",
       "symbol": "_export_fdm",
       "responsibility": "Scene/script export of FDM authoring state, including explain."
     },
@@ -455,7 +455,7 @@
     },
     {
       "id": "scene_boundary_number",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/runtime_solver.py",
       "symbol": "_fdm_number",
       "responsibility": "Scene/script finite-number validation for boundary controls."
     },

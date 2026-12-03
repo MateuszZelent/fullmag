@@ -355,6 +355,17 @@ async function openStudyInspector(browser, { id, stage, realtime = false }) {
         uptime_seconds: 1,
       });
     }
+    if (method === "GET" && path === "/v2/platform/dsl-schema") {
+      return fulfillJson(route, {
+        attributes: {},
+        commands: {},
+        enums: {},
+        param_groups: {},
+        quantities: [],
+        schema_sha256: "fixture-dsl-schema-sha256",
+        schema_version: "dsl_schema.v1",
+      });
+    }
     const sessionErrorResponse = sessionErrors(request, path);
     if (sessionErrorResponse) {
       return fulfillJson(route, sessionErrorResponse.body, sessionErrorResponse.status);
@@ -385,6 +396,29 @@ async function openStudyInspector(browser, { id, stage, realtime = false }) {
     if (method === "GET" && path === SCENE_PATH) {
       fixture.sceneReadRevisions.push(fixture.scene.revision);
       return fulfillJson(route, clone(fixture.scene));
+    }
+    if (method === "GET" && path === "/v2/sessions/current/model/script") {
+      const source = "import fullmag as fm\nstudy = fm.study(\"adaptive-study-fixture\")\n";
+      return fulfillJson(route, {
+        binding_revision: 1,
+        bindings: [],
+        bytes: Buffer.byteLength(source),
+        canonical: true,
+        disk_drift: false,
+        disk_sha256: null,
+        disk_source: null,
+        disk_write_policy: "host_dialog_required",
+        managed_copy_path: null,
+        origin: "generated",
+        scene_revision: fixture.scene.revision,
+        script_binding_id: "adaptive-study-fixture-binding",
+        script_path: "/tmp/adaptive-study-fixture.py",
+        script_revision: 1,
+        source,
+        source_sha256: "fixture-script-source-sha256",
+        unpatched_scene_drift: false,
+        unsaved_to_disk: true,
+      });
     }
     if (method === "POST" && path === TRANSACTIONS_PATH) {
       fixture.mutations.push(clone(body));

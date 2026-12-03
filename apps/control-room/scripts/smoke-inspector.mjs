@@ -5245,6 +5245,17 @@ async function installInspectorFixtureApi(page, fixture) {
         uptime_seconds: 1,
       });
     }
+    if (path === "/v2/platform/dsl-schema" && request.method() === "GET") {
+      return fulfillJson(route, {
+        attributes: {},
+        commands: {},
+        enums: {},
+        param_groups: {},
+        quantities: [],
+        schema_sha256: "fixture-dsl-schema-sha256",
+        schema_version: "dsl_schema.v1",
+      });
+    }
     if (path === "/v2/platform/compute/nodes" && request.method() === "GET") {
       return fulfillJson(route, {
         nodes: [],
@@ -5579,6 +5590,29 @@ async function installInspectorFixtureApi(page, fixture) {
         status: 200,
       });
       return fulfillJson(route, fixture.scene);
+    }
+    if (path === "/v2/sessions/current/model/script" && request.method() === "GET") {
+      const source = "import fullmag as fm\nstudy = fm.study(\"inspector-fixture\")\n";
+      return fulfillJson(route, {
+        binding_revision: 1,
+        bindings: [],
+        bytes: Buffer.byteLength(source),
+        canonical: true,
+        disk_drift: false,
+        disk_sha256: null,
+        disk_source: null,
+        disk_write_policy: "host_dialog_required",
+        managed_copy_path: null,
+        origin: "generated",
+        scene_revision: fixture.revision,
+        script_binding_id: "inspector-fixture-binding",
+        script_path: "/tmp/inspector-fixture.py",
+        script_revision: 1,
+        source,
+        source_sha256: "fixture-script-source-sha256",
+        unpatched_scene_drift: false,
+        unsaved_to_disk: true,
+      });
     }
     if (path === "/v2/sessions/current/model/readiness") return fulfillJson(route, {
       blockers: [],

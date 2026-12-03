@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue } from "../api/apiTypes";
 import type { CommandContext } from "../commands/commandTypes";
+import { isAnalyzeViewportModule } from "../layout/LayoutController";
 import {
   DEFAULT_LAYOUT,
   VIEWPORT_MAIN_MODULE_IDS,
@@ -233,9 +234,12 @@ function sanitizeViewportCompanion(
 ): ViewportCompanion | null {
   if (!companion) return null;
   const moduleId = companion.moduleId.trim();
+  const activeId = activeViewportMainModuleId.trim();
   if (
     moduleId.length === 0 ||
-    moduleId === activeViewportMainModuleId ||
+    moduleId === activeId ||
+    isAnalyzeViewportModule(activeId) ||
+    isAnalyzeViewportModule(moduleId) ||
     !isKnownViewportMainModuleId(moduleId) ||
     !VIEWPORT_COMPANION_PLACEMENTS.includes(companion.placement)
   ) {

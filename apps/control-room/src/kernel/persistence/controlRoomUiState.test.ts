@@ -31,7 +31,7 @@ describe("controlRoomUiState", () => {
       ...DEFAULT_LAYOUT,
       activeViewportMainModuleId: "viewport-3d",
       viewportCompanion: {
-        moduleId: "analysis-plots",
+        moduleId: "live-charts",
         placement: "below",
         reversed: true,
       },
@@ -39,7 +39,7 @@ describe("controlRoomUiState", () => {
 
     const json = layoutStateToJson(splitState);
     expect(json.viewportCompanion).toEqual({
-      moduleId: "analysis-plots",
+      moduleId: "live-charts",
       placement: "below",
       reversed: true,
     });
@@ -47,7 +47,7 @@ describe("controlRoomUiState", () => {
     const restored = readLayoutState(json);
     expect(restored).not.toBeNull();
     expect(restored?.viewportCompanion).toEqual({
-      moduleId: "analysis-plots",
+      moduleId: "live-charts",
       placement: "below",
       reversed: true,
     });
@@ -109,12 +109,17 @@ describe("controlRoomUiState", () => {
           reversed: "yes",
         },
       }),
+      // Analyze Studio owns its own internal split and cannot be a Live split companion (Call A).
+      baseLayoutRecord({
+        activeViewportMainModuleId: "viewport-3d",
+        viewportCompanion: { moduleId: "analysis-plots", placement: "below", reversed: true },
+      }),
       // Malformed non-object companion payload.
       baseLayoutRecord({
-        viewportCompanion: ["analysis-plots", "beside"],
+        viewportCompanion: ["live-charts", "beside"],
       }),
       baseLayoutRecord({
-        viewportCompanion: "analysis-plots",
+        viewportCompanion: "live-charts",
       }),
     ];
 
@@ -124,6 +129,16 @@ describe("controlRoomUiState", () => {
       expect(restored?.activeViewportMainModuleId).toBe("viewport-3d");
       expect(restored?.viewportCompanion).toBeNull();
     }
+
+    // Active Analyze primary also drops any persisted Live companion cleanly.
+    const analyzePrimaryRestored = readLayoutState(
+      baseLayoutRecord({
+        activeViewportMainModuleId: "analysis-plots",
+        viewportCompanion: { moduleId: "script-editor", placement: "beside" },
+      }) as never,
+    );
+    expect(analyzePrimaryRestored?.activeViewportMainModuleId).toBe("analysis-plots");
+    expect(analyzePrimaryRestored?.viewportCompanion).toBeNull();
   });
 
   it("omits viewportCompanion from serialized default layout for backward compatibility", () => {
@@ -142,7 +157,7 @@ describe("controlRoomUiState", () => {
   it("round-trips split layout through exportControlRoomUiState and applyControlRoomUiState", () => {
     const bus = new EventBus<KernelEventMap>();
     const sourceLayout = new LayoutController(bus);
-    sourceLayout.openCenterSplit("below", "analysis-plots");
+    sourceLayout.openCenterSplit("below", "live-charts");
     sourceLayout.swapViewportSplit();
 
     const snapshot = exportControlRoomUiState({ layout: sourceLayout });
@@ -152,7 +167,7 @@ describe("controlRoomUiState", () => {
 
     expect(targetLayout.get().activeViewportMainModuleId).toBe("viewport-3d");
     expect(targetLayout.get().viewportCompanion).toEqual({
-      moduleId: "analysis-plots",
+      moduleId: "live-charts",
       placement: "below",
       reversed: true,
     });

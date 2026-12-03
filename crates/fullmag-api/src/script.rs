@@ -4552,3 +4552,23 @@ pub(crate) fn capture_startup_script_scene_with_options(
                 })
         }).map_err(|error| ApiError::unprocessable_with_code("accepted_script_capture_invalid", format!("immutable startup source capture failed: {error:#}")))
 }
+
+#[cfg(test)]
+mod python_command_env_tests {
+    use super::{python_command, repo_root};
+    use crate::compute_operator_env::{
+        LOCAL_COMPUTE_OPERATOR_TOKEN_ENV, SCRIPT_AUTHORING_PIN_ENV,
+    };
+    use std::ffi::OsStr;
+
+    #[test]
+    fn python_command_scrubs_operator_token_and_script_authoring_pin() {
+        let command = python_command(&repo_root()).expect("python command should resolve");
+        assert!(command.get_envs().any(|(key, value)| {
+            key == OsStr::new(LOCAL_COMPUTE_OPERATOR_TOKEN_ENV) && value.is_none()
+        }));
+        assert!(command.get_envs().any(|(key, value)| {
+            key == OsStr::new(SCRIPT_AUTHORING_PIN_ENV) && value.is_none()
+        }));
+    }
+}
