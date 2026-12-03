@@ -1,6 +1,14 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type JSX, type PointerEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+  type KeyboardEvent,
+  type PointerEvent,
+} from "react";
 import { RotateCcw } from "lucide-react";
 
 import { analysisContextStore } from "@/kernel/analysis";
@@ -27,7 +35,7 @@ export interface Dispersion3DCanvasProps {
 
 const REGIME_OPTIONS: readonly { label: string; value: DispersionUiRegime }[] = [
   { label: "Dipolar DE/BV", value: "dipolar_de_bv" },
-  { label: "Exchange Wide", value: "exchange_wide" },
+  { label: "Exchange", value: "exchange_wide" },
   { label: "OOP FVMSW", value: "oop_fvmsw" },
 ];
 
@@ -395,9 +403,9 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
             <Switch
               checked={showPssw}
               onCheckedChange={(checked) => dispersionModuleStore.patchState({ showPssw: checked })}
-              aria-label="Toggle PSSW n=1 subband"
+              aria-label={`Toggle ${bundle.secondaryBranchLabel} surface`}
             />
-            <span>PSSW n=1</span>
+            <span style={{ whiteSpace: "nowrap" }}>{bundle.secondaryBranchLabel}</span>
           </label>
           <Button
             size="sm"
@@ -418,11 +426,56 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
       >
         <canvas
           ref={canvasRef}
+          tabIndex={0}
+          role="application"
+          aria-roledescription="interactive 3D dispersion surface"
           style={{ width: "100%", height: "100%", display: "block", cursor: "grab" }}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
-          aria-label="Interactive 3D dispersion surface canvas"
+          onKeyDown={(event: KeyboardEvent<HTMLCanvasElement>) => {
+            const state = dispersionModuleStore.get();
+            const stepAz = event.shiftKey ? 20 : 8;
+            const stepEl = event.shiftKey ? 12 : 6;
+            if (event.key === "ArrowLeft") {
+              event.preventDefault();
+              dispersionModuleStore.patchState({ azimuthDeg: state.azimuthDeg - stepAz });
+            } else if (event.key === "ArrowRight") {
+              event.preventDefault();
+              dispersionModuleStore.patchState({ azimuthDeg: state.azimuthDeg + stepAz });
+            } else if (event.key === "ArrowUp") {
+              event.preventDefault();
+              dispersionModuleStore.patchState({
+                elevationDeg: Math.min(85, state.elevationDeg + stepEl),
+              });
+            } else if (event.key === "ArrowDown") {
+              event.preventDefault();
+              dispersionModuleStore.patchState({
+                elevationDeg: Math.max(5, state.elevationDeg - stepEl),
+              });
+            } else if (event.key === "+" || event.key === "=") {
+              event.preventDefault();
+              dispersionModuleStore.patchState({
+                zoom: Math.min(2.5, state.zoom * 1.12),
+              });
+            } else if (event.key === "-" || event.key === "_") {
+              event.preventDefault();
+              dispersionModuleStore.patchState({
+                zoom: Math.max(0.5, state.zoom / 1.12),
+              });
+            } else if (event.key === "Home" || event.key === "0") {
+              event.preventDefault();
+              dispersionModuleStore.patchState({ azimuthDeg: -38, elevationDeg: 28, zoom: 1.0 });
+            } else if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              const picked = handleDispersionPointPick(0, 0, bundle, analysisContextStore);
+              dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
+            } else if (event.key === "Escape") {
+              event.preventDefault();
+              dispersionModuleStore.setSelectedPoint(null);
+            }
+          }}
+          aria-label="Interactive 3D dispersion surface canvas (use Arrow keys to orbit, +/- to zoom, Enter to pick k=0, Home to reset)"
         />
       </div>
 
@@ -437,8 +490,17 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
           fontVariantNumeric: "tabular-nums",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flex: "1 1 220px" }}>
-          <span style={{ fontFamily: "var(--fm-font-symbol)", fontStyle: "italic" }}>f₀</span>
+        <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flex: "1 1 220px", minInlineSize: 0 }}>
+          <span
+            style={{
+              fontFamily: "var(--fm-font-symbol)",
+              fontStyle: "italic",
+              whiteSpace: "nowrap",
+              flexShrink: 0,
+            }}
+          >
+            f₀
+          </span>
           <Slider
             aria-label="Iso-frequency plane f0"
             min={fRangeMin}
@@ -454,7 +516,9 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
             }}
             valueText={(v) => formatScientificNumber(v, 2, "GHz")}
           />
-          <span>{formatScientificNumber(f0GHz, 2, "GHz")}</span>
+          <span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
+            {formatScientificNumber(f0GHz, 2, "GHz")}
+          </span>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-3)" }}>

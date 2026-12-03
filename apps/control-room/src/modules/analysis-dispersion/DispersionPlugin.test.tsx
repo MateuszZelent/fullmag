@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -5,7 +6,11 @@ import {
   createDerivedDatasetRegistry,
   DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
 } from "@/kernel/analysis";
-import { evalKalinikosSlavinFreqGHz } from "@/shared/domain/analysis/magnonicsPhysics";
+import {
+  evalDispersionFreqGHz,
+  evalKalinikosSlavinFreqGHz,
+  type DispersionModelId,
+} from "@/shared/domain/analysis/magnonicsPhysics";
 import type { TrajectoryPostprocessResult } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
   buildDispersion3DScene,
@@ -107,12 +112,12 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     expect(bundle.nonReciprocity.estimatedDintMJpm2).not.toBeNull();
     expect(bundle.nonReciprocity.estimatedDintMJpm2!).toBeCloseTo(1.2, 1);
 
-    // OOP FVMSW regime is rotationally isotropic (zero caustics)
+    // OOP FVMSW regime (above saturation H0 = 1200 mT > mu0*Ms) is rotationally isotropic (zero caustics)
     const oopBundle = resolveDispersionBundle({
       activeSource: null,
       activeDerivedDatasetId: null,
       registry,
-      material: { ...DEFAULT_DISPERSION_MATERIAL, theta_H_deg: 90 },
+      material: { ...DEFAULT_DISPERSION_MATERIAL, H0_mT: 1200, theta_H_deg: 90 },
       uiRegime: "oop_fvmsw",
       analyticOverlayEnabled: true,
       showPssw: false,
@@ -320,5 +325,42 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     const py = generateDispersionPythonSnippet(modStore.get().material, "dipolar_de_bv", 15.2, "de");
     expect(py).toContain("D_int_mJpm2 = 0.75");
     expect(py).toContain("f0_GHz = 15.2000");
+  });
+
+  it("executes generated Python scripts for ALL 6 dispersion models and matches TypeScript f(0) and f_max", () => {
+    const models: readonly DispersionModelId[] = [
+      "ks_diagonal",
+      "ks_matrix",
+      "damon_eshbach",
+      "herring_kittel",
+      "exchange_only",
+      "saf_bilayer",
+    ];
+    for (const model of models) {
+      const material = {
+        ...DEFAULT_DISPERSION_MATERIAL,
+        model,
+        ...(model === "saf_bilayer"
+          ? {
+              Ms: 1200e3,
+              Aex: 15e-12,
+              d_nm: 15,
+              H0_mT: 50,
+              Hk_inplane_mT: 5,
+            }
+          : {}),
+      };
+      const script = generateDispersionPythonSnippet(material, "dipolar_de_bv", 15.0, "de");
+      const probe = `${script}\nprint(f"PROBE_F0={f_GHz[20,20]:.6f} PROBE_END={f_GHz[40,40]:.6f}")\n`;
+      const stdout = execFileSync("python3", ["-c", probe], { encoding: "utf8" });
+      const match = /PROBE_F0=([0-9.eE+-]+) PROBE_END=([0-9.eE+-]+)/.exec(stdout);
+      expect(match).not.toBeNull();
+      const pyF0 = Number(match![1]);
+      const pyFEnd = Number(match![2]);
+      const tsF0 = evalDispersionFreqGHz(0, 0, material, 0, "dipolar_saddle");
+      const tsFEnd = evalDispersionFreqGHz(30.0, 4.5, material, 0, "dipolar_saddle");
+      expect(pyF0).toBeCloseTo(tsF0, 3);
+      expect(pyFEnd).toBeCloseTo(tsFEnd, 2);
+    }
   });
 });
