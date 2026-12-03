@@ -1,10 +1,10 @@
-# Plan A: Kontrakty (`ADR 0090` + Specyfikacje) i Uogólniony Split-Screen Środka — Plan Wdrożenia
+# Plan A: Kontrakty (`ADR 0091` + Specyfikacje) i Uogólniony Split-Screen Środka — Plan Wdrożenia
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` (recommended) or `superpowers:executing-plans` to implement this plan task-by-task inside a dedicated task worktree (`using-git-worktrees`). Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Zamrozić architekturę dwukierunkowego edytora Pythona w `ADR 0090` oraz towarzyszących specyfikacjach, a następnie udostępnić uogólniony, bezremountowy Split-Screen środkowego obszaru Control Room dla dowolnej pary zakładek (`3D`, `2D`, `Live Charts`, `Analysis`, a po Planie D także `Script`).
+**Goal:** Zamrozić architekturę dwukierunkowego edytora Pythona w `ADR 0091` oraz towarzyszących specyfikacjach, a następnie udostępnić uogólniony, bezremountowy Split-Screen środkowego obszaru Control Room dla dowolnej pary zakładek (`3D`, `2D`, `Live Charts`, `Analysis`, a po Planie D także `Script`).
 
-**Architecture:** Najpierw aktualizujemy dokumenty kontraktowe (`ADR 0090`, poprawka `ADR 0001`, OpenAPI/AsyncAPI/UI specs) jako źródło prawdy dla Planów B–D. Następnie naprawiamy w `ViewportTabHost.tsx` błąd zmiany kształtu drzewa React, utrzymując stałe `<ResizablePanelGroup>` (1 lub 2 panele bez odmontowywania `viewport-3d`), dodajemy `reversed` / `focusedCenterPane` w `LayoutController` i persystencję w `controlRoomUiState.ts` oraz pełny zestaw kontrolek Split-Screen i komend w `View`.
+**Architecture:** Najpierw aktualizujemy dokumenty kontraktowe (`ADR 0091`, poprawka `ADR 0001`, OpenAPI/AsyncAPI/UI specs) jako źródło prawdy dla Planów B–D. Następnie naprawiamy w `ViewportTabHost.tsx` błąd zmiany kształtu drzewa React, utrzymując stałe `<ResizablePanelGroup>` (1 lub 2 panele bez odmontowywania `viewport-3d`), dodajemy `reversed` / `focusedCenterPane` w `LayoutController` i persystencję w `controlRoomUiState.ts` oraz pełny zestaw kontrolek Split-Screen i komend w `View`.
 
 **Tech Stack:** TypeScript 6, React 19, Next.js 16 (`apps/control-room`), `react-resizable-panels` v4, Vitest, Playwright (`audit:viewport-main-tab-memory`), Markdown/JSON specs (`contract_guard.sh`).
 
@@ -30,10 +30,10 @@
 
 - **Create:**
   - `docs/superpowers/specs/2026-12-01-python-editor-surgical-sync-design.md` — repozytoryjna kopia zatwierdzonego Design Docu.
-  - `docs/adr/0090-bidirectional-python-script-authoring-and-surgical-sync.md` — wiążący ADR (aktualizuje `ADR 0001`).
+  - `docs/adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md` — wiążący ADR (aktualizuje `ADR 0001`).
   - `apps/control-room/src/kernel/layout/ViewportTabHost.test.tsx` — testy jednostkowe/renderowania stałego drzewa, 0 remountów WebGL, `Alt+Click`, `Swap`, `beside`/`below`.
 - **Modify:**
-  - `docs/adr/0001-physics-first-python-api.md` — dopisek o aktualizacji przez `ADR 0090`.
+  - `docs/adr/0001-physics-first-python-api.md` — dopisek o aktualizacji przez `ADR 0091`.
   - `docs/specs/resource-first-control-room-api-v2.md`, `docs/specs/asyncapi/fullmag-live-realtime-v1.json`, `docs/specs/scene-document-authoring-v1.md`, `docs/specs/python-live-client-v1.md`, `docs/specs/frontend-v2/10-shell-menu-and-navigation.md`, `docs/specs/frontend-v2/13-inspector-and-property-editing.md` — kontrakty API/WS/UI.
   - `apps/control-room/src/kernel/layout/layoutTypes.ts:34-73` — `ViewportCompanion.reversed`, `LayoutState.focusedCenterPane`.
   - `apps/control-room/src/kernel/layout/LayoutController.ts:32-203` — metody `openCenterSplit`, `swapViewportSplit`, `toggleViewportSplitPlacement`, `setFocusedCenterPane`, zachowanie focusu przy zmianie zakładki.
@@ -44,11 +44,11 @@
 
 ---
 
-### Task 1: `ADR 0090` (aktualizacja `ADR 0001`), kopia Design Docu i aktualizacje specyfikacji
+### Task 1: `ADR 0091` (aktualizacja `ADR 0001`), kopia Design Docu i aktualizacje specyfikacji
 
 **Files:**
 - Create: `docs/superpowers/specs/2026-12-01-python-editor-surgical-sync-design.md`
-- Create: `docs/adr/0090-bidirectional-python-script-authoring-and-surgical-sync.md`
+- Create: `docs/adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md`
 - Modify: `docs/adr/0001-physics-first-python-api.md:1-30`
 - Modify: `docs/specs/resource-first-control-room-api-v2.md`
 - Modify: `docs/specs/asyncapi/fullmag-live-realtime-v1.json:155-180`
@@ -58,12 +58,12 @@
 - Modify: `docs/specs/frontend-v2/13-inspector-and-property-editing.md`
 
 **Interfaces:**
-- Produces: zamrożone kontrakty `ADR 0090`, nazw endpointów `/v2/platform/dsl-schema` i `/v2/sessions/current/model/script/{analyze,patch,apply,save}`, `RealtimeResourceName::Script` (`"script"`), `script_revision`, trybu `scriptBuffer` oraz 5. zakładki `script-editor` + uogólnionego Split-Screenu dla Planów B, C i D.
+- Produces: zamrożone kontrakty `ADR 0091`, nazw endpointów `/v2/platform/dsl-schema` i `/v2/sessions/current/model/script/{analyze,patch,apply,save}`, `RealtimeResourceName::Script` (`"script"`), `script_revision`, trybu `scriptBuffer` oraz 5. zakładki `script-editor` + uogólnionego Split-Screenu dla Planów B, C i D.
 
-- [ ] **Step 1: Zapisz Design Doc i `ADR 0090` (zgodnie ze skillem `adr-check`)**
+- [ ] **Step 1: Zapisz Design Doc i `ADR 0091` (zgodnie ze skillem `adr-check`)**
   - Skopiuj zatwierdzony Design Doc do `docs/superpowers/specs/2026-12-01-python-editor-surgical-sync-design.md`.
-  - Utwórz `docs/adr/0090-bidirectional-python-script-authoring-and-surgical-sync.md` zawierający: status `Accepted`, jawną poprawkę do `ADR 0001:18` (niewykonujące CST `tree-sitter-python` + `@lezer/python` dla edytora i bezstratnego patchowania, przy zachowaniu `ProblemIR` z wykonania Pythona / równoważnego `direct_problem.py`), przepisanie `script_builder/` (`AuthoringDoc` + `StatementIR`), bezpośrednie `Compute` na `S2_applied` (1A), maszynę 4 stanów + No-Divergence Fence, `disk_write_policy` (Docker RO vs RW `/opt/fullmag/script-output` vs Tauri R2), usunięcie nieudokumentowanego `PUT /model/script` oraz `RealtimeResourceName::Script`.
-  - W `docs/adr/0001-physics-first-python-api.md` dodaj krótką notę `Amended by ADR 0090` przy zapisie o braku fazy parsowania AST.
+  - Utwórz `docs/adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md` zawierający: status `Accepted`, jawną poprawkę do `ADR 0001:18` (niewykonujące CST `tree-sitter-python` + `@lezer/python` dla edytora i bezstratnego patchowania, przy zachowaniu `ProblemIR` z wykonania Pythona / równoważnego `direct_problem.py`), przepisanie `script_builder/` (`AuthoringDoc` + `StatementIR`), bezpośrednie `Compute` na `S2_applied` (1A), maszynę 4 stanów + No-Divergence Fence, `disk_write_policy` (Docker RO vs RW `/opt/fullmag/script-output` vs Tauri R2), usunięcie nieudokumentowanego `PUT /model/script` oraz `RealtimeResourceName::Script`.
+  - W `docs/adr/0001-physics-first-python-api.md` dodaj krótką notę `Amended by ADR 0091` przy zapisie o braku fazy parsowania AST.
 
 - [ ] **Step 2: Zaktualizuj 6 towarzyszących specyfikacji**
   - `docs/specs/asyncapi/fullmag-live-realtime-v1.json`: dodaj brakujące warianty `planar_monitors`, `planar_fields`, `events`, `script` do enumu zasobów oraz pole `script_revision`.
@@ -77,7 +77,7 @@
 
 - [ ] **Step 4: Commit**
   - Sprawdź `git diff --cached --name-only` w osobnym poleceniu, następnie:
-  - `git commit -m "docs(adr): add ADR 0090 and update specs for Python editor, surgical sync, and split-screen"`
+  - `git commit -m "docs(adr): add ADR 0091 and update specs for Python editor, surgical sync, and split-screen"`
 
 ---
 

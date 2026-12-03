@@ -515,7 +515,7 @@ contract has stricter ownership rules than the HTTP routes:
 - Realtime coalescing may merge many changes into one envelope, but coalescing
   must not widen scope. A coalesced camera/display update must still remain a
   camera/display update.
-- Authoring script updates (ADR 0090, planned in Plan C) use resource family
+- Authoring script updates (ADR 0091) use resource family
   `script` (`RealtimeResourceName::Script`) with monotonic `script_revision`
   and optional `resource_id` / `recommended_fetch` hints (including lightweight
   1–2 s `disk_changed` stat-poll notifications for the single active
@@ -529,10 +529,10 @@ or short dashboard summaries, but must not copy full read-model payloads from an
 
 | Resource | Owns |
 |---|---|
-| `platform/dsl-schema` | generated single-source `dsl_schema.v1` catalog (`ETag`, `schema_sha256`, commands, attributes, enums, `param_groups`, and canonical `QuantitySpec` entries; no active session required; ADR 0090, planned in Plan C) |
+| `platform/dsl-schema` | generated single-source `dsl_schema.v1` catalog (`ETag`, `schema_sha256`, commands, attributes, enums, `param_groups`, and canonical `QuantitySpec` entries; no active session required; ADR 0091) |
 | `sessions/current/status` | session/run/solver/display/domain summaries, current-session UI capabilities (including `capabilities.script_authoring`), resource revisions (including optional `script_revision`) |
 | `model/scene` | canonical authoring `SceneDocument` snapshot |
-| `model/script` | server-owned `S2_applied` script snapshot, `script_revision`, `scene_revision`, `source_sha256`, `disk_sha256`, `disk_write_policy`, `unsaved_to_disk`, `disk_drift`, and dual-provenance `bindings` (ADR 0090, planned in Plan C) |
+| `model/script` | server-owned `S2_applied` script snapshot, `script_revision`, `scene_revision`, `source_sha256`, `disk_sha256`, `disk_write_policy`, `unsaved_to_disk`, `disk_drift`, and dual-provenance `bindings` (ADR 0091) |
 | `model/transactions` | explicit semantic authoring mutations and committed scene revision |
 | `model/objects/*` | object create/patch/delete mutation routes; current object state is read back through `model/scene` |
 | `model/geometry/*` | geometry capability, validation, realization, and diagnostic projections derived from the current scene |
@@ -970,6 +970,8 @@ podglądu. Tensor zachowuje dziewięć komponentów i dotychczasowe projekcje.
 Capability resources have distinct scopes:
 
 - `platform/capabilities`: process/runtime/server-level capability matrix.
+- `platform/gpus` & `platform/gpus/recommend` (ADR 0090): live host physical GPU inventory (canonical UUID, CUDA visibility ordinal, compute capability, compiled CUDA architecture compatibility, VRAM/utilization/temperature telemetry, active reservations) and stateless deterministic placement recommendation preview.
+- `sessions/current/gpu-reservation` (`GET`, `PUT`, `DELETE`, ADR 0090): active session GPU reservation resource (acquire/update/release exclusive session GPU lease, invalidating subscribers via WebSocket `resource.batch_changed`). `GET /v2/sessions/current/status` carries only a thin `gpu_reservation` summary and `run.resolved_gpu_*` fields, keeping full GPU telemetry and candidate evaluations in `platform/gpus`.
 - `sessions/current/status.capabilities`: the only UI gating source for the active session.
 - `meshing/capabilities`: meshing policy/build feature matrix only; it must not drive global UI gating.
 
@@ -2439,9 +2441,9 @@ Przeglądarka zachowuje lokalnie oczekujące zdarzenia do potwierdzenia zapisu.
 
 ---
 
-## 8. Bidirectional Python script authoring and surgical sync (ADR 0090)
+## 8. Bidirectional Python script authoring and surgical sync (ADR 0091)
 
-- Governing ADR: [`docs/adr/0090-bidirectional-python-script-authoring-and-surgical-sync.md`](../adr/0090-bidirectional-python-script-authoring-and-surgical-sync.md)
+- Governing ADR: [`docs/adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md`](../adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md)
 - Implementation status (2026-12-02): **implemented across Plans A–D** in `packages/fullmag-py`, `crates/fullmag-script-cst`, `crates/fullmag-api`, generated OpenAPI v2 client/Python models, `apps/desktop/src-tauri`, and `apps/control-room`. Native desktop `src-tauri` build/tests and live browser/WebGL QA are tracked separately from unit/contract verification.
 
 ### 8.1 Canonical script authoring routes

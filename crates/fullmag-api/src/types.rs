@@ -135,6 +135,8 @@ pub(crate) struct AppState {
     /// and `FULLMAG_SCRIPT_AUTHORING_PIN` unset), where the container entrypoint
     /// injects `FULLMAG_LOCAL_COMPUTE_OPERATOR_TOKEN` solely for local CLI policy writes.
     pub docker_dev_browser_script_authoring: bool,
+    /// Durable cross-process GPU reservation ledger (ADR 0090).
+    pub gpu_reservations: fullmag_runner::gpu_reservations::GpuReservationRegistry,
     pub repo_root: PathBuf,
     /// Managed, project-owned run storage resolved before this API starts.
     pub submit_store_root: Option<PathBuf>,
@@ -145,7 +147,7 @@ pub(crate) struct AppState {
     pub submit_backlog_limit: NonZeroUsize,
     pub current_workspace_root: PathBuf,
     /// Per-canonical-path async locks serializing `/model/script/save` compare-and-save
-    /// so concurrent writers cannot race on `expected_disk_sha256` (ADR 0090).
+    /// so concurrent writers cannot race on `expected_disk_sha256` (ADR 0091).
     pub script_save_locks: Arc<std::sync::Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     /// Optional hermetic override for `fullmag_workspace::default_database_path()` used by tests.
     pub workspace_db_path_override: Option<PathBuf>,
@@ -1015,7 +1017,7 @@ pub(crate) struct SessionStateResponse {
     /// Independent region-realization product revisions; scene revision is not a substitute.
     #[serde(skip)]
     pub region_realization_revisions: fullmag_authoring::RegionRealizationRevisions,
-    /// Server-owned applied script snapshot (`S2_applied`, ADR 0090).
+    /// Server-owned applied script snapshot (`S2_applied`, ADR 0091).
     #[serde(skip, default)]
     pub applied_script: Option<AppliedScriptSnapshot>,
     /// Bounded ring buffer of the latest 32 committed `SceneDocument` revisions
@@ -1027,7 +1029,7 @@ pub(crate) struct SessionStateResponse {
     #[serde(skip, default)]
     pub script_restore_history: VecDeque<PairedScriptRestoreSnapshot>,
     /// Monotonic authoring script revision owned by the active session (`S2_applied`
-    /// and disk-sync state, ADR 0090).
+    /// and disk-sync state, ADR 0091).
     #[serde(skip, default)]
     pub script_revision: u64,
     /// Server-owned opaque active file binding identity (canonical path-key hash)
@@ -1055,7 +1057,7 @@ pub(crate) enum DiskWritePolicy {
     HostDialogRequired,
 }
 
-/// Server-owned applied script snapshot (`S2_applied`, ADR 0090).
+/// Server-owned applied script snapshot (`S2_applied`, ADR 0091).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct AppliedScriptSnapshot {
     pub source: String,
@@ -1074,7 +1076,7 @@ pub(crate) struct AppliedScriptSnapshot {
 }
 
 /// Complete server-owned historical snapshot for atomic non-executing
-/// `POST /v2/sessions/current/model/script/restore` (ADR 0090).
+/// `POST /v2/sessions/current/model/script/restore` (ADR 0091).
 /// Stores the full verified `(scene_document, applied_script, binding)` tuple so
 /// `/restore` never synthesizes client-supplied `(scene A, script B)` pairs, never
 /// discards `runtime_trace`, and never inherits superseded `dependency_fingerprints`.
@@ -1714,7 +1716,7 @@ pub(crate) struct ScriptSourceResponse {
     /// export copy yet and `source` is the user's original, unmodified file.
     #[serde(default)]
     pub canonical: bool,
-    /// Monotonic authoring script revision owned by the active session (ADR 0090).
+    /// Monotonic authoring script revision owned by the active session (ADR 0091).
     #[serde(default)]
     pub script_revision: u64,
     /// SceneDocument revision associated with the current applied script / session.
@@ -1735,7 +1737,7 @@ pub(crate) struct ScriptSourceResponse {
     pub disk_sha256: Option<String>,
     /// Bounded UTF-8 text (`<= 8 MiB`) of the server-owned backing disk script file,
     /// populated only when `disk_drift == true` so Compare Diff (vs-disk) and Reload
-    /// operate on actual disk bytes (ADR 0090 / R2).
+    /// operate on actual disk bytes (ADR 0091 / R2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_source: Option<String>,
     /// Server-resolved save policy for this session script (`direct`,
@@ -2119,6 +2121,8 @@ pub(crate) struct SessionCommand {
     pub max_error: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solver_policy: Option<SolverPolicyRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_override: Option<crate::schemas::gpu::GpuSelectionRequestSchema>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relax_algorithm: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

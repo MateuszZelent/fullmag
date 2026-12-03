@@ -1,6 +1,6 @@
 """Single-source ``dsl_schema.v1`` extractor combining Fullmag Python DSL ASTs and python-api source-maps.
 
-Pure-stdlib and non-executing (ADR 0047 / ADR 0090): parses ``packages/fullmag-py/src/fullmag``
+Pure-stdlib and non-executing (ADR 0047 / ADR 0091): parses ``packages/fullmag-py/src/fullmag``
 directly via ``ast`` (extracting ``ParamMeta`` PEP 593 ``Annotated`` metadata, promoted
 ``Literal[...]`` and ``SUPPORTED_*`` enums, ``inherit_doc`` bindings, signatures, and docstrings)
 and cross-joins all ``public_docs/site/python-api/**/*.source-map.json`` manifests.

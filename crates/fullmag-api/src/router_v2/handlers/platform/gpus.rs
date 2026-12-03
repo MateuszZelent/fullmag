@@ -1,0 +1,171 @@
+//! Platform multi-GPU inventory and stateless smart recommendation endpoints
+//! (ADR 0090).
+//!
+//! - `GET  /v2/platform/gpus`
+//! - `POST /v2/platform/gpus/recommend`
+
+use std::sync::Arc;
+
+use axum::{extract::State, Json};
+use fullmag_runner::{
+    gpu_inventory::{discover_host_gpus, GpuInventoryOptions, GpuInventorySnapshot},
+    gpu_selector::{
+        evaluate_gpu_candidates, select_gpu, GpuSelectionRequest,
+    },
+};
+
+use crate::{
+    error::ApiError,
+    schemas::gpu::{
+        build_platform_gpu_inventory_resource, GpuCandidateEvaluationResource,
+        GpuRecommendationRequest, GpuRecommendationResource, PlatformGpuInventoryResource,
+    },
+    types::AppState,
+};
+
+pub(crate) async fn discover_platform_gpu_inventory(
+    state: &AppState,
+) -> Result<GpuInventorySnapshot, ApiError> {
+    let registry = state.gpu_reservations.clone();
+    tokio::task::spawn_blocking(move || {
+        discover_host_gpus(&registry, &GpuInventoryOptions::default())
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("GPU inventory probe task failed: {err}")))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/platform/gpus",
+    responses(
+        (status = 200, description = "Live physical host GPU inventory, compiled CUDA compatibility, active reservations, and smart recommendation", body = PlatformGpuInventoryResource),
+    ),
+    tag = "platform"
+)]
+pub async fn get_platform_gpus(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<PlatformGpuInventoryResource>, ApiError> {
+    let current_session_id = {
+        let guard = state.current_live_state.read().await;
+        guard
+            .as_ref()
+            .map(|snap| snap.session.session_id.clone())
+    };
+    let snapshot = discover_platform_gpu_inventory(&state).await?;
+    let request = GpuSelectionRequest {
+        current_owner_id: current_session_id,
+        ..Default::default()
+    };
+    let (evaluations, recommended_uuid, recommendation_reason) =
+        match select_gpu(&snapshot, &request) {
+            Ok(decision) => (
+                decision.candidates,
+                Some(decision.selected.uuid),
+                Some(decision.selection_reason),
+            ),
+            Err(err) => {
+                let evals = if err.candidates.is_empty() {
+                    evaluate_gpu_candidates(&snapshot, &request)
+                } else {
+                    err.candidates
+                };
+                (evals, None, Some(err.message))
+            }
+        };
+    Ok(Json(build_platform_gpu_inventory_resource(
+        &snapshot,
+        &evaluations,
+        recommended_uuid,
+        recommendation_reason,
+    )))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/platform/gpus/recommend",
+    request_body = GpuRecommendationRequest,
+    responses(
+        (status = 200, description = "Stateless deterministic GPU placement recommendation and per-GPU eligibility breakdown", body = GpuRecommendationResource),
+        (status = 400, description = "Invalid GPU recommendation request"),
+    ),
+    tag = "platform"
+)]
+pub async fn post_recommend_gpu(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<GpuRecommendationRequest>,
+) -> Result<Json<GpuRecommendationResource>, ApiError> {
+    let current_session_id = if req.owner_id.is_some() {
+        req.owner_id.clone()
+    } else {
+        let guard = state.current_live_state.read().await;
+        guard
+            .as_ref()
+            .map(|snap| snap.session.session_id.clone())
+    };
+
+    if req.min_vram_bytes == Some(0) {
+        return Err(ApiError::bad_request(
+            "min_vram_bytes must be a positive integer",
+        ));
+    }
+    let selector = req
+        .selector
+        .map(fullmag_ir::GpuSelectorIR::from)
+        .unwrap_or(fullmag_ir::GpuSelectorIR::AnyCompatible);
+    let mut normalized_uuids = Vec::with_capacity(req.device_uuids.len());
+    for raw in &req.device_uuids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = fullmag_runner::gpu_reservations::normalize_gpu_uuid(trimmed)
+            .ok_or_else(|| ApiError::bad_request(format!("invalid GPU UUID '{trimmed}'")))?;
+        normalized_uuids.push(norm);
+    }
+
+    let snapshot = discover_platform_gpu_inventory(&state).await?;
+    let selection_request = GpuSelectionRequest {
+        selector,
+        device_uuids: normalized_uuids,
+        requested_device_index: None,
+        selection_policy: req.selection_policy.unwrap_or_default().into(),
+        allocation_mode: fullmag_ir::GpuAllocationModeIR::OnCompute,
+        min_vram_bytes: req.min_vram_bytes,
+        current_owner_id: current_session_id,
+        require_process_cuda_visibility: true,
+    };
+
+    let response = match select_gpu(&snapshot, &selection_request) {
+        Ok(decision) => GpuRecommendationResource {
+            schema_version: "fullmag.gpu_recommendation.v1".to_string(),
+            eligible: true,
+            recommended_gpu_uuid: Some(decision.selected.uuid),
+            recommended_gpu_name: Some(decision.selected.name),
+            recommended_cuda_ordinal: decision.selected.cuda_ordinal,
+            selection_reason: Some(decision.selection_reason),
+            error_code: None,
+            error_message: None,
+            candidates: decision
+                .candidates
+                .iter()
+                .map(GpuCandidateEvaluationResource::from)
+                .collect(),
+        },
+        Err(err) => GpuRecommendationResource {
+            schema_version: "fullmag.gpu_recommendation.v1".to_string(),
+            eligible: false,
+            recommended_gpu_uuid: None,
+            recommended_gpu_name: None,
+            recommended_cuda_ordinal: None,
+            selection_reason: None,
+            error_code: Some(err.code),
+            error_message: Some(err.message),
+            candidates: err
+                .candidates
+                .iter()
+                .map(GpuCandidateEvaluationResource::from)
+                .collect(),
+        },
+    };
+    Ok(Json(response))
+}

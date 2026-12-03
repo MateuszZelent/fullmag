@@ -34,7 +34,7 @@ import {
 } from "./scriptEditorStore";
 
 // ============================================================================
-// R3 Execute Consent Keying & Decision Helper (ADR 0090)
+// R3 Execute Consent Keying & Decision Helper (ADR 0091)
 // ============================================================================
 
 export interface R3ScriptConsentTuple extends ScriptConsentTuple {
@@ -64,7 +64,7 @@ export interface ScriptExecuteConsentCheckInput {
 }
 
 /**
- * Evaluates ADR 0090 R3 execution consent policy.
+ * Evaluates ADR 0091 R3 execution consent policy.
  *
  * Requires explicit modal confirmation:
  * 1. After any `DISK_CONFLICT`.
@@ -373,7 +373,7 @@ export interface ScriptUnpatchedComputeDialogProps {
 }
 
 /**
- * Explicit 409 `script_scene_unpatched_conflict` resolution modal (ADR 0090).
+ * Explicit 409 `script_scene_unpatched_conflict` resolution modal (ADR 0091).
  *
  * Ensures Compute NEVER silently drops custom Python code when
  * `SCENE_AHEAD_UNPATCHED` is active: the user must either Apply/Sync the

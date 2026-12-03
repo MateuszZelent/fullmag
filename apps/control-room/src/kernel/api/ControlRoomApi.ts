@@ -256,6 +256,8 @@ import {
   PROJECT_BATCH_COMMANDS_PATH,
   PLATFORM_CAPABILITIES_PATH,
   PLATFORM_DSL_SCHEMA_PATH,
+  PLATFORM_GPUS_PATH,
+  PLATFORM_GPUS_RECOMMEND_PATH,
   PLATFORM_OUTPUT_STORAGE_PATH,
   PLATFORM_COMPUTE_PROFILES_PATH,
   PLATFORM_COMPUTE_PREVIEW_PATH,
@@ -279,6 +281,7 @@ import {
   SESSION_PREVIEW_PATH,
   SESSION_PREVIEW_FROM_SCRIPT_PATH,
   SESSION_EVENTS_COMMUNICATION_POLICY_PATH,
+  SESSION_GPU_RESERVATION_PATH,
   SESSION_STATUS_PATH,
   SIMULATION_COMMAND_DETAIL_PATH,
   SIMULATION_COMMAND_FAILURE_PATH,
@@ -420,6 +423,11 @@ import type {
   GeometryRealizationResource,
   GeometryValidationResource,
   GpuTelemetryResource,
+  PlatformGpuInventoryResource,
+  GpuRecommendationRequest,
+  GpuRecommendationResource,
+  SessionGpuReservationRequest,
+  SessionGpuReservationResource,
   SessionErrorAppendRequest,
   SessionErrorHistoryResource,
   RunPerformanceResource,
@@ -1426,7 +1434,7 @@ export class ControlRoomApi {
   /**
    * Registers a workspace-level guard invoked before mutating REST calls to
    * `/v2/sessions/current/model/*` (excluding `/model/script/*`) and
-   * `/v2/sessions/current/meshing/*` (ADR 0090 No-Divergence Fence).
+   * `/v2/sessions/current/meshing/*` (ADR 0091 No-Divergence Fence).
    */
   registerBeforeModelMutationGuard(guard: BeforeModelMutationGuard): () => void {
     this.beforeModelMutationGuards.add(guard);
@@ -1459,6 +1467,25 @@ export class ControlRoomApi {
     current: {
       status: (options?: RequestOptions) =>
         this.requestJson<LiveStatusResource>(SESSION_STATUS_PATH, options),
+      gpuReservation: (options?: RequestOptions) =>
+        this.requestJson<SessionGpuReservationResource>(
+          SESSION_GPU_RESERVATION_PATH,
+          options,
+        ),
+      reserveGpu: (
+        input: SessionGpuReservationRequest,
+        options?: RequestOptions,
+      ) =>
+        this.putJson<SessionGpuReservationResource, SessionGpuReservationRequest>(
+          SESSION_GPU_RESERVATION_PATH,
+          input,
+          options,
+        ),
+      releaseGpu: (options?: RequestOptions) =>
+        this.deleteJson<SessionGpuReservationResource>(
+          SESSION_GPU_RESERVATION_PATH,
+          options,
+        ),
     },
   };
 
@@ -1622,6 +1649,20 @@ export class ControlRoomApi {
       }
       return data;
     },
+    gpus: (options?: RequestOptions) =>
+      this.requestJson<PlatformGpuInventoryResource>(
+        PLATFORM_GPUS_PATH,
+        options,
+      ),
+    recommendGpu: (
+      input: GpuRecommendationRequest,
+      options?: RequestOptions,
+    ) =>
+      this.postJson<GpuRecommendationResource, GpuRecommendationRequest>(
+        PLATFORM_GPUS_RECOMMEND_PATH,
+        input,
+        options,
+      ),
     health: (options?: RequestOptions) =>
       this.requestJson<HealthResource>(PLATFORM_HEALTH_PATH, options),
     instances: (options?: RequestOptions) =>

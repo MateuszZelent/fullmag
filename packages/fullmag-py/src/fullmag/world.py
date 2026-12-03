@@ -7714,6 +7714,25 @@ class StudyBuilder:
         _record_legacy_execution_selection("resources")
         return self
 
+    def gpu(
+        self,
+        target: object = "auto",
+        *,
+        policy: str = "auto",
+        allocation: str | None = None,
+        min_vram_gib: float | None = None,
+        min_vram_bytes: int | None = None,
+    ) -> "StudyBuilder":
+        """Configure smart GPU selection and allocation policy in canonical ProblemIR."""
+        gpu(
+            target,
+            policy=policy,
+            allocation=allocation,
+            min_vram_gib=min_vram_gib,
+            min_vram_bytes=min_vram_bytes,
+        )
+        return self
+
     def parallel_execution(
         self,
         policy: ParallelExecutionPolicy | Mapping[str, object] | None = None,
@@ -8682,6 +8701,64 @@ def device(spec: str, *, precision: str | None = None) -> None:
     _record_legacy_execution_selection("device")
     if precision is not None:
         _record_legacy_execution_selection("precision")
+
+
+def gpu(
+    target: object = "auto",
+    *,
+    policy: str = "auto",
+    allocation: str | None = None,
+    min_vram_gib: float | None = None,
+    min_vram_bytes: int | None = None,
+) -> None:
+    """Configure GPU target, smart selection policy, and allocation mode (ADR 0090).
+
+    Lowers directly to canonical ``ComputeResources(gpu=GpuResources(...))``.
+    Examples::
+
+        fm.gpu("auto", policy="most_free_vram")
+        fm.gpu("GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f")
+        fm.gpu(["GPU-...", "GPU-..."], policy="least_utilized")
+        fm.gpu(0)  # resolves local CUDA ordinal to canonical physical UUID
+        with fm.reserve_gpu() as lease:
+            fm.gpu(lease)
+    """
+    from fullmag.gpu_selection import GpuReservationLease, build_gpu_resources_from_target
+
+    if _state._device == "cpu":
+        raise ValueError(
+            "execution_intent_conflict: GPU selection contradicts runtime_selection.device=cpu"
+        )
+    gpu_res = build_gpu_resources_from_target(
+        target,  # type: ignore[arg-type]
+        policy=policy,
+        allocation=allocation,
+        min_vram_gib=min_vram_gib,
+        min_vram_bytes=min_vram_bytes,
+    )
+    existing_raw = _state._extra_runtime_metadata.get("compute_resources")
+    if isinstance(existing_raw, dict):
+        base = ComputeResources.from_ir(existing_raw)
+        updated = ComputeResources(
+            target=base.target,
+            cpu=base.cpu,
+            gpu=gpu_res,
+            ram=base.ram,
+            scratch=base.scratch,
+            parallelism=base.parallelism,
+            placement=base.placement,
+        )
+    else:
+        updated = ComputeResources(gpu=gpu_res)
+
+    if _state._device == "auto":
+        _state._device = "gpu"
+        _state._gpu_count = 1
+    _state._device_index = None
+    _state._extra_runtime_metadata["compute_resources"] = updated.to_ir()
+    if isinstance(target, GpuReservationLease):
+        _state._extra_runtime_metadata["gpu_reservation_owner_id"] = target.owner_id
+    _record_legacy_execution_selection("resources")
 
 
 def mode(execution_mode: str) -> None:

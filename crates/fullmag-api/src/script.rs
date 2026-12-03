@@ -243,7 +243,7 @@ pub(crate) fn compute_script_binding_id(
 }
 
 /// Resolve the server-owned disk save policy for the session's active script
-/// (ADR 0090 / R2 / R4).
+/// (ADR 0091 / R2 / R4).
 pub(crate) fn resolve_disk_write_policy(
     workspace_root: &Path,
     script_path: &Path,
@@ -1029,7 +1029,7 @@ fn get_current_live_script_source_inner(
             let original_script_path = script_path.clone();
             let mut managed_copy_path = None;
             // Bind initial read of a `user_file` strictly to the user's original
-            // script bytes (ADR 0090), never silently swapping to a managed export
+            // script bytes (ADR 0091), never silently swapping to a managed export
             // copy that could lose user comments/loops or collide across basenames.
             let (read_path, canonical) = if origin == SCRIPT_ORIGIN_USER_FILE {
                 let copy = managed_export_copy_path(&workspace_root, &script_path);
@@ -1924,7 +1924,7 @@ pub(crate) fn scene_document_to_study_execution_inputs_with_asset_root_and_progr
 
 /// Execute verified `S2_applied` Python source bytes directly through
 /// `python -m fullmag.runtime.helper export-run-config --script <logical> --source-snapshot <tmp>`
-/// without regenerating from `SceneDocument` or touching the user's file on disk (ADR 0090 Option 1A).
+/// without regenerating from `SceneDocument` or touching the user's file on disk (ADR 0091 Option 1A).
 /// Preserves `asset_root` for relative imports and STL assets with `fullmag-py/src` ordered
 /// before `asset_root` on `PYTHONPATH`, and verifies exact SHA-256 identity before and after execution.
 pub(crate) fn applied_script_source_to_study_execution_inputs(
@@ -4511,7 +4511,7 @@ pub(crate) fn capture_startup_script_scene(
 /// (`backend`, `mode`, `precision`) alongside `include_run_config` so multi-stage /
 /// `source_bound_pipeline` `S2_applied` Compute derives BOTH `SceneDocument` provenance
 /// and `ScriptExecutionConfig` from ONE single Python execution of one immutable staged
-/// byte set (ADR 0090).
+/// byte set (ADR 0091).
 pub(crate) fn capture_startup_script_scene_with_options(
     repo_root: &Path,
     workspace_root: &Path,

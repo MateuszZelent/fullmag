@@ -1,7 +1,7 @@
 //! Non-executing `tree-sitter-python` CST analyzer, dual-provenance joiner,
 //! and Option-A editability classifier for Fullmag Python authoring scripts.
 //!
-//! Per ADR 0090, this crate NEVER executes Python code and NEVER lowers user
+//! Per ADR 0091, this crate NEVER executes Python code and NEVER lowers user
 //! scripts into `ProblemIR`. It operates purely on concrete syntax trees for
 //! sub-2ms editor analysis, cursor-aware command inspection, Option-A custom-code
 //! protection, and format-preserving surgical edits.

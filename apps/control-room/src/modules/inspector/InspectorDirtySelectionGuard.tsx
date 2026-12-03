@@ -63,7 +63,7 @@ export function shouldGuardInspectorSelection(
 /**
  * Dynamic Command Inspector edits write directly to the CodeMirror buffer
  * (`scriptBuffer` immediate mode), so moving the cursor between `script.*`
- * contexts never prompts a staged dirty-selection modal (ADR 0090).
+ * contexts never prompts a staged dirty-selection modal (ADR 0091).
  */
 export function shouldBypassDirtyGuardForScriptCursorTransition(
   previous: Selection,

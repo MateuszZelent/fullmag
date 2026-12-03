@@ -747,7 +747,7 @@ fn is_lower_hex_sha256(value: &str) -> bool {
 }
 
 /// Validate `accepted_provenance` and `applied_script_source_sha256` inside
-/// `RunSpec.parameters["live_workspace"]` (ADR 0090), returning the exact
+/// `RunSpec.parameters["live_workspace"]` (ADR 0091), returning the exact
 /// `applied_script_identity` token mixed into `run_id`/`study_id` when present.
 fn validate_accepted_script_provenance(
     live_workspace: &serde_json::Map<String, serde_json::Value>,

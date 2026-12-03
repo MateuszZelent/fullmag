@@ -152,7 +152,7 @@ describe("studyComputeDraftGuard scriptBuffer awareness", () => {
   });
 });
 
-describe("AuthoringHistoryController paired Scene + Script undo/redo (ADR 0090)", () => {
+describe("AuthoringHistoryController paired Scene + Script undo/redo (ADR 0091)", () => {
   it("atomically restores BOTH SceneDocument and exact historical script bytes (with comments) via paired restorer without commitTransaction", async () => {
     let currentScene = makeScene(2, "after");
     const scriptBefore = [

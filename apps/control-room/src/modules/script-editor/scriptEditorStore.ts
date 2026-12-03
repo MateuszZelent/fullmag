@@ -5,7 +5,7 @@ import { useCallback, useRef, useSyncExternalStore } from "react";
 
 // ============================================================================
 // Forward-compatible DTO contracts mirroring crates/fullmag-script-cst &
-// crates/fullmag-api (ADR 0090 / OpenAPI v2).
+// crates/fullmag-api (ADR 0091 / OpenAPI v2).
 // ============================================================================
 
 export type ScriptSyncState =
@@ -665,7 +665,7 @@ export function cm6PosToUtf8ByteOffset(
 }
 
 // ============================================================================
-// Sync-state derivation & R3 consent keying (ADR 0090)
+// Sync-state derivation & R3 consent keying (ADR 0091)
 // ============================================================================
 
 export interface DeriveScriptSyncStateInput {
@@ -717,7 +717,7 @@ export interface ScriptConsentTuple {
 
 /**
  * Canonical session-scoped R3 consent key pinned to server-owned binding
- * identity, binding revision, and content SHA-256 (ADR 0090).
+ * identity, binding revision, and content SHA-256 (ADR 0091).
  */
 export function buildScriptConsentKey(tuple: ScriptConsentTuple): string {
   return `${tuple.scriptBindingId}::${tuple.bindingRevision}::${tuple.scriptSha256}`;

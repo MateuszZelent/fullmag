@@ -78,6 +78,14 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             get(handlers::platform::get_capabilities),
         )
         .route(
+            "/v2/platform/gpus",
+            get(handlers::platform::gpus::get_platform_gpus),
+        )
+        .route(
+            "/v2/platform/gpus/recommend",
+            post(handlers::platform::gpus::post_recommend_gpu),
+        )
+        .route(
             "/v2/platform/instances",
             get(handlers::platform::instances::get_instances),
         )
@@ -115,6 +123,12 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/current/status",
             get(handlers::sessions::get_status),
+        )
+        .route(
+            "/v2/sessions/current/gpu-reservation",
+            get(handlers::sessions::get_session_gpu_reservation)
+                .put(handlers::sessions::put_session_gpu_reservation)
+                .delete(handlers::sessions::delete_session_gpu_reservation),
         )
         .route(
             "/v2/sessions/current/clients",

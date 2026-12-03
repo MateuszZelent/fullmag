@@ -284,7 +284,7 @@ export const SHELL_COMMANDS: CommandContribution[] = [
       return { status: "completed" };
     },
   },
-  // ── Center split-screen commands (ADR 0090) ───────────────────────────────
+  // ── Center split-screen commands (ADR 0091) ───────────────────────────────
   {
     id: "workspace.split-beside",
     title: "Split Right",

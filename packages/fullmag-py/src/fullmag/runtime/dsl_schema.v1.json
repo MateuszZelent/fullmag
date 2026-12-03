@@ -13619,6 +13619,58 @@
         "flat"
       ]
     },
+    "fm.gpu": {
+      "aliases": [
+        "gpu"
+      ],
+      "domain": "runtime_solver",
+      "id": "fm.gpu",
+      "name": "gpu",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "object",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "positional_or_keyword",
+          "name": "target",
+          "required": false
+        },
+        {
+          "annotation": "str",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "keyword_only",
+          "name": "policy",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "allocation",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "min_vram_gib",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "min_vram_bytes",
+          "required": false
+        }
+      ],
+      "summary": "Configure GPU target, smart selection policy, and allocation mode (ADR 0090).",
+      "surface": [
+        "flat"
+      ]
+    },
     "fm.hmax": {
       "aliases": [
         "hmax"
@@ -18239,6 +18291,59 @@
         }
       ],
       "summary": "Register a non-magnetic geometry with an explicit physical object type.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.gpu": {
+      "aliases": [
+        "StudyBuilder.gpu"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.gpu",
+      "name": "gpu",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "object",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "positional_or_keyword",
+          "name": "target",
+          "required": false
+        },
+        {
+          "annotation": "str",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "keyword_only",
+          "name": "policy",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "allocation",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "min_vram_gib",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "name": "min_vram_bytes",
+          "required": false
+        }
+      ],
+      "summary": "Configure smart GPU selection and allocation policy in canonical ProblemIR.",
       "surface": [
         "study",
         "build_fn"
@@ -23451,6 +23556,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "1ef1f5cd5e38e4c10b84ac5b368d1e55d62ef6c5403880566a7c4f2257ca0023",
+  "schema_sha256": "d21a5ee299d6408585340010ed25babace98ca7e6ba45fb7ec2ca43b2d89a5bb",
   "schema_version": "dsl_schema.v1"
 }

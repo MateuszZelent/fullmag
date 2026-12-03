@@ -63,6 +63,7 @@ import {
   MODEL_SCENE_PATH,
   MODEL_SCRIPT_PATH,
   MODEL_STUDY_PATH,
+  PLATFORM_GPUS_PATH,
   SESSION_CURRENT_PATH,
   SESSIONS_PATH,
   SIMULATION_COMMANDS_PATH,
@@ -793,6 +794,7 @@ export class RealtimeInvalidationBridge {
   private invalidateSessionScope(revision: ResourceRevision): void {
     this.resources.invalidate(SESSIONS_PATH, revision);
     this.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
+    this.resources.invalidate(PLATFORM_GPUS_PATH, revision);
     this.resources.invalidatePrefix(SESSION_CURRENT_PATH, revision);
   }
 

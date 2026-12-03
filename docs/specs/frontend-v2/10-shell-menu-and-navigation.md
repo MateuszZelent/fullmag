@@ -39,7 +39,7 @@ area.
 ### 1a. Activity rails (2026-11-20)
 
 - The left rail switches the model-builder panels (Explorer tabs: Model,
-  Results, Live charts, Library, **Outline** (`script-outline`, 8th tab per ADR 0090),
+  Results, Live charts, Library, **Outline** (`script-outline`, 8th tab per ADR 0091),
   and further tabs from `11-explorer-view.md`).
   The right rail switches the Inspector cards (Selection Inspector, 3D View
   settings, Export for PNG images and 3D models, History, Python script and
@@ -53,7 +53,7 @@ area.
 - The viewport toolbar floats at the top centre of the viewport and hides its
   less important groups when the viewport is narrow (container queries).
 
-### 1b. Center viewport tabs, `Script` tab, and generalized Split-Screen (ADR 0090)
+### 1b. Center viewport tabs, `Script` tab, and generalized Split-Screen (ADR 0091)
 
 - Implementation status (2026-12-01): **target contract** (Split-Screen planned in Plan A Tasks 2–5; `Script` tab and `Outline` planned in Plan D Tasks 1–3).
 - **Center tab order (`viewport-main` slot):** `3D Viewport` (`viewport-3d`) | `2D View` (`field-map`) | `Live Charts` (`live-charts`) | `Analysis` (`analysis-plots`) | **`Script`** (`script-editor`).

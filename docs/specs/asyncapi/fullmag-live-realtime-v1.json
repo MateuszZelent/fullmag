@@ -148,7 +148,7 @@
           "script_revision": {
             "type": "integer",
             "minimum": 0,
-            "description": "Optional monotonic authoring script revision owned by the active session (S2_applied and disk-sync state, ADR 0090)."
+            "description": "Optional monotonic authoring script revision owned by the active session (S2_applied and disk-sync state, ADR 0091)."
           },
           "visualization_state_revision": { "type": "integer", "minimum": 0 }
         }

@@ -821,6 +821,7 @@ CreateSessionRequest = TypedDict(
     {
         'backend': 'ScratchSessionBackend',
         'device': 'ScratchSessionDevice',
+        'gpu_selection': 'Optional[GpuSelectionRequestSchema]',
         'name': 'str',
         'output_storage': 'Optional[OutputStorageSettingsSchema]',
         'precision': 'ScratchSessionPrecision',
@@ -832,6 +833,7 @@ CreateSessionRequest = TypedDict(
 CreateSessionResponse = TypedDict(
     'CreateSessionResponse',
     {
+        'gpu_reservation': 'Optional[GpuReservationResource]',
         'revisions': 'ScratchSessionRevisionsResource',
         'scene_document': 'ScratchSceneDocumentResource',
         'session_id': 'str',
@@ -1247,12 +1249,96 @@ FieldVectorPendingResponse = TypedDict(
 
 FixedSolverIntegratorRequest = Literal['auto', 'heun', 'rk4', 'rk23', 'rk45', 'abm3']
 
+GpuAllocationModeSchema = Literal['on_compute', 'session_reserved']
+
+GpuCandidateEvaluationResource = TypedDict(
+    'GpuCandidateEvaluationResource',
+    {
+        'compute_capability': 'str',
+        'cuda_ordinal': 'Optional[int]',
+        'eligibility': 'GpuEligibilityStatusSchema',
+        'eligible': 'bool',
+        'host_index': 'int',
+        'name': 'str',
+        'reason': 'str',
+        'score': 'float',
+        'uuid': 'str',
+    },
+    total=False,
+)
+
+GpuEligibilityStatusSchema = Literal['available', 'reserved_by_current_owner', 'reserved_by_other', 'busy_active_compute', 'incompatible_architecture', 'excluded_by_policy', 'masked_by_environment', 'insufficient_vram']
+
+GpuRecommendationRequest = TypedDict(
+    'GpuRecommendationRequest',
+    {
+        'device_uuids': 'List[str]',
+        'min_vram_bytes': 'Optional[int]',
+        'owner_id': 'Optional[str]',
+        'selection_policy': 'Optional[GpuSelectionPolicySchema]',
+        'selector': 'Optional[GpuSelectorSchema]',
+    },
+    total=False,
+)
+
+GpuRecommendationResource = TypedDict(
+    'GpuRecommendationResource',
+    {
+        'candidates': 'List[GpuCandidateEvaluationResource]',
+        'eligible': 'bool',
+        'error_code': 'Optional[str]',
+        'error_message': 'Optional[str]',
+        'recommended_cuda_ordinal': 'Optional[int]',
+        'recommended_gpu_name': 'Optional[str]',
+        'recommended_gpu_uuid': 'Optional[str]',
+        'schema_version': 'str',
+        'selection_reason': 'Optional[str]',
+    },
+    total=False,
+)
+
+GpuReservationOwnerKindSchema = Literal['session', 'compute_run', 'python_script']
+
+GpuReservationResource = TypedDict(
+    'GpuReservationResource',
+    {
+        'api_instance_id': 'Optional[str]',
+        'created_at_unix_ms': 'int',
+        'expires_at_unix_ms': 'int',
+        'gpu_name': 'str',
+        'gpu_ordinal_hint': 'Optional[int]',
+        'gpu_uuid': 'str',
+        'heartbeat_at_unix_ms': 'int',
+        'owner_id': 'str',
+        'owner_kind': 'GpuReservationOwnerKindSchema',
+        'owner_label': 'str',
+        'reservation_id': 'str',
+    },
+    total=False,
+)
+
 GpuResourcesSchema = TypedDict(
     'GpuResourcesSchema',
     {
+        'allocation_mode': 'GpuAllocationModeSchema',
         'device_uuids': 'List[str]',
         'devices_per_task': 'int',
+        'selection_policy': 'GpuSelectionPolicySchema',
         'selector': 'GpuSelectorSchema',
+        'vram_per_device_bytes': 'Optional[int]',
+    },
+    total=False,
+)
+
+GpuSelectionPolicySchema = Literal['auto', 'most_free_vram', 'least_utilized', 'highest_compute_capability']
+
+GpuSelectionRequestSchema = TypedDict(
+    'GpuSelectionRequestSchema',
+    {
+        'allocation_mode': 'Optional[GpuAllocationModeSchema]',
+        'device_uuids': 'List[str]',
+        'selection_policy': 'Optional[GpuSelectionPolicySchema]',
+        'selector': 'Optional[GpuSelectorSchema]',
         'vram_per_device_bytes': 'Optional[int]',
     },
     total=False,
@@ -1279,6 +1365,7 @@ LiveStatus = TypedDict(
         'display': 'DisplaySelection',
         'domain': 'DomainSummary',
         'energies': 'EnergySummary',
+        'gpu_reservation': 'Optional[SessionGpuReservationSummary]',
         'lifecycle': 'SessionLifecycleSummary',
         'metrics': 'MetricsSummary',
         'resources': 'ResourceRevisionMap',
@@ -1548,6 +1635,51 @@ ParallelExecutionTelemetryResource = TypedDict(
     total=False,
 )
 
+PlatformGpuDeviceResource = TypedDict(
+    'PlatformGpuDeviceResource',
+    {
+        'arch_compatibility_reason': 'Optional[str]',
+        'arch_compatible': 'bool',
+        'compute_capability': 'str',
+        'compute_capability_major': 'int',
+        'compute_capability_minor': 'int',
+        'cuda_ordinal': 'Optional[int]',
+        'eligibility': 'GpuEligibilityStatusSchema',
+        'eligibility_reason': 'str',
+        'host_index': 'int',
+        'memory_free_bytes': 'int',
+        'memory_total_bytes': 'int',
+        'memory_used_bytes': 'int',
+        'name': 'str',
+        'pci_bus_id': 'str',
+        'policy_allowed': 'bool',
+        'reservation': 'Optional[GpuReservationResource]',
+        'score': 'float',
+        'temperature_c': 'Optional[float]',
+        'utilization_gpu_percent': 'float',
+        'utilization_memory_percent': 'float',
+        'uuid': 'str',
+    },
+    total=False,
+)
+
+PlatformGpuInventoryResource = TypedDict(
+    'PlatformGpuInventoryResource',
+    {
+        'active_reservations': 'List[GpuReservationResource]',
+        'compiled_cuda_architectures': 'List[str]',
+        'cuda_visible_devices_mask': 'Optional[str]',
+        'devices': 'List[PlatformGpuDeviceResource]',
+        'reason': 'Optional[str]',
+        'recommendation_reason': 'Optional[str]',
+        'recommended_gpu_uuid': 'Optional[str]',
+        'sample_time_unix_ms': 'int',
+        'schema_version': 'str',
+        'status': 'str',
+    },
+    total=False,
+)
+
 PositiveThreadCountSchema = int
 
 PreparedInitialStateResource = TypedDict(
@@ -1726,6 +1858,9 @@ RunSummary = TypedDict(
         'calibration_id': 'Optional[str]',
         'requested_device': 'str',
         'resolved_device': 'str',
+        'resolved_gpu_name': 'Optional[str]',
+        'resolved_gpu_ordinal': 'Optional[int]',
+        'resolved_gpu_uuid': 'Optional[str]',
         'run_id': 'str',
         'selection_confidence': 'Optional[float]',
         'selection_reason': 'str',
@@ -2434,7 +2569,7 @@ ScratchSceneDocumentResource = Dict[str, Any]
 
 ScratchSessionBackend = Literal['fdm', 'fem']
 
-ScratchSessionDevice = Literal['cpu', 'gpu']
+ScratchSessionDevice = Literal['auto', 'cpu', 'gpu']
 
 ScratchSessionPrecision = Literal['double', 'single']
 
@@ -2567,6 +2702,43 @@ SessionExecutionResource = TypedDict(
         'backend': 'ScratchSessionBackend',
         'device': 'ScratchSessionDevice',
         'precision': 'ScratchSessionPrecision',
+    },
+    total=False,
+)
+
+SessionGpuReservationRequest = TypedDict(
+    'SessionGpuReservationRequest',
+    {
+        'device_uuids': 'List[str]',
+        'label': 'Optional[str]',
+        'min_vram_bytes': 'Optional[int]',
+        'selection_policy': 'Optional[GpuSelectionPolicySchema]',
+        'selector': 'Optional[GpuSelectorSchema]',
+        'ttl_ms': 'Optional[int]',
+    },
+    total=False,
+)
+
+SessionGpuReservationResource = TypedDict(
+    'SessionGpuReservationResource',
+    {
+        'allocation_mode': 'GpuAllocationModeSchema',
+        'reservation': 'Optional[GpuReservationResource]',
+        'selection_reason': 'Optional[str]',
+        'session_id': 'str',
+    },
+    total=False,
+)
+
+SessionGpuReservationSummary = TypedDict(
+    'SessionGpuReservationSummary',
+    {
+        'allocation_mode': 'GpuAllocationModeSchema',
+        'expires_at_unix_ms': 'Optional[int]',
+        'gpu_name': 'Optional[str]',
+        'gpu_ordinal_hint': 'Optional[int]',
+        'gpu_uuid': 'Optional[str]',
+        'reservation_id': 'Optional[str]',
     },
     total=False,
 )
@@ -2883,6 +3055,7 @@ StructuredCommandRequestRelax = TypedDict(
         'energy_tolerance': 'Optional[float]',
         'energy_tolerance_j': 'Optional[float]',
         'fixed_timestep': 'Optional[float]',
+        'gpu_override': 'Optional[GpuSelectionRequestSchema]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['relax']",
         'max_error': 'Optional[float]',
@@ -2924,6 +3097,7 @@ StructuredCommandRequestRun = TypedDict(
         'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
         'fixed_timestep': 'Optional[float]',
+        'gpu_override': 'Optional[GpuSelectionRequestSchema]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'integrator': 'Optional[str]',
         'kind': "Literal['run']",
@@ -2989,6 +3163,7 @@ StructuredCommandRequestSolve = TypedDict(
     {
         'allow_canonical_scene_fallback': 'bool',
         'client_intent_id': 'Optional[str]',
+        'gpu_override': 'Optional[GpuSelectionRequestSchema]',
         'initial_state': 'Optional[RuntimeInitialStateRequest]',
         'kind': "Literal['solve']",
         'precondition': 'Optional[RuntimeCommandPrecondition]',
@@ -3199,7 +3374,12 @@ REQUIRED_FIELDS: Dict[str, frozenset] = {
     'FieldPublicationResponseRevisions': frozenset({'field_catalog_revision', 'fields_revision', 'scalars_revision', 'topology_revision'}),
     'FieldStats': frozenset({'max', 'mean', 'min'}),
     'FieldVectorPendingResponse': frozenset({'generation_id', 'quantity_id', 'reason_code', 'retry_after_ms', 'scope_kind', 'state'}),
+    'GpuCandidateEvaluationResource': frozenset({'compute_capability', 'eligibility', 'eligible', 'host_index', 'name', 'reason', 'score', 'uuid'}),
+    'GpuRecommendationRequest': frozenset(),
+    'GpuRecommendationResource': frozenset({'candidates', 'eligible', 'schema_version'}),
+    'GpuReservationResource': frozenset({'created_at_unix_ms', 'expires_at_unix_ms', 'gpu_name', 'gpu_uuid', 'heartbeat_at_unix_ms', 'owner_id', 'owner_kind', 'owner_label', 'reservation_id'}),
     'GpuResourcesSchema': frozenset(),
+    'GpuSelectionRequestSchema': frozenset(),
     'HealthResponse': frozenset({'active_session', 'api_contract_version', 'status', 'uptime_seconds'}),
     'LiveStatus': frozenset({'api_contract_version', 'capabilities', 'display', 'domain', 'energies', 'lifecycle', 'metrics', 'resources', 'runtime_bundle_version', 'session', 'solver'}),
     'MagnetizationApplyReceiptResource': frozenset({'operation_id', 'scene_revision', 'scopes', 'status'}),
@@ -3223,6 +3403,8 @@ REQUIRED_FIELDS: Dict[str, frozenset] = {
     'ObservationFrameResource': frozenset({'accepted_state_ref', 'adapter_id', 'attempt_id', 'frame_id', 'grid_cells', 'magnetization_href', 'ownership_epoch', 'quantity_ids', 'run_id', 'schema_version', 'stage_id', 'state_codec_id', 'state_codec_version', 'status', 'task_id'}),
     'OutputStorageSettingsSchema': frozenset(),
     'ParallelExecutionTelemetryResource': frozenset({'active_workers', 'admission_desired_workers', 'admission_pending_samples', 'admission_reason', 'cpu_target_kind', 'cpu_target_percent', 'memory_reserve_bytes', 'memory_target_percent', 'sampled_at_unix_ms', 'terminal'}),
+    'PlatformGpuDeviceResource': frozenset({'arch_compatible', 'compute_capability', 'compute_capability_major', 'compute_capability_minor', 'eligibility', 'eligibility_reason', 'host_index', 'memory_free_bytes', 'memory_total_bytes', 'memory_used_bytes', 'name', 'pci_bus_id', 'policy_allowed', 'score', 'utilization_gpu_percent', 'utilization_memory_percent', 'uuid'}),
+    'PlatformGpuInventoryResource': frozenset({'active_reservations', 'compiled_cuda_architectures', 'devices', 'sample_time_unix_ms', 'schema_version', 'status'}),
     'PreparedInitialStateResource': frozenset({'domain_generation_id', 'initial_state_revision', 'observation_frame_id', 'publication_id', 'scene_revision', 'values_sha256'}),
     'PublishedMaterialVersion': frozenset({'archived', 'display_name', 'revision', 'source'}),
     'QuantityCatalogEntry': frozenset({'capability_state', 'description', 'domain', 'id', 'interactive_preview', 'label', 'location', 'materializable', 'materialization_state', 'n_comp', 'normalization_hint', 'publication_state', 'renderable', 'requestable', 'shape', 'solver_capability', 'supports_export', 'supports_history', 'supports_preview_2d', 'supports_preview_3d', 'unit'}),
@@ -3301,6 +3483,9 @@ REQUIRED_FIELDS: Dict[str, frozenset] = {
     'SessionClientHeartbeatRequest': frozenset({'kind'}),
     'SessionClientsResource': frozenset({'clients', 'revision', 'ttl_ms'}),
     'SessionExecutionResource': frozenset({'backend', 'device', 'precision'}),
+    'SessionGpuReservationRequest': frozenset(),
+    'SessionGpuReservationResource': frozenset({'allocation_mode', 'session_id'}),
+    'SessionGpuReservationSummary': frozenset({'allocation_mode'}),
     'SessionLifecycleSummary': frozenset({'commandability', 'connectivity', 'session_resource', 'solver'}),
     'SessionListResource': frozenset({'schema_version', 'sessions'}),
     'SessionScriptSummary': frozenset({'origin', 'path', 'writable'}),
@@ -3357,4 +3542,4 @@ DISCRIMINATED_UNIONS: Dict[str, Dict[str, Any]] = {
     'StructuredCommandRequest': {'field': 'kind', 'variants': {'close': 'StructuredCommandRequestClose', 'compute_energies': 'StructuredCommandRequestComputeEnergies', 'compute_fields': 'StructuredCommandRequestComputeFields', 'fdm_grid_refresh': 'StructuredCommandRequestFdmGridRefresh', 'mesh_build': 'StructuredCommandRequestMeshBuild', 'pause': 'StructuredCommandRequestPause', 'relax': 'StructuredCommandRequestRelax', 'resume': 'StructuredCommandRequestResume', 'run': 'StructuredCommandRequestRun', 'save_vtk': 'StructuredCommandRequestSaveVtk', 'set_solver_profile': 'StructuredCommandRequestSetSolverProfile', 'skip': 'StructuredCommandRequestSkip', 'solve': 'StructuredCommandRequestSolve', 'stop': 'StructuredCommandRequestStop'}},
 }
 
-__all__ = ['AcceptedInspectionArtifactOwner', 'AcceptedObservationFrameRef', 'AcceptedStateGenerationResource', 'AcceptedStateIdResource', 'AcceptedStateRefResource', 'AdaptiveSolverIntegratorRequest', 'AntennaFieldTargetResource', 'AntennaFieldTargetResourceGlobal', 'AntennaFieldTargetResourceObject', 'AntennaFieldTargetResourceRegion', 'AntennaInspectionDiscoveryResource', 'AntennaInspectionDiscoveryState', 'AntennaOperationProgressResource', 'AntennaSampleCarrierResource', 'ApiErrorDiagnosticResponse', 'ApiErrorResponse', 'ArtifactFieldLocatorResource', 'ArtifactFieldOwnerBinding', 'ArtifactSampleIndexing', 'AuthoredInitialStateOrigin', 'AuthoringTransactionRequest', 'AuthoringTransactionRequestApplyArray3d', 'AuthoringTransactionRequestApplyMagnetization', 'AuthoringTransactionRequestAssignStudyExecution', 'AuthoringTransactionRequestBooleanCombineObjects', 'AuthoringTransactionRequestCommitObjectTransform', 'AuthoringTransactionRequestCreateCoupling', 'AuthoringTransactionRequestCreateMaterial', 'AuthoringTransactionRequestCreateObject', 'AuthoringTransactionRequestCreateObjectRegion', 'AuthoringTransactionRequestDeleteCoupling', 'AuthoringTransactionRequestDeleteMaterial', 'AuthoringTransactionRequestDeleteObject', 'AuthoringTransactionRequestDeleteObjectRegion', 'AuthoringTransactionRequestDuplicateObjects', 'AuthoringTransactionRequestMergePatch', 'AuthoringTransactionRequestPatchCoupling', 'AuthoringTransactionRequestPatchMagnetization', 'AuthoringTransactionRequestPatchMaterial', 'AuthoringTransactionRequestPatchObjectGeometry', 'AuthoringTransactionRequestPatchObjectMaterialFields', 'AuthoringTransactionRequestPatchObjectRegion', 'AuthoringTransactionRequestPatchUniverse', 'AuthoringTransactionRequestRenameObject', 'AuthoringTransactionRequestReorderObjectRegions', 'AuthoringTransactionRequestReplaceScene', 'AuthoringTransactionRequestSeparateObject', 'AuthoringTransactionRequestUpdateBooleanOperands', 'AuthoringTransactionResponse', 'BooleanOperandInput', 'BooleanOperandToggle', 'ByteRange', 'CapabilityMap', 'CommandDetailResource', 'CommandDiagnosticReferenceResource', 'CommandExecutionBinding', 'CommandExecutionReadbackResource', 'CommandQueueStatusResource', 'CommandResourceInvalidationResource', 'CommandResponse', 'CommandStatusResource', 'ComputeParallelismSchema', 'ComputeParallelismSchemaDistributed', 'ComputeParallelismSchemaSingleProcess', 'ComputePlacementSchema', 'ComputeResourcePatchSchema', 'ComputeTargetSchema', 'ComputeTargetSchemaLocal', 'ComputeTargetSchemaNode', 'ComputeTargetSchemaPool', 'CpuAffinitySchema', 'CpuCorePolicySchema', 'CpuResourcePatchSchema', 'CreateSessionRequest', 'CreateSessionResponse', 'CurrentRunResource', 'DISCRIMINATED_UNIONS', 'DiskWritePolicy', 'DisplaySelection', 'DisplayViewMode', 'DomainSummary', 'EditabilityClass', 'EditabilityClassBranchBound', 'EditabilityClassComplexExpr', 'EditabilityClassDictLookup', 'EditabilityClassEnvRead', 'EditabilityClassHelperIndirected', 'EditabilityClassLiteral', 'EditabilityClassLoopGenerated', 'EditabilityClassSingleConstRef', 'EditabilityClassUnitScaledLiteral', 'EditabilityClassUnmapped', 'EditabilityClassUnpackedKwargs', 'EnergySummary', 'ExecutionBackendSchema', 'ExecutionDeviceSchema', 'ExecutionLayerSchema', 'ExecutionModeSchema', 'ExecutionOriginKindSchema', 'ExecutionOriginSchema', 'ExecutionPrecisionSchema', 'ExecutionProfileSchema', 'ExecutionProfileSchemaVersion', 'ExecutionRequestPatchSchema', 'ExistingOutputSchema', 'FieldCarrierDescriptor', 'FieldCatalog', 'FieldComponent', 'FieldDescriptor', 'FieldMaterializationRequirement', 'FieldMaterializationState', 'FieldMeta', 'FieldPayloadState', 'FieldPublicationBinding', 'FieldPublicationBundle', 'FieldPublicationResponseRevisions', 'FieldStats', 'FieldVectorPendingResponse', 'FixedSolverIntegratorRequest', 'GpuResourcesSchema', 'GpuSelectorSchema', 'HealthResponse', 'LiveStatus', 'MagnetizationApplyReceiptResource', 'MagnetizationApplyRequest', 'MagnetizationApplyScope', 'MagnetizationApplyStatus', 'MagnetizationApplyTarget', 'MagnetizationApplyTargetObject', 'MagnetizationApplyTargetRegion', 'MaterialLibraryEntryResource', 'MaterialLibraryResource', 'MaterialPatchRequest', 'MaterialPropertiesPatchRequest', 'MaterialPropertiesResource', 'MaterialReferenceResource', 'MemoryResourcePatchSchema', 'MeshCommandTarget', 'MeshCommandTargetAdaptiveFollowup', 'MeshCommandTargetAirbox', 'MeshCommandTargetObjectMesh', 'MeshCommandTargetStudyDomain', 'MetricsSummary', 'NullableF64PatchValue', 'NullableStringPatchValue', 'ObservationFrameListResource', 'ObservationFrameResource', 'ObservationFrameStatus', 'OutputDataFormatSchema', 'OutputStorageSettingsSchema', 'ParallelExecutionTelemetryResource', 'PositiveThreadCountSchema', 'PreparedInitialStateResource', 'PublishedMaterialVersion', 'QuantityCatalogEntry', 'QuantityCatalogResponse', 'QuantityMaterializationCapability', 'QuantityProjectionCapability', 'QuantityProviderCapability', 'QuantityPublicationCapability', 'QuantityRenderCapability', 'QuantityRequestCapability', 'QuantityTensorDescriptor', 'REQUIRED_FIELDS', 'RelaxationAlgorithm', 'RequestedThreadsSchema', 'ResolvedFallbackResource', 'ResolvedQuantityCapability', 'ResourceRevisionMap', 'RunSummary', 'RuntimeAuthoredInitialStateSource', 'RuntimeAuthoredInitialStateSourcePrepared', 'RuntimeAuthoredInitialStateSourceStage', 'RuntimeAuthoredInitialStateSourceStudy', 'RuntimeCommandPrecondition', 'RuntimeCommandReadinessResource', 'RuntimeCommandRunPrecondition', 'RuntimeCommandRunPreconditionNone', 'RuntimeCommandRunPreconditionRun', 'RuntimeCommandTarget', 'RuntimeCommandTargetCommandId', 'RuntimeCommandTargetCurrentStage', 'RuntimeCommandTargetRun', 'RuntimeCommandTargetStageId', 'RuntimeCommandTargetStageIndex', 'RuntimeCommandTargetStudy', 'RuntimeInitialStateRequest', 'RuntimeInitialStateRequestAuthoredInitialState', 'RuntimeInitialStateRequestDefaultForTarget', 'RuntimeInitialStateRequestLatestCompatibleState', 'RuntimeInitialStateRequestStageResult', 'ScalarObservationSource', 'ScalarSeriesIdentity', 'ScalarWindow', 'SceneArrayAxisSpec', 'SceneArrayDirection', 'SceneArraySpacingMode', 'SceneCoupling', 'SceneCouplingCapabilityPolicy', 'SceneCouplingEndpoint', 'SceneCouplingEndpointObject', 'SceneCouplingEndpointRegion', 'SceneCouplingEndpointSurface', 'SceneCouplingKind', 'SceneCouplingParameters', 'SceneCouplingParametersExchange', 'SceneCouplingParametersInterlayerExchange', 'SceneCouplingParametersRkky', 'SceneCouplingPatch', 'SceneExchangeCouplingMode', 'SceneInitialMagnetization', 'SceneInitialMagnetizationPresetTexture', 'SceneInitialMagnetizationRandomSeeded', 'SceneInitialMagnetizationSampledField', 'SceneInitialMagnetizationUniform', 'SceneMaterialFieldLocation', 'SceneMaterialParameterAssignment', 'SceneMaterialParameterField', 'SceneMaterialParameterFieldConstant', 'SceneMaterialParameterFieldFunction', 'SceneMaterialParameterFieldLinear', 'SceneMaterialParameterFieldRadial', 'SceneMaterialParameterFieldSampled', 'SceneMaterialParameterName', 'SceneMaterialParameterValue', 'SceneMaterialReference', 'SceneMaterialSource', 'SceneMaterialSourceKind', 'SceneMaterialSourceProperties', 'SceneMaterialTransition', 'SceneMaterialTransitionMeshRelative', 'SceneMaterialTransitionMetric', 'SceneMaterialTransitionScope', 'SceneMaterialTransitionSharp', 'SceneMaterialVersionSource', 'SceneObjectRegion', 'SceneObjectRegionPatch', 'ScenePatchRequest', 'SceneRegionConflictPolicy', 'SceneRegionFrame', 'SceneRegionMaterialOverride', 'SceneRegionMeshPolicy', 'SceneRegionRealizationPolicy', 'SceneRegionShape', 'SceneRegionShapeBox', 'SceneRegionShapeCsg', 'SceneRegionShapeCylinder', 'SceneRegionShapeSphere', 'SceneResource', 'SceneTextureMapping', 'SceneTextureOverride', 'SceneTextureTransform3D', 'ScratchSceneDocumentResource', 'ScratchSessionBackend', 'ScratchSessionDevice', 'ScratchSessionPrecision', 'ScratchSessionRevisionsResource', 'ScratchSessionStatusResource', 'ScriptEntityBinding', 'ScriptSourceResponse', 'ScriptSyncRequest', 'ScriptSyncResponse', 'SessionClientEntry', 'SessionClientHeartbeatRequest', 'SessionClientKind', 'SessionClientsResource', 'SessionCommandability', 'SessionConnectivity', 'SessionExecutionResource', 'SessionLifecycleSummary', 'SessionListResource', 'SessionResourceLifecycle', 'SessionScriptSummary', 'SessionSummary', 'SessionSummaryResource', 'SolverPolicyRequest', 'SolverPolicyRequestAdaptiveAdvanced', 'SolverPolicyRequestAdaptiveMaxError', 'SolverPolicyRequestFixed', 'SolverProfileCommandConfig', 'SolverSummary', 'StageExecutionRecordResource', 'StageExecutionResource', 'StageMetricKind', 'StageMetricUnit', 'StageStopReason', 'StructuredCommandRequest', 'StructuredCommandRequestClose', 'StructuredCommandRequestComputeEnergies', 'StructuredCommandRequestComputeFields', 'StructuredCommandRequestFdmGridRefresh', 'StructuredCommandRequestMeshBuild', 'StructuredCommandRequestPause', 'StructuredCommandRequestRelax', 'StructuredCommandRequestResume', 'StructuredCommandRequestRun', 'StructuredCommandRequestSaveVtk', 'StructuredCommandRequestSetSolverProfile', 'StructuredCommandRequestSkip', 'StructuredCommandRequestSolve', 'StructuredCommandRequestStop', 'TableColumnMeta', 'TableDecimationMeta', 'TableListResource', 'TableResource', 'TableRowsBinaryDescriptor', 'TableRowsResource', 'TempCleanupSchema', 'ThreadAutoSchema']
+__all__ = ['AcceptedInspectionArtifactOwner', 'AcceptedObservationFrameRef', 'AcceptedStateGenerationResource', 'AcceptedStateIdResource', 'AcceptedStateRefResource', 'AdaptiveSolverIntegratorRequest', 'AntennaFieldTargetResource', 'AntennaFieldTargetResourceGlobal', 'AntennaFieldTargetResourceObject', 'AntennaFieldTargetResourceRegion', 'AntennaInspectionDiscoveryResource', 'AntennaInspectionDiscoveryState', 'AntennaOperationProgressResource', 'AntennaSampleCarrierResource', 'ApiErrorDiagnosticResponse', 'ApiErrorResponse', 'ArtifactFieldLocatorResource', 'ArtifactFieldOwnerBinding', 'ArtifactSampleIndexing', 'AuthoredInitialStateOrigin', 'AuthoringTransactionRequest', 'AuthoringTransactionRequestApplyArray3d', 'AuthoringTransactionRequestApplyMagnetization', 'AuthoringTransactionRequestAssignStudyExecution', 'AuthoringTransactionRequestBooleanCombineObjects', 'AuthoringTransactionRequestCommitObjectTransform', 'AuthoringTransactionRequestCreateCoupling', 'AuthoringTransactionRequestCreateMaterial', 'AuthoringTransactionRequestCreateObject', 'AuthoringTransactionRequestCreateObjectRegion', 'AuthoringTransactionRequestDeleteCoupling', 'AuthoringTransactionRequestDeleteMaterial', 'AuthoringTransactionRequestDeleteObject', 'AuthoringTransactionRequestDeleteObjectRegion', 'AuthoringTransactionRequestDuplicateObjects', 'AuthoringTransactionRequestMergePatch', 'AuthoringTransactionRequestPatchCoupling', 'AuthoringTransactionRequestPatchMagnetization', 'AuthoringTransactionRequestPatchMaterial', 'AuthoringTransactionRequestPatchObjectGeometry', 'AuthoringTransactionRequestPatchObjectMaterialFields', 'AuthoringTransactionRequestPatchObjectRegion', 'AuthoringTransactionRequestPatchUniverse', 'AuthoringTransactionRequestRenameObject', 'AuthoringTransactionRequestReorderObjectRegions', 'AuthoringTransactionRequestReplaceScene', 'AuthoringTransactionRequestSeparateObject', 'AuthoringTransactionRequestUpdateBooleanOperands', 'AuthoringTransactionResponse', 'BooleanOperandInput', 'BooleanOperandToggle', 'ByteRange', 'CapabilityMap', 'CommandDetailResource', 'CommandDiagnosticReferenceResource', 'CommandExecutionBinding', 'CommandExecutionReadbackResource', 'CommandQueueStatusResource', 'CommandResourceInvalidationResource', 'CommandResponse', 'CommandStatusResource', 'ComputeParallelismSchema', 'ComputeParallelismSchemaDistributed', 'ComputeParallelismSchemaSingleProcess', 'ComputePlacementSchema', 'ComputeResourcePatchSchema', 'ComputeTargetSchema', 'ComputeTargetSchemaLocal', 'ComputeTargetSchemaNode', 'ComputeTargetSchemaPool', 'CpuAffinitySchema', 'CpuCorePolicySchema', 'CpuResourcePatchSchema', 'CreateSessionRequest', 'CreateSessionResponse', 'CurrentRunResource', 'DISCRIMINATED_UNIONS', 'DiskWritePolicy', 'DisplaySelection', 'DisplayViewMode', 'DomainSummary', 'EditabilityClass', 'EditabilityClassBranchBound', 'EditabilityClassComplexExpr', 'EditabilityClassDictLookup', 'EditabilityClassEnvRead', 'EditabilityClassHelperIndirected', 'EditabilityClassLiteral', 'EditabilityClassLoopGenerated', 'EditabilityClassSingleConstRef', 'EditabilityClassUnitScaledLiteral', 'EditabilityClassUnmapped', 'EditabilityClassUnpackedKwargs', 'EnergySummary', 'ExecutionBackendSchema', 'ExecutionDeviceSchema', 'ExecutionLayerSchema', 'ExecutionModeSchema', 'ExecutionOriginKindSchema', 'ExecutionOriginSchema', 'ExecutionPrecisionSchema', 'ExecutionProfileSchema', 'ExecutionProfileSchemaVersion', 'ExecutionRequestPatchSchema', 'ExistingOutputSchema', 'FieldCarrierDescriptor', 'FieldCatalog', 'FieldComponent', 'FieldDescriptor', 'FieldMaterializationRequirement', 'FieldMaterializationState', 'FieldMeta', 'FieldPayloadState', 'FieldPublicationBinding', 'FieldPublicationBundle', 'FieldPublicationResponseRevisions', 'FieldStats', 'FieldVectorPendingResponse', 'FixedSolverIntegratorRequest', 'GpuAllocationModeSchema', 'GpuCandidateEvaluationResource', 'GpuEligibilityStatusSchema', 'GpuRecommendationRequest', 'GpuRecommendationResource', 'GpuReservationOwnerKindSchema', 'GpuReservationResource', 'GpuResourcesSchema', 'GpuSelectionPolicySchema', 'GpuSelectionRequestSchema', 'GpuSelectorSchema', 'HealthResponse', 'LiveStatus', 'MagnetizationApplyReceiptResource', 'MagnetizationApplyRequest', 'MagnetizationApplyScope', 'MagnetizationApplyStatus', 'MagnetizationApplyTarget', 'MagnetizationApplyTargetObject', 'MagnetizationApplyTargetRegion', 'MaterialLibraryEntryResource', 'MaterialLibraryResource', 'MaterialPatchRequest', 'MaterialPropertiesPatchRequest', 'MaterialPropertiesResource', 'MaterialReferenceResource', 'MemoryResourcePatchSchema', 'MeshCommandTarget', 'MeshCommandTargetAdaptiveFollowup', 'MeshCommandTargetAirbox', 'MeshCommandTargetObjectMesh', 'MeshCommandTargetStudyDomain', 'MetricsSummary', 'NullableF64PatchValue', 'NullableStringPatchValue', 'ObservationFrameListResource', 'ObservationFrameResource', 'ObservationFrameStatus', 'OutputDataFormatSchema', 'OutputStorageSettingsSchema', 'ParallelExecutionTelemetryResource', 'PlatformGpuDeviceResource', 'PlatformGpuInventoryResource', 'PositiveThreadCountSchema', 'PreparedInitialStateResource', 'PublishedMaterialVersion', 'QuantityCatalogEntry', 'QuantityCatalogResponse', 'QuantityMaterializationCapability', 'QuantityProjectionCapability', 'QuantityProviderCapability', 'QuantityPublicationCapability', 'QuantityRenderCapability', 'QuantityRequestCapability', 'QuantityTensorDescriptor', 'REQUIRED_FIELDS', 'RelaxationAlgorithm', 'RequestedThreadsSchema', 'ResolvedFallbackResource', 'ResolvedQuantityCapability', 'ResourceRevisionMap', 'RunSummary', 'RuntimeAuthoredInitialStateSource', 'RuntimeAuthoredInitialStateSourcePrepared', 'RuntimeAuthoredInitialStateSourceStage', 'RuntimeAuthoredInitialStateSourceStudy', 'RuntimeCommandPrecondition', 'RuntimeCommandReadinessResource', 'RuntimeCommandRunPrecondition', 'RuntimeCommandRunPreconditionNone', 'RuntimeCommandRunPreconditionRun', 'RuntimeCommandTarget', 'RuntimeCommandTargetCommandId', 'RuntimeCommandTargetCurrentStage', 'RuntimeCommandTargetRun', 'RuntimeCommandTargetStageId', 'RuntimeCommandTargetStageIndex', 'RuntimeCommandTargetStudy', 'RuntimeInitialStateRequest', 'RuntimeInitialStateRequestAuthoredInitialState', 'RuntimeInitialStateRequestDefaultForTarget', 'RuntimeInitialStateRequestLatestCompatibleState', 'RuntimeInitialStateRequestStageResult', 'ScalarObservationSource', 'ScalarSeriesIdentity', 'ScalarWindow', 'SceneArrayAxisSpec', 'SceneArrayDirection', 'SceneArraySpacingMode', 'SceneCoupling', 'SceneCouplingCapabilityPolicy', 'SceneCouplingEndpoint', 'SceneCouplingEndpointObject', 'SceneCouplingEndpointRegion', 'SceneCouplingEndpointSurface', 'SceneCouplingKind', 'SceneCouplingParameters', 'SceneCouplingParametersExchange', 'SceneCouplingParametersInterlayerExchange', 'SceneCouplingParametersRkky', 'SceneCouplingPatch', 'SceneExchangeCouplingMode', 'SceneInitialMagnetization', 'SceneInitialMagnetizationPresetTexture', 'SceneInitialMagnetizationRandomSeeded', 'SceneInitialMagnetizationSampledField', 'SceneInitialMagnetizationUniform', 'SceneMaterialFieldLocation', 'SceneMaterialParameterAssignment', 'SceneMaterialParameterField', 'SceneMaterialParameterFieldConstant', 'SceneMaterialParameterFieldFunction', 'SceneMaterialParameterFieldLinear', 'SceneMaterialParameterFieldRadial', 'SceneMaterialParameterFieldSampled', 'SceneMaterialParameterName', 'SceneMaterialParameterValue', 'SceneMaterialReference', 'SceneMaterialSource', 'SceneMaterialSourceKind', 'SceneMaterialSourceProperties', 'SceneMaterialTransition', 'SceneMaterialTransitionMeshRelative', 'SceneMaterialTransitionMetric', 'SceneMaterialTransitionScope', 'SceneMaterialTransitionSharp', 'SceneMaterialVersionSource', 'SceneObjectRegion', 'SceneObjectRegionPatch', 'ScenePatchRequest', 'SceneRegionConflictPolicy', 'SceneRegionFrame', 'SceneRegionMaterialOverride', 'SceneRegionMeshPolicy', 'SceneRegionRealizationPolicy', 'SceneRegionShape', 'SceneRegionShapeBox', 'SceneRegionShapeCsg', 'SceneRegionShapeCylinder', 'SceneRegionShapeSphere', 'SceneResource', 'SceneTextureMapping', 'SceneTextureOverride', 'SceneTextureTransform3D', 'ScratchSceneDocumentResource', 'ScratchSessionBackend', 'ScratchSessionDevice', 'ScratchSessionPrecision', 'ScratchSessionRevisionsResource', 'ScratchSessionStatusResource', 'ScriptEntityBinding', 'ScriptSourceResponse', 'ScriptSyncRequest', 'ScriptSyncResponse', 'SessionClientEntry', 'SessionClientHeartbeatRequest', 'SessionClientKind', 'SessionClientsResource', 'SessionCommandability', 'SessionConnectivity', 'SessionExecutionResource', 'SessionGpuReservationRequest', 'SessionGpuReservationResource', 'SessionGpuReservationSummary', 'SessionLifecycleSummary', 'SessionListResource', 'SessionResourceLifecycle', 'SessionScriptSummary', 'SessionSummary', 'SessionSummaryResource', 'SolverPolicyRequest', 'SolverPolicyRequestAdaptiveAdvanced', 'SolverPolicyRequestAdaptiveMaxError', 'SolverPolicyRequestFixed', 'SolverProfileCommandConfig', 'SolverSummary', 'StageExecutionRecordResource', 'StageExecutionResource', 'StageMetricKind', 'StageMetricUnit', 'StageStopReason', 'StructuredCommandRequest', 'StructuredCommandRequestClose', 'StructuredCommandRequestComputeEnergies', 'StructuredCommandRequestComputeFields', 'StructuredCommandRequestFdmGridRefresh', 'StructuredCommandRequestMeshBuild', 'StructuredCommandRequestPause', 'StructuredCommandRequestRelax', 'StructuredCommandRequestResume', 'StructuredCommandRequestRun', 'StructuredCommandRequestSaveVtk', 'StructuredCommandRequestSetSolverProfile', 'StructuredCommandRequestSkip', 'StructuredCommandRequestSolve', 'StructuredCommandRequestStop', 'TableColumnMeta', 'TableDecimationMeta', 'TableListResource', 'TableResource', 'TableRowsBinaryDescriptor', 'TableRowsResource', 'TempCleanupSchema', 'ThreadAutoSchema']

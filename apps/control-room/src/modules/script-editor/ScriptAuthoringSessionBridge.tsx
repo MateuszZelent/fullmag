@@ -118,7 +118,7 @@ interface LastHydratedScriptSnapshot {
 }
 
 /**
- * Persistent workspace-level bridge for Python Script Authoring (ADR 0090).
+ * Persistent workspace-level bridge for Python Script Authoring (ADR 0091).
  *
  * Mounted in `ActiveWorkspaceShell` so it survives `Script <-> 3D` tab switches
  * (ADR 0070): hydrates `dsl_schema.v1` + `GET /model/script`, registers the

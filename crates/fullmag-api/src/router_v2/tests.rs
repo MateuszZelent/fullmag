@@ -689,6 +689,7 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         local_compute_operator_token: None,
         script_authoring_pin: None,
         docker_dev_browser_script_authoring: false,
+        gpu_reservations: fullmag_runner::gpu_reservations::GpuReservationRegistry::in_memory(),
         repo_root: PathBuf::from("."),
         submit_store_root: None,
         readonly_result_archive: None,
@@ -1251,6 +1252,7 @@ async fn session_previews_coexist_with_live_run_and_close_independently() {
                 precision: "double".into(),
                 replace_current: false,
                 output_storage: None,
+                gpu_selection: None,
             },
         )
         .unwrap();
@@ -1439,6 +1441,7 @@ async fn model_readiness_reports_all_empty_scene_blockers_in_stable_order() {
                     precision: "double".into(),
                     replace_current: false,
                     output_storage: None,
+                    gpu_selection: None,
                 },
             )
             .expect("empty scratch scene"),
@@ -2022,8 +2025,8 @@ async fn create_scratch_session_preserves_fdm_gpu_precision_without_runtime_clai
 async fn create_scratch_session_rejects_unsupported_precision_lanes_without_state() {
     for (backend, device, precision) in [
         ("fdm", "cpu", "single"), ("fem", "cpu", "single"),
-        ("fem", "gpu", "single"), ("fem", "gpu", "double"),
-        ("fdm", "gpu", "mixed"), ("fdm", "auto", "single"),
+        ("fem", "gpu", "single"), ("fem", "auto", "single"),
+        ("fdm", "gpu", "mixed"),
     ] {
         let state = test_app_state();
         let app = build_v2_router().with_state(state.clone());
@@ -2165,6 +2168,7 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
                 precision: "double".to_string(),
                 replace_current: false,
                 output_storage: None,
+                gpu_selection: None,
             }),
         )
         .await
@@ -2184,6 +2188,7 @@ async fn delayed_scratch_session_publication_cannot_enter_replacement_realtime_s
                 precision: "double".to_string(),
                 replace_current: true,
                 output_storage: None,
+                gpu_selection: None,
             }),
         )
         .await
@@ -3229,6 +3234,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 fixed_timestep: Some(1.0e-13),
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: None,
                 relax_alpha: None,
                 mesh_options: None,
@@ -3274,6 +3280,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 fixed_timestep: None,
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: None,
                 relax_alpha: None,
                 mesh_options: None,
@@ -3319,6 +3326,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 fixed_timestep: None,
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: None,
                 relax_alpha: None,
                 mesh_options: None,
@@ -3494,6 +3502,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         local_compute_operator_token: None,
         script_authoring_pin: None,
         docker_dev_browser_script_authoring: false,
+        gpu_reservations: fullmag_runner::gpu_reservations::GpuReservationRegistry::in_memory(),
         repo_root: repo_root.clone(),
         submit_store_root: Some(repo_root.join("submit-store")),
         readonly_result_archive: None,
@@ -9852,6 +9861,7 @@ async fn completed_rotated_dmi_scalar_preview_uses_plan_gated_manifest_fallback(
             integrator_resolution: None,
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
         },
     };
     snapshot.metadata = Some(serde_json::json!({ "execution_plan": plan }).into());
@@ -26519,6 +26529,7 @@ async fn commands_endpoint_rejects_resource_revision_precondition_mismatches() {
                 fixed_timestep: None,
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: None,
                 relax_alpha: None,
                 mesh_options: None,
@@ -27063,6 +27074,7 @@ async fn command_detail_endpoint_exposes_stage_state_linkage() {
                 fixed_timestep: None,
                 max_error: None,
                 solver_policy: None,
+                gpu_override: None,
                 relax_algorithm: Some("llg_overdamped".into()),
                 relax_alpha: None,
                 mesh_options: None,
@@ -49346,7 +49358,7 @@ fn openapi_session_creation_declares_typed_request_and_outcomes() {
     );
     assert_eq!(
         schemas["ScratchSessionDevice"]["enum"],
-        serde_json::json!(["cpu", "gpu"])
+        serde_json::json!(["auto", "cpu", "gpu"])
     );
     assert_eq!(
         schemas["ScratchSessionPrecision"]["enum"],
@@ -50327,6 +50339,7 @@ fn openapi_status_schema_remains_thin_and_owned() {
         "energies".to_string(),
         "metrics".to_string(),
         "solver_energy_current_available".to_string(),
+        "gpu_reservation".to_string(),
     ]);
     assert_eq!(
         status_props, expected,
@@ -57833,3 +57846,6 @@ fn stl_upload_receipt_pins_the_exact_original_bytes() {
     assert_eq!(response.summary.triangle_count, Some(1));
     assert!(response.summary.element_count.is_none());
 }
+
+#[path = "tests_multi_gpu.rs"]
+mod multi_gpu_tests;

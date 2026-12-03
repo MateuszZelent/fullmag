@@ -160,6 +160,8 @@ pub enum StructuredCommandRequest {
         fixed_timestep: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         solver_policy: Option<SolverPolicyRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu_override: Option<crate::schemas::gpu::GpuSelectionRequestSchema>,
     },
     Relax {
         #[serde(default, flatten)]
@@ -190,6 +192,8 @@ pub enum StructuredCommandRequest {
         max_error: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         solver_policy: Option<SolverPolicyRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu_override: Option<crate::schemas::gpu::GpuSelectionRequestSchema>,
     },
     Pause {
         #[serde(default, flatten)]
@@ -214,6 +218,8 @@ pub enum StructuredCommandRequest {
     Solve {
         #[serde(default, flatten)]
         intent: RuntimeCommandIntent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu_override: Option<crate::schemas::gpu::GpuSelectionRequestSchema>,
     },
     ComputeFields {
         #[serde(default, flatten)]

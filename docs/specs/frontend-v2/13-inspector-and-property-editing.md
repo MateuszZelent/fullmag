@@ -25,7 +25,7 @@ Slots, in fixed order:
 5. **Notices** — tone, title, text and a quick fix or a jump to the field. Validation errors are also attached to the field.
 6. **Sections** — one collapsible section component for every panel, with a value summary when collapsed and a dirty/error marker.
 7. **Property row** — label, physics symbol with a definition card (name, definition, SI unit, typical range), control with in-field unit menu, per-field revert, message. Numeric values can be scrubbed by dragging the symbol. Context menu: copy value, copy as Python, revert field.
-8. **Commit bar** — floating; modes `staged`, `liveViewport`, `immediate`, `scriptBuffer` (ADR 0090), and none as defined in the presentation contract below. Revert/Apply appear only when there is something to commit; Ctrl+Enter applies; costly operations (grid rebuild, re-voxelize, stop run) ask for confirmation.
+8. **Commit bar** — floating; modes `staged`, `liveViewport`, `immediate`, `scriptBuffer` (ADR 0091), and none as defined in the presentation contract below. Revert/Apply appear only when there is something to commit; Ctrl+Enter applies; costly operations (grid rebuild, re-voxelize, stop run) ask for confirmation.
 
 Charts, tables and previews enter as a `custom` row inside a regular section.
 Raw JSON belongs in an explicitly labelled advanced section or a preview dialog.
@@ -263,9 +263,9 @@ semantic selection. Loading a field or snapshot in 3D requires an explicit,
 cancellable command. With Quick Chart open, the mounted 3D viewport must retain
 its camera, topology, field buffers, WebGL context, and idle-frame budget.
 
-### 7.5 Dynamic Script Command Inspector (ADR 0090)
+### 7.5 Dynamic Script Command Inspector (ADR 0091)
 
-- Governing ADR: [`docs/adr/0090-bidirectional-python-script-authoring-and-surgical-sync.md`](../../adr/0090-bidirectional-python-script-authoring-and-surgical-sync.md)
+- Governing ADR: [`docs/adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md`](../../adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md)
 - Implementation status (2026-12-01): **target contract (planned in Plan D Tasks 3–4)**.
 
 When the user works in the `Script` center tab (`script-editor`), cursor context drives the same single 8-slot `InspectorTemplate` through `script-cursor` selection kinds (`ScriptCursorSelectionRef`) without introducing separate Inspector chrome:
@@ -338,7 +338,7 @@ Footer behavior is owned by the active panel's `InspectorEditSession`:
   show Apply. Reset restores the panel's display baseline.
 - `immediate`: use the panel's named operation buttons; do not show global Apply
   or Revert that have no draft to operate on.
-- `scriptBuffer` (ADR 0090, two-level script sync):
+- `scriptBuffer` (ADR 0091, two-level script sync):
   - *Level 1 (Command Inspector -> Script Buffer):* excluded from
     `InspectorDirtySelectionGuard` so moving the cursor across script lines
     never opens an "unsaved changes" dialog. Each Inspector edit dispatches an

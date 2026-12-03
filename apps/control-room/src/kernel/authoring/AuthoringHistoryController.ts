@@ -81,7 +81,7 @@ export interface AuthoringHistoryApi {
       transaction: AuthoringTransactionRequest,
       options?: RequestOptions,
     ): Promise<AuthoringTransactionResponse>;
-    /** Optional paired SceneDocument + S2_applied restore adapter (ADR 0090). */
+    /** Optional paired SceneDocument + S2_applied restore adapter (ADR 0091). */
     restorePairedScript?: AuthoringHistoryPairedRestorer;
   };
 }
@@ -209,7 +209,7 @@ export class AuthoringHistoryController {
 
   /**
    * Injects the atomic server-side paired SceneDocument + S2_applied restore
-   * hook (`POST /v2/sessions/current/model/script/restore`, ADR 0090).
+   * hook (`POST /v2/sessions/current/model/script/restore`, ADR 0091).
    */
   setPairedSnapshotRestorer(
     restorer: AuthoringHistoryPairedRestorer | null,

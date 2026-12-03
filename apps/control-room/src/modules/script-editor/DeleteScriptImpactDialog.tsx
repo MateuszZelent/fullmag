@@ -152,7 +152,7 @@ function DeleteImpactReferenceList({
 }
 
 /**
- * 10-surface cross-reference Delete Impact preview dialog (ADR 0090, Review Focus #4).
+ * 10-surface cross-reference Delete Impact preview dialog (ADR 0091, Review Focus #4).
  *
  * Displays exact affected lines and surface categories (`couplings`, `loops`,
  * `stage_assignments`, `antennas`, etc.) before structural deletion, disabling

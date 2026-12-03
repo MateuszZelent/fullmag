@@ -1,4 +1,4 @@
-# ADR 0090: Bidirectional Python script authoring, modular `script_builder`, surgical CST synchronization, and generalized center split-screen
+# ADR 0091: Bidirectional Python script authoring, modular `script_builder`, surgical CST synchronization, and generalized center split-screen
 
 - Status: Accepted (Plans A–D implemented across Python, Rust CST/API, OpenAPI v2 codegen, and Control Room; native desktop `src-tauri` build and live browser/WebGL QA tracked separately)
 - Date: 2026-12-01
@@ -104,7 +104,7 @@ Fullmag adopts a unified bidirectional Python script authoring architecture that
 ## Implementation Obligations
 
 ### Documentation & Specifications (Plan A Task 1)
-- Create `docs/adr/0090-bidirectional-python-script-authoring-and-surgical-sync.md` and amend `docs/adr/0001-physics-first-python-api.md`.
+- Create `docs/adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md` and amend `docs/adr/0001-physics-first-python-api.md`.
 - Copy approved Design Doc and 5 plan artifacts to `docs/superpowers/specs/` and `docs/superpowers/plans/`.
 - Update `docs/specs/resource-first-control-room-api-v2.md`, `docs/specs/asyncapi/fullmag-live-realtime-v1.json`, `docs/specs/scene-document-authoring-v1.md`, `docs/specs/python-live-client-v1.md`, `docs/specs/frontend-v2/10-shell-menu-and-navigation.md`, and `docs/specs/frontend-v2/13-inspector-and-property-editing.md`.
 

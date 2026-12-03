@@ -1811,6 +1811,7 @@ mod scratch_session_lifecycle_tests {
                 precision: "double".to_string(),
                 replace_current: false,
                 output_storage: None,
+                gpu_selection: None,
             }),
         )
         .await
@@ -1824,6 +1825,7 @@ mod scratch_session_lifecycle_tests {
                 precision: "double".to_string(),
                 replace_current: true,
                 output_storage: None,
+                gpu_selection: None,
             }),
         )
         .await
@@ -1885,6 +1887,7 @@ mod scratch_session_lifecycle_tests {
                 precision: "double".to_string(),
                 replace_current: false,
                 output_storage: None,
+                gpu_selection: None,
             }),
         )
         .await
@@ -1948,6 +1951,7 @@ mod scratch_session_lifecycle_tests {
                     precision: "double".to_string(),
                     replace_current: true,
                     output_storage: None,
+                    gpu_selection: None,
                 }),
             )
             .await
@@ -2702,6 +2706,7 @@ async fn run_api_server() {
         local_compute_operator_token: router_v2::middleware::compute_operator_auth::local_compute_operator_token_from_environment().map(Arc::<str>::from),
         script_authoring_pin,
         docker_dev_browser_script_authoring,
+        gpu_reservations: fullmag_runner::gpu_reservations::GpuReservationRegistry::open_default(),
         repo_root: repo_root.clone(),
         submit_store_root: run_intent_persistence::configured_submit_store_root(
             &repo_root,
@@ -4035,6 +4040,18 @@ mod authoring_grid_heartbeat_tests {
 }
 
 pub(crate) async fn reset_current_live_session_resources(state: &AppState) {
+    let outgoing_session_id = state
+        .current_live_state
+        .read()
+        .await
+        .as_ref()
+        .map(|snap| snap.session.session_id.clone());
+    if let Some(session_id) = outgoing_session_id {
+        let _ = state.gpu_reservations.release_by_owner(
+            fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
+            &session_id,
+        );
+    }
     *state.current_display_selection.write().await = CurrentDisplaySelection::default();
     *state.current_display_presentation.write().await = DisplayPresentationState::default();
     state
@@ -5712,7 +5729,7 @@ pub(crate) async fn commit_current_live_magnetization_apply(
 }
 
 /// Shared scene-mutation transaction for `POST /model/script/apply` and
-/// `POST /model/script/restore` (ADR 0090): routes both script-driven scene updates
+/// `POST /model/script/restore` (ADR 0091): routes both script-driven scene updates
 /// through the exact same damping preparation, run-lock enforcement, region realization,
 /// live magnetization rebuild, preview rebuild, `mesh_revision`/`mesh_build_revision`
 /// invalidation, and identity-fenced thin WS batch publication as ordinary scene edits.

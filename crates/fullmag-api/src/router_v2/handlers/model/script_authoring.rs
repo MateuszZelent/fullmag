@@ -1,4 +1,4 @@
-//! Bidirectional Python script authoring endpoints and DSL schema catalog (ADR 0090).
+//! Bidirectional Python script authoring endpoints and DSL schema catalog (ADR 0091).
 
 pub(crate) mod diff;
 pub(crate) mod disk;
@@ -299,7 +299,7 @@ pub struct ScriptDiskConflictError {
     pub disk_source: String,
 }
 
-/// Atomic non-executing server-side paired Undo/Redo restore request (ADR 0090 / R1).
+/// Atomic non-executing server-side paired Undo/Redo restore request (ADR 0091 / R1).
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct ScriptRestoreRequest {
     pub expected_scene_revision: u64,

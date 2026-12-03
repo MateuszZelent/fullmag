@@ -1,8 +1,8 @@
 # ADR 0001: Physics-first embedded Python API
 
-- Status: accepted (amended by [ADR 0090](0090-bidirectional-python-script-authoring-and-surgical-sync.md))
+- Status: accepted (amended by [ADR 0091](0091-bidirectional-python-script-authoring-and-surgical-sync.md))
 - Date: 2026-03-23
-- Amended: 2026-12-01 by [ADR 0090](0090-bidirectional-python-script-authoring-and-surgical-sync.md)
+- Amended: 2026-12-01 by [ADR 0091](0091-bidirectional-python-script-authoring-and-surgical-sync.md)
 
 ## Context
 
@@ -18,7 +18,7 @@ Rust then validates, normalizes, and plans that IR.
 
 There is no separate text DSL, no AST parsing phase, and no source-code inference.
 
-> **Amended by [ADR 0090](0090-bidirectional-python-script-authoring-and-surgical-sync.md) (2026-12-01):** Non-executing CST parsing (`@lezer/python` in the browser and `tree-sitter-python` in `crates/fullmag-script-cst`) is permitted strictly for embedded editor tooling, static diagnostics, Option-A editability classification, and format-preserving surgical patching. There is still no separate text DSL and no static source-code lowering to `ProblemIR`: authoritative lowering of user scripts remains Python execution, while `SceneDocument -> ProblemIR` uses parity-verified `direct_problem.py`.
+> **Amended by [ADR 0091](0091-bidirectional-python-script-authoring-and-surgical-sync.md) (2026-12-01):** Non-executing CST parsing (`@lezer/python` in the browser and `tree-sitter-python` in `crates/fullmag-script-cst`) is permitted strictly for embedded editor tooling, static diagnostics, Option-A editability classification, and format-preserving surgical patching. There is still no separate text DSL and no static source-code lowering to `ProblemIR`: authoritative lowering of user scripts remains Python execution, while `SceneDocument -> ProblemIR` uses parity-verified `direct_problem.py`.
 
 ## Consequences
 

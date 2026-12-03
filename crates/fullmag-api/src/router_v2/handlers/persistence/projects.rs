@@ -2595,7 +2595,7 @@ fn authoring_update_blocking(
             if previous_path == super::script_project::EMBEDDED_SCRIPT_PATH {
                 // Keep the original immutable archival script entry verbatim at
                 // `project/source/script.py` even as editable `S2_applied` moves to
-                // `project/source.py` (ADR 0090 / Critical #5a).
+                // `project/source.py` (ADR 0091 / Critical #5a).
                 preserve_immutable_embedded_script(&mut draft, previous_bytes)?;
             } else if previous_bytes != generated_source {
                 preserve_source_history(&mut draft, previous_bytes)?;

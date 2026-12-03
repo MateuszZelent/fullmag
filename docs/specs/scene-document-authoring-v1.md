@@ -214,9 +214,9 @@ Walidacja polityki fizycznej dotyczy wyłącznie obecnej wartości.
 
 ---
 
-## Bidirectional Python script authoring, direct lowering, and paired undo (ADR 0090)
+## Bidirectional Python script authoring, direct lowering, and paired undo (ADR 0091)
 
-- Governing ADR: [`docs/adr/0090-bidirectional-python-script-authoring-and-surgical-sync.md`](../adr/0090-bidirectional-python-script-authoring-and-surgical-sync.md)
+- Governing ADR: [`docs/adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md`](../adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md)
 - Implementation status (2026-12-01): **target contract (planned across Plans B–D)**. Public `/v1/live/current/...` paths listed in the historical v1 section above were already superseded by `/v2/sessions/current/...` (`docs/specs/resource-first-control-room-api-v2.md`); `direct_problem.py`, `S2_applied`, the 32-revision ring buffer, and paired undo are planned work until verified by their respective plan gates.
 
 ### Direct `SceneDocument -> ProblemIR` lowering and unified `StatementIR`
@@ -230,7 +230,7 @@ To eliminate the two temporary-file `exec()` hops and duplicated renderers in le
 
 The active session in `fullmag-api` maintains two bounded structures alongside the live `SceneDocument` (`scene.v2`, monotonic `revision: u64`):
 
-- **`S2_applied` (`AppliedScriptSnapshot`):** Stores `{ source, source_sha256, scene_revision, bindings, unpatched_scene_drift }` together with monotonic `script_revision: u64`. Surgical patches applied from UI transactions keep `S2_applied` synchronized with `SceneDocument` (`IN_SYNC`) so `Compute` can execute exact user script bytes directly (ADR 0090 Option 1A). If a UI change targets an Option-A-protected expression, loop, helper, or `**kwargs` call, `unpatched_scene_drift` flips to `true` (`SCENE_AHEAD_UNPATCHED`) until resolved in script or explicitly overridden.
+- **`S2_applied` (`AppliedScriptSnapshot`):** Stores `{ source, source_sha256, scene_revision, bindings, unpatched_scene_drift }` together with monotonic `script_revision: u64`. Surgical patches applied from UI transactions keep `S2_applied` synchronized with `SceneDocument` (`IN_SYNC`) so `Compute` can execute exact user script bytes directly (ADR 0091 Option 1A). If a UI change targets an Option-A-protected expression, loop, helper, or `**kwargs` call, `unpatched_scene_drift` flips to `true` (`SCENE_AHEAD_UNPATCHED`) until resolved in script or explicitly overridden.
 - **32-revision `SceneDocument` ring buffer (`scene_history`):** Retains up to the latest 32 committed `SceneDocument` revisions in session memory (`~2–5 MiB`) so `POST /v2/sessions/current/model/script/patch` can compute exact server-side diffs between `S2_applied.scene_revision` and any recent `target_scene_revision`.
 
 ### Paired Scene + Script undo (`AuthoringHistoryController`)

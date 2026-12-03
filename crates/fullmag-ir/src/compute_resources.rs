@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 mod tests;
 
 pub const COMPUTE_RESOURCES_SCHEMA: &str = "compute_resources.v1";
+pub const COMPUTE_RESOURCES_METADATA_KEY: &str = "compute_resources";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +116,52 @@ pub enum GpuSelectorIR {
     Required,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuSelectionPolicyIR {
+    #[default]
+    Auto,
+    MostFreeVram,
+    LeastUtilized,
+    HighestComputeCapability,
+}
+
+impl GpuSelectionPolicyIR {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::MostFreeVram => "most_free_vram",
+            Self::LeastUtilized => "least_utilized",
+            Self::HighestComputeCapability => "highest_compute_capability",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuAllocationModeIR {
+    #[default]
+    OnCompute,
+    SessionReserved,
+}
+
+impl GpuAllocationModeIR {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::OnCompute)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OnCompute => "on_compute",
+            Self::SessionReserved => "session_reserved",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GpuResourcesIR {
@@ -126,6 +173,23 @@ pub struct GpuResourcesIR {
     pub devices_per_task: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_per_device_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "GpuSelectionPolicyIR::is_default")]
+    pub selection_policy: GpuSelectionPolicyIR,
+    #[serde(default, skip_serializing_if = "GpuAllocationModeIR::is_default")]
+    pub allocation_mode: GpuAllocationModeIR,
+}
+
+impl Default for GpuResourcesIR {
+    fn default() -> Self {
+        Self {
+            selector: GpuSelectorIR::AnyCompatible,
+            device_uuids: Vec::new(),
+            devices_per_task: 1,
+            vram_per_device_bytes: None,
+            selection_policy: GpuSelectionPolicyIR::Auto,
+            allocation_mode: GpuAllocationModeIR::OnCompute,
+        }
+    }
 }
 
 fn one() -> u32 {

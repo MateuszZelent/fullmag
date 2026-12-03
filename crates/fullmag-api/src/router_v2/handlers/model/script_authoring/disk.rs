@@ -1,6 +1,6 @@
 //! Safe atomic script saving (UTF-8 without BOM, CRLF/LF preservation,
 //! timestamped `script-backups/` snapshots) and lightweight 1.5s stat-poll
-//! external-editor `disk_changed` watcher (ADR 0090 / Review Focus #3 & #4).
+//! external-editor `disk_changed` watcher (ADR 0091 / Review Focus #3 & #4).
 
 use std::collections::HashMap;
 use std::ffi::OsStr;

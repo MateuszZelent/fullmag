@@ -1,5 +1,5 @@
 """Synchronisation hooks of the live DSL mode (ADR 0068 D1, spec §5.2)
-and opt-in call-site provenance recording (Plan C Task 2, ADR 0090).
+and opt-in call-site provenance recording (Plan C Task 2, ADR 0091).
 
 Every public DSL entry point (module function, handle attribute assignment or
 handle method) runs inside :func:`dsl_call`.  A shared depth counter makes the

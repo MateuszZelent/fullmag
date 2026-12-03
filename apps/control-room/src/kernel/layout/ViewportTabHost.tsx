@@ -1228,7 +1228,7 @@ export function ViewportTabHost({
             slot 1 = right/bottom) so pointer drag and arrow keys never invert,
             while portaling each visible MountedModule from one stable keyed
             list so toggling split, swapping, or closing primary never remounts
-            WebGL (ADR 0070, ADR 0090). */}
+            WebGL (ADR 0070, ADR 0091). */}
         <div
           className="fm-viewport-tabs__surface"
           data-surface-motion={userSwitched || undefined}

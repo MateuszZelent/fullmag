@@ -5558,7 +5558,14 @@ pub(crate) fn plan_fem(
         demag_solver_policy,
         thermal_seed_config,
         oersted_realization: None,
-        gpu_device_index: None,
+        gpu_device_index: problem
+            .problem_meta
+            .runtime_metadata
+            .get("runtime_selection")
+            .and_then(|selection| selection.get("device_index"))
+            .and_then(|value| value.as_i64())
+            .and_then(|ordinal| i32::try_from(ordinal).ok())
+            .filter(|ordinal| *ordinal >= 0),
         mfem_device_string: None,
         use_consistent_mass: if requires_consistent_mass_exchange {
             Some(true)
@@ -5826,6 +5833,7 @@ pub(crate) fn plan_fem(
             }),
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
         },
     })
 }
@@ -7360,6 +7368,7 @@ fn plan_fem_eigen_with_mechanics_proxy(
             integrator_resolution: None,
             fem_eigen_execution_resolution: execution_resolution,
             physics_graph: None,
+            gpu_selection: None,
         },
     })
 }
@@ -7698,6 +7707,7 @@ pub(crate) fn plan_fem_frequency_response(
             integrator_resolution: None,
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
         },
     })
 }

@@ -6,7 +6,7 @@ import type { KernelEventMap } from "../events/eventTypes";
 import { ResourceInvalidationController } from "../resources/ResourceInvalidationController";
 import { RealtimeInvalidationBridge } from "./RealtimeInvalidationBridge";
 
-describe("RealtimeInvalidationBridge script resource invalidation (ADR 0090)", () => {
+describe("RealtimeInvalidationBridge script resource invalidation (ADR 0091)", () => {
   it("invalidates MODEL_SCRIPT_PATH on resource: 'script' without carrying script text", () => {
     const bus = new EventBus<KernelEventMap>();
     const resources = new ResourceInvalidationController(bus);

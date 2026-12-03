@@ -461,7 +461,7 @@
   }
 }
 
-/* Generalized center Split-Screen controls & remount-free pane layout (ADR 0090). */
+/* Generalized center Split-Screen controls & remount-free pane layout (ADR 0091). */
 .fm-viewport-tabs__split-controls {
   display: inline-flex;
   flex: none;

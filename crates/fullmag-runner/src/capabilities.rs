@@ -1142,21 +1142,24 @@ pub fn scratch_authoring_capabilities(
     precision: &str,
 ) -> Option<BackendCapabilities> {
     match (backend, device, precision) {
-        ("fdm", "cpu", "double") => Some(capabilities_for_fdm_engine_with_precision(
+        ("fdm", "cpu" | "auto", "double") => Some(capabilities_for_fdm_engine_with_precision(
             FdmEngine::CpuReference,
             FdmCapabilityProfile::SingleGrid,
             fullmag_ir::ExecutionPrecision::Double,
         )),
-        ("fdm", "gpu", "single" | "double") => Some(capabilities_for_fdm_engine_with_precision(
-            FdmEngine::CudaFdm,
-            FdmCapabilityProfile::SingleGrid,
-            if precision == "single" {
-                fullmag_ir::ExecutionPrecision::Single
-            } else {
-                fullmag_ir::ExecutionPrecision::Double
-            },
-        )),
-        ("fem", "cpu", "double") => Some(capabilities_for_fem_engine(FemEngine::CpuNative)),
+        ("fdm", "gpu", "single" | "double") | ("fdm", "auto", "single") => {
+            Some(capabilities_for_fdm_engine_with_precision(
+                FdmEngine::CudaFdm,
+                FdmCapabilityProfile::SingleGrid,
+                if precision == "single" {
+                    fullmag_ir::ExecutionPrecision::Single
+                } else {
+                    fullmag_ir::ExecutionPrecision::Double
+                },
+            ))
+        }
+        ("fem", "cpu" | "auto", "double") => Some(capabilities_for_fem_engine(FemEngine::CpuNative)),
+        ("fem", "gpu", "double") => Some(capabilities_for_fem_engine(FemEngine::NativeGpu)),
         _ => None,
     }
 }

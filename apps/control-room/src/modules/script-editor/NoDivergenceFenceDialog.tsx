@@ -147,7 +147,7 @@ function NoDivergenceFenceDetails({
 }
 
 /**
- * 3-option No-Divergence Fence dialog (ADR 0090).
+ * 3-option No-Divergence Fence dialog (ADR 0091).
  *
  * Shown whenever a Control Room UI/Inspector/Meshing mutation targets the live
  * scene while the Python script buffer has unapplied edits (`BUFFER_AHEAD`).

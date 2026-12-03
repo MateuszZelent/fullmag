@@ -69,7 +69,7 @@ afterEach(() => {
   }
 });
 
-describe("ScriptConflictBanners & R3 Execute Consent (ADR 0090)", () => {
+describe("ScriptConflictBanners & R3 Execute Consent (ADR 0091)", () => {
   it("enforces R3 consent on (script_binding_id, binding_revision, script_sha256, session_scope)", () => {
     const baseTuple: R3ScriptConsentTuple = {
       sessionScope: "sess-1:scope-a",

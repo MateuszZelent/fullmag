@@ -4,7 +4,7 @@ import { defineInspectorRoute, type InspectorRoute } from "./routeTypes";
 
 /**
  * 5-context Dynamic Command Inspector route registry for bidirectional Python
- * script authoring (ADR 0090). All five contexts render exclusively through the
+ * script authoring (ADR 0091). All five contexts render exclusively through the
  * unified 8-slot `InspectorTemplate` in immediate `scriptBuffer` mode.
  */
 export const SCRIPT_COMMAND_ROUTES: readonly InspectorRoute[] = [

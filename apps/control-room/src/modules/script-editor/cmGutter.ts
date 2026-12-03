@@ -419,7 +419,7 @@ const foldGutterExtension = foldGutter({
 });
 
 /**
- * 4-column CodeMirror gutter matching ADR 0090 §5.2:
+ * 4-column CodeMirror gutter matching ADR 0091 §5.2:
  *  1. Status column (`16px`): domain dot / Option-A protection ring / CST diagnostic
  *  2. Diff stripe (`3px`): added / modified / deleted / patched indicator
  *  3. Line numbers (`tabular-nums`)

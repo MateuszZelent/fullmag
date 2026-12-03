@@ -548,7 +548,7 @@ impl DslSchema {
     }
 }
 
-/// Canonical Fullmag parameter alias pairs guarded by ADR 0090 / Review Focus #2.
+/// Canonical Fullmag parameter alias pairs guarded by ADR 0091 / Review Focus #2.
 pub const CANONICAL_PARAM_ALIAS_PAIRS: &[(&str, &str)] = &[
     ("dt", "fix_dt"),
     ("tolA", "tolT"),

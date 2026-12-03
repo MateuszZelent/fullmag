@@ -25,6 +25,7 @@
 @import "../src/design/styles/simulation-preparation-log.css" layer(fm-primitives);
 @import "../src/design/styles/dialog-communication-policy.css" layer(fm-primitives);
 @import "../src/design/styles/dialog-notifications.css" layer(fm-primitives);
+@import "../src/design/styles/gpu-selector.css" layer(fm-primitives);
 @import "../src/design/styles/instance-tabs.css" layer(fm-components);
 @import "../src/design/styles/header.css" layer(fm-components);
 @import "../src/design/styles/ribbon.css" layer(fm-components);

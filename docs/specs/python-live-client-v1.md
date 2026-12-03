@@ -414,10 +414,10 @@ przechodzi niejawnie na CPU.
 
 ---
 
-## 12. Współistnienie z edytorem skryptów Control Room i chirurgiczną synchronizacją (ADR 0090)
+## 12. Współistnienie z edytorem skryptów Control Room i chirurgiczną synchronizacją (ADR 0091)
 
 - Status (2026-12-01): **kontrakt docelowy (planowany w Planach B–D)**; rozszerzenia sesyjne (`S2_applied`, bufor 32 rewizji, proweniencja `ContextVar`, zdarzenie WS `script`) pozostają **NOT IMPLEMENTED / NOT VERIFIED** do ukończenia Planu C.
-- Decyzja nadrzędna: [ADR 0090](../adr/0090-bidirectional-python-script-authoring-and-surgical-sync.md).
+- Decyzja nadrzędna: [ADR 0091](../adr/0091-bidirectional-python-script-authoring-and-surgical-sync.md).
 
 1. **Wspólna sesja, `S2_applied` i bufor 32 rewizji `SceneDocument`:** Sesja aktywna w `fullmag-api` utrzymuje obok `SceneDocument` (`scene.v2`) serwerowy snapshot `S2_applied` (`AppliedScriptSnapshot`), monotoniczny `script_revision` oraz 32-rewizyjny bufor pierścieniowy ostatnich wersji `SceneDocument`. Każda typowana transakcja z klienta `fm.connect()` (`replace_scene`, `patch_material`, `assign_study_execution`, `merge_patch`) podbija `scene_revision` i trafia do tego samego bufora pierścieniowego — wbudowany edytor Control Room widzi zmianę jako `SCENE_AHEAD` (automatyczny chirurgiczny patch `S3 → S2` przy zgodności z Opcją A) albo `DIVERGED` (przy niezaaplikowanym lokalnym buforze `BUFFER_AHEAD`).
 2. **Sparowane Undo i optymistyczna kontrola rewizji:** Cofnięcie w Control Room (`AuthoringHistoryController`, limit 50 par `{ scene_before/after, script_before/after }`) wykonuje kanoniczne `replace_scene` oraz przywraca `S2_applied` bajt-po-bajcie. Klient `fullmag.client` zachowuje bez zmian zasadę z §4.3: kolejna mutacja na nieaktualnej `scene_revision` zwraca `409 revision_conflict` (`StaleRevisionError`), bez niejawnego ponawiania.

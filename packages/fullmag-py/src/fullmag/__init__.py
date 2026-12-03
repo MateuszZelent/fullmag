@@ -336,6 +336,15 @@ from .model.compute_resources import (
     GpuResources,
     MemoryReservation,
 )
+from .gpu_selection import (
+    GpuCandidateInfo,
+    GpuDeviceInfo,
+    GpuRecommendation,
+    GpuReservationLease,
+    list_gpus,
+    recommend_gpu,
+    reserve_gpu,
+)
 from .shapes import affine, disk, rotate, scale
 from .analysis import (
     CoreLocalEnergyResult,
@@ -412,6 +421,7 @@ from .world import (
     demag,
     disable_demag,
     device,
+    gpu,
     mode,
     threads,
     parallel_execution,
@@ -544,7 +554,7 @@ _live_hooks.install_handle_hooks(
     )
 )
 
-# Opt-in provenance tracing (Plan C Task 2, ADR 0090): zero live-mode side effects,
+# Opt-in provenance tracing (Plan C Task 2, ADR 0091): zero live-mode side effects,
 # ~30ns no-op when capture_provenance(...) is not active.
 for _prov_fn_name in (
     "Sphere",
@@ -1037,6 +1047,14 @@ __all__ = [
     "device",
     "mode",
     "threads",
+    "gpu",
+    "list_gpus",
+    "recommend_gpu",
+    "reserve_gpu",
+    "GpuDeviceInfo",
+    "GpuCandidateInfo",
+    "GpuRecommendation",
+    "GpuReservationLease",
     "fem_demag_solver",
     "fem_bb_preconditioner",
     "cell",

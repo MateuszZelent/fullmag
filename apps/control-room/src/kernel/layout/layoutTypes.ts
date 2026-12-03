@@ -47,7 +47,7 @@ export type KnownViewportMainModuleId = (typeof VIEWPORT_MAIN_MODULE_IDS)[number
 
 /**
  * A second viewport-main module shown next to the active one, e.g. the 3D
- * viewport beside an analysis chart or script editor (ADR 0054, ADR 0090).
+ * viewport beside an analysis chart or script editor (ADR 0054, ADR 0091).
  * Each module still has a single mounted instance; `reversed` swaps which
  * visual slot (left/top vs right/bottom) each surface portals into without
  * remounting either surface.

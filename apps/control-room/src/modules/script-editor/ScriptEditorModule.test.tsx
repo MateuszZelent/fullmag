@@ -243,7 +243,7 @@ describe("ScriptEditorModule", () => {
     expect(saveSpy).toHaveBeenCalledTimes(1);
     expect(saveSpy.mock.calls[0]?.[0]?.target).toBe("session_script");
 
-    // RUN_LOCKED disables Apply to Scene while keeping Save to Disk enabled (ADR 0090 / API v2 §8.1)
+    // RUN_LOCKED disables Apply to Scene while keeping Save to Disk enabled (ADR 0091 / API v2 §8.1)
     act(() => {
       scriptEditorStore.setRunLocked(true, "Simulation active");
     });

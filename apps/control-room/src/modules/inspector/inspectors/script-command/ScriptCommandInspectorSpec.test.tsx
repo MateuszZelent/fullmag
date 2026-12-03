@@ -409,7 +409,7 @@ afterEach(() => {
   }
 });
 
-describe("5-Context Dynamic Command Inspector (ADR 0090)", () => {
+describe("5-Context Dynamic Command Inspector (ADR 0091)", () => {
   it("registers all 5 script.* routes in INSPECTOR_ROUTES, resolves aliased receivers, and bypasses dirty-selection guard across script cursor transitions", () => {
     const kinds = [
       "script.command",

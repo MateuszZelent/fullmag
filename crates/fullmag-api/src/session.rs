@@ -7447,6 +7447,7 @@ mod tests {
             fixed_timestep: None,
             max_error: None,
             solver_policy: None,
+            gpu_override: None,
             relax_algorithm: None,
             relax_alpha: None,
             mesh_options: None,

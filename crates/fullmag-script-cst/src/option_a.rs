@@ -1,7 +1,7 @@
 //! Option-A editability classification for Python CST expressions.
 //!
 //! Classifies any Python expression and enclosing control-flow context into one
-//! of the 11 canonical [`EditabilityClass`] variants defined in ADR 0090.
+//! of the 11 canonical [`EditabilityClass`] variants defined in ADR 0091.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

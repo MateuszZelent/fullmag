@@ -215,7 +215,7 @@ pub(crate) async fn submit_live_command_with_transition(
     };
 
     if matches!(command.kind.as_str(), "run" | "relax" | "solve") && applied_script.is_some() {
-        // ADR 0090 Option 1A + Integration Risk #1: enforce `SCENE_AHEAD_UNPATCHED`
+        // ADR 0091 Option 1A + Integration Risk #1: enforce `SCENE_AHEAD_UNPATCHED`
         // (`409 script_scene_unpatched_conflict`) and `dependency_fingerprints`
         // (`409 script_dependency_drift`) BEFORE releasing any held startup study
         // or falling back to native non-Docker live execution. Run off the Tokio
@@ -606,6 +606,7 @@ fn command_releases_held_study(command: &SessionCommand, run_id: &str) -> bool {
         && command.fixed_timestep.is_none()
         && command.max_error.is_none()
         && command.solver_policy.is_none()
+        && command.gpu_override.is_none()
         && command.relax_algorithm.is_none()
         && command.relax_alpha.is_none()
         && command.state_path.is_none()
@@ -2027,7 +2028,7 @@ fn resolve_applied_script_execution(
     })
 }
 
-/// Integration Risk #1 (ADR 0090): fail closed with `409 script_dependency_drift`
+/// Integration Risk #1 (ADR 0091): fail closed with `409 script_dependency_drift`
 /// if any external asset or local imported helper module recorded in
 /// `applied.dependency_fingerprints` changed, became non-regular, escaped
 /// `asset_root`, or disappeared between `/apply` and `Compute`.
@@ -2342,11 +2343,32 @@ fn prepare_live_accepted(
         .validate()
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
 
+    let command_gpu_override_ir = match &submission {
+        LiveAcceptedSubmission::Command { command, .. } => command
+            .gpu_override
+            .as_ref()
+            .map(|spec| spec.to_gpu_resources_ir().map_err(ApiError::bad_request))
+            .transpose()?,
+        LiveAcceptedSubmission::Startup { .. } => None,
+    };
+
     // Migrate each legacy step only after Python has captured its authored
     // selectors. Keep the selected default profile outside that Scene capture.
     let needs_legacy_profile_migration = scene.study.execution_profile.is_none();
-    let (effective_scene, profile) =
+    let (mut effective_scene, profile) =
         select_live_preparation_scene(scene, docker_api_only_runtime())?;
+    if let Some(ref gpu_ir) = command_gpu_override_ir {
+        let mut resources = effective_scene
+            .study
+            .compute_resources
+            .clone()
+            .unwrap_or_default();
+        resources.gpu = Some(gpu_ir.clone());
+        effective_scene.study.compute_resources = Some(resources);
+        if effective_scene.study.requested_device.eq_ignore_ascii_case("cpu") {
+            effective_scene.study.requested_device = "gpu".to_string();
+        }
+    }
 
     let (command_id, request_idempotency_key, command_value, startup_source_sha256) =
         match &submission {
@@ -2483,7 +2505,7 @@ fn prepare_live_accepted(
     let source_bound_pipeline = closed_loop
         || (selected_step_id.is_none() && has_sequential_physical_pipeline(scene));
 
-    // ADR 0090 Option 1A (single-capture guarantee):
+    // ADR 0091 Option 1A (single-capture guarantee):
     // - When `source_bound_pipeline == false`, execute `S2_applied` ONCE via
     //   `applied_script_source_to_study_execution_inputs` (never entering `closed_capture`).
     // - When `source_bound_pipeline == true`, do NOT run `export-run-config` separately;
@@ -2754,6 +2776,25 @@ fn prepare_live_accepted(
         &applied_resolution,
     );
     if let Some((_, config)) = closed_capture.as_mut() {
+        for problem in std::iter::once(&mut config.ir)
+            .chain(config.stages.iter_mut().map(|stage| &mut stage.ir))
+        {
+            problem.problem_meta.runtime_metadata.insert(
+                "gpu_reservation_owner_id".to_string(),
+                serde_json::Value::String(context.session_id.clone()),
+            );
+            if let Some(ref gpu_ir) = command_gpu_override_ir {
+                let mut resources = fullmag_ir::ComputeResourcesIR::from_problem(problem)
+                    .map_err(ApiError::bad_request)?
+                    .unwrap_or_default();
+                resources.gpu = Some(gpu_ir.clone());
+                problem.problem_meta.runtime_metadata.insert(
+                    fullmag_ir::COMPUTE_RESOURCES_METADATA_KEY.to_string(),
+                    serde_json::to_value(&resources)
+                        .map_err(|err| ApiError::internal(format!("encode gpu_override: {err}")))?,
+                );
+            }
+        }
         stamp_applied_script_provenance(
             std::iter::once(&mut config.ir)
                 .chain(config.stages.iter_mut().map(|stage| &mut stage.ir)),
@@ -2781,6 +2822,23 @@ fn prepare_live_accepted(
         &effective_scene,
         source_script_path.as_deref(),
     )?;
+    for input in &mut inputs {
+        input.problem.problem_meta.runtime_metadata.insert(
+            "gpu_reservation_owner_id".to_string(),
+            serde_json::Value::String(context.session_id.clone()),
+        );
+        if let Some(ref gpu_ir) = command_gpu_override_ir {
+            let mut resources = fullmag_ir::ComputeResourcesIR::from_problem(&input.problem)
+                .map_err(ApiError::bad_request)?
+                .unwrap_or_default();
+            resources.gpu = Some(gpu_ir.clone());
+            input.problem.problem_meta.runtime_metadata.insert(
+                fullmag_ir::COMPUTE_RESOURCES_METADATA_KEY.to_string(),
+                serde_json::to_value(&resources)
+                    .map_err(|err| ApiError::internal(format!("encode gpu_override: {err}")))?,
+            );
+        }
+    }
     let migrated_profile = if needs_legacy_profile_migration {
         // Migrate every authored Study step independently.  A whole startup
         // script may carry stage-specific typed ComputeResourcesIR; borrowing
@@ -2909,6 +2967,25 @@ fn prepare_live_accepted(
                 repo_root, workspace_root, asset_root, &effective_scene, &prepared_request, &bound.problem,
             )?
         };
+        for problem in std::iter::once(&mut config.ir)
+            .chain(config.stages.iter_mut().map(|stage| &mut stage.ir))
+        {
+            problem.problem_meta.runtime_metadata.insert(
+                "gpu_reservation_owner_id".to_string(),
+                serde_json::Value::String(context.session_id.clone()),
+            );
+            if let Some(ref gpu_ir) = command_gpu_override_ir {
+                let mut resources = fullmag_ir::ComputeResourcesIR::from_problem(problem)
+                    .map_err(ApiError::bad_request)?
+                    .unwrap_or_default();
+                resources.gpu = Some(gpu_ir.clone());
+                problem.problem_meta.runtime_metadata.insert(
+                    fullmag_ir::COMPUTE_RESOURCES_METADATA_KEY.to_string(),
+                    serde_json::to_value(&resources)
+                        .map_err(|err| ApiError::internal(format!("encode gpu_override: {err}")))?,
+                );
+            }
+        }
         stamp_applied_script_provenance(
             std::iter::once(&mut config.ir)
                 .chain(config.stages.iter_mut().map(|stage| &mut stage.ir)),
