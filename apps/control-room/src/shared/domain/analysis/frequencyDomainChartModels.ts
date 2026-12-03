@@ -1,3 +1,4 @@
+import { susceptibilityTensorEntries } from "./susceptibilityTensorEntries";
 import { finiteModalScalar } from "./modalDampingObservables";
 import { fieldVectorResourceKey as canonicalFieldVectorResourceKey } from "@/kernel/api/fieldQueryIdentity";
 import type { AnalysisChartResourceRef } from "./chartCursorPoint";
@@ -689,7 +690,7 @@ export function susceptibilityValues(value: unknown): SeparatedSusceptibilityVal
     return { abs, real, imag };
   }
 
-  for (const pair of array(value)) {
+  for (const pair of susceptibilityTensorEntries(array(value))) {
     const pairRec = record(pair);
     if (pairRec) {
       const re = finiteNumber(pairRec.real ?? pairRec.re);

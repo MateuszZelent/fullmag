@@ -159,14 +159,17 @@ def _validate_voigt21_psd(entries: Sequence[float], field_name: str) -> tuple[fl
     for diag_idx in VOIGT21_DIAGONAL_INDICES:
         if resolved[diag_idx] < 0.0:
             raise ValueError(f"{field_name} diagonal entry at index {diag_idx} must be >= 0")
-    mat = _matrix6_from_upper21(resolved, field_name)
-    frob = math.sqrt(sum(mat[i][j] * mat[i][j] for i in range(6) for j in range(6)))
+    scale = max(abs(value) for value in resolved)
+    if scale == 0.0:
+        return resolved
+    normalized = tuple(value / scale for value in resolved)
+    mat = _matrix6_from_upper21(normalized, field_name)
+    frob = math.sqrt(sum(value * value for row in mat for value in row))
     min_eig = _sym_min_eigenvalue_6x6(mat)
-    tol = 1.0e-12 * max(frob, 1.0)
-    if min_eig < -tol:
+    if min_eig < -1e-12 * frob:
         raise ValueError(
             f"{field_name}: 6x6 Voigt viscosity tensor is not positive semi-definite "
-            f"(lambda_min={min_eig:.6e} < -{tol:.3e})"
+            f"(lambda_min / Frobenius norm = {min_eig / frob:.6e})"
         )
     return resolved
 
@@ -1442,10 +1445,12 @@ class MagnetoelasticCoupling:
                 b1 * (e11 * m1 * m1 + e22 * m2 * m2 + e33 * m3 * m3 - (e11 + e22 + e33) / 3.0)
                 + b2 * (g12 * m1 * m2 + g23 * m2 * m3 + g13 * m1 * m3)
             )
-        # Isotropic: B1 = B2 = -3 * lambda_s * mu (canonical traceless v2 form)
-        if elasticity is None or elasticity.mu_pa is None:
-            raise ValueError("isotropic magnetoelastic energy_density requires isotropic elasticity (mu)")
-        b_iso = -3.0 * float(law["lambda_s"]) * float(elasticity.mu_pa)  # type: ignore[arg-type]
+        if elasticity is None:
+            raise ValueError("isotropic magnetoelastic energy_density requires an elasticity tensor")
+        c = elasticity.voigt_matrix_6x6()
+        mu_voigt = (c[0][0] + c[1][1] + c[2][2] - c[0][1] - c[0][2] - c[1][2]
+                    + 3.0 * (c[3][3] + c[4][4] + c[5][5])) / 15.0
+        b_iso = -3.0 * float(law["lambda_s"]) * mu_voigt  # type: ignore[arg-type]
         return b_iso * (
             e11 * m1 * m1
             + e22 * m2 * m2
@@ -1901,11 +1906,17 @@ def acoustic_drive_from_ir(raw: Mapping[str, object]) -> AcousticDrive:
 
 @dataclass(frozen=True, slots=True)
 class EquilibriumMechanicalState:
-    """Certified equilibrium displacement/strain handoff from quasistatic relaxation."""
+    """Equilibrium displacement for spectral linearization.
+
+    Independent files require an explicitly supplied elastic residual. The
+    previous-relax handoff takes the residual from the solver. An optional
+    SHA-256 pin identifies the exact displacement file for either source.
+    """
 
     u0_tensor_id: str
     eps0_tensor_id: str | None = None
-    elastic_residual_norm: float = 0.0
+    elastic_residual_norm: float | None = None
+    u0_sha256: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "u0_tensor_id", require_non_empty(self.u0_tensor_id, "u0_tensor_id"))
@@ -1913,11 +1924,18 @@ class EquilibriumMechanicalState:
             object.__setattr__(
                 self, "eps0_tensor_id", require_non_empty(self.eps0_tensor_id, "eps0_tensor_id")
             )
-        object.__setattr__(
-            self,
-            "elastic_residual_norm",
-            _require_non_negative_scalar(self.elastic_residual_norm, "elastic_residual_norm"),
-        )
+        residual = self.elastic_residual_norm
+        if residual is None:
+            if self.u0_tensor_id.casefold() != "stage_handoff:previous_relax":
+                raise ValueError("elastic_residual_norm is required for an independent displacement file")
+            # The orchestrator replaces this placeholder with the measured residual.
+            residual = 0.0
+        object.__setattr__(self, "elastic_residual_norm", _require_non_negative_scalar(residual, "elastic_residual_norm"))
+        if self.u0_sha256 is not None:
+            pin = self.u0_sha256
+            if not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdefABCDEF" for c in pin):
+                raise ValueError("u0_sha256 must contain 64 hexadecimal digits")
+            object.__setattr__(self, "u0_sha256", pin.lower())
 
     def to_ir(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -1926,6 +1944,8 @@ class EquilibriumMechanicalState:
         }
         if self.eps0_tensor_id is not None:
             payload["eps0_tensor_id"] = self.eps0_tensor_id
+        if self.u0_sha256 is not None:
+            payload["u0_sha256"] = self.u0_sha256
         return payload
 
     @classmethod
@@ -1935,7 +1955,8 @@ class EquilibriumMechanicalState:
         return cls(
             u0_tensor_id=str(raw["u0_tensor_id"]),
             eps0_tensor_id=str(raw["eps0_tensor_id"]) if raw.get("eps0_tensor_id") is not None else None,
-            elastic_residual_norm=float(raw.get("elastic_residual_norm", 0.0)),  # type: ignore[arg-type]
+            elastic_residual_norm=float(raw["elastic_residual_norm"]) if raw.get("elastic_residual_norm") is not None else None,  # type: ignore[arg-type]
+            u0_sha256=str(raw["u0_sha256"]) if raw.get("u0_sha256") is not None else None,
         )
 
 

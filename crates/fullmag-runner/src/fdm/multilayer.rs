@@ -293,6 +293,7 @@ pub(crate) fn make_multilayer_step_stats(
         e_demag: observables.demag_energy,
         e_ext: observables.external_energy,
         e_ani: observables.anisotropy_energy,
+        e_mel: observables.per_object_scalars.values().filter_map(|s| s.get("e_mel")).sum(),
         e_total: observables.total_energy,
         max_dm_dt: observables.max_dm_dt,
         max_rhs_norm_per_s: observables.max_dm_dt,

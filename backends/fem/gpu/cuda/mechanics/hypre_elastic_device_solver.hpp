@@ -7,7 +7,7 @@
  *   - Path I (Elastodynamics): 100% GPU-native HYPRE_MEMORY_DEVICE setup + solve
  *     with NumFunctions=3, PMIS (coarsen=8), Extended+i (interp=6), PMaxElmts=4
  *   - Path II (Large-scale Quasistatics GM-2): SetNodal(1) + SetInterpVecVariant(2) +
- *     SetInterpVectors for 6*N_free_comp (or d_null) RBM vectors under
+ *     SetInterpVectors for up to six component-packed coarse columns under
  *     std::scoped_lock + RAII HYPRE_SetMemoryLocation guard, followed by full
  *     hypre_ParAMGData migration to HYPRE_MEMORY_DEVICE before hot loop!
  *   - MANDATORY on BOTH paths:
@@ -94,7 +94,20 @@ public:
         double cM_ref,
         double cD_ref,
         double cK_ref,
-        const CeedElasticOperator *optional_ceed_op,
+        CeedElasticOperator *optional_ceed_op,
+        cudaStream_t stream,
+        std::string &error);
+    bool initialize(
+        const HostUnionCsrData &fine_csr,
+        const mfem::SparseMatrix &coarse_amg_matrix,
+        const std::vector<uint8_t> &fine_essential_mask,
+        const HostRigidBodyBasis &basis,
+        const std::vector<double> &packed_coarse_basis,
+        const HypreElasticConfig &config,
+        double cM_ref,
+        double cD_ref,
+        double cK_ref,
+        CeedElasticOperator *optional_ceed_op,
         cudaStream_t stream,
         std::string &error);
 
@@ -105,7 +118,7 @@ public:
         double cK,
         bool use_krot,
         cudaStream_t stream,
-        std::string &error);
+        std::string &error, TransferAudit *audit = nullptr);
 
     /// Rebuild BoomerAMG hierarchy if matrix coefficients drifted significantly (called outside hot loop or on refactor).
     bool rebuild_amg_hierarchy(
@@ -161,8 +174,8 @@ private:
 
     bool setup_amg_path2_host_gm2_and_migrate(
         const mfem::SparseMatrix &coarse_mat,
-        const std::vector<double> &coarse_rbm_basis_col_major,
-        int num_rbm,
+        const std::vector<double> &packed_coarse_basis,
+        int num_amg_interp_vecs,
         cudaStream_t stream,
         std::string &error);
 
@@ -197,12 +210,13 @@ private:
     double max_rel_residual_observed_ = 0.0;
 
 #if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI) && FULLMAG_HAS_CUDA_RUNTIME
-    const CeedElasticOperator *ceed_op_ = nullptr;
+    bool has_assembled_damping_ = false;
+    double fine_damping_factor_ = 0.0;
+    double fine_rotation_factor_ = 0.0;
+    CeedElasticOperator *ceed_op_ = nullptr;
     UnionFullCsrDevice fine_{};
     uint8_t *d_ess_mask_ = nullptr;
-    double *d_rbm_basis_ = nullptr;
-    double *d_m_rbm_basis_ = nullptr;
-    double *d_rbm_coeffs_ = nullptr;
+    RigidBodyProjector rigid_bodies_;
 
     // HYPRE 3.1.0 objects (100% HYPRE_MEMORY_DEVICE after initialize())
     HYPRE_IJMatrix ij_A_ = nullptr;
@@ -249,5 +263,11 @@ private:
     HostPcgControlReadback *h_pcg_control_pinned_ = nullptr;
 #endif
 };
+
+#if FULLMAG_HAS_CUDA_RUNTIME
+void launch_add_constrained_damping_and_rotation(int n, const int *offsets, const int *columns,
+    const double *damping, const double *rotation, double damping_factor, double rotation_factor,
+    const uint8_t *essential, const double *input, double *output, cudaStream_t stream);
+#endif
 
 } // namespace fullmag::fem

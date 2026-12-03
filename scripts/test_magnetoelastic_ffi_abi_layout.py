@@ -403,6 +403,8 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
             "fullmag_fdm_solve_floquet_1d_v1",
             "fullmag_fdm_cpu_hpc_backend_create_v1",
             "fullmag_fdm_cpu_hpc_solve_quasistatic_v1",
+            "fullmag_fdm_cpu_hpc_solve_quasistatic_at_v1",
+            "fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2",
             "fullmag_fdm_cpu_hpc_step_elastodynamics_v1",
             "fullmag_fdm_cpu_hpc_backend_destroy_v1",
         ]
@@ -550,6 +552,8 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
             "fullmag_fdm_solve_floquet_1d_v1",
             "fullmag_fdm_cpu_hpc_backend_create_v1",
             "fullmag_fdm_cpu_hpc_solve_quasistatic_v1",
+            "fullmag_fdm_cpu_hpc_solve_quasistatic_at_v1",
+            "fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2",
             "fullmag_fdm_cpu_hpc_step_elastodynamics_v1",
             "fullmag_fdm_cpu_hpc_backend_destroy_v1",
         ):

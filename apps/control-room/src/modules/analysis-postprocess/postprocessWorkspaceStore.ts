@@ -309,16 +309,51 @@ function buildEffectiveSourceForSingle(
   activeSource: AnalysisSource | null,
   path: string,
 ): AnalysisSource {
-  if (activeSource) return activeSource;
-  const format = inferTrajectoryFormat(path);
-  const standalone: StandaloneFileAnalysisSource = {
+  const makeStandalone = (): StandaloneFileAnalysisSource => ({
     kind: "standalone-file",
     id: `standalone-file:${path}`,
     path,
-    format,
+    format: inferTrajectoryFormat(path),
     label: basenameOfPath(path) || "Trajectory",
-  };
-  return standalone;
+  });
+  if (!activeSource) return makeStandalone();
+  if (activeSource.kind === "standalone-file") {
+    return activeSource.path === path ? activeSource : makeStandalone();
+  }
+  if (activeSource.kind === "folder-batch") {
+    const normPath = path.replace(/\\/g, "/");
+    const normRoot = activeSource.rootPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    const belongs =
+      activeSource.memberPaths.includes(path) ||
+      (normRoot.length > 0 && normPath.startsWith(`${normRoot}/`));
+    return belongs ? activeSource : makeStandalone();
+  }
+  const normPath = path.replace(/\\/g, "/");
+  if (activeSource.kind === "saved-run" && activeSource.folderPath) {
+    const normFolder = activeSource.folderPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (normFolder.length > 0 && normPath.startsWith(`${normFolder}/`)) {
+      return activeSource;
+    }
+  }
+  const segments = normPath.split("/").filter((s) => s.length > 0);
+  const runId = activeSource.runId.trim();
+  if (
+    runId.length > 0 &&
+    segments.some(
+      (seg) =>
+        seg === runId ||
+        seg.startsWith(`${runId}_`) ||
+        seg.startsWith(`${runId}.`) ||
+        seg.startsWith(`${runId}-`),
+    )
+  ) {
+    return activeSource;
+  }
+  const foreignRunSegment = segments.find((seg) => /^run[-_]/i.test(seg) && seg !== runId);
+  if (foreignRunSegment) {
+    return makeStandalone();
+  }
+  return activeSource;
 }
 
 export class PostprocessWorkspaceController {
@@ -327,6 +362,7 @@ export class PostprocessWorkspaceController {
   private readonly deps: PostprocessWorkspaceDeps;
   private activeBatchAbortController: AbortController | null = null;
   private batchRevision = 0;
+  private singleRunRevision = 0;
 
   constructor(
     deps: PostprocessWorkspaceDeps = {},
@@ -374,7 +410,7 @@ export class PostprocessWorkspaceController {
     if (this.deps.client) return this.deps.client;
     return createTrajectoryPostprocessingClient({
       sessionless: !this.isLiveSession(),
-      fallbackToLocal: true,
+      fallbackToLocal: false,
       ...this.deps.clientOptions,
     });
   }
@@ -643,6 +679,11 @@ export class PostprocessWorkspaceController {
       roi_box: normalizeRoiBox(mergedSpec.roi_box),
     };
 
+    const store = this.getContextStore();
+    const activeSourceAtDispatch = store.get().activeSource;
+    const pinnedSource = buildEffectiveSourceForSingle(activeSourceAtDispatch, effectivePath);
+    const runRevision = ++this.singleRunRevision;
+
     this.commit({
       ...this.state,
       spec: finalSpec,
@@ -655,17 +696,20 @@ export class PostprocessWorkspaceController {
         signal: options?.signal,
       });
 
-      const store = this.getContextStore();
-      const source = buildEffectiveSourceForSingle(
-        store.get().activeSource,
-        effectivePath,
-      );
-      if (!store.get().activeSource) {
-        store.setActiveSource(source, { preserveFocus: true });
+      const currentActiveSource = store.get().activeSource;
+      const sourceStillCurrent =
+        (activeSourceAtDispatch === null && currentActiveSource === null) ||
+        currentActiveSource?.id === pinnedSource.id;
+
+      if (activeSourceAtDispatch === null && currentActiveSource === null) {
+        store.setActiveSource(pinnedSource, { preserveFocus: true });
       }
 
+      const isSynthetic = result.synthetic_fallback === true;
       const datasetKind = mapOperationToDatasetKind(result.operation);
-      const compatibleModules = compatibleModulesForTrajectoryOperation(result.operation);
+      const compatibleModules = isSynthetic
+        ? ([POSTPROCESS_MODULE_ID] as const)
+        : compatibleModulesForTrajectoryOperation(result.operation);
       const baseName = basenameOfPath(effectivePath) || "trajectory";
       const opTag =
         result.operation === "temporal_fft"
@@ -680,11 +724,12 @@ export class PostprocessWorkspaceController {
 
       const derivedDataset = this.getDerivedRegistry().register({
         cacheKey: result.cache_key,
-        label: `${baseName} · ${opTag}`,
-        parentSourceId: source.id,
-        parentSourceKind: source.kind,
+        label: isSynthetic ? `${baseName} · ${opTag} (Synthetic preview)` : `${baseName} · ${opTag}`,
+        parentSourceId: pinnedSource.id,
+        parentSourceKind: pinnedSource.kind,
         datasetKind,
         compatibleModules,
+        ...(isSynthetic ? { isSynthetic: true } : {}),
         recipe: {
           kind: "single-trajectory",
           spec: finalSpec,
@@ -696,33 +741,39 @@ export class PostprocessWorkspaceController {
         payload: result,
       });
 
-      store.setActiveDerivedDatasetId(derivedDataset.id);
-
+      const isLatestRun = this.singleRunRevision === runRevision;
       const initialPeakIndex = result.peaks.length > 0 ? 0 : null;
-      if (result.operation === "temporal_fft" && result.mode_slice_2d) {
-        const modeFieldRef = buildTrajectoryModeSliceFieldRef({
-          sourceId: source.id,
-          path: effectivePath,
-          cacheKey: result.cache_key,
-          modeSlice2D: result.mode_slice_2d,
-          payloadLeaseId: derivedDataset.payloadLeaseId,
-          modeIndex: initialPeakIndex ?? 0,
-        });
-        store.setActiveResultFieldRef(modeFieldRef);
-        store.patchFocus({
-          datasetId: derivedDataset.id,
-          frequencyHz: result.mode_slice_2d.focus_frequency_hz,
-          roiBox: finalSpec.roi_box ?? null,
-        });
-      } else {
-        store.patchFocus({
-          datasetId: derivedDataset.id,
-          roiBox: finalSpec.roi_box ?? null,
-        });
+
+      if (isLatestRun && sourceStillCurrent) {
+        if (!isSynthetic) {
+          store.setActiveDerivedDatasetId(derivedDataset.id);
+        }
+
+        if (result.operation === "temporal_fft" && result.mode_slice_2d && !isSynthetic) {
+          const modeFieldRef = buildTrajectoryModeSliceFieldRef({
+            sourceId: pinnedSource.id,
+            path: effectivePath,
+            cacheKey: result.cache_key,
+            modeSlice2D: result.mode_slice_2d,
+            payloadLeaseId: derivedDataset.payloadLeaseId,
+            modeIndex: initialPeakIndex ?? 0,
+          });
+          store.setActiveResultFieldRef(modeFieldRef);
+          store.patchFocus({
+            datasetId: derivedDataset.id,
+            frequencyHz: result.mode_slice_2d.focus_frequency_hz,
+            roiBox: finalSpec.roi_box ?? null,
+          });
+        } else if (!isSynthetic) {
+          store.patchFocus({
+            datasetId: derivedDataset.id,
+            roiBox: finalSpec.roi_box ?? null,
+          });
+        }
       }
 
-      if (options?.persistRecipe ?? finalSpec.persist_to_results) {
-        await this.saveRecipeInternal(source, {
+      if (!isSynthetic && (options?.persistRecipe ?? finalSpec.persist_to_results)) {
+        await this.saveRecipeInternal(pinnedSource, {
           recordId: `recipe:single:${result.cache_key}`,
           label: derivedDataset.label,
           schemaVersion: "analysis.postprocess.single.v1",
@@ -735,22 +786,31 @@ export class PostprocessWorkspaceController {
         });
       }
 
-      this.commit({
-        ...this.state,
-        runningSingle: false,
-        runSingleError: null,
-        lastSingleResult: result,
-        lastSingleDerivedDatasetId: derivedDataset.id,
-        selectedPeakIndex: initialPeakIndex,
-      });
+      if (isLatestRun && sourceStillCurrent) {
+        this.commit({
+          ...this.state,
+          runningSingle: false,
+          runSingleError: null,
+          lastSingleResult: result,
+          lastSingleDerivedDatasetId: derivedDataset.id,
+          selectedPeakIndex: initialPeakIndex,
+        });
+      } else if (isLatestRun) {
+        this.commit({
+          ...this.state,
+          runningSingle: false,
+        });
+      }
 
       return { result, derivedDataset };
     } catch (error) {
-      this.commit({
-        ...this.state,
-        runningSingle: false,
-        runSingleError: errorMessage(error),
-      });
+      if (this.singleRunRevision === runRevision) {
+        this.commit({
+          ...this.state,
+          runningSingle: false,
+          runSingleError: errorMessage(error),
+        });
+      }
       return null;
     }
   }
@@ -774,7 +834,8 @@ export class PostprocessWorkspaceController {
     const peak = last.peaks[peakIndex]!;
     const effectivePath = this.state.spec.path || this.state.selectedTrajectoryPath || "";
     const store = this.getContextStore();
-    const source = buildEffectiveSourceForSingle(store.get().activeSource, effectivePath);
+    const pinnedSource = buildEffectiveSourceForSingle(store.get().activeSource, effectivePath);
+    const runRevision = this.singleRunRevision;
 
     let modeSlice = last.mode_slice_2d;
     let activeCacheKey = last.cache_key;
@@ -799,6 +860,9 @@ export class PostprocessWorkspaceController {
         const peakResult = await this.getClient().runTrajectoryPipeline(peakSpec, {
           signal: options?.signal,
         });
+        if (peakResult.synthetic_fallback === true) {
+          return null;
+        }
         if (peakResult.mode_slice_2d) {
           modeSlice = peakResult.mode_slice_2d;
           activeCacheKey = peakResult.cache_key;
@@ -817,9 +881,17 @@ export class PostprocessWorkspaceController {
       return null;
     }
 
+    const currentActiveSource = store.get().activeSource;
+    if (
+      this.singleRunRevision !== runRevision ||
+      (currentActiveSource && currentActiveSource.id !== pinnedSource.id)
+    ) {
+      return null;
+    }
+
     const existingRef = store.get().activeResultFieldRef;
     const fieldRef = buildTrajectoryModeSliceFieldRef({
-      sourceId: source.id,
+      sourceId: pinnedSource.id,
       path: effectivePath,
       cacheKey: activeCacheKey,
       modeSlice2D: modeSlice,
@@ -1157,11 +1229,20 @@ export class PostprocessWorkspaceController {
       }
 
       const store = this.getContextStore();
-      store.setActiveDerivedDatasetId(outcome.derivedDataset.id);
-      store.patchFocus({
-        datasetId: outcome.derivedDataset.id,
-        roiBox: batchSpec.roi_box ?? null,
-      });
+      const currentActive = store.get().activeSource;
+      const batchStillCurrent =
+        !currentActive || currentActive.id === effectiveSource.id;
+      if (
+        batchStillCurrent &&
+        outcome.completedRows.length > 0 &&
+        outcome.derivedDataset.isSynthetic !== true
+      ) {
+        store.setActiveDerivedDatasetId(outcome.derivedDataset.id);
+        store.patchFocus({
+          datasetId: outcome.derivedDataset.id,
+          roiBox: batchSpec.roi_box ?? null,
+        });
+      }
 
       this.commit({
         ...this.state,

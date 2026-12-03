@@ -791,7 +791,7 @@ static bool apply_gmg_preconditioner(
     }
 
     /* 4. Project z orthogonal to multi-component RBM nullspace */
-    return elasto_rbm_project_dof_vector(ctx, d_z, stream);
+    return elasto_rbm_finish_preconditioner(ctx, d_r, d_z, stream);
 }
 
 /* Shared helper: apply Spectral 2D-FFT + Z-Thomas SPD preconditioner z = M_spec^-1 r */
@@ -846,7 +846,7 @@ static bool apply_spectral_preconditioner(
         ws->d_dof_axis, ws->d_dof_face_idx, sp.d_real_xy, sp.n_dof,
         sp.nx, sp.ny, nz_slice, ws->fx_nx, ws->fy_ny, inv_nxy, d_z);
 
-    return elasto_rbm_project_dof_vector(ctx, d_z, stream);
+    return elasto_rbm_finish_preconditioner(ctx, d_r, d_z, stream);
 }
 
 /* Shared GPU RBM-Projected PCG Driver for both GeometricMG and SpectralZThomasPCG */
@@ -871,9 +871,8 @@ static bool run_rbm_projected_pcg(
     const uint32_t threads = 256u;
     const uint32_t blocks = (n_dof + threads - 1u) / threads;
 
-    /* 1. Assemble exact static RHS b(m, t) & project orthogonal to multi-component RBM nullspace */
+    /* Keep the physical, Fredholm-checked load for the final equilibrium certificate. */
     if (!elasto_assemble_quasistatic_rhs(ctx, d_m_mech, time_s, d_b, stream)) return false;
-    if (!elasto_rbm_project_dof_vector(ctx, d_b, stream)) return false;
 
     /* Compute ||b|| */
     cudaMemsetAsync(d_reduce, 0, 4u * sizeof(double), stream);
@@ -959,18 +958,26 @@ static bool run_rbm_projected_pcg(
                 if (!elasto_rbm_project_dof_vector(ctx, d_p, stream)) return false;
             }
         }
-        ws->last_residual_norm = rel_res;
-        if (rel_res > std::max(ws->elastic_rtol * 1.0e3, 1.0e-5)) {
-            ctx.last_error = "fdm_gpu_cuda.iter_elastic: PCG failed to converge (rel_res=" +
-                             std::to_string(rel_res) + ")";
-            return false;
-        }
-    } else {
-        ws->last_residual_norm = 0.0;
     }
 
-    /* Final RBM projection, scatter to padded ws->u, update boundary ghost shear strains */
     if (!elasto_rbm_project_dof_vector(ctx, d_x, stream)) return false;
+    if (!elasto_apply_stiffness_matvec(ctx, d_x, d_ap, stream)) return false;
+    gmg_residual_sub_kernel<<<blocks, threads, 0, stream>>>(d_b, d_ap, n_dof, d_r);
+    cudaMemsetAsync(d_reduce, 0, sizeof(double), stream);
+    iter_dot_reduce_kernel<<<blocks, threads, 0, stream>>>(d_r, d_r, n_dof, d_reduce);
+    double r2 = 0.0;
+    err = fullmag_fdm_receipt_cuda_memcpy_async(ctx, &r2, d_reduce, sizeof(r2), cudaMemcpyDeviceToHost, stream);
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) { set_iter_cuda_error(ctx, "equilibrium residual", err); return false; }
+    fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(r2));
+    fullmag_fdm_record_control_scalar_host_sync(ctx);
+    const double measured = b_norm > 0.0 ? std::sqrt(r2) / b_norm : std::sqrt(r2);
+    ws->last_residual_norm = measured;
+    if (!std::isfinite(b_norm) || !std::isfinite(measured) || measured > ws->elastic_rtol) {
+        ctx.last_error = "fdm_gpu_cuda.iter_elastic: physical equilibrium residual exceeds tolerance (" +
+                         std::to_string(measured) + ")";
+        return false;
+    }
     if (!elasto_scatter_dof_to_padded_u(ctx, d_x, stream)) return false;
     const bool saved_kv = ws->has_any_kv;
     ws->has_any_kv = false;

@@ -135,22 +135,24 @@ fn parse_u0_json_values(val: &serde_json::Value) -> Result<Vec<f64>, RunError> {
 }
 
 /// Load and strictly validate equilibrium cell displacement `u0` (`3 * expected_mech_cells` finite f64).
-pub fn load_and_validate_fdm_equilibrium_u0(
-    eq: Option<&EquilibriumMechanicalStateIR>,
+fn load_and_validate_fdm_equilibrium_u0(
+    eq: &EquilibriumMechanicalStateIR,
     expected_mech_cells: usize,
     context: &str,
-) -> Result<Vec<f64>, RunError> {
-    let path_str = validate_fdm_equilibrium_mechanics_metadata(eq, context)?;
+) -> Result<(Vec<f64>, serde_json::Value), RunError> {
+    let path_str = validate_fdm_equilibrium_mechanics_metadata(Some(eq), context)?;
     let raw_bytes = std::fs::read(&path_str).map_err(|err| RunError {
         message: format!(
             "InvalidEquilibriumMechanicalState: failed to read equilibrium u0_tensor_id '{path_str}': {err}"
         ),
     })?;
+    let provenance = crate::mechanical_equilibrium::verify_bytes(eq, &raw_bytes)?;
     let json_val: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|err| RunError {
         message: format!(
             "InvalidEquilibriumMechanicalState: failed to parse equilibrium u0_tensor_id '{path_str}' as JSON: {err}"
         ),
     })?;
+    crate::mechanical_equilibrium::validate_carrier(&json_val, "cell")?;
     let u0 = parse_u0_json_values(&json_val)?;
     let expected_len = expected_mech_cells * 3;
     if u0.len() != expected_len {
@@ -172,7 +174,7 @@ pub fn load_and_validate_fdm_equilibrium_u0(
             ),
         });
     }
-    Ok(u0)
+    Ok((u0, provenance))
 }
 
 pub(crate) fn validate_fdm_eigen_execution_support(
@@ -573,6 +575,7 @@ fn c_error_buf_to_string(buf: &[u8]) -> String {
 pub(crate) fn execute_fdm_coupled_eigen(
     plan: &FdmEigenPlanIR,
     use_gpu: bool,
+    outputs: &[fullmag_ir::OutputIR],
 ) -> Result<ExecutedRun, RunError> {
     validate_fdm_eigen_execution_support(plan)?;
     let elasto = plan
@@ -582,14 +585,16 @@ pub(crate) fn execute_fdm_coupled_eigen(
 
     let [nx_m, ny_m, nz_m] = elasto.mech_grid.cells;
     let mech_cells = (nx_m as usize) * (ny_m as usize) * (nz_m as usize);
-    let u0 = if plan.is_elastic_only() && plan.equilibrium_mechanics.is_none() {
-        vec![0.0_f64; 3 * mech_cells]
+    let (u0, equilibrium_provenance) = if let Some(eq) = &plan.equilibrium_mechanics {
+        crate::mechanical_equilibrium::verify_consumer(eq, &plan.fdm_base.initial_magnetization, || {
+            crate::mechanical_equilibrium::fdm_domain(&plan.fdm_base, elasto)
+        })?;
+        let (values, provenance) = load_and_validate_fdm_equilibrium_u0(eq, mech_cells, "eigenmodes")?;
+        (values, Some(provenance))
+    } else if plan.is_elastic_only() {
+        (vec![0.0_f64; 3 * mech_cells], None)
     } else {
-        load_and_validate_fdm_equilibrium_u0(
-            plan.equilibrium_mechanics.as_ref(),
-            mech_cells,
-            "eigenmodes",
-        )?
+        return Err(RunError { message: "InvalidEquilibriumMechanicalState: missing equilibrium_mechanics for coupled eigenmodes".into() });
     };
 
     if nz_m == 0 || nx_m == 0 || ny_m == 0 {
@@ -897,6 +902,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
             bc_z_plus,
             mag_damp_include,
             mech_damp_include,
+            outputs,
             use_gpu,
         );
         return Err(RunError {
@@ -1177,7 +1183,9 @@ pub(crate) fn execute_fdm_coupled_eigen(
             [0.0; 3]
         };
 
-        let k_vecs = expand_k_sampling(plan.k_sampling.as_ref());
+        let samples = crate::eigen::expand_k_sampling(plan.k_sampling.as_ref())
+            .map_err(|message| RunError { message })?;
+        let k_vecs: Vec<_> = samples.iter().map(|sample| sample.k_vector).collect();
         let mut k_flat = Vec::with_capacity(3 * k_vecs.len());
         for k in &k_vecs {
             k_flat.extend_from_slice(k);
@@ -1316,6 +1324,35 @@ pub(crate) fn execute_fdm_coupled_eigen(
         let mut aux_artifacts = Vec::new();
         let mut mode_metadata_paths = Vec::new();
 
+        let field_selection = if outputs.iter().any(|output| matches!(output, fullmag_ir::OutputIR::EigenMode { .. })) {
+            use crate::eigen::output_selection::{select_coupled_mode_fields, SampleModeId};
+            let mut ids = Vec::new();
+            for (ki, &found) in out_nf.iter().enumerate() {
+                if found > req_count {
+                    return Err(RunError { message: "FDM native mode count exceeds output capacity".into() });
+                }
+                for mi in 0..found as usize {
+                    ids.push((SampleModeId::new(ki, mi), out_bid[ki * req_count as usize + mi] as usize));
+                }
+            }
+            Some(select_coupled_mode_fields(&samples, outputs, &ids)
+                .map_err(|err| RunError { message: err.to_string() })?)
+        } else {
+            None
+        };
+        let layer_m0: Vec<_> = layers.iter().map(|layer| layer.m0).collect();
+        let magnetic_layers: Vec<_> = layers.iter().enumerate().filter_map(|(index, layer)| {
+            (layer.is_ferromagnet != 0 && layer.ms_a_m > 0.0).then_some(index)
+        }).collect();
+        let mode_grid = crate::eigen::coupled_modes::FdmModeGrid {
+            origin_m: elasto.mech_origin_m,
+            cell_m: elasto.mech_cell_m,
+            m0: &layer_m0,
+            magnetic_layers: &magnetic_layers,
+            periodic_z,
+            fixed_bottom: matches!(bc_z_minus, 1 | 2),
+            fixed_top: matches!(bc_z_plus, 1 | 2),
+        };
         let actual_nq = res.out_n_q_dof as usize;
         let actual_nu = res.out_n_u_dof as usize;
         let nz_u = nz_m as usize;
@@ -1361,8 +1398,10 @@ pub(crate) fn execute_fdm_coupled_eigen(
                 } else {
                     (0.0, 0.0, 0.0)
                 };
-                let mode_obj = serde_json::json!({
+                let mut mode_obj = serde_json::json!({
                     "sample_index": ki,
+                    "sample_label": samples[ki].label,
+                    "raw_mode_index": mi,
                     "mode_index": mi,
                     "branch_id": b_id,
                     "k_rad_per_m": kvec,
@@ -1388,11 +1427,24 @@ pub(crate) fn execute_fdm_coupled_eigen(
                     kvec[0], kvec[1], kvec[2], freq_hz, w_re, w_im, chi_ph, max_res
                 ));
                 let mode_rel_path = format!("eigen/modes/sample_{ki:04}/mode_{mi:04}.json");
-                mode_metadata_paths.push(mode_rel_path.clone());
-                aux_artifacts.push(AuxiliaryArtifact {
-                    relative_path: mode_rel_path,
-                    bytes: serde_json::to_vec_pretty(&mode_obj).unwrap_or_default(),
-                });
+                let save_field = field_selection.as_ref().is_some_and(|selection| selection.contains_field_mode(ki, mi));
+                if save_field {
+                    let payload = &out_modes_qu[slot * mode_stride..(slot + 1) * mode_stride];
+                    crate::eigen::coupled_modes::write_fdm_mode(
+                        &mut aux_artifacts, &mut mode_obj, ki, mi, &mode_grid, *kvec,
+                        actual_nq, actual_nu, payload,
+                    )?;
+                    mode_obj["mode_artifact_path"] = serde_json::json!(&mode_rel_path);
+                }
+                if field_selection.is_none() || save_field {
+                    mode_metadata_paths.push(mode_rel_path.clone());
+                    aux_artifacts.push(AuxiliaryArtifact {
+                        relative_path: mode_rel_path,
+                        bytes: serde_json::to_vec_pretty(&mode_obj).map_err(|err| RunError {
+                            message: format!("Failed to serialize coupled mode metadata: {err}"),
+                        })?,
+                    });
+                }
                 if ki == 0 {
                     all_modes.push(mode_obj.clone());
                 }
@@ -1400,6 +1452,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
             }
             samples_json.push(serde_json::json!({
                 "sample_index": ki,
+                "sample_label": samples[ki].label,
                 "k_rad_per_m": kvec,
                 "modes": sample_modes,
             }));
@@ -1407,6 +1460,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
 
         let spectrum_v2 = serde_json::json!({
             "schema_version": "eigen_spectrum.v2",
+            "equilibrium_mechanics": equilibrium_provenance,
             "backend_engine_id": engine_id,
             "solver_model": solver_model,
             "used_gpu": res.out_used_gpu != 0,
@@ -1431,6 +1485,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
         });
         let manifest = serde_json::json!({
             "schema_version": "frequency_domain_manifest.v1",
+            "equilibrium_mechanics": equilibrium_provenance,
             "solve_kind": "fdm_coupled_floquet_1d_modal_eigen",
             "backend_engine_id": engine_id,
             "solver_model": solver_model,
@@ -1500,12 +1555,14 @@ pub(crate) fn execute_fdm_coupled_eigen(
 }
 
 /// Execute coupled FDM 3D Virieux Harmonic Balance `FrequencyResponse` on FDM CPU
-/// (`oneMKL PARDISO mtype=13`) or FDM GPU (complex `cuDSS` `CUDSS_C_64F`, `NPIVOTS == 0`).
+/// (`oneMKL PARDISO mtype=13`) or FDM GPU (complex `cuDSS` `CUDSS_C_64F`) with SI residual certification.
 pub(crate) fn execute_fdm_coupled_frequency_response(
     plan: &FdmFrequencyResponsePlanIR,
     use_gpu: bool,
+    outputs: &[fullmag_ir::OutputIR],
     output_dir: &Path,
 ) -> Result<ExecutedRun, RunError> {
+    crate::frequency_response::validate_coupled_driven_outputs(outputs, plan.is_elastic_only(), true)?;
     validate_fdm_frequency_response_execution_support(plan)?;
     let elasto_orig = plan
         .elastodynamics
@@ -1514,14 +1571,16 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
 
     let [nx_m, ny_m, nz_m] = elasto_orig.mech_grid.cells;
     let mech_cells = (nx_m as usize) * (ny_m as usize) * (nz_m as usize);
-    let u0 = if plan.is_elastic_only() && plan.equilibrium_mechanics.is_none() {
-        vec![0.0_f64; 3 * mech_cells]
+    let (u0, equilibrium_provenance) = if let Some(eq) = &plan.equilibrium_mechanics {
+        crate::mechanical_equilibrium::verify_consumer(eq, &plan.fdm_base.initial_magnetization, || {
+            crate::mechanical_equilibrium::fdm_domain(&plan.fdm_base, elasto_orig)
+        })?;
+        let (values, provenance) = load_and_validate_fdm_equilibrium_u0(eq, mech_cells, "frequency_response")?;
+        (values, Some(provenance))
+    } else if plan.is_elastic_only() {
+        (vec![0.0_f64; 3 * mech_cells], None)
     } else {
-        load_and_validate_fdm_equilibrium_u0(
-            plan.equilibrium_mechanics.as_ref(),
-            mech_cells,
-            "frequency_response",
-        )?
+        return Err(RunError { message: "InvalidEquilibriumMechanicalState: missing equilibrium_mechanics for coupled frequency_response".into() });
     };
 
     let k_vecs = expand_k_sampling(plan.k_sampling.as_ref());
@@ -1595,6 +1654,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             mag_damp_include,
             mech_damp_include,
             use_gpu,
+            outputs,
             output_dir,
         );
         return Err(RunError {
@@ -1760,11 +1820,31 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         let freqs = &plan.frequencies_hz.values_hz;
         let nf = freqs.len();
 
-        let mut out_m_re_im = vec![0.0_f64; nf * 6 * mech_cells];
-        let mut out_q_re_im = vec![0.0_f64; nf * 4 * mech_cells];
+        let field_stride = mech_cells.checked_mul(6).ok_or_else(|| RunError {
+            message: "FDM complex field size exceeds the address space".into(),
+        })?;
+        let field_len = nf.checked_mul(field_stride).ok_or_else(|| RunError {
+            message: "FDM frequency sweep field size exceeds the address space".into(),
+        })?;
+        let write_u = crate::frequency_response::requests_displacement_field(outputs, plan.is_elastic_only());
+        let requested = |target| outputs.iter().any(|output| matches!(output,
+            fullmag_ir::OutputIR::FrequencyResponseOutput { observable } if *observable == target));
+        let write_strain = requested(fullmag_ir::ResponseObservableIR::StrainComplex);
+        let write_stress = requested(fullmag_ir::ResponseObservableIR::StressComplex);
+        let tensor_len = if write_strain || write_stress {
+            field_len.checked_mul(2).filter(|n| *n <= isize::MAX as usize / std::mem::size_of::<f64>())
+                .ok_or_else(|| RunError { message: "FDM frequency sweep tensor fields exceed the address space".into() })?
+        } else { 0 };
+        let mut out_strain = write_strain.then(|| vec![0.0_f64; tensor_len]);
+        let mut out_stress = write_stress.then(|| vec![0.0_f64; tensor_len]);
+        let mut out_u = (write_u || plan.is_elastic_only()).then(|| vec![0.0_f64; field_len]);
+        let mut out_m_re_im = vec![0.0_f64; field_len];
         let mut out_mean_u = vec![0.0_f64; nf * 6];
         let mut out_disp_amp = vec![0.0_f64; nf];
         let mut out_p_abs = vec![0.0_f64; nf];
+        let mut susceptibility = if crate::frequency_response::requests_coupled_susceptibility(outputs) {
+            vec![[f64::NAN; 22]; nf]
+        } else { Vec::new() };
         let mut out_eq = vec![0.0_f64; nf];
         let mut out_eu = vec![0.0_f64; nf];
         let mut out_max_res = vec![0.0_f64; nf];
@@ -1819,6 +1899,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                         frequencies_hz: freqs.as_ptr(),
                     };
 
+                    let extended_desc = ffi::fullmag_fdm_harmonic_balance_3d_desc_susceptibility_v1::with_output(hb_desc, &mut susceptibility);
                     let mut hb_res = ffi::fullmag_fdm_harmonic_balance_3d_result_v1 {
                         abi_version: ffi::FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1,
                         struct_size:
@@ -1827,7 +1908,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                         freq_count: nf as u32,
                         n_cells: mech_cells as u32,
                         out_m_complex_re_im: out_m_re_im.as_mut_ptr(),
-                        out_q_complex_re_im: out_q_re_im.as_mut_ptr(),
+                        out_q_complex_re_im: std::ptr::null_mut(),
                         out_mean_delta_u_re_im: out_mean_u.as_mut_ptr(),
                         out_disp_amplitude_m: out_disp_amp.as_mut_ptr(),
                         out_absorbed_power_w: out_p_abs.as_mut_ptr(),
@@ -1843,9 +1924,14 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
 
                     let mut err_buf = vec![0u8; 4096];
                     let rc = unsafe {
-                        ffi::fullmag_fdm_solve_harmonic_balance_3d_v1(
-                            &hb_desc,
+                        ffi::fullmag_fdm_solve_harmonic_balance_3d_tensors_v1(
+                            &extended_desc.base,
                             &mut hb_res,
+                            out_u.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                            out_u.as_ref().map_or(0, |v| v.len() as u64),
+                            out_strain.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                            out_stress.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                            tensor_len as u64,
                             err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
                             err_buf.len() as u64,
                         )
@@ -1895,6 +1981,12 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         let rank0_write = !crate::artifacts::is_non_zero_mpi_rank();
         let response_dir = output_dir.join("response");
         let points_dir = response_dir.join("frequency_points");
+        if (write_u || write_strain || write_stress) && rank0_write {
+            crate::mtj_sweeps::write_zarr_group(&response_dir.join("field_payloads.zarr"), None)?;
+        }
+        let pivot_count = (used_gpu_flag && cudss_npivots_total != u64::MAX).then_some(cudss_npivots_total);
+        let pivot_status = if !used_gpu_flag { "not_applicable" }
+            else if pivot_count.is_some() { "measured" } else { "unsupported" };
         let fd_dir = output_dir.join("frequency_domain");
         if rank0_write {
             std::fs::create_dir_all(&points_dir).map_err(|err| RunError {
@@ -1921,7 +2013,6 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             let base_m = fi * 6 * mech_cells;
             /* Extract m_complex strictly on plan.fdm_base.grid (3 * mag_cells) via subgrid offset (ox, oy, oz) */
             let mut m_complex: Vec<[f64; 2]> = Vec::new();
-            let mut max_m_amp = 0.0_f64;
             if !plan.is_elastic_only() {
                 m_complex.reserve(3 * mag_cells);
                 for iz_f in 0..nz_f {
@@ -1936,7 +2027,6 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                                     let re = out_m_re_im[base_m + 6 * c_m + 2 * comp];
                                     let im = out_m_re_im[base_m + 6 * c_m + 2 * comp + 1];
                                     m_complex.push([re, im]);
-                                    max_m_amp = max_m_amp.max((re * re + im * im).sqrt());
                                 }
                             } else {
                                 for _ in 0..3 {
@@ -1948,6 +2038,13 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 }
             }
 
+            let (response_amplitude, response_phase, response_component_index) = if plan.is_elastic_only() {
+                let field = out_u.as_ref().ok_or_else(|| RunError { message: "Missing FDM displacement response".into() })?;
+                let values = &field[fi * field_stride..(fi + 1) * field_stride];
+                crate::frequency_response::coupled_response_peak(values.chunks_exact(2).map(|p| [p[0], p[1]]))?
+            } else {
+                crate::frequency_response::coupled_response_peak(m_complex.iter().copied())?
+            };
             let mean_u_re = [
                 out_mean_u[6 * fi],
                 out_mean_u[6 * fi + 2],
@@ -1964,14 +2061,20 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             let rel_point_path = format!("response/frequency_points/frequency_{fi:04}.json");
             point_paths.push(rel_point_path.clone());
 
-            let pt_json = serde_json::json!({
+            let mut pt_json = serde_json::json!({
                 "schema_version": "frequency_response_point.v1",
                 "frequency_index": fi,
                 "frequency_hz": freq_hz,
                 "angular_frequency_rad_per_s": omega,
                 "frequency_point_artifact_path": rel_point_path,
                 "m_complex": m_complex,
-                "response_amplitude": max_m_amp,
+                "m_complex_metadata": {"quantity_id": "delta_m", "unit": "1", "location": "magnetic_cell_center",
+                    "component_basis": "global_xyz", "component_order": ["x", "y", "z"], "complex_order": ["real", "imag"]},
+                "response_amplitude": response_amplitude,
+                "response_phase": response_phase,
+                "response_phase_status": if response_phase.is_some() { "defined" } else { "undefined_zero_amplitude" },
+                "response_component_index": response_component_index,
+                "response_component_basis": if plan.is_elastic_only() { "displacement_xyz" } else { "global_xyz" },
                 "absorbed_power_w": p_abs_w,
                 "absorbed_power_density": p_abs_density,
                 "active_volume_m3": active_volume_m3,
@@ -1985,6 +2088,61 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 "residual_l2_norm": out_max_res[fi],
                 "coupled_mechanics": true,
             });
+            if let Some(record) = susceptibility.get(fi) {
+                crate::frequency_response::publish_coupled_susceptibility(&mut pt_json, record)?;
+            }
+            if let Some(fields) = out_u.as_ref().filter(|_| write_u) {
+                let values = &fields[fi * field_stride..(fi + 1) * field_stride];
+                if values.iter().any(|v| !v.is_finite()) {
+                    return Err(RunError { message: format!("Non-finite FDM displacement at frequency index {fi}") });
+                }
+                let shape = [nz_m as usize, ny_m as usize, nx_m as usize, 3, 2];
+                let group = format!("response/field_payloads.zarr/frequency_{fi:04}");
+                let path = format!("{group}/u_complex");
+                if rank0_write {
+                    let attrs = serde_json::json!({
+                        "quantity_id": "u", "unit": "m", "location": "mechanical_cell_center",
+                        "axes": ["z", "y", "x", "component", "complex"],
+                        "component_order": ["x", "y", "z"], "complex_order": ["real", "imag"],
+                        "origin_m": elasto_orig.mech_origin_m, "cell_size_m": elasto_orig.mech_cell_m,
+                        "frequency_hz": freq_hz, "time_convention": "exp_plus_i_omega_t",
+                        "backend_engine_id": engine_id, "solver_model": solver_model,
+                    });
+                    crate::mtj_sweeps::write_zarr_group(&output_dir.join(&group), None)?;
+                    crate::mtj_sweeps::write_zarr_f64_nd(&output_dir.join(&path), &shape, values, Some(&attrs))?;
+                }
+                pt_json["u_complex"] = serde_json::json!({
+                    "zarr_array_path": path, "shape": shape, "unit": "m", "location": "mechanical_cell_center",
+                });
+            }
+            for (name, quantity, unit, field) in [
+                ("strain_complex", "eps", "1", out_strain.as_ref()),
+                ("stress_complex", "sigma", "Pa", out_stress.as_ref()),
+            ] {
+                let Some(field) = field else { continue };
+                let group = format!("response/field_payloads.zarr/frequency_{fi:04}");
+                let path = format!("{group}/{name}");
+                let shape = [nz_m as usize, ny_m as usize, nx_m as usize, 6, 2];
+                let attrs = serde_json::json!({
+                    "quantity_id": quantity, "unit": unit, "location": "mechanical_cell_center",
+                    "axes": ["z","y","x","tensor_component","complex"],
+                    "component_order": ["xx","yy","zz","yz","xz","xy"], "complex_order": ["real","imag"],
+                    "component_basis": "global_xyz", "tensor_shear": true, "inactive_cells": "zero",
+                    "projection": "assembled_virieux_faces_edges_and_traction_ghosts",
+                    "time_convention": "exp_plus_i_omega_t", "frequency_hz": freq_hz,
+                    "origin_m": elasto_orig.mech_origin_m, "cell_size_m": elasto_orig.mech_cell_m,
+                    "backend_engine_id": engine_id, "solver_model": solver_model,
+                });
+                if rank0_write {
+                    crate::mtj_sweeps::write_zarr_group(&output_dir.join(&group), None)?;
+                    let stride = 2 * field_stride;
+                    crate::mtj_sweeps::write_zarr_f64_nd(&output_dir.join(&path), &shape,
+                        &field[fi * stride..(fi + 1) * stride], Some(&attrs))?;
+                }
+                pt_json[name] = serde_json::json!({
+                    "zarr_array_path": path, "shape": shape, "unit": unit, "location": "mechanical_cell_center",
+                });
+            }
             if rank0_write {
                 std::fs::write(
                     output_dir.join(&rel_point_path),
@@ -2001,10 +2159,12 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
 
         let sweep_v1 = serde_json::json!({
             "schema_version": "magnetic_response_sweep.v1",
+            "equilibrium_mechanics": equilibrium_provenance,
             "backend_engine_id": engine_id,
             "solver_model": solver_model,
             "used_gpu": used_gpu_flag,
-            "cudss_npivots_total": cudss_npivots_total,
+            "cudss_npivots_total": pivot_count,
+            "cudss_npivots_status": pivot_status,
             "damping_policy": if mag_damp_include { "include" } else { "ignore" },
             "mechanical_damping_policy": if mech_damp_include { "include" } else { "ignore" },
             "lane_classification": if use_gpu { "fdm_gpu_cudss_harmonic_balance_3d" } else { "fdm_cpu_pardiso_harmonic_balance_3d" },
@@ -2014,6 +2174,8 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 "frequency": "Hz",
                 "angular_frequency": "rad/s",
                 "displacement": "m",
+                "response_amplitude": if plan.is_elastic_only() { "m" } else { "1" },
+                "response_phase": "rad",
                 "absorbed_power": "W",
                 "absorbed_power_density": "W/m^3"
             },
@@ -2025,6 +2187,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         });
         let sweep_v2 = serde_json::json!({
             "schema_version": "magnetic_response_sweep.v2",
+            "equilibrium_mechanics": equilibrium_provenance,
             "source_sweep_artifact": "response/magnetic_response_sweep.v1.json",
             "status": "completed",
             "complete": true,
@@ -2032,14 +2195,17 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             "backend_engine_id": engine_id,
             "solver_model": solver_model,
             "used_gpu": used_gpu_flag,
-            "cudss_npivots_total": cudss_npivots_total,
+            "cudss_npivots_total": pivot_count,
+            "cudss_npivots_status": pivot_status,
             "coupled_mechanics": true,
             "frequency_point_artifact_paths": point_paths,
             "points": sweep_points,
         });
         let manifest = serde_json::json!({
             "schema_version": "frequency_domain_manifest.v1",
+            "equilibrium_mechanics": equilibrium_provenance,
             "solve_kind": "fdm_coupled_3d_harmonic_balance_response",
+            "observables": crate::frequency_response::coupled_driven_manifest_observables(plan.is_elastic_only(), !susceptibility.is_empty()),
             "backend_engine_id": engine_id,
             "solver_model": solver_model,
             "status": "ready",

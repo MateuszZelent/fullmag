@@ -29,6 +29,12 @@
 
 namespace fullmag::fem {
 
+using RigidModeCoefficients = std::array<double,6>;
+
+/// Orthonormal coefficient vectors spanning the kernel of the component's essential and roller rows.
+std::vector<RigidModeCoefficients> rigid_constraint_kernel(
+    int modes, const std::vector<RigidModeCoefficients> &rows);
+
 /// Canonical sorted parent vertex key for a triangular (arity=3) or quad (arity=4) facet.
 struct MechanicalFaceKey {
     uint8_t arity = 0u;
@@ -145,6 +151,9 @@ struct MechanicalSubMeshSpace {
     std::vector<uint32_t> mech_elem_to_parent;   // [n_mech_elements] -> parent element ID
     std::vector<int32_t> parent_elem_to_mech;    // [n_parent_elements] -> mech element ID or -1
 
+    // Magnetic neighbours outside the mechanical submesh still carry nodal magnetic moment.
+    std::vector<uint32_t> magnetic_only_parent_elements;
+
     // Global & per-region bounding boxes on Omega_mech.
     Vec3 mech_bbox_min{0.0, 0.0, 0.0};
     Vec3 mech_bbox_max{0.0, 0.0, 0.0};
@@ -172,6 +181,10 @@ struct MechanicalSubMeshSpace {
     /// Detect geometrically overlapping boundary facets on Omega_mech that lack conforming
     /// shared-face topological connectivity (Audit #2 §2 fail-closed guard).
     bool check_nonconforming_touching_interfaces(std::string &error) const;
+
+    /// Point/edge contact between otherwise independent solids needs an explicit joint model in statics.
+    int quasistatic_contact_parent_vertex = -1;
+    bool validate_quasistatic_topology(std::string &error) const;
 
     /// Resolve mechanical boundary conditions from frozen C ABI v1 descriptors onto SubMesh DOFs/faces.
 #if FULLMAG_HAS_MFEM_STACK

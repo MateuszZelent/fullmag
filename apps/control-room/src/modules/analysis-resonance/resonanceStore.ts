@@ -10,6 +10,7 @@ import type {
 import {
   DEFAULT_RESONANCE_MATERIAL,
   type FieldMapDisplayMode,
+  type GilbertLinewidthAxisMode,
   type ResonanceMaterialConfig,
 } from "./resonanceModel";
 
@@ -28,7 +29,9 @@ export interface ResonanceModuleState {
   readonly fitChannel: "chi_imag" | "power_abs";
   readonly cursorWindowGHz: readonly [number, number] | null;
   readonly fieldMapMode: FieldMapDisplayMode;
+  readonly linewidthAxis: GilbertLinewidthAxisMode;
   readonly selectedFieldT: number | null;
+  readonly selectedParamDisplay: number | null;
   readonly selectedFreqGHz: number | null;
 }
 
@@ -53,7 +56,9 @@ export const DEFAULT_RESONANCE_MODULE_STATE: ResonanceModuleState = {
   fitChannel: "chi_imag",
   cursorWindowGHz: null,
   fieldMapMode: "power",
+  linewidthAxis: "freq_ghz",
   selectedFieldT: null,
+  selectedParamDisplay: null,
   selectedFreqGHz: null,
 };
 
@@ -123,6 +128,24 @@ export class ResonanceModuleStore {
 
   patchState(patch: Partial<ResonanceModuleState>): void {
     this.commit({ ...this.state, ...patch });
+  }
+
+  clearTransientSelection(): void {
+    if (
+      this.state.selectedFieldT === null &&
+      this.state.selectedParamDisplay === null &&
+      this.state.selectedFreqGHz === null &&
+      this.state.cursorWindowGHz === null
+    ) {
+      return;
+    }
+    this.commit({
+      ...this.state,
+      selectedFieldT: null,
+      selectedParamDisplay: null,
+      selectedFreqGHz: null,
+      cursorWindowGHz: null,
+    });
   }
 
   private commit(next: ResonanceModuleState): void {

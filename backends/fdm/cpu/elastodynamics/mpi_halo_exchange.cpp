@@ -10,6 +10,7 @@
  */
 
 #include "elastodynamics_cpu.hpp"
+#include <climits>
 
 #if defined(FULLMAG_FDM_HAS_MPI) && FULLMAG_FDM_HAS_MPI
 #include <mpi.h>
@@ -153,6 +154,7 @@ void compute_halo_rect(
     }
 }
 
+#if defined(FULLMAG_FDM_HAS_MPI) && FULLMAG_FDM_HAS_MPI
 void pack_face_halo_rect(
     const CpuHpcWorkspace &ws,
     uint32_t rx0, uint32_t rx1, uint32_t ry0, uint32_t ry1,
@@ -413,8 +415,7 @@ inline void eval_cell_stress_at(
     double p_src[6]{};
     if (!linear_hom) {
         if (m_mech != nullptr) {
-            const double ml[3] = {m_mech[3u * c + 0u], m_mech[3u * c + 1u], m_mech[3u * c + 2u]};
-            eval_symmetric_mel_stress_only_cpu(mat, ml, p_src);
+            magnetic_cell_stress(mat, ws.magnetic_quadrature(), c, m_mech, p_src);
         }
         if (has_cell_drive && !ws.cell_drive_stress.empty()) {
             for (int k = 0; k < 6; ++k) p_src[k] += ws.cell_drive_stress[6u * c + k];
@@ -425,14 +426,13 @@ inline void eval_cell_stress_at(
     }
 
     if (need_rot && mat.include_rotation && m_mech != nullptr) {
-        const double ml[3] = {m_mech[3u * c + 0u], m_mech[3u * c + 1u], m_mech[3u * c + 2u]};
         const double om[3] = {om_yz, om_xz, om_xy};
-        double er = 0.0, sr[3]{}, dm[3]{};
-        eval_rotational_mel_cpu(mat, ml, om, er, sr, dm);
+        double sr[3]{};
+        magnetic_cell_rotation(mat, ws.magnetic_quadrature(), c, m_mech, om, sr);
         if (linear_hom) {
             const double om0[3] = {0.0, 0.0, 0.0};
-            double er0 = 0.0, sr0[3]{}, dm0[3]{};
-            eval_rotational_mel_cpu(mat, ml, om0, er0, sr0, dm0);
+            double sr0[3]{};
+            magnetic_cell_rotation(mat, ws.magnetic_quadrature(), c, m_mech, om0, sr0);
             for (int k = 0; k < 3; ++k) out_mel_rot[k] = sr[k] - sr0[k];
         } else {
             for (int k = 0; k < 3; ++k) out_mel_rot[k] = sr[k];
@@ -853,6 +853,8 @@ void eval_subdomain_region_forces(
     }
 }
 
+#endif // FULLMAG_FDM_HAS_MPI
+
 /* Clone workspace state strictly for the 1-rank vs N-rank parity verification harness */
 CpuHpcWorkspace clone_workspace_for_parity_oracle(const CpuHpcWorkspace &src) {
     CpuHpcWorkspace dst;
@@ -940,6 +942,10 @@ CpuHpcWorkspace clone_workspace_for_parity_oracle(const CpuHpcWorkspace &src) {
     dst.cell_drive_stress = src.cell_drive_stress;
     dst.cell_sigma_norm = src.cell_sigma_norm;
     dst.cell_sigma_voigt = src.cell_sigma_voigt;
+    dst.magnetic_sample_count = src.magnetic_sample_count;
+    dst.magnetic_offsets = src.magnetic_offsets;
+    dst.magnetic_samples = src.magnetic_samples;
+    dst.scratch_mpi_magnetic_field = src.scratch_mpi_magnetic_field;
     dst.cell_h_mel_mech = src.cell_h_mel_mech;
     dst.cell_eden_el = src.cell_eden_el;
     dst.cell_eden_mel = src.cell_eden_mel;
@@ -1445,82 +1451,60 @@ bool MpiCartesianColumnHalo::allreduce_max(double local_val, double &global_val)
 }
 
 bool MpiCartesianColumnHalo::allgather_owned_cells_f64(
-    const CpuHpcWorkspace &ws,
-    uint32_t comps,
-    const double *local_owned_grid,
-    double *global_out) const
+    const CpuHpcWorkspace &ws, uint32_t comps, const double *local_owned_grid,
+    double *global_out, const uint32_t *offsets) const
 {
-    if (local_owned_grid == nullptr || global_out == nullptr) return false;
-#if !defined(FULLMAG_FDM_HAS_MPI) || !FULLMAG_FDM_HAS_MPI
-    std::memcpy(global_out, local_owned_grid, static_cast<size_t>(ws.n_cells) * comps * sizeof(double));
-    return true;
-#else
-    if (!active_ || world_size_ <= 1 || comm_cart_opaque_ == nullptr) {
-        if (global_out != local_owned_grid) {
-            std::memcpy(global_out, local_owned_grid, static_cast<size_t>(ws.n_cells) * comps * sizeof(double));
+    const auto index = [&](uint64_t c) -> uint64_t {
+        return (offsets ? static_cast<uint64_t>(offsets[c]) : c) * comps;
+    };
+    const uint64_t size = index(ws.n_cells);
+    if (!size) return true;
+    if (!local_owned_grid || !global_out) return false;
+#if defined(FULLMAG_FDM_HAS_MPI) && FULLMAG_FDM_HAS_MPI
+    if (active_ && world_size_ > 1 && comm_cart_opaque_) {
+        if (size > INT_MAX) return false;
+        const auto rows = [&](uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1, auto visit) {
+            for (uint32_t z = 0; z < ws.nz; ++z) {
+                for (uint32_t y = y0; y < y1; ++y) {
+                    const uint64_t row = (static_cast<uint64_t>(z) * ws.ny + y) * ws.nx;
+                    visit(index(row + x0), index(row + x1));
+                }
+            }
+        };
+        int total = 0;
+        for (int r = 0; r < world_size_; ++r) {
+            const auto *b = rank_box_bounds_.data() + 4*r;
+            int count = 0;
+            rows(b[0], b[1], b[2], b[3], [&](uint64_t a, uint64_t e) { count += int(e-a); });
+            allgather_displs_[r] = total;
+            allgather_recv_counts_[r] = count;
+            total += count;
+        }
+        const int send_len = allgather_recv_counts_[cart_rank_];
+        allgather_send_pack_.resize(send_len);
+        allgather_recv_all_.resize(total);
+        size_t pos = 0;
+        rows(x0_, x0_+nx_loc_, y0_, y0_+ny_loc_, [&](uint64_t a, uint64_t e) {
+            if (e > a) std::copy(local_owned_grid+a, local_owned_grid+e, allgather_send_pack_.data()+pos);
+            pos += e-a;
+        });
+        MPI_Comm comm = *static_cast<MPI_Comm *>(comm_cart_opaque_);
+        if (MPI_Allgatherv(allgather_send_pack_.data(), send_len, MPI_DOUBLE,
+                allgather_recv_all_.data(), allgather_recv_counts_.data(), allgather_displs_.data(),
+                MPI_DOUBLE, comm) != MPI_SUCCESS) return false;
+        for (int r = 0; r < world_size_; ++r) {
+            const auto *b = rank_box_bounds_.data() + 4*r;
+            size_t pos_r = allgather_displs_[r];
+            rows(b[0], b[1], b[2], b[3], [&](uint64_t a, uint64_t e) {
+                std::copy_n(allgather_recv_all_.data()+pos_r, e-a, global_out+a);
+                pos_r += e-a;
+            });
         }
         return true;
     }
-    MPI_Comm comm = *static_cast<MPI_Comm *>(comm_cart_opaque_);
-    const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
-
-    /* Pack ONLY this rank's owned cells [x0, x1) x [y0, y1) x [0, nz) using pre-allocated buffers */
-    const size_t send_len = static_cast<size_t>(nx_loc_) * ny_loc_ * nz * comps;
-    if (allgather_send_pack_.size() < send_len) allgather_send_pack_.resize(send_len, 0.0);
-    size_t pos = 0;
-    for (uint32_t iz = 0; iz < nz; ++iz) {
-        for (uint32_t iy = y0_; iy < y0_ + ny_loc_; ++iy) {
-            for (uint32_t ix = x0_; ix < x0_ + nx_loc_; ++ix) {
-                const uint64_t c = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
-                for (uint32_t k = 0; k < comps; ++k) {
-                    allgather_send_pack_[pos++] = local_owned_grid[c * comps + k];
-                }
-            }
-        }
-    }
-
-    int total_elems = 0;
-    for (int r = 0; r < world_size_; ++r) {
-        const uint32_t bx0 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 0u];
-        const uint32_t bx1 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 1u];
-        const uint32_t by0 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 2u];
-        const uint32_t by1 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 3u];
-        const int cnt = static_cast<int>(
-            static_cast<uint64_t>(bx1 - bx0) *
-            static_cast<uint64_t>(by1 - by0) *
-            static_cast<uint64_t>(nz) * comps);
-        allgather_recv_counts_[r] = cnt;
-        allgather_displs_[r] = total_elems;
-        total_elems += cnt;
-    }
-
-    if (allgather_recv_all_.size() < static_cast<size_t>(total_elems)) {
-        allgather_recv_all_.resize(static_cast<size_t>(total_elems), 0.0);
-    }
-    MPI_Allgatherv(
-        allgather_send_pack_.data(), static_cast<int>(send_len), MPI_DOUBLE,
-        allgather_recv_all_.data(), allgather_recv_counts_.data(), allgather_displs_.data(), MPI_DOUBLE, comm);
-
-    /* Unpack each rank's disjoint owned box into global_out */
-    for (int r = 0; r < world_size_; ++r) {
-        const uint32_t bx0 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 0u];
-        const uint32_t bx1 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 1u];
-        const uint32_t by0 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 2u];
-        const uint32_t by1 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 3u];
-        size_t rp = static_cast<size_t>(allgather_displs_[r]);
-        for (uint32_t iz = 0; iz < nz; ++iz) {
-            for (uint32_t iy = by0; iy < by1; ++iy) {
-                for (uint32_t ix = bx0; ix < bx1; ++ix) {
-                    const uint64_t c = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
-                    for (uint32_t k = 0; k < comps; ++k) {
-                        global_out[c * comps + k] = allgather_recv_all_[rp++];
-                    }
-                }
-            }
-        }
-    }
-    return true;
 #endif
+    if (global_out != local_owned_grid) std::copy_n(local_owned_grid, size, global_out);
+    return true;
 }
 
 bool MpiCartesianColumnHalo::owns_face(const CpuHpcWorkspace &ws, uint8_t axis, int32_t face_idx) const {
@@ -1664,8 +1648,7 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
                 const auto &mat = ws.materials[mid];
                 double p_src[6]{};
                 if (m_mech_global != nullptr) {
-                    const double ml[3] = {m_mech_global[3u * c + 0u], m_mech_global[3u * c + 1u], m_mech_global[3u * c + 2u]};
-                    eval_symmetric_mel_stress_only_cpu(mat, ml, p_src);
+                    magnetic_cell_stress(mat, ws.magnetic_quadrature(), c, m_mech_global, p_src);
                 }
                 if (cell_drv_ptr != nullptr) {
                     for (int j = 0; j < 6; ++j) p_src[j] += cell_drv_ptr[6u * c + j];
@@ -1775,8 +1758,7 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
             double p_src[6]{};
             if (include_rhs) {
                 if (m_mech_global != nullptr) {
-                    const double ml[3] = {m_mech_global[3u * c + 0u], m_mech_global[3u * c + 1u], m_mech_global[3u * c + 2u]};
-                    eval_symmetric_mel_stress_only_cpu(mat, ml, p_src);
+                    magnetic_cell_stress(mat, ws.magnetic_quadrature(), c, m_mech_global, p_src);
                 }
                 if (cell_drv_ptr != nullptr) {
                     for (int j = 0; j < 6; ++j) p_src[j] += cell_drv_ptr[6u * c + j];
@@ -1789,14 +1771,13 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
             if (need_rot) {
                 double sr_out[3] = {0.0, 0.0, 0.0};
                 if (mat.include_rotation) {
-                    const double ml[3] = {m_mech_global[3u * c + 0u], m_mech_global[3u * c + 1u], m_mech_global[3u * c + 2u]};
                     const double om[3] = {om_yz, om_xz, om_xy};
-                    double er = 0.0, sr[3]{}, dm[3]{};
-                    eval_rotational_mel_cpu(mat, ml, om, er, sr, dm);
+                    double sr[3]{};
+                    magnetic_cell_rotation(mat, ws.magnetic_quadrature(), c, m_mech_global, om, sr);
                     if (!include_rhs) {
                         const double om0[3] = {0.0, 0.0, 0.0};
-                        double er0 = 0.0, sr0[3]{}, dm0[3]{};
-                        eval_rotational_mel_cpu(mat, ml, om0, er0, sr0, dm0);
+                        double sr0[3]{};
+                        magnetic_cell_rotation(mat, ws.magnetic_quadrature(), c, m_mech_global, om0, sr0);
                         for (int k = 0; k < 3; ++k) sr_out[k] = sr[k] - sr0[k];
                     } else {
                         for (int k = 0; k < 3; ++k) sr_out[k] = sr[k];
@@ -2128,8 +2109,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                     const auto &mat = ws.materials[mid];
                     double p_src[6]{};
                     if (m_cur != nullptr) {
-                        const double ml[3] = {m_cur[3u * c + 0u], m_cur[3u * c + 1u], m_cur[3u * c + 2u]};
-                        eval_symmetric_mel_stress_only_cpu(mat, ml, p_src);
+                        magnetic_cell_stress(mat, ws.magnetic_quadrature(), c, m_cur, p_src);
                     }
                     if (cell_drv) for (int j = 0; j < 6; ++j) p_src[j] += cell_drv[6u * c + j];
                     if (static_stress) for (int j = 0; j < 6; ++j) p_src[j] += static_stress[6u * c + j];
@@ -2524,7 +2504,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                     const double gamma = info.rayleigh_damping + info.abl_damping + info.impedance_normal / info.mass;
                     const double c_half = 0.25 * gamma * dt_sub;
                     const double th = mpi_thermal_impulse(ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed,
-                                                          ws.subcycle_step_id, 1u, f, info.rayleigh_damping, info.mass, dt_sub);
+                                                          ws.subcycle_step_id, 1u, f, info.thermal_mass_damping, info.mass, dt_sub);
                     const double vh = ((1.0 - c_half) * ws.v.x[p] + (half_dt / info.mass) * ws.fx[f] + th) / (1.0 + c_half);
                     ws.v.x[p] = vh;
                     ws.u.x[p] += dt_sub * vh;
@@ -2542,7 +2522,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                     const double gamma = info.rayleigh_damping + info.abl_damping + info.impedance_normal / info.mass;
                     const double c_half = 0.25 * gamma * dt_sub;
                     const double th = mpi_thermal_impulse(ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed,
-                                                          ws.subcycle_step_id, 1u, off_y + f, info.rayleigh_damping, info.mass, dt_sub);
+                                                          ws.subcycle_step_id, 1u, off_y + f, info.thermal_mass_damping, info.mass, dt_sub);
                     const double vh = ((1.0 - c_half) * ws.v.y[p] + (half_dt / info.mass) * ws.fy[f] + th) / (1.0 + c_half);
                     ws.v.y[p] = vh;
                     ws.u.y[p] += dt_sub * vh;
@@ -2566,7 +2546,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                         const double gamma = info.rayleigh_damping + info.abl_damping + info.impedance_normal / info.mass;
                         const double c_half = 0.25 * gamma * dt_sub;
                         const double th = mpi_thermal_impulse(ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed,
-                                                              ws.subcycle_step_id, 1u, off_z + f, info.rayleigh_damping, info.mass, dt_sub);
+                                                              ws.subcycle_step_id, 1u, off_z + f, info.thermal_mass_damping, info.mass, dt_sub);
                         const double vh = ((1.0 - c_half) * ws.v.z[p] + (half_dt / info.mass) * ws.fz[f] + th) / (1.0 + c_half);
                         ws.v.z[p] = vh;
                         ws.u.z[p] += dt_sub * vh;
@@ -2597,7 +2577,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                     const double gamma = info.rayleigh_damping + info.abl_damping + info.impedance_normal / info.mass;
                     const double c_half = 0.25 * gamma * dt_sub;
                     const double th = mpi_thermal_impulse(ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed,
-                                                          ws.subcycle_step_id, 2u, f, info.rayleigh_damping, info.mass, dt_sub);
+                                                          ws.subcycle_step_id, 2u, f, info.thermal_mass_damping, info.mass, dt_sub);
                     ws.v.x[p] = ((1.0 - c_half) * ws.v.x[p] + (half_dt / info.mass) * ws.fx[f] + th) / (1.0 + c_half);
                 }
             }
@@ -2611,7 +2591,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                     const double gamma = info.rayleigh_damping + info.abl_damping + info.impedance_normal / info.mass;
                     const double c_half = 0.25 * gamma * dt_sub;
                     const double th = mpi_thermal_impulse(ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed,
-                                                          ws.subcycle_step_id, 2u, off_y + f, info.rayleigh_damping, info.mass, dt_sub);
+                                                          ws.subcycle_step_id, 2u, off_y + f, info.thermal_mass_damping, info.mass, dt_sub);
                     ws.v.y[p] = ((1.0 - c_half) * ws.v.y[p] + (half_dt / info.mass) * ws.fy[f] + th) / (1.0 + c_half);
                 }
             }
@@ -2631,7 +2611,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                         const double gamma = info.rayleigh_damping + info.abl_damping + info.impedance_normal / info.mass;
                         const double c_half = 0.25 * gamma * dt_sub;
                         const double th = mpi_thermal_impulse(ws.thermal_bath_active, ws.temperature_k, ws.thermal_seed,
-                                                              ws.subcycle_step_id, 2u, off_z + f, info.rayleigh_damping, info.mass, dt_sub);
+                                                              ws.subcycle_step_id, 2u, off_z + f, info.thermal_mass_damping, info.mass, dt_sub);
                         ws.v.z[p] = ((1.0 - c_half) * ws.v.z[p] + (half_dt / info.mass) * ws.fz[f] + th) / (1.0 + c_half);
                     }
                 }
@@ -2860,6 +2840,7 @@ bool MpiCartesianColumnHalo::run_distributed_parity_check(
     out_metrics.rel_e_el_diff = std::fabs(ws_mpi.last_e_el - ws_ref.last_e_el) / std::max(std::fabs(ws_ref.last_e_el), 1.0e-30);
     out_metrics.rel_e_kin_diff = std::fabs(ws_mpi.last_e_kin_el - ws_ref.last_e_kin_el) / std::max(std::fabs(ws_ref.last_e_kin_el), 1.0e-30);
     out_metrics.rel_e_mel_diff = std::fabs(ws_mpi.last_e_mel - ws_ref.last_e_mel) / std::max(std::fabs(ws_ref.last_e_mel), 1.0e-30);
+    out_metrics.measured_against_serial = true;
     ws_mpi.mpi_halo.reset();
 #else
     out_metrics.sum_owned_dofs = my_owned_dofs;

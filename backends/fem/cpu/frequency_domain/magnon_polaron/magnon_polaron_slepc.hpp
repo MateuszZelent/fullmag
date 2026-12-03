@@ -10,6 +10,7 @@
 #include "cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,8 @@ struct SylvesterInertiaResult {
 struct MagnonPolaronEigenOptions {
     int requested_mode_count = 6;
     double target_omega_rad_s = kTwoPi * 5.0e9;
+    bool lowest_positive = false;
+    int certified_static_null_dim = -1; // supplied by the Lowest static-energy certificate
     bool use_frequency_window = false;
     double omega_min_rad_s = 0.0;
     double omega_max_rad_s = 0.0;
@@ -57,6 +60,7 @@ struct MagnonPolaronEigenResult {
     bool ok = false;
     std::string solver_family; // "slepc_eps_gnhep" or "cudss_complex_block_ritz"
     std::vector<UnscaledModeCertification> modes;
+    int complete_finite_dimension = -1;
     int sylvester_total_modes = -1;
     int window_count = 1;
     SylvesterInertiaResult min_inertia{};
@@ -64,7 +68,7 @@ struct MagnonPolaronEigenResult {
     int static_hessian_null_dim = -1;
     bool base_inertia_matches_kernel = false;
     int mpi_size = 1;
-    int cudss_npivots = 0;
+    int cudss_npivots = -2;  // -2 unused, -1 unavailable, otherwise measured.
 };
 
 /// Options for coupled driven frequency response sweep.
@@ -73,10 +77,28 @@ struct MagnonPolaronDrivenResult {
     std::string solver_family;
     std::vector<UnscaledDrivenResponsePoint> points;
     double max_block_residual = 0.0;
-    int cudss_npivots = 0;
+    int cudss_npivots = -2;  // -2 unused, -1 unavailable, otherwise measured.
 };
 
 #if FULLMAG_HAS_MFEM_STACK
+
+struct LowestDenseOps {
+    using Matrix = std::vector<Complex>;
+    const char *family;
+    std::function<bool(int, int, const Matrix &, Matrix &, std::string &)> solve;
+    std::function<bool(int, const Matrix &, Matrix &, Matrix &, std::string &)> eig;
+    std::function<bool(int, const Matrix &, const Matrix &, Matrix &, std::string &)> gemm;
+};
+bool solve_complete_lowest(const CoupledMagnonPolaronPencil &, const MagnonPolaronEigenOptions &,
+                           const LowestDenseOps &, MagnonPolaronEigenResult &, std::string &);
+
+using LowestInertiaQuery = std::function<bool(double, const ComplexCsrMatrix *, int &, double &, std::string &)>;
+using LowestWindowSolve = std::function<bool(const MagnonPolaronEigenOptions &, MagnonPolaronEigenResult &, std::string &)>;
+using LowestFullSolve = std::function<bool(const CoupledMagnonPolaronPencil &, const MagnonPolaronEigenOptions &,
+                                           MagnonPolaronEigenResult &, std::string &)>;
+bool solve_magnon_polaron_lowest(const CoupledMagnonPolaronPencil &, const MagnonPolaronEigenOptions &,
+                                 const LowestInertiaQuery &, const LowestWindowSolve &, const LowestFullSolve &,
+                                 MagnonPolaronEigenResult &, std::string &);
 
 /// Query exact lossless Hermitian Sylvester inertia nu_-(Z_tilde(omega)) using
 /// parallel MpiMumpsElasticSolver with ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0.
@@ -88,7 +110,7 @@ bool compute_lossless_sylvester_inertia_mumps(
     MPI_Comm comm,
 #endif
     SylvesterInertiaResult &out_result,
-    std::string &error);
+    std::string &error, const ComplexCsrMatrix *static_test = nullptr);
 
 /// Verify exact kernel dimension d_null of the full static Hessian H_stat
 /// (including K_uu^rot) using parallel MUMPS null-pivot detection (ICNTL(24)=1)
@@ -135,7 +157,7 @@ bool solve_magnon_polaron_driven_cpu(
     const std::vector<Complex> &f_u_drive,
     double residual_tol,
     MagnonPolaronDrivenResult &out_result,
-    std::string &error);
+    std::string &error, double *out_susceptibility = nullptr);
 
 /// Small-model dense LAPACK reference eigensolver (for certifying HBAR Sylvester inertia
 /// counts and frequencies on small verification models with zero duplicates / zero omissions).
@@ -163,7 +185,10 @@ bool execute_coupled_magnon_polaron_api(
     double *out_mean_delta_u_re_im,
     double *out_disp_amplitude_m,
     uint32_t *out_mode_count_found,
-    std::string &error);
+    double *out_strain, double *out_stress, uint64_t tensor_capacity,
+    std::string &error, int32_t *out_max_cudss_pivots = nullptr,
+    uint32_t *out_branch_ids = nullptr, double *out_tracking_omega_ref_rad_s = nullptr,
+    double *out_susceptibility = nullptr);
 
 /// Run Task 13 kernel & physics verification probes returning JSON.
 bool run_fem_magnon_polaron_probe_json(

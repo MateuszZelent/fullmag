@@ -69,7 +69,9 @@ DEFAULT_QUASISTATIC_MAX_PICARD_ITERATIONS = 50
 DEFAULT_ELASTIC_RTOL = 1e-10
 
 
-def _normalize_mechanics_mode(value: str, allowed: Sequence[str], context: str) -> str:
+def _normalize_mechanics_mode(value: str | None, allowed: Sequence[str], context: str) -> str | None:
+    if value is None:
+        return None
     normalized = require_non_empty(str(value), context).strip().lower()
     if normalized == "quasistatic_elasticity":
         normalized = "quasistatic"
@@ -97,14 +99,16 @@ def _normalize_mechanical_scheme(value: str) -> str:
 
 
 def _mechanics_mode_to_ir(
-    mode: str,
+    mode: str | None,
     *,
     elastic_rtol: float = DEFAULT_ELASTIC_RTOL,
     max_picard_iterations: int = DEFAULT_QUASISTATIC_MAX_PICARD_ITERATIONS,
     mechanical_dt: float | None = None,
 ) -> dict[str, object] | None:
-    if mode == "none":
+    if mode is None:
         return None
+    if mode == "none":
+        return {"kind": "none"}
     if mode == "prescribed_strain":
         return {"kind": "prescribed_strain"}
     if mode == "quasistatic":
@@ -848,7 +852,7 @@ class TimeEvolution:
     outputs: Sequence[TimeOutputSpec]
     constraints: Sequence[FrozenSpins]
     _table_autosave: TableAutosave | None = field(default=None, repr=False)
-    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] = "none"
+    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None
     mechanical_scheme: Literal[
         "auto",
         "verlet",
@@ -867,7 +871,7 @@ class TimeEvolution:
         outputs: Sequence[TimeOutputSpec],
         constraints: Sequence[FrozenSpins] = (),
         table_autosave: TableAutosave | None = None,
-        mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] = "none",
+        mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None,
         mechanical_scheme: Literal[
             "auto",
             "verlet",
@@ -1096,7 +1100,7 @@ class Relaxation:
     dynamics: LLG | None = None
     constraints: Sequence[FrozenSpins] = ()
     _table_autosave: TableAutosave | None = field(default=None, repr=False)
-    mechanics: Literal["none", "prescribed_strain", "quasistatic"] = "none"
+    mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None
     elastic_rtol: float = DEFAULT_ELASTIC_RTOL
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
     torque_tolerance: float | None = field(init=False)
@@ -1119,7 +1123,7 @@ class Relaxation:
         constraints: Sequence[FrozenSpins] = (),
         table_autosave: TableAutosave | None = None,
         torque_tolerance_unit: str = "T",
-        mechanics: Literal["none", "prescribed_strain", "quasistatic"] = "none",
+        mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
         elastic_rtol: float = DEFAULT_ELASTIC_RTOL,
         mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     ) -> None:

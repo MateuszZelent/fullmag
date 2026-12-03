@@ -23,6 +23,7 @@ pub mod implicit_hht;
 pub mod lebedev4;
 pub mod probes;
 pub mod quasistatic;
+pub mod prescribed;
 pub mod staggered_grid;
 pub mod verlet_multirate;
 
@@ -514,6 +515,10 @@ impl FdmCpuElastodynamicsEngine {
         let pml = AdeCfsPmlEngine::build(plan, &grid)?;
         let drives = AcousticDriveEvaluator::build(plan, &grid)?;
         let thermal = ThermalMechanicalBath::build(plan, &grid);
+        if !matches!(plan.mode, FdmMechanicalModeIR::PrescribedStrain | FdmMechanicalModeIR::Quasistatic)
+            && plan.layout != FdmMechanicalLayoutIR::Lebedev4Grid {
+            thermal.check_staggered_stress_covariance(&grid)?;
+        }
         let lebedev = if plan.layout == FdmMechanicalLayoutIR::Lebedev4Grid {
             if matches!(
                 plan.mode,
@@ -1888,6 +1893,7 @@ impl FdmCpuElastodynamicsEngine {
             state,
             MechanicalMagneticSource::from_option(m_mech, ani_mech),
             t_s,
+            None,
         )
     }
 
@@ -1899,14 +1905,29 @@ impl FdmCpuElastodynamicsEngine {
         layer_ms: &[&[[f64; 3]]],
         t_s: f64,
     ) -> Result<ReconstructedCellMechanics, EngineError> {
-        self.reconstruct_cell_observables_src(
-            state,
-            MechanicalMagneticSource::Multilayer {
-                table: &mapping.table,
-                layer_ms,
-            },
-            t_s,
-        )
+        self.reconstruct_multilayer_observables_with_densities(state, mapping, layer_ms, t_s, None)
+    }
+
+    /// Optionally resolve the MEL density of each native magnetic sample in the
+    /// same overlap quadrature as the mechanical-grid density and total energy.
+    pub fn reconstruct_multilayer_observables_with_densities(
+        &mut self,
+        state: &mut StaggeredMechanicalState,
+        mapping: &MultilayerMagneticMapping,
+        layer_ms: &[&[[f64; 3]]],
+        t_s: f64,
+        mut native_density: Option<&mut [Vec<f64>]>,
+    ) -> Result<ReconstructedCellMechanics, EngineError> {
+        if let Some(densities) = native_density.as_deref_mut() {
+            if densities.len() != layer_ms.len() || densities.iter().zip(layer_ms)
+                .any(|(density, m)| density.len() != m.len()) {
+                return Err(EngineError::new("MEL sample density must match each native magnetic layer"));
+            }
+            for density in densities { density.fill(0.0); }
+        }
+        self.reconstruct_cell_observables_src(state,
+            MechanicalMagneticSource::Multilayer { table: &mapping.table, layer_ms },
+            t_s, native_density)
     }
 
     fn reconstruct_cell_observables_src(
@@ -1914,6 +1935,7 @@ impl FdmCpuElastodynamicsEngine {
         state: &mut StaggeredMechanicalState,
         mag_src: MechanicalMagneticSource<'_>,
         t_s: f64,
+        native_density: Option<&mut [Vec<f64>]>,
     ) -> Result<ReconstructedCellMechanics, EngineError> {
         self.scratch.ensure_sizes(&self.grid);
         let nc = self.grid.cell_count();
@@ -2036,7 +2058,7 @@ impl FdmCpuElastodynamicsEngine {
                     );
                     self.scratch.cell_mel_rot[c] = sr;
                 }
-                e_mel_total = self.grid.accumulate_h_mel_multilayer(
+                e_mel_total = self.grid.accumulate_multilayer_mel_outputs(
                     table,
                     layer_ms,
                     &self.scratch.cell_e_voigt,
@@ -2045,18 +2067,25 @@ impl FdmCpuElastodynamicsEngine {
                     true,
                     None,
                     Some(&mut eden_mel),
+                    native_density,
                 );
             }
         }
 
         // Compute total stresses (elastic + mel + drive; plus viscous if velocity non-zero).
         let (cell_edot_opt, edge_edot_opt) = if self.grid.has_any_viscosity {
-            let zero_g = vec![0.0; ng];
+            let mut ghost_rate = vec![0.0; ng];
+            let hist = &state.bdf2_hist;
+            if hist.step_count > 0 && hist.last_dt > 0.0 {
+                for (i, rate) in ghost_rate.iter_mut().enumerate() {
+                    *rate = (hist.eps_n[i] - hist.eps_nm1[i]) / hist.last_dt;
+                }
+            }
             self.grid.compute_edge_kinematics(
                 &state.vx,
                 &state.vy,
                 &state.vz,
-                &zero_g,
+                &ghost_rate,
                 true,
                 &mut self.scratch.edge_edot,
                 &mut self.scratch.edge_odot,
@@ -2152,28 +2181,24 @@ impl FdmCpuElastodynamicsEngine {
                     };
                     sigma_tensor[c] = [sn[0], sn[1], sn[2], syz, sxz, sxy];
 
-                    // Local elastic strain energy density 0.5 * e_v^T C e_v
-                    let mut ed = 0.0;
-                    for i in 0..6 {
-                        let mut s = 0.0;
-                        for j in 0..6 {
-                            s += mat.c_lab[i][j] * e_v[j];
+                    for (axis, (faces, velocities)) in [
+                        (&self.grid.faces_x, &state.vx), (&self.grid.faces_y, &state.vy),
+                        (&self.grid.faces_z, &state.vz),
+                    ].iter().enumerate().take(if is_ps2d { 2 } else { 3 }) {
+                        let (lo, hi) = self.grid.cell_normal_faces(axis, ix, iy, iz);
+                        for face in [lo, hi] {
+                            if faces[face].active && !faces[face].is_dirichlet {
+                                eden_kin_el[c] += 0.25 * mat.density * velocities[face].powi(2);
+                            }
                         }
-                        ed += e_v[i] * s;
                     }
-                    eden_el[c] = 0.5 * ed;
-                    let v = u_dot[c];
-                    eden_kin_el[c] = 0.5 * mat.density * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
                 }
             }
         }
 
-        let e_el = self.grid.evaluate_elastic_energy_with_mag_source(
-            &self.scratch.cell_e_voigt,
-            &self.scratch.edge_eps,
-            mag_src,
-            cell_drv_opt,
-            true,
+        let e_el = self.grid.elastic_energy_and_density(
+            &self.scratch.cell_e_voigt, &self.scratch.edge_eps, mag_src, cell_drv_opt, true,
+            Some(&mut eden_el),
         );
         let e_kin_el = self.grid.kinetic_energy(&state.vx, &state.vy, &state.vz);
 

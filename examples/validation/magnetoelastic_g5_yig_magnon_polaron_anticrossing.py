@@ -75,6 +75,25 @@ def _extract_json(stdout: str) -> dict[str, Any]:
     raise AssertionError(f"No JSON payload found in stdout:\n{stdout[:800]}")
 
 
+def write_measurement_archive(directory: Path, receipt: dict[str, Any], measurements: dict[str, float]) -> str:
+    root = directory / "state.zarr"
+    array = root / "measurements"
+    array.mkdir(parents=True, exist_ok=True)
+    names = list(measurements)
+    values = np.asarray(list(measurements.values()), dtype="<f8")
+    if not values.size or not np.isfinite(values).all():
+        raise ValueError(f"Incomplete G5 measurements in {directory}")
+    (root / ".zgroup").write_text('{"zarr_format":2}', encoding="utf-8")
+    (root / ".zattrs").write_text(json.dumps(receipt, sort_keys=True, allow_nan=False), encoding="utf-8")
+    (array / ".zattrs").write_text(json.dumps({"quantities": names}), encoding="utf-8")
+    (array / ".zarray").write_text(json.dumps({
+        "zarr_format": 2, "shape": [len(names)], "chunks": [len(names)],
+        "dtype": "<f8", "compressor": None, "fill_value": None, "order": "C", "filters": None,
+    }), encoding="utf-8")
+    (array / "0").write_bytes(values.tobytes())
+    return zarr_tree_sha256(directory)
+
+
 def zarr_tree_sha256(out_dir: Path) -> str:
     zroot = out_dir / "state.zarr"
     target = zroot if zroot.is_dir() else out_dir
@@ -411,10 +430,14 @@ def _run_angular_selection_rules(work_dir: Path) -> dict[str, Any]:
 
     la_gaps: dict[str, float] = {}
     sh_gaps: dict[str, float] = {}
-    last_lane, last_receipt, last_sha = "", {}, ""
+    branch_evidence = {}
+    last_lane, last_receipt = "", {}
     for phi_deg in angles_deg:
-        g_la, last_lane, last_receipt, last_sha = measure_branch_gap("la", phi_deg)
-        g_sh, _, _, _ = measure_branch_gap("sh", phi_deg)
+        g_la, last_lane, last_receipt, la_sha = measure_branch_gap("la", phi_deg)
+        g_sh, sh_lane, sh_receipt, sh_sha = measure_branch_gap("sh", phi_deg)
+        for branch, lane, receipt, sha in (("la", last_lane, last_receipt, la_sha),
+                                           ("sh", sh_lane, sh_receipt, sh_sha)):
+            branch_evidence[f"{branch}_{phi_deg:g}"] = {"lane": lane, "receipt": receipt, "output_sha256": sha}
         la_gaps[f"{phi_deg:.1f}"] = g_la
         sh_gaps[f"{phi_deg:.1f}"] = g_sh
 
@@ -445,7 +468,10 @@ def _run_angular_selection_rules(work_dir: Path) -> dict[str, Any]:
         "max_abs_err_sh_cos2phi": max_err_sh,
         "lane": last_lane,
         "receipt": last_receipt,
-        "sha": last_sha,
+        "sha": write_measurement_archive(work_dir / "g5_angular_selection", {"branches": branch_evidence}, {
+            **{f"la_gap_{angle}_MHz": value for angle, value in la_gaps.items()},
+            **{f"sh_gap_{angle}_MHz": value for angle, value in sh_gaps.items()},
+        }),
     }
 
 
@@ -482,9 +508,18 @@ def run_g5(work_dir: Path) -> dict[str, Any]:
         assert err_dark < 0.001 and dark_chi >= 0.999, f"[G5:{lane_key}] dark mode={dark_ghz:.5f} GHz, chi={dark_chi:.5f}"
         assert err_chi <= 5.0e-3, f"[G5:{lane_key}] |chi_ph - 0.5| = {err_chi:.4e} > 5e-3"
 
+        case_id = f"g5_yig_anticrossing_{lane_key}"
+        probe_receipt = {"probe": f"{cmd_name}:{case_name}", "resolved_execution_lane": lane_label,
+                         "max_unscaled_block_residual": max_res_3d}
+        archives[case_id] = write_measurement_archive(work_dir / case_id, probe_receipt, {
+            "single_ta_gap_MHz": gap_1ta, "doublet_gap_MHz": gap_3d,
+            "dark_frequency_GHz": dark_ghz, "dark_phonon_fraction": dark_chi,
+            "lower_phonon_fraction": chi_lo, "upper_phonon_fraction": chi_hi,
+            "max_unscaled_block_residual": max_res_3d,
+        })
         cases.append(
             {
-                "case_id": f"g5_yig_anticrossing_{lane_key}",
+                "case_id": case_id,
                 "geometry": "Single-crystal YIG periodic unit cell (k || m0 || [001], Ku1=0, f*=5.0 GHz)",
                 "boundary_conditions": "3D Floquet-Bloch periodic with phase convention exp(-i k.dr)",
                 "si_parameters": {
@@ -520,8 +555,9 @@ def run_g5(work_dir: Path) -> dict[str, Any]:
                 "tolerance": {"gap_rel": 0.005, "chi_ph_abs": 5.0e-3},
                 "passed": True,
                 "resolved_execution_lane": lane_label,
-                "execution_receipt": {"probe": f"{cmd_name}:{case_name}", "max_unscaled_block_residual": max_res_3d},
-                "zarr_archive_sha256": "probe_coupled_with_e2e_td_and_angular_zarr",
+                "execution_receipt": probe_receipt,
+                "zarr_archive_path": f"{case_id}/state.zarr",
+                "zarr_archive_sha256": archives[case_id],
             }
         )
         print(
@@ -534,7 +570,7 @@ def run_g5(work_dir: Path) -> dict[str, Any]:
     print("[G5] Running coupled time-domain elastodynamics FFT verification of 112.6155 MHz doublet (48 PPW, 40 ns)...")
     td = _run_time_domain_fft_anticrossing(work_dir)
     archives["g5_yig_td_fft"] = td["sha"]
-    # Back-link the canonical E2E Zarr SHA on the probe records too for full traceability
+    # The time-domain run has its own field archive.
     cases.append(
         {
             "case_id": "g5_yig_anticrossing_time_domain_fft",

@@ -1927,8 +1927,7 @@ fn execute_cuda_fdm_impl(
     };
     let initial_dt = timestep_policy.as_ref().map(|policy| policy.initial_dt());
     let mut steps = Vec::new();
-    let fdm_fft_execution =
-        crate::fdm::resolve_cuda_fft_execution_for_demag(plan.enable_demag, plan.fft.as_ref())?;
+    let fdm_fft_execution = backend.fft_execution_provenance(plan)?;
     let mut provenance = ExecutionProvenance {
         execution_engine: "cuda_fdm".to_string(),
         precision: match plan.precision {

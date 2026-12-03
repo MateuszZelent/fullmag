@@ -115,9 +115,12 @@ describe("DerivedDatasetRegistry & DerivedPayloadCache", () => {
     expect(evicted).toEqual(["a"]);
     expect(cache.stats().usedBytes).toBe(64);
 
-    // Oversized single item does not blow the 80-byte budget
+    // Oversized single item is rejected WITHOUT evicting existing valid entries
     const rBig = cache.put("huge", new Uint8Array(256));
     expect(rBig.stored).toBe(false);
-    expect(cache.stats().usedBytes).toBe(0);
+    expect(rBig.evictedLeaseIds).toEqual([]);
+    expect(cache.has("b")).toBe(true);
+    expect(cache.stats().usedBytes).toBe(64);
+    expect(cache.stats().entryCount).toBe(1);
   });
 });

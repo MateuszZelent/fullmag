@@ -936,12 +936,12 @@ static void launch_coupled_dp45_step_fp64(
         const double dt_stage = (c_cur - c_prev) * h_try;
         if (dt_stage <= 0.0) return true;
         dp45_coupled_linear_pred_m_kernel<<<m_blocks, 256u, 0, stream>>>(
-            ws->d_hermite_m0, ws->d_hermite_h_dm0, c_prev, ws->n_cells, ws->d_cell_dm_stage_a);
+            ws->d_hermite_m0, ws->d_hermite_h_dm0, c_prev, ws->n_cells, ws->d_cell_m_stage_a);
         dp45_coupled_linear_pred_m_kernel<<<m_blocks, 256u, 0, stream>>>(
-            ws->d_hermite_m0, ws->d_hermite_h_dm0, c_cur, ws->n_cells, ws->d_cell_dm_stage_b);
+            ws->d_hermite_m0, ws->d_hermite_h_dm0, c_cur, ws->n_cells, ws->d_cell_m_stage_b);
         return elastodynamics::elasto_advance_stage_subcycled(
             ctx, step_start_time + c_prev * h_try, dt_stage,
-            ws->d_cell_dm_stage_a, ws->d_cell_dm_stage_b, stream);
+            ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, stream);
     };
 
     auto refresh_h_mel_for_current_m = [&](double t_eval) -> bool {

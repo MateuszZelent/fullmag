@@ -2112,6 +2112,10 @@ impl StudyIR {
         }
     }
 
+    pub fn disables_mechanics(&self) -> bool {
+        matches!(self.mechanics(), Some(MechanicsIR::Disabled))
+    }
+
     pub fn has_conflicting_mechanics(&self) -> bool {
         match self {
             StudyIR::TimeEvolution {

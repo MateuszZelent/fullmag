@@ -1809,12 +1809,27 @@ def test_4_external_audit_p0_p1_p2_remediations() -> None:
         idx_fg = out_fg.find("{")
         assert idx_fg >= 0, f"P0.1 FEM gpu elastodynamics ({out_mode}) missing JSON summary:\n{out_fg}"
         fem_gpu_exec_summaries[out_mode] = json.loads(out_fg[idx_fg:])
+    energy_scale = max(
+        max(
+            abs(float(s["final_e_el"])),
+            abs(float(s["final_e_mel"])),
+            abs(float(s["final_e_kin_el"])),
+            abs(float(s["final_total_energy"])),
+        )
+        for s in fem_gpu_exec_summaries.values()
+    )
     for key in ("final_total_energy", "final_e_el", "final_e_mel", "final_e_kin_el"):
-        assert (
-            fem_gpu_exec_summaries["m_only"][key]
-            == fem_gpu_exec_summaries["m_u_eps"][key]
-            == fem_gpu_exec_summaries["empty"][key]
-        ), f"P0.1 FEM gpu save-list invariance broken for {key}: {fem_gpu_exec_summaries}"
+        # Parallel CUDA FP64 reductions can vary by ~1 ULP on individual energy terms
+        # (including cancelled sums like E_el + E_mel + E_kin_el); 1e-13 * energy_scale
+        # still fails closed on any save-list coupling defect.
+        ref_val = float(fem_gpu_exec_summaries["m_only"][key])
+        tol = max(1.0e-13 * energy_scale, 1.0e-35)
+        for mode_label in ("m_u_eps", "empty"):
+            cand_val = float(fem_gpu_exec_summaries[mode_label][key])
+            assert abs(ref_val - cand_val) <= tol, (
+                f"P0.1 FEM gpu save-list invariance broken for {key} ({mode_label}, "
+                f"diff={abs(ref_val - cand_val):.3e} > tol={tol:.3e}): {fem_gpu_exec_summaries}"
+            )
     rc_fgqs, out_fgqs = run_problem_direct(
         _build_coupled_fem_exec_ir("gpu", mechanics="quasistatic", outputs="m_only"),
         until=2e-14,

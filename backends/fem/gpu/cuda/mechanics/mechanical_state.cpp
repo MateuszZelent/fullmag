@@ -118,16 +118,22 @@ DeviceMelMaterial pack_device_mel_material(const ElasticRegionMaterial &m)
     out.ku1 = m.ku1_j_m3;
     out.ku2 = m.ku2_j_m3;
     out.kc1 = m.kc1_j_m3;
+    out.kc2 = m.kc2_j_m3;
+    out.kc3 = m.kc3_j_m3;
     for (int i = 0; i < 3; ++i) out.easy_axis[i] = m.easy_axis_lab[i];
     for (int i = 0; i < 3; ++i) {
         for (int j = 0; j < 3; ++j) {
             out.R_cryst_to_lab[i * 3 + j] = m.crystal_rotation[i][j];
+            out.R_cubic_to_lab[i * 3 + j] = m.cubic_axes_lab()[i][j];
         }
     }
+    out.viscous_stress = m.has_kelvin_voigt || m.rayleigh_beta_s > 0.0;
     int k = 0;
     for (int r = 0; r < 6; ++r) {
-        for (int c = r; c < 6; ++c) {
-            out.C21[k++] = m.c_lab[r][c];
+        for (int c = r; c < 6; ++c, ++k) {
+            out.C21[k] = m.c_lab[r][c];
+            out.eta21[k] = (m.has_kelvin_voigt ? m.eta_lab[r][c] : 0.0) +
+                           m.rayleigh_beta_s * m.c_lab[r][c];
         }
     }
     out.rho = m.density_kg_m3;
@@ -440,32 +446,21 @@ void build_roller_transforms_and_essential_mask(
     }
 }
 
-/// Detect connected components of the mechanical mesh, construct exact M-orthonormalized
-/// RBM basis (6 per completely free component, 3 for planar roller component, 0 for clamped),
-/// and choose non-collinear 3-2-1 pinning DOFs via pivoted QR on the RBM matrix!
-void build_multicomponent_rbms_and_pins(
-    const mfem::Mesh &mesh,
-    const mfem::FiniteElementSpace &u_fes,
-    const mfem::SparseMatrix &mass_mat,
-    const std::vector<uint8_t> &ess_mask,
-    const std::vector<double> *roller_Q9,
-    bool has_oblique_roller,
-    std::vector<double> &out_rbm_col_major,
-    std::vector<double> &out_m_rbm_col_major,
-    std::vector<int> &out_pin_dofs,
-    int &out_num_rbm)
+// Assemble exact rigid motions in component-local row storage. No basis column contains rows of another body.
+bool build_component_rigid_basis(const mfem::Mesh &mesh, const mfem::FiniteElementSpace &u_fes,
+    const mfem::SparseMatrix &mass_mat, const std::vector<uint8_t> &essential,
+    const std::vector<double> *roller_Q9, HostRigidBodyBasis &basis, std::vector<int> &pins,
+    std::string &error)
 {
-    out_rbm_col_major.clear();
-    out_m_rbm_col_major.clear();
-    out_pin_dofs.clear();
-    out_num_rbm = 0;
-
-    const int n_sdofs = u_fes.GetNDofs();
-    const int n_vdofs = u_fes.GetVSize();
-    if (n_sdofs <= 0 || n_vdofs <= 0) return;
-
+    basis = {};
+    pins.clear();
+    const int n_sdofs = u_fes.GetNDofs(), n_vdofs = u_fes.GetVSize();
+    if (!n_sdofs) return true;
+    if (essential.size() != size_t(n_vdofs) || (roller_Q9 && roller_Q9->size() != size_t(n_sdofs)*9)) {
+        error = "Invalid essential DOF mask or roller frames for the mechanical rigid motions";
+        return false;
+    }
     // 1. Get physical coordinates of every scalar DOF (exact for P1 and P2!)
-    mfem::GridFunction coord_gf(&const_cast<mfem::FiniteElementSpace &>(u_fes));
     std::vector<Vec3> dof_xyz(static_cast<size_t>(n_sdofs), {0.0, 0.0, 0.0});
     {
         std::vector<uint8_t> seen(static_cast<size_t>(n_sdofs), 0u);
@@ -486,583 +481,336 @@ void build_multicomponent_rbms_and_pins(
         }
     }
 
-    // 2. Find connected components via scalar-DOF element adjacency
-    std::vector<std::vector<int>> adj(static_cast<size_t>(n_sdofs));
-    mfem::Array<int> sdofs;
+    // A star per element has the same connected components as a clique and linear connectivity storage.
+    std::vector<std::vector<int>> adjacency(n_sdofs);
+    mfem::Array<int> edofs;
     for (int e = 0; e < mesh.GetNE(); ++e) {
-        u_fes.GetElementDofs(e, sdofs);
-        for (int a = 0; a < sdofs.Size(); ++a) {
-            for (int b = a + 1; b < sdofs.Size(); ++b) {
-                adj[static_cast<size_t>(sdofs[a])].push_back(sdofs[b]);
-                adj[static_cast<size_t>(sdofs[b])].push_back(sdofs[a]);
+        u_fes.GetElementDofs(e, edofs);
+        for (int j = 1; j < edofs.Size(); ++j) {
+            adjacency[edofs[0]].push_back(edofs[j]);
+            adjacency[edofs[j]].push_back(edofs[0]);
+        }
+    }
+    const int *mi = mass_mat.HostReadI(), *mj = mass_mat.HostReadJ();
+    const double *mv = mass_mat.HostReadData();
+    std::vector<uint8_t> seen(n_sdofs, 0);
+    std::vector<int> local(n_vdofs, -1), nodes, rows;
+    int cid = -1;
+    for (int seed = 0; seed < n_sdofs; ++seed) {
+        if (seen[seed]) continue;
+        ++cid;
+        nodes.assign(1, seed);
+        seen[seed] = 1;
+        for (size_t j = 0; j < nodes.size(); ++j) for (int v : adjacency[nodes[j]]) {
+            if (!seen[v]) { seen[v] = 1; nodes.push_back(v); }
+        }
+        rows.clear();
+        Vec3 center{};
+        for (int v : nodes) for (int c = 0; c < 3; ++c) {
+            center[c] += dof_xyz[v][c];
+            const int global = u_fes.DofToVDof(v, c);
+            local[global] = int(rows.size());
+            rows.push_back(global);
+        }
+        for (double &x : center) x /= double(nodes.size());
+        const int n = int(rows.size());
+        std::array<std::vector<double>,6> trial;
+        for (auto &q : trial) q.resize(n);
+        for (size_t j = 0; j < nodes.size(); ++j) {
+            const int v = nodes[j];
+            const auto &p = dof_xyz[v];
+            const double x=p[0]-center[0], y=p[1]-center[1], z=p[2]-center[2];
+            const double modes[6][3]={{1,0,0},{0,1,0},{0,0,1},{0,-z,y},{z,0,-x},{-y,x,0}};
+            const double *Q=roller_Q9 ? roller_Q9->data()+size_t(v)*9 : nullptr;
+            for (int k=0;k<6;++k) for (int c=0;c<3;++c) {
+                trial[k][3*j+c] = Q ? Q[3*c]*modes[k][0]+Q[3*c+1]*modes[k][1]+Q[3*c+2]*modes[k][2] : modes[k][c];
+            }
+        }
+        // Normalize translations and rotations before imposing constraints; their original units differ.
+        for (auto &q : trial) {
+            double len=0.0;
+            for (double x : q) len=std::hypot(len,x);
+            if (!(len>0.0) || !std::isfinite(len)) { error="Degenerate rigid coordinate on a volumetric component"; return false; }
+            for (double &x : q) x/=len;
+        }
+        std::vector<RigidModeCoefficients> constraint_rows;
+        for (int i=0; i<n; ++i) {
+            if (!essential[rows[i]]) continue;
+            RigidModeCoefficients row{};
+            for (int k=0; k<6; ++k) row[k] = trial[k][i];
+            constraint_rows.push_back(row);
+        }
+        const auto kernel = rigid_constraint_kernel(6, constraint_rows);
+        const size_t off=basis.r.size();
+        int modes=0;
+        std::vector<double> q(n), mq(n), lab(n), mlab(n);
+        for (const auto &coeff : kernel) {
+            std::fill(q.begin(),q.end(),0.0);
+            for (int k=0;k<6;++k) for (int i=0;i<n;++i) if (!essential[rows[i]]) q[i]+=coeff[k]*trial[k][i];
+            for (int pass=0;pass<2;++pass) for (int k=0;k<modes;++k) {
+                const size_t previous=off+size_t(k)*n;
+                double d=0.0;
+                for (int i=0;i<n;++i) d+=q[i]*basis.mr[previous+i];
+                for (int i=0;i<n;++i) q[i]-=d*basis.r[previous+i];
+            }
+            // Solver coordinates are Q u. Apply the physical consistent mass as Q M Q^T.
+            if (roller_Q9) {
+                for (size_t j=0;j<nodes.size();++j) {
+                    const double *Q=roller_Q9->data()+size_t(nodes[j])*9;
+                    for (int a=0;a<3;++a) lab[3*j+a]=Q[a]*q[3*j]+Q[3+a]*q[3*j+1]+Q[6+a]*q[3*j+2];
+                }
+            }
+            const auto &input=roller_Q9 ? lab : q;
+            auto &output=roller_Q9 ? mlab : mq;
+            for (int i=0;i<n;++i) {
+                const int global=rows[i]; double d=0.0;
+                for (int p = mi[global]; p < mi[global+1]; ++p) {
+                    const int j = local[mj[p]];
+                    if (j < 0 || j >= n || rows[j] != mj[p]) {
+                        if (mv[p] == 0.0) continue;
+                        error = "Consistent mass couples distinct mechanical components";
+                        return false;
+                    }
+                    d += mv[p]*input[j];
+                }
+                output[i]=d;
+            }
+            if (roller_Q9) {
+                for (size_t j=0;j<nodes.size();++j) {
+                    const double *Q=roller_Q9->data()+size_t(nodes[j])*9;
+                    for (int a=0;a<3;++a) mq[3*j+a]=Q[3*a]*mlab[3*j]+Q[3*a+1]*mlab[3*j+1]+Q[3*a+2]*mlab[3*j+2];
+                }
+            }
+            const double sq=std::inner_product(q.begin(),q.end(),mq.begin(),0.0);
+            if (!(sq>0.0) || !std::isfinite(sq)) { error="Degenerate mass metric for a rigid coordinate"; return false; }
+            const double len=std::sqrt(sq);
+            for (int i=0;i<n;++i) { basis.r.push_back(q[i]/len); basis.mr.push_back(mq[i]/len); }
+            ++modes;
+        }
+        if (modes) {
+            basis.blocks.push_back({int(basis.dofs.size()),n,basis.num_modes,modes,cid,off});
+            basis.num_modes+=modes;
+            basis.dofs.insert(basis.dofs.end(),rows.begin(),rows.end());
+            // Rank-revealing row pivots fix only the component's independent rigid motions.
+            std::array<std::array<double,6>,6> pivots{};
+            double largest=0.0;
+            for (int k=0;k<modes;++k) {
+                double best=0.0; int selected=-1;
+                std::array<double,6> chosen{};
+                for (int i=0;i<n;++i) {
+                    if (essential[rows[i]]) continue;
+                    std::array<double,6> row{};
+                    for (int a=0;a<modes;++a) row[a]=basis.r[off+size_t(a)*n+i];
+                    for (int pass=0;pass<2;++pass) for (int a=0;a<k;++a) {
+                        const double d=std::inner_product(row.begin(),row.end(),pivots[a].begin(),0.0);
+                        for (int b=0;b<modes;++b) row[b]-=d*pivots[a][b];
+                    }
+                    double len=0.0;
+                    for (int a=0;a<modes;++a) len=std::hypot(len,row[a]);
+                    if (len>best) { best=len; selected=i; chosen=row; }
+                }
+                if (k==0) largest=best;
+                if (selected<0 || !(best>256*std::numeric_limits<double>::epsilon()*largest)) {
+                    error="Cannot find independent gauge constraints for a rigid component";
+                    return false;
+                }
+                for (int a=0;a<modes;++a) pivots[k][a]=chosen[a]/best;
+                pins.push_back(rows[selected]);
             }
         }
     }
-    std::vector<int> comp_id(static_cast<size_t>(n_sdofs), -1);
-    int n_comps = 0;
-    for (int s = 0; s < n_sdofs; ++s) {
-        if (comp_id[static_cast<size_t>(s)] >= 0) continue;
-        std::queue<int> q;
-        q.push(s);
-        comp_id[static_cast<size_t>(s)] = n_comps;
-        while (!q.empty()) {
-            const int u = q.front();
-            q.pop();
-            for (int v : adj[static_cast<size_t>(u)]) {
-                if (comp_id[static_cast<size_t>(v)] < 0) {
-                    comp_id[static_cast<size_t>(v)] = n_comps;
-                    q.push(v);
-                }
-            }
-        }
-        n_comps += 1;
-    }
+    return true;
+}
 
-    // 3. For each component, build candidate 6 RBMs in the roller-rotated basis, zero out any mode
-    //    violating essential constraints on that component, and M-orthonormalize surviving modes!
-    std::vector<std::vector<double>> surviving_modes;
-    for (int cid = 0; cid < n_comps; ++cid) {
-        std::vector<int> nodes;
-        Vec3 centroid{0.0, 0.0, 0.0};
-        for (int s = 0; s < n_sdofs; ++s) {
-            if (comp_id[static_cast<size_t>(s)] == cid) {
-                nodes.push_back(s);
-                for (int k = 0; k < 3; ++k) centroid[k] += dof_xyz[static_cast<size_t>(s)][k];
-            }
-        }
-        if (nodes.empty()) continue;
-        for (int k = 0; k < 3; ++k) centroid[k] /= static_cast<double>(nodes.size());
-
-        // Candidate 6 rigid body modes on this component (in lab frame, rotated by Q if oblique roller)
-        std::array<std::vector<double>, 6> cand;
-        for (int m = 0; m < 6; ++m) cand[m].assign(static_cast<size_t>(n_vdofs), 0.0);
-        for (int s : nodes) {
-            const double rx = dof_xyz[static_cast<size_t>(s)][0] - centroid[0];
-            const double ry = dof_xyz[static_cast<size_t>(s)][1] - centroid[1];
-            const double rz = dof_xyz[static_cast<size_t>(s)][2] - centroid[2];
-            const double modes_lab[6][3] = {
-                {1.0, 0.0, 0.0},
-                {0.0, 1.0, 0.0},
-                {0.0, 0.0, 1.0},
-                {0.0, -rz, ry},
-                {rz, 0.0, -rx},
-                {-ry, rx, 0.0},
-            };
-            const double *Q = (has_oblique_roller && roller_Q9 != nullptr)
-                                  ? (roller_Q9->data() + static_cast<size_t>(s) * 9u)
-                                  : nullptr;
-            for (int m = 0; m < 6; ++m) {
-                double v[3] = {modes_lab[m][0], modes_lab[m][1], modes_lab[m][2]};
-                if (Q != nullptr) {
-                    double r[3] = {
-                        Q[0] * v[0] + Q[1] * v[1] + Q[2] * v[2],
-                        Q[3] * v[0] + Q[4] * v[1] + Q[5] * v[2],
-                        Q[6] * v[0] + Q[7] * v[1] + Q[8] * v[2],
-                    };
-                    v[0] = r[0]; v[1] = r[1]; v[2] = r[2];
-                }
-                for (int c = 0; c < 3; ++c) {
-                    cand[m][static_cast<size_t>(u_fes.DofToVDof(s, c))] = v[c];
-                }
-            }
-        }
-
-        // Compute nullspace of essential constraints restricted to span(cand[0..5]):
-        // Build C_mat (n_ess_in_comp x 6) -> form 6x6 Gram G = C_mat^T C_mat -> eigenvectors with lambda ~ 0
-        // are exact surviving RBMs (handles clamped=0, planar roller=3, oblique roller=3, free=6 seamlessly!).
-        std::array<std::array<double, 6>, 6> G{};
-        double scale_g = 0.0;
-        for (int s : nodes) {
-            for (int c = 0; c < 3; ++c) {
-                const int vd = u_fes.DofToVDof(s, c);
-                if (ess_mask[static_cast<size_t>(vd)] == 0u) continue;
-                for (int a = 0; a < 6; ++a) {
-                    const double va = cand[a][static_cast<size_t>(vd)];
-                    for (int b = 0; b < 6; ++b) {
-                        G[a][b] += va * cand[b][static_cast<size_t>(vd)];
-                    }
-                }
-            }
-        }
-        // Normalize candidate vectors by Euclidean norm first so rotations & translations share unit scale
-        std::array<double, 6> c_norms{};
-        for (int a = 0; a < 6; ++a) {
-            double s2 = 0.0;
-            for (double v : cand[a]) s2 += v * v;
-            c_norms[a] = std::sqrt(s2);
-            if (c_norms[a] > 0.0) {
-                for (double &v : cand[a]) v /= c_norms[a];
-            }
-        }
-        // Recompute normalized Gram G_norm = C^T C
-        G = {};
-        for (int s : nodes) {
-            for (int c = 0; c < 3; ++c) {
-                const int vd = u_fes.DofToVDof(s, c);
-                if (ess_mask[static_cast<size_t>(vd)] == 0u) continue;
-                for (int a = 0; a < 6; ++a) {
-                    const double va = cand[a][static_cast<size_t>(vd)];
-                    for (int b = 0; b < 6; ++b) {
-                        G[a][b] += va * cand[b][static_cast<size_t>(vd)];
-                    }
-                }
-            }
-        }
-        for (int a = 0; a < 6; ++a) scale_g += G[a][a];
-        if (scale_g <= 1.0e-24) {
-            // Completely free component -> all 6 RBMs survive!
-            for (int a = 0; a < 6; ++a) {
-                if (c_norms[a] > 1.0e-15) surviving_modes.push_back(cand[a]);
-            }
-        } else {
-            // Jacobi eigendecomposition of 6x6 symmetric PSD G_norm
-            std::array<std::array<double, 6>, 6> V{};
-            for (int i = 0; i < 6; ++i) V[i][i] = 1.0;
-            for (int sweep = 0; sweep < 60; ++sweep) {
-                for (int p = 0; p < 6; ++p) {
-                    for (int q = p + 1; q < 6; ++q) {
-                        const double apq = G[p][q];
-                        if (std::abs(apq) <= 1.0e-18 * scale_g) continue;
-                        const double tau = (G[q][q] - G[p][p]) / (2.0 * apq);
-                        const double t = (tau >= 0.0)
-                                             ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
-                                             : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
-                        const double c = 1.0 / std::sqrt(1.0 + t * t);
-                        const double sn = t * c;
-                        const double app = G[p][p] - t * apq;
-                        const double aqq = G[q][q] + t * apq;
-                        G[p][p] = app; G[q][q] = aqq; G[p][q] = G[q][p] = 0.0;
-                        for (int k = 0; k < 6; ++k) {
-                            if (k == p || k == q) continue;
-                            const double gkp = G[k][p], gkq = G[k][q];
-                            G[k][p] = G[p][k] = c * gkp - sn * gkq;
-                            G[k][q] = G[q][k] = sn * gkp + c * gkq;
-                        }
-                        for (int k = 0; k < 6; ++k) {
-                            const double vkp = V[k][p], vkq = V[k][q];
-                            V[k][p] = c * vkp - sn * vkq;
-                            V[k][q] = sn * vkp + c * vkq;
-                        }
-                    }
-                }
-            }
-            for (int col = 0; col < 6; ++col) {
-                if (G[col][col] <= 1.0e-10 * std::max(scale_g, 1.0)) {
-                    std::vector<double> mode(static_cast<size_t>(n_vdofs), 0.0);
-                    for (int a = 0; a < 6; ++a) {
-                        const double w = V[a][col];
-                        if (w == 0.0) continue;
-                        for (int i = 0; i < n_vdofs; ++i) {
-                            mode[static_cast<size_t>(i)] += w * cand[a][static_cast<size_t>(i)];
-                        }
-                    }
-                    // Strictly zero any machine-epsilon leakage on essential DOFs
-                    for (int i = 0; i < n_vdofs; ++i) {
-                        if (ess_mask[static_cast<size_t>(i)] != 0u) mode[static_cast<size_t>(i)] = 0.0;
-                    }
-                    double n2 = 0.0;
-                    for (double v : mode) n2 += v * v;
-                    if (std::sqrt(n2) > 1.0e-10) {
-                        surviving_modes.push_back(std::move(mode));
-                    }
-                }
-            }
+bool pack_mechanical_coarse_basis(mfem::Mesh &mesh, const mfem::FiniteElementSpace &fine, int nc,
+    const HostRigidBodyBasis &basis, std::vector<double> &packed, std::string &error)
+{
+    if (nc == fine.GetVSize()) return basis.coarse_columns(nc, {}, packed, error);
+    mfem::H1_FECollection p1(1, mesh.Dimension());
+    mfem::FiniteElementSpace coarse(&mesh, &p1, 3, mfem::Ordering::byVDIM);
+    if (nc != coarse.GetVSize()) { error = "Inconsistent P1 mechanical interpolation dimension"; return false; }
+    std::vector<int> fine_to_coarse(fine.GetVSize(), -1);
+    mfem::Array<int> fine_dofs, coarse_dofs;
+    for (int v = 0; v < mesh.GetNV(); ++v) {
+        fine.GetVertexDofs(v, fine_dofs);
+        coarse.GetVertexDofs(v, coarse_dofs);
+        for (int c = 0; c < 3; ++c) {
+            fine_to_coarse[fine.DofToVDof(fine_dofs[0], c)] = coarse.DofToVDof(coarse_dofs[0], c);
         }
     }
+    return basis.coarse_columns(nc, fine_to_coarse, packed, error);
+}
 
-    if (surviving_modes.empty()) return;
-
-    // 4. M-orthonormalize surviving RBMs (modified Gram-Schmidt in M-inner product).
-    //    Use explicit pure-host CSR SpMV via HostReadI/J/Data so MFEM CUDA device memory
-    //    coherency flags never cause stale-host reads when mfem::Device("cuda") is active.
-    std::vector<std::vector<double>> R_cols;
-    std::vector<std::vector<double>> MR_cols;
-    const int *m_I = mass_mat.HostReadI();
-    const int *m_J = mass_mat.HostReadJ();
-    const double *m_V = mass_mat.HostReadData();
-    std::vector<double> mv_host(static_cast<size_t>(n_vdofs), 0.0);
-    for (auto &mode : surviving_modes) {
-        for (int pass = 0; pass < 2; ++pass) {
-            for (size_t k = 0; k < R_cols.size(); ++k) {
-                double dot = 0.0;
-                for (int i = 0; i < n_vdofs; ++i) {
-                    dot += mode[static_cast<size_t>(i)] * MR_cols[k][static_cast<size_t>(i)];
-                }
-                for (int i = 0; i < n_vdofs; ++i) {
-                    mode[static_cast<size_t>(i)] -= dot * R_cols[k][static_cast<size_t>(i)];
-                }
-            }
-        }
-        double mnorm2 = 0.0;
-        for (int r = 0; r < n_vdofs; ++r) {
-            double acc = 0.0;
-            for (int p = m_I[r]; p < m_I[r + 1]; ++p) {
-                acc += m_V[p] * mode[static_cast<size_t>(m_J[p])];
-            }
-            mv_host[static_cast<size_t>(r)] = acc;
-            mnorm2 += mode[static_cast<size_t>(r)] * acc;
-        }
-        if (mnorm2 <= 1.0e-35) continue;
-        const double inv_n = 1.0 / std::sqrt(mnorm2);
-        std::vector<double> r_col(static_cast<size_t>(n_vdofs));
-        std::vector<double> mr_col(static_cast<size_t>(n_vdofs));
-        for (int i = 0; i < n_vdofs; ++i) {
-            r_col[static_cast<size_t>(i)] = mode[static_cast<size_t>(i)] * inv_n;
-            mr_col[static_cast<size_t>(i)] = mv_host[static_cast<size_t>(i)] * inv_n;
-        }
-        R_cols.push_back(std::move(r_col));
-        MR_cols.push_back(std::move(mr_col));
-    }
-
-    const int d_null = static_cast<int>(R_cols.size());
-    out_num_rbm = d_null;
-    out_rbm_col_major.resize(static_cast<size_t>(n_vdofs) * static_cast<size_t>(d_null));
-    out_m_rbm_col_major.resize(static_cast<size_t>(n_vdofs) * static_cast<size_t>(d_null));
-    for (int k = 0; k < d_null; ++k) {
-        std::memcpy(
-            out_rbm_col_major.data() + static_cast<size_t>(k) * static_cast<size_t>(n_vdofs),
-            R_cols[static_cast<size_t>(k)].data(),
-            static_cast<size_t>(n_vdofs) * sizeof(double));
-        std::memcpy(
-            out_m_rbm_col_major.data() + static_cast<size_t>(k) * static_cast<size_t>(n_vdofs),
-            MR_cols[static_cast<size_t>(k)].data(),
-            static_cast<size_t>(n_vdofs) * sizeof(double));
-    }
-
-    // 5. Select d_null linearly independent non-collinear pinning DOFs via two-pass
-    //    re-orthogonalized column-pivoted Gram-Schmidt on rows of R (max-volume 3-2-1 guarantee!).
-    double max_row_norm = 0.0;
-    for (int i = 0; i < n_vdofs; ++i) {
-        if (ess_mask[static_cast<size_t>(i)] != 0u) continue;
-        double n2 = 0.0;
-        for (int k = 0; k < d_null; ++k) {
-            const double v = R_cols[static_cast<size_t>(k)][static_cast<size_t>(i)];
-            n2 += v * v;
-        }
-        max_row_norm = std::max(max_row_norm, std::sqrt(n2));
-    }
-    std::vector<uint8_t> chosen(static_cast<size_t>(n_vdofs), 0u);
-    std::vector<std::vector<double>> ortho_rows;
-    std::vector<double> tmp_row(static_cast<size_t>(d_null), 0.0);
-    std::vector<double> best_vec(static_cast<size_t>(d_null), 0.0);
-    for (int step = 0; step < d_null; ++step) {
-        int best_dof = -1;
-        double best_norm = -1.0;
-        for (int i = 0; i < n_vdofs; ++i) {
-            if (ess_mask[static_cast<size_t>(i)] != 0u || chosen[static_cast<size_t>(i)] != 0u) continue;
-            for (int k = 0; k < d_null; ++k) {
-                tmp_row[static_cast<size_t>(k)] = R_cols[static_cast<size_t>(k)][static_cast<size_t>(i)];
-            }
-            for (int pass = 0; pass < 2; ++pass) {
-                for (const auto &q : ortho_rows) {
-                    double dot = 0.0;
-                    for (int k = 0; k < d_null; ++k) dot += tmp_row[static_cast<size_t>(k)] * q[static_cast<size_t>(k)];
-                    for (int k = 0; k < d_null; ++k) tmp_row[static_cast<size_t>(k)] -= dot * q[static_cast<size_t>(k)];
-                }
-            }
-            double n2 = 0.0;
-            for (double v : tmp_row) n2 += v * v;
-            const double nrm = std::sqrt(n2);
-            if (nrm > best_norm) {
-                best_norm = nrm;
-                best_dof = i;
-                best_vec = tmp_row;
-            }
-        }
-        if (best_dof < 0 || !(best_norm > 1.0e-10 * max_row_norm)) break;
-        chosen[static_cast<size_t>(best_dof)] = 1u;
-        out_pin_dofs.push_back(best_dof);
-        const double inv_n = 1.0 / best_norm;
-        for (double &v : best_vec) v *= inv_n;
-        ortho_rows.push_back(best_vec);
+// Diagnostic probes with a small explicit dense reference retain their original interface.
+void build_multicomponent_rbms_and_pins(const mfem::Mesh &mesh, const mfem::FiniteElementSpace &fes,
+    const mfem::SparseMatrix &mass, const std::vector<uint8_t> &essential, const std::vector<double> *frames,
+    bool oblique, std::vector<double> &r, std::vector<double> &mr, std::vector<int> &pins, int &modes)
+{
+    HostRigidBodyBasis basis;
+    std::string error;
+    const bool ok=build_component_rigid_basis(mesh,fes,mass,essential,oblique ? frames : nullptr,basis,pins,error);
+    MFEM_VERIFY(ok, error);
+    modes=basis.num_modes;
+    const int n=fes.GetVSize();
+    r.assign(size_t(n)*modes,0.0); mr.assign(r.size(),0.0);
+    for (const auto &b : basis.blocks) for (int k=0;k<b.mode_count;++k) for (int i=0;i<b.dof_count;++i) {
+        const size_t src=b.basis_offset+size_t(k)*b.dof_count+i;
+        const size_t dest=size_t(b.first_mode+k)*n+basis.dofs[b.first_dof+i];
+        r[dest]=basis.r[src]; mr[dest]=basis.mr[src];
     }
 }
 
-/// Build DeviceCsrTriple (G_x, G_y, G_z and GT_x, GT_y, GT_z) on GPU from MechanicalSubMeshSpace
-/// with one row per (FM region_marker, FM parent_node) so multi-material FM1/FM2 interfaces have
-/// exact discrete variational adjoint (strictly NO w_a factor in f_mel!).
-bool build_device_csr_triple(
-    const MechanicalSubMeshSpace &mesh_space,
-    const mfem::FiniteElementSpace &u_fes,
-    const std::unordered_map<uint32_t, ElasticRegionMaterial> &materials_by_marker,
-    const std::vector<double> &parent_lumped_vol,
-    const std::vector<double> &parent_ms_node,
-    int n_parent_nodes,
-    MechDeviceCsrTriple &out_triple,
-    std::vector<DeviceMelMaterial> &out_device_mats,
-    std::unordered_map<uint32_t, int> &out_marker_to_mat_idx,
-    std::string &error)
+// Cache MFEM geometry at setup. Device rows sample the constitutive law inside
+// each element; connectivity and region material values are shared by all its rows.
+bool build_device_csr_triple(const FemElasticOperators &ops,
+    const std::vector<double> &parent_lumped_vol, MechDeviceCsrTriple &out, std::string &error)
 {
-    out_triple.release();
-    out_device_mats.clear();
-    out_marker_to_mat_idx.clear();
+    out.release();
+    const auto &space = *ops.mesh_space();
+    auto &mesh = *space.submesh;
+    const auto &fes = ops.u_fespace();
+    out.n_mech_scalar_dofs = fes.GetNDofs();
+    out.n_parent_nodes = static_cast<int>(space.n_parent_vertices);
 
-    const mfem::Mesh &mesh = *mesh_space.submesh;
-    const int n_mech_sdofs = u_fes.GetNDofs();
-    out_triple.n_mech_scalar_dofs = n_mech_sdofs;
-    out_triple.n_parent_nodes = n_parent_nodes;
-
-    // 1. Pack deterministic material list
-    std::vector<uint32_t> sorted_markers;
-    for (const auto &kv : materials_by_marker) sorted_markers.push_back(kv.first);
-    std::sort(sorted_markers.begin(), sorted_markers.end());
-    for (uint32_t mk : sorted_markers) {
-        out_marker_to_mat_idx[mk] = static_cast<int>(out_device_mats.size());
-        out_device_mats.push_back(pack_device_mel_material(materials_by_marker.at(mk)));
+    std::map<uint32_t, int> mat_indices;
+    std::vector<DeviceMelMaterial> materials;
+    for (const auto &[marker, mat] : ops.materials_by_marker()) {
+        mat_indices.emplace(marker, static_cast<int>(materials.size()));
+        materials.push_back(pack_device_mel_material(mat));
     }
 
-    // 2. Map (region_marker, parent_node) -> row index & integrate G_beta[r, j] = int_{Omega_r} psi_a d_beta phi_j dV
-    using RowKey = std::pair<uint32_t, int>;
-    std::map<RowKey, int> key_to_row;
-    std::vector<int> row_parent_node;
-    std::vector<int> row_mat_idx;
-    std::vector<double> row_w;
-    std::vector<std::map<int, std::array<double, 3>>> G_rows;
-
-    // Linear H1 basis on submesh elements for nodal magnetic shape functions psi_a (p_m = 1)
-    mfem::H1_FECollection m_lin_fec(1, mesh.Dimension());
-    mfem::Array<int> u_sdofs, elem_verts;
-    mfem::Vector m_shape;
-    mfem::DenseMatrix u_dshape, u_dshape_phys;
-
+    std::vector<int> elem_q{0}, elem_v{0}, elem_d{0}, vertices, parents, dofs, elem_mat;
+    std::vector<uint8_t> coupled;
+    std::vector<int> coupling_end, mean_offsets;
+    std::vector<double> mean_gradients;
+    std::vector<int> q_elem, q_shape{0}, q_grad{0};
+    std::vector<double> m_values, u_values, grad_xyz, weights;
+    std::vector<DeviceMelAnisotropy> anisotropy;
+    std::vector<double> mech_volume(mesh.GetNV(), 0.0);
+    std::vector<double> inverse_magnetic_weight(out.n_parent_nodes);
+    mfem::H1_FECollection m_linear(1, mesh.Dimension());
+    mfem::Array<int> ev, ed;
+    mfem::Vector psi, phi;
+    mfem::DenseMatrix ref_grad, phys_grad;
+    const bool spatial = ops.has_spatial_anisotropy_fields() && ops.has_any_rotation();
     for (int e = 0; e < mesh.GetNE(); ++e) {
-        const uint32_t mk = static_cast<uint32_t>(mesh.GetAttribute(e));
-        auto mit = materials_by_marker.find(mk);
-        if (mit == materials_by_marker.end() || !mit->second.is_ferromagnet) continue;
-        const int mat_idx = out_marker_to_mat_idx.at(mk);
-
-        const mfem::FiniteElement *u_fe = u_fes.GetFE(e);
-        const mfem::FiniteElement *m_fe = m_lin_fec.FiniteElementForGeometry(u_fe->GetGeomType());
-        mfem::ElementTransformation *tr = const_cast<mfem::Mesh &>(mesh).GetElementTransformation(e);
-
-        mesh.GetElementVertices(e, elem_verts);
-        u_fes.GetElementDofs(e, u_sdofs);
-        const int nv = elem_verts.Size();
-        const int nd = u_sdofs.Size();
-        const int q_order = u_fe->GetOrder() + m_fe->GetOrder() + tr->OrderW() + 1;
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(u_fe->GetGeomType(), q_order);
-
-        m_shape.SetSize(nv);
-        u_dshape.SetSize(nd, 3);
-        u_dshape_phys.SetSize(nd, 3);
-
-        std::vector<int> local_rows(static_cast<size_t>(nv), -1);
-        for (int a = 0; a < nv; ++a) {
-            const int mech_v = elem_verts[a];
-            const int pnode = static_cast<int>(mesh_space.mech_vertex_to_parent[static_cast<size_t>(mech_v)]);
-            RowKey key{mk, pnode};
-            auto kit = key_to_row.find(key);
-            if (kit == key_to_row.end()) {
-                const int rid = static_cast<int>(row_parent_node.size());
-                key_to_row[key] = rid;
-                row_parent_node.push_back(pnode);
-                row_mat_idx.push_back(mat_idx);
-                row_w.push_back(0.0);
-                G_rows.emplace_back();
-                local_rows[static_cast<size_t>(a)] = rid;
-            } else {
-                local_rows[static_cast<size_t>(a)] = kit->second;
+        const auto *mat = ops.material_for_element(e);
+        if (!mat) {
+            error = "Missing mechanical material for quadrature on element " + std::to_string(e);
+            return false;
+        }
+        const auto &fe = *fes.GetFE(e);
+        const auto *m_fe = m_linear.FiniteElementForGeometry(fe.GetGeomType());
+        const auto &rule = mfem::IntRules.Get(fe.GetGeomType(), ops.coupling_quadrature_order(fe, *mat));
+        auto &tr = *mesh.GetElementTransformation(e);
+        mesh.GetElementVertices(e, ev);
+        fes.GetElementDofs(e, ed);
+        const auto mean_gradient = ops.bbar_mean_gradient(e);
+        const auto *stiffness_rule = mean_gradient.empty() ? nullptr : &mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder());
+        const int nv = ev.Size(), nd = ed.Size(), coupling_rows = rule.GetNPoints();
+        const int nq = coupling_rows + (stiffness_rule ? stiffness_rule->GetNPoints() : 0);
+        const size_t max_index = std::numeric_limits<int>::max();
+        if (q_elem.size() + nq > max_index || vertices.size() + nv > max_index ||
+            dofs.size() + nd > max_index || m_values.size() + size_t(nq) * nv > max_index ||
+            u_values.size() + size_t(nq) * nd > max_index) {
+            error = "FEM mechanical quadrature exceeds 32-bit device indices";
+            return false;
+        }
+        const bool active = mat->is_ferromagnet &&
+            (mat->mel_kind != MagnetostrictionKind::None || ops.rotation_active(*mat));
+        elem_mat.push_back(mat_indices.at(mat->element_marker));
+        coupled.push_back(active);
+        for (const int v : ev) {
+            vertices.push_back(v);
+            parents.push_back(static_cast<int>(space.mech_vertex_to_parent[v]));
+        }
+        coupling_end.push_back(static_cast<int>(q_elem.size()) + coupling_rows);
+        mean_offsets.push_back(stiffness_rule ? static_cast<int>(mean_gradients.size()/3) : -1);
+        for (int j = 0; j < nd; ++j) {
+            dofs.push_back(ed[j] >= 0 ? ed[j] : -1 - ed[j]);
+            if (stiffness_rule) {
+                const double sign = ed[j] >= 0 ? 1.0 : -1.0;
+                for (int c = 0; c < 3; ++c) mean_gradients.push_back(sign * mean_gradient[3*j+c]);
             }
         }
-
-        for (int q = 0; q < ir.GetNPoints(); ++q) {
-            const mfem::IntegrationPoint &ip = ir.IntPoint(q);
-            tr->SetIntPoint(&ip);
-            const double wJ = ip.weight * std::abs(tr->Weight());
-            m_fe->CalcShape(ip, m_shape);
-            u_fe->CalcDShape(ip, u_dshape);
-            mfem::Mult(u_dshape, tr->InverseJacobian(), u_dshape_phys);
-
+        elem_v.push_back(static_cast<int>(vertices.size()));
+        elem_d.push_back(static_cast<int>(dofs.size()));
+        psi.SetSize(nv);
+        phi.SetSize(nd);
+        ref_grad.SetSize(nd, 3);
+        phys_grad.SetSize(nd, 3);
+        for (int q = 0; q < nq; ++q) {
+            const bool stiffness_row = q >= coupling_rows;
+            const auto &ip = stiffness_row ? stiffness_rule->IntPoint(q - coupling_rows) : rule.IntPoint(q);
+            tr.SetIntPoint(&ip);
+            m_fe->CalcShape(ip, psi);
+            fe.CalcShape(ip, phi);
+            fe.CalcDShape(ip, ref_grad);
+            mfem::Mult(ref_grad, tr.InverseJacobian(), phys_grad);
+            const double w = ip.weight * tr.Weight();
+            weights.push_back(w);
+            q_elem.push_back(e);
             for (int a = 0; a < nv; ++a) {
-                const int r = local_rows[static_cast<size_t>(a)];
-                const double w_psi = wJ * m_shape(a);
-                row_w[static_cast<size_t>(r)] += w_psi;
-                auto &row_map = G_rows[static_cast<size_t>(r)];
-                for (int b = 0; b < nd; ++b) {
-                    const int j = u_sdofs[b];
-                    auto &entry = row_map[j];
-                    entry[0] += w_psi * u_dshape_phys(b, 0);
-                    entry[1] += w_psi * u_dshape_phys(b, 1);
-                    entry[2] += w_psi * u_dshape_phys(b, 2);
-                }
+                const int v = ev[a];
+                const double wa = w * psi(a);
+                m_values.push_back(psi(a));
+                if (!stiffness_row) mech_volume[v] += wa;
+            }
+            for (int j = 0; j < nd; ++j) {
+                const double sign = ed[j] >= 0 ? 1.0 : -1.0;
+                u_values.push_back(sign * phi(j));
+                for (int k = 0; k < 3; ++k) grad_xyz.push_back(sign * phys_grad(j, k));
+            }
+            q_shape.push_back(static_cast<int>(m_values.size()));
+            q_grad.push_back(static_cast<int>(u_values.size()));
+            if (spatial) {
+                const auto local = ops.resolve_local_material_at_qp(e, ev, psi, *mat);
+                anisotropy.push_back({local.ku1_j_m3, local.ku2_j_m3, local.kc1_j_m3, local.kc2_j_m3, local.kc3_j_m3,
+                    {local.easy_axis_lab[0], local.easy_axis_lab[1], local.easy_axis_lab[2]}});
             }
         }
+        elem_q.push_back(static_cast<int>(q_elem.size()));
     }
-
-    const int n_rows = static_cast<int>(row_parent_node.size());
-    out_triple.n_rows = n_rows;
-
-    // 3. Build CSR G and exact transpose CSR GT
-    std::vector<int> G_offsets(static_cast<size_t>(n_rows) + 1u, 0);
-    std::vector<int> G_cols;
-    std::vector<double> Gx, Gy, Gz;
-    std::vector<std::map<int, std::array<double, 3>>> GT_rows(static_cast<size_t>(n_mech_sdofs));
-    for (int r = 0; r < n_rows; ++r) {
-        for (const auto &[j, val] : G_rows[static_cast<size_t>(r)]) {
-            G_cols.push_back(j);
-            Gx.push_back(val[0]);
-            Gy.push_back(val[1]);
-            Gz.push_back(val[2]);
-            GT_rows[static_cast<size_t>(j)][r] = val;
-        }
-        G_offsets[static_cast<size_t>(r + 1)] = static_cast<int>(G_cols.size());
+    out.n_rows = static_cast<int>(q_elem.size());
+    for (double &v : mech_volume) v = v > 0.0 ? 1.0 / v : 0.0;
+    for (int p = 0; p < out.n_parent_nodes; ++p) {
+        inverse_magnetic_weight[p] = ops.inverse_magnetic_weight(p, parent_lumped_vol);
     }
-    std::vector<int> GT_offsets(static_cast<size_t>(n_mech_sdofs) + 1u, 0);
-    std::vector<int> GT_cols;
-    std::vector<double> GTx, GTy, GTz;
-    for (int j = 0; j < n_mech_sdofs; ++j) {
-        for (const auto &[r, val] : GT_rows[static_cast<size_t>(j)]) {
-            GT_cols.push_back(r);
-            GTx.push_back(val[0]);
-            GTy.push_back(val[1]);
-            GTz.push_back(val[2]);
-        }
-        GT_offsets[static_cast<size_t>(j + 1)] = static_cast<int>(GT_cols.size());
-    }
-    out_triple.nnz = static_cast<int>(G_cols.size());
-
-    std::vector<double> row_inv_w(static_cast<size_t>(n_rows), 0.0);
-    std::vector<double> parent_fm_w_sum(static_cast<size_t>(n_parent_nodes), 0.0);
-    for (int r = 0; r < n_rows; ++r) {
-        const double w = row_w[static_cast<size_t>(r)];
-        row_inv_w[static_cast<size_t>(r)] = (w > 1.0e-45) ? (1.0 / w) : 0.0;
-        const int p = row_parent_node[static_cast<size_t>(r)];
-        if (p >= 0 && p < n_parent_nodes) parent_fm_w_sum[static_cast<size_t>(p)] += w;
-    }
-
-    // Parent inv(mu0 * Ms_a * w_a_parent)
-    std::vector<double> parent_inv_fac(static_cast<size_t>(n_parent_nodes), 0.0);
-    for (int p = 0; p < n_parent_nodes; ++p) {
-        const double w_p = (static_cast<size_t>(p) < parent_lumped_vol.size() && parent_lumped_vol[static_cast<size_t>(p)] > 0.0)
-                               ? parent_lumped_vol[static_cast<size_t>(p)]
-                               : parent_fm_w_sum[static_cast<size_t>(p)];
-        const double ms_p = (static_cast<size_t>(p) < parent_ms_node.size()) ? parent_ms_node[static_cast<size_t>(p)] : 0.0;
-        if (w_p > 1.0e-45 && ms_p > 0.0) {
-            parent_inv_fac[static_cast<size_t>(p)] = 1.0 / (kMu0 * ms_p * w_p);
-        }
-    }
-
-    out_triple.n_materials = static_cast<int>(out_device_mats.size());
-    if (!gpu_upload_vector(G_offsets, &out_triple.d_G_offsets, "G_offsets", error) ||
-        !gpu_upload_vector(G_cols, &out_triple.d_G_cols, "G_cols", error) ||
-        !gpu_upload_vector(Gx, &out_triple.d_Gx_val, "Gx", error) ||
-        !gpu_upload_vector(Gy, &out_triple.d_Gy_val, "Gy", error) ||
-        !gpu_upload_vector(Gz, &out_triple.d_Gz_val, "Gz", error) ||
-        !gpu_upload_vector(GT_offsets, &out_triple.d_GT_offsets, "GT_offsets", error) ||
-        !gpu_upload_vector(GT_cols, &out_triple.d_GT_cols, "GT_cols", error) ||
-        !gpu_upload_vector(GTx, &out_triple.d_GTx_val, "GTx", error) ||
-        !gpu_upload_vector(GTy, &out_triple.d_GTy_val, "GTy", error) ||
-        !gpu_upload_vector(GTz, &out_triple.d_GTz_val, "GTz", error) ||
-        !gpu_upload_vector(row_parent_node, &out_triple.d_row_parent_node, "row_parent", error) ||
-        !gpu_upload_vector(row_mat_idx, &out_triple.d_row_mat_idx, "row_mat", error) ||
-        !gpu_upload_vector(row_w, &out_triple.d_row_w, "row_w", error) ||
-        !gpu_upload_vector(row_inv_w, &out_triple.d_row_inv_w, "row_inv_w", error) ||
-        !gpu_upload_vector(parent_inv_fac, &out_triple.d_parent_inv_mu0_ms_w, "parent_inv_fac", error) ||
-        !gpu_upload_vector(out_device_mats, &out_triple.d_materials, "d_materials", error) ||
-        !gpu_alloc_zero(static_cast<size_t>(std::max(n_rows, 1)) * 9u, &out_triple.d_row_sigma9, "d_row_sigma9", error) ||
-        !gpu_alloc_zero(static_cast<size_t>(std::max(n_rows, 1)), &out_triple.d_row_energy, "d_row_energy", error)) {
-        out_triple.release();
+    if ((!mean_gradients.empty() &&
+            (!gpu_upload_vector(coupling_end, &out.d_elem_coupling_end, "coupling row ends", error) ||
+             !gpu_upload_vector(mean_offsets, &out.d_elem_mean_offset, "B-bar element offsets", error) ||
+             !gpu_upload_vector(mean_gradients, &out.d_mean_grad, "B-bar mean gradients", error))) ||
+        !gpu_upload_vector(elem_q, &out.d_elem_q_offsets, "coupling element rows", error) ||
+        !gpu_upload_vector(elem_v, &out.d_elem_vert_offsets, "coupling vertex offsets", error) ||
+        !gpu_upload_vector(elem_d, &out.d_elem_dof_offsets, "coupling dof offsets", error) ||
+        !gpu_upload_vector(vertices, &out.d_mech_vertices, "coupling vertices", error) ||
+        !gpu_upload_vector(parents, &out.d_parent_vertices, "coupling parents", error) ||
+        !gpu_upload_vector(dofs, &out.d_scalar_dofs, "coupling dofs", error) ||
+        !gpu_upload_vector(elem_mat, &out.d_elem_mat, "coupling regions", error) ||
+        !gpu_upload_vector(coupled, &out.d_coupled, "coupling active elements", error) ||
+        !gpu_upload_vector(q_elem, &out.d_q_elem, "coupling row elements", error) ||
+        !gpu_upload_vector(q_shape, &out.d_q_shape_offsets, "coupling shape offsets", error) ||
+        !gpu_upload_vector(q_grad, &out.d_q_grad_offsets, "coupling gradient offsets", error) ||
+        !gpu_upload_vector(m_values, &out.d_m_shape, "coupling magnetic shapes", error) ||
+        !gpu_upload_vector(u_values, &out.d_u_shape, "coupling displacement shapes", error) ||
+        !gpu_upload_vector(grad_xyz, &out.d_grad_xyz, "coupling physical gradients", error) ||
+        !gpu_upload_vector(weights, &out.d_q_weight, "coupling integration weights", error) ||
+        !gpu_upload_vector(mech_volume, &out.d_vertex_inv_volume, "mechanical projection", error) ||
+        !gpu_upload_vector(inverse_magnetic_weight, &out.d_parent_inv_mu0_ms_w, "magnetic projection", error) ||
+        !gpu_upload_vector(materials, &out.d_materials, "coupling materials", error) ||
+        !gpu_upload_vector(anisotropy, &out.d_q_anisotropy, "coupling spatial anisotropy", error) ||
+        !gpu_alloc_zero(q_elem.size(), &out.d_row_energy, "coupling energy reduction", error)) {
+        out.release();
         return false;
     }
     return true;
 }
 
-/// Build GPU submesh vertex field reconstruction tables (n_mech_vertices!).
-bool build_device_field_recon_data(
-    const MechanicalSubMeshSpace &mesh_space,
-    const mfem::FiniteElementSpace &u_fes,
-    const std::unordered_map<uint32_t, ElasticRegionMaterial> &materials_by_marker,
-    const std::unordered_map<uint32_t, int> &marker_to_mat_idx,
-    DeviceFieldReconData &out,
-    std::string &error)
+bool build_device_field_recon_data(int nv, DeviceFieldReconData &out, std::string &error)
 {
     out.release();
-    const mfem::Mesh &mesh = *mesh_space.submesh;
-    const int nv = mesh.GetNV();
-    const int ne = mesh.GetNE();
     out.n_mech_vertices = nv;
-    out.n_elems = ne;
-
-    int max_v = 0, max_d = 0;
-    mfem::Array<int> verts, vdofs;
-    for (int e = 0; e < ne; ++e) {
-        mesh.GetElementVertices(e, verts);
-        max_v = std::max(max_v, verts.Size());
-        max_d = std::max(max_d, u_fes.GetFE(e)->GetDof());
-    }
-    out.max_elem_verts = max_v;
-    out.max_elem_dofs = max_d;
-
-    std::vector<int> h_nverts(static_cast<size_t>(ne), 0);
-    std::vector<int> h_verts(static_cast<size_t>(ne) * static_cast<size_t>(max_v), 0);
-    std::vector<int> h_ndofs(static_cast<size_t>(ne), 0);
-    std::vector<int> h_vdofs(static_cast<size_t>(ne) * static_cast<size_t>(max_d) * 3u, 0);
-    std::vector<double> h_dshape_c(static_cast<size_t>(ne) * static_cast<size_t>(max_d) * 3u, 0.0);
-    std::vector<double> h_vol(static_cast<size_t>(ne), 0.0);
-    std::vector<int> h_mat_idx(static_cast<size_t>(ne), 0);
-    std::vector<double> vert_vol_sum(static_cast<size_t>(nv), 0.0);
-    std::vector<uint8_t> vert_is_fm(static_cast<size_t>(nv), 0u);
-    std::vector<int> vert_parent(static_cast<size_t>(nv), 0);
-    for (int v = 0; v < nv; ++v) {
-        vert_parent[static_cast<size_t>(v)] = static_cast<int>(mesh_space.mech_vertex_to_parent[static_cast<size_t>(v)]);
-    }
-
-    mfem::DenseMatrix dshape, dshape_phys;
-    for (int e = 0; e < ne; ++e) {
-        mesh.GetElementVertices(e, verts);
-        get_element_interleaved_vdofs(u_fes, e, vdofs);
-        const mfem::FiniteElement *fe = u_fes.GetFE(e);
-        const int nd = fe->GetDof();
-        h_nverts[static_cast<size_t>(e)] = verts.Size();
-        h_ndofs[static_cast<size_t>(e)] = nd;
-        const uint32_t mk = static_cast<uint32_t>(mesh.GetAttribute(e));
-        const int midx = marker_to_mat_idx.count(mk) ? marker_to_mat_idx.at(mk) : 0;
-        h_mat_idx[static_cast<size_t>(e)] = midx;
-        const bool is_fm = materials_by_marker.count(mk) && materials_by_marker.at(mk).is_ferromagnet;
-
-        const double vol = const_cast<mfem::Mesh &>(mesh).GetElementVolume(e);
-        h_vol[static_cast<size_t>(e)] = vol;
-        for (int a = 0; a < verts.Size(); ++a) {
-            const int v = verts[a];
-            h_verts[static_cast<size_t>(e) * static_cast<size_t>(max_v) + static_cast<size_t>(a)] = v;
-            vert_vol_sum[static_cast<size_t>(v)] += vol;
-            if (is_fm) vert_is_fm[static_cast<size_t>(v)] = 1u;
-        }
-        for (int a = 0; a < nd * 3; ++a) {
-            h_vdofs[static_cast<size_t>(e) * static_cast<size_t>(max_d) * 3u + static_cast<size_t>(a)] = vdofs[a];
-        }
-        mfem::ElementTransformation *tr = const_cast<mfem::Mesh &>(mesh).GetElementTransformation(e);
-        const mfem::IntegrationPoint &center = mfem::Geometries.GetCenter(fe->GetGeomType());
-        tr->SetIntPoint(&center);
-        dshape.SetSize(nd, 3);
-        dshape_phys.SetSize(nd, 3);
-        fe->CalcDShape(center, dshape);
-        mfem::Mult(dshape, tr->InverseJacobian(), dshape_phys);
-        for (int a = 0; a < nd; ++a) {
-            for (int j = 0; j < 3; ++j) {
-                h_dshape_c[(static_cast<size_t>(e) * static_cast<size_t>(max_d) + static_cast<size_t>(a)) * 3u +
-                           static_cast<size_t>(j)] = dshape_phys(a, j);
-            }
-        }
-    }
-    std::vector<double> vert_vol_inv(static_cast<size_t>(nv), 0.0);
-    for (int v = 0; v < nv; ++v) {
-        vert_vol_inv[static_cast<size_t>(v)] = (vert_vol_sum[static_cast<size_t>(v)] > 1.0e-45)
-                                                   ? (1.0 / vert_vol_sum[static_cast<size_t>(v)])
-                                                   : 0.0;
-    }
-
-    if (!gpu_upload_vector(h_nverts, &out.d_elem_nverts, "recon nverts", error) ||
-        !gpu_upload_vector(h_verts, &out.d_elem_verts, "recon verts", error) ||
-        !gpu_upload_vector(h_ndofs, &out.d_elem_ndofs, "recon ndofs", error) ||
-        !gpu_upload_vector(h_vdofs, &out.d_elem_vdofs, "recon vdofs", error) ||
-        !gpu_upload_vector(h_dshape_c, &out.d_elem_dshape_c, "recon dshape", error) ||
-        !gpu_upload_vector(h_vol, &out.d_elem_vol, "recon vol", error) ||
-        !gpu_upload_vector(h_mat_idx, &out.d_elem_mat_idx, "recon mat_idx", error) ||
-        !gpu_upload_vector(vert_vol_inv, &out.d_vert_vol_inv, "recon vol_inv", error) ||
-        !gpu_upload_vector(vert_parent, &out.d_vert_parent, "recon parent", error) ||
-        !gpu_upload_vector(vert_is_fm, &out.d_vert_is_fm, "recon is_fm", error) ||
-        !gpu_alloc_zero(static_cast<size_t>(nv) * 6u, &out.d_out_eps6, "recon eps", error) ||
+    if (!gpu_alloc_zero(static_cast<size_t>(nv) * 6u, &out.d_out_eps6, "recon eps", error) ||
         !gpu_alloc_zero(static_cast<size_t>(nv) * 6u, &out.d_out_sigma6, "recon sigma", error) ||
         !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_out_eden_el, "recon eden_el", error) ||
         !gpu_alloc_zero(static_cast<size_t>(nv), &out.d_out_eden_mel, "recon eden_mel", error) ||
@@ -1075,16 +823,16 @@ bool build_device_field_recon_data(
     return true;
 }
 
-/// Build GPU ADE-CFS-PML element/quadrature tables from AdeCfsPmlConfig.
+/// Upload the same quadrature-point profiles used to assemble the CPU mass and damping.
 bool build_device_pml_data(
     const MechanicalSubMeshSpace &mesh_space,
     const FemElasticOperators &ops,
-    const AdeCfsPmlConfig &cfg,
+    const AdeCfsPmlState &state,
     DeviceAdeCfsPmlData &out,
     std::string &error)
 {
     out.release();
-    if (!cfg.enabled || cfg.face_mask == 0u || cfg.thickness_m <= 0.0) {
+    if (!state.is_enabled()) {
         return true;
     }
     const mfem::Mesh &mesh = *mesh_space.submesh;
@@ -1092,57 +840,16 @@ bool build_device_pml_data(
     const int n_vdofs = u_fes.GetVSize();
     out.n_vdofs = n_vdofs;
 
-    auto eval_pml_at = [&](const Vec3 &x, double d[3], double kap[3], double alp[3]) -> bool {
-        bool active = false;
-        for (int a = 0; a < 3; ++a) { d[a] = 0.0; kap[a] = 1.0; alp[a] = 0.0; }
-        for (int axis = 0; axis < 3; ++axis) {
-            const double lo = mesh_space.mech_bbox_min[axis];
-            const double hi = mesh_space.mech_bbox_max[axis];
-            double s = 0.0;
-            if ((cfg.face_mask & (1u << (2 * axis))) != 0u) {
-                const double dist = (lo + cfg.thickness_m) - x[axis];
-                if (dist > 0.0) s = std::max(s, std::min(dist / cfg.thickness_m, 1.0));
-            }
-            if ((cfg.face_mask & (1u << (2 * axis + 1))) != 0u) {
-                const double dist = x[axis] - (hi - cfg.thickness_m);
-                if (dist > 0.0) s = std::max(s, std::min(dist / cfg.thickness_m, 1.0));
-            }
-            if (s > 0.0) {
-                active = true;
-                const double sp = std::pow(s, cfg.polynomial_order);
-                d[axis] = cfg.d_max_per_s * sp;
-                kap[axis] = 1.0 + (cfg.kappa_max - 1.0) * sp;
-                alp[axis] = cfg.alpha_cfs_max_per_s * (1.0 - s);
-            }
+    const auto &pml_elems = state.elements();
+    int max_d = 0, total_q = 0;
+    for (const auto &record : pml_elems) {
+        max_d = std::max(max_d, u_fes.GetFE(record.elem_idx)->GetDof());
+        if (record.n_q > std::numeric_limits<int>::max() - total_q) {
+            error = "FEM PML quadrature exceeds 32-bit row offsets";
+            return false;
         }
-        return active;
-    };
-
-    std::vector<int> pml_elems;
-    int max_d = 0;
-    int total_q = 0;
-    mfem::Vector phys(3);
-    for (int e = 0; e < mesh.GetNE(); ++e) {
-        const mfem::FiniteElement *fe = u_fes.GetFE(e);
-        mfem::ElementTransformation *tr = const_cast<mfem::Mesh &>(mesh).GetElementTransformation(e);
-        const int q_order = 2 * fe->GetOrder() + tr->OrderW();
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), q_order);
-        bool any_active = false;
-        for (int q = 0; q < ir.GetNPoints(); ++q) {
-            tr->Transform(ir.IntPoint(q), phys);
-            double d[3], k[3], a[3];
-            if (eval_pml_at({phys(0), phys(1), phys(2)}, d, k, a)) {
-                any_active = true;
-                break;
-            }
-        }
-        if (any_active) {
-            pml_elems.push_back(e);
-            max_d = std::max(max_d, fe->GetDof());
-            total_q += ir.GetNPoints();
-        }
+        total_q += record.n_q;
     }
-    if (pml_elems.empty()) return true;
 
     out.enabled = true;
     out.n_pml_elems = static_cast<int>(pml_elems.size());
@@ -1155,6 +862,7 @@ bool build_device_pml_data(
     std::vector<int> h_nq(pml_elems.size(), 0);
     std::vector<double> h_C21(pml_elems.size() * 21u, 0.0);
 
+    std::vector<double> h_shape(static_cast<size_t>(total_q) * max_d, 0.0), h_inertia(total_q);
     std::vector<double> h_q_dsh(static_cast<size_t>(total_q) * static_cast<size_t>(max_d) * 3u, 0.0);
     std::vector<double> h_q_wJ(static_cast<size_t>(total_q), 0.0);
     std::vector<double> h_q_d(static_cast<size_t>(total_q) * 3u, 0.0);
@@ -1163,9 +871,11 @@ bool build_device_pml_data(
 
     mfem::Array<int> vdofs;
     mfem::DenseMatrix dshape, dshape_phys;
+    mfem::Vector shape;
     int q_cursor = 0;
     for (size_t pe = 0; pe < pml_elems.size(); ++pe) {
-        const int e = pml_elems[pe];
+        const auto &record = pml_elems[pe];
+        const int e = record.elem_idx;
         const mfem::FiniteElement *fe = u_fes.GetFE(e);
         const int nd = fe->GetDof();
         h_ndofs[pe] = nd;
@@ -1173,10 +883,13 @@ bool build_device_pml_data(
         for (int a = 0; a < nd * 3; ++a) h_vdofs[pe * static_cast<size_t>(max_d) * 3u + static_cast<size_t>(a)] = vdofs[a];
 
         const ElasticRegionMaterial *mat = ops.material_for_element(e);
-        if (mat != nullptr) {
-            int k21 = 0;
-            for (int r = 0; r < 6; ++r) for (int c = r; c < 6; ++c) h_C21[pe * 21u + static_cast<size_t>(k21++)] = mat->c_lab[r][c];
+        if (!mat) {
+            error = "FEM PML quadrature element has no elastic material";
+            return false;
         }
+        int k21 = 0;
+        for (int r = 0; r < 6; ++r)
+            for (int c = r; c < 6; ++c) h_C21[21 * pe + k21++] = mat->c_lab[r][c];
 
         mfem::ElementTransformation *tr = const_cast<mfem::Mesh &>(mesh).GetElementTransformation(e);
         const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder() + tr->OrderW());
@@ -1188,7 +901,9 @@ bool build_device_pml_data(
         for (int q = 0; q < ir.GetNPoints(); ++q, ++q_cursor) {
             const mfem::IntegrationPoint &ip = ir.IntPoint(q);
             tr->SetIntPoint(&ip);
-            tr->Transform(ip, phys);
+            shape.SetSize(nd);
+            fe->CalcShape(ip, shape);
+            for (int a = 0; a < nd; ++a) h_shape[size_t(q_cursor) * max_d + a] = shape(a);
             h_q_wJ[static_cast<size_t>(q_cursor)] = ip.weight * std::abs(tr->Weight());
             fe->CalcDShape(ip, dshape);
             mfem::Mult(dshape, tr->InverseJacobian(), dshape_phys);
@@ -1198,62 +913,15 @@ bool build_device_pml_data(
                             static_cast<size_t>(j)] = dshape_phys(a, j);
                 }
             }
-            double dv[3], kv[3], av[3];
-            eval_pml_at({phys(0), phys(1), phys(2)}, dv, kv, av);
+            const auto &profile = record.q_profiles[q];
+            double d_alpha = 0.0;
             for (int j = 0; j < 3; ++j) {
-                h_q_d[static_cast<size_t>(q_cursor) * 3u + static_cast<size_t>(j)] = dv[j];
-                h_q_k[static_cast<size_t>(q_cursor) * 3u + static_cast<size_t>(j)] = kv[j];
-                h_q_a[static_cast<size_t>(q_cursor) * 3u + static_cast<size_t>(j)] = av[j];
+                h_q_d[3 * static_cast<size_t>(q_cursor) + j] = profile.d[j];
+                h_q_k[3 * static_cast<size_t>(q_cursor) + j] = profile.kappa[j];
+                h_q_a[3 * static_cast<size_t>(q_cursor) + j] = profile.alpha[j];
+                d_alpha += profile.d[j] * profile.alpha[j];
             }
-        }
-    }
-
-    // Per-DOF CFS inertia memory restoration coefficients integrated at quadrature points
-    // (exact match to Task 10 AdeCfsPmlState: +int (d_q . alpha_q) * rho * p_v * N_a dV!)
-    std::vector<double> h_dof_d(static_cast<size_t>(n_vdofs), 0.0);
-    std::vector<double> h_dof_a(static_cast<size_t>(n_vdofs), 0.0);
-    std::vector<double> h_dof_dam(static_cast<size_t>(n_vdofs), 0.0);
-    mfem::Array<int> sdofs;
-    mfem::Vector q_shape;
-    for (int e : pml_elems) {
-        const ElasticRegionMaterial *mat = ops.material_for_element(e);
-        const double rho = (mat != nullptr) ? mat->density_kg_m3 : 0.0;
-        const mfem::FiniteElement *fe = u_fes.GetFE(e);
-        const int nd = fe->GetDof();
-        const mfem::IntegrationRule &nodes = fe->GetNodes();
-        u_fes.GetElementDofs(e, sdofs);
-        mfem::ElementTransformation *tr = const_cast<mfem::Mesh &>(mesh).GetElementTransformation(e);
-        for (int a = 0; a < sdofs.Size(); ++a) {
-            tr->Transform(nodes.IntPoint(a), phys);
-            double dv[3], kv[3], av[3];
-            eval_pml_at({phys(0), phys(1), phys(2)}, dv, kv, av);
-            const double d_sum = dv[0] + dv[1] + dv[2];
-            const double a_sum = std::max({av[0], av[1], av[2]});
-            for (int c = 0; c < 3; ++c) {
-                const int vd = u_fes.DofToVDof(sdofs[a], c);
-                h_dof_d[static_cast<size_t>(vd)] = std::max(h_dof_d[static_cast<size_t>(vd)], d_sum);
-                h_dof_a[static_cast<size_t>(vd)] = std::max(h_dof_a[static_cast<size_t>(vd)], a_sum);
-            }
-        }
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder() + tr->OrderW());
-        q_shape.SetSize(nd);
-        for (int q = 0; q < ir.GetNPoints(); ++q) {
-            const mfem::IntegrationPoint &ip = ir.IntPoint(q);
-            tr->SetIntPoint(&ip);
-            tr->Transform(ip, phys);
-            double dv[3], kv[3], av[3];
-            if (!eval_pml_at({phys(0), phys(1), phys(2)}, dv, kv, av)) continue;
-            const double da_sum = dv[0] * av[0] + dv[1] * av[1] + dv[2] * av[2];
-            if (da_sum <= 0.0) continue;
-            fe->CalcShape(ip, q_shape);
-            const double w_mem = ip.weight * std::abs(tr->Weight()) * rho * da_sum;
-            for (int a = 0; a < nd; ++a) {
-                const double wa = w_mem * q_shape(a);
-                for (int c = 0; c < 3; ++c) {
-                    const int vd = u_fes.DofToVDof(sdofs[a], c);
-                    h_dof_dam[static_cast<size_t>(vd)] += wa;
-                }
-            }
+            h_inertia[q_cursor] = mat->density_kg_m3 * d_alpha;
         }
     }
 
@@ -1267,15 +935,14 @@ bool build_device_pml_data(
         !gpu_upload_vector(h_q_d, &out.d_q_d, "pml d", error) ||
         !gpu_upload_vector(h_q_k, &out.d_q_kappa, "pml k", error) ||
         !gpu_upload_vector(h_q_a, &out.d_q_alpha, "pml a", error) ||
-        !gpu_upload_vector(h_dof_dam, &out.d_dof_d_alpha_m, "pml dam", error) ||
-        !gpu_upload_vector(h_dof_d, &out.d_dof_d, "pml dof_d", error) ||
-        !gpu_upload_vector(h_dof_a, &out.d_dof_alpha, "pml dof_a", error) ||
+        !gpu_upload_vector(h_shape, &out.d_q_shape, "PML shape", error) ||
+        !gpu_upload_vector(h_inertia, &out.d_q_inertia, "PML inertia", error) ||
         !gpu_alloc_zero(static_cast<size_t>(total_q) * 9u, &out.d_psi_q, "pml psi_q", error) ||
-        !gpu_alloc_zero(static_cast<size_t>(n_vdofs), &out.d_p_v, "pml p_v", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(total_q) * 3u, &out.d_p_v, "pml p_v", error) ||
         !gpu_alloc_zero(static_cast<size_t>(total_q) * 9u, &out.d_snap_psi_q, "pml snap_psi_q", error) ||
-        !gpu_alloc_zero(static_cast<size_t>(n_vdofs), &out.d_snap_p_v, "pml snap_p_v", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(total_q) * 3u, &out.d_snap_p_v, "pml snap_p_v", error) ||
         !gpu_alloc_zero(static_cast<size_t>(total_q) * 9u, &out.d_ga_psi_save, "pml ga_psi_save", error) ||
-        !gpu_alloc_zero(static_cast<size_t>(n_vdofs), &out.d_ga_pv_save, "pml ga_pv_save", error)) {
+        !gpu_alloc_zero(static_cast<size_t>(total_q) * 3u, &out.d_ga_pv_save, "pml ga_pv_save", error)) {
         out.release();
         return false;
     }
@@ -1300,9 +967,13 @@ bool build_device_philox_fdt_data(
     int max_d = 0, total_q = 0;
     for (int e = 0; e < ne; ++e) {
         const mfem::FiniteElement *fe = u_fes.GetFE(e);
-        mfem::ElementTransformation *tr = const_cast<mfem::Mesh &>(mesh).GetElementTransformation(e);
         max_d = std::max(max_d, fe->GetDof());
-        total_q += mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder() + tr->OrderW()).GetNPoints();
+        const int nq = mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder()).GetNPoints();
+        if (nq > std::numeric_limits<int>::max() - total_q) {
+            error = "FEM thermal quadrature exceeds 32-bit row offsets";
+            return false;
+        }
+        total_q += nq;
     }
 
     out.enabled = true;
@@ -1324,6 +995,8 @@ bool build_device_philox_fdt_data(
     std::vector<double> h_qdsh(static_cast<size_t>(total_q) * static_cast<size_t>(max_d) * 3u, 0.0);
     std::vector<double> h_qwJ(static_cast<size_t>(total_q), 0.0);
 
+    std::vector<uint64_t> projected_offsets(static_cast<size_t>(ne) + 1, 0);
+    std::vector<double> projected_strains;
     std::unordered_map<uint32_t, Mat6> l_cache;
     mfem::Array<int> vdofs;
     mfem::Vector shape;
@@ -1363,8 +1036,19 @@ bool build_device_philox_fdt_data(
             }
         }
 
+        if (ops.uses_projected_kv_noise(e)) {
+            if (!ops.visit_kv_noise_strains(e, [&](const mfem::DenseMatrix &strain, double) {
+                    for (int i = 0; i < strain.Width(); ++i) {
+                        for (int row = 0; row < 6; ++row) projected_strains.push_back(strain(row, i));
+                    }
+                })) {
+                error = "Unable to assemble thermal strain operators for projected element";
+                return false;
+            }
+        }
+        projected_offsets[e + 1] = projected_strains.size();
         mfem::ElementTransformation *tr = const_cast<mfem::Mesh &>(mesh).GetElementTransformation(e);
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder() + tr->OrderW());
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder());
         h_qoff[static_cast<size_t>(e)] = q_cursor;
         h_nq[static_cast<size_t>(e)] = ir.GetNPoints();
         shape.SetSize(nd);
@@ -1393,6 +1077,9 @@ bool build_device_philox_fdt_data(
         !gpu_upload_vector(h_qoff, &out.d_elem_q_offset, "fdt qoff", error) ||
         !gpu_upload_vector(h_nq, &out.d_elem_nq, "fdt nq", error) ||
         !gpu_upload_vector(h_mcoeff, &out.d_elem_mass_coeff, "fdt mcoeff", error) ||
+        (!projected_strains.empty() &&
+         (!gpu_upload_vector(projected_offsets, &out.d_projected_offsets, "fdt projected offsets", error) ||
+          !gpu_upload_vector(projected_strains, &out.d_projected_strains, "fdt projected strains", error))) ||
         !gpu_upload_vector(h_Lkv, &out.d_elem_L_kv, "fdt Lkv", error) ||
         !gpu_upload_vector(h_haskv, &out.d_elem_has_kv, "fdt haskv", error) ||
         !gpu_upload_vector(h_qsh, &out.d_q_shape, "fdt qsh", error) ||
@@ -1404,47 +1091,32 @@ bool build_device_philox_fdt_data(
     return true;
 }
 
-/// Build GPU-resident Melcher O(omega^2) rotational stiffness & exact-quadrature RHS/adjoint table.
-/// Populates scatter maps for lab-frame base_csr AND solver lower/full CSR (including oblique roller Q-frame!).
-bool build_device_krot_table(
-    const MechanicalSubMeshSpace &mesh_space,
-    const mfem::FiniteElementSpace &u_fes,
-    const std::unordered_map<uint32_t, ElasticRegionMaterial> &materials_by_marker,
-    const std::unordered_map<uint32_t, int> &marker_to_mat_idx,
-    const HostUnionCsrData &lab_full_csr,
-    const HostUnionCsrData &solver_lower_csr,
-    const HostUnionCsrData &solver_full_csr,
-    DeviceKrotTable &out,
-    std::string &error)
+/// Store only stiffness scatter indices. K_rot uses the same quadrature data as the load and field.
+bool build_device_krot_table(const FemElasticOperators &ops,
+    const HostUnionCsrData &lab_full_csr, const HostUnionCsrData &solver_lower_csr,
+    const HostUnionCsrData &solver_full_csr, DeviceKrotTable &out, std::string &error)
 {
     out.release();
-    const mfem::Mesh &mesh = *mesh_space.submesh;
+    const auto &fes = ops.u_fespace();
     std::vector<int> fm_elems;
-    int max_v = 0;
-    int max_d = 0;
-    int total_q = 0;
-    mfem::Array<int> elem_verts;
-    for (int e = 0; e < mesh.GetNE(); ++e) {
-        const uint32_t mk = static_cast<uint32_t>(mesh.GetAttribute(e));
-        auto mit = materials_by_marker.find(mk);
-        if (mit == materials_by_marker.end()) continue;
-        const auto &mat = mit->second;
-        if (!mat.is_ferromagnet || !mat.include_lattice_rotation) continue;
-        if (mat.ku1_j_m3 == 0.0 && mat.ku2_j_m3 == 0.0 && mat.kc1_j_m3 == 0.0) continue;
-        const mfem::FiniteElement *fe = u_fes.GetFE(e);
-        mesh.GetElementVertices(e, elem_verts);
-        const bool has_4th = (mat.kc1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0);
-        const int q_ord = FemElasticOperators::magnetoelastic_quadrature_order(
-            fe->GetGeomType(), 1, fe->GetOrder(), has_4th);
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), q_ord);
-        fm_elems.push_back(e);
-        max_v = std::max(max_v, elem_verts.Size());
-        max_d = std::max(max_d, fe->GetDof());
-        total_q += ir.GetNPoints();
+    std::vector<KrotScatterOffset> offsets;
+    KrotScatterOffset count{};
+    const size_t max_entries = std::vector<int>().max_size();
+    for (int e = 0; e < fes.GetNE(); ++e) {
+        const auto *mat = ops.material_for_element(e);
+        if (mat && mat->is_ferromagnet && ops.rotation_active(*mat)) {
+            const size_t n = size_t(3) * fes.GetFE(e)->GetDof();
+            if (n == 0 || n > (max_entries - count.full) / n) {
+                error = "FEM rotational stiffness scatter exceeds the address space";
+                return false;
+            }
+            fm_elems.push_back(e);
+            offsets.push_back(count);
+            count.full += n * n;
+            count.lower += n * (n - 1) / 2 + n;
+        }
     }
-    if (fm_elems.empty()) {
-        return true;
-    }
+    if (fm_elems.empty()) return true;
 
     auto find_csr_idx = [](const HostUnionCsrData &csr, int row, int col) -> int {
         if (row < 0 || row >= csr.n_dofs || col < 0 || col >= csr.n_dofs) return -1;
@@ -1459,123 +1131,44 @@ bool build_device_krot_table(
     };
 
     const int n_fm = static_cast<int>(fm_elems.size());
-    const int stride3 = 3 * max_d;
     out.enabled = true;
     out.n_fm_elems = n_fm;
-    out.n_total_qpts = total_q;
-    out.max_elem_verts = max_v;
-    out.max_elem_dofs = max_d;
     out.lab_full_nnz = static_cast<int>(lab_full_csr.columns.size());
     out.solver_lower_nnz = static_cast<int>(solver_lower_csr.columns.size());
     out.solver_full_nnz = static_cast<int>(solver_full_csr.columns.size());
 
-    std::vector<int> h_nverts(static_cast<size_t>(n_fm), 0);
-    std::vector<int> h_ndofs(static_cast<size_t>(n_fm), 0);
-    std::vector<int> h_mat_idx(static_cast<size_t>(n_fm), 0);
-    std::vector<int> h_pverts(static_cast<size_t>(n_fm) * static_cast<size_t>(max_v), 0);
-    std::vector<int> h_sdofs(static_cast<size_t>(n_fm) * static_cast<size_t>(max_d), 0);
-    std::vector<int> h_vdofs(static_cast<size_t>(n_fm) * static_cast<size_t>(stride3), 0);
-    std::vector<int> h_qoff(static_cast<size_t>(n_fm), 0);
-    std::vector<int> h_nq(static_cast<size_t>(n_fm), 0);
-    std::vector<double> h_q_msh(static_cast<size_t>(total_q) * static_cast<size_t>(max_v), 0.0);
-    std::vector<double> h_q_dsh(static_cast<size_t>(total_q) * static_cast<size_t>(max_d) * 3u, 0.0);
-    std::vector<double> h_q_wJ(static_cast<size_t>(total_q), 0.0);
-    const size_t map_per_elem = static_cast<size_t>(stride3) * static_cast<size_t>(stride3);
-    std::vector<int> h_lab_full_idx(static_cast<size_t>(n_fm) * map_per_elem, -1);
-    std::vector<int> h_sol_lower_idx(static_cast<size_t>(n_fm) * map_per_elem, -1);
-    std::vector<int> h_sol_full_idx(static_cast<size_t>(n_fm) * map_per_elem, -1);
+    const bool shared_full = lab_full_csr.offsets == solver_full_csr.offsets &&
+                             lab_full_csr.columns == solver_full_csr.columns;
+    std::vector<int> h_lab_full_idx(count.full, -1);
+    std::vector<int> h_sol_lower_idx(solver_lower_csr.columns.empty() ? 0 : count.lower, -1);
+    std::vector<int> h_sol_full_idx(shared_full ? 0 : count.full, -1);
 
-    mfem::H1_FECollection m_lin_fec(1, mesh.Dimension());
-    mfem::Array<int> sdofs, vdofs;
-    mfem::Vector m_shape;
-    mfem::DenseMatrix dshape_ref, dshape_phys;
-    int q_cursor = 0;
-
+    mfem::Array<int> vdofs;
     for (int idx = 0; idx < n_fm; ++idx) {
-        const int e = fm_elems[static_cast<size_t>(idx)];
-        const uint32_t mk = static_cast<uint32_t>(mesh.GetAttribute(e));
-        const auto &mat = materials_by_marker.at(mk);
-        h_mat_idx[static_cast<size_t>(idx)] = marker_to_mat_idx.at(mk);
-
-        const mfem::FiniteElement *fe = u_fes.GetFE(e);
-        const mfem::FiniteElement *fe_m = m_lin_fec.FiniteElementForGeometry(fe->GetGeomType());
-        mfem::ElementTransformation *tr = const_cast<mfem::Mesh &>(mesh).GetElementTransformation(e);
-        mesh.GetElementVertices(e, elem_verts);
-        u_fes.GetElementDofs(e, sdofs);
-        get_element_interleaved_vdofs(u_fes, e, vdofs);
-
-        const int nv = elem_verts.Size();
-        const int nd = fe->GetDof();
-        h_nverts[static_cast<size_t>(idx)] = nv;
-        h_ndofs[static_cast<size_t>(idx)] = nd;
-        for (int a = 0; a < nv; ++a) {
-            h_pverts[static_cast<size_t>(idx) * static_cast<size_t>(max_v) + static_cast<size_t>(a)] =
-                static_cast<int>(mesh_space.mech_vertex_to_parent[static_cast<size_t>(elem_verts[a])]);
-        }
-        for (int a = 0; a < nd; ++a) {
-            h_sdofs[static_cast<size_t>(idx) * static_cast<size_t>(max_d) + static_cast<size_t>(a)] = sdofs[a];
-            for (int c = 0; c < 3; ++c) {
-                const int vd = (vdofs[3 * a + c] >= 0) ? vdofs[3 * a + c] : (-1 - vdofs[3 * a + c]);
-                h_vdofs[static_cast<size_t>(idx) * static_cast<size_t>(stride3) + static_cast<size_t>(3 * a + c)] = vd;
-            }
-        }
-
-        // Map local (row_loc = 3*b + cb, col_loc = 3*a + ca) -> CSR indices
-        const size_t base = static_cast<size_t>(idx) * map_per_elem;
-        for (int r_loc = 0; r_loc < 3 * nd; ++r_loc) {
-            const int gr = h_vdofs[static_cast<size_t>(idx) * static_cast<size_t>(stride3) + static_cast<size_t>(r_loc)];
-            for (int c_loc = 0; c_loc < 3 * nd; ++c_loc) {
-                const int gc = h_vdofs[static_cast<size_t>(idx) * static_cast<size_t>(stride3) + static_cast<size_t>(c_loc)];
-                const size_t off = base + static_cast<size_t>(r_loc * stride3 + c_loc);
+        const int e = fm_elems[idx];
+        get_element_interleaved_vdofs(fes, e, vdofs);
+        const int stride = vdofs.Size();
+        const auto base = offsets[idx];
+        for (int r_loc = 0; r_loc < stride; ++r_loc) {
+            const int gr = vdofs[r_loc] >= 0 ? vdofs[r_loc] : -1 - vdofs[r_loc];
+            for (int c_loc = 0; c_loc < stride; ++c_loc) {
+                const int gc = vdofs[c_loc] >= 0 ? vdofs[c_loc] : -1 - vdofs[c_loc];
+                const size_t off = base.full + static_cast<size_t>(r_loc) * stride + c_loc;
                 h_lab_full_idx[off] = find_csr_idx(lab_full_csr, gr, gc);
-                h_sol_lower_idx[off] = (gc <= gr) ? find_csr_idx(solver_lower_csr, gr, gc) : -1;
-                h_sol_full_idx[off] = find_csr_idx(solver_full_csr, gr, gc);
-            }
-        }
-
-        const bool has_4th = (mat.kc1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0);
-        const int q_ord = FemElasticOperators::magnetoelastic_quadrature_order(
-            fe->GetGeomType(), 1, fe->GetOrder(), has_4th);
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), q_ord);
-        h_qoff[static_cast<size_t>(idx)] = q_cursor;
-        h_nq[static_cast<size_t>(idx)] = ir.GetNPoints();
-
-        m_shape.SetSize(nv);
-        dshape_ref.SetSize(nd, 3);
-        dshape_phys.SetSize(nd, 3);
-        for (int q = 0; q < ir.GetNPoints(); ++q, ++q_cursor) {
-            const mfem::IntegrationPoint &ip = ir.IntPoint(q);
-            tr->SetIntPoint(&ip);
-            h_q_wJ[static_cast<size_t>(q_cursor)] = ip.weight * tr->Weight();
-            fe_m->CalcShape(ip, m_shape);
-            fe->CalcDShape(ip, dshape_ref);
-            mfem::Mult(dshape_ref, tr->InverseJacobian(), dshape_phys);
-            for (int a = 0; a < nv; ++a) {
-                h_q_msh[static_cast<size_t>(q_cursor) * static_cast<size_t>(max_v) + static_cast<size_t>(a)] = m_shape(a);
-            }
-            for (int a = 0; a < nd; ++a) {
-                for (int j = 0; j < 3; ++j) {
-                    h_q_dsh[(static_cast<size_t>(q_cursor) * static_cast<size_t>(max_d) + static_cast<size_t>(a)) * 3u +
-                            static_cast<size_t>(j)] = dshape_phys(a, j);
+                if (!h_sol_lower_idx.empty() && gc <= gr) {
+                    h_sol_lower_idx[base.lower + krot_lower_pair(r_loc, c_loc)] =
+                        find_csr_idx(solver_lower_csr, gr, gc);
                 }
+                if (!shared_full) h_sol_full_idx[off] = find_csr_idx(solver_full_csr, gr, gc);
             }
         }
-    }
 
-    if (!gpu_upload_vector(h_nverts, &out.d_elem_nverts, "krot nverts", error) ||
-        !gpu_upload_vector(h_ndofs, &out.d_elem_ndofs, "krot ndofs", error) ||
-        !gpu_upload_vector(h_mat_idx, &out.d_elem_mat_idx, "krot mat_idx", error) ||
-        !gpu_upload_vector(h_pverts, &out.d_elem_parent_verts, "krot pverts", error) ||
-        !gpu_upload_vector(h_sdofs, &out.d_elem_sdofs, "krot sdofs", error) ||
-        !gpu_upload_vector(h_vdofs, &out.d_elem_vdofs, "krot vdofs", error) ||
-        !gpu_upload_vector(h_qoff, &out.d_elem_q_offset, "krot qoff", error) ||
-        !gpu_upload_vector(h_nq, &out.d_elem_nq, "krot nq", error) ||
-        !gpu_upload_vector(h_q_msh, &out.d_q_mshape, "krot msh", error) ||
-        !gpu_upload_vector(h_q_dsh, &out.d_q_dshape, "krot dsh", error) ||
-        !gpu_upload_vector(h_q_wJ, &out.d_q_w_detJ, "krot wJ", error) ||
+    }
+    if (!gpu_upload_vector(fm_elems, &out.d_rot_elems, "rotational elements", error) ||
+        !gpu_upload_vector(offsets, &out.d_scatter_offsets, "rotational scatter offsets", error) ||
         !gpu_upload_vector(h_lab_full_idx, &out.d_elem_lab_full_csr_idx, "krot lab idx", error) ||
         !gpu_upload_vector(h_sol_lower_idx, &out.d_elem_solver_lower_csr_idx, "krot sol lower idx", error) ||
-        !gpu_upload_vector(h_sol_full_idx, &out.d_elem_solver_full_csr_idx, "krot sol full idx", error)) {
+        !gpu_upload_vector(h_sol_full_idx, &out.d_distinct_solver_full_csr_idx, "krot sol full idx", error)) {
         out.release();
         return false;
     }
@@ -1783,7 +1376,41 @@ bool runtime_spmv(
                CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, rt.d_spmv_buf), "spmv", error);
 }
 
-/// Helper: assemble f_mel(m) on GPU (DeviceCsrTriple symmetric + exact quadrature rotational if enabled!).
+// Tables are validated on input. Their intersection is the admissible time range
+// for explicit Error policies and is checked without a device transfer.
+void pack_tabulated_drive(FemGpuMechanicsRuntime &rt, const TabulatedTimeEnvelope &table,
+    DeviceAcousticDriveSpec &spec, std::vector<double> &times, std::vector<double> &values)
+{
+    spec.interp_mode = static_cast<uint32_t>(table.interpolation);
+    spec.extrap_mode = static_cast<uint32_t>(table.extrapolation);
+    spec.tab_offset = static_cast<int>(times.size());
+    spec.tab_count = static_cast<int>(table.times_s.size());
+    times.insert(times.end(), table.times_s.begin(), table.times_s.end());
+    values.insert(values.end(), table.values.begin(), table.values.end());
+    if (table.extrapolation == EnvelopeExtrapolationPolicy::Error) {
+        rt.drive_time_min = std::max(rt.drive_time_min, table.times_s.front());
+        rt.drive_time_max = std::min(rt.drive_time_max, table.times_s.back());
+    }
+}
+
+bool runtime_evaluate_acoustic_drives(FemGpuMechanicsRuntime &rt, double t_s,
+    cudaStream_t stream, std::string &error)
+{
+    if (rt.d_drive_tab_times && !std::isfinite(t_s)) {
+        error = "tabulated acoustic drive envelope received non-finite time";
+        return false;
+    }
+    if (t_s < rt.drive_time_min || t_s > rt.drive_time_max) {
+        error = "tabulated_envelope_extrapolation_error: evaluation time lies outside the declared table";
+        return false;
+    }
+    launch_evaluate_acoustic_drives_kernel(rt.n_vdofs, rt.n_drives, rt.d_drive_spatial_basis,
+        rt.d_drive_specs, rt.d_drive_tab_times, rt.d_drive_tab_values, rt.d_static_load_vec,
+        rt.has_static_load, t_s, rt.d_f_ext, stream);
+    return check_cuda(cudaPeekAtLastError(), "evaluate acoustic drives", error);
+}
+
+/// Evaluate symmetric and first-order rotational stress on the shared quadrature.
 void runtime_assemble_f_mel(
     FemGpuMechanicsRuntime &rt,
     const double *d_mx,
@@ -1792,15 +1419,10 @@ void runtime_assemble_f_mel(
     double *d_f_mel_out,
     cudaStream_t stream)
 {
-    launch_device_csr_triple_f_mel_kernel(
-        rt.csr_triple, d_mx, d_my, d_mz, d_f_mel_out, stream, rt.krot_table.enabled);
-    if (rt.krot_table.enabled) {
-        launch_krot_quadrature_f_mel_kernel(
-            rt.krot_table, rt.csr_triple.d_materials, d_mx, d_my, d_mz, d_f_mel_out, stream);
-    }
+    launch_device_csr_triple_f_mel_kernel(rt.csr_triple, d_mx, d_my, d_mz, d_f_mel_out, stream);
 }
 
-/// Helper: project H_mel(m, u) & E_mel(m, u) on GPU (DeviceCsrTriple symmetric + exact quadrature rotational!).
+/// Project the magnetic derivative and integrate the energy from the same material evaluations.
 void runtime_project_h_mel(
     FemGpuMechanicsRuntime &rt,
     const double *d_mx,
@@ -1813,14 +1435,8 @@ void runtime_project_h_mel(
     double *d_e_mel_slot,
     cudaStream_t stream)
 {
-    launch_device_csr_triple_h_mel_kernel(
-        rt.csr_triple, d_mx, d_my, d_mz, d_u_eval,
-        d_hx, d_hy, d_hz, d_e_mel_slot, stream, rt.krot_table.enabled);
-    if (rt.krot_table.enabled) {
-        launch_krot_quadrature_h_mel_kernel(
-            rt.krot_table, rt.csr_triple.d_materials, rt.csr_triple.d_parent_inv_mu0_ms_w,
-            d_mx, d_my, d_mz, d_u_eval, d_hx, d_hy, d_hz, d_e_mel_slot, stream);
-    }
+    launch_device_csr_triple_h_mel_kernel(rt.csr_triple, d_mx, d_my, d_mz, d_u_eval,
+        d_hx, d_hy, d_hz, d_e_mel_slot, stream);
 }
 
 /// Helper: reassemble K_rot(m) on GPU into BOTH lab CSR (base_csr OR isolated trial buffer!)
@@ -1848,10 +1464,10 @@ bool reassemble_gpu_krot(
         d_sol_full = rt.cudss_solver->full_krot_values();
     }
 
-    if (!rt.has_oblique_roller) {
+    if (!rt.has_oblique_roller && !rt.krot_table.d_distinct_solver_full_csr_idx) {
         // Lab full CSR and solver full CSR share the exact same sparsity pattern & frame!
         launch_assemble_krot_csr_kernel(
-            rt.krot_table, rt.csr_triple.d_materials, d_mx, d_my, d_mz,
+            rt.krot_table, rt.csr_triple, d_mx, d_my, d_mz,
             nullptr,
             rt.krot_table.d_elem_solver_lower_csr_idx, rt.krot_table.solver_lower_nnz, d_sol_lower,
             rt.krot_table.d_elem_lab_full_csr_idx, rt.krot_table.lab_full_nnz, d_lab_target,
@@ -1866,7 +1482,7 @@ bool reassemble_gpu_krot(
     } else {
         // 1. Assemble lab-frame K_rot into base_csr (or isolated trial buffer)
         launch_assemble_krot_csr_kernel(
-            rt.krot_table, rt.csr_triple.d_materials, d_mx, d_my, d_mz,
+            rt.krot_table, rt.csr_triple, d_mx, d_my, d_mz,
             nullptr,
             nullptr, 0, nullptr,
             rt.krot_table.d_elem_lab_full_csr_idx, rt.krot_table.lab_full_nnz, d_lab_target,
@@ -1874,10 +1490,10 @@ bool reassemble_gpu_krot(
         // 2. Assemble rotated Q-frame K_rot into solver lower/full buffers!
         if (d_sol_lower != nullptr || d_sol_full != nullptr) {
             launch_assemble_krot_csr_kernel(
-                rt.krot_table, rt.csr_triple.d_materials, d_mx, d_my, d_mz,
-                rt.d_roller_Q9,
+                rt.krot_table, rt.csr_triple, d_mx, d_my, d_mz,
+                rt.has_oblique_roller ? rt.d_roller_Q9 : nullptr,
                 rt.krot_table.d_elem_solver_lower_csr_idx, rt.krot_table.solver_lower_nnz, d_sol_lower,
-                rt.krot_table.d_elem_solver_full_csr_idx, rt.krot_table.solver_full_nnz, d_sol_full,
+                rt.krot_table.solver_full_indices(), rt.krot_table.solver_full_nnz, d_sol_full,
                 stream);
         }
     }
@@ -1998,10 +1614,7 @@ bool runtime_linear_solve(
             error = "FemGpuMechanicsRuntime HypreElasticDeviceSolver not initialized";
             return false;
         }
-        if (rt.ceed_operator && rt.ceed_operator->is_initialized()) {
-            if (!rt.ceed_operator->update_coefficients(cM, cD, cK, stream, error)) return false;
-        }
-        if (!rt.hypre_solver->update_fine_coefficients(cM, cD, cK, use_krot, stream, error)) {
+        if (!rt.hypre_solver->update_fine_coefficients(cM, cD, cK, use_krot, stream, error, audit)) {
             return false;
         }
         HypreElasticSolveResult hres{};
@@ -2115,12 +1728,14 @@ void MechDeviceCsrTriple::release() noexcept
 {
 #if FULLMAG_HAS_CUDA_RUNTIME
     auto f = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
-    f(d_G_offsets); f(d_G_cols); f(d_Gx_val); f(d_Gy_val); f(d_Gz_val);
-    f(d_GT_offsets); f(d_GT_cols); f(d_GTx_val); f(d_GTy_val); f(d_GTz_val);
-    f(d_row_parent_node); f(d_row_mat_idx); f(d_row_w); f(d_row_inv_w);
-    f(d_parent_inv_mu0_ms_w); f(d_materials); f(d_row_sigma9); f(d_row_energy);
+    f(d_elem_q_offsets); f(d_elem_vert_offsets); f(d_elem_dof_offsets);
+    f(d_elem_coupling_end); f(d_elem_mean_offset); f(d_mean_grad);
+    f(d_mech_vertices); f(d_parent_vertices); f(d_scalar_dofs); f(d_elem_mat); f(d_coupled);
+    f(d_q_elem); f(d_q_shape_offsets); f(d_q_grad_offsets); f(d_m_shape); f(d_u_shape);
+    f(d_grad_xyz); f(d_q_weight); f(d_vertex_inv_volume); f(d_parent_inv_mu0_ms_w);
+    f(d_materials); f(d_q_anisotropy); f(d_row_energy);
 #endif
-    n_rows = 0; n_mech_scalar_dofs = 0; nnz = 0; n_parent_nodes = 0; n_materials = 0;
+    n_rows = 0; n_mech_scalar_dofs = 0; n_parent_nodes = 0;
 }
 
 void DeviceAdeCfsPmlData::release() noexcept
@@ -2129,7 +1744,7 @@ void DeviceAdeCfsPmlData::release() noexcept
     auto f = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
     f(d_elem_ndofs); f(d_elem_vdofs); f(d_elem_q_offset); f(d_elem_nq); f(d_elem_C21);
     f(d_q_dshape); f(d_q_w_detJ); f(d_q_d); f(d_q_kappa); f(d_q_alpha);
-    f(d_dof_d_alpha_m); f(d_dof_d); f(d_dof_alpha);
+    f(d_q_shape); f(d_q_inertia);
     f(d_psi_q); f(d_p_v); f(d_snap_psi_q); f(d_snap_p_v);
     f(d_ga_psi_save); f(d_ga_pv_save);
 #endif
@@ -2142,6 +1757,7 @@ void DevicePhiloxFdtData::release() noexcept
     auto f = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
     f(d_elem_ndofs); f(d_elem_vdofs); f(d_elem_q_offset); f(d_elem_nq);
     f(d_elem_mass_coeff); f(d_elem_L_kv); f(d_elem_has_kv);
+    f(d_projected_offsets); f(d_projected_strains);
     f(d_q_shape); f(d_q_dshape); f(d_q_w_detJ);
 #endif
     enabled = false; n_elems = 0; n_total_qpts = 0; max_elem_dofs = 0;
@@ -2151,25 +1767,20 @@ void DeviceFieldReconData::release() noexcept
 {
 #if FULLMAG_HAS_CUDA_RUNTIME
     auto f = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
-    f(d_elem_nverts); f(d_elem_verts); f(d_elem_ndofs); f(d_elem_vdofs);
-    f(d_elem_dshape_c); f(d_elem_vol); f(d_elem_mat_idx);
-    f(d_vert_vol_inv); f(d_vert_parent); f(d_vert_is_fm);
     f(d_out_eps6); f(d_out_sigma6); f(d_out_eden_el); f(d_out_eden_mel);
     f(d_out_eden_kin); f(d_out_omega3); f(d_out_sigma_rot3);
 #endif
-    n_mech_vertices = 0; n_elems = 0; max_elem_verts = 0; max_elem_dofs = 0;
+    n_mech_vertices = 0;
 }
 
 void DeviceKrotTable::release() noexcept
 {
 #if FULLMAG_HAS_CUDA_RUNTIME
     auto f = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
-    f(d_elem_nverts); f(d_elem_ndofs); f(d_elem_mat_idx);
-    f(d_elem_parent_verts); f(d_elem_sdofs); f(d_elem_vdofs);
-    f(d_elem_q_offset); f(d_elem_nq); f(d_q_mshape); f(d_q_dshape); f(d_q_w_detJ);
-    f(d_elem_lab_full_csr_idx); f(d_elem_solver_lower_csr_idx); f(d_elem_solver_full_csr_idx);
+    f(d_rot_elems); f(d_scatter_offsets);
+    f(d_elem_lab_full_csr_idx); f(d_elem_solver_lower_csr_idx); f(d_distinct_solver_full_csr_idx);
 #endif
-    enabled = false; n_fm_elems = 0; n_total_qpts = 0; max_elem_verts = 0; max_elem_dofs = 0;
+    enabled = false; n_fm_elems = 0;
     lab_full_nnz = 0; solver_lower_nnz = 0; solver_full_nnz = 0;
 }
 
@@ -2386,6 +1997,10 @@ bool configure_gpu_mechanics_from_abi(
                 default_ea, default_kc1, mat, error)) {
             return false;
         }
+        if (mat.is_ferromagnet && ctx.anisotropy.cubic_enabled) {
+            mat.set_magnetic_cubic_frame(ctx.anisotropy.cubic_Kc2, ctx.anisotropy.cubic_Kc3,
+                ctx.anisotropy.cubic_axis1, ctx.anisotropy.cubic_axis2);
+        }
         for (const auto &abl : sponge_abls) {
             if (!std::isfinite(abl.thickness_m) || !(abl.thickness_m > 0.0) ||
                 !std::isfinite(abl.max_damping_per_s) || abl.max_damping_per_s < 0.0 ||
@@ -2417,28 +2032,6 @@ bool configure_gpu_mechanics_from_abi(
         bc_vec.assign(desc.boundary_conditions, desc.boundary_conditions + desc.boundary_condition_count);
     }
     AdeCfsPmlConfig pml_cfg{};
-    double max_c_l = 0.0;
-    for (const auto &m : materials) max_c_l = std::max(max_c_l, m.c_l_m_s);
-    for (const auto &bcd : bc_vec) {
-        if (bcd.bc_kind == kFemMechBcAdeCfsPml) {
-            pml_cfg.enabled = true;
-            const uint32_t fmask = bcd.facet_marker & 0x7Fu;
-            pml_cfg.face_mask |= (fmask != 0u ? (fmask & 0x3Fu) : 0x3Fu);
-            const double w = (bcd.pml_width_m > 0.0) ? bcd.pml_width_m : 10.0e-9;
-            pml_cfg.thickness_m = std::max(pml_cfg.thickness_m, w);
-            const double R_target = (bcd.pml_target_reflection > 0.0 && bcd.pml_target_reflection < 1.0)
-                                        ? bcd.pml_target_reflection
-                                        : 1.0e-6;
-            const double d_max = 4.0 * std::max(max_c_l, 1000.0) * (-std::log(R_target)) / (2.0 * w);
-            pml_cfg.polynomial_order = 3.0;
-            pml_cfg.d_max_per_s = std::max(pml_cfg.d_max_per_s, d_max);
-            pml_cfg.kappa_max = 1.0;
-            pml_cfg.alpha_cfs_max_per_s = std::max(
-                pml_cfg.alpha_cfs_max_per_s,
-                (bcd.pml_f0_hz > 0.0) ? (2.0 * 3.14159265358979323846 * bcd.pml_f0_hz) : (0.05 * d_max));
-        }
-    }
-
     // 3. Build MechanicalSubMeshSpace (extracts strictly mechanical regions from parent airbox mesh!)
     auto rt = std::make_unique<FemGpuMechanicsRuntime>();
     rt->mode = desc.mode;
@@ -2467,6 +2060,10 @@ bool configure_gpu_mechanics_from_abi(
     if (!rt->mesh_space->build_from_parent(ctx.mesh, mech_markers, fm_markers, disp_order, error)) {
         return false;
     }
+    if (rt->mode == kFemMechModeQuasistatic && !rt->mesh_space->validate_quasistatic_topology(error)) {
+        return false;
+    }
+
 
     // 4. Two-pass Task 10 FemElasticOperators init: create u_fespace -> resolve BCs -> re-init & assemble M, D, K!
     MechanicalConstraintSet constraints{};
@@ -2482,6 +2079,7 @@ bool configure_gpu_mechanics_from_abi(
     }
     // Attach all spatially varying magnetic material fields if present
     SpatialMagneticFieldViews smf{};
+    smf.uniform_parent_ms = ctx.material_fields.material.saturation_magnetisation;
     if (!ctx.material_fields.Ms_field.empty()) {
         smf.ms_node = ctx.material_fields.Ms_field.data();
         smf.ms_node_len = static_cast<uint32_t>(ctx.material_fields.Ms_field.size());
@@ -2502,6 +2100,14 @@ bool configure_gpu_mechanics_from_abi(
         smf.kc1_node = ctx.material_fields.Kc1_field.data();
         smf.kc1_node_len = static_cast<uint32_t>(ctx.material_fields.Kc1_field.size());
     }
+    if (!ctx.material_fields.Kc2_field.empty()) {
+        smf.kc2_node = ctx.material_fields.Kc2_field.data();
+        smf.kc2_node_len = static_cast<uint32_t>(ctx.material_fields.Kc2_field.size());
+    }
+    if (!ctx.material_fields.Kc3_field.empty()) {
+        smf.kc3_node = ctx.material_fields.Kc3_field.data();
+        smf.kc3_node_len = static_cast<uint32_t>(ctx.material_fields.Kc3_field.size());
+    }
     if (!ctx.anisotropy.uniaxial_axis_x_field.empty() &&
         ctx.anisotropy.uniaxial_axis_x_field.size() == ctx.anisotropy.uniaxial_axis_y_field.size() &&
         ctx.anisotropy.uniaxial_axis_x_field.size() == ctx.anisotropy.uniaxial_axis_z_field.size()) {
@@ -2516,8 +2122,9 @@ bool configure_gpu_mechanics_from_abi(
     }
 
     // Apply ADE-CFS-PML mass & damping matrix corrections before building GPU CSR!
+    AdeCfsPmlState cpu_pml;
+    if (!resolve_ade_cfs_pml(*rt->mesh_space, materials, bc_vec, pml_cfg, error)) return false;
     if (pml_cfg.enabled) {
-        AdeCfsPmlState cpu_pml;
         if (!cpu_pml.initialize(*rt->mesh_space, *rt->cpu_ops, pml_cfg, error)) return false;
         if (!cpu_pml.assemble_pml_mass_and_damping_corrections(
                 const_cast<mfem::SparseMatrix &>(rt->cpu_ops->mass_matrix()),
@@ -2562,21 +2169,22 @@ bool configure_gpu_mechanics_from_abi(
         rt->has_oblique_roller, rt->has_nonzero_dirichlet,
         &rt->dirichlet_lab_mask_host, &rt->oblique_roller_lock_count_host);
 
-    std::vector<double> rbm_basis_host, m_rbm_basis_host;
+    HostRigidBodyBasis rigid_basis;
     if (rt->mode == kFemMechModeQuasistatic) {
-        build_multicomponent_rbms_and_pins(
-            *rt->mesh_space->submesh, rt->cpu_ops->u_fespace(), rt->cpu_ops->mass_matrix(),
-            rt->essential_mask_host, rt->has_oblique_roller ? &roller_Q9_host : nullptr,
-            rt->has_oblique_roller,
-            rbm_basis_host, m_rbm_basis_host, rt->pin_dofs_host, rt->num_rbm);
+        if (!build_component_rigid_basis(*rt->mesh_space->submesh, rt->cpu_ops->u_fespace(),
+                rt->cpu_ops->mass_matrix(), rt->essential_mask_host, rt->has_oblique_roller ? &roller_Q9_host : nullptr,
+                rigid_basis, rt->pin_dofs_host, error)) return false;
+        rt->num_rbm = rigid_basis.num_modes;
     } else {
         // Elastodynamics (cM > 0): K_tilde is strictly SPD; never pin or project out dynamic RBMs!
         rt->pin_dofs_host.clear();
         rt->num_rbm = 0;
     }
 
-    // 6. Compute explicit Central Difference CFL bound: dt_cfl = 2 / omega_max (conservative h_min / c_L)
-    {
+    // Bound the actual explicit operator. The implicit predictor retains its geometric time scale.
+    if (rt->time_scheme == kFemMechTimeSchemeCentralDifference) {
+        if (!rt->cpu_ops->central_difference_limit(rt->cfl_max_dt_s, rt->cd_has_damping_remainder, error)) return false;
+    } else {
         double dt_cfl = std::numeric_limits<double>::infinity();
         const mfem::Mesh &sm = *rt->mesh_space->submesh;
         for (int e = 0; e < sm.GetNE(); ++e) {
@@ -2652,7 +2260,7 @@ bool configure_gpu_mechanics_from_abi(
     // Upload lumped mass & lumped damping
     std::vector<double> ml_h(static_cast<size_t>(nv)), dl_h(static_cast<size_t>(nv));
     std::memcpy(ml_h.data(), rt->cpu_ops->lumped_mass().HostRead(), static_cast<size_t>(nv) * sizeof(double));
-    std::memcpy(dl_h.data(), rt->cpu_ops->lumped_damping().HostRead(), static_cast<size_t>(nv) * sizeof(double));
+    for (int i = 0; i < nv; ++i) dl_h[i] = rt->cpu_ops->central_difference_diagonal(i);
     if (!gpu_upload_vector(ml_h, &rt->d_lumped_mass, "d_lumped_mass", error) ||
         !gpu_upload_vector(dl_h, &rt->d_lumped_damp, "d_lumped_damp", error)) {
         return false;
@@ -2710,40 +2318,27 @@ bool configure_gpu_mechanics_from_abi(
         return false;
     }
 
-    // Build DeviceCsrTriple (STRICTLY WITHOUT w_a in f_mel!)
-    std::vector<double> parent_lumped_vol(static_cast<size_t>(n_parent), 0.0);
+    // Copy the parent magnetic lumped volume once at setup for the field normalization.
+    std::vector<double> parent_lumped_vol;
     if (ctx.gpu_state.device.mesh_metrics.lumped_mass != nullptr) {
+        parent_lumped_vol.resize(n_parent);
         if (!check_cuda(cudaMemcpy(parent_lumped_vol.data(), ctx.gpu_state.device.mesh_metrics.lumped_mass,
                                    static_cast<size_t>(n_parent) * sizeof(double), cudaMemcpyDeviceToHost),
                         "read parent lumped mass", error)) {
             return false;
         }
     }
-    std::vector<double> parent_ms_node(static_cast<size_t>(n_parent), default_ms);
-    if (ctx.material_fields.Ms_field.size() == static_cast<size_t>(n_parent)) {
-        parent_ms_node = ctx.material_fields.Ms_field;
-    }
-    std::vector<DeviceMelMaterial> device_mats;
-    std::unordered_map<uint32_t, int> marker_to_mat_idx;
-    if (!build_device_csr_triple(
-            *rt->mesh_space, rt->cpu_ops->u_fespace(), mats_by_marker,
-            parent_lumped_vol, parent_ms_node, n_parent,
-            rt->csr_triple, device_mats, marker_to_mat_idx, error)) {
-        return false;
-    }
+    if (!build_device_csr_triple(*rt->cpu_ops, parent_lumped_vol, rt->csr_triple, error)) return false;
 
-    // Build GPU field reconstruction, ADE-CFS-PML, Philox FDT, and Melcher K_rot(m) tables
-    if (!build_device_field_recon_data(*rt->mesh_space, rt->cpu_ops->u_fespace(), mats_by_marker,
-                                       marker_to_mat_idx, rt->recon, error) ||
-        !build_device_pml_data(*rt->mesh_space, *rt->cpu_ops, pml_cfg, rt->pml, error) ||
+    if (!build_device_field_recon_data(rt->mesh_space->submesh->GetNV(), rt->recon, error) ||
+        !build_device_pml_data(*rt->mesh_space, *rt->cpu_ops, cpu_pml, rt->pml, error) ||
         !build_device_philox_fdt_data(*rt->mesh_space, *rt->cpu_ops, desc.thermal_temperature_k,
                                       desc.thermal_rng_seed, rt->fdt, error)) {
         return false;
     }
     if (rt->cpu_ops->has_any_rotation()) {
         if (!build_device_krot_table(
-                *rt->mesh_space, rt->cpu_ops->u_fespace(), mats_by_marker, marker_to_mat_idx,
-                lab_full_csr, lower_csr, full_csr, rt->krot_table, error)) {
+                *rt->cpu_ops, lab_full_csr, lower_csr, full_csr, rt->krot_table, error)) {
             return false;
         }
         if (rt->krot_table.enabled) {
@@ -2828,16 +2423,7 @@ bool configure_gpu_mechanics_from_abi(
                     gs.env_kind = orig.envelope.kind;
                     for (int k = 0; k < 4; ++k) gs.env_params[k] = orig.envelope.params[k];
                     if (orig.envelope.kind == 4u || orig.envelope.kind == 6u) {
-                        gs.interp_mode = static_cast<uint32_t>(orig.envelope.tabulated.interpolation);
-                        gs.extrap_mode = static_cast<uint32_t>(orig.envelope.tabulated.extrapolation);
-                        gs.tab_offset = static_cast<int>(tab_times.size());
-                        gs.tab_count = static_cast<int>(orig.envelope.tabulated.times_s.size());
-                        tab_times.insert(tab_times.end(),
-                                         orig.envelope.tabulated.times_s.begin(),
-                                         orig.envelope.tabulated.times_s.end());
-                        tab_values.insert(tab_values.end(),
-                                          orig.envelope.tabulated.values.begin(),
-                                          orig.envelope.tabulated.values.end());
+                        pack_tabulated_drive(*rt, orig.envelope.tabulated, gs, tab_times, tab_values);
                     }
                 }
             }
@@ -2885,7 +2471,7 @@ bool configure_gpu_mechanics_from_abi(
             std::string cudss_err;
             if (!rt->cudss_solver->initialize(
                     lower_csr, full_csr, rt->essential_mask_host, rt->pin_dofs_host,
-                    rbm_basis_host, m_rbm_basis_host, rt->num_rbm,
+                    rigid_basis,
                     ccfg, cM_ref, cD_ref, cK_ref, dt_ref, stream, vram_fallback, cudss_err)) {
                 if (vram_fallback && rt->linear_solver_policy == kFemMechLinearSolverAuto) {
                     rt->cudss_solver.reset();
@@ -2905,7 +2491,7 @@ bool configure_gpu_mechanics_from_abi(
                                       !rt->cpu_ops->has_any_rotation() && !pml_cfg.enabled;
             std::unique_ptr<mfem::SparseMatrix> coarse_mat;
             std::vector<uint8_t> coarse_ess;
-            const CeedElasticOperator *ceed_ptr = nullptr;
+            CeedElasticOperator *ceed_ptr = nullptr;
 
             if (can_use_ceed) {
                 rt->ceed_operator = std::make_unique<CeedElasticOperator>();
@@ -2952,35 +2538,18 @@ bool configure_gpu_mechanics_from_abi(
             hcfg.coarse_sweeps = 4;
             hcfg.coarse_relax_type = 18;
 
-            // Prepare coarse RBM vectors (same as fine when n_coarse == n_fine, or vertex restriction for P2->P1)
+            // Restrict each component-local fine mode directly into its one coarse GM-2 column.
             std::vector<double> coarse_rbm_host;
-            if (rt->num_rbm > 0) {
+            if (rigid_basis.num_modes > 0) {
                 const int nc = coarse_mat->Height();
-                if (nc == nv) {
-                    coarse_rbm_host = rbm_basis_host;
-                } else {
-                    coarse_rbm_host.assign(static_cast<size_t>(nc) * static_cast<size_t>(rt->num_rbm), 0.0);
-                    const int n_verts = rt->mesh_space->submesh->GetNV();
-                    for (int k = 0; k < rt->num_rbm; ++k) {
-                        for (int v = 0; v < n_verts; ++v) {
-                            for (int c = 0; c < 3; ++c) {
-                                const int f_vd = rt->cpu_ops->u_fespace().DofToVDof(v, c);
-                                if (3 * v + c < nc && f_vd < nv) {
-                                    coarse_rbm_host[static_cast<size_t>(k) * static_cast<size_t>(nc) +
-                                                    static_cast<size_t>(3 * v + c)] =
-                                        rbm_basis_host[static_cast<size_t>(k) * static_cast<size_t>(nv) +
-                                                       static_cast<size_t>(f_vd)];
-                                }
-                            }
-                        }
-                    }
-                }
+                if (!pack_mechanical_coarse_basis(*rt->mesh_space->submesh, rt->cpu_ops->u_fespace(),
+                        nc, rigid_basis, coarse_rbm_host, error)) return false;
             }
 
             rt->hypre_solver = std::make_unique<HypreElasticDeviceSolver>();
             if (!rt->hypre_solver->initialize(
                     full_csr, *coarse_mat, rt->essential_mask_host,
-                    rbm_basis_host, m_rbm_basis_host, coarse_rbm_host, rt->num_rbm,
+                    rigid_basis, coarse_rbm_host,
                     hcfg, cM_ref, cD_ref, cK_ref, ceed_ptr, stream, error)) {
                 return false;
             }
@@ -3018,11 +2587,10 @@ bool configure_gpu_mechanics_from_abi(
             }
         }
         runtime_assemble_f_mel(active_rt, m0.x, m0.y, m0.z, active_rt.d_f_mel, stream);
-        launch_evaluate_acoustic_drives_kernel(
-            active_rt.n_vdofs, active_rt.n_drives, active_rt.d_drive_spatial_basis,
-            active_rt.d_drive_specs, active_rt.d_drive_tab_times, active_rt.d_drive_tab_values,
-            active_rt.d_static_load_vec, active_rt.has_static_load, ctx.state.current_time,
-            active_rt.d_f_ext, stream);
+        if (!runtime_evaluate_acoustic_drives(active_rt, ctx.state.current_time, stream, error)) {
+            destroy_gpu_mechanics_runtime(ctx);
+            return false;
+        }
         launch_axpy_combine3_kernel(active_rt.n_vdofs, 1.0, active_rt.d_f_mel, 1.0, active_rt.d_f_ext, 0.0, nullptr,
                                     active_rt.d_f_prev, stream);
         if (active_rt.mode == kFemMechModeQuasistatic) {
@@ -3151,10 +2719,7 @@ bool evaluate_gpu_mechanics_h_mel(
         double *f_buf = trial_mode ? rt.d_pd_f_trial : rt.d_f_mel;
         double *u_buf = trial_mode ? rt.d_pd_u_trial : rt.d_u;
         runtime_assemble_f_mel(rt, m_field.x, m_field.y, m_field.z, f_buf, stream);
-        launch_evaluate_acoustic_drives_kernel(
-            rt.n_vdofs, rt.n_drives, rt.d_drive_spatial_basis, rt.d_drive_specs,
-            rt.d_drive_tab_times, rt.d_drive_tab_values, rt.d_static_load_vec,
-            rt.has_static_load, evaluation_time_s, rt.d_f_ext, stream);
+        if (!runtime_evaluate_acoustic_drives(rt, evaluation_time_s, stream, error)) return false;
         launch_axpy_combine3_kernel(rt.n_vdofs, 1.0, f_buf, 1.0, rt.d_f_ext, 0.0, nullptr, rt.d_tmp3, stream);
         bool used_fpcg = false;
         double rel_r = 0.0;
@@ -3214,8 +2779,15 @@ bool advance_gpu_mechanics_elastodynamics(
     if (!gpu_mechanics_is_active(ctx)) return true;
     auto &rt = *ctx.gpu_mechanics;
     if (rt.mode != kFemMechModeElastodynamics) return true;
-    if (!(dt_s > 0.0)) {
-        error = "advance_gpu_mechanics_elastodynamics requires dt_s > 0";
+    if (rt.time_scheme == kFemMechTimeSchemeCentralDifference && dt_s > rt.cfl_max_dt_s) {
+        std::ostringstream oss;
+        oss << "fem_gpu_central_difference_cfl_exceeded: dt=" << dt_s
+            << " s exceeds CFL limit " << rt.cfl_max_dt_s << " s";
+        error = oss.str();
+        return false;
+    }
+    if (!std::isfinite(dt_s) || !(dt_s > 0.0)) {
+        error = "advance_gpu_mechanics_elastodynamics requires finite dt_s > 0";
         return false;
     }
 
@@ -3237,10 +2809,7 @@ bool advance_gpu_mechanics_elastodynamics(
 
     // Evaluate base force at t_{n+1} (without PML correction): f_base_next = f_mel(m_next) + f_ext(t_n + dt) + f_th(dt)
     runtime_assemble_f_mel(rt, m_next.x, m_next.y, m_next.z, rt.d_f_mel, stream);
-    launch_evaluate_acoustic_drives_kernel(
-        rt.n_vdofs, rt.n_drives, rt.d_drive_spatial_basis, rt.d_drive_specs,
-        rt.d_drive_tab_times, rt.d_drive_tab_values, rt.d_static_load_vec,
-        rt.has_static_load, t_n_s + dt_s, rt.d_f_ext, stream);
+    if (!runtime_evaluate_acoustic_drives(rt, t_n_s + dt_s, stream, error)) return false;
 
     if (rt.fdt.enabled) {
         if (!check_cuda(cudaMemsetAsync(rt.d_f_th, 0, vec_bytes, stream), "zero f_th", error)) return false;
@@ -3254,13 +2823,6 @@ bool advance_gpu_mechanics_elastodynamics(
 
     if (rt.time_scheme == kFemMechTimeSchemeCentralDifference) {
         // Explicit Central Difference with strict CFL enforcement, lab Dirichlet mask & oblique roller projection!
-        if (dt_s > rt.cfl_max_dt_s) {
-            std::ostringstream oss;
-            oss << "fem_gpu_central_difference_cfl_exceeded: dt=" << dt_s
-                << " s exceeds CFL limit " << rt.cfl_max_dt_s << " s";
-            error = oss.str();
-            return false;
-        }
         launch_central_diff_predict_kernel(
             rt.n_vdofs, rt.d_dirichlet_lab_mask, rt.d_u_dirichlet, dt_s,
             rt.d_u_prev, rt.d_v_prev, rt.d_a, rt.d_v_half, rt.d_u, stream);
@@ -3280,9 +2842,22 @@ bool advance_gpu_mechanics_elastodynamics(
             launch_pml_advance_memory_kernel(rt.pml, rt.d_u_prev, rt.d_u, rt.d_v_half, rt.d_v_half, dt_s, stream);
             launch_pml_rhs_correction_kernel(rt.pml, rt.d_u, rt.d_tmp3, stream);
         }
+        double *const provisional = rt.cd_has_damping_remainder ? rt.d_a_pred : rt.d_a;
+        if (rt.cd_has_damping_remainder && !runtime_spmv(rt, rt.spmv_D, rt.d_v_half, rt.d_tmp2, stream, error)) return false;
         launch_central_diff_correct_kernel(
             rt.n_vdofs, rt.d_dirichlet_lab_mask, dt_s, rt.d_lumped_mass, rt.d_lumped_damp,
-            rt.d_tmp3, rt.d_tmp1, rt.d_v_half, rt.d_a, rt.d_v, stream);
+            rt.d_tmp3, rt.d_tmp1, rt.d_v_half, provisional, rt.d_v, stream,
+            rt.cd_has_damping_remainder ? rt.d_tmp2 : nullptr);
+        if (rt.cd_has_damping_remainder) {
+            if (rt.has_oblique_roller) {
+                launch_project_oblique_roller_vector_kernel(
+                    rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, provisional, stream);
+            }
+            if (!runtime_spmv(rt, rt.spmv_D, provisional, rt.d_tmp2, stream, error)) return false;
+            launch_central_diff_remainder_kernel(
+                rt.n_vdofs, rt.d_dirichlet_lab_mask, dt_s, rt.d_lumped_mass, rt.d_lumped_damp,
+                provisional, rt.d_tmp2, rt.d_v_half, rt.d_a, rt.d_v, stream);
+        }
         if (rt.has_oblique_roller) {
             launch_project_oblique_roller_vector_kernel(
                 rt.n_mech_scalar_dofs, rt.d_roller_Q9, rt.d_oblique_roller_lock_count, rt.d_a, stream);
@@ -3348,7 +2923,7 @@ bool advance_gpu_mechanics_elastodynamics(
         if (rt.pml.enabled) {
             if (!check_cuda(cudaMemcpyAsync(rt.pml.d_ga_psi_save, rt.pml.d_psi_q, psi_bytes,
                                             cudaMemcpyDeviceToDevice, stream), "save ga pml psi", error) ||
-                !check_cuda(cudaMemcpyAsync(rt.pml.d_ga_pv_save, rt.pml.d_p_v, vec_bytes,
+                !check_cuda(cudaMemcpyAsync(rt.pml.d_ga_pv_save, rt.pml.d_p_v, rt.pml.inertia_bytes(),
                                             cudaMemcpyDeviceToDevice, stream), "save ga pml pv", error)) {
                 return false;
             }
@@ -3369,7 +2944,7 @@ bool advance_gpu_mechanics_elastodynamics(
             if (rt.pml.enabled) {
                 if (!check_cuda(cudaMemcpyAsync(rt.pml.d_psi_q, rt.pml.d_ga_psi_save, psi_bytes,
                                                 cudaMemcpyDeviceToDevice, stream), "restore ga pml psi", error) ||
-                    !check_cuda(cudaMemcpyAsync(rt.pml.d_p_v, rt.pml.d_ga_pv_save, vec_bytes,
+                    !check_cuda(cudaMemcpyAsync(rt.pml.d_p_v, rt.pml.d_ga_pv_save, rt.pml.inertia_bytes(),
                                                 cudaMemcpyDeviceToDevice, stream), "restore ga pml pv", error)) {
                     return false;
                 }
@@ -3386,7 +2961,7 @@ bool advance_gpu_mechanics_elastodynamics(
                                       rt.krot_table.enabled, stream, pass_fpcg, rel_r, error)) {
                 if (rt.pml.enabled) {
                     cudaMemcpyAsync(rt.pml.d_psi_q, rt.pml.d_ga_psi_save, psi_bytes, cudaMemcpyDeviceToDevice, stream);
-                    cudaMemcpyAsync(rt.pml.d_p_v, rt.pml.d_ga_pv_save, vec_bytes, cudaMemcpyDeviceToDevice, stream);
+                    cudaMemcpyAsync(rt.pml.d_p_v, rt.pml.d_ga_pv_save, rt.pml.inertia_bytes(), cudaMemcpyDeviceToDevice, stream);
                 }
                 return false;
             }
@@ -3418,7 +2993,7 @@ bool advance_gpu_mechanics_elastodynamics(
         if (rt.pml.enabled) {
             if (!check_cuda(cudaMemcpyAsync(rt.pml.d_psi_q, rt.pml.d_ga_psi_save, psi_bytes,
                                             cudaMemcpyDeviceToDevice, stream), "final restore ga pml psi", error) ||
-                !check_cuda(cudaMemcpyAsync(rt.pml.d_p_v, rt.pml.d_ga_pv_save, vec_bytes,
+                !check_cuda(cudaMemcpyAsync(rt.pml.d_p_v, rt.pml.d_ga_pv_save, rt.pml.inertia_bytes(),
                                             cudaMemcpyDeviceToDevice, stream), "final restore ga pml pv", error)) {
                 return false;
             }
@@ -3457,7 +3032,7 @@ bool capture_gpu_mechanics_snapshot(Context &ctx, std::string &error)
         if (!check_cuda(cudaMemcpyAsync(rt.pml.d_snap_psi_q, rt.pml.d_psi_q,
                                         static_cast<size_t>(rt.pml.n_total_qpts) * 9u * sizeof(double),
                                         cudaMemcpyDeviceToDevice, stream), "snap pml psi", error) ||
-            !check_cuda(cudaMemcpyAsync(rt.pml.d_snap_p_v, rt.pml.d_p_v, bytes,
+            !check_cuda(cudaMemcpyAsync(rt.pml.d_snap_p_v, rt.pml.d_p_v, rt.pml.inertia_bytes(),
                                         cudaMemcpyDeviceToDevice, stream), "snap pml pv", error)) {
             return false;
         }
@@ -3495,7 +3070,7 @@ bool restore_gpu_mechanics_snapshot(Context &ctx, std::string &error)
         if (!check_cuda(cudaMemcpyAsync(rt.pml.d_psi_q, rt.pml.d_snap_psi_q,
                                         static_cast<size_t>(rt.pml.n_total_qpts) * 9u * sizeof(double),
                                         cudaMemcpyDeviceToDevice, stream), "restore pml psi", error) ||
-            !check_cuda(cudaMemcpyAsync(rt.pml.d_p_v, rt.pml.d_snap_p_v, bytes,
+            !check_cuda(cudaMemcpyAsync(rt.pml.d_p_v, rt.pml.d_snap_p_v, rt.pml.inertia_bytes(),
                                         cudaMemcpyDeviceToDevice, stream), "restore pml pv", error)) {
             return false;
         }
@@ -3599,10 +3174,7 @@ bool capture_gpu_mechanics_primal_dual_reference(
 
     // f0 = f_mel(m0) + f_ext(t)
     runtime_assemble_f_mel(rt, m0.x, m0.y, m0.z, rt.d_f_mel, stream);
-    launch_evaluate_acoustic_drives_kernel(
-        rt.n_vdofs, rt.n_drives, rt.d_drive_spatial_basis, rt.d_drive_specs,
-        rt.d_drive_tab_times, rt.d_drive_tab_values, rt.d_static_load_vec,
-        rt.has_static_load, ctx.state.current_time, rt.d_f_ext, stream);
+    if (!runtime_evaluate_acoustic_drives(rt, ctx.state.current_time, stream, error)) return false;
     launch_axpy_combine3_kernel(rt.n_vdofs, 1.0, rt.d_f_mel, 1.0, rt.d_f_ext, 0.0, nullptr, rt.d_pd_f0, stream);
 
     // Solve u0 for m0 (fresh equilibrium with exact non-zero Dirichlet lift & K_rot(m0)!)
@@ -3663,10 +3235,7 @@ bool evaluate_gpu_mechanics_primal_dual_increment(
 
     // 2. Evaluate f1 = f_mel(m_trial) + f_ext(t) into d_pd_f_trial (ZERO mutation of d_u or d_pd_u0!)
     runtime_assemble_f_mel(rt, m_trial.x, m_trial.y, m_trial.z, rt.d_tmp3, stream);
-    launch_evaluate_acoustic_drives_kernel(
-        n, rt.n_drives, rt.d_drive_spatial_basis, rt.d_drive_specs,
-        rt.d_drive_tab_times, rt.d_drive_tab_values, rt.d_static_load_vec,
-        rt.has_static_load, ctx.state.current_time, rt.d_f_ext, stream);
+    if (!runtime_evaluate_acoustic_drives(rt, ctx.state.current_time, stream, error)) return false;
     launch_axpy_combine3_kernel(n, 1.0, rt.d_tmp3, 1.0, rt.d_f_ext, 0.0, nullptr, rt.d_pd_f_trial, stream);
 
     // 3. Solve (K + K_rot(m_trial)) * u1 = f1 into d_pd_u_trial with exact non-zero Dirichlet lift!
@@ -3955,7 +3524,7 @@ bool copy_gpu_mechanics_field_f64(
     // Reconstruct derived fields on GPU onto n_mech_vertices!
     const auto &m = ctx.gpu_state.device.magnetization.m;
     launch_reconstruct_mechanical_fields_kernel(
-        rt.recon, rt.csr_triple.d_materials, m.x, m.y, m.z, rt.d_u, rt.d_v, stream);
+        rt.recon, rt.csr_triple, m.x, m.y, m.z, rt.d_u, rt.d_v, stream);
 
     const double *src = nullptr;
     uint64_t need = 0;
@@ -4084,7 +3653,7 @@ fullmag_fem_mech_bc_desc_v1 make_probe_bc_desc(
 {
     fullmag_fem_mech_bc_desc_v1 d{};
     d.bc_kind = bc_kind;
-    d.facet_marker = face_mask & 0x7Fu;
+    d.facet_marker = face_mask;
     d.value_xyz[0] = value_xyz[0];
     d.value_xyz[1] = value_xyz[1];
     d.value_xyz[2] = value_xyz[2];
@@ -4505,9 +4074,229 @@ bool probe_frozen_pcg_dt_jumps_and_vram(std::string &out_json, std::string &erro
     return true;
 }
 
+static bool probe_nearly_parallel_roller_planes(double tilt, int &cpu_modes, int &gpu_modes, std::string &error)
+{
+    constexpr double side = 20e-9;
+    const double h = std::sqrt(0.5);
+    auto parent = make_probe_box_mesh(1,1,1,side,side,side,mfem::Element::HEXAHEDRON);
+    for (int v = 0; v < parent->GetNV(); ++v) {
+        double *p = parent->GetVertex(v);
+        const double x = p[0], y = p[1]*(1.0+tilt*x/side);
+        p[0] = h*(x+y);
+        p[1] = h*(-x+y);
+    }
+    MechanicalSubMeshSpace space;
+    if (!build_probe_submesh(*parent, {1u}, {}, 1, space, error)) return false;
+    MechanicalConstraintSet constraints;
+    int faces = 0;
+    for (const auto &f : space.boundary_facets) {
+        if (std::abs(h*(f.outward_normal[0]+f.outward_normal[1])) < 0.9) continue;
+        ++faces;
+        for (int v : f.submesh_vertices) constraints.general_roller_constraints.push_back({v, f.outward_normal});
+    }
+    if (faces != 2) { error = "Expected two opposite roller faces on the oblique Hex8"; return false; }
+    FemElasticOperators ops;
+    if (!ops.initialize(space, {make_probe_iso_material(1u, false)}, constraints, false, false, error) ||
+        !ops.assemble_base_matrices(error)) return false;
+    const auto &fes = ops.u_fespace();
+    if (!space.compute_component_rbms_and_pins(fes, ops.mass_matrix(), nullptr, constraints, error)) return false;
+    cpu_modes = static_cast<int>(space.components.at(0).rbm_basis_m_orthonormal.size());
+    std::vector<uint8_t> essential;
+    std::vector<double> dirichlet, frames;
+    bool oblique = false, inhomogeneous = false;
+    build_roller_transforms_and_essential_mask(space, fes, constraints, essential, dirichlet, frames,
+                                               oblique, inhomogeneous);
+    if (!oblique) { error = "Expected oblique roller frames"; return false; }
+    HostRigidBodyBasis basis;
+    std::vector<int> pins;
+    if (!build_component_rigid_basis(*space.submesh, fes, ops.mass_matrix(), essential, &frames, basis, pins, error))
+        return false;
+    gpu_modes = basis.num_modes;
+    const int expected = tilt == 0.0 ? 3 : 1;
+    if (cpu_modes != expected || gpu_modes != expected || static_cast<int>(pins.size()) != expected) {
+        error = "Incorrect rank of the two oblique roller planes: CPU " + std::to_string(cpu_modes)
+              + ", GPU " + std::to_string(gpu_modes) + ", expected " + std::to_string(expected);
+        return false;
+    }
+    // With nonparallel normals the only admissible motion is uniform translation along their intersection.
+    if (tilt != 0.0) {
+        const auto &cpu = space.components.front().rbm_basis_m_orthonormal.front();
+        double cpu_z = cpu[fes.DofToVDof(0,2)], gpu_z = 0.0;
+        std::vector<double> gpu(fes.GetVSize());
+        for (size_t j=0; j<basis.dofs.size(); ++j) gpu[basis.dofs[j]] = basis.r[j];
+        const double *q0 = frames.data();
+        for (int c=0;c<3;++c) gpu_z += q0[3*c+2]*gpu[fes.DofToVDof(0,c)];
+        if (!(std::abs(cpu_z)>0.0 && std::abs(gpu_z)>0.0)) { error="Missing roller intersection translation"; return false; }
+        for (int v=0;v<fes.GetNDofs();++v) for (int a=0;a<3;++a) {
+            double lab = 0.0;
+            for (int c=0;c<3;++c) lab += frames[9u*size_t(v)+3*c+a]*gpu[fes.DofToVDof(v,c)];
+            const double reference = a==2 ? 1.0 : 0.0;
+            if (std::abs(cpu[fes.DofToVDof(v,a)]/cpu_z-reference)>1e-7 || std::abs(lab/gpu_z-reference)>1e-7) {
+                error="Wrong physical motion preserved by two nonparallel roller planes";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /// Probe 3: libCEED PA (Hex27 LOR, Tet10/Prism15 p-MG) + Dual-Path Hypre 3.1.0 GPU BoomerAMG!
+// Cross-check the compact P2 basis against a separately assembled, rotated consistent mass.
+bool probe_component_basis_storage(std::string &json, std::string &error)
+{
+    int cpu[2]{}, gpu[2]{};
+    if (!probe_nearly_parallel_roller_planes(0.0, cpu[0], gpu[0], error) ||
+        !probe_nearly_parallel_roller_planes(1e-7, cpu[1], gpu[1], error)) return false;
+    constexpr int body_count = 24;
+    constexpr double side = 20e-9;
+    std::vector<std::unique_ptr<mfem::Mesh>> bodies;
+    std::vector<mfem::Mesh *> parts;
+    for (int c = 0; c < body_count; ++c) {
+        bodies.push_back(make_probe_box_mesh(1,1,1,side,side,side,mfem::Element::TETRAHEDRON,3*c*side,0,0,1));
+        parts.push_back(bodies.back().get());
+    }
+    mfem::Mesh combined(parts.data(), body_count);
+    MechanicalSubMeshSpace space;
+    if (!build_probe_submesh(combined, {1u}, {}, 2, space, error)) return false;
+    FemElasticOperators ops;
+    if (!ops.initialize(space, {make_probe_iso_material(1u, false)}, MechanicalConstraintSet{}, false, false, error) ||
+        !ops.assemble_base_matrices(error)) return false;
+    auto &mesh = *space.submesh;
+    const auto &fes = ops.u_fespace();
+    const int n = fes.GetVSize(), nc = 3*mesh.GetNV();
+    std::vector<int> body(n, -1), expected(body_count), found(body_count);
+    std::vector<uint8_t> essential(n);
+    std::vector<double> q9(size_t(fes.GetNDofs())*9, 0.0);
+    const double h = std::sqrt(0.5);
+    const double oblique[9]={h,0,h,0,1,0,-h,0,h};
+    mfem::Array<int> sdofs;
+    mfem::Vector point(3);
+    for (int e = 0; e < mesh.GetNE(); ++e) {
+        fes.GetElementDofs(e, sdofs);
+        const auto &rule = fes.GetFE(e)->GetNodes();
+        auto *trans = mesh.GetElementTransformation(e);
+        for (int i = 0; i < sdofs.Size(); ++i) {
+            trans->Transform(rule.IntPoint(i), point);
+            const int node = sdofs[i], c = int(std::floor(point[0]/(3*side)+0.25));
+            if (c<0 || c>=body_count) { error="Invalid disconnected test geometry"; return false; }
+            expected[c] = c%3==0 ? 6 : (c%3==1 ? 0 : 3);
+            const bool z_translation_only = c == body_count-1;
+            if (z_translation_only) expected[c] = 1;
+            for (int axis = 0; axis < 3; ++axis) {
+                const int v = fes.DofToVDof(node, axis);
+                body[v] = c;
+                const bool on_face = std::abs(point[2]) < side*1.e-10;
+                essential[v] = on_face && (c%3==1 || (c%3==2 && axis==0));
+                if (z_translation_only) {
+                    const double x = point[0]-3*c*side, y = point[1];
+                    const bool x_face = std::min(std::abs(x), std::abs(x-side)) < side*1.e-10;
+                    const bool y_face = std::min(std::abs(y), std::abs(y-side)) < side*1.e-10;
+                    essential[v] = (axis==0 && x_face) || (axis==1 && y_face);
+                }
+                double *Q = q9.data()+size_t(node)*9;
+                if (on_face && c%3==2 && !z_translation_only) std::copy(oblique, oblique+9, Q);
+                else Q[3*axis+axis]=1;
+            }
+        }
+    }
+    // Same physical kernel after a positive rescaling of M. A dimensional cutoff discards these modes.
+    mfem::SparseMatrix mass(ops.mass_matrix());
+    mass *= 1.e-18;
+    HostRigidBodyBasis basis;
+    std::vector<int> pins;
+    if (!build_component_rigid_basis(mesh,fes,mass,essential,&q9,basis,pins,error)) return false;
+    HostUnionCsrData lower, full;
+    build_union_csr_from_mfem(mass,ops.damping_matrix(),ops.stiffness_matrix(),nullptr,&q9,lower,full);
+    std::vector<double> packed;
+    if (!pack_mechanical_coarse_basis(mesh,fes,nc,basis,packed,error)) return false;
+    std::vector<int> fine_at_vertex(nc), coarse_at_fine(n,-1);
+    for (int v=0; v<mesh.GetNV(); ++v) {
+        fes.GetVertexDofs(v, sdofs);
+        for (int a=0;a<3;++a) {
+            const int fine = fes.DofToVDof(sdofs[0],a);
+            fine_at_vertex[3*v+a]=fine; coarse_at_fine[fine]=3*v+a;
+        }
+    }
+    // Exercise the local interpolation rank on free, fixed and Tz-only coarse components.
+    std::vector<int> interpolation_ranks;
+    for (int owner : {0, 1, body_count-1}) {
+        std::vector<RigidModeCoefficients> local_rows;
+        for (int i=0; i<nc; ++i) if (body[fine_at_vertex[i]] == owner) {
+            RigidModeCoefficients row{};
+            for (int k=0; k<6; ++k) row[k] = packed[size_t(k)*nc+i];
+            local_rows.push_back(row);
+        }
+        interpolation_ranks.push_back(6-static_cast<int>(rigid_constraint_kernel(6,local_rows).size()));
+    }
+    std::vector<double> all_fixed(1,1.0);
+    if (!HostRigidBodyBasis{}.coarse_columns(nc, {}, all_fixed, error)) return false;
+    if (interpolation_ranks != std::vector<int>{6,6,6} || !all_fixed.empty()) {
+        error = "Rank-deficient interpolation on free, fixed or single-translation mechanical components";
+        return false;
+    }
+    std::vector<int> last_pin_count(body_count);
+    for (int pin : pins) {
+        if (pin<0 || pin>=n || essential[pin]) { error="Essential/invalid row used as gauge anchor"; return false; }
+        ++last_pin_count[body[pin]];
+    }
+    double gram_error=0, action_error=0, leak=0, coarse_error=0;
+    std::vector<double> x(n), mr(n);
+    for (const auto &block : basis.blocks) {
+        const int rows=block.dof_count, owner=body[basis.dofs[block.first_dof]];
+        found[owner]=block.mode_count;
+        for (int k=0;k<block.mode_count;++k) {
+            const size_t offset=block.basis_offset+size_t(k)*rows;
+            std::fill(x.begin(),x.end(),0.0); std::fill(mr.begin(),mr.end(),0.0);
+            double largest=0;
+            for (int i=0;i<rows;++i) {
+                const int vd=basis.dofs[block.first_dof+i];
+                if (body[vd]!=owner) { error="Rigid basis crosses a vacuum gap"; return false; }
+                x[vd]=basis.r[offset+i]; mr[vd]=basis.mr[offset+i];
+                if (essential[vd]) leak=std::max(leak,std::abs(x[vd]));
+                if (coarse_at_fine[vd]>=0) largest=std::max(largest,std::abs(x[vd]));
+            }
+            if (!(largest>0)) { error="Empty coarse basis on a free component"; return false; }
+            for (int c=0;c<nc;++c) if (body[fine_at_vertex[c]]==owner) {
+                coarse_error=std::max(coarse_error,std::abs(packed[size_t(k)*nc+c]-x[fine_at_vertex[c]]/largest));
+            }
+            double num=0,den=0;
+            for (int vd=0;vd<n;++vd) {
+                double y=0;
+                for (int p=full.offsets[vd];p<full.offsets[vd+1];++p) y+=full.M_val[p]*x[full.columns[p]];
+                num=std::hypot(num,y-mr[vd]); den=std::hypot(den,y);
+            }
+            if (!(den>0)) { error="Empty independent mass action"; return false; }
+            action_error=std::max(action_error,num/den);
+            for (int l=0;l<block.mode_count;++l) {
+                double v=0;
+                for (int i=0;i<rows;++i) v+=basis.r[block.basis_offset+size_t(l)*rows+i]*basis.mr[offset+i];
+                gram_error=std::max(gram_error,std::abs(v-(k==l ? 1.0 : 0.0)));
+            }
+        }
+    }
+    if (found!=expected || last_pin_count!=expected || !std::isfinite(action_error) || !std::isfinite(gram_error)) {
+        error="Incorrect rigid dimensions, gauge anchors or mass metric of disconnected components";
+        return false;
+    }
+    std::ostringstream result;
+    result << std::setprecision(16) << "{\"components\":" << body_count << ",\"modes_per_group\":["
+           << found[0] << ',' << found[1] << ',' << found[2] << "],\"modes\":" << basis.num_modes
+           << ",\"anchors\":" << pins.size() << ",\"ndofs\":" << n << ",\"p1_ndofs\":" << nc
+           << ",\"roller_plane_cpu_modes\":[" << cpu[0] << ',' << cpu[1] << ']'
+           << ",\"roller_plane_gpu_modes\":[" << gpu[0] << ',' << gpu[1] << ']'
+           << ",\"coarse_ranks_free_fixed_z\":[" << interpolation_ranks[0] << ',' << interpolation_ranks[1]
+           << ',' << interpolation_ranks[2] << "],\"physical_modes_z_roller\":" << found.back()
+           << ",\"basis_entries\":" << basis.r.size()+basis.mr.size() << ",\"coarse_entries\":" << packed.size()
+           << ",\"max_mass_gram_error\":" << gram_error << ",\"max_mass_action_error\":" << action_error
+           << ",\"max_essential_leak\":" << leak << ",\"coarse_error\":" << coarse_error << '}';
+    json=result.str();
+    return true;
+}
+
 bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error)
 {
+    std::string component_storage;
+    if (!probe_component_basis_storage(component_storage, error)) return false;
     cudaStream_t stream = nullptr;
     if (!check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream", error)) return false;
 
@@ -4593,9 +4382,19 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
         MechanicalSubMeshSpace ms;
         if (!build_probe_submesh(*mesh, {1u}, {1u}, 1, ms, error)) { cudaStreamDestroy(stream); return false; }
         auto mat = make_probe_iso_material(1u, true);
+        // The CEED fine operator must include each volumetric, sponge and impedance contribution once.
+        mat.eta_m_per_s = 2.0e11;
+        ElasticRegionMaterial::SpongeAblProfile abl{};
+        abl.eta_max_per_s = 3.0e12;
+        abl.thickness_m = 20e-9;
+        abl.exponent = 2.0;
+        abl.face_mask = 1u << 1;
+        mat.sponge_abls.push_back(abl);
+        mat.has_sponge_abl = true;
         MechanicalConstraintSet cset{};
         FemElasticOperators ops;
-        if (!init_probe_ops_with_bcs(ms, {mat}, {make_probe_bc_desc(kFemMechBcDirichletClamped, 1u << 0)},
+        if (!init_probe_ops_with_bcs(ms, {mat}, {make_probe_bc_desc(kFemMechBcDirichletClamped, 1u << 0),
+                                      make_probe_bc_desc(kFemMechBcLysmerKuhlemeyer, 1u << 1)},
                                      false, false, cset, ops, error)) {
             cudaStreamDestroy(stream); return false;
         }
@@ -4605,12 +4404,12 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
         build_union_csr_from_mfem(ops.mass_matrix(), ops.damping_matrix(), ops.stiffness_matrix(), nullptr, nullptr, lower, full);
 
         const int n = full.n_dofs; // 5*4*3*3 = 180 > 96 -> true multi-level GPU AMG!
-        const double cM = 1.0e25, cD = 0.0, cK = 1.0;
+        const double cM = 1.0e25, cD = 1.0e12, cK = 1.0;
         mfem::SparseMatrix coarse(n, n);
         for (int r = 0; r < n; ++r) {
             for (int p = full.offsets[static_cast<size_t>(r)]; p < full.offsets[static_cast<size_t>(r + 1)]; ++p) {
                 const int c = full.columns[static_cast<size_t>(p)];
-                double v = cM * full.M_val[static_cast<size_t>(p)] + cK * full.K_val[static_cast<size_t>(p)];
+                double v = cM * full.M_val[p] + cD * full.D_val[p] + cK * full.K_val[p];
                 if (ess[static_cast<size_t>(r)] || ess[static_cast<size_t>(c)]) v = (r == c) ? 1.0 : 0.0;
                 coarse.Set(r, c, v);
             }
@@ -4623,8 +4422,12 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
         hcfg.abs_tol = 1.0e-22;
         hcfg.max_pcg_iters = 200u;
 
+        CeedElasticOperator ceed;
+        if (!ceed.initialize(*ms.submesh, ops.u_fespace(), {{1, mat}}, ess, cM, cD, cK, stream, error)) {
+            cudaStreamDestroy(stream); return false;
+        }
         HypreElasticDeviceSolver hsolver;
-        if (!hsolver.initialize(full, coarse, ess, {}, {}, {}, 0, hcfg, cM, cD, cK, nullptr, stream, error)) {
+        if (!hsolver.initialize(full, coarse, ess, {}, {}, {}, 0, hcfg, cM, cD, cK, &ceed, stream, error)) {
             cudaStreamDestroy(stream); return false;
         }
         path1_relax = hsolver.coarse_relax_type();
@@ -4673,6 +4476,9 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
     // (a) 2 disconnected free bodies -> 12 RBMs (> 96 DOFs so true multi-level AMG migrates to GPU!)
     int p2_2body_rbm = 0, p2_1body_rbm = 0, p2_roller_rbm = 0, path2_relax = 0;
     double p2_2body_parity = 0.0, p2_2body_orth = 0.0, p2_roller_leak = 0.0;
+    double roller_load_work = 0.0;
+    double measured_residual = 0.0, independent_residual = 0.0;
+    bool rejects_unbalanced_direct = false, rejects_unbalanced_amg = false;
     uint64_t p2_h2d = 0, p2_d2h = 0, p2_sync = 0;
     {
         auto b1 = make_probe_box_mesh(2, 2, 2, 20e-9, 20e-9, 20e-9, mfem::Element::TETRAHEDRON, 0.0, 0.0, 0.0, 1);
@@ -4755,6 +4561,30 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
         std::vector<double> hx(static_cast<size_t>(n)), href(static_cast<size_t>(n));
         cudaMemcpy(hx.data(), d_x, static_cast<size_t>(n) * sizeof(double), cudaMemcpyDeviceToHost);
         cudaMemcpy(href.data(), d_xref, static_cast<size_t>(n) * sizeof(double), cudaMemcpyDeviceToHost);
+        measured_residual = cres.true_rel_residual;
+        double load_norm = 0.0, residual_norm = 0.0;
+        for (int i = 0; i < n; ++i) {
+            double residual = h_b[i];
+            for (int j = full.offsets[i]; j < full.offsets[i+1]; ++j)
+                residual -= full.K_val[j] * href[full.columns[j]];
+            load_norm = std::hypot(load_norm, h_b[i]);
+            residual_norm = std::hypot(residual_norm, residual);
+        }
+        independent_residual = residual_norm / load_norm;
+        // Opposite forces on disconnected bodies cannot equilibrate each other.
+        std::fill(h_b.begin(), h_b.end(), 0.0);
+        for (int sd = 0; sd < combined.GetNV(); ++sd)
+            h_b[ops.u_fespace().DofToVDof(sd, 0)] = combined.GetVertex(sd)[0] < 35e-9 ? 1e-12 : -1e-12;
+        if (!check_cuda(cudaMemcpyAsync(d_b, h_b.data(), n * sizeof(double), cudaMemcpyHostToDevice, stream),
+                        "upload incompatible load", error)) {
+            cudaFree(d_b); cudaFree(d_x); cudaFree(d_xref); cudaStreamDestroy(stream); return false;
+        }
+        std::string expected;
+        rejects_unbalanced_direct = !ref.solve(d_b, d_xref, false, 1.0, 0.0, 0.0, 1.0, false,
+            false, false, stream, nullptr, cres, expected) && expected.find("fredholm") != std::string::npos;
+        expected.clear();
+        rejects_unbalanced_amg = !hsolver.solve(d_b, d_x, false, stream, nullptr, hres, expected) &&
+                                 expected.find("fredholm") != std::string::npos;
         cudaFree(d_b); cudaFree(d_x); cudaFree(d_xref);
 
         double d2 = 0.0, r2 = 0.0;
@@ -4810,7 +4640,19 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
         build_union_csr_from_mfem(ops.mass_matrix(), ops.damping_matrix(), ops.stiffness_matrix(), nullptr, &rQ, r_lower, r_full);
         const int n = ops.n_vdofs();
         std::vector<double> h_b_lab(static_cast<size_t>(n), 0.0);
-        for (int i = 0; i < n; ++i) h_b_lab[static_cast<size_t>(i)] = std::sin(0.31 * (i + 1)) * 1.0e-7;
+        // A collinear force pair has zero resultant and moment about any origin.
+        mfem::Array<int> vertices, a_dofs, b_dofs;
+        ms.submesh->GetElementVertices(0, vertices);
+        const double *a = ms.submesh->GetVertex(vertices[0]);
+        const double *b = ms.submesh->GetVertex(vertices[1]);
+        const double length = std::hypot(b[0]-a[0], b[1]-a[1], b[2]-a[2]);
+        ops.u_fespace().GetVertexDofs(vertices[0], a_dofs);
+        ops.u_fespace().GetVertexDofs(vertices[1], b_dofs);
+        for (int c = 0; c < 3; ++c) {
+            const double force = 1.0e-7 * (b[c] - a[c]) / length;
+            h_b_lab[ops.u_fespace().DofToVDof(a_dofs[0], c)] = -force;
+            h_b_lab[ops.u_fespace().DofToVDof(b_dofs[0], c)] = force;
+        }
         double *d_bl = nullptr, *d_br = nullptr, *d_xr = nullptr, *d_xl = nullptr, *d_Q = nullptr;
         gpu_upload_vector(h_b_lab, &d_bl, "bl", error);
         gpu_upload_vector(rQ, &d_Q, "rQ", error);
@@ -4837,7 +4679,13 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
 
         double u_norm = 0.0;
         for (double v : h_xl) u_norm += v * v;
-        u_norm = std::max(std::sqrt(u_norm), 1.0e-30);
+        u_norm = std::sqrt(u_norm);
+        roller_load_work = std::inner_product(h_xl.begin(), h_xl.end(), h_b_lab.begin(), 0.0);
+        if (!(u_norm > 0.0) || !(roller_load_work > 0.0) || !std::isfinite(roller_load_work)) {
+            error = "Oblique-roller probe expected positive elastic work from the balanced force pair";
+            cudaStreamDestroy(stream);
+            return false;
+        }
         p2_roller_leak = 0.0;
         for (int sd = 0; sd < ops.n_scalar_dofs(); ++sd) {
             if (r_ess[static_cast<size_t>(3 * sd + 0)] != 0u) {
@@ -4859,6 +4707,7 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
     std::ostringstream js;
     js << std::setprecision(16)
        << "{\"ok\":true"
+       << ",\"component_basis_storage\":" << component_storage
        << ",\"ceed_hex27_pa_rel_err\":" << hex27_err
        << ",\"ceed_hex27_lor_used\":" << (hex27_lor ? "true" : "false")
        << ",\"ceed_tet10_pmg_rel_err\":" << tet10_err
@@ -4870,10 +4719,15 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
        << ",\"path1_dyn_hot_loop_host_sync_count\":" << p1_sync
        << ",\"path2_qs_2body_rbm_count\":" << p2_2body_rbm
        << ",\"path2_qs_2body_cpu_gpu_parity\":" << p2_2body_parity
+       << ",\"direct_measured_residual\":" << measured_residual
+       << ",\"direct_independent_residual\":" << independent_residual
+       << ",\"direct_rejects_unbalanced\":" << (rejects_unbalanced_direct ? "true" : "false")
+       << ",\"amg_rejects_unbalanced\":" << (rejects_unbalanced_amg ? "true" : "false")
        << ",\"path2_qs_2body_rbm_orth\":" << p2_2body_orth
        << ",\"path2_qs_1body_rbm_count\":" << p2_1body_rbm
        << ",\"path2_qs_roller_rbm_count\":" << p2_roller_rbm
        << ",\"path2_qs_roller_normal_leak\":" << p2_roller_leak
+       << ",\"path2_qs_roller_load_work_j\":" << roller_load_work
        << ",\"path2_qs_amg_coarse_relax_type\":" << path2_relax
        << ",\"path2_qs_hot_loop_h2d_bytes\":" << p2_h2d
        << ",\"path2_qs_hot_loop_d2h_bytes\":" << p2_d2h
@@ -4882,6 +4736,542 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
        << ",\"receipt_has_frozen_pcg\":" << (has_frozen ? "true" : "false")
        << "}";
     out_json = js.str();
+    return true;
+}
+
+// A single affine tetrahedron with unit nodal magnetizations and a nonuniform P1
+// interpolant. The affine P1 shear and the nonuniform P2 shear have the same
+// total coupling (3/20 after normalization) but different projected nodal moments.
+bool probe_tet_magnetoelastic_moments(int order, cudaStream_t stream,
+    std::array<double, 6> &result, std::string &error)
+{
+    mfem::Mesh mesh(3, 4, 1, 0, 3);
+    const double vertices[4][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    for (const auto &vertex : vertices) mesh.AddVertex(vertex);
+    mesh.AddTet(0, 1, 2, 3, 1);
+    mesh.FinalizeTetMesh(1, 0, true);
+
+    MechanicalSubMeshSpace ms;
+    if (!build_probe_submesh(mesh, {1u}, {1u}, order, ms, error)) return false;
+    auto mat = make_probe_iso_material(1u, true, 10.0, 0.25, 1.0);
+    mat.has_kelvin_voigt = true;
+    mat.eta_lab[5][5] = 2.0;
+    mat.rayleigh_beta_s = 0.5;
+    mat.b1_j_m3 = 0.0;
+    mat.b2_j_m3 = 1.0;
+    mat.include_lattice_rotation = false;
+    MechanicalConstraintSet constraints;
+    FemElasticOperators ops;
+    if (!init_probe_ops_with_bcs(ms, {mat}, {}, false, false, constraints, ops, error)) return false;
+
+    const auto &fes = ops.u_fespace();
+    const int nd = fes.GetVSize();
+    const double volume = mesh.GetElementVolume(0);
+    const std::vector<double> pvol(4, volume / 4.0);
+    MechDeviceCsrTriple triple;
+    DeviceFieldReconData recon;
+    if (!build_device_csr_triple(ops, pvol, triple, error) ||
+        !build_device_field_recon_data(ms.submesh->GetNV(), recon, error)) return false;
+
+    // Layout [m_soa, u, v, f, H_soa, E]. The same kernel paths serve steps and output.
+    constexpr double gamma = 1.0e-3;
+    std::vector<double> data(25 + 3 * nd, 0.0);
+    data[0] = 1.0;
+    for (int a = 1; a < 4; ++a) data[4 + a] = 1.0;
+    mfem::Vector u(data.data() + 12, nd), v(data.data() + 12 + nd, nd);
+    mfem::Array<int> dofs;
+    fes.GetElementDofs(0, dofs);
+    const auto &nodes = fes.GetFE(0)->GetNodes();
+    auto *tr = ms.submesh->GetElementTransformation(0);
+    mfem::Vector x(3);
+    for (int j = 0; j < dofs.Size(); ++j) {
+        tr->Transform(nodes.IntPoint(j), x);
+        const double correction = order == 2 ? x(0) - 0.5 * x(1) : 0.0;
+        u(fes.DofToVDof(dofs[j], 0)) = gamma * x(1) * (1.0 + correction);
+        v(fes.DofToVDof(dofs[j], 0)) = 0.25 * x(1);
+    }
+    MechanicalFieldSnapshotBuffers cpu_fields;
+    if (!ops.reconstruct_mechanical_fields(data.data(), 4, u, v, false, cpu_fields, error)) return false;
+
+    double *raw = nullptr;
+    if (!gpu_upload_vector(data, &raw, "tet coupling moment inputs", error)) return false;
+    std::unique_ptr<double, decltype(&cudaFree)> device(raw, &cudaFree);
+    double *mx = raw, *my = mx + 4, *mz = my + 4, *du = mz + 4;
+    double *dv = du + nd, *df = dv + nd, *dh = df + nd, *energy = dh + 12;
+    launch_device_csr_triple_f_mel_kernel(triple, mx, my, mz, df, stream);
+    launch_device_csr_triple_h_mel_kernel(triple, mx, my, mz, du, dh, dh + 4, dh + 8, energy, stream);
+    launch_reconstruct_mechanical_fields_kernel(recon, triple, mx, my, mz, du, dv, stream);
+    std::array<double, 4> density{};
+    std::array<double, 24> sigma{};
+    if (!check_cuda(cudaMemcpyAsync(data.data(), raw, data.size() * sizeof(double), cudaMemcpyDeviceToHost, stream), "tet coupling results", error) ||
+        !check_cuda(cudaMemcpyAsync(density.data(), recon.d_out_eden_mel, 4 * sizeof(double), cudaMemcpyDeviceToHost, stream), "tet energy map", error) ||
+        !check_cuda(cudaMemcpyAsync(sigma.data(), recon.d_out_sigma6, sizeof(sigma), cudaMemcpyDeviceToHost, stream), "tet total stress map", error) ||
+        !check_cuda(cudaStreamSynchronize(stream), "tet coupling quadrature", error)) return false;
+
+    const double *f = data.data() + 12 + 2 * nd, *h = f + nd;
+    result = {};
+    result[0] = data.back() / (gamma * volume);
+    for (int j = 0; j < nd; ++j) result[1] -= u(j) * f[j] / (gamma * volume);
+    for (int mv = 0; mv < 4; ++mv) {
+        const auto pv = ms.mech_vertex_to_parent[mv];
+        const auto *vertex = mesh.GetVertex(pv);
+        // P2 engineering shear is gamma*(1 + lambda_1 - lambda_2). Integrating
+        // barycentric monomials with the nodal weight gives the corrections below.
+        const double sign = order == 2 ? vertex[0] - vertex[1] : 0.0;
+        const double magnetic_stress = pv == 0 ? 1.0 / 5.0 : 2.0 / 15.0;
+        const double expected_density = magnetic_stress + sign / 42.0;
+        result[2] += density[mv] / (4.0 * gamma);
+        result[3] = std::max({result[3], std::abs(density[mv] - cpu_fields.eden_mel[mv]) / gamma,
+            std::abs(density[mv] / gamma - expected_density),
+            std::abs(cpu_fields.eden_mel[mv] / gamma - expected_density)});
+        const double expected_xy = 4.0 * gamma * (1.0 + sign / 5.0) + magnetic_stress + (2.0 + 0.5 * 4.0) * 0.25;
+        result[5] = std::max({result[5], std::abs(sigma[6*mv+5] - expected_xy),
+            std::abs(cpu_fields.sigma_6[6*mv+5] - expected_xy)});
+        const double hx = (pv == 0 ? -0.6 : -0.8) - sign / 6.0;
+        const double hy = (pv == 0 ? -0.4 : -0.2) - sign / 30.0;
+        const double h_scale = kMu0 * mat.ms_a_m / gamma;
+        result[4] = std::max({result[4], std::abs(h_scale * h[pv] - hx),
+            std::abs(h_scale * h[4 + pv] - hy), std::abs(h_scale * h[8 + pv])});
+    }
+    return true;
+}
+
+// A trilinear Hex8 displacement with fluctuating dilatation and zero mean divergence.
+// Its B-bar bulk energy vanishes, while kinematic strain and magnetostrictive stress remain physical.
+bool probe_bbar_energy_and_stress(cudaStream_t stream, double &max_error, std::string &error)
+{
+    auto mesh = make_probe_box_mesh(1, 1, 1, 1.0, 1.0, 1.0, mfem::Element::HEXAHEDRON);
+    MechanicalSubMeshSpace space;
+    if (!build_probe_submesh(*mesh, {1}, {1}, 1, space, error)) return false;
+    auto mat = make_probe_iso_material(1, true, 30.0, 0.48, 1.0);
+    mat.b1_j_m3 = 0.2;
+    mat.b2_j_m3 = 0.0;
+    mat.eta_lab = mat.c_lab;
+    mat.has_kelvin_voigt = true;
+    mat.rayleigh_beta_s = 0.5;
+    MechanicalConstraintSet constraints;
+    FemElasticOperators ops;
+    if (!init_probe_ops_with_bcs(space, {mat}, {}, false, false, constraints, ops, error)) return false;
+    constexpr int np = 8;
+    const int nd = ops.n_vdofs();
+    const double amplitude = 0.01, rate = 0.2;
+    std::vector<double> inputs(3 * np + 2 * nd, 0.0);
+    std::fill_n(inputs.data(), np, 1.0);
+    mfem::Vector u(inputs.data() + 3*np, nd), v(inputs.data() + 3*np + nd, nd);
+    for (int j = 0; j < np; ++j) {
+        const auto *x = space.submesh->GetVertex(j);
+        const int ux = ops.u_fespace().DofToVDof(j, 0);
+        u(ux) = amplitude * x[0] * (x[1] - 0.5);
+        v(ux) = rate * u(ux);
+    }
+    MechanicalFieldSnapshotBuffers cpu;
+    if (!ops.reconstruct_mechanical_fields(inputs.data(), np, u, v, false, cpu, error)) return false;
+    MechDeviceCsrTriple grid;
+    DeviceFieldReconData out;
+    if (!build_device_csr_triple(ops, {}, grid, error) || !build_device_field_recon_data(np, out, error)) return false;
+    double *raw = nullptr;
+    if (!gpu_upload_vector(inputs, &raw, "B-bar snapshot input", error)) return false;
+    std::unique_ptr<double, decltype(&cudaFree)> device(raw, &cudaFree);
+    launch_reconstruct_mechanical_fields_kernel(out, grid, raw, raw + np, raw + 2*np, raw + 3*np, raw + 3*np + nd, stream);
+    std::array<double, np> energy{};
+    std::array<double, 6*np> strain{}, stress{};
+    if (!check_cuda(cudaMemcpyAsync(energy.data(), out.d_out_eden_el, sizeof(energy), cudaMemcpyDeviceToHost, stream), "B-bar energy density", error) ||
+        !check_cuda(cudaMemcpyAsync(strain.data(), out.d_out_eps6, sizeof(strain), cudaMemcpyDeviceToHost, stream), "B-bar kinematic strain", error) ||
+        !check_cuda(cudaMemcpyAsync(stress.data(), out.d_out_sigma6, sizeof(stress), cudaMemcpyDeviceToHost, stream), "B-bar stress", error) ||
+        !check_cuda(cudaStreamSynchronize(stream), "B-bar snapshot", error)) return false;
+    auto compare = [&](double value, double target, double scale) {
+        max_error = std::isfinite(value) ? std::max(max_error, std::abs(value - target) / scale) : 1.0;
+    };
+    const double shear = mat.c_lab[5][5], energy_scale = shear * amplitude * amplitude;
+    compare(cpu.e_el_j, 2.0 * energy_scale / 9.0, energy_scale);
+    for (int j = 0; j < np; ++j) {
+        const auto *x = space.submesh->GetVertex(j);
+        const double t = (x[1] - 0.5) / 3.0, x_bar = (1.0 + x[0]) / 3.0;
+        const double x2_bar = (1.0 + 2.0*x[0]) / 6.0;
+        const double expected_energy = energy_scale * (1.0/18.0 + 0.5*x2_bar);
+        compare(cpu.eden_el[j], expected_energy, energy_scale);
+        compare(energy[j], expected_energy, energy_scale);
+        compare(strain[6*j], amplitude*t, amplitude);
+        compare(cpu.eps_ten_6[6*j], amplitude*t, amplitude);
+        const double g = shear * amplitude * (1.0 + rate * 1.5);
+        const double dev = (2.0*g*t + mat.b1_j_m3) / 3.0;
+        const double want[6] = {2.0*dev, -dev, -dev, 0.0, 0.0, g*x_bar};
+        for (int c = 0; c < 6; ++c) {
+            compare(cpu.sigma_6[6*j+c], want[c], g);
+            compare(stress[6*j+c], want[c], g);
+        }
+    }
+    return true;
+}
+
+// Three unit Hex8s: uncoupled ferromagnet (3M), active ferromagnet (M), nonmagnetic substrate.
+// A uniform strain gives a constant -de/dmx only in the middle cell. Its contribution
+// to each interface vertex is identical; only the total magnetic moment differs.
+bool probe_magnetic_interface_field(cudaStream_t stream, double &max_error, std::string &error)
+{
+    auto mesh = make_probe_box_mesh(3, 1, 1, 3.0, 1.0, 1.0, mfem::Element::HEXAHEDRON);
+    mfem::Vector center(3);
+    for (int e = 0; e < mesh->GetNE(); ++e) {
+        mesh->GetElementCenter(e, center);
+        mesh->SetAttribute(e, static_cast<int>(center(0)) + 1);
+    }
+    mesh->SetAttributes();
+    const double ms = 4.0e5, gamma = 0.01, b1 = 2.0;
+    auto uncoupled = make_probe_iso_material(1, true);
+    uncoupled.mel_kind = MagnetostrictionKind::None;
+    uncoupled.ms_a_m = 3.0 * ms;
+    auto active = make_probe_iso_material(2, true);
+    active.ms_a_m = ms;
+    active.b1_j_m3 = b1;
+    active.b2_j_m3 = 0.0;
+    const auto substrate = make_probe_iso_material(3, false);
+    const int np = mesh->GetNV();
+    std::vector<double> pvol(np);
+    mfem::Array<int> verts;
+    for (int e = 0; e < mesh->GetNE(); ++e) {
+        if (mesh->GetAttribute(e) == 3) continue;
+        mesh->GetElementVertices(e, verts);
+        for (const int v : verts) pvol[v] += 1.0 / 8.0;
+    }
+    MechanicalSubMeshSpace space;
+    if (!build_probe_submesh(*mesh, {1, 2, 3}, {1, 2}, 1, space, error)) return false;
+    MechanicalConstraintSet constraints;
+    FemElasticOperators ops;
+    if (!init_probe_ops_with_bcs(space, {uncoupled, active, substrate}, {}, false, false, constraints, ops, error)) return false;
+    const int nd = ops.n_vdofs();
+    std::vector<double> data(6 * np + nd + 1, 0.0), cpu(3 * np);
+    std::fill_n(data.data(), np, 1.0);
+    mfem::Vector u(data.data() + 3 * np, nd);
+    for (int v = 0; v < space.submesh->GetNV(); ++v)
+        u(ops.u_fespace().DofToVDof(v, 0)) = gamma * space.submesh->GetVertex(v)[0];
+    const double scale = kMu0 * ms / (2.0 * b1 * gamma);
+    std::vector<double> dg0(mesh->GetNE());
+    for (int e = 0; e < mesh->GetNE(); ++e)
+        dg0[e] = mesh->GetAttribute(e) == 1 ? 3.0 * ms : (mesh->GetAttribute(e) == 2 ? ms : 17.0 * ms);
+    for (bool use_dg0 : {false, true}) {
+        if (use_dg0) {
+            SpatialMagneticFieldViews fields{};
+            fields.ms_elem = dg0.data(); fields.ms_elem_len = static_cast<uint32_t>(dg0.size());
+            ops.set_spatial_magnetic_fields(fields);
+        }
+        for (const auto &volumes : {pvol, std::vector<double>{}}) {
+            double energy = 0.0;
+            if (!ops.project_adjoint_h_mel(data.data(), np, volumes, u, cpu.data(), energy, error)) return false;
+            MechDeviceCsrTriple grid;
+            if (!build_device_csr_triple(ops, volumes, grid, error)) return false;
+            double *raw = nullptr;
+            if (!gpu_upload_vector(data, &raw, "magnetic interface inputs", error)) return false;
+            std::unique_ptr<double, decltype(&cudaFree)> device(raw, &cudaFree);
+            double *gpu = raw + 3 * np + nd;
+            launch_device_csr_triple_h_mel_kernel(grid, raw, raw + np, raw + 2 * np, raw + 3 * np,
+                gpu, gpu + np, gpu + 2 * np, gpu + 3 * np, stream);
+            std::vector<double> field(3 * np);
+            if (!check_cuda(cudaMemcpyAsync(field.data(), gpu, field.size()*sizeof(double), cudaMemcpyDeviceToHost, stream),
+                            "magnetic interface field", error) || !check_cuda(cudaStreamSynchronize(stream), "magnetic interface field", error)) return false;
+            for (int v = 0; v < np; ++v) {
+                const int x = static_cast<int>(std::lround(mesh->GetVertex(v)[0]));
+                const double expected = x == 1 ? -0.25 : (x == 2 ? -1.0 : 0.0);
+                for (int c = 0; c < 3; ++c) {
+                    const double target = c == 0 ? expected : 0.0;
+                    for (double value : {cpu[c*np+v], field[c*np+v]}) {
+                        if (!std::isfinite(value)) { error = "Nonfinite interface H_mel"; return false; }
+                        max_error = std::max(max_error, std::abs(scale * value - target));
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Compare each discrete derivative and output with an independently assembled CPU
+// reference, including a rotation-only region and a passive mechanical neighbour.
+bool probe_coupling_quadrature_parity(mfem::Element::Type type, int order, cudaStream_t stream,
+    double &max_error, std::string &error)
+{
+    auto mesh = make_probe_box_mesh(3, 1, 1, 3.0, 1.0, 1.0, type);
+    mfem::Vector center(3);
+    for (int e = 0; e < mesh->GetNE(); ++e) {
+        mesh->GetElementCenter(e, center);
+        mesh->SetAttribute(e, center(0) < 1.0 ? 1 : (center(0) < 2.0 ? 2 : 3));
+    }
+    mesh->SetAttributes();
+    MechanicalSubMeshSpace space;
+    if (!build_probe_submesh(*mesh, {1, 2, 3}, {1, 2}, order, space, error)) return false;
+    auto first = make_probe_iso_material(1, true, 30, 0.25, 2);
+    first.b1_j_m3 = 2.3; first.b2_j_m3 = -1.7; first.include_lattice_rotation = true;
+    const double angle = 0.37;
+    first.crystal_rotation = {{{std::cos(angle), -std::sin(angle), 0},
+        {std::sin(angle), std::cos(angle), 0}, {0, 0, 1}}};
+    first.bond_m_sigma = compute_bond_m_sigma(first.crystal_rotation);
+    first.magnetic_cubic_axes = Mat3{{{0.6, -0.8, 0}, {0.8, 0.6, 0}, {0, 0, 1}}};
+    auto second = first;
+    second.element_marker = 2;
+    second.mel_kind = MagnetostrictionKind::None;
+    auto passive = make_probe_iso_material(3, false, 40, 0.25, 3);
+    MechanicalConstraintSet constraints;
+    FemElasticOperators ops;
+    if (!init_probe_ops_with_bcs(space, {first, second, passive}, {}, false, false, constraints, ops, error)) return false;
+    const int np = mesh->GetNV(), nd = ops.n_vdofs(), ne = mesh->GetNE();
+    std::vector<double> m(3 * np), pvol(np), ms(np), ms_elem(ne), ku2(np), kc1(np), kc2(np), kc3(np), ax(np), ay(np), az(np);
+    for (int a = 0; a < np; ++a) {
+        const double t = 0.31 * (a + 1);
+        m[a] = std::cos(t); m[np + a] = std::sin(t) * std::cos(2*t); m[2*np + a] = std::sin(t) * std::sin(2*t);
+        ms[a] = 4.0e5 + 2.0e4 * a;
+        ku2[a] = 0.6 + 0.04 * a; kc1[a] = -0.5 + 0.07 * a;
+        kc2[a] = 4.1 - 0.16 * a; kc3[a] = -3.1 + 0.09 * a;
+        ax[a] = 0.4 + std::sin(t); ay[a] = 0.3 + std::cos(t); az[a] = 1.0;
+    }
+    mfem::Array<int> ev;
+    for (int e = 0; e < ne; ++e) {
+        mesh->GetElementVertices(e, ev);
+        if (mesh->GetAttribute(e) != 3)
+            for (const int a : ev) pvol[a] += mesh->GetElementVolume(e) / ev.Size();
+        ms_elem[e] = 7.0e5 + 3.0e4 * e;
+    }
+    SpatialMagneticFieldViews fields{};
+    fields.ms_node = ms.data(); fields.ms_node_len = np;
+    if (order == 2) { fields.ms_elem = ms_elem.data(); fields.ms_elem_len = ne; }
+    fields.ku2_node = ku2.data(); fields.ku2_node_len = np;
+    fields.kc1_node = kc1.data(); fields.kc1_node_len = np;
+    fields.kc2_node = kc2.data(); fields.kc2_node_len = np;
+    fields.kc3_node = kc3.data(); fields.kc3_node_len = np;
+    fields.ea_x_node = ax.data(); fields.ea_y_node = ay.data(); fields.ea_z_node = az.data(); fields.ea_node_len = np;
+    ops.set_spatial_magnetic_fields(fields);
+    mfem::Vector u(nd), v(nd), force;
+    for (int j = 0; j < nd; ++j) {
+        u(j) = 0.03 * std::sin(0.39 * (j + 1));
+        v(j) = 0.05 * std::cos(0.47 * (j + 1));
+    }
+    std::vector<double> field(3 * np);
+    MechanicalFieldSnapshotBuffers maps;
+    double energy = 0.0;
+    if (!ops.assemble_magnetoelastic_rhs(m.data(), np, force, error) ||
+        !ops.project_adjoint_h_mel(m.data(), np, pvol, u, field.data(), energy, error) ||
+        !ops.reconstruct_mechanical_fields(m.data(), np, u, v, false, maps, error) ||
+        !ops.assemble_rotational_stiffness(m.data(), np, error)) return false;
+
+    MechDeviceCsrTriple grid;
+    DeviceFieldReconData out;
+    DeviceKrotTable rot;
+    HostUnionCsrData lower, full;
+    build_union_csr_from_mfem(ops.mass_matrix(), ops.damping_matrix(), ops.stiffness_matrix(),
+        ops.k_rot_matrix(), nullptr, lower, full, &ops.u_fespace());
+    if (!build_device_csr_triple(ops, pvol, grid, error) ||
+        !build_device_field_recon_data(space.submesh->GetNV(), out, error) ||
+        !build_device_krot_table(ops, full, lower, full, rot, error)) return false;
+    if (!rot.enabled || full.Krot_val.empty()) { error = "Missing spatial rotational stiffness in probe"; return false; }
+    if (rot.solver_full_indices() != rot.d_elem_lab_full_csr_idx || lower.Krot_val.empty()) {
+        error = "The rotational stiffness probe requires a shared full scatter and a lower triangle";
+        return false;
+    }
+    const size_t nnz = full.Krot_val.size();
+    const size_t lower_nnz = lower.Krot_val.size();
+    std::vector<double> packed(6 * np + 3 * nd + 1 + nnz + lower_nnz);
+    std::copy(m.begin(), m.end(), packed.begin());
+    std::copy_n(u.GetData(), nd, packed.data() + 3 * np);
+    std::copy_n(v.GetData(), nd, packed.data() + 3 * np + nd);
+    double *raw = nullptr;
+    if (!gpu_upload_vector(packed, &raw, "coupling parity inputs", error)) return false;
+    std::unique_ptr<double, decltype(&cudaFree)> device(raw, &cudaFree);
+    double *my = raw + np, *mz = my + np, *du = mz + np, *dv = du + nd, *df = dv + nd;
+    double *dh = df + nd, *de = dh + 3 * np, *dk = de + 1;
+    launch_device_csr_triple_f_mel_kernel(grid, raw, my, mz, df, stream);
+    launch_device_csr_triple_h_mel_kernel(grid, raw, my, mz, du, dh, dh + np, dh + 2*np, de, stream);
+    launch_reconstruct_mechanical_fields_kernel(out, grid, raw, my, mz, du, dv, stream);
+    launch_assemble_krot_csr_kernel(rot, grid, raw, my, mz, nullptr,
+        rot.d_elem_solver_lower_csr_idx, static_cast<int>(lower_nnz), dk + nnz,
+        rot.d_elem_lab_full_csr_idx, static_cast<int>(nnz), dk, stream);
+    if (!check_cuda(cudaMemcpyAsync(packed.data(), raw, packed.size() * sizeof(double),
+            cudaMemcpyDeviceToHost, stream), "coupling parity readback", error) ||
+        !check_cuda(cudaStreamSynchronize(stream), "coupling parity kernels", error)) return false;
+
+    auto compare = [&](const double *actual, const double *expected, size_t count) {
+        double absolute = 0.0, scale = 0.0;
+        for (size_t j = 0; j < count; ++j) {
+            if (!std::isfinite(actual[j]) || !std::isfinite(expected[j])) { max_error = 1.0; return; }
+            absolute = std::max(absolute, std::abs(actual[j] - expected[j]));
+            scale = std::max(scale, std::abs(expected[j]));
+        }
+        max_error = std::max(max_error, absolute / std::max(scale, 1e-14));
+    };
+    const double *f = packed.data() + 3 * np + 2 * nd, *h = f + nd, *en = h + 3 * np;
+    compare(f, force.GetData(), nd); compare(h, field.data(), 3*np);
+    compare(en, &energy, 1); compare(en + 1, full.Krot_val.data(), nnz);
+    compare(en + 1 + nnz, lower.Krot_val.data(), lower_nnz);
+    const std::pair<const double*, const std::vector<double>*> outputs[] = {
+        {out.d_out_eps6, &maps.eps_ten_6}, {out.d_out_sigma6, &maps.sigma_6},
+        {out.d_out_eden_el, &maps.eden_el}, {out.d_out_eden_mel, &maps.eden_mel},
+        {out.d_out_eden_kin, &maps.eden_kin_el}, {out.d_out_omega3, &maps.omega_rot_3},
+        {out.d_out_sigma_rot3, &maps.sigma_rot_3},
+    };
+    for (const auto &[ptr, expected] : outputs) {
+        std::vector<double> values(expected->size());
+        if (!check_cuda(cudaMemcpy(values.data(), ptr, values.size()*sizeof(double), cudaMemcpyDeviceToHost),
+                "coupling parity field map", error)) return false;
+        compare(values.data(), expected->data(), values.size());
+    }
+    return true;
+}
+
+// Six geometric rigid modes in a nine-DOF component. The Hessian rotates its
+// positive eigenspace and changes rank between solves on the same GPU projector.
+bool probe_gpu_rigid_curvature(cudaStream_t stream, double &max_error, std::string &error)
+{
+    constexpr int n = 9, modes = 6;
+    HostUnionCsrData full;
+    full.n_dofs = n;
+    for (int i = 0; i < n; ++i) {
+        full.offsets.push_back(i*n);
+        for (int j = 0; j < n; ++j) full.columns.push_back(j);
+    }
+    full.offsets.push_back(n*n);
+    full.Krot_val.resize(n*n);
+    std::vector<double> basis(n*modes);
+    for (int k = 0; k < modes; ++k) basis[k*n+k] = 1.0;
+    RigidBodyProjector projector;
+    if (!projector.initialize(full, basis, basis, modes, error)) return false;
+    struct ProbeMemory {
+        int *off = nullptr, *col = nullptr;
+        uint8_t *ess = nullptr, *pins = nullptr;
+        double *k = nullptr, *v = nullptr;
+        ~ProbeMemory() { cudaFree(off); cudaFree(col); cudaFree(ess); cudaFree(pins); cudaFree(k); cudaFree(v); }
+    } d;
+    if (!gpu_upload_vector(full.offsets, &d.off, "rigid probe rows", error) ||
+        !gpu_upload_vector(full.columns, &d.col, "rigid probe columns", error) ||
+        !gpu_alloc_zero(n, &d.ess, "rigid probe essential", error) ||
+        !gpu_alloc_zero(n, &d.pins, "rigid probe gauge", error) ||
+        !gpu_alloc_zero(n*n, &d.k, "rigid probe curvature", error) ||
+        !gpu_alloc_zero(n, &d.v, "rigid probe vector", error)) return false;
+    for (int state = 0; state < 4; ++state) {
+        std::fill(full.Krot_val.begin(), full.Krot_val.end(), 0.0);
+        const double axis[3] = {state == 0 ? 1.0 : 0.6, state == 0 ? 0.0 : 0.8, 0.0};
+        for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+            full.Krot_val[(3+i)*n+3+j] = state == 2 ? 0.0 : double(i == j) - axis[i]*axis[j];
+        }
+        if (state == 3) full.Krot_val[5*n+5] = -1.0;
+        if (!check_cuda(cudaMemcpyAsync(d.k, full.Krot_val.data(), n*n*sizeof(double), cudaMemcpyHostToDevice, stream),
+                "rigid probe matrix", error)) return false;
+        const bool ok = projector.refresh_rotational_kernel(d.off, d.col, d.k, d.ess, d.pins, stream, nullptr, error);
+        if (state == 3) {
+            if (ok || error.find("negative rotational curvature") == std::string::npos) {
+                error = "GPU rigid modes did not detect negative rotational curvature"; return false;
+            }
+            error.clear(); continue;
+        }
+        if (!ok) return false;
+        double v[n] = {0.4, -0.5, 0.1, 0.5, -0.7, 0.8, 2, 1, -3};
+        double expected[n]{0, 0, 0, 0, 0, 0, 2, 1, -3};
+        if (state != 2) {
+            const double dot = axis[0]*v[3] + axis[1]*v[4];
+            for (int i = 0; i < 3; ++i) expected[3+i] = v[3+i] - dot*axis[i];
+        }
+        uint8_t pins[n]{};
+        if (!check_cuda(cudaMemcpyAsync(d.v, v, sizeof(v), cudaMemcpyHostToDevice, stream), "rigid probe input", error) ||
+            !projector.project(d.v, false, stream, error) ||
+            !check_cuda(cudaMemcpyAsync(v, d.v, sizeof(v), cudaMemcpyDeviceToHost, stream), "rigid probe result", error) ||
+            !check_cuda(cudaMemcpyAsync(pins, d.pins, sizeof(pins), cudaMemcpyDeviceToHost, stream), "rigid probe pins", error) ||
+            !check_cuda(cudaStreamSynchronize(stream), "rigid probe synchronization", error)) return false;
+        if (std::count(pins, pins+n, uint8_t{1}) != (state == 2 ? 6 : 4)) {
+            error = "GPU pin count did not follow the rotational nullity"; return false;
+        }
+        for (int i = 0; i < n; ++i) max_error = std::max(max_error, std::abs(v[i] - expected[i]));
+    }
+    projector.release();
+    return true;
+}
+
+bool probe_gpu_weak_rotational_curvature(cudaStream_t stream, std::string &error)
+{
+    const double side = 1e-8;
+    auto mesh = make_probe_box_mesh(1, 1, 1, side, side, side, mfem::Element::HEXAHEDRON);
+    MechanicalSubMeshSpace space;
+    if (!build_probe_submesh(*mesh, {1}, {1}, 1, space, error)) return false;
+    auto material = make_probe_iso_material(1, true, 200e9, 0.29, 7800);
+    material.include_lattice_rotation = true;
+    material.easy_axis_lab = {1, 0, 0};
+    const int np = static_cast<int>(space.n_parent_vertices);
+    const std::vector<double> volume(np, side * side * side / np);
+    std::vector<double> m(3 * np, 0.0);
+    std::fill(m.begin() + 2 * np, m.end(), 1.0);
+    for (double scale : {1.0, 1e-50}) {
+        material.kc1_j_m3 = scale * 5e6;
+        for (double gap : {-0.002, -2e-6, 0.0, 2e-6, 0.002}) {
+            material.ku1_j_m3 = scale * (5e6 - gap);
+            MechanicalConstraintSet constraints;
+            FemElasticOperators ops;
+            if (!init_probe_ops_with_bcs(space, {material}, {}, false, false, constraints, ops, error) ||
+                !ops.assemble_rotational_stiffness(m.data(), np, error)) return false;
+            HostUnionCsrData lower, full;
+            build_union_csr_from_mfem(ops.mass_matrix(), ops.damping_matrix(), ops.stiffness_matrix(),
+                ops.k_rot_matrix(), nullptr, lower, full, &ops.u_fespace());
+            MechDeviceCsrTriple grid;
+            DeviceKrotTable scatter;
+            if (!build_device_csr_triple(ops, volume, grid, error) ||
+                !build_device_krot_table(ops, full, lower, full, scatter, error)) return false;
+            std::vector<uint8_t> essential(full.n_dofs, 0u), pins(full.n_dofs);
+            std::vector<double> rigid, mass_rigid;
+            std::vector<int> pin_ids;
+            int modes = 0;
+            build_multicomponent_rbms_and_pins(*space.submesh, ops.u_fespace(), ops.mass_matrix(), essential,
+                nullptr, false, rigid, mass_rigid, pin_ids, modes);
+            RigidBodyProjector projector;
+            if (!projector.initialize(full, rigid, mass_rigid, modes, error)) return false;
+            struct Buffers {
+                int *offsets = nullptr, *columns = nullptr;
+                uint8_t *essential = nullptr, *pins = nullptr;
+                double *m = nullptr, *krot = nullptr;
+                ~Buffers() { cudaFree(offsets); cudaFree(columns); cudaFree(essential); cudaFree(pins); cudaFree(m); cudaFree(krot); }
+            } d;
+            if (!gpu_upload_vector(full.offsets, &d.offsets, "weak rigid rows", error) ||
+                !gpu_upload_vector(full.columns, &d.columns, "weak rigid columns", error) ||
+                !gpu_upload_vector(essential, &d.essential, "weak rigid constraints", error) ||
+                !gpu_upload_vector(pins, &d.pins, "weak rigid pins", error) ||
+                !gpu_upload_vector(m, &d.m, "weak rigid magnetization", error) ||
+                !gpu_alloc_zero(full.Krot_val.size(), &d.krot, "weak rigid Hessian", error)) return false;
+            launch_assemble_krot_csr_kernel(scatter, grid, d.m, d.m + np, d.m + 2*np, nullptr,
+                nullptr, 0, nullptr, scatter.d_elem_lab_full_csr_idx, static_cast<int>(full.Krot_val.size()), d.krot, stream);
+            const bool ok = projector.refresh_rotational_kernel(d.offsets, d.columns, d.krot, d.essential, d.pins, stream, nullptr, error);
+            if (gap < 0.0) {
+                if (ok || error.find("negative rotational curvature") == std::string::npos) {
+                    error = "GPU accepted a weak negative rotational Hessian: " + error;
+                    return false;
+                }
+                error.clear();
+                continue;
+            }
+            if (!ok || !check_cuda(cudaMemcpyAsync(pins.data(), d.pins, pins.size(), cudaMemcpyDeviceToHost, stream),
+                                   "weak rigid pin readback", error) ||
+                !check_cuda(cudaStreamSynchronize(stream), "weak rigid pin synchronization", error)) return false;
+            if (std::count(pins.begin(), pins.end(), uint8_t{1}) != (gap == 0.0 ? 5 : 4)) {
+                error = "GPU pin count disagrees with diag(2 Kc, 2 (Kc-Ku), 0)";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool probe_static_contact_topology(std::string &error)
+{
+    const double points[][3] = {{0,0,0},{1,0,0},{0,1,0},{0,0,1},{0,0,-1},{0,-1,0},{-1,0,0}};
+    for (int shared = 1; shared <= 3; ++shared) {
+        mfem::Mesh mesh(3, 8-shared, 2, 0, 3);
+        for (int i=0; i<8-shared; ++i) mesh.AddVertex(points[i]);
+        mesh.AddTet(0,1,2,3,1);
+        if (shared==1) mesh.AddTet(0,6,4,5,1);
+        if (shared==2) mesh.AddTet(0,1,5,4,1);
+        if (shared==3) mesh.AddTet(0,2,1,4,1);
+        mesh.FinalizeTetMesh(1,0,true);
+        MechanicalSubMeshSpace space;
+        if (!build_probe_submesh(mesh, {1}, {}, 1, space, error)) return false;
+        const bool ok = space.validate_quasistatic_topology(error);
+        if (ok != (shared == 3) || (!ok && error.find("quasistatic_lower_dimensional_contact") == std::string::npos)) {
+            error = "Unexpected quasistatic contact result for " + std::to_string(shared) + " shared vertices";
+            return false;
+        }
+        error.clear();
+    }
     return true;
 }
 
@@ -4926,8 +5316,11 @@ bool probe_device_csr_triple_fd_and_primal_dual(std::string &out_json, std::stri
             mats[2u] = m2;
         }
 
-        mfem::H1_FECollection fec(1, 3);
-        mfem::FiniteElementSpace u_fes(ms.submesh.get(), &fec, 3, mfem::Ordering::byVDIM);
+        std::vector<ElasticRegionMaterial> regions;
+        for (const auto &[marker, mat] : mats) regions.push_back(mat);
+        FemElasticOperators ops;
+        if (!ops.initialize(ms, regions, MechanicalConstraintSet{}, false, false, error)) return false;
+        const auto &u_fes = ops.u_fespace();
         const int np = mesh->GetNV();
         const int nv = u_fes.GetVSize();
 
@@ -4942,9 +5335,7 @@ bool probe_device_csr_triple_fd_and_primal_dual(std::string &out_json, std::stri
         std::vector<double> pms(static_cast<size_t>(np), 8.0e5);
 
         MechDeviceCsrTriple triple;
-        std::vector<DeviceMelMaterial> dmats;
-        std::unordered_map<uint32_t, int> mk2idx;
-        if (!build_device_csr_triple(ms, u_fes, mats, pvol, pms, np, triple, dmats, mk2idx, error)) return false;
+        if (!build_device_csr_triple(ops, pvol, triple, error)) return false;
 
         std::vector<double> h_mx(np), h_my(np), h_mz(np), h_u(nv);
         for (int i = 0; i < np; ++i) {
@@ -5178,6 +5569,33 @@ bool probe_device_csr_triple_fd_and_primal_dual(std::string &out_json, std::stri
         for (int i = 0; i < n; ++i) pd_mut_err = std::max(pd_mut_err, std::abs(u0(i) - u0_orig(i)));
     }
 
+    std::array<std::array<double, 6>, 2> moments{};
+    for (int order = 1; order <= 2; ++order) {
+        if (!probe_tet_magnetoelastic_moments(order, stream, moments[order - 1], error)) {
+            cudaStreamDestroy(stream);
+            return false;
+        }
+    }
+    double coupling_cpu_error = 0.0;
+    if (!probe_bbar_energy_and_stress(stream, coupling_cpu_error, error) ||
+        !probe_magnetic_interface_field(stream, coupling_cpu_error, error)) {
+        cudaStreamDestroy(stream);
+        return false;
+    }
+    for (auto geometry : {mfem::Element::TETRAHEDRON, mfem::Element::WEDGE, mfem::Element::HEXAHEDRON}) {
+        for (int order = 1; order <= 2; ++order) {
+            if (!probe_coupling_quadrature_parity(geometry, order, stream, coupling_cpu_error, error)) {
+                cudaStreamDestroy(stream);
+                return false;
+            }
+        }
+    }
+    if (!probe_static_contact_topology(error)) { cudaStreamDestroy(stream); return false; }
+    double rigid_curvature_error = 0.0;
+    if (!probe_gpu_rigid_curvature(stream, rigid_curvature_error, error) || !probe_gpu_weak_rotational_curvature(stream, error)) {
+        cudaStreamDestroy(stream);
+        return false;
+    }
     cudaStreamDestroy(stream);
     std::ostringstream js;
     js << std::setprecision(16)
@@ -5189,8 +5607,153 @@ bool probe_device_csr_triple_fd_and_primal_dual(std::string &out_json, std::stri
        << ",\"primal_dual_exact_rel_err\":" << pd_exact_err
        << ",\"primal_dual_inexact_rel_err\":" << pd_inexact_err
        << ",\"primal_dual_trial_mutation_err\":" << pd_mut_err
-       << "}";
+       << ",\"coupling_cpu_quadrature_rel_error\":" << coupling_cpu_error
+       << ",\"rigid_curvature_projection_error\":" << rigid_curvature_error;
+    for (int i = 0; i < 2; ++i) {
+        js << ",\"tet_p" << i + 1 << "_moments\":[";
+        for (size_t j = 0; j < moments[i].size(); ++j) {
+            if (j) js << ",";
+            js << moments[i][j];
+        }
+        js << "]";
+    }
+    js << "}";
     out_json = js.str();
+    return true;
+}
+
+bool probe_scoped_ade_layers(cudaStream_t stream, double &max_error, std::string &error)
+{
+    auto mesh = make_probe_box_mesh(4, 2, 1, 4.0, 2.0, 1.0, mfem::Element::HEXAHEDRON);
+    mfem::Vector center(3);
+    for (int e = 0; e < mesh->GetNE(); ++e) {
+        mesh->GetElementCenter(e, center);
+        mesh->SetAttribute(e, center(1) < 1.0 ? 1 : 2);
+    }
+    mesh->SetAttributes();
+    MechanicalSubMeshSpace space;
+    if (!build_probe_submesh(*mesh, {1,2}, {}, 2, space, error)) return false;
+    const auto a = make_probe_iso_material(1, false, 10.0, 0.25, 2.0);
+    const auto b = make_probe_iso_material(2, false, 50.0, 0.25, 3.0);
+    auto left = make_probe_bc_desc(kFemMechBcAdeCfsPml, (1u << 16) | 1u);
+    left.pml_width_m = 1.25; left.pml_target_reflection = 0.1; left.pml_f0_hz = 0.05;
+    auto right = make_probe_bc_desc(kFemMechBcAdeCfsPml, (2u << 16) | 2u);
+    right.pml_width_m = 0.75; right.pml_target_reflection = 0.01; right.pml_f0_hz = 0.2;
+    AdeCfsPmlConfig config;
+    AdeCfsPmlState pml;
+    MechanicalConstraintSet constraints;
+    FemElasticOperators ops;
+    if (!init_probe_ops_with_bcs(space, {a,b}, {}, false, false, constraints, ops, error) ||
+        !resolve_ade_cfs_pml(space, {a,b}, {left, right}, config, error) ||
+        !pml.initialize(space, ops, config, error)) return false;
+    const int n = ops.n_vdofs();
+    mfem::Vector u(n), v(n), cpu(n), reference(n);
+    u = cpu = reference = 0.0;
+    for (int i = 0; i < n; ++i) v(i) = 0.3 + std::sin(i * 0.7);
+    const double dt = 0.13;
+    pml.advance_memory(u, u, v, v, dt);
+    pml.add_pml_rhs_correction(u, cpu);
+    // Independent Galerkin load: int rho*d*(1-exp(-alpha*dt))*N_a*v_h at each active point.
+    bool hit_a = false, hit_b = false;
+    const auto &fes = ops.u_fespace();
+    for (int e = 0; e < space.submesh->GetNE(); ++e) {
+        const bool first = space.submesh->GetAttribute(e) == 1;
+        const auto &bc = first ? left : right;
+        const auto &mat = first ? a : b;
+        const auto *fe = fes.GetFE(e);
+        auto *tr = space.submesh->GetElementTransformation(e);
+        const auto &rule = mfem::IntRules.Get(fe->GetGeomType(), 2*fe->GetOrder()+tr->OrderW());
+        mfem::Array<int> dofs; fes.GetElementDofs(e, dofs);
+        mfem::Vector x(3), shape(fe->GetDof());
+        for (int q = 0; q < rule.GetNPoints(); ++q) {
+            const auto &ip = rule.IntPoint(q); tr->SetIntPoint(&ip); tr->Transform(ip, x);
+            const double xi = 1.0 - (first ? x(0) : 4.0-x(0)) / bc.pml_width_m;
+            if (xi <= 0.0) continue;
+            if (first) hit_a = true; else hit_b = true;
+            const double d = -2.0 * mat.c_l_m_s * std::log(bc.pml_target_reflection) *
+                             xi*xi*xi / bc.pml_width_m;
+            const double alpha = 2.0 * std::acos(-1.0) * bc.pml_f0_hz * (1.0-xi);
+            const double w = ip.weight * tr->Weight() * mat.density_kg_m3 * d * -std::expm1(-alpha*dt);
+            fe->CalcShape(ip, shape);
+            for (int c = 0; c < 3; ++c) {
+                double vq = 0.0;
+                for (int j = 0; j < dofs.Size(); ++j) vq += shape(j) * v(fes.DofToVDof(dofs[j], c));
+                for (int j = 0; j < dofs.Size(); ++j) reference(fes.DofToVDof(dofs[j], c)) += w * shape(j) * vq;
+            }
+        }
+    }
+    DeviceAdeCfsPmlData device;
+    if (!build_device_pml_data(space, ops, pml, device, error)) return false;
+    std::vector<double> buffers(3 * n);
+    std::copy(v.GetData(), v.GetData()+n, buffers.begin()+n);
+    double *raw = nullptr;
+    if (!gpu_upload_vector(buffers, &raw, "scoped PML probe", error)) return false;
+    std::unique_ptr<double, decltype(&cudaFree)> allocation(raw, &cudaFree);
+    launch_pml_advance_memory_kernel(device, raw, raw, raw+n, raw+n, dt, stream);
+    launch_pml_rhs_correction_kernel(device, raw, raw+2*n, stream);
+    if (!check_cuda(cudaMemcpyAsync(buffers.data(), raw+2*n, n*sizeof(double), cudaMemcpyDeviceToHost, stream),
+                    "scoped PML load", error) || !check_cuda(cudaStreamSynchronize(stream), "scoped PML comparison", error)) return false;
+    const double scale = reference.Normlinf();
+    if (!(scale > 0) || !hit_a || !hit_b) { error = "scoped PML probe has empty support"; return false; }
+    for (int i = 0; i < n; ++i)
+        max_error = std::max({max_error, std::abs(cpu(i)-reference(i))/scale,
+                              std::abs(buffers[i]-reference(i))/scale});
+    // Two perpendicular poles cannot share the uniaxial inertia at a material point.
+    auto corner = left; corner.facet_marker = (1u << 16) | (1u << 2);
+    std::string overlap_error;
+    if (resolve_ade_cfs_pml(space, {a,b}, {left,corner}, config, overlap_error) &&
+        pml.initialize(space, ops, config, overlap_error)) {
+        error = "intersecting PML profiles must be rejected";
+        return false;
+    }
+    if (overlap_error.find("fem_ade_cfs_pml_overlapping_stretches") == std::string::npos) {
+        error = overlap_error;
+        return false;
+    }
+    return true;
+}
+
+bool probe_tabulated_drives(cudaStream_t stream, double &max_error, std::string &error)
+{
+    const std::vector<double> basis{1.0};
+    for (auto policy : {EnvelopeExtrapolationPolicy::Error, EnvelopeExtrapolationPolicy::Zero,
+                        EnvelopeExtrapolationPolicy::Hold}) {
+        for (auto kind : {kFemAcousticDriveIdtSurface, kFemAcousticDriveHarmonicTraction,
+                          kFemAcousticDrivePicosecondLaser}) {
+            FemGpuMechanicsRuntime rt;
+            rt.n_vdofs = rt.n_drives = 1;
+            TabulatedTimeEnvelope table;
+            table.times_s = {0.0, 0.5, 1.0};
+            table.values = {2.0, 3.0, 5.0};
+            table.interpolation = EnvelopeInterpolationPolicy::Previous;
+            table.extrapolation = policy;
+            DeviceAcousticDriveSpec drive{};
+            drive.drive_kind = kind;
+            drive.env_kind = 6;
+            std::vector<double> times, values;
+            pack_tabulated_drive(rt, table, drive, times, values);
+            if (!gpu_upload_vector(std::vector<DeviceAcousticDriveSpec>{drive}, &rt.d_drive_specs, "table spec", error) ||
+                !gpu_upload_vector(basis, &rt.d_drive_spatial_basis, "table basis", error) ||
+                !gpu_upload_vector(times, &rt.d_drive_tab_times, "table times", error) ||
+                !gpu_upload_vector(values, &rt.d_drive_tab_values, "table values", error) ||
+                !gpu_alloc_zero(1, &rt.d_f_ext, "table force", error)) return false;
+            for (double t : {-0.1, 0.0, 0.25, 0.5, 1.0, 1.1}) {
+                double expected = 0.0;
+                std::string cpu_error, device_error;
+                const bool accepted = table.evaluate(t, expected, cpu_error);
+                if (runtime_evaluate_acoustic_drives(rt, t, stream, device_error) != accepted ||
+                    (!accepted && device_error.find("tabulated_envelope_extrapolation_error") == std::string::npos)) {
+                    error = "tabulated FEM drive did not enforce its extrapolation policy";
+                    return false;
+                }
+                if (!accepted) continue;
+                double force = 0.0;
+                if (!check_cuda(cudaMemcpyAsync(&force, rt.d_f_ext, sizeof(force), cudaMemcpyDeviceToHost, stream), "table force", error) ||
+                    !check_cuda(cudaStreamSynchronize(stream), "table comparison", error)) return false;
+                max_error = std::max(max_error, std::abs(force - expected));
+            }
+        }
+    }
     return true;
 }
 
@@ -5248,27 +5811,55 @@ bool probe_gpu_kernels_pml_drives_fdt_cfl_defect_corr(std::string &out_json, std
         }
     }
 
+    double drive_table_error = 0.0;
+    double scoped_pml_error = 0.0;
+    if (!probe_scoped_ade_layers(stream, scoped_pml_error, error) ||
+        !probe_tabulated_drives(stream, drive_table_error, error)) {
+        cudaStreamDestroy(stream);
+        return false;
+    }
+
+    // Check the physical covariance factor before sampling scales it by temperature / dt.
+    for (double scale : {1e-300, 1e-14, 1e300}) {
+        Mat6 eta{}, factor{};
+        eta[0][0] = eta[1][1] = eta[0][1] = eta[1][0] = scale;
+        if (!compute_psd_sqrt_6x6(eta, factor)) {
+            cudaStreamDestroy(stream); error = "rank-one viscosity rejected"; return false;
+        }
+        for (int i = 0; i < 6; ++i) for (int j = 0; j < 6; ++j) {
+            double entry = 0;
+            for (int k = 0; k < 6; ++k)
+                entry += (factor[i][k] / std::sqrt(scale)) * (factor[j][k] / std::sqrt(scale));
+            if (std::abs(entry - eta[i][j]/scale) > 1e-12) {
+                cudaStreamDestroy(stream); error = "incorrect viscosity covariance factor"; return false;
+            }
+        }
+        eta[0][1] = eta[1][0] = 2*scale;
+        if (compute_psd_sqrt_6x6(eta, factor)) {
+            cudaStreamDestroy(stream); error = "indefinite viscosity was accepted"; return false;
+        }
+    }
+
     // 5b. Philox cuRAND quadrature FDT covariance parity vs 2 k_B T D_h / dt!
-    double fdt_rel_err = 0.0;
-    {
-        auto mesh = make_probe_box_mesh(1, 1, 1, 10e-9, 10e-9, 10e-9, mfem::Element::TETRAHEDRON);
+    auto thermal_covariance_error = [&](mfem::Element::Type type, bool projected, double &out_error) {
+        auto mesh = make_probe_box_mesh(1, 1, 1, 10e-9, 10e-9, 10e-9, type);
         MechanicalSubMeshSpace ms;
-        if (!build_probe_submesh(*mesh, {1u}, {1u}, 1, ms, error)) { cudaStreamDestroy(stream); return false; }
+        if (!build_probe_submesh(*mesh, {1u}, {1u}, 1, ms, error)) { return false; }
         auto mat = make_probe_iso_material(1u, false);
-        mat.eta_m_per_s = 2.0e10;
+        mat.eta_m_per_s = projected ? 0.0 : 2.0e10;
         mat.has_kelvin_voigt = true;
-        mat.eta_lab = make_isotropic_voigt(1.0e-2, 0.25); // 10 mPa*s viscosity
+        mat.eta_lab = make_isotropic_voigt(1.0e-2, projected ? 0.48 : 0.25); // 10 mPa*s viscosity
         MechanicalConstraintSet empty{};
         FemElasticOperators ops;
-        if (!ops.initialize(ms, {mat}, empty, false, false, error) || !ops.assemble_base_matrices(error)) {
-            cudaStreamDestroy(stream); return false;
+        if (!ops.initialize(ms, {mat}, empty, projected, projected, error) || !ops.assemble_base_matrices(error)) {
+            return false;
         }
         const int n = ops.n_vdofs();
         const double T = 300.0;
         const double dt = 1.0e-13;
         DevicePhiloxFdtData fdt;
         if (!build_device_philox_fdt_data(ms, ops, T, 0x123456789ABCDEFULL, fdt, error)) {
-            cudaStreamDestroy(stream); return false;
+            return false;
         }
         double *d_f = nullptr;
         gpu_alloc_zero(static_cast<size_t>(n), &d_f, "fdt f", error);
@@ -5299,7 +5890,15 @@ bool probe_gpu_kernels_pml_drives_fdt_cfl_defect_corr(std::string &out_json, std
                 ref_sq += ref * ref;
             }
         }
-        fdt_rel_err = std::sqrt(diff_sq) / std::max(std::sqrt(ref_sq), 1.0e-30);
+        out_error = std::sqrt(diff_sq) / std::max(std::sqrt(ref_sq), 1.0e-30);
+        return true;
+    };
+    double fdt_rel_err = 0.0, fdt_bbar_error = 0.0, fdt_mitc_error = 0.0;
+    if (!thermal_covariance_error(mfem::Element::TETRAHEDRON, false, fdt_rel_err) ||
+        !thermal_covariance_error(mfem::Element::HEXAHEDRON, true, fdt_bbar_error) ||
+        !thermal_covariance_error(mfem::Element::WEDGE, true, fdt_mitc_error)) {
+        cudaStreamDestroy(stream);
+        return false;
     }
 
     // 5c. GPU ADE-CFS-PML absorption (BOTH Central Difference AND 3-pass Generalized-alpha!),
@@ -5476,6 +6075,7 @@ bool probe_gpu_kernels_pml_drives_fdt_cfl_defect_corr(std::string &out_json, std
                 if (!init_probe_ops_with_bcs(ms, {mat_w}, wbcs, false, false, cset, ops, error)) return false;
 
                 AdeCfsPmlConfig pcfg{};
+                AdeCfsPmlState cpu_pml;
                 if (use_pml) {
                     pcfg.enabled = true;
                     pcfg.face_mask = 1u << 1;
@@ -5484,7 +6084,6 @@ bool probe_gpu_kernels_pml_drives_fdt_cfl_defect_corr(std::string &out_json, std
                     pcfg.d_max_per_s = 4.0 * mat_w.c_l_m_s * std::log(1.0e6) / (2.0 * L_pml);
                     pcfg.kappa_max = 1.0;
                     pcfg.alpha_cfs_max_per_s = 0.05 * pcfg.d_max_per_s;
-                    AdeCfsPmlState cpu_pml;
                     if (!cpu_pml.initialize(ms, ops, pcfg, error) ||
                         !cpu_pml.assemble_pml_mass_and_damping_corrections(
                             const_cast<mfem::SparseMatrix &>(ops.mass_matrix()),
@@ -5495,7 +6094,7 @@ bool probe_gpu_kernels_pml_drives_fdt_cfl_defect_corr(std::string &out_json, std
                     }
                 }
                 DeviceAdeCfsPmlData gpml;
-                if (!build_device_pml_data(ms, ops, pcfg, gpml, error)) return false;
+                if (!build_device_pml_data(ms, ops, cpu_pml, gpml, error)) return false;
 
                 std::vector<uint8_t> ess; std::vector<double> u_dir, rQ; bool ho = false, hnz = false;
                 build_roller_transforms_and_essential_mask(ms, ops.u_fespace(), cset, ess, u_dir, rQ, ho, hnz);
@@ -5886,7 +6485,7 @@ bool probe_gpu_kernels_pml_drives_fdt_cfl_defect_corr(std::string &out_json, std
             const auto b_fm = dl_vec(rt.d_f_mel, nv_sz);
             const auto b_fp = dl_vec(rt.d_f_prev, nv_sz);
             const auto b_psi = dl_vec(rt.pml.d_psi_q, psi_sz);
-            const auto b_pv = dl_vec(rt.pml.d_p_v, rt.pml.enabled ? nv_sz : 0u);
+            const auto b_pv = dl_vec(rt.pml.d_p_v, rt.pml.inertia_bytes() / sizeof(double));
             const uint64_t b_cnt = rt.fdt.step_counter;
 
             // Advance 1 real GPU step -> verify genuine state mutation on GPU!
@@ -5900,7 +6499,7 @@ bool probe_gpu_kernels_pml_drives_fdt_cfl_defect_corr(std::string &out_json, std
             const auto m_v = dl_vec(rt.d_v, nv_sz);
             const auto m_a = dl_vec(rt.d_a, nv_sz);
             const auto m_psi = dl_vec(rt.pml.d_psi_q, psi_sz);
-            const auto m_pv = dl_vec(rt.pml.d_p_v, rt.pml.enabled ? nv_sz : 0u);
+            const auto m_pv = dl_vec(rt.pml.d_p_v, rt.pml.inertia_bytes() / sizeof(double));
             const bool mutated = (m_u != b_u) && (m_v != b_v) && (m_a != b_a) &&
                                  (psi_sz == 0u || m_psi != b_psi) &&
                                  (!rt.pml.enabled || m_pv != b_pv) &&
@@ -5937,7 +6536,7 @@ bool probe_gpu_kernels_pml_drives_fdt_cfl_defect_corr(std::string &out_json, std
             const auto r_fm = dl_vec(rt.d_f_mel, nv_sz);
             const auto r_fp = dl_vec(rt.d_f_prev, nv_sz);
             const auto r_psi = dl_vec(rt.pml.d_psi_q, psi_sz);
-            const auto r_pv = dl_vec(rt.pml.d_p_v, rt.pml.enabled ? nv_sz : 0u);
+            const auto r_pv = dl_vec(rt.pml.d_p_v, rt.pml.inertia_bytes() / sizeof(double));
             auto bitwise_eq = [](const std::vector<double> &x, const std::vector<double> &y) {
                 return x.size() == y.size() &&
                        (x.empty() || std::memcmp(x.data(), y.data(), x.size() * sizeof(double)) == 0);
@@ -5981,7 +6580,11 @@ bool probe_gpu_kernels_pml_drives_fdt_cfl_defect_corr(std::string &out_json, std
        << ",\"lk_damped_energy_ratio\":" << lk_ratio
        << ",\"idt_cos_drive_rel_err\":" << idt_err
        << ",\"laser_tau_cool_rel_err\":" << laser_err
+       << ",\"tabulated_drive_error\":" << drive_table_error
+       << ",\"scoped_consistent_pml_error\":" << scoped_pml_error
        << ",\"philox_fdt_rel_err\":" << fdt_rel_err
+       << ",\"philox_fdt_bbar_rel_err\":" << fdt_bbar_error
+       << ",\"philox_fdt_mitc6_rel_err\":" << fdt_mitc_error
        << ",\"central_diff_cfl_capped\":" << (cfl_capped ? "true" : "false")
        << ",\"defect_corr_applied\":" << (defect_corr_applied ? "true" : "false")
        << ",\"defect_corr_delta_norm\":" << defect_corr_delta_norm

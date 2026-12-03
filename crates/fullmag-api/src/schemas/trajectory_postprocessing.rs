@@ -270,6 +270,20 @@ pub struct TrajectoryPostprocessResult {
     pub python_script: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persisted_artifact_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dt_s_effective: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_fft: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psd_unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amplitude_spectrum: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_spectrum: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectrum_quantity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_sampling_method: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

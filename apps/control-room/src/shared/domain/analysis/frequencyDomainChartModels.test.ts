@@ -2213,6 +2213,22 @@ describe("frequencyDomainChartModels", () => {
     });
   });
 
+  it("reads each Cartesian susceptibility component in response / drive order", () => {
+    const tensor = [
+      [[1, 2], [3, 4], [0, 0]],
+      [[-5, 6], [7, -9], [0, 0]],
+      [[0, 0], [0, 0], [0, 0]],
+    ];
+    const model = buildFrequencyResponseChartModel(
+      jsonResource({ points: [{ frequency_hz: 4e9, susceptibility_tensor: tensor }] }),
+      { observables: [{ identity: "susceptibility_tensor", kind: "susceptibility", unit: "1" }] },
+      { includeComplexSusceptibilitySeries: true },
+    );
+    expect(model.points[0]?.susceptibilityReal).toEqual([1, 3, 0, -5, 7, 0, 0, 0, 0]);
+    expect(model.points[0]?.susceptibilityImag).toEqual([2, 4, 0, 6, -9, 0, 0, 0, 0]);
+    expect(model.series.find((s) => s.quantity === "susceptibility-imag")?.points[0]?.y).toBe(-9);
+  });
+
   it("exposes separated chi'(f) and chi''(f) alongside |chi(f)| on response points and optional complex series", () => {
     const resource = jsonResource({
       points: [

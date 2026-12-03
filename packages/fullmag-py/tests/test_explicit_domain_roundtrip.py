@@ -10,6 +10,7 @@ from unittest.mock import patch
 import fullmag as fm
 import fullmag.world as world
 from fullmag.runtime.scene_document import build_scene_document_from_builder, build_builder_from_scene_document, builder_overrides_from_scene_document
+from fullmag.runtime.scene_document_ir import scene_document_to_execution_config
 from fullmag.runtime.script_builder import export_builder_draft, render_scene_document_as_script
 
 SOURCE = """import fullmag as fm
@@ -68,6 +69,26 @@ class ExplicitDomainRoundtripTests(unittest.TestCase):
         after = self.load(render_scene_document_as_script(scene), "after.py")
         self.assertEqual(before.problem.runtime_metadata["mesh_workflow"],
                          after.problem.runtime_metadata["mesh_workflow"])
+
+    def test_execution_config_preserves_explicit_domain_source_and_marker_owners(self):
+        loaded = self.load()
+        scene = build_scene_document_from_builder(export_builder_draft(loaded))
+
+        config = scene_document_to_execution_config(
+            scene,
+            requested_backend="fem",
+            requested_device="cpu",
+            requested_precision="double",
+            requested_mode="strict",
+            source_root=self.root,
+        )
+
+        expected = loaded.problem.runtime_metadata["mesh_workflow"]
+        workflow = config["ir"]["problem_meta"]["runtime_metadata"]["mesh_workflow"]
+        for field in ("domain_mesh_source", "domain_region_markers",
+                      "domain_object_region_markers", "domain_marker_owners"):
+            with self.subTest(field=field):
+                self.assertEqual(workflow[field], expected[field])
 
     def test_missing_owner_is_rejected_before_materialization(self):
         loaded = self.load()

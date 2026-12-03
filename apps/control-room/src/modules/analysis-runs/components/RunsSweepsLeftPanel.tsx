@@ -377,24 +377,26 @@ export function RunsSweepsLeftPanel({
       className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--fm-bg-panel)] text-[var(--fm-text-primary)]"
     >
       <div className="grid min-w-0 gap-2 border-b border-[var(--fm-border-subtle)] p-2.5">
-        <div className="grid grid-cols-2 gap-1.5">
+        <div className="grid grid-cols-1 gap-1.5">
           <Button
-            className="min-w-0 justify-start px-2 text-fm-xs"
+            className="h-auto min-h-7 min-w-0 justify-start whitespace-normal px-2 py-1.5 text-left text-fm-xs leading-tight"
             size="sm"
+            title="Open Simulation Folder"
             variant="secondary"
             onClick={() => setDialogState({ open: true, mode: "folder" })}
           >
             <FolderOpen aria-hidden="true" className="mr-1.5 h-3.5 w-3.5 shrink-0 text-[var(--fm-analyze-accent-text,var(--fm-mauve-text))]" />
-            <span className="truncate">Open Simulation Folder</span>
+            <span className="break-words">Open Simulation Folder</span>
           </Button>
           <Button
-            className="min-w-0 justify-start px-2 text-fm-xs"
+            className="h-auto min-h-7 min-w-0 justify-start whitespace-normal px-2 py-1.5 text-left text-fm-xs leading-tight"
             size="sm"
+            title="Open .zarr / .h5 trajectory file"
             variant="secondary"
             onClick={() => setDialogState({ open: true, mode: "file" })}
           >
             <FileCode2 aria-hidden="true" className="mr-1.5 h-3.5 w-3.5 shrink-0 text-[var(--fm-chart-teal)]" />
-            <span className="truncate">Open .zarr / .h5</span>
+            <span className="break-words">Open .zarr / .h5</span>
           </Button>
         </div>
 

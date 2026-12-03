@@ -33,6 +33,7 @@ export interface RegisterDerivedDatasetInput<TPayload = unknown> {
   readonly hasSpatialModeSlice?: boolean;
   readonly persistedArtifactPath?: string;
   readonly createdAtIso?: string;
+  readonly isSynthetic?: boolean;
   readonly payloadLeaseId?: string;
   readonly payload?: TPayload;
   readonly payloadByteSize?: number;
@@ -142,19 +143,21 @@ export class DerivedPayloadCache {
     );
     const evictedLeaseIds: string[] = [];
 
+    // Reject entries exceeding maxBytes BEFORE touching any unrelated cached entries.
+    if (byteSize > this.maxBytes) {
+      const existingSameKey = this.entries.get(leaseId);
+      if (existingSameKey) {
+        this.usedBytes = Math.max(0, this.usedBytes - existingSameKey.byteSize);
+        this.entries.delete(leaseId);
+        evictedLeaseIds.push(leaseId);
+      }
+      return { leaseId, byteSize, stored: false, evictedLeaseIds };
+    }
+
     const existing = this.entries.get(leaseId);
     if (existing) {
       this.usedBytes = Math.max(0, this.usedBytes - existing.byteSize);
       this.entries.delete(leaseId);
-    }
-
-    if (byteSize > this.maxBytes) {
-      for (const oldKey of this.entries.keys()) {
-        evictedLeaseIds.push(oldKey);
-      }
-      this.entries.clear();
-      this.usedBytes = 0;
-      return { leaseId, byteSize, stored: false, evictedLeaseIds };
     }
 
     while (this.usedBytes + byteSize > this.maxBytes && this.entries.size > 0) {
@@ -266,6 +269,7 @@ export class DerivedDatasetRegistry {
         ? { persistedArtifactPath: input.persistedArtifactPath }
         : {}),
       createdAtIso: input.createdAtIso ?? new Date().toISOString(),
+      ...(input.isSynthetic ? { isSynthetic: true } : {}),
       payloadLeaseId,
     };
 

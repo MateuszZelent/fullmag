@@ -7,6 +7,72 @@ use crate::native_fem::NativeFemBackend;
 use crate::quantities::normalized_quantity_name;
 use crate::types::{FieldSnapshot, RunError};
 
+use crate::artifact_pipeline::{ArtifactEnqueueMetrics, ArtifactRecorder, FieldSampleTargets};
+use crate::dispatch::FemEngine;
+use crate::types::StepStats;
+
+/// Time schedules and accepted-step autosave can be due independently for the same field.
+pub(crate) fn field_sample_targets<'a>(
+    regular: impl IntoIterator<Item = &'a str>,
+    accepted: Vec<String>,
+    separate: bool,
+) -> std::collections::BTreeMap<String, FieldSampleTargets> {
+    use FieldSampleTargets::{RegularAndStage, RegularOnly, StageOnly};
+    let mut fields = std::collections::BTreeMap::new();
+    for name in regular {
+        fields.insert(
+            name.to_owned(),
+            if separate {
+                RegularOnly
+            } else {
+                RegularAndStage
+            },
+        );
+    }
+    for name in accepted {
+        fields
+            .entry(name)
+            .and_modify(|targets| *targets = RegularAndStage)
+            .or_insert(if separate { StageOnly } else { RegularAndStage });
+    }
+    fields
+}
+
+pub(crate) fn record_field_sample(
+    backend: &NativeFemBackend,
+    engine: FemEngine,
+    plan: &FemPlanIR,
+    artifacts: &mut ArtifactRecorder,
+    node_count: usize,
+    name: String,
+    stats: &StepStats,
+    targets: FieldSampleTargets,
+) -> Result<ArtifactEnqueueMetrics, RunError> {
+    let snapshot = if engine == FemEngine::CpuNative && is_antenna_field_snapshot(&name) {
+        build_antenna_field_snapshot(plan, &name, stats.step, stats.time, stats.dt)?
+    } else if backend.has_cpu_mechanics() && is_mechanics_field_snapshot(&name) {
+        build_mechanics_field_snapshot(backend, &name, stats.step, stats.time, stats.dt)?
+    } else if artifacts.is_streaming() {
+        let native = backend.begin_field_snapshot(&name, stats.step, stats.time, stats.dt)?;
+        return artifacts.record_native_fem_field_sample(native, targets);
+    } else {
+        let values = copy_native_fem_field_snapshot(backend, &name, node_count)?;
+        FieldSnapshot {
+            name,
+            step: stats.step,
+            time: stats.time,
+            solver_dt: stats.dt,
+            component_count: 3,
+            component_order: "xyz".into(),
+            location: "sample".into(),
+            scope: "full".into(),
+            revision: stats.step.saturating_add(1),
+            values: FieldSnapshot::flatten_vec3(values),
+        }
+    };
+    artifacts.record_field_sample(snapshot, targets)
+}
+
 fn antenna_snapshot_component(name: &str) -> Option<Option<usize>> {
     let (base, component) = name.split_once('.').unwrap_or((name, "3D"));
     if normalized_quantity_name(base).ok() != Some("H_ant") {
