@@ -2682,6 +2682,16 @@ async fn run_api_server() {
         "[fullmag-api] bootstrap phase=app_state state=start elapsed_ms={}",
         bootstrap_started.elapsed().as_millis()
     );
+    let script_authoring_pin = std::env::var(compute_operator_env::SCRIPT_AUTHORING_PIN_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(Arc::<str>::from);
+    let docker_dev_browser_script_authoring = script_authoring_pin.is_none()
+        && std::env::var("FULLMAG_DOCKER_ROLE").ok().as_deref() == Some("backend")
+        && std::env::var("FULLMAG_BUILD_CONTROL_VOLUME")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty());
     let state = Arc::new(AppState {
         api_started_at: bootstrap_started,
         development_admission: Default::default(),
@@ -2690,6 +2700,8 @@ async fn run_api_server() {
         development_restart_transport: router_v2::handlers::platform::development_transport::DevelopmentRestartTransportConfig::from_environment(),
         development_consumer_readiness: Default::default(),
         local_compute_operator_token: router_v2::middleware::compute_operator_auth::local_compute_operator_token_from_environment().map(Arc::<str>::from),
+        script_authoring_pin,
+        docker_dev_browser_script_authoring,
         repo_root: repo_root.clone(),
         submit_store_root: run_intent_persistence::configured_submit_store_root(
             &repo_root,
@@ -5664,7 +5676,7 @@ pub(crate) async fn commit_current_live_scene_document(
     state: &Arc<AppState>,
     scene_document: SceneDocument,
 ) -> Result<SceneDocument, ApiError> {
-    commit_current_live_scene_document_with_context(state, None, scene_document, None)
+    commit_current_live_scene_document_with_context(state, None, scene_document, None, false)
         .await.map(|(scene, _)| scene)
 }
 
@@ -5673,7 +5685,16 @@ pub(crate) async fn commit_current_live_scene_document_for_context(
     context: &CurrentLiveRequestContext,
     scene_document: SceneDocument,
 ) -> Result<SceneDocument, ApiError> {
-    commit_current_live_scene_document_with_context(state, Some(context), scene_document, None)
+    commit_current_live_scene_document_with_context(state, Some(context), scene_document, None, false)
+        .await.map(|(scene, _)| scene)
+}
+
+pub(crate) async fn commit_current_live_replaced_scene_document_for_context(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    scene_document: SceneDocument,
+) -> Result<SceneDocument, ApiError> {
+    commit_current_live_scene_document_with_context(state, Some(context), scene_document, None, true)
         .await.map(|(scene, _)| scene)
 }
 
@@ -5684,7 +5705,7 @@ pub(crate) async fn commit_current_live_magnetization_apply(
     apply: &crate::live_authored_initial_state::MagnetizationApply,
 ) -> Result<(SceneDocument, crate::schemas::authoring::MagnetizationApplyReceiptResource), ApiError> {
     let (scene, receipt) = commit_current_live_scene_document_with_context(
-        state, Some(context), scene_document, Some(apply),
+        state, Some(context), scene_document, Some(apply), false,
     ).await?;
     let receipt = receipt.ok_or_else(|| ApiError::internal("magnetization apply has no receipt"))?;
     Ok((scene, receipt))
@@ -5890,6 +5911,7 @@ async fn commit_current_live_scene_document_with_context(
     context: Option<&CurrentLiveRequestContext>,
     mut scene_document: SceneDocument,
     magnetization_apply: Option<&crate::live_authored_initial_state::MagnetizationApply>,
+    reset_empty_starter_script: bool,
 ) -> Result<(SceneDocument, Option<crate::schemas::authoring::MagnetizationApplyReceiptResource>), ApiError> {
     if let Some(context) = context {
         validate_current_live_request_context(state, context).await?;
@@ -6174,6 +6196,30 @@ async fn commit_current_live_scene_document_with_context(
         if domain_changed {
             target.mesh_revision = target.mesh_revision.wrapping_add(1).max(1);
             target.mesh_build_revision = target.mesh_build_revision.wrapping_add(1).max(1);
+        }
+        if reset_empty_starter_script
+            && previous_scene
+                .as_ref()
+                .is_none_or(crate::script::scene_is_genuinely_empty)
+            && !crate::script::scene_is_genuinely_empty(&scene_document)
+            && target.script_revision <= 1
+            && target
+                .applied_script
+                .as_ref()
+                .is_some_and(|applied| applied.scene_revision == 0)
+        {
+            let origin = crate::script::script_origin(
+                &state.current_workspace_root,
+                target.session.script_path.trim(),
+            );
+            if matches!(
+                origin,
+                crate::script::SCRIPT_ORIGIN_GENERATED | crate::script::SCRIPT_ORIGIN_NONE
+            ) {
+                target.applied_script = None;
+                target.session.script_path.clear();
+                target.script_revision = target.script_revision.saturating_add(1).max(2);
+            }
         }
         let preset_texture_change_logs =
             detect_preset_texture_changes(previous_scene.as_ref(), &scene_document);

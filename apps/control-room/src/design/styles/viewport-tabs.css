@@ -372,7 +372,7 @@
 /* Container-query responsive tightening for 1280x800 and 900x800 (zero clipping, zero wrap). */
 @container workspace-topbar (max-width: 820px) {
   .fm-viewport-tabs__list .fm-viewport-tabs__trigger {
-    padding-inline: var(--fm-space-2);
+    padding-inline: var(--fm-space-1-5);
     gap: var(--fm-space-1);
   }
 
@@ -385,7 +385,7 @@
   }
 }
 
-@container workspace-topbar (max-width: 680px) {
+@container workspace-topbar (max-width: 780px) {
   .fm-viewport-tabs__label {
     display: none;
   }

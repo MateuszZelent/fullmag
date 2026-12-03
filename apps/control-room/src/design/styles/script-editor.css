@@ -2,6 +2,7 @@
    zero blur filters on scrolling code layers. */
 
 .fm-script-editor {
+  container: script-editor / inline-size;
   display: flex;
   flex-direction: column;
   width: 100%;
@@ -23,14 +24,16 @@
   background: var(--fm-editor-gutter);
   border-bottom: 1px solid var(--fm-border-subtle);
   flex-shrink: 0;
-  overflow-x: auto;
+  overflow: hidden;
 }
 
 .fm-script-editor__identity {
   display: flex;
+  flex: 1 1 auto;
   align-items: center;
   gap: var(--fm-space-2);
   min-width: 0;
+  overflow: hidden;
 }
 
 .fm-script-editor__icon {
@@ -39,6 +42,8 @@
 }
 
 .fm-script-editor__filename {
+  flex: 0 1 auto;
+  min-width: 0;
   font-family: var(--fm-font-mono);
   font-size: var(--fm-font-size-sm);
   font-weight: var(--fm-font-weight-semibold);
@@ -139,6 +144,46 @@
   border-color: var(--fm-accent);
 }
 
+@container script-editor (max-width: 540px) {
+  .fm-script-editor__toolbar {
+    gap: var(--fm-space-1-5);
+    padding: var(--fm-space-1) var(--fm-space-2);
+  }
+
+  .fm-script-editor__identity {
+    gap: var(--fm-space-1-5);
+  }
+
+  .fm-script-editor__badge {
+    display: none;
+  }
+
+  .fm-script-editor__actions {
+    gap: var(--fm-space-1);
+  }
+
+  .fm-script-editor__tool-btn > span {
+    display: none;
+  }
+}
+
+@container script-editor (max-width: 340px) {
+  .fm-script-editor__toolbar {
+    flex-wrap: wrap;
+    row-gap: var(--fm-space-1);
+  }
+
+  .fm-script-editor__identity {
+    flex: 1 1 100%;
+  }
+
+  .fm-script-editor__actions {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}
+
 .fm-script-editor__surface {
   flex: 1 1 auto;
   min-width: 0;
@@ -199,15 +244,42 @@
   justify-content: space-between;
   gap: var(--fm-space-2);
   width: 100%;
+  min-width: 0;
   text-align: left;
   font-family: var(--fm-font-mono);
   font-size: var(--fm-font-size-xs);
+}
+
+.fm-script-outline__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-script-outline__label--diag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fm-space-1);
+}
+
+.fm-script-outline__label--diag > svg {
+  flex-shrink: 0;
+}
+
+.fm-script-outline__diag-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .fm-script-outline__meta {
   font-variant-numeric: tabular-nums;
   color: var(--fm-text-muted);
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .fm-script-outline__empty {

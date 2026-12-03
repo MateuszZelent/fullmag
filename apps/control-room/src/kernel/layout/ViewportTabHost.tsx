@@ -694,8 +694,9 @@ export function ViewportTabHost({
   );
 
   // MWG tabs + menu: measure overflowing tab triggers with IntersectionObserver
-  // and hide clipped triggers via `visibility: hidden` (no layout oscillation),
-  // exposing them in an overflow menu outside the `tablist`.
+  // and ResizeObserver rect checks, hiding clipped triggers via
+  // `visibility: hidden` (no layout oscillation) and exposing them in an
+  // overflow menu outside the `tablist`.
   const tabsListRef = useRef<HTMLDivElement | null>(null);
   const [overflowedTabIds, setOverflowedTabIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -703,55 +704,127 @@ export function ViewportTabHost({
 
   useEffect(() => {
     const root = tabsListRef.current;
-    if (!root || typeof IntersectionObserver !== "function") {
+    if (
+      !root ||
+      typeof root.querySelectorAll !== "function" ||
+      typeof root.getBoundingClientRect !== "function"
+    ) {
       setOverflowedTabIds(new Set());
       return;
     }
     const targets = Array.from(
       root.querySelectorAll<HTMLElement>("[data-viewport-tab-id]"),
     );
-    if (targets.length === 0) return;
+    if (targets.length === 0) {
+      setOverflowedTabIds(new Set());
+      return;
+    }
+
+    const commitOverflow = (nextOverflow: Set<string>) => {
+      setOverflowedTabIds((prev) => {
+        if (prev.size === nextOverflow.size) {
+          let identical = true;
+          for (const id of prev) {
+            if (!nextOverflow.has(id)) {
+              identical = false;
+              break;
+            }
+          }
+          if (identical) return prev;
+        }
+        return nextOverflow;
+      });
+    };
 
     const visibility = new Map<string, boolean>();
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          const id = (entry.target as HTMLElement).dataset.viewportTabId;
-          if (!id) continue;
-          // Guard against zero-rect unmeasured environments (jsdom/SSR).
-          const rect = entry.boundingClientRect;
-          if (rect.width === 0 && rect.height === 0) {
-            visibility.set(id, true);
-          } else {
-            visibility.set(id, entry.intersectionRatio >= 0.98);
-          }
-        }
-        const nextOverflow = new Set<string>();
-        for (const [id, visible] of visibility.entries()) {
-          if (!visible) nextOverflow.add(id);
-        }
-        setOverflowedTabIds((prev) => {
-          if (prev.size === nextOverflow.size) {
-            let identical = true;
-            for (const id of prev) {
-              if (!nextOverflow.has(id)) {
-                identical = false;
-                break;
-              }
-            }
-            if (identical) return prev;
-          }
-          return nextOverflow;
-        });
-      },
-      { root, threshold: [0, 0.98, 1] },
-    );
 
-    for (const target of targets) {
-      observer.observe(target);
+    const measureRectOverflow = (): boolean => {
+      const rootRect = root.getBoundingClientRect();
+      // Guard against zero-rect unmeasured environments (jsdom/SSR).
+      if (rootRect.width === 0 && rootRect.height === 0) {
+        return false;
+      }
+      const nextOverflow = new Set<string>();
+      for (const target of targets) {
+        const id =
+          target.getAttribute("data-viewport-tab-id") ??
+          target.dataset?.viewportTabId;
+        if (!id || typeof target.getBoundingClientRect !== "function") continue;
+        const rect = target.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) {
+          visibility.set(id, true);
+          continue;
+        }
+        const clipped =
+          rect.right > rootRect.right + 1 || rect.left < rootRect.left - 1;
+        visibility.set(id, !clipped);
+        if (clipped) nextOverflow.add(id);
+      }
+      commitOverflow(nextOverflow);
+      return true;
+    };
+
+    let intersectionObserver: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver === "function") {
+      intersectionObserver = new IntersectionObserver(
+        (entries) => {
+          if (measureRectOverflow()) return;
+          for (const entry of entries) {
+            const id = (entry.target as HTMLElement).dataset.viewportTabId;
+            if (!id) continue;
+            // Guard against zero-rect unmeasured environments (jsdom/SSR).
+            const rect = entry.boundingClientRect;
+            if (rect.width === 0 && rect.height === 0) {
+              visibility.set(id, true);
+            } else {
+              visibility.set(id, entry.intersectionRatio >= 0.98);
+            }
+          }
+          const nextOverflow = new Set<string>();
+          for (const [id, visible] of visibility.entries()) {
+            if (!visible) nextOverflow.add(id);
+          }
+          commitOverflow(nextOverflow);
+        },
+        { root, threshold: [0, 0.98, 1] },
+      );
+      for (const target of targets) {
+        intersectionObserver.observe(target);
+      }
     }
-    return () => observer.disconnect();
-  }, [modules]);
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver === "function") {
+      resizeObserver = new ResizeObserver(() => {
+        measureRectOverflow();
+      });
+      resizeObserver.observe(root);
+      if (root.parentElement) {
+        resizeObserver.observe(root.parentElement);
+      }
+    }
+
+    measureRectOverflow();
+    const rafId =
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame(() => {
+            measureRectOverflow();
+          })
+        : null;
+
+    return () => {
+      if (
+        rafId !== null &&
+        typeof window !== "undefined" &&
+        typeof window.cancelAnimationFrame === "function"
+      ) {
+        window.cancelAnimationFrame(rafId);
+      }
+      intersectionObserver?.disconnect();
+      resizeObserver?.disconnect();
+    };
+  }, [isAnalyzeActive, isSplit, modules]);
 
   useEffect(() => {
     if (activeModule && activeModule.id !== activeModuleId) {

@@ -45,8 +45,9 @@ pub(crate) const MAX_SCRIPT_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum HTTP request body limit for atomic paired script restore (8 MiB, carries SceneDocument).
 pub(crate) const MAX_SCRIPT_RESTORE_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
-/// Optional desktop host capability header accepted alongside `Authorization: Bearer`
-/// when `AppState::local_compute_operator_token` is configured (Tauri session pin).
+/// Optional authoring capability header accepted alongside `Authorization: Bearer`
+/// when `AppState::script_authoring_pin` (`FULLMAG_SCRIPT_AUTHORING_PIN`) or
+/// `AppState::local_compute_operator_token` (Tauri session pin) is configured.
 pub(crate) const AUTHORING_PIN_HEADER: &str = "x-fullmag-authoring-pin";
 
 /// Embedded single-source DSL schema artifact generated from `packages/fullmag-py`
@@ -2054,25 +2055,43 @@ fn require_session_scope_header() -> Result<(), ApiError> {
     Ok(())
 }
 
+fn constant_time_pin_eq(candidate: &str, expected: &str) -> bool {
+    candidate.len() == expected.len()
+        && candidate
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+fn header_matches_authoring_pin(headers: &HeaderMap, expected: &str) -> bool {
+    if compute_operator_auth::is_authorized(headers, Some(expected)) {
+        return true;
+    }
+    headers
+        .get(AUTHORING_PIN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|candidate| constant_time_pin_eq(candidate, expected))
+}
+
 fn verify_desktop_authoring_pin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    if let Some(expected_pin) = state.script_authoring_pin.as_deref() {
+        if header_matches_authoring_pin(headers, expected_pin) {
+            return Ok(());
+        }
+        return Err(ApiError::with_status_and_code(
+            StatusCode::FORBIDDEN,
+            "script_authoring_pin_required",
+            "script authoring pin is required to execute script authoring mutations",
+        ));
+    }
+    if state.docker_dev_browser_script_authoring {
+        return Ok(());
+    }
     let Some(expected) = state.local_compute_operator_token.as_deref() else {
         return Ok(());
     };
-    if compute_operator_auth::is_authorized(headers, Some(expected)) {
-        return Ok(());
-    }
-    let pin_matches = headers
-        .get(AUTHORING_PIN_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|candidate| {
-            candidate.len() == expected.len()
-                && candidate
-                    .bytes()
-                    .zip(expected.bytes())
-                    .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-                    == 0
-        });
-    if pin_matches {
+    if header_matches_authoring_pin(headers, expected) {
         return Ok(());
     }
     Err(ApiError::with_status_and_code(

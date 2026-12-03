@@ -980,4 +980,110 @@ describe("ViewportTabHost", () => {
       dom.restore();
     }
   });
+
+  it("hides clipped tabs via ResizeObserver rect checks and exposes them in the overflow menu", async () => {
+    const css = readFileSync(
+      new URL("../../design/styles/viewport-tabs.css", import.meta.url),
+      "utf8",
+    );
+    expect(css).toContain("@container workspace-topbar (max-width: 780px)");
+
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const kernel = makeSpyKernel();
+
+    const resizeCallbacks: Array<() => void> = [];
+    class FakeResizeObserver {
+      constructor(cb: () => void) {
+        resizeCallbacks.push(cb);
+      }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    let tabListRight = 500;
+    const rectFor = (left: number, right: number) => ({
+      left,
+      right,
+      top: 0,
+      bottom: 32,
+      width: Math.max(0, right - left),
+      height: 32,
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <ViewportTabHost />
+          </KernelContext.Provider>,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const tabList = findElement(
+        container,
+        (el) => el.getAttribute("role") === "tablist",
+        "viewport tablist",
+      ) as unknown as {
+        querySelectorAll?: (selector: string) => unknown[];
+        getBoundingClientRect?: () => ReturnType<typeof rectFor>;
+      };
+      const tabs = [
+        "viewport-3d",
+        "field-map",
+        "live-charts",
+        "analysis-plots",
+        "script-editor",
+      ].map((id, idx) => {
+        const el = findElement(
+          container,
+          (node) => node.getAttribute("data-viewport-tab-id") === id,
+          `${id} tab trigger`,
+        ) as unknown as {
+          getAttribute: (name: string) => string | null;
+          getBoundingClientRect?: () => ReturnType<typeof rectFor>;
+        };
+        el.getBoundingClientRect = () => rectFor(idx * 80, (idx + 1) * 80);
+        return el;
+      });
+      tabList.querySelectorAll = () => tabs;
+      tabList.getBoundingClientRect = () => rectFor(0, tabListRight);
+
+      // Re-run effect via layout split change so ResizeObserver attaches to the measured tablist.
+      await act(async () => {
+        kernel.layout.openCenterSplit("beside", "script-editor");
+      });
+
+      // All 5 tabs fit within 500px (rightmost = 400 <= 500).
+      expect(tabs[4]?.getAttribute("data-overflowed")).toBeNull();
+
+      // Shrink tablist to 350px so Script (320..400) clips past rootRect.right + 1.
+      tabListRight = 350;
+      await act(async () => {
+        for (const cb of resizeCallbacks) cb();
+      });
+
+      expect(tabs[4]?.getAttribute("data-overflowed")).toBe("true");
+      expect(tabs[0]?.getAttribute("data-overflowed")).toBeNull();
+      const overflowBtn = findElement(
+        container,
+        (el) => el.getAttribute("data-viewport-overflow-menu") === "true",
+        "viewport overflow menu trigger",
+      );
+      expect(overflowBtn).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+      await act(async () => {
+        root.unmount();
+      });
+      dom.restore();
+    }
+  });
 });

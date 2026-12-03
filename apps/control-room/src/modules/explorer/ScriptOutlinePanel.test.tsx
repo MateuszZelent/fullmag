@@ -17,6 +17,7 @@ import { EXPLORER_TABS } from "./explorerTabs";
 import { explorerManifest } from "./manifest";
 import {
   activateAndJumpToScript,
+  formatOutlineCommandLabel,
   resolveModelNodeScriptTarget,
   ScriptOutlinePanel,
 } from "./ScriptOutlinePanel";
@@ -203,8 +204,8 @@ afterEach(() => {
 });
 
 describe("Explorer 8th tab Outline & Go to Script", () => {
-  it("registers script-outline as the 8th left-rail Explorer tab and supports explorer.activate-tab", () => {
-    expect(EXPLORER_TABS).toHaveLength(8);
+  it("registers script-outline as an Explorer left-rail tab and supports explorer.activate-tab", () => {
+    expect(EXPLORER_TABS).toHaveLength(9);
     const outlineTab = EXPLORER_TABS.find((t) => t.id === "script-outline");
     expect(outlineTab).toBeDefined();
     expect(outlineTab?.label).toBe("Outline");
@@ -213,6 +214,80 @@ describe("Explorer 8th tab Outline & Go to Script", () => {
       (c) => c.id === "explorer.activate-tab",
     );
     expect(activateCmd).toBeDefined();
+  });
+
+  it("omits duplicate receiver handle_var prefix while preserving distinct assignment targets and line numbers", () => {
+    expect(formatOutlineCommandLabel("fm.study", "fm")).toBe("fm.study");
+    expect(formatOutlineCommandLabel("study.engine", "study")).toBe("study.engine");
+    expect(formatOutlineCommandLabel("fm", "fm")).toBe("fm");
+    expect(formatOutlineCommandLabel("study.geometry", "film")).toBe(
+      "film = study.geometry",
+    );
+
+    const analysis = createOutlineAnalysis();
+    scriptEditorStore.setAnalysis({
+      ...analysis,
+      commands: [
+        {
+          callee: "fm.study",
+          command_id: "fm.study",
+          domain: "runtime_solver",
+          handle_var: "fm",
+          span: { start: 0, end: 18 },
+          start: { line: 4, column: 1 },
+          end: { line: 4, column: 19 },
+          func_end_line: 4,
+          is_incomplete: false,
+          has_kwargs_splat: false,
+          editability: { kind: "literal" },
+        },
+        {
+          callee: "study.engine",
+          command_id: "study.engine",
+          domain: "runtime_solver",
+          handle_var: "study",
+          span: { start: 19, end: 36 },
+          start: { line: 5, column: 1 },
+          end: { line: 5, column: 18 },
+          func_end_line: 5,
+          is_incomplete: false,
+          has_kwargs_splat: false,
+          editability: { kind: "literal" },
+        },
+        ...analysis.commands,
+      ],
+    });
+
+    const bus = new EventBus<KernelEventMap>();
+    const layout = new LayoutController(bus);
+    const kernel = { bus, layout } as unknown as KernelApi;
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    act(() => {
+      root.render(createElement(ScriptOutlinePanel, { kernel }));
+    });
+    activeRoots.push({ root, host });
+
+    const cmd0 = host.querySelector('button[data-outline-item="command:0"]');
+    const cmd1 = host.querySelector('button[data-outline-item="command:1"]');
+    const cmd2 = host.querySelector('button[data-outline-item="command:2"]');
+    expect(cmd0?.querySelector(".fm-script-outline__label")?.textContent).toBe(
+      "fm.study",
+    );
+    expect(cmd0?.querySelector(".fm-script-outline__label")?.getAttribute("title")).toContain(
+      "runtime_solver",
+    );
+    expect(cmd0?.querySelector(".fm-script-outline__meta")?.textContent).toBe("L4");
+    expect(cmd1?.querySelector(".fm-script-outline__label")?.textContent).toBe(
+      "study.engine",
+    );
+    expect(cmd1?.querySelector(".fm-script-outline__meta")?.textContent).toBe("L5");
+    expect(cmd2?.querySelector(".fm-script-outline__label")?.textContent).toBe(
+      "film = study.geometry",
+    );
+    expect(cmd2?.querySelector(".fm-script-outline__meta")?.textContent).toBe("L3");
   });
 
   it("renders Cells, Constants, Commands, and Diagnostics and jumps to script on click", () => {

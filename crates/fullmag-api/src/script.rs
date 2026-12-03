@@ -603,6 +603,16 @@ fn ensure_expected_scene_revision(
 pub(crate) async fn get_current_live_script_source(
     state: &Arc<AppState>,
 ) -> Result<ScriptSourceResponse, ApiError> {
+    get_current_live_script_source_inner(state, true).await
+}
+
+fn get_current_live_script_source_inner(
+    state: &Arc<AppState>,
+    allow_scene_retry: bool,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<ScriptSourceResponse, ApiError>> + Send + '_>,
+> {
+    Box::pin(async move {
     let workspace_root = state.current_workspace_root.clone();
 
     // Inspect active session snapshot (and ensure binding identity is initialized).
@@ -913,6 +923,16 @@ pub(crate) async fn get_current_live_script_source(
                         "session changed while generating starter script",
                     ));
                 }
+                let current_scene_rev = snapshot.scene_document.as_ref().map(|s| s.revision);
+                if current_scene_rev != scene_revision {
+                    drop(current);
+                    if allow_scene_retry {
+                        return get_current_live_script_source_inner(state, false).await;
+                    }
+                    return Err(ApiError::conflict(
+                        "scene changed while generating starter script",
+                    ));
+                }
                 if snapshot.session.script_path.trim().is_empty() {
                     snapshot.session.script_path = script_display.clone();
                 }
@@ -1093,11 +1113,12 @@ pub(crate) async fn get_current_live_script_source(
             })
         }
     }
+    })
 }
 
 /// Returns `true` strictly when a scratch `SceneDocument` has zero authored
 /// objects and empty physics modules (eligible for the empty starter template).
-fn scene_is_genuinely_empty(scene: &SceneDocument) -> bool {
+pub(crate) fn scene_is_genuinely_empty(scene: &SceneDocument) -> bool {
     scene.objects.is_empty()
         && scene.couplings.is_empty()
         && scene.materials.is_empty()
@@ -2725,13 +2746,15 @@ pub(crate) fn python_executable(repo_root: &Path) -> Result<String, ApiError> {
 /// UTF-8 switch and (for the packaged bundle) the isolation environment.
 pub(crate) fn python_command(repo_root: &Path) -> Result<ProcessCommand, ApiError> {
     let real_root = python_workspace_root(repo_root);
-    resolve_python(repo_root)?
+    let mut command = resolve_python(repo_root)?
         .command(&real_root)
         .map_err(|error| {
             ApiError::internal(format!(
                 "bundled Python runtime is incomplete or invalid: {error}"
             ))
-        })
+        })?;
+    crate::compute_operator_env::remove_local_compute_operator_token(&mut command);
+    Ok(command)
 }
 
 pub(crate) fn python_workspace_root(root: &Path) -> PathBuf {

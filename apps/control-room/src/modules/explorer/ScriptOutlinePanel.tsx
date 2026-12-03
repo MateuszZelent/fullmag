@@ -195,6 +195,26 @@ function scanFallbackConstants(source: string): readonly FallbackConstItem[] {
   return items;
 }
 
+/**
+ * Formats a DSL command label for the Outline list. `ParsedCommand.handle_var`
+ * carries the receiver variable on method calls (`fm` for `fm.study`, `study`
+ * for `study.engine`), so only prepend `${handleVar} = ` when `handleVar` is an
+ * assigned target distinct from `callee`'s receiver prefix.
+ */
+export function formatOutlineCommandLabel(
+  callee: string,
+  handleVar?: string | null,
+): string {
+  if (
+    handleVar &&
+    callee !== handleVar &&
+    !callee.startsWith(`${handleVar}.`)
+  ) {
+    return `${handleVar} = ${callee}`;
+  }
+  return callee;
+}
+
 function DiagnosticSeverityIcon({ severity }: { severity: DiagnosticSeverity }) {
   switch (severity) {
     case "error":
@@ -271,7 +291,12 @@ export function ScriptOutlinePanel({ kernel }: { kernel: KernelApi }) {
                     })
                   }
                 >
-                  <span>{cell.title}</span>
+                  <span
+                    className="fm-script-outline__label"
+                    title={`${cell.title} (line ${cell.line})`}
+                  >
+                    {cell.title}
+                  </span>
                   <span className="fm-script-outline__meta">L{cell.line}</span>
                 </Button>
               </li>
@@ -308,7 +333,12 @@ export function ScriptOutlinePanel({ kernel }: { kernel: KernelApi }) {
                     })
                   }
                 >
-                  <span>{constant.name}</span>
+                  <span
+                    className="fm-script-outline__label"
+                    title={`${constant.name} (×${constant.usageCount}, line ${constant.line})`}
+                  >
+                    {constant.name}
+                  </span>
                   <span className="fm-script-outline__meta">
                     ×{constant.usageCount} · L{constant.line}
                   </span>
@@ -331,9 +361,10 @@ export function ScriptOutlinePanel({ kernel }: { kernel: KernelApi }) {
         ) : (
           <ul className="fm-script-outline__list">
             {commands.map((cmd, idx) => {
-              const label = cmd.handle_var
-                ? `${cmd.handle_var} = ${cmd.callee}`
-                : cmd.callee;
+              const label = formatOutlineCommandLabel(cmd.callee, cmd.handle_var);
+              const tooltip = cmd.domain
+                ? `${label} (${cmd.domain} · L${cmd.start.line})`
+                : `${label} (L${cmd.start.line})`;
               return (
                 <li key={`cmd-${cmd.span.start}-${cmd.span.end}-${cmd.callee}`}>
                   <Button
@@ -351,9 +382,11 @@ export function ScriptOutlinePanel({ kernel }: { kernel: KernelApi }) {
                       })
                     }
                   >
-                    <span>{label}</span>
+                    <span className="fm-script-outline__label" title={tooltip}>
+                      {label}
+                    </span>
                     <span className="fm-script-outline__meta">
-                      {cmd.domain ? `${cmd.domain} · ` : ""}L{cmd.start.line}
+                      L{cmd.start.line}
                     </span>
                   </Button>
                 </li>
@@ -394,8 +427,14 @@ export function ScriptOutlinePanel({ kernel }: { kernel: KernelApi }) {
                     })
                   }
                 >
-                  <span>
-                    <DiagnosticSeverityIcon severity={diag.severity} /> {diag.message}
+                  <span
+                    className="fm-script-outline__label fm-script-outline__label--diag"
+                    title={`${diag.message} (L${diag.start.line})`}
+                  >
+                    <DiagnosticSeverityIcon severity={diag.severity} />
+                    <span className="fm-script-outline__diag-text">
+                      {diag.message}
+                    </span>
                   </span>
                   <span className="fm-script-outline__meta">L{diag.start.line}</span>
                 </Button>

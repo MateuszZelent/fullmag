@@ -127,6 +127,14 @@ pub(crate) struct AppState {
         crate::development_consumer_readiness::DevelopmentConsumerReadiness,
     /// Short-lived desktop-app capability used only for local NodePolicy writes.
     pub local_compute_operator_token: Option<Arc<str>>,
+    /// Optional explicit script-authoring pin (`FULLMAG_SCRIPT_AUTHORING_PIN`).
+    /// When configured, script authoring mutations enforce it unconditionally.
+    pub script_authoring_pin: Option<Arc<str>>,
+    /// True ONLY at runtime startup for direct Docker DEV backends
+    /// (`FULLMAG_DOCKER_ROLE == "backend"`, non-empty `FULLMAG_BUILD_CONTROL_VOLUME`,
+    /// and `FULLMAG_SCRIPT_AUTHORING_PIN` unset), where the container entrypoint
+    /// injects `FULLMAG_LOCAL_COMPUTE_OPERATOR_TOKEN` solely for local CLI policy writes.
+    pub docker_dev_browser_script_authoring: bool,
     pub repo_root: PathBuf,
     /// Managed, project-owned run storage resolved before this API starts.
     pub submit_store_root: Option<PathBuf>,

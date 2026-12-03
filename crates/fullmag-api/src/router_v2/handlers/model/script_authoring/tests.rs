@@ -3820,4 +3820,509 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn docker_dev_browser_script_authoring_allows_apply_without_operator_token_while_desktop_enforces_pin()
+    {
+        let root = unique_temp_dir("fullmag-docker-dev-pin");
+        let ws_dir = root.join("workspace");
+        let user_dir = root.join("user_scripts");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&user_dir).unwrap();
+
+        let script_file = user_dir.join("study.py");
+        let initial_source = r#"import fullmag as fm
+
+study = fm.study("docker_dev_pin_test")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.cell(10e-9, 10e-9, 5e-9)
+body = study.geometry(fm.Box(100e-9, 40e-9, 5e-9), name="body")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.01
+body.m = fm.texture.uniform(1, 0, 0)
+study.stages.add_relax(max_steps=10, dt=1e-13)
+"#;
+        let edited_source = initial_source.replace("800e3", "860e3");
+        let edited_sha = crate::script::sha256_hex(edited_source.as_bytes());
+        fs::write(&script_file, initial_source).unwrap();
+
+        let operator_token = "0123456789abcdef0123456789abcdef";
+
+        // (a) Direct Docker DEV backend (`docker_dev_browser_script_authoring: true`,
+        //     `local_compute_operator_token: Some(...)`, `script_authoring_pin: None`):
+        //     Browser `/apply` MUST succeed with 3-part scope + valid R3 consent WITHOUT the
+        //     backend-only operator token, while STILL rejecting missing scope / missing consent!
+        let mut dev_state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let state_mut = Arc::get_mut(&mut dev_state).expect("uniquely owned");
+            state_mut.repo_root = crate::script::repo_root();
+            state_mut.current_workspace_root = ws_dir.clone();
+            state_mut.local_compute_operator_token = Some(Arc::<str>::from(operator_token));
+            state_mut.script_authoring_pin = None;
+            state_mut.docker_dev_browser_script_authoring = true;
+        }
+        let (binding_id, binding_rev) = {
+            let mut guard = dev_state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("active session");
+            snapshot.session.script_path = script_file.display().to_string();
+            let mut scene = crate::router_v2::tests::sample_scene_document();
+            scene.revision = 1;
+            snapshot.scene_document = Some(scene);
+            snapshot.script_revision = 1;
+            snapshot.ensure_script_binding_identity(&ws_dir)
+        };
+        let scope_hdr = session_scope_header_for(&dev_state).await;
+        let dev_app = build_v2_router().with_state(dev_state.clone());
+
+        // Missing x-fullmag-session-scope -> still 400 missing_session_scope.
+        let no_scope = dev_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/apply")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "source": edited_source,
+                            "base_scene_revision": 1,
+                            "consent": {
+                                "executed_by_user": true,
+                                "script_sha256": edited_sha,
+                                "script_binding_id": binding_id,
+                                "binding_revision": binding_rev
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_scope.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(no_scope).await["code"], "missing_session_scope");
+
+        // Missing R3 consent (`executed_by_user: false`) -> still 400 script_consent_required.
+        let no_consent = dev_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/apply")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, &scope_hdr)
+                    .body(Body::from(
+                        json!({
+                            "source": edited_source,
+                            "base_scene_revision": 1,
+                            "consent": {
+                                "executed_by_user": false,
+                                "script_sha256": edited_sha,
+                                "script_binding_id": binding_id,
+                                "binding_revision": binding_rev
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_consent.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_body(no_consent).await["code"],
+            "script_consent_required"
+        );
+
+        // Valid 3-part scope + valid R3 consent WITHOUT operator token -> 200 OK!
+        let dev_ok = dev_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/apply")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, &scope_hdr)
+                    .body(Body::from(
+                        json!({
+                            "source": edited_source,
+                            "base_scene_revision": 1,
+                            "consent": {
+                                "executed_by_user": true,
+                                "script_sha256": edited_sha,
+                                "script_binding_id": binding_id,
+                                "binding_revision": binding_rev
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let dev_status = dev_ok.status();
+        let dev_body = json_body(dev_ok).await;
+        assert_eq!(
+            dev_status,
+            StatusCode::OK,
+            "Docker DEV browser /apply must succeed with scope+consent without operator token: {dev_body:?}"
+        );
+        assert_eq!(dev_body["scene_revision"], 2);
+        assert_eq!(dev_body["source_sha256"], edited_sha);
+
+        // (b) Explicit `script_authoring_pin: Some(...)` overrides Docker DEV and enforces 403.
+        let mut explicit_pin_state =
+            crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let state_mut = Arc::get_mut(&mut explicit_pin_state).expect("uniquely owned");
+            state_mut.repo_root = crate::script::repo_root();
+            state_mut.current_workspace_root = ws_dir.clone();
+            state_mut.local_compute_operator_token = Some(Arc::<str>::from(operator_token));
+            state_mut.script_authoring_pin = Some(Arc::<str>::from("explicit-override-pin"));
+            state_mut.docker_dev_browser_script_authoring = true;
+        }
+        let explicit_scope = session_scope_header_for(&explicit_pin_state).await;
+        let explicit_app = build_v2_router().with_state(explicit_pin_state);
+        let explicit_rejected = explicit_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/apply")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, &explicit_scope)
+                    .body(Body::from(
+                        json!({
+                            "source": edited_source,
+                            "consent": {
+                                "executed_by_user": true,
+                                "script_sha256": edited_sha,
+                                "script_binding_id": binding_id,
+                                "binding_revision": binding_rev
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(explicit_rejected.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            json_body(explicit_rejected).await["code"],
+            "script_authoring_pin_required"
+        );
+
+        // (c) Desktop/Tauri mode (`docker_dev_browser_script_authoring: false`,
+        //     `local_compute_operator_token: Some(...)`): missing pin MUST still return 403!
+        let mut desktop_state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let state_mut = Arc::get_mut(&mut desktop_state).expect("uniquely owned");
+            state_mut.repo_root = crate::script::repo_root();
+            state_mut.current_workspace_root = ws_dir.clone();
+            state_mut.local_compute_operator_token = Some(Arc::<str>::from(operator_token));
+            state_mut.script_authoring_pin = None;
+            state_mut.docker_dev_browser_script_authoring = false;
+        }
+        let desktop_scope = session_scope_header_for(&desktop_state).await;
+        let desktop_app = build_v2_router().with_state(desktop_state);
+        let desktop_rejected = desktop_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/script/apply")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, &desktop_scope)
+                    .body(Body::from(
+                        json!({
+                            "source": edited_source,
+                            "consent": {
+                                "executed_by_user": true,
+                                "script_sha256": edited_sha,
+                                "script_binding_id": binding_id,
+                                "binding_revision": binding_rev
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(desktop_rejected.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            json_body(desktop_rejected).await["code"],
+            "script_authoring_pin_required"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn replace_scene_from_empty_starter_resets_stale_script_and_renders_canonical_project_script()
+    {
+        let root = unique_temp_dir("fullmag-replace-scene-starter");
+        let ws_replace = root.join("ws-replace");
+        let ws_incremental = root.join("ws-incremental");
+        fs::create_dir_all(&ws_replace).unwrap();
+        fs::create_dir_all(&ws_incremental).unwrap();
+
+        let build_empty_scene = || {
+            let mut scene = crate::router_v2::tests::sample_scene_document();
+            scene.revision = 0;
+            scene.objects.clear();
+            scene.materials.clear();
+            scene.magnetization_assets.clear();
+            scene.couplings.clear();
+            scene.selections.clear();
+            scene.magnetization_constraints.clear();
+            scene.current_transports.clear();
+            scene.spin_transports.clear();
+            scene.spin_torques.clear();
+            scene.oersted_fields.clear();
+            scene.antenna_port_modes.clear();
+            scene.antenna_field_solve_stages.clear();
+            scene.antenna_target_projections.clear();
+            scene.solved_antenna_drives.clear();
+            scene.antenna_spectrum_requests.clear();
+            scene.elasticity_modules.clear();
+            scene.magnetoelastic_modules.clear();
+            scene.acoustic_drives.clear();
+            scene.mechanical_bcs.clear();
+            scene.field_drives.drives.clear();
+            scene.field_drives.mask_drives.clear();
+            scene.monitors.planar.clear();
+            assert!(
+                crate::script::scene_is_genuinely_empty(&scene),
+                "empty scene fixture must satisfy scene_is_genuinely_empty"
+            );
+            scene
+        };
+
+        // Part A: Empty rev-0 session -> GET /model/script stamps 9-line starter -> ReplaceScene
+        // with a real non-empty scene MUST clear stale starter, emit Script WS invalidation, and
+        // render the full canonical project script IN_SYNC on the next GET /model/script!
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let state_mut = Arc::get_mut(&mut state).expect("uniquely owned");
+            state_mut.repo_root = crate::script::repo_root();
+            state_mut.current_workspace_root = ws_replace.clone();
+        }
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("active session");
+            snapshot.session.script_path.clear();
+            snapshot.session.problem_name = "template_race_demo".to_string();
+            let mut empty = build_empty_scene();
+            empty.scene.name = "template_race_demo".to_string();
+            snapshot.scene_document = Some(empty);
+            snapshot.applied_script = None;
+            snapshot.script_revision = 0;
+        }
+        let app = build_v2_router().with_state(state.clone());
+
+        // 1. Premature GET /model/script races in while rev-0 scene is still empty.
+        let starter_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/sessions/current/model/script")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(starter_resp.status(), StatusCode::OK);
+        let starter_json = json_body(starter_resp).await;
+        assert_eq!(starter_json["origin"], "generated");
+        assert_eq!(starter_json["script_revision"], 1);
+        assert_eq!(starter_json["scene_revision"], 0);
+        let starter_source = starter_json["source"].as_str().unwrap().to_string();
+        assert!(starter_source.contains("template_race_demo"));
+
+        // 2. ReplaceScene commits a full non-empty project scene at rev=1.
+        let mut project_scene = crate::router_v2::tests::sample_scene_document();
+        project_scene.revision = 0;
+        project_scene.scene.name = "umag_sp1_demo".to_string();
+        assert!(!crate::script::scene_is_genuinely_empty(&project_scene));
+
+        let mut ws_rx = state.current_live_realtime_events.subscribe();
+        let replace_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/transactions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "kind": "replace_scene",
+                            "base_revision": 0,
+                            "scene": serde_json::to_value(&project_scene).unwrap()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let replace_status = replace_resp.status();
+        let replace_body = json_body(replace_resp).await;
+        assert_eq!(
+            replace_status,
+            StatusCode::OK,
+            "ReplaceScene must succeed: {replace_body:?}"
+        );
+        assert_eq!(replace_body["scene_revision"], 1);
+
+        // Verify stale empty starter was cleared and script_revision bumped to 2 inside the same lock.
+        {
+            let guard = state.current_live_state.read().await;
+            let snapshot = guard.as_ref().unwrap();
+            assert!(
+                snapshot.applied_script.is_none(),
+                "ReplaceScene from empty rev-0 starter must clear stale applied_script"
+            );
+            assert!(
+                snapshot.session.script_path.is_empty(),
+                "ReplaceScene from empty rev-0 starter must clear generated starter script_path"
+            );
+            assert_eq!(snapshot.script_revision, 2);
+        }
+        // Verify thin WS batch emitted Script invalidation at revision 2 immediately.
+        let ws_record = ws_rx
+            .try_recv()
+            .expect("ReplaceScene must emit thin WS batch");
+        let ws_event: LiveRealtimeServerEvent = serde_json::from_str(&ws_record.json).unwrap();
+        match ws_event {
+            LiveRealtimeServerEvent::ResourceBatchChanged { payload, .. } => {
+                assert!(
+                    payload.changes.iter().any(|c| {
+                        matches!(c.resource, RealtimeResourceName::Script) && c.revision == 2
+                    }),
+                    "ReplaceScene WS batch must invalidate Script at revision 2: {:?}",
+                    payload.changes
+                );
+            }
+            other => panic!("expected ResourceBatchChanged, got {other:?}"),
+        }
+
+        // 3. Subsequent GET /model/script renders the full canonical project script IN_SYNC!
+        let rendered_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/sessions/current/model/script")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let rendered_status = rendered_resp.status();
+        let rendered_json = json_body(rendered_resp).await;
+        assert_eq!(
+            rendered_status,
+            StatusCode::OK,
+            "GET /model/script after ReplaceScene must render full project script: {rendered_json:?}"
+        );
+        let rendered_source = rendered_json["source"].as_str().unwrap();
+        assert_ne!(
+            rendered_source, starter_source,
+            "GET /model/script must render real project scene instead of stale 9-line starter"
+        );
+        assert!(
+            rendered_source.contains("fm.Box") || rendered_source.contains(".geometry("),
+            "rendered project script must include authored geometry: {rendered_source}"
+        );
+        assert_eq!(rendered_json["origin"], "generated");
+        assert_eq!(rendered_json["scene_revision"], 1);
+        assert_eq!(rendered_json["unpatched_scene_drift"], false);
+        assert_eq!(rendered_json["unsaved_to_disk"], false);
+        assert_eq!(rendered_json["disk_drift"], false);
+
+        // Part B: Incremental `create_object` on an empty rev-0 starter MUST NOT wipe applied_script!
+        let mut inc_state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let state_mut = Arc::get_mut(&mut inc_state).expect("uniquely owned");
+            state_mut.repo_root = crate::script::repo_root();
+            state_mut.current_workspace_root = ws_incremental.clone();
+        }
+        {
+            let mut guard = inc_state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("active session");
+            snapshot.session.script_path.clear();
+            snapshot.session.problem_name = "incremental_starter_demo".to_string();
+            let mut empty = build_empty_scene();
+            empty.scene.name = "template_race_demo".to_string();
+            snapshot.scene_document = Some(empty);
+            snapshot.applied_script = None;
+            snapshot.script_revision = 0;
+        }
+        let inc_app = build_v2_router().with_state(inc_state.clone());
+        let inc_starter = inc_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/sessions/current/model/script")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inc_starter.status(), StatusCode::OK);
+        let inc_starter_sha = json_body(inc_starter).await["source_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let create_resp = inc_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/sessions/current/model/transactions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "kind": "create_object",
+                            "base_revision": 0,
+                            "object_id": "magnet_1",
+                            "name": "Magnet 1",
+                            "geometry": {
+                                "geometry_kind": "Box",
+                                "geometry_params": { "size": [100e-9, 50e-9, 10e-9] }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let create_status = create_resp.status();
+        let create_body = json_body(create_resp).await;
+        assert_eq!(
+            create_status,
+            StatusCode::OK,
+            "incremental create_object must succeed: {create_body:?}"
+        );
+        assert_eq!(create_body["scene_revision"], 1);
+        {
+            let guard = inc_state.current_live_state.read().await;
+            let snapshot = guard.as_ref().unwrap();
+            let applied = snapshot
+                .applied_script
+                .as_ref()
+                .expect("incremental create_object must preserve applied_script for surgical patching");
+            assert_eq!(applied.source_sha256, inc_starter_sha);
+            assert_eq!(applied.scene_revision, 0);
+            assert_eq!(snapshot.script_revision, 1);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
