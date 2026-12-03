@@ -33,11 +33,16 @@ OUTPUT_RELATIVE = Path("packages/fullmag-py/src/fullmag/client/_generated")
 # Operations used by ``fullmag.client``; every entry must exist in the spec.
 OPERATION_IDS: tuple[str, ...] = (
     "platform_get_platform_health",
+    "platform_get_platform_gpus",
+    "platform_post_platform_gpus_recommend",
     "workspace_get_workspace_material_library",
     "sessions_get_sessions",
     "sessions_post_sessions",
     "sessions_get_sessions_current",
     "sessions_get_sessions_current_status",
+    "sessions_get_sessions_current_gpu_reservation",
+    "sessions_put_sessions_current_gpu_reservation",
+    "sessions_delete_sessions_current_gpu_reservation",
     "sessions_get_sessions_current_clients",
     "sessions_put_sessions_current_clients_client_id",
     "sessions_delete_sessions_current_clients_client_id",

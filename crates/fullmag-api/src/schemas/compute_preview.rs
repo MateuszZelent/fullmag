@@ -174,6 +174,10 @@ pub struct GpuResourcesPreviewSchema {
     pub devices_per_task: u32,
     #[schema(required = false, nullable = false, minimum = 1)]
     pub vram_per_device_bytes: Option<u64>,
+    #[schema(required = false, nullable = false)]
+    pub selection_policy: Option<crate::schemas::gpu::GpuSelectionPolicySchema>,
+    #[schema(required = false, nullable = false)]
+    pub allocation_mode: Option<crate::schemas::gpu::GpuAllocationModeSchema>,
 }
 
 #[derive(ToSchema)]

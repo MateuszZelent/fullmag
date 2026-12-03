@@ -68,7 +68,14 @@ def _gpu_resources_from_ir(value: object, name: str) -> GpuResources:
     gpu = _object(
         value,
         name,
-        ("selector", "device_uuids", "devices_per_task", "vram_per_device_bytes"),
+        (
+            "selector",
+            "device_uuids",
+            "devices_per_task",
+            "vram_per_device_bytes",
+            "selection_policy",
+            "allocation_mode",
+        ),
     )
     kwargs: dict[str, object] = {
         "selector": _required(gpu, "selector", name),
@@ -81,6 +88,10 @@ def _gpu_resources_from_ir(value: object, name: str) -> GpuResources:
                 f"{name}.vram_per_device_bytes must be a positive integer when present"
             )
         kwargs["vram_per_device_bytes"] = gpu["vram_per_device_bytes"]
+    if "selection_policy" in gpu:
+        kwargs["selection_policy"] = gpu["selection_policy"]
+    if "allocation_mode" in gpu:
+        kwargs["allocation_mode"] = gpu["allocation_mode"]
     return GpuResources(**kwargs)
 
 

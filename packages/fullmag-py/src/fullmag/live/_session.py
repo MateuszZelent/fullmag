@@ -89,7 +89,15 @@ class LiveSession:
 
     # ---- lifecycle -------------------------------------------------------
 
-    def attach(self, *, new_session: bool, backend: str) -> None:
+    def attach(
+        self,
+        *,
+        new_session: bool,
+        backend: str,
+        device: Optional[str] = None,
+        precision: Optional[str] = None,
+        gpu_selection: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         """Bind to the current server session, creating one when needed."""
         try:
             current = None if new_session else self.client.sessions.current()
@@ -99,11 +107,24 @@ class LiveSession:
         # starts a fresh one instead of attaching to it.
         terminal = isinstance(current, Mapping) and current.get("status") in _TERMINAL_SESSION_STATUSES
         if current is None or terminal:
+            defaults = dict(_SESSION_DEFAULTS)
+            if device is not None:
+                defaults["device"] = device
+            if precision is not None:
+                defaults["precision"] = precision
             self.client.sessions.create(
                 "fullmag-python-live",
                 backend=backend,
                 replace_current=new_session or terminal,
-                **_SESSION_DEFAULTS,
+                gpu_selection=gpu_selection,
+                **defaults,
+            )
+        elif gpu_selection is not None and gpu_selection.get("allocation_mode") == "session_reserved":
+            self.client.sessions.reserve_gpu(
+                selector=str(gpu_selection.get("selector", "any_compatible")),
+                device_uuids=list(gpu_selection.get("device_uuids", ())),
+                selection_policy=str(gpu_selection.get("selection_policy", "auto")),
+                min_vram_bytes=gpu_selection.get("vram_per_device_bytes"),
             )
         status = self.client.sessions.status()
         identity = status.get("session", {})
@@ -369,6 +390,59 @@ class LiveSession:
     def submit_stage(self, kind: str, stage_index: int, **fields: Any) -> LiveCommandResult:
         """Run the authored stage ``stage_index`` (Docker accepted runs need an explicit stage)."""
         return self.submit(kind, target=Target.stage_index(stage_index), **fields)  # type: ignore[return-value]
+
+    def list_gpus(self) -> Any:
+        """Return live physical host GPU inventory from the connected server."""
+        from fullmag.gpu_selection import GpuDeviceInfo
+
+        payload = self.client.platform.gpus()
+        return [GpuDeviceInfo.from_api(item) for item in payload.get("devices", ())]
+
+    def recommend_gpu(
+        self,
+        *,
+        target: Any = "auto",
+        policy: str = "auto",
+        min_vram_gib: Optional[float] = None,
+    ) -> Any:
+        """Ask the connected server for a smart GPU placement recommendation."""
+        from fullmag.gpu_selection import recommend_gpu
+
+        return recommend_gpu(
+            target=target,
+            policy=policy,
+            min_vram_gib=min_vram_gib,
+            url=self.client.url,
+        )
+
+    def gpu_reservation(self) -> Any:
+        """Return the current session's GPU reservation resource."""
+        return self.client.sessions.gpu_reservation()
+
+    def reserve_gpu(
+        self,
+        target: Any = "auto",
+        *,
+        policy: str = "auto",
+        min_vram_gib: Optional[float] = None,
+        label: Optional[str] = None,
+        ttl_s: float = 900.0,
+    ) -> Any:
+        """Reserve a compatible GPU exclusively for this live session."""
+        from fullmag.gpu_selection import reserve_gpu
+
+        return reserve_gpu(
+            target,
+            policy=policy,
+            min_vram_gib=min_vram_gib,
+            label=label,
+            ttl_s=ttl_s,
+            url=self.client.url,
+        )
+
+    def release_gpu(self) -> Any:
+        """Release any active GPU reservation held by this live session."""
+        return self.client.sessions.release_gpu()
 
     @contextlib.contextmanager
     def paused(self) -> Iterator["LiveSession"]:

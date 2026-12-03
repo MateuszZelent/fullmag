@@ -34,7 +34,7 @@ impl LiveComputeRequest {
         let (command_kind, intent) = match request {
             StructuredCommandRequest::Run { intent, .. } => ("run", intent),
             StructuredCommandRequest::Relax { intent, .. } => ("relax", intent),
-            StructuredCommandRequest::Solve { intent } => ("solve", intent),
+            StructuredCommandRequest::Solve { intent, .. } => ("solve", intent),
             _ => return Ok(None),
         };
         let client_intent = intent.client_intent_id.as_deref().filter(|key| !key.is_empty());

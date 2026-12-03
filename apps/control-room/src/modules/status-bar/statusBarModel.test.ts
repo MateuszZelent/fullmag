@@ -249,3 +249,27 @@ it("shows accepted FEM before engine resolution and independently of the last FD
   expect(buildStatusBarMethodModel({ capabilities: { active_lane: { authored: { backend: "fem", discretization: "fem" }, resolved: { discretization: "fdm" } } } })).toMatchObject({ label: "FEM", method: "fem" });
   expect(buildStatusBarEngineModel(null).label).toBe("Engine not started");
 });
+
+it("surfaces reserved and resolved GPU identity on the engine status model", () => {
+  const reservedPending = buildStatusBarEngineModel(null, null, null, {
+    gpu_name: "NVIDIA GeForce RTX 3080",
+    gpu_uuid: "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f",
+    gpu_ordinal_hint: 0,
+  });
+  expect(reservedPending.detail).toBe("RTX 3080 reserved");
+  expect(reservedPending.title).toContain("GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f");
+
+  const resolvedRun = buildStatusBarEngineModel({
+    requested_backend: "fdm",
+    requested_device: "auto",
+    resolved_backend: "fdm",
+    resolved_device: "gpu",
+    resolved_engine_id: "fdm_cuda",
+    resolved_runtime_family: "fdm-cuda",
+    resolved_gpu_uuid: "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f",
+    resolved_gpu_name: "NVIDIA GeForce RTX 3080",
+    resolved_gpu_ordinal: 0,
+  });
+  expect(resolvedRun.detail).toContain("RTX 3080 (#0)");
+  expect(resolvedRun.title).toContain("resolved_gpu=NVIDIA GeForce RTX 3080");
+});

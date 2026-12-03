@@ -100,6 +100,9 @@ pub mod autosave_txt;
 pub mod autosave_zarr;
 pub mod capabilities;
 pub mod constraints;
+pub mod gpu_inventory;
+pub mod gpu_reservations;
+pub mod gpu_selector;
 mod derived_fields;
 mod dispatch;
 pub use dispatch::{scripted_stage_step_time_frame, stage_step_time_frame, StageStepTimeFrame};
@@ -1738,6 +1741,15 @@ pub(crate) fn attach_fem_crossover_decision_to_executed_run(
 ) {
     if executed.provenance.fem_crossover_decision.is_none() {
         executed.provenance.fem_crossover_decision = decision;
+    }
+}
+
+pub(crate) fn attach_gpu_selection_provenance_to_executed_run(
+    executed: &mut crate::types::ExecutedRun,
+    provenance: Option<fullmag_ir::GpuSelectionProvenanceIR>,
+) {
+    if executed.provenance.gpu_selection.is_none() {
+        executed.provenance.gpu_selection = provenance;
     }
 }
 
@@ -4320,6 +4332,11 @@ fn run_planned_problem_with_artifact_context(
         | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => Err(crate::field_only_plan_not_executable_as_llg()),
         BackendPlanIR::Fdm(fdm) => {
             let resolution = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, fdm)?;
+            let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+            } else {
+                None
+            };
             let mut executed = crate::solvers::fdm::execute::execute_fdm_in_mode_with_terminal_context(
                 resolution.engine,
                 plan.common.requested_backend,
@@ -4335,10 +4352,19 @@ fn run_planned_problem_with_artifact_context(
                 }),
             )?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::FdmMultilayer(fdm) => {
             let resolution = dispatch::resolve_fdm_engine_with_trail(problem)?;
+            let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+            } else {
+                None
+            };
             let mut executed = dispatch::execute_fdm_multilayer(
                 resolution.engine,
                 fdm,
@@ -4348,6 +4374,10 @@ fn run_planned_problem_with_artifact_context(
                 artifact_writer.clone(),
             )?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::Fem(fem) => {
@@ -4359,6 +4389,11 @@ fn run_planned_problem_with_artifact_context(
                 types::FemStageExecutionContext::from_backend_plan(&plan.backend_plan)
                     .expect("FEM stage context");
             let resolution = dispatch::resolve_fem_engine_for_plan_with_trail(problem, fem, false)?;
+            let bound_gpu = if resolution.engine == dispatch::FemEngine::NativeGpu {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
+            } else {
+                None
+            };
             let crossover_decision = resolution.fem_crossover_decision.clone();
             let mut executed = if fem.relaxation.is_some() {
                 fem::relax::execute_fem_relax_with_context_in_mode(
@@ -4387,6 +4422,10 @@ fn run_planned_problem_with_artifact_context(
             }?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
             attach_fem_crossover_decision_to_executed_run(&mut executed, crossover_decision);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::FemEigen(fem) => {
@@ -4972,6 +5011,11 @@ fn run_planned_problem_with_callback_artifact_context(
         BackendPlanIR::Fdm(fdm) => {
             let grid = fdm.grid.cells;
             let resolution = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, fdm)?;
+            let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+            } else {
+                None
+            };
             let mut executed = crate::solvers::fdm::execute::execute_fdm_in_mode_with_terminal_context(
                 resolution.engine,
                 plan.common.requested_backend,
@@ -4994,10 +5038,19 @@ fn run_planned_problem_with_callback_artifact_context(
                 }),
             )?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::FdmMultilayer(fdm) => {
             let resolution = dispatch::resolve_fdm_engine_with_trail(problem)?;
+            let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+            } else {
+                None
+            };
             let mut executed = dispatch::execute_fdm_multilayer(
                 resolution.engine,
                 fdm,
@@ -5012,6 +5065,10 @@ fn run_planned_problem_with_callback_artifact_context(
                 artifact_writer.clone(),
             )?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::Fem(fem) => {
@@ -5024,6 +5081,11 @@ fn run_planned_problem_with_callback_artifact_context(
                 fem,
                 field_every_n != u64::MAX,
             )?;
+            let bound_gpu = if resolution.engine == dispatch::FemEngine::NativeGpu {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
+            } else {
+                None
+            };
             let crossover_decision = resolution.fem_crossover_decision.clone();
             let live = Some(types::LiveStepConsumer {
                 grid: [0, 0, 0],
@@ -5060,6 +5122,10 @@ fn run_planned_problem_with_callback_artifact_context(
             }?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
             attach_fem_crossover_decision_to_executed_run(&mut executed, crossover_decision);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::FemEigen(fem) => {
@@ -5655,6 +5721,11 @@ pub fn run_planned_fdm_checkpoint_only(
         unreachable!("state-only plan was validated")
     };
     let resolution = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, fdm)?;
+    let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+        solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+    } else {
+        None
+    };
     let cpu_threads = configured_control_pool_threads(problem, plan);
     let mut observe = |update: StepUpdate| {
         live_step_action_with_interrupt(update, &mut on_step, interrupt_requested)
@@ -5680,6 +5751,10 @@ pub fn run_planned_fdm_checkpoint_only(
         )
     })?;
     attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+    attach_gpu_selection_provenance_to_executed_run(
+        &mut executed,
+        bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+    );
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
     Ok(executed.result)
 }
@@ -5793,6 +5868,11 @@ fn run_planned_problem_with_live_preview_artifact_context(
         BackendPlanIR::Fdm(fdm) => {
             let grid = fdm.grid.cells;
             let resolution = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, fdm)?;
+            let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+            } else {
+                None
+            };
             let mut capture_terminal_fields = |update: StepUpdate| {
                 if let Some(fields) = update.cached_preview_fields.as_ref() {
                     terminal_fdm_fields = Some(fields.clone());
@@ -5821,10 +5901,19 @@ fn run_planned_problem_with_live_preview_artifact_context(
                 }),
             )?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::FdmMultilayer(fdm) => {
             let resolution = dispatch::resolve_fdm_engine_with_trail(problem)?;
+            let bound_gpu = if resolution.engine == dispatch::FdmEngine::CudaFdm {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fdm", None)?
+            } else {
+                None
+            };
             let mut interruptible_on_step = |update| {
                 live_step_action_with_interrupt(
                     update,
@@ -5846,6 +5935,10 @@ fn run_planned_problem_with_live_preview_artifact_context(
                 artifact_writer.clone(),
             )?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::Fem(fem) => {
@@ -5858,6 +5951,11 @@ fn run_planned_problem_with_live_preview_artifact_context(
                 fem,
                 field_every_n != u64::MAX,
             )?;
+            let bound_gpu = if resolution.engine == dispatch::FemEngine::NativeGpu {
+                solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
+            } else {
+                None
+            };
             let crossover_decision = resolution.fem_crossover_decision.clone();
             eprintln!(
                 "[fullmag-runner] live FEM engine: resolved_engine_id={} fallback={:?}",
@@ -5902,6 +6000,10 @@ fn run_planned_problem_with_live_preview_artifact_context(
             })?;
             attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
             attach_fem_crossover_decision_to_executed_run(&mut executed, crossover_decision);
+            attach_gpu_selection_provenance_to_executed_run(
+                &mut executed,
+                bound_gpu.as_ref().map(|gpu| gpu.provenance.clone()),
+            );
             Ok(executed)
         }
         BackendPlanIR::FemEigen(fem) => {
@@ -10659,6 +10761,7 @@ mod tests {
                 integrator_resolution: None,
                 fem_eigen_execution_resolution: None,
                 physics_graph: None,
+                gpu_selection: None,
             },
         };
         let unique = SystemTime::now()

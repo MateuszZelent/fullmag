@@ -38,6 +38,7 @@ import {
 import { useVisualizationStateResource } from "@/kernel/visualization/useVisualizationStateResource";
 import { FullmagMark } from "@/shared/brand/FullmagLogo";
 import { Button } from "@/shared/ui/Button";
+import { ComputeGpuPopover } from "@/shared/compute/ComputeGpuPopover";
 import {
   Dialog,
   DialogClose,
@@ -1000,6 +1001,7 @@ function SessionAppMenuBar() {
       {homeOpen ? null : (
         <>
           <div className="fm-header__separator" />
+          <ComputeGpuPopover />
           <HeaderRunControls
             commandDisabledReason={commandDisabledReason}
             isCommandDisabled={isCommandDisabled}

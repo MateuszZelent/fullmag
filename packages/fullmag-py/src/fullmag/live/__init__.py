@@ -88,6 +88,11 @@ def connect(
     *,
     new_session: bool = False,
     backend: Optional[str] = None,
+    device: Optional[str] = None,
+    precision: Optional[str] = None,
+    gpu: Any = None,
+    gpu_policy: str = "auto",
+    gpu_allocation: str = "on_compute",
     token: Optional[str] = None,
     timeout: float = 30.0,
     retry_budget_s: float = 60.0,
@@ -99,9 +104,9 @@ def connect(
 
     ``url`` defaults to ``$FULLMAG_URL`` and then the default DEV frontend origin.
     The current session is reused (one is created when none exists);
-    ``new_session=True`` replaces it.  ``events`` starts the realtime stream so
-    command waits wake on server events instead of polling.  The script owns the scene: the first
-    complete world replaces the session's scene, later DSL calls patch it.
+    ``new_session=True`` replaces it.  When ``gpu`` or ``gpu_allocation="session_reserved"``
+    is passed, the session configures GPU selection and optionally acquires an
+    immediate exclusive GPU reservation.
     """
     if _capturing():
         raise LiveModeError(
@@ -122,8 +127,38 @@ def connect(
     )
     state._live_session = session
     resolved_backend = backend or (state._backend if state._backend in {"fdm", "fem"} else "fdm")
+    resolved_device = device or (state._device if state._device in {"cpu", "gpu"} else None)
+    if resolved_device is None and (gpu is not None or gpu_allocation == "session_reserved"):
+        resolved_device = "gpu"
+    resolved_precision = precision or (
+        state._precision if state._precision in {"single", "double"} else None
+    )
+    gpu_selection_payload: Optional[dict[str, Any]] = None
+    if gpu is not None or gpu_policy != "auto" or gpu_allocation != "on_compute":
+        from fullmag.gpu_selection import build_gpu_resources_from_target
+
+        gpu_res = build_gpu_resources_from_target(
+            gpu if gpu is not None else "auto",
+            policy=gpu_policy,
+            allocation=gpu_allocation,
+            url=client.url,
+        )
+        gpu_selection_payload = {
+            "selector": gpu_res.selector,
+            "device_uuids": list(gpu_res.device_uuids),
+            "selection_policy": gpu_res.selection_policy,
+            "allocation_mode": gpu_res.allocation_mode,
+        }
+        if gpu_res.vram_per_device_bytes is not None:
+            gpu_selection_payload["vram_per_device_bytes"] = gpu_res.vram_per_device_bytes
     try:
-        session.attach(new_session=new_session, backend=resolved_backend)
+        session.attach(
+            new_session=new_session,
+            backend=resolved_backend,
+            device=resolved_device,
+            precision=resolved_precision,
+            gpu_selection=gpu_selection_payload,
+        )
         if events:
             session.start_events()
     except BaseException:

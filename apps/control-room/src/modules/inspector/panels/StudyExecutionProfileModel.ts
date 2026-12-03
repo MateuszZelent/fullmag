@@ -432,11 +432,20 @@ function isGpuResources(value: unknown): boolean {
   const gpu = asRecord(value);
   return Boolean(
     gpu &&
-      hasOnlyKeys(gpu, ["selector", "device_uuids", "devices_per_task", "vram_per_device_bytes"]) &&
+      hasOnlyKeys(gpu, [
+        "selector",
+        "device_uuids",
+        "devices_per_task",
+        "vram_per_device_bytes",
+        "selection_policy",
+        "allocation_mode",
+      ]) &&
       (gpu.selector === undefined || isOneOf(gpu.selector, ["any_compatible", "allow_list", "required"])) &&
       (gpu.device_uuids === undefined || (Array.isArray(gpu.device_uuids) && gpu.device_uuids.every((id) => typeof id === "string"))) &&
       (gpu.devices_per_task === undefined || isU32(gpu.devices_per_task)) &&
-      (gpu.vram_per_device_bytes === undefined || gpu.vram_per_device_bytes === null || isPositiveSafeInteger(gpu.vram_per_device_bytes)),
+      (gpu.vram_per_device_bytes === undefined || gpu.vram_per_device_bytes === null || isPositiveSafeInteger(gpu.vram_per_device_bytes)) &&
+      (gpu.selection_policy === undefined || isOneOf(gpu.selection_policy, ["auto", "most_free_vram", "least_utilized", "highest_compute_capability"])) &&
+      (gpu.allocation_mode === undefined || isOneOf(gpu.allocation_mode, ["on_compute", "session_reserved"])),
   );
 }
 

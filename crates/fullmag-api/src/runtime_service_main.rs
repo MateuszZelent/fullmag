@@ -1465,8 +1465,8 @@ fn initialize_docker_host(args: impl Iterator<Item = OsString>) -> Result<()> {
             bail!("Docker host profile received duplicate GPU UUIDs");
         }
     }
-    if args.device_access == DockerHostDeviceAccess::Gpu && gpu_vram_bytes_by_uuid.len() != 1 {
-        bail!("Docker host profile currently requires exactly one full physical NVIDIA GPU");
+    if args.device_access == DockerHostDeviceAccess::Gpu && gpu_vram_bytes_by_uuid.is_empty() {
+        bail!("Docker host profile requires at least one full physical NVIDIA GPU");
     }
     let storage_bytes = std::env::var("FULLMAG_DOCKER_STORAGE_BYTES")
         .ok()
