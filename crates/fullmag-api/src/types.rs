@@ -127,6 +127,8 @@ pub(crate) struct AppState {
         crate::development_consumer_readiness::DevelopmentConsumerReadiness,
     /// Short-lived desktop-app capability used only for local NodePolicy writes.
     pub local_compute_operator_token: Option<Arc<str>>,
+    /// Durable cross-process GPU reservation ledger (ADR 0090).
+    pub gpu_reservations: fullmag_runner::gpu_reservations::GpuReservationRegistry,
     pub repo_root: PathBuf,
     /// Managed, project-owned run storage resolved before this API starts.
     pub submit_store_root: Option<PathBuf>,
@@ -1926,6 +1928,8 @@ pub(crate) struct SessionCommand {
     pub max_error: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solver_policy: Option<SolverPolicyRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_override: Option<crate::schemas::gpu::GpuSelectionRequestSchema>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relax_algorithm: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

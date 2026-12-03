@@ -7,6 +7,14 @@ import {
   type ActiveLaneCapabilitySnapshot,
 } from "@/kernel/resources/useActiveLaneCapabilities";
 
+import {
+  DEFAULT_GPU_SELECTION_DRAFT,
+  gpuSelectionDraftFromWire,
+  gpuSelectionDraftsEqual,
+  gpuSelectionDraftToWire,
+  type GpuSelectionDraft,
+} from "@/shared/compute/gpuSelectionModel";
+
 import { createStudyStageDrafts, type StudyStageDraft } from "./StudyStageAuthoringModel";
 
 type JsonRecord = Record<string, unknown>;
@@ -37,6 +45,7 @@ export interface StudyGlobalDraft {
   exchangeEnabled: boolean;
   femDemagSolverPolicy: string;
   fdm?: StudyFdmDraft;
+  gpuSelection?: GpuSelectionDraft;
   requestedBackend: string;
   requestedCpuThreads: string;
   requestedDevice: string;
@@ -211,6 +220,8 @@ export function createStudyGlobalDraft(scene: unknown): StudyGlobalDraft {
   const parallelMode = parallelModeText(
     parallelPolicyShapeInvalid ? rawParallelExecution : parallelExecution?.mode,
   );
+  const rawComputeResources = asRecord(study?.compute_resources);
+  const rawGpuResources = asRecord(rawComputeResources?.gpu);
   return {
     demagEnabled: booleanValue(study?.demag_enabled, true),
     demagRealization: stringValue(
@@ -225,6 +236,9 @@ export function createStudyGlobalDraft(scene: unknown): StudyGlobalDraft {
     femDemagSolverPolicy: objectText(study?.fem_demag_solver_policy),
     ...(normalizeDiscretization(requestedBackend) === "fdm"
       ? { fdm: createFdmDraft(fdm, legacyDemagRealization) }
+      : {}),
+    ...(rawGpuResources
+      ? { gpuSelection: gpuSelectionDraftFromWire(rawGpuResources) }
       : {}),
     requestedBackend,
     requestedCpuThreads: scalarText(study?.requested_cpu_threads, ""),
@@ -531,6 +545,28 @@ export function buildStudyGlobalMergePatch(
   if (!context.executionProfileBound) {
     const requestedCpuThreads = optionalPositiveInteger(draft.requestedCpuThreads);
     study.requested_cpu_threads = requestedCpuThreads;
+    const baselineGpu = context.baselineDraft?.gpuSelection;
+    const nextGpu = draft.gpuSelection;
+    const gpuChanged =
+      nextGpu !== undefined &&
+      (baselineGpu === undefined
+        ? !gpuSelectionDraftsEqual(nextGpu, DEFAULT_GPU_SELECTION_DRAFT)
+        : !gpuSelectionDraftsEqual(nextGpu, baselineGpu));
+    if (gpuChanged && nextGpu) {
+      const wire = gpuSelectionDraftToWire(nextGpu);
+      const gpuPayload: JsonObject = {
+        devices_per_task: 1,
+        selector: wire.selector,
+        device_uuids: wire.device_uuids,
+        selection_policy: wire.selection_policy,
+        allocation_mode: wire.allocation_mode,
+        vram_per_device_bytes: wire.vram_per_device_bytes ?? null,
+      };
+      study.compute_resources = {
+        schema_version: "compute_resources.v1",
+        gpu: gpuPayload,
+      };
+    }
   }
   study.parallel_execution = parallelExecutionDraftToScene(draft.parallelExecution);
   study.solver = solverDraftToScene(draft.solver);

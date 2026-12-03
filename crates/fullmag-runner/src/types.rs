@@ -4379,7 +4379,7 @@ impl FemGpuMinimizerExecutionReceipt {
             || receipt.required_operator_mask & time_evolution_bits != 0
             || receipt.requested != "strict_device"
             || receipt.precision != "double"
-            || receipt.device_ordinal != 0
+            || receipt.device_ordinal < 0
         {
             return Err("fem_gpu_minimizer_receipt_identity_mismatch");
         }
@@ -4763,6 +4763,9 @@ pub struct FdmFftExecutionProvenance {
     pub plan_mode: String,
     pub thread_count: Option<u32>,
     pub workspace_layout: String,
+    /// Dimensions of the FFT actually used by the native single-grid backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padded_counts: Option<[u32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_telemetry: Option<FdmFftRuntimeTelemetry>,
 }
@@ -5092,6 +5095,9 @@ pub struct ExecutionProvenance {
     /// Native CPU HPC (`fdm_cpu_native_hpc`) SIMD/OpenMP/MKL/OpenMPI provenance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fdm_cpu_native_hpc: Option<FdmCpuNativeHpcProvenance>,
+    /// Multi-GPU selection, reservation, and device resolution provenance (ADR 0090).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_selection: Option<fullmag_ir::GpuSelectionProvenanceIR>,
 }
 
 /// Runtime provenance emitted by the explicit ADR-0032 `fdm_cpu_native_hpc` engine.

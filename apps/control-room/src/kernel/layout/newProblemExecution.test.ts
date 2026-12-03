@@ -157,6 +157,36 @@ describe("resolveNewProblemExecution", () => {
     expect(fdmSingle.devices[0].available).toBe(false);
     expect(fdmSingle.devices[1].available).toBe(true);
   });
+
+  it("supports explicit GPU and Auto preferences including FEM GPU Double without silent CPU fallback", () => {
+    const femGpu = resolveNewProblemExecution("fem", "double", LIVE_CAPABILITIES, "gpu");
+    expect(femGpu.canCreate).toBe(true);
+    expect(femGpu.creationDevice).toBe("gpu");
+    expect(femGpu.sessionRequestDevice).toBe("gpu");
+    expect(femGpu.headerProfileLabel).toBe("Preparation preview · GPU · Double precision");
+
+    const fdmAuto = resolveNewProblemExecution("fdm", "double", LIVE_CAPABILITIES, "auto");
+    expect(fdmAuto.canCreate).toBe(true);
+    expect(fdmAuto.creationDevice).toBe("gpu");
+    expect(fdmAuto.sessionRequestDevice).toBe("auto");
+    expect(fdmAuto.headerProfileLabel).toBe("Preparation preview · Auto → GPU · Double precision");
+
+    const noGpuCaps: PlatformCapabilitiesResource = {
+      profile_version: "2026-04-06",
+      engines: [
+        LIVE_CAPABILITIES.engines[0]!,
+        {
+          ...LIVE_CAPABILITIES.engines[1]!,
+          status: "unavailable",
+          status_reason: "CUDA driver unavailable.",
+        },
+      ],
+    };
+    const explicitGpuBlocked = resolveNewProblemExecution("fdm", "double", noGpuCaps, "gpu");
+    expect(explicitGpuBlocked.canCreate).toBe(false);
+    expect(explicitGpuBlocked.creationDevice).toBeNull();
+    expect(explicitGpuBlocked.blockingDetail).toContain("never silently falls back to CPU");
+  });
 });
 
 describe("resolveNewProblemBlockingReasons", () => {

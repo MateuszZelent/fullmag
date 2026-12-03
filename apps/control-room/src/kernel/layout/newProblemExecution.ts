@@ -4,6 +4,7 @@ import type { ResourceStatus } from "../resources/resourceTypes";
 export type NewProblemBackend = "fdm" | "fem";
 export type NewProblemPrecision = "double" | "single";
 export type NewProblemDevice = "cpu" | "gpu";
+export type NewProblemDevicePreference = "auto" | "cpu" | "gpu";
 
 export interface NewProblemDeviceSupport {
   readonly available: boolean;
@@ -30,6 +31,7 @@ export interface NewProblemExecutionResolution {
   readonly blockingTitle: string | null;
   readonly canCreate: boolean;
   readonly creationDevice: NewProblemDevice | null;
+  readonly sessionRequestDevice: NewProblemDevicePreference | null;
   readonly devices: readonly [NewProblemDeviceSupport, NewProblemDeviceSupport];
   readonly headerProfileLabel: string;
   readonly precision: NewProblemPrecision;
@@ -62,6 +64,7 @@ export interface NewProblemBlockingInput {
   readonly execution: NewProblemExecutionResolution;
   readonly folderError: string | null;
   readonly formatAvailable: boolean;
+  readonly gpuSelectionError?: string | null;
   readonly hasManualOutputParent: boolean;
   readonly hasStorageBase: boolean;
   readonly mustConfirmReplacement: boolean;
@@ -83,7 +86,7 @@ const PRECISIONS: readonly [NewProblemPrecision, NewProblemPrecision] = ["double
 
 /**
  * Matches `fullmag_runner::scratch_authoring_capabilities` in the backend
- * (`POST /v2/sessions` accepts `fdm|fem cpu double` or `fdm gpu single|double`).
+ * (`POST /v2/sessions` accepts `fdm|fem cpu|gpu|auto double` or `fdm gpu|auto single`).
  */
 export function isScratchExecutionSupported(
   backend: NewProblemBackend,
@@ -94,7 +97,7 @@ export function isScratchExecutionSupported(
     if (device === "cpu") return precision === "double";
     return precision === "double" || precision === "single";
   }
-  return device === "cpu" && precision === "double";
+  return precision === "double";
 }
 
 function defaultFallbackDeviceSupport(
@@ -292,10 +295,39 @@ function resolveDeviceSupportForPair(
 function pickCreationDevice(
   cpu: Omit<NewProblemDeviceSupport, "selectedForCreation">,
   gpu: Omit<NewProblemDeviceSupport, "selectedForCreation">,
-): NewProblemDevice | null {
-  if (cpu.available && cpu.scratchSupported) return "cpu";
-  if (gpu.available && gpu.scratchSupported) return "gpu";
-  return null;
+  preferredDevice?: NewProblemDevicePreference,
+): {
+  readonly creationDevice: NewProblemDevice | null;
+  readonly sessionRequestDevice: NewProblemDevicePreference | null;
+} {
+  if (preferredDevice === "gpu") {
+    if (gpu.available && gpu.scratchSupported) {
+      return { creationDevice: "gpu", sessionRequestDevice: "gpu" };
+    }
+    return { creationDevice: null, sessionRequestDevice: null };
+  }
+  if (preferredDevice === "cpu") {
+    if (cpu.available && cpu.scratchSupported) {
+      return { creationDevice: "cpu", sessionRequestDevice: "cpu" };
+    }
+    return { creationDevice: null, sessionRequestDevice: null };
+  }
+  if (preferredDevice === "auto") {
+    if (gpu.available && gpu.scratchSupported) {
+      return { creationDevice: "gpu", sessionRequestDevice: "auto" };
+    }
+    if (cpu.available && cpu.scratchSupported) {
+      return { creationDevice: "cpu", sessionRequestDevice: "auto" };
+    }
+    return { creationDevice: null, sessionRequestDevice: null };
+  }
+  if (cpu.available && cpu.scratchSupported) {
+    return { creationDevice: "cpu", sessionRequestDevice: "cpu" };
+  }
+  if (gpu.available && gpu.scratchSupported) {
+    return { creationDevice: "gpu", sessionRequestDevice: "gpu" };
+  }
+  return { creationDevice: null, sessionRequestDevice: null };
 }
 
 function buildPrecisionSummary(
@@ -308,7 +340,7 @@ function buildPrecisionSummary(
   const availableDevices = DEVICES.filter((device) =>
     device === "cpu" ? cpu.available : gpu.available,
   );
-  const creationDevice = pickCreationDevice(cpu, gpu);
+  const { creationDevice } = pickCreationDevice(cpu, gpu);
   const available = creationDevice !== null;
   const badge = !available
     ? "Unavailable"
@@ -331,10 +363,15 @@ export function resolveNewProblemExecution(
   backend: NewProblemBackend,
   precision: NewProblemPrecision,
   capabilities: PlatformCapabilitiesResource | null,
+  preferredDevice?: NewProblemDevicePreference,
 ): NewProblemExecutionResolution {
   const cpuRaw = resolveDeviceSupportForPair(backend, "cpu", precision, capabilities);
   const gpuRaw = resolveDeviceSupportForPair(backend, "gpu", precision, capabilities);
-  const creationDevice = pickCreationDevice(cpuRaw, gpuRaw);
+  const { creationDevice, sessionRequestDevice } = pickCreationDevice(
+    cpuRaw,
+    gpuRaw,
+    preferredDevice,
+  );
   const canCreate = creationDevice !== null;
 
   const devices: readonly [NewProblemDeviceSupport, NewProblemDeviceSupport] = [
@@ -353,11 +390,15 @@ export function resolveNewProblemExecution(
   const precisionLabel =
     precision === "double" ? "Double precision" : "Single precision";
   const deviceLabel =
-    creationDevice === "cpu"
-      ? "CPU"
-      : creationDevice === "gpu"
-        ? "GPU"
-        : "Unavailable";
+    sessionRequestDevice === "auto"
+      ? creationDevice === "gpu"
+        ? "Auto → GPU"
+        : "Auto → CPU"
+      : creationDevice === "cpu"
+        ? "CPU"
+        : creationDevice === "gpu"
+          ? "GPU"
+          : "Unavailable";
 
   let blockingTitle: string | null = null;
   let blockingDetail: string | null = null;
@@ -366,6 +407,10 @@ export function resolveNewProblemExecution(
       blockingTitle = "Single precision (f32) is not available for FEM yet.";
       blockingDetail =
         "FEM solvers currently require Double precision (f64). Switch to Double (f64) or choose FDM with GPU.";
+    } else if (preferredDevice === "gpu") {
+      blockingTitle = `${backend.toUpperCase()} GPU solver is unavailable in this runtime.`;
+      blockingDetail =
+        `${gpuRaw.note} Fullmag never silently falls back to CPU when GPU is explicitly requested.`;
     } else if (backend === "fdm" && precision === "single") {
       blockingTitle = "Single precision (f32) requires an available GPU solver.";
       blockingDetail =
@@ -379,11 +424,17 @@ export function resolveNewProblemExecution(
 
   const previewExecutionNote = !canCreate
     ? (blockingDetail ?? "Choose an available solver precision to continue.")
-    : creationDevice === "cpu" && precision === "double"
-      ? "CPU and double precision are preparation defaults. Choose the device per run in Study > Execution."
-      : creationDevice === "gpu" && precision === "single"
-        ? "Single precision (f32) starts on GPU (FDM CUDA). CPU solvers require Double (f64)."
-        : "Starts on GPU because the CPU solver is unavailable in this runtime. Choose the device per run in Study > Execution.";
+    : sessionRequestDevice === "auto"
+      ? creationDevice === "gpu"
+        ? "Auto picks the best compatible CUDA GPU and keeps your intent explicit in provenance."
+        : "Auto resolves to CPU on this host because no compatible GPU lane is active."
+      : preferredDevice === "gpu"
+        ? "Explicit GPU execution. Fullmag never silently falls back to CPU when GPU is requested."
+        : creationDevice === "cpu" && precision === "double"
+          ? "CPU and double precision are preparation defaults. Choose the device per run in Study > Execution."
+          : creationDevice === "gpu" && precision === "single"
+            ? "Single precision (f32) starts on GPU (FDM CUDA). CPU solvers require Double (f64)."
+            : "Starts on GPU because the CPU solver is unavailable in this runtime. Choose the device per run in Study > Execution.";
 
   return {
     backend,
@@ -391,6 +442,7 @@ export function resolveNewProblemExecution(
     blockingTitle,
     canCreate,
     creationDevice,
+    sessionRequestDevice,
     devices,
     headerProfileLabel: `Preparation preview · ${deviceLabel} · ${precisionLabel}`,
     precision,
@@ -423,6 +475,14 @@ export function resolveNewProblemBlockingReasons(
         input.execution.precision === "single" && doubleAvailable
           ? { kind: "switch-double", label: "Switch to Double (f64)" }
           : undefined,
+      severity: "error",
+    });
+  }
+
+  if (input.gpuSelectionError) {
+    reasons.push({
+      id: "gpu-selection",
+      message: input.gpuSelectionError,
       severity: "error",
     });
   }

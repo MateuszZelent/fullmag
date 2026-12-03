@@ -19,6 +19,14 @@ export const PLATFORM_CAPABILITIES_PATH = openApiV2Path(
   "/v2/platform/capabilities",
 );
 
+export const PLATFORM_GPUS_PATH = openApiV2Path(
+  "/v2/platform/gpus",
+);
+
+export const PLATFORM_GPUS_RECOMMEND_PATH = openApiV2Path(
+  "/v2/platform/gpus/recommend",
+);
+
 export const PLATFORM_HEALTH_PATH = openApiV2Path(
   "/v2/platform/health",
 );
@@ -53,6 +61,10 @@ export const SESSION_CURRENT_PATH = openApiV2Path(
 
 export const SESSION_STATUS_PATH = openApiV2Path(
   "/v2/sessions/current/status",
+);
+
+export const SESSION_GPU_RESERVATION_PATH = openApiV2Path(
+  "/v2/sessions/current/gpu-reservation",
 );
 
 /** External clients (e.g. Python live scripts) present in the current session. */

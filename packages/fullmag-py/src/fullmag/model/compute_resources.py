@@ -178,12 +178,26 @@ class GpuResources:
     device_uuids: tuple[str, ...] = ()
     devices_per_task: int = 1
     vram_per_device_bytes: int | None = None
+    selection_policy: Literal[
+        "auto", "most_free_vram", "least_utilized", "highest_compute_capability"
+    ] = "auto"
+    allocation_mode: Literal["on_compute", "session_reserved"] = "on_compute"
 
     def __post_init__(self) -> None:
         selector = _choice(
             self.selector,
             "compute_resources.gpu.selector",
             ("any_compatible", "allow_list", "required"),
+        )
+        _choice(
+            self.selection_policy,
+            "compute_resources.gpu.selection_policy",
+            ("auto", "most_free_vram", "least_utilized", "highest_compute_capability"),
+        )
+        _choice(
+            self.allocation_mode,
+            "compute_resources.gpu.allocation_mode",
+            ("on_compute", "session_reserved"),
         )
         _checked_integer(
             self.devices_per_task,
@@ -227,6 +241,10 @@ class GpuResources:
         }
         if self.vram_per_device_bytes is not None:
             result["vram_per_device_bytes"] = self.vram_per_device_bytes
+        if self.selection_policy != "auto":
+            result["selection_policy"] = self.selection_policy
+        if self.allocation_mode != "on_compute":
+            result["allocation_mode"] = self.allocation_mode
         return result
 
 
@@ -484,6 +502,8 @@ class ComputeResources:
                         "device_uuids",
                         "devices_per_task",
                         "vram_per_device_bytes",
+                        "selection_policy",
+                        "allocation_mode",
                     }
                 ),
                 required=frozenset(
@@ -495,6 +515,8 @@ class ComputeResources:
                 device_uuids=gpu_fields["device_uuids"],  # type: ignore[arg-type]
                 devices_per_task=gpu_fields["devices_per_task"],  # type: ignore[arg-type]
                 vram_per_device_bytes=gpu_fields.get("vram_per_device_bytes"),  # type: ignore[arg-type]
+                selection_policy=gpu_fields.get("selection_policy", "auto"),  # type: ignore[arg-type]
+                allocation_mode=gpu_fields.get("allocation_mode", "on_compute"),  # type: ignore[arg-type]
             )
 
         return cls(

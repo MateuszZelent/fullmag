@@ -53,6 +53,7 @@ class Client:
         self.session_scope: Optional[str] = None
         # Optional hook ``(command_id, max_wait_s)`` installed by the event stream (F4).
         self.command_waiter: Any = None
+        self.platform = _Platform(self)
         self.sessions = _Sessions(self)
         self.model = _Model(self)
         self.commands = _Commands(self)
@@ -171,6 +172,33 @@ class _Namespace:
         self._client = client
 
 
+class _Platform(_Namespace):
+    def gpus(self) -> Any:
+        """Fetch live physical host GPU inventory, compatibility, and active reservations."""
+        return self._client.call_json("platform_get_platform_gpus")
+
+    def recommend_gpu(
+        self,
+        *,
+        selector: str = "any_compatible",
+        device_uuids: Optional[list[str]] = None,
+        selection_policy: str = "auto",
+        min_vram_bytes: Optional[int] = None,
+        owner_id: Optional[str] = None,
+    ) -> Any:
+        """Ask the server to evaluate candidates and recommend the best GPU."""
+        body = _drop_none(
+            {
+                "selector": selector,
+                "device_uuids": list(device_uuids) if device_uuids is not None else [],
+                "selection_policy": selection_policy,
+                "min_vram_bytes": min_vram_bytes,
+                "owner_id": owner_id,
+            }
+        )
+        return self._client.call_json("platform_post_platform_gpus_recommend", body=body)
+
+
 class _Sessions(_Namespace):
     def list(self) -> Any:
         return self._client.call_json("sessions_get_sessions")
@@ -184,6 +212,7 @@ class _Sessions(_Namespace):
         precision: str,
         replace_current: bool = False,
         output_storage: Optional[Mapping[str, Any]] = None,
+        gpu_selection: Optional[Mapping[str, Any]] = None,
     ) -> Any:
         body = _drop_none(
             {
@@ -193,6 +222,7 @@ class _Sessions(_Namespace):
                 "precision": precision,
                 "replace_current": replace_current,
                 "output_storage": output_storage,
+                "gpu_selection": dict(gpu_selection) if gpu_selection is not None else None,
             }
         )
         return self._client.call_json("sessions_post_sessions", body=body)
@@ -202,6 +232,37 @@ class _Sessions(_Namespace):
 
     def status(self) -> Any:
         return self._client.call_json("sessions_get_sessions_current_status")
+
+    def gpu_reservation(self) -> Any:
+        """Return the current session's active GPU reservation state."""
+        return self._client.call_json("sessions_get_sessions_current_gpu_reservation")
+
+    def reserve_gpu(
+        self,
+        *,
+        selector: str = "any_compatible",
+        device_uuids: Optional[list[str]] = None,
+        selection_policy: str = "auto",
+        min_vram_bytes: Optional[int] = None,
+        ttl_ms: Optional[int] = None,
+        label: Optional[str] = None,
+    ) -> Any:
+        """Acquire or update an exclusive GPU reservation for the current session."""
+        body = _drop_none(
+            {
+                "selector": selector,
+                "device_uuids": list(device_uuids) if device_uuids is not None else [],
+                "selection_policy": selection_policy,
+                "min_vram_bytes": min_vram_bytes,
+                "ttl_ms": ttl_ms,
+                "label": label,
+            }
+        )
+        return self._client.call_json("sessions_put_sessions_current_gpu_reservation", body=body)
+
+    def release_gpu(self) -> Any:
+        """Release the current session's exclusive GPU reservation."""
+        return self._client.call_json("sessions_delete_sessions_current_gpu_reservation")
 
     def clients(self) -> Any:
         """External clients (e.g. Python live scripts) seen within the presence TTL."""

@@ -9117,6 +9117,16 @@
           "device": {
             "$ref": "#/components/schemas/ScratchSessionDevice"
           },
+          "gpu_selection": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GpuSelectionRequestSchema"
+              }
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -9147,6 +9157,16 @@
       },
       "CreateSessionResponse": {
         "properties": {
+          "gpu_reservation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GpuReservationResource"
+              }
+            ]
+          },
           "revisions": {
             "$ref": "#/components/schemas/ScratchSessionRevisionsResource"
           },
@@ -18037,8 +18057,257 @@
         ],
         "type": "object"
       },
+      "GpuAllocationModeSchema": {
+        "enum": [
+          "on_compute",
+          "session_reserved"
+        ],
+        "type": "string"
+      },
+      "GpuCandidateEvaluationResource": {
+        "properties": {
+          "compute_capability": {
+            "type": "string"
+          },
+          "cuda_ordinal": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "eligibility": {
+            "$ref": "#/components/schemas/GpuEligibilityStatusSchema"
+          },
+          "eligible": {
+            "type": "boolean"
+          },
+          "host_index": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          },
+          "uuid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "uuid",
+          "host_index",
+          "name",
+          "compute_capability",
+          "eligible",
+          "eligibility",
+          "reason",
+          "score"
+        ],
+        "type": "object"
+      },
+      "GpuEligibilityStatusSchema": {
+        "enum": [
+          "available",
+          "reserved_by_current_owner",
+          "reserved_by_other",
+          "busy_active_compute",
+          "incompatible_architecture",
+          "excluded_by_policy",
+          "masked_by_environment",
+          "insufficient_vram"
+        ],
+        "type": "string"
+      },
+      "GpuRecommendationRequest": {
+        "properties": {
+          "device_uuids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "min_vram_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "owner_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "selection_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GpuSelectionPolicySchema"
+              }
+            ]
+          },
+          "selector": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GpuSelectorSchema"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "GpuRecommendationResource": {
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/GpuCandidateEvaluationResource"
+            },
+            "type": "array"
+          },
+          "eligible": {
+            "type": "boolean"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recommended_cuda_ordinal": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "recommended_gpu_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recommended_gpu_uuid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "selection_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "schema_version",
+          "eligible",
+          "candidates"
+        ],
+        "type": "object"
+      },
+      "GpuReservationOwnerKindSchema": {
+        "enum": [
+          "session",
+          "compute_run",
+          "python_script"
+        ],
+        "type": "string"
+      },
+      "GpuReservationResource": {
+        "properties": {
+          "api_instance_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at_unix_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expires_at_unix_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gpu_name": {
+            "type": "string"
+          },
+          "gpu_ordinal_hint": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "gpu_uuid": {
+            "type": "string"
+          },
+          "heartbeat_at_unix_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "owner_id": {
+            "type": "string"
+          },
+          "owner_kind": {
+            "$ref": "#/components/schemas/GpuReservationOwnerKindSchema"
+          },
+          "owner_label": {
+            "type": "string"
+          },
+          "reservation_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reservation_id",
+          "gpu_uuid",
+          "gpu_name",
+          "owner_kind",
+          "owner_id",
+          "owner_label",
+          "created_at_unix_ms",
+          "heartbeat_at_unix_ms",
+          "expires_at_unix_ms"
+        ],
+        "type": "object"
+      },
       "GpuResourcesPreviewSchema": {
         "properties": {
+          "allocation_mode": {
+            "$ref": "#/components/schemas/GpuAllocationModeSchema"
+          },
           "device_uuids": {
             "items": {
               "type": "string"
@@ -18050,6 +18319,9 @@
             "maximum": 4294967295,
             "minimum": 1,
             "type": "integer"
+          },
+          "selection_policy": {
+            "$ref": "#/components/schemas/GpuSelectionPolicySchema"
           },
           "selector": {
             "$ref": "#/components/schemas/GpuSelectorSchema"
@@ -18071,6 +18343,9 @@
         "additionalProperties": false,
         "description": "Full GPU value accepted when the sparse `gpu` property is present. The\ncontaining property is separately nullable to represent an explicit reset.",
         "properties": {
+          "allocation_mode": {
+            "$ref": "#/components/schemas/GpuAllocationModeSchema"
+          },
           "device_uuids": {
             "items": {
               "type": "string"
@@ -18083,12 +18358,74 @@
             "minimum": 1,
             "type": "integer"
           },
+          "selection_policy": {
+            "$ref": "#/components/schemas/GpuSelectionPolicySchema"
+          },
           "selector": {
             "$ref": "#/components/schemas/GpuSelectorSchema"
           },
           "vram_per_device_bytes": {
             "format": "int64",
             "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "GpuSelectionPolicySchema": {
+        "enum": [
+          "auto",
+          "most_free_vram",
+          "least_utilized",
+          "highest_compute_capability"
+        ],
+        "type": "string"
+      },
+      "GpuSelectionRequestSchema": {
+        "description": "Canonical GPU selection request shared across `POST /v2/sessions`,\n`GET/PATCH /v2/sessions/current/model/study`, and `gpu_override` on\ncompute commands.",
+        "properties": {
+          "allocation_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GpuAllocationModeSchema"
+              }
+            ]
+          },
+          "device_uuids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "selection_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GpuSelectionPolicySchema"
+              }
+            ]
+          },
+          "selector": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GpuSelectorSchema"
+              }
+            ]
+          },
+          "vram_per_device_bytes": {
+            "format": "int64",
+            "minimum": 0,
             "type": [
               "integer",
               "null"
@@ -21591,6 +21928,17 @@
           "energies": {
             "$ref": "#/components/schemas/EnergySummary",
             "description": "Thin latest energy summary for status surfaces. Energy samples/history are owned by `simulation/solver/energies/*`."
+          },
+          "gpu_reservation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionGpuReservationSummary",
+                "description": "Thin session GPU reservation summary (ADR 0090). Full reservation details\nlive at `GET /v2/sessions/current/gpu-reservation`."
+              }
+            ]
           },
           "lifecycle": {
             "$ref": "#/components/schemas/SessionLifecycleSummary",
@@ -31809,6 +32157,193 @@
         ],
         "type": "object"
       },
+      "PlatformGpuDeviceResource": {
+        "properties": {
+          "arch_compatibility_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "arch_compatible": {
+            "type": "boolean"
+          },
+          "compute_capability": {
+            "type": "string"
+          },
+          "compute_capability_major": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "compute_capability_minor": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cuda_ordinal": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "eligibility": {
+            "$ref": "#/components/schemas/GpuEligibilityStatusSchema"
+          },
+          "eligibility_reason": {
+            "type": "string"
+          },
+          "host_index": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_free_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_total_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_used_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pci_bus_id": {
+            "type": "string"
+          },
+          "policy_allowed": {
+            "type": "boolean"
+          },
+          "reservation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GpuReservationResource"
+              }
+            ]
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          },
+          "temperature_c": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "utilization_gpu_percent": {
+            "format": "double",
+            "type": "number"
+          },
+          "utilization_memory_percent": {
+            "format": "double",
+            "type": "number"
+          },
+          "uuid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "uuid",
+          "host_index",
+          "name",
+          "pci_bus_id",
+          "compute_capability",
+          "compute_capability_major",
+          "compute_capability_minor",
+          "memory_total_bytes",
+          "memory_free_bytes",
+          "memory_used_bytes",
+          "utilization_gpu_percent",
+          "utilization_memory_percent",
+          "arch_compatible",
+          "policy_allowed",
+          "eligibility",
+          "eligibility_reason",
+          "score"
+        ],
+        "type": "object"
+      },
+      "PlatformGpuInventoryResource": {
+        "properties": {
+          "active_reservations": {
+            "items": {
+              "$ref": "#/components/schemas/GpuReservationResource"
+            },
+            "type": "array"
+          },
+          "compiled_cuda_architectures": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cuda_visible_devices_mask": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/PlatformGpuDeviceResource"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recommendation_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recommended_gpu_uuid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sample_time_unix_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "status",
+          "sample_time_unix_ms",
+          "compiled_cuda_architectures",
+          "devices",
+          "active_reservations"
+        ],
+        "type": "object"
+      },
       "PositiveThreadCountSchema": {
         "maximum": 4294967295,
         "minimum": 1,
@@ -36557,6 +37092,26 @@
           },
           "resolved_device": {
             "type": "string"
+          },
+          "resolved_gpu_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_gpu_ordinal": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "resolved_gpu_uuid": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "run_id": {
             "type": "string"
@@ -41675,6 +42230,7 @@
       },
       "ScratchSessionDevice": {
         "enum": [
+          "auto",
           "cpu",
           "gpu"
         ],
@@ -43420,6 +43976,137 @@
           "profile",
           "fms_base64",
           "size_bytes"
+        ],
+        "type": "object"
+      },
+      "SessionGpuReservationRequest": {
+        "properties": {
+          "device_uuids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "min_vram_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "selection_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GpuSelectionPolicySchema"
+              }
+            ]
+          },
+          "selector": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GpuSelectorSchema"
+              }
+            ]
+          },
+          "ttl_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SessionGpuReservationResource": {
+        "description": "Full session GPU reservation resource returned by\n`GET/PUT/DELETE /v2/sessions/current/gpu-reservation`.",
+        "properties": {
+          "allocation_mode": {
+            "$ref": "#/components/schemas/GpuAllocationModeSchema"
+          },
+          "reservation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GpuReservationResource"
+              }
+            ]
+          },
+          "selection_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "allocation_mode"
+        ],
+        "type": "object"
+      },
+      "SessionGpuReservationSummary": {
+        "description": "Thin reservation summary embedded on `GET /v2/sessions/current/status`.",
+        "properties": {
+          "allocation_mode": {
+            "$ref": "#/components/schemas/GpuAllocationModeSchema"
+          },
+          "expires_at_unix_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "gpu_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gpu_ordinal_hint": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "gpu_uuid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reservation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "allocation_mode"
         ],
         "type": "object"
       },
@@ -47869,6 +48556,16 @@
                       "null"
                     ]
                   },
+                  "gpu_override": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "$ref": "#/components/schemas/GpuSelectionRequestSchema"
+                      }
+                    ]
+                  },
                   "integrator": {
                     "type": [
                       "string",
@@ -47946,6 +48643,16 @@
                     "type": [
                       "number",
                       "null"
+                    ]
+                  },
+                  "gpu_override": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "$ref": "#/components/schemas/GpuSelectionRequestSchema"
+                      }
                     ]
                   },
                   "max_error": {
@@ -48153,6 +48860,21 @@
             "allOf": [
               {
                 "$ref": "#/components/schemas/RuntimeCommandIntent"
+              },
+              {
+                "properties": {
+                  "gpu_override": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "$ref": "#/components/schemas/GpuSelectionRequestSchema"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
               },
               {
                 "properties": {
@@ -48806,6 +49528,16 @@
       },
       "StudyRuntimePatchRequest": {
         "properties": {
+          "gpu_selection": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GpuSelectionRequestSchema"
+              }
+            ]
+          },
           "parallel_execution": {
             "oneOf": [
               {
@@ -48859,6 +49591,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "gpu_selection": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GpuSelectionRequestSchema"
+              }
             ]
           },
           "parallel_execution": {
@@ -57190,6 +57932,59 @@
         "responses": {
           "200": {
             "description": "Human-readable landing page for the realtime AsyncAPI draft"
+          }
+        },
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/gpus": {
+      "get": {
+        "operationId": "platform_get_platform_gpus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlatformGpuInventoryResource"
+                }
+              }
+            },
+            "description": "Live physical host GPU inventory, compiled CUDA compatibility, active reservations, and smart recommendation"
+          }
+        },
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/gpus/recommend": {
+      "post": {
+        "operationId": "platform_post_platform_gpus_recommend",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GpuRecommendationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GpuRecommendationResource"
+                }
+              }
+            },
+            "description": "Stateless deterministic GPU placement recommendation and per-GPU eligibility breakdown"
+          },
+          "400": {
+            "description": "Invalid GPU recommendation request"
           }
         },
         "tags": [
@@ -71025,6 +71820,102 @@
         },
         "tags": [
           "platform"
+        ]
+      }
+    },
+    "/v2/sessions/current/gpu-reservation": {
+      "delete": {
+        "operationId": "sessions_delete_sessions_current_gpu_reservation",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionGpuReservationResource"
+                }
+              }
+            },
+            "description": "Released current session GPU reservation and returned to on_compute mode"
+          },
+          "404": {
+            "description": "No active session"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      },
+      "get": {
+        "operationId": "sessions_get_sessions_current_gpu_reservation",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionGpuReservationResource"
+                }
+              }
+            },
+            "description": "Current session GPU reservation state"
+          },
+          "404": {
+            "description": "No active session"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      },
+      "put": {
+        "operationId": "sessions_put_sessions_current_gpu_reservation",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionGpuReservationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionGpuReservationResource"
+                }
+              }
+            },
+            "description": "Acquired or updated exclusive GPU reservation for the current session"
+          },
+          "400": {
+            "description": "Invalid GPU selection or incompatible CUDA architecture"
+          },
+          "404": {
+            "description": "No active session"
+          },
+          "409": {
+            "description": "Requested GPU is already reserved by another session or run"
+          }
+        },
+        "tags": [
+          "sessions"
         ]
       }
     },

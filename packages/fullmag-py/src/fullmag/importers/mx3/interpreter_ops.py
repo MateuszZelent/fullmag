@@ -624,7 +624,7 @@ class _InterpreterOpsMixin:
         # Outputs & table
         if key == "tableautosave":
             period = float(args[0])
-            self.state.table_autosave_period = period
+            self.state.table_autosave_period = period if period > 0.0 else None
             self.state.supported_statements.append(f"L{line}: TableAutoSave({period})")
             return None
         if key in {"tableadd", "tableaddas"}:
@@ -644,17 +644,23 @@ class _InterpreterOpsMixin:
                 )
             )
             return None
-        if key in {"autosave", "autosaveovf", "autosaveas", "autosaveaschunk"}:
+        if key in {"autosave", "autosaveovf", "autosaveas", "autosaveaschunk", "autosnapshot"}:
             qname = self._describe_quantity(args[0])
             period = float(args[2]) if key in {"autosaveas", "autosaveaschunk"} else float(args[1])
-            self.state.auto_saves.append((qname, period, line))
-            self.state.supported_statements.append(f"L{line}: {raw_name}({qname}, {period})")
-            return None
-        if key == "autosnapshot":
-            qname = self._describe_quantity(args[0])
-            period = float(args[1])
-            self.state.auto_snapshots.append((qname, period, line))
-            self.state.supported_statements.append(f"L{line}: AutoSnapshot({qname}, {period})")
+            target_list = self.state.auto_snapshots if key == "autosnapshot" else self.state.auto_saves
+            if period == 0.0:
+                target_list[:] = [entry for entry in target_list if entry[0] != qname]
+            elif period > 0.0:
+                updated = (qname, period, line)
+                idx = next((i for i, entry in enumerate(target_list) if entry[0] == qname), None)
+                if idx is None:
+                    target_list.append(updated)
+                else:
+                    target_list[idx] = updated
+            else:
+                target_list.append((qname, period, line))
+            label = "AutoSnapshot" if key == "autosnapshot" else raw_name
+            self.state.supported_statements.append(f"L{line}: {label}({qname}, {period})")
             return None
         if key in {"save", "saveas", "saveovf", "saveovfas", "saveaschunk"}:
             qname = self._describe_quantity(args[0])

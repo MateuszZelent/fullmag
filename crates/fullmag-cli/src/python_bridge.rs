@@ -1419,14 +1419,20 @@ pub(crate) fn export_script_execution_config_via_python_with_options(
                 .to_string(),
         );
     }
-    let managed_device = managed_execution_device(
-        args.backend,
-        std::env::var("FULLMAG_FEM_EXECUTION").ok().as_deref(),
-        std::env::var("FULLMAG_FDM_EXECUTION").ok().as_deref(),
-    );
+    let managed_device = args
+        .device
+        .map(|d| d.to_possible_value().unwrap().get_name().to_string())
+        .or_else(|| {
+            managed_execution_device(
+                args.backend,
+                std::env::var("FULLMAG_FEM_EXECUTION").ok().as_deref(),
+                std::env::var("FULLMAG_FDM_EXECUTION").ok().as_deref(),
+            )
+            .map(str::to_string)
+        });
     if let Some(device) = managed_device {
         helper_args.push("--runtime-device".to_string());
-        helper_args.push(device.to_string());
+        helper_args.push(device);
     }
     if skip_geometry_assets {
         helper_args.push("--skip-geometry-assets".to_string());
@@ -1444,8 +1450,116 @@ pub(crate) fn export_script_execution_config_via_python_with_options(
     let json_str = extract_json_from_stdout(&stdout)?;
     let mut config = serde_json::from_str(json_str)
         .context("failed to deserialize script execution config from python helper")?;
+    apply_cli_gpu_overrides(&mut config, args)?;
     bind_script_execution_profiles(&mut config, &script_cli_execution_layers(args)?)?;
     Ok(config)
+}
+
+fn apply_cli_gpu_overrides(config: &mut ScriptExecutionConfig, args: &ScriptCli) -> Result<()> {
+    if args.gpu.is_none() && args.gpu_policy.is_none() && args.device.is_none() {
+        return Ok(());
+    }
+    if let Some(device) = args.device {
+        use clap::ValueEnum;
+        let device_str = device.to_possible_value().unwrap().get_name().to_string();
+        for problem in
+            std::iter::once(&mut config.ir).chain(config.stages.iter_mut().map(|stage| &mut stage.ir))
+        {
+            let entry = problem
+                .problem_meta
+                .runtime_metadata
+                .entry("runtime_selection".to_string())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("device".to_string(), Value::String(device_str.clone()));
+            }
+        }
+    }
+    if args.gpu.is_none() && args.gpu_policy.is_none() {
+        return Ok(());
+    }
+    let gpu_target = args.gpu.as_deref().unwrap_or("auto").trim();
+    let policy = args
+        .gpu_policy
+        .map(fullmag_ir::GpuSelectionPolicyIR::from)
+        .unwrap_or_default();
+
+    let (selector, device_uuids, ordinal_override) = if gpu_target.eq_ignore_ascii_case("auto") {
+        (fullmag_ir::GpuSelectorIR::AnyCompatible, Vec::new(), None)
+    } else if let Ok(ordinal) = gpu_target.parse::<u32>() {
+        // Resolve ordinal to canonical physical UUID if nvidia-smi is available.
+        let registry = fullmag_runner::gpu_reservations::GpuReservationRegistry::open_default();
+        let snapshot = fullmag_runner::gpu_inventory::discover_host_gpus(
+            &registry,
+            &fullmag_runner::gpu_inventory::GpuInventoryOptions::default(),
+        );
+        if let Some(dev) = snapshot
+            .devices
+            .iter()
+            .find(|d| d.cuda_ordinal == Some(ordinal) || d.host_index == ordinal)
+        {
+            (
+                fullmag_ir::GpuSelectorIR::Required,
+                vec![dev.uuid.clone()],
+                Some(ordinal),
+            )
+        } else {
+            (
+                fullmag_ir::GpuSelectorIR::AnyCompatible,
+                Vec::new(),
+                Some(ordinal),
+            )
+        }
+    } else {
+        let uuids: Vec<String> = gpu_target
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|token| {
+                fullmag_runner::gpu_reservations::normalize_gpu_uuid(token)
+                    .ok_or_else(|| anyhow!("invalid --gpu UUID '{token}'; expected auto, ordinal, or GPU-<uuid>"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if uuids.is_empty() {
+            bail!("--gpu value cannot be empty");
+        }
+        let selector = if uuids.len() == 1 {
+            fullmag_ir::GpuSelectorIR::Required
+        } else {
+            fullmag_ir::GpuSelectorIR::AllowList
+        };
+        (selector, uuids, None)
+    };
+
+    for problem in
+        std::iter::once(&mut config.ir).chain(config.stages.iter_mut().map(|stage| &mut stage.ir))
+    {
+        let mut compute = fullmag_ir::ComputeResourcesIR::from_problem(problem)
+            .map_err(anyhow::Error::msg)?
+            .unwrap_or_default();
+        let mut gpu = compute.gpu.unwrap_or_default();
+        gpu.selector = selector;
+        gpu.device_uuids = device_uuids.clone();
+        if args.gpu_policy.is_some() {
+            gpu.selection_policy = policy;
+        }
+        compute.gpu = Some(gpu);
+        problem.problem_meta.runtime_metadata.insert(
+            fullmag_ir::COMPUTE_RESOURCES_METADATA_KEY.to_string(),
+            serde_json::to_value(&compute)?,
+        );
+        if let Some(ord) = ordinal_override {
+            let entry = problem
+                .problem_meta
+                .runtime_metadata
+                .entry("runtime_selection".to_string())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("device_index".to_string(), Value::from(ord));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn script_cli_execution_layers(
@@ -1456,6 +1570,12 @@ pub(crate) fn script_cli_execution_layers(
     if let Some(value) = args.backend {
         values.insert(
             "backend".into(),
+            Value::String(value.to_possible_value().unwrap().get_name().into()),
+        );
+    }
+    if let Some(value) = args.device {
+        values.insert(
+            "device".into(),
             Value::String(value.to_possible_value().unwrap().get_name().into()),
         );
     }
@@ -1588,11 +1708,79 @@ pub(crate) fn bind_script_execution_profiles(
             }
             *problem = bound;
         } else {
+            let fem_value = read_script_environment_value("FULLMAG_FEM_EXECUTION")?;
+            let fdm_value = read_script_environment_value("FULLMAG_FDM_EXECUTION")?;
+            reconcile_legacy_runtime_device_override(
+                problem,
+                fem_value.as_deref(),
+                fdm_value.as_deref(),
+            );
             *problem = fullmag_application::bind_declared_execution(problem, vec![])
                 .map_err(anyhow::Error::msg)?;
         }
     }
     Ok(())
+}
+
+fn reconcile_legacy_runtime_device_override(
+    problem: &mut fullmag_ir::ProblemIR,
+    fem_value: Option<&str>,
+    fdm_value: Option<&str>,
+) {
+    let (selected_value, sibling_value) = match problem.backend_policy.requested_backend {
+        fullmag_ir::BackendTarget::Fdm => (fdm_value, fem_value),
+        fullmag_ir::BackendTarget::Fem => (fem_value, fdm_value),
+        fullmag_ir::BackendTarget::Auto | fullmag_ir::BackendTarget::Hybrid => return,
+    };
+
+    if let Some(device) = managed_fem_execution_device(selected_value) {
+        let preserve_cpu_fallback = device == "cpu"
+            && problem
+                .problem_meta
+                .runtime_metadata
+                .get("runtime_device_override")
+                .and_then(Value::as_object)
+                .is_some_and(|existing| {
+                    existing.get("device").and_then(Value::as_str) == Some("cpu")
+                        && existing.get("fallback_reason").is_some()
+                });
+        if !preserve_cpu_fallback {
+            problem.problem_meta.runtime_metadata.insert(
+                "runtime_device_override".to_string(),
+                serde_json::json!({
+                    "device": device,
+                    "source": "managed_launcher",
+                }),
+            );
+        }
+        return;
+    }
+
+    let selected_trimmed = selected_value
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let should_clear_leaked_override = if let Some(raw) = selected_trimmed {
+        raw.eq_ignore_ascii_case("auto")
+    } else {
+        let sibling_device = managed_fem_execution_device(sibling_value);
+        sibling_device.is_some()
+            && problem
+                .problem_meta
+                .runtime_metadata
+                .get("runtime_device_override")
+                .and_then(Value::as_object)
+                .is_some_and(|existing| {
+                    existing.get("source").and_then(Value::as_str) == Some("managed_launcher")
+                        && existing.get("fallback_reason").is_none()
+                        && existing.get("device").and_then(Value::as_str) == sibling_device
+                })
+    };
+    if should_clear_leaked_override {
+        problem
+            .problem_meta
+            .runtime_metadata
+            .remove("runtime_device_override");
+    }
 }
 
 fn materialized_execution_backend(
@@ -2240,6 +2428,42 @@ mod tests {
         // The launcher-wide legacy reader remains permissive for scripts
         // without a typed execution profile.
         assert_eq!(managed_fem_execution_device(Some("hybrid_legacy_sparse")), None);
+    }
+
+    #[test]
+    fn non_profile_fdm_reconciles_dual_env_device_override_without_mutating_auto_intent() {
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fdm;
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(),
+            serde_json::json!({"device": "auto"}),
+        );
+        // Simulate --backend omitted picking up FULLMAG_FEM_EXECUTION=cpu first.
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_device_override".into(),
+            serde_json::json!({"device": "cpu", "source": "managed_launcher"}),
+        );
+
+        reconcile_legacy_runtime_device_override(&mut problem, Some("cpu"), Some("gpu"));
+        assert_eq!(
+            problem.problem_meta.runtime_metadata["runtime_selection"]["device"],
+            "auto"
+        );
+        assert_eq!(
+            problem.problem_meta.runtime_metadata["runtime_device_override"],
+            serde_json::json!({"device": "gpu", "source": "managed_launcher"})
+        );
+
+        // If FULLMAG_FDM_EXECUTION is unset (or auto), clear the leaked FEM cpu override.
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_device_override".into(),
+            serde_json::json!({"device": "cpu", "source": "managed_launcher"}),
+        );
+        reconcile_legacy_runtime_device_override(&mut problem, Some("cpu"), None);
+        assert!(!problem
+            .problem_meta
+            .runtime_metadata
+            .contains_key("runtime_device_override"));
     }
 
     fn valid_mixed_remesh_payload() -> serde_json::Value {
