@@ -513,6 +513,8 @@ Rejestr promuje wyłącznie wymienione workloady NUM-002 do
 | wersjonowana telemetria ABI | `native/include/fullmag_fdm.h` | `fullmag_fdm_backend_get_precision_policy_telemetry_v1` | FDM CUDA ABI | layout/FFI contract |
 | projekcja requested/resolved/executed | `crates/fullmag-runner/src/fdm/gpu/cuda/native/residency.rs` | `precision_policy_from_native` | FDM CUDA runner | native policy tests |
 | kształt i budżet dopełnienia FFT | `crates/fullmag-runner/src/fdm/gpu/cuda/native/demag_fft.rs` | `preferred_open_fft_shape` | FDM CUDA FP64 open | `native_fdm_padded_fp64_demag_matches_cpu_in_2d_and_3d_when_cuda_is_available` |
+| ponowienie po odmowie przydziału pamięci | `crates/fullmag-runner/src/fdm/gpu/cuda/native/demag_fft.rs` | `try_preferred_shape` | FDM CUDA FP64 open | `fdm_cuda_fft_padding_retries_only_memory_failure_and_preserves_baseline_error` |
+| rozmiar FFT w metadanych wykonania | `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `fft_execution_provenance` | FDM CUDA single grid | natywny odczyt tożsamości przestrzeni roboczej |
 | natywna trajektoria i time-to-accuracy | `backends/fdm/tests/tier_b_compare.cu` | `run_interaction_fixture` | FDM CUDA | managed qualification 7/7 |
 | analityczny oracle makrospinu | `backends/fdm/tests/tier_b_compare.cu` | `qualify_macrospin_time_to_accuracy` | FDM CUDA | managed qualification 7/7 |
 | referencyjne pole efektywne | `crates/fullmag-engine/src/fdm/shared/problem.rs` | `effective_field` | FDM CPU | CPU↔GPU parity |
