@@ -100,6 +100,7 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
   {
     id: "postprocess.run-pipeline",
     title: "Run Trajectory Postprocessing Pipeline",
+    shortTitle: "Run Pipeline",
     group: "analysis",
     category: "Analysis",
     scope: "workspace",
@@ -128,6 +129,7 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
   {
     id: "postprocess.run-folder-batch",
     title: "Run Folder Batch Postprocessing Recipe",
+    shortTitle: "Run Batch",
     group: "analysis",
     category: "Analysis",
     scope: "workspace",
@@ -156,6 +158,7 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
   {
     id: "postprocess.copy-python",
     title: "Copy Postprocessing Python (zarr/h5py) Script",
+    shortTitle: "Copy Python",
     group: "analysis",
     category: "Analysis",
     scope: "workspace",
@@ -185,6 +188,7 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
   {
     id: "postprocess.open-dispersion",
     title: "Open Derived Result in Dispersion",
+    shortTitle: "To Dispersion",
     group: "analysis",
     category: "Analysis",
     scope: "workspace",
@@ -219,6 +223,7 @@ export const POSTPROCESS_COMMANDS: readonly CommandContribution[] = [
   {
     id: "postprocess.open-fmr",
     title: "Open Derived Result in FMR & Resonance",
+    shortTitle: "To FMR",
     group: "analysis",
     category: "Analysis",
     scope: "workspace",

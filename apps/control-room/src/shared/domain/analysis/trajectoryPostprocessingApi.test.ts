@@ -229,6 +229,19 @@ describe("trajectoryPostprocessingApi", () => {
     );
     expect(d1.heatmap_2d?.shape).toEqual([nt / 2 + 1, nx]);
     expect(d1.k_axis_rad_per_m).toHaveLength(nx);
+    // Verify plane-wave sign convention: right-moving cos(+kWave*x - 2*pi*fWave*t) MUST peak at +kWave > 0!
+    const fIdx = Math.round(fWave * nt * dt_s);
+    let bestKIdx = 0;
+    let bestPower = -1;
+    for (let kIdx = 0; kIdx < nx; kIdx++) {
+      const p = d1.heatmap_2d!.values[fIdx * nx + kIdx]!;
+      if (p > bestPower) {
+        bestPower = p;
+        bestKIdx = kIdx;
+      }
+    }
+    expect(d1.k_axis_rad_per_m[bestKIdx]!).toBeCloseTo(kWave, -5);
+    expect(d1.k_axis_rad_per_m[bestKIdx]!).toBeGreaterThan(0);
 
     // 2. 3D dispersion S(kz, ky, f) + IFC slice
     const d3 = runLocalTrajectoryTransform({ ...BASE_SPEC, operation: "dispersion_3d" });
@@ -468,5 +481,213 @@ describe("trajectoryPostprocessingApi", () => {
     expect(croppedRes.mode_slice_2d?.ny).toBe(5);
     expect(croppedRes.cache_key).not.toBe(fullRes.cache_key);
     expect(croppedRes.python_script).toContain("m_t[i0:i1, 2:6, 3:8, ...]");
+  });
+
+  it("handles complex circular transverse component without 2f0 rectification, valid Kaiser STFT Python, and flags synthetic fallback", async () => {
+    const nt = 256;
+    const dt_s = 2e-12;
+    const f0 = 15.625e9;
+    const time_s = new Float64Array(nt);
+    const mx = new Float64Array(nt);
+    const my = new Float64Array(nt);
+    const mz = new Float64Array(nt);
+    for (let i = 0; i < nt; i++) {
+      const t = i * dt_s;
+      time_s[i] = t;
+      mx[i] = 0.99;
+      my[i] = Math.cos(2 * Math.PI * f0 * t);
+      mz[i] = Math.sin(2 * Math.PI * f0 * t);
+    }
+    const transRes = runLocalTrajectoryTransform(
+      { ...BASE_SPEC, component: "transverse", window: "hann", zero_pad_factor: 2, operation: "temporal_fft" },
+      { time_s, meanM: [mx, my, mz] },
+    );
+    expect(transRes.synthetic_fallback).toBe(false);
+    expect(transRes.peaks[0]!.frequency_hz).toBeCloseTo(f0, -7);
+    // Must NOT have a fake 2*f0 rectification peak
+    expect(transRes.peaks.some((p) => Math.abs(p.frequency_hz - 2 * f0) < 0.5e9)).toBe(false);
+
+    // Python export for complex transverse must use np.fft.fft (not rfft) and valid ("kaiser", 6.0)
+    const transPy = generateTrajectoryPythonScript({
+      ...BASE_SPEC,
+      component: "transverse",
+      operation: "temporal_fft",
+    });
+    expect(transPy).toContain("np.fft.fft(");
+    expect(transPy).not.toContain("np.fft.rfft(");
+
+    const kaiserStftPy = generateTrajectoryPythonScript({
+      ...BASE_SPEC,
+      window: "kaiser",
+      operation: "stft",
+    });
+    expect(kaiserStftPy).toContain('window=("kaiser", 6.0)');
+
+    // Offline fallback explicitly flags synthetic_fallback = true
+    const failingTransport: TrajectoryApiTransport = {
+      async requestJson() {
+        throw new ControlRoomApiError("Offline", 503);
+      },
+    };
+    const fbClient = createTrajectoryPostprocessingClient({
+      transport: failingTransport,
+      fallbackToLocal: true,
+    });
+    const fbRes = await fbClient.runTrajectoryPipeline(BASE_SPEC);
+    expect(fbRes.synthetic_fallback).toBe(true);
+  });
+
+  it("matches exact NFFT=nt*pad, PSD (1/Hz), coherent amplitude, rotational transverse invariance, and live Python execution parity on HDF5", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const path = await import("node:path");
+
+    // 1. N=130, zero_pad_factor=2 -> exact NFFT=260 (NOT 512!)
+    const nt = 130;
+    const dt_s = 2e-12;
+    const time_s = new Float64Array(nt);
+    const sigTone = new Float64Array(nt);
+    const kBin = 10;
+    const fTone = kBin / (nt * dt_s);
+    for (let i = 0; i < nt; i++) {
+      time_s[i] = i * dt_s;
+      sigTone[i] = Math.cos(2 * Math.PI * fTone * time_s[i]!);
+    }
+
+    const rectRes = runLocalTrajectoryTransform(
+      { ...BASE_SPEC, baseline: "raw", window: "rect", zero_pad_factor: 2, operation: "temporal_fft" },
+      { time_s, signal: sigTone },
+    );
+    expect(rectRes.n_fft).toBe(260);
+    expect(rectRes.frequencies_hz).toHaveLength(131);
+    expect(rectRes.psd_unit).toBe("1/Hz");
+    expect(rectRes.spectrum_quantity).toBe("magnetization_fft_uncalibrated");
+    // Bin 20 in 260-pt padded FFT equals exact kBin=10 in 130-pt signal
+    expect(rectRes.amplitude_spectrum![20]).toBeCloseTo(1.0, 5);
+    expect(rectRes.power_spectrum![20]).toBeCloseTo(0.25, 5); // 2x zero-padded bin shares Parseval across df/2
+    const rectDf = 1 / (260 * dt_s);
+    const parsevalRect = rectRes.psd.reduce((acc, v) => acc + v * rectDf, 0);
+    expect(parsevalRect).toBeCloseTo(0.5, 4);
+
+    // Hann window unit cosine: amplitude_spectrum at peak is 1.0 (coherent gain) & Parseval holds
+    const hannRes = runLocalTrajectoryTransform(
+      { ...BASE_SPEC, baseline: "raw", window: "hann", zero_pad_factor: 2, operation: "temporal_fft" },
+      { time_s, signal: sigTone },
+    );
+    expect(hannRes.amplitude_spectrum![20]).toBeCloseTo(1.0, 3);
+    const parsevalHann = hannRes.psd.reduce((acc, v) => acc + v * rectDf, 0);
+    expect(parsevalHann).toBeCloseTo(0.5, 2);
+
+    // 2. Transverse tangent basis rotational invariance across m0 = +x, +y, +z
+    const makeEq = (axis: "x" | "y" | "z") => {
+      const mx = new Float64Array(nt);
+      const my = new Float64Array(nt);
+      const mz = new Float64Array(nt);
+      for (let i = 0; i < nt; i++) {
+        const ph = 2 * Math.PI * fTone * time_s[i]!;
+        const c = 0.1 * Math.cos(ph);
+        const s = 0.1 * Math.sin(ph);
+        if (axis === "x") {
+          mx[i] = 1; my[i] = c; mz[i] = s;
+        } else if (axis === "y") {
+          mx[i] = s; my[i] = 1; mz[i] = c;
+        } else {
+          mx[i] = c; my[i] = s; mz[i] = 1;
+        }
+      }
+      return runLocalTrajectoryTransform(
+        { ...BASE_SPEC, component: "transverse", baseline: "mean", window: "hann", zero_pad_factor: 2, operation: "temporal_fft" },
+        { time_s, meanM: [mx, my, mz] },
+      );
+    };
+    const tx = makeEq("x");
+    const ty = makeEq("y");
+    const tz = makeEq("z");
+    expect(tx.n_fft).toBe(260);
+    for (let k = 0; k < tx.psd.length; k++) {
+      const denom = Math.max(tx.psd[k]!, 1e-20);
+      expect(Math.abs(tx.psd[k]! - ty.psd[k]!) / denom).toBeLessThan(1e-6);
+      expect(Math.abs(tx.psd[k]! - tz.psd[k]!) / denom).toBeLessThan(1e-6);
+    }
+
+    // 3. Non-uniform time_s axis is rejected cleanly for FFT
+    const nonUniformTime = new Float64Array(time_s);
+    nonUniformTime[nt - 1] = nonUniformTime[nt - 2]! + 5 * dt_s;
+    expect(() =>
+      runLocalTrajectoryTransform(
+        { ...BASE_SPEC, operation: "temporal_fft" },
+        { time_s: nonUniformTime, signal: sigTone },
+      ),
+    ).toThrow(/non-uniform/i);
+
+    // 4. Execute generated Python script on a real HDF5 file and verify exact numeric parity with TS!
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "fullmag-py-parity-"));
+    try {
+      const h5Path = path.join(tmpDir, "tone_130.h5");
+      // Write HDF5 fixture with stale dt_s attr (5 ps) vs real 2 ps time_s array
+      execFileSync(
+        "python3",
+        [
+          "-c",
+          `
+import h5py, numpy as np
+nt = 130; dt = 2e-12; f0 = 10 / (nt * dt)
+t = np.arange(nt, dtype=np.float64) * dt
+m = np.zeros((nt, 2, 2, 1, 3), dtype=np.float64)
+m[..., 0] = 1.0
+m[..., 2] = np.cos(2 * np.pi * f0 * t)[:, None, None, None]
+with h5py.File(${JSON.stringify(h5Path)}, "w") as f:
+    ds = f.create_dataset("/fields/m_t", data=m)
+    ds.attrs["dt_s"] = 5e-12  # intentionally stale attr!
+    f.create_dataset("time_s", data=t)
+`,
+        ],
+        { encoding: "utf8" },
+      );
+
+      const pySpec: TrajectoryPipelineSpec = {
+        path: h5Path,
+        array_name: "/fields/m_t",
+        baseline: "raw",
+        roi_crop_absorber: false,
+        window: "hann",
+        zero_pad_factor: 2,
+        component: "mz",
+        operation: "temporal_fft",
+        persist_to_results: false,
+      };
+      const script = generateTrajectoryPythonScript(pySpec, {
+        format: "hdf5",
+        selected_array: "/fields/m_t",
+        dt_s: 5e-12,
+      });
+      const pyOut = execFileSync(
+        "python3",
+        [
+          "-c",
+          `${script}\nimport json\nprint(json.dumps({"n_fft": int(n_fft), "dt_s": float(dt_s), "f20": float(freqs_hz[20]), "psd20": float(psd[20]), "amp20": float(amplitude[20]), "pwr20": float(power[20]), "len": len(freqs_hz)}))`,
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      const parsed = JSON.parse(pyOut) as {
+        n_fft: number;
+        dt_s: number;
+        f20: number;
+        psd20: number;
+        amp20: number;
+        pwr20: number;
+        len: number;
+      };
+      expect(parsed.n_fft).toBe(260);
+      expect(parsed.len).toBe(131);
+      expect(parsed.dt_s).toBeCloseTo(dt_s, 18);
+      expect(parsed.f20).toBeCloseTo(hannRes.frequencies_hz[20]!, -3);
+      expect(Math.abs(parsed.psd20 - hannRes.psd[20]!) / hannRes.psd[20]!).toBeLessThan(1e-6);
+      expect(Math.abs(parsed.amp20 - hannRes.amplitude_spectrum![20]!) / hannRes.amplitude_spectrum![20]!).toBeLessThan(1e-6);
+      expect(Math.abs(parsed.pwr20 - hannRes.power_spectrum![20]!) / hannRes.power_spectrum![20]!).toBeLessThan(1e-6);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

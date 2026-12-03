@@ -83,6 +83,7 @@ export {
   AnalysisSourceAdapterRegistry,
   analysisSourceAdapterRegistry,
   createAnalysisSourceAdapterRegistry,
+  deriveCapabilitiesFromDatasets,
   deriveSupportedModules,
   FolderBatchSourceAdapter,
   mapProductKindToDatasetKind,

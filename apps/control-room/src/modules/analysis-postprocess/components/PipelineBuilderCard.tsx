@@ -295,10 +295,11 @@ export function PipelineBuilderCard({
 
           return {
             animation: false,
-            grid: { left: 54, right: 20, top: 28, bottom: 32 },
+            grid: { left: 54, right: 20, top: 44, bottom: 32 },
             legend: {
-              top: 2,
-              right: 8,
+              top: 4,
+              right: 12,
+              type: "scroll",
               itemWidth: 8,
               itemHeight: 8,
               icon: "roundRect",
@@ -320,7 +321,7 @@ export function PipelineBuilderCard({
             },
             yAxis: {
               type: "value",
-              name: "PSD (arb.)",
+              name: lastResult.psd_unit ? `PSD (${lastResult.psd_unit})` : "PSD (1/Hz)",
               splitLine: {
                 show: true,
                 lineStyle: { type: "dashed", color: palette.borderSubtle },
@@ -329,7 +330,7 @@ export function PipelineBuilderCard({
             },
             series: [
               {
-                name: "PSD",
+                name: "PSD (1/Hz)",
                 type: "line",
                 showSymbol: false,
                 data: psdPts,
@@ -347,7 +348,7 @@ export function PipelineBuilderCard({
                 },
               },
               {
-                name: "|χ''(f)|",
+                name: "|Im m̃(f)| (uncalibrated)",
                 type: "line",
                 showSymbol: false,
                 data: chiImPts,
@@ -518,13 +519,18 @@ export function PipelineBuilderCard({
     >
       <div className="flex flex-wrap items-center justify-between gap-fm-2 min-w-0">
         <div className="flex items-center gap-fm-2 min-w-0">
-          <Sparkles size={14} className="shrink-0 text-fm-stale-text" aria-hidden="true" />
+          <Sparkles size={14} className="shrink-0 text-fm-analyze-accent-text" aria-hidden="true" />
           <h3 className="truncate text-fm-sm font-semibold text-fm-primary">
             Time-Domain Pipeline Builder
           </h3>
           {lastResult?.cached ? (
             <Badge variant="success" data-slot="pipeline-cache-badge">
               SHA-256 Cache Hit
+            </Badge>
+          ) : null}
+          {lastResult?.synthetic_fallback ? (
+            <Badge variant="warning" data-slot="pipeline-synthetic-badge">
+              SYNTHETIC FALLBACK
             </Badge>
           ) : null}
         </div>
@@ -633,7 +639,7 @@ export function PipelineBuilderCard({
       </div>
 
       {/* Signal Conditioning Controls */}
-      <div className="grid grid-cols-1 gap-fm-3 md:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-1 gap-fm-3 sm:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-fm-1">
           <span className="text-fm-2xs font-medium text-fm-muted">Component</span>
           <SegmentedControl<TrajectoryComponent>
@@ -729,7 +735,7 @@ export function PipelineBuilderCard({
         </div>
 
         <div className="flex flex-wrap items-center gap-fm-2" data-slot="roi-box-indicator">
-          <Crosshair size={13} className="text-fm-stale-text" aria-hidden="true" />
+          <Crosshair size={13} className="text-fm-analyze-accent-text" aria-hidden="true" />
           <Badge variant={effectiveRoiBox ? "accent" : "secondary"}>
             Space → Plot ROI: {formatRoiBoxSummary(effectiveRoiBox)}
           </Badge>
@@ -766,7 +772,7 @@ export function PipelineBuilderCard({
                 className={cn(
                   "flex min-w-0 flex-col items-start gap-0.5 rounded-fm-control border px-fm-2 py-fm-2 text-left transition-colors",
                   active
-                    ? "border-fm-stale bg-fm-raised text-fm-primary"
+                    ? "border-fm-analyze-accent bg-fm-raised text-fm-primary"
                     : "border-fm-border bg-fm-field text-fm-secondary hover:bg-fm-hover hover:text-fm-primary",
                 )}
                 onClick={() =>
@@ -868,6 +874,15 @@ export function PipelineBuilderCard({
             </span>
           </div>
 
+          {lastResult.synthetic_fallback ? (
+            <div
+              role="alert"
+              className="rounded-fm-sm border border-fm-warning bg-fm-field px-fm-2 py-fm-1 text-fm-xs text-fm-warning-text"
+            >
+              Backend trajectory service unavailable — displaying a local synthetic preview rather than real file data.
+            </div>
+          ) : null}
+
           <ScientificEChart
             ariaLabel={`Postprocess result chart for ${lastResult.operation}`}
             height={240}
@@ -890,7 +905,7 @@ export function PipelineBuilderCard({
                       className={cn(
                         "inline-flex items-center gap-fm-1 rounded-fm-pill border px-fm-2 py-0.5 font-fm-mono text-fm-2xs tabular-nums transition-colors",
                         selected
-                          ? "border-fm-stale bg-fm-raised text-fm-primary"
+                          ? "border-fm-analyze-accent bg-fm-raised text-fm-primary"
                           : "border-fm-border bg-fm-field text-fm-secondary hover:bg-fm-hover",
                       )}
                       onClick={() => void controller.selectTemporalFftPeak(idx)}

@@ -63,6 +63,7 @@ pub(crate) fn resolve_cpu_fft_execution_for_demag(
         plan_mode: RUSTFFT_PLAN_MODE.to_string(),
         thread_count: None,
         workspace_layout: RUSTFFT_WORKSPACE_LAYOUT.to_string(),
+        padded_counts: None,
         runtime_telemetry: None,
     }))
 }

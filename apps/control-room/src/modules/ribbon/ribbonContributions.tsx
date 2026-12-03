@@ -1419,12 +1419,12 @@ function buildActiveAnalyzePluginCommandsGroup(
         id: command.id,
         commandId: command.id,
         icon: command.icon ?? icon(Sparkles),
-        label: command.title,
+        label: command.shortTitle ?? command.title,
         iconColor: C.mauve,
         active,
         disabled: !enabled,
         ...(command.shortcut ? { shortcut: command.shortcut } : {}),
-        ...(disabledReason ? { tooltip: disabledReason } : {}),
+        tooltip: disabledReason ?? command.title,
       };
     }),
   };
