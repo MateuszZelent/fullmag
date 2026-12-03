@@ -1038,9 +1038,9 @@
   margin-top: var(--fm-space-2);
   padding: var(--fm-space-2) var(--fm-space-3);
   border-radius: var(--fm-radius-sm);
-  background: color-mix(in srgb, var(--fm-chart-yellow) 15%, transparent);
-  border: 1px solid color-mix(in srgb, var(--fm-chart-yellow) 40%, transparent);
-  color: var(--fm-chart-yellow);
+  background: color-mix(in srgb, var(--fm-warning) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fm-warning) 40%, transparent);
+  color: var(--fm-warning-text);
   font-size: var(--fm-font-size-xs);
 }
 
@@ -1073,7 +1073,7 @@
 
 .fm-points-table-dialog__truncation {
   margin: 0 0 var(--fm-space-2);
-  color: var(--fm-chart-yellow);
+  color: var(--fm-warning-text);
   font-size: var(--fm-font-size-xs);
 }
 
