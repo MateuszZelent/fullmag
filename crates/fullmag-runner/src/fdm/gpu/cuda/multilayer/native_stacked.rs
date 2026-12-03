@@ -218,7 +218,7 @@ pub(super) fn execute_native_stacked_cuda_multilayer(
     mut live: Option<(&[u32; 3], crate::LiveFieldCadence, Option<&serde_json::Value>, &mut dyn FnMut(StepUpdate) -> StepAction)>,
     artifact_writer: Option<ArtifactPipelineSender>,
 ) -> Result<ExecutedRun, RunError> {
-    let mut backend = NativeFdmBackend::create(&native.combined_plan)?;
+    let mut backend = NativeFdmBackend::create_for_multilayer_grid(&native.combined_plan)?;
     let device_info = backend.device_info().ok();
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
     let mut steps: Vec<StepStats> = Vec::new();

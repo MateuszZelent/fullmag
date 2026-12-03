@@ -1101,7 +1101,7 @@ fn build_gpu_contexts(plan: &FdmMultilayerPlanIR) -> Result<Vec<LayerGpuContext>
             let single_plan = single_layer_cuda_plan(plan, layer);
             let cell_count = layer.initial_magnetization.len();
             Ok(LayerGpuContext {
-                backend: NativeFdmBackend::create(&single_plan)?,
+                backend: NativeFdmBackend::create_for_multilayer_grid(&single_plan)?,
                 cell_count,
                 transfer_counters: CudaTransferCounters::default(),
             })
@@ -3129,7 +3129,7 @@ pub(crate) fn snapshot_accepted_multilayer_observables(
                     message: "accepted CUDA native-stacked layer map is incomplete".into(),
                 });
             }
-            let mut backend = NativeFdmBackend::create(&native.combined_plan)?;
+            let mut backend = NativeFdmBackend::create_for_multilayer_grid(&native.combined_plan)?;
             backend.upload_magnetization(&global_m)?;
             backend.refresh_observables()?;
             observe_native_stacked_cuda(&backend, &native)?
@@ -3666,7 +3666,7 @@ pub(crate) fn materialize_airbox_observation_snapshot_gpu(
     let mut backend = if periodic_observation.is_some() {
         NativeFdmBackend::create_periodic_xy_observation(&target_plan)?
     } else {
-        NativeFdmBackend::create(&target_plan)?
+        NativeFdmBackend::create_for_multilayer_grid(&target_plan)?
     };
     backend.refresh_observables()?;
     let field = backend.copy_h_demag(target_cells)?;
@@ -4722,7 +4722,7 @@ fn execute_native_stacked_cuda_multilayer(
     artifact_writer: Option<ArtifactPipelineSender>,
 ) -> Result<ExecutedRun, RunError> {
     crate::fdm::reject_adaptive_multilayer_plan(plan)?;
-    let mut backend = NativeFdmBackend::create(&native.combined_plan)?;
+    let mut backend = NativeFdmBackend::create_for_multilayer_grid(&native.combined_plan)?;
     let preview_contexts = native
         .layers
         .iter()

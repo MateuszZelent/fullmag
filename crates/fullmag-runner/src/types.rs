@@ -4762,6 +4762,9 @@ pub struct FdmFftExecutionProvenance {
     pub plan_mode: String,
     pub thread_count: Option<u32>,
     pub workspace_layout: String,
+    /// Dimensions of the FFT actually used by the native single-grid backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padded_counts: Option<[u32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_telemetry: Option<FdmFftRuntimeTelemetry>,
 }
