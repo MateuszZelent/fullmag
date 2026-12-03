@@ -620,6 +620,7 @@ pub fn plan_antenna_field_solve_execution(
                 integrator_resolution: None,
                 physics_graph: None,
                 fem_eigen_execution_resolution: None,
+                gpu_selection: None,
             },
         },
     ))

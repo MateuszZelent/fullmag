@@ -508,7 +508,19 @@ function GpuSummary({
         <span className="fm-start-env__name">
           GPU {gpu.index ?? position}: {gpu.name}
         </span>
-        {gpu.cudaVersion ? <span className="fm-start-env__meta">CUDA {gpu.cudaVersion}</span> : null}
+        {gpu.computeCapability ? (
+          <span
+            className="fm-gpu-card__badge"
+            data-tone={gpu.archCompatible === false ? "err" : "muted"}
+            title={gpu.archCompatibilityReason}
+          >
+            {gpu.archCompatible === false
+              ? `${gpu.computeCapability} incompatible`
+              : gpu.computeCapability}
+          </span>
+        ) : gpu.cudaVersion ? (
+          <span className="fm-start-env__meta">CUDA {gpu.cudaVersion}</span>
+        ) : null}
       </div>
       {memory ? (
         <>
@@ -533,6 +545,12 @@ function GpuSummary({
       ) : (
         <p className="fm-start-env__note">VRAM readings unavailable or inconsistent.</p>
       )}
+      {gpu.reservationLabel ? (
+        <p className="fm-start-env__note">{gpu.reservationLabel}</p>
+      ) : null}
+      {gpu.archCompatible === false && gpu.archCompatibilityReason ? (
+        <p className="fm-start-env__note">{gpu.archCompatibilityReason}</p>
+      ) : null}
       {gpu.busyWithRun ? (
         <p className="fm-start-env__note">Reported active run: {gpu.busyWithRun}.</p>
       ) : null}

@@ -342,6 +342,24 @@ export type CpuTelemetryResource =
   components["schemas"]["CpuTelemetryResponse"];
 export type GpuTelemetryResource =
   components["schemas"]["GpuTelemetryResponse"];
+export type PlatformGpuInventoryResource =
+  components["schemas"]["PlatformGpuInventoryResource"];
+export type PlatformGpuDeviceResource =
+  components["schemas"]["PlatformGpuDeviceResource"];
+export type GpuRecommendationRequest =
+  components["schemas"]["GpuRecommendationRequest"];
+export type GpuRecommendationResource =
+  components["schemas"]["GpuRecommendationResource"];
+export type GpuSelectionRequestSchema =
+  components["schemas"]["GpuSelectionRequestSchema"];
+export type GpuReservationResource =
+  components["schemas"]["GpuReservationResource"];
+export type SessionGpuReservationRequest =
+  components["schemas"]["SessionGpuReservationRequest"];
+export type SessionGpuReservationResource =
+  components["schemas"]["SessionGpuReservationResource"];
+export type SessionGpuReservationSummary =
+  components["schemas"]["SessionGpuReservationSummary"];
 export type LiveStatusResource = components["schemas"]["LiveStatus"];
 export type PlatformCapabilitiesResource =
   components["schemas"]["RuntimeCapabilityMatrix"];

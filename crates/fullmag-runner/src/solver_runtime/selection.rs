@@ -636,6 +636,345 @@ pub(crate) fn fallback_runtime_gpu_index(backend: &str) -> Option<u32> {
     }
 }
 
+fn set_thread_gpu_index(backend: &str, index: Option<u32>) -> Option<u32> {
+    match backend {
+        "fdm" => {
+            let prev = THREAD_FDM_GPU_INDEX.with(|slot| slot.replace(index));
+            sync_native_fdm_thread_cuda_device(index);
+            prev
+        }
+        "fem" => THREAD_FEM_GPU_INDEX.with(|slot| slot.replace(index)),
+        _ => None,
+    }
+}
+
+/// Active GPU device binding and optional transient compute lease held for the
+/// lifetime of a single GPU solver invocation (ADR 0090).
+pub(crate) struct BoundProblemGpu {
+    pub(crate) provenance: fullmag_ir::GpuSelectionProvenanceIR,
+    backend: &'static str,
+    prev_thread_index: Option<u32>,
+    changed_thread_index: bool,
+    _reservation: Option<crate::gpu_reservations::ScopedGpuReservation>,
+}
+
+impl Drop for BoundProblemGpu {
+    fn drop(&mut self) {
+        if self.changed_thread_index {
+            set_thread_gpu_index(self.backend, self.prev_thread_index);
+        }
+    }
+}
+
+fn env_pinned_gpu_ordinal(backend: &str) -> Option<u32> {
+    let specific = match backend {
+        "fdm" => "FULLMAG_FDM_GPU_INDEX",
+        "fem" => "FULLMAG_FEM_GPU_INDEX",
+        _ => return None,
+    };
+    std::env::var(specific)
+        .ok()
+        .or_else(|| std::env::var("FULLMAG_CUDA_DEVICE_INDEX").ok())
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+}
+
+fn env_single_pinned_gpu_uuid() -> Option<String> {
+    let raw = std::env::var("CUDA_VISIBLE_DEVICES").ok()?;
+    let parts: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() == 1 {
+        crate::gpu_reservations::normalize_gpu_uuid(parts[0])
+    } else {
+        None
+    }
+}
+
+/// Resolve and bind the physical GPU for a GPU solver invocation, enforcing
+/// `ComputeResourcesIR.gpu`, architecture compatibility, and cross-process
+/// reservations while recording full provenance (ADR 0090).
+pub(crate) fn resolve_and_bind_problem_gpu(
+    problem: &ProblemIR,
+    backend: &'static str,
+    explicit_owner_id: Option<&str>,
+) -> Result<Option<BoundProblemGpu>, RunError> {
+    use crate::gpu_inventory::{discover_host_gpus, GpuInventoryOptions};
+    use crate::gpu_reservations::{
+        normalize_gpu_uuid, now_unix_ms, GpuReservationError, GpuReservationOwnerKind,
+        GpuReservationRegistry, GpuReservationRequest, ScopedGpuReservation,
+        DEFAULT_COMPUTE_RESERVATION_TTL_MS,
+    };
+    use crate::gpu_selector::{select_gpu, GpuSelectionRequest};
+    use fullmag_ir::{
+        ComputeResourcesIR, GpuAllocationModeIR, GpuSelectionPolicyIR, GpuSelectionProvenanceIR,
+        GpuSelectorIR,
+    };
+
+    let gpu_resources = ComputeResourcesIR::from_problem(problem)
+        .map_err(|reason| RunError { message: reason })?
+        .and_then(|res| res.gpu);
+    let requested_index = runtime_device_index(problem);
+    let owner_id = explicit_owner_id
+        .map(str::to_string)
+        .or_else(|| {
+            problem
+                .problem_meta
+                .runtime_metadata
+                .get("gpu_reservation_owner_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            std::env::var("FULLMAG_GPU_RESERVATION_OWNER_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let registry = GpuReservationRegistry::open_default();
+    let pinned_ordinal = env_pinned_gpu_ordinal(backend);
+    let pinned_uuid = env_single_pinned_gpu_uuid();
+
+    // If supervisor or explicit process env already pinned this process to a
+    // single GPU, validate requested constraints against that pinned GPU and
+    // record provenance without clobbering env precedence.
+    if pinned_ordinal.is_some() || pinned_uuid.is_some() {
+        let snapshot = discover_host_gpus(&registry, &GpuInventoryOptions::default());
+        let matched = snapshot.devices.iter().find(|dev| {
+            if let Some(ref target_uuid) = pinned_uuid {
+                dev.uuid == *target_uuid
+            } else if let Some(ord) = pinned_ordinal {
+                dev.cuda_ordinal == Some(ord) || dev.host_index == ord
+            } else {
+                false
+            }
+        });
+        if let Some(dev) = matched {
+            if let Some(ref req) = gpu_resources {
+                if matches!(req.selector, GpuSelectorIR::AllowList | GpuSelectorIR::Required)
+                    && !req.device_uuids.is_empty()
+                {
+                    let allowed: Vec<String> = req
+                        .device_uuids
+                        .iter()
+                        .filter_map(|u| normalize_gpu_uuid(u))
+                        .collect();
+                    if !allowed.iter().any(|u| u == &dev.uuid) {
+                        return Err(RunError {
+                            message: format!(
+                                "gpu_selection_mismatch: process is pinned to {} ({}), which is outside requested {:?} ({})",
+                                dev.uuid,
+                                dev.name,
+                                req.selector,
+                                allowed.join(", ")
+                            ),
+                        });
+                    }
+                }
+                if let Some(min_vram) = req.vram_per_device_bytes {
+                    if dev.memory_total_bytes < min_vram {
+                        return Err(RunError {
+                            message: format!(
+                                "gpu_insufficient_vram: pinned GPU {} ({}) has {} bytes total VRAM, below requested {} bytes",
+                                dev.uuid, dev.name, dev.memory_total_bytes, min_vram
+                            ),
+                        });
+                    }
+                }
+                if !dev.arch_compatible {
+                    return Err(RunError {
+                        message: format!(
+                            "gpu_arch_incompatible: pinned GPU {} ({}, sm_{}{}) is incompatible with compiled CUDA targets ({})",
+                            dev.uuid,
+                            dev.name,
+                            dev.compute_capability_major,
+                            dev.compute_capability_minor,
+                            dev.arch_compatibility_reason
+                                .as_deref()
+                                .unwrap_or("compiled architecture mismatch")
+                        ),
+                    });
+                }
+            }
+            let provenance = GpuSelectionProvenanceIR {
+                requested_selector: gpu_resources
+                    .as_ref()
+                    .map(|g| g.selector)
+                    .unwrap_or(GpuSelectorIR::AnyCompatible),
+                requested_device_uuids: gpu_resources
+                    .as_ref()
+                    .map(|g| g.device_uuids.clone())
+                    .unwrap_or_default(),
+                requested_device_index: requested_index.map(|i| i as i32),
+                selection_policy: gpu_resources
+                    .as_ref()
+                    .map(|g| g.selection_policy)
+                    .unwrap_or(GpuSelectionPolicyIR::Auto),
+                allocation_mode: gpu_resources
+                    .as_ref()
+                    .map(|g| g.allocation_mode)
+                    .unwrap_or(GpuAllocationModeIR::OnCompute),
+                min_vram_bytes: gpu_resources
+                    .as_ref()
+                    .and_then(|g| g.vram_per_device_bytes),
+                resolved_gpu_uuid: Some(dev.uuid.clone()),
+                resolved_gpu_ordinal: dev.cuda_ordinal.or(pinned_ordinal).map(|o| o as i32),
+                resolved_gpu_name: Some(dev.name.clone()),
+                resolved_compute_capability: Some(dev.compute_capability.clone()),
+                selection_reason: Some(if dev.reservation.as_ref().is_some_and(|r| {
+                    owner_id.as_deref() == Some(r.owner_id.as_str())
+                }) {
+                    "Pinned to session-reserved GPU".to_string()
+                } else {
+                    "Pinned by worker environment".to_string()
+                }),
+                reservation_id: dev.reservation.as_ref().map(|r| r.reservation_id.clone()),
+            };
+            return Ok(Some(BoundProblemGpu {
+                provenance,
+                backend,
+                prev_thread_index: None,
+                changed_thread_index: false,
+                _reservation: None,
+            }));
+        }
+        return Ok(None);
+    }
+
+    let request = GpuSelectionRequest {
+        selector: gpu_resources
+            .as_ref()
+            .map(|g| g.selector)
+            .unwrap_or(GpuSelectorIR::AnyCompatible),
+        device_uuids: gpu_resources
+            .as_ref()
+            .map(|g| g.device_uuids.clone())
+            .unwrap_or_default(),
+        requested_device_index: requested_index,
+        selection_policy: gpu_resources
+            .as_ref()
+            .map(|g| g.selection_policy)
+            .unwrap_or(GpuSelectionPolicyIR::Auto),
+        allocation_mode: gpu_resources
+            .as_ref()
+            .map(|g| g.allocation_mode)
+            .unwrap_or(GpuAllocationModeIR::OnCompute),
+        min_vram_bytes: gpu_resources
+            .as_ref()
+            .and_then(|g| g.vram_per_device_bytes),
+        current_owner_id: owner_id.clone(),
+        require_process_cuda_visibility: true,
+    };
+
+    let explicit_gpu_constraints = gpu_resources.is_some() || requested_index.is_some();
+
+    for attempt in 0..3 {
+        let snapshot = discover_host_gpus(&registry, &GpuInventoryOptions::default());
+        if snapshot.devices.is_empty() && !explicit_gpu_constraints {
+            return Ok(None);
+        }
+        let decision = select_gpu(&snapshot, &request).map_err(|err| RunError {
+            message: err.to_string(),
+        })?;
+        let resolved_ordinal = decision.selected.cuda_ordinal.unwrap_or(0);
+        let reservation = if decision.promoted_existing_reservation {
+            None
+        } else {
+            let run_owner = owner_id.clone().unwrap_or_else(|| {
+                format!("compute-{}-{}-{}", backend, std::process::id(), now_unix_ms())
+            });
+            match ScopedGpuReservation::acquire(
+                registry.clone(),
+                GpuReservationRequest {
+                    gpu_uuid: decision.selected.uuid.clone(),
+                    gpu_name: decision.selected.name.clone(),
+                    gpu_ordinal_hint: decision.selected.cuda_ordinal,
+                    owner_kind: GpuReservationOwnerKind::ComputeRun,
+                    owner_id: run_owner,
+                    owner_label: format!("{} compute ({})", backend.to_uppercase(), problem.problem_meta.name),
+                    api_instance_id: None,
+                    ttl_ms: Some(DEFAULT_COMPUTE_RESERVATION_TTL_MS),
+                    replace_owner_reservations: false,
+                },
+            ) {
+                Ok(scoped) => Some(scoped),
+                Err(GpuReservationError::Conflict { .. })
+                    if attempt < 2
+                        && matches!(
+                            request.selector,
+                            GpuSelectorIR::AnyCompatible | GpuSelectorIR::AllowList
+                        ) =>
+                {
+                    continue;
+                }
+                Err(GpuReservationError::Storage(_)) => {
+                    // If the reservation ledger path is read-only in a sandboxed
+                    // run, proceed with the selected GPU without failing storage.
+                    None
+                }
+                Err(err) => {
+                    return Err(RunError {
+                        message: format!("gpu_reservation_conflict: {err}"),
+                    });
+                }
+            }
+        };
+
+        let reservation_id = reservation
+            .as_ref()
+            .map(|r| r.record().reservation_id.clone())
+            .or_else(|| {
+                decision
+                    .selected
+                    .reservation
+                    .as_ref()
+                    .map(|r| r.reservation_id.clone())
+            });
+        let prev_thread_index = set_thread_gpu_index(backend, Some(resolved_ordinal));
+        let provenance = GpuSelectionProvenanceIR {
+            requested_selector: gpu_resources
+                .as_ref()
+                .map(|g| g.selector)
+                .unwrap_or(GpuSelectorIR::AnyCompatible),
+            requested_device_uuids: gpu_resources
+                .as_ref()
+                .map(|g| g.device_uuids.clone())
+                .unwrap_or_default(),
+            requested_device_index: requested_index.map(|i| i as i32),
+            selection_policy: gpu_resources
+                .as_ref()
+                .map(|g| g.selection_policy)
+                .unwrap_or(GpuSelectionPolicyIR::Auto),
+            allocation_mode: gpu_resources
+                .as_ref()
+                .map(|g| g.allocation_mode)
+                .unwrap_or(GpuAllocationModeIR::OnCompute),
+            min_vram_bytes: gpu_resources
+                .as_ref()
+                .and_then(|g| g.vram_per_device_bytes),
+            resolved_gpu_uuid: Some(decision.selected.uuid.clone()),
+            resolved_gpu_ordinal: Some(resolved_ordinal as i32),
+            resolved_gpu_name: Some(decision.selected.name.clone()),
+            resolved_compute_capability: Some(decision.selected.compute_capability.clone()),
+            selection_reason: Some(decision.selection_reason),
+            reservation_id,
+        };
+        return Ok(Some(BoundProblemGpu {
+            provenance,
+            backend,
+            prev_thread_index,
+            changed_thread_index: true,
+            _reservation: reservation,
+        }));
+    }
+
+    Err(RunError {
+        message: "gpu_reservation_conflict: unable to acquire a free compatible GPU after contention retries".to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

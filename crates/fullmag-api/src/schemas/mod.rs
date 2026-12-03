@@ -16,6 +16,7 @@ pub mod domain;
 pub mod fields;
 #[allow(dead_code)]
 pub mod frozen_spins;
+pub mod gpu;
 pub mod hysteresis;
 pub mod instances;
 pub mod logs;

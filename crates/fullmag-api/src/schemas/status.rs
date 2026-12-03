@@ -49,6 +49,10 @@ pub struct LiveStatus {
     pub solver_energy_current_available: bool,
     /// Lightweight runtime metrics for status surfaces. Detailed logs/diagnostics live under `diagnostics/*`.
     pub metrics: MetricsSummary,
+    /// Thin session GPU reservation summary (ADR 0090). Full reservation details
+    /// live at `GET /v2/sessions/current/gpu-reservation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_reservation: Option<crate::schemas::gpu::SessionGpuReservationSummary>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
@@ -119,6 +123,12 @@ pub struct RunSummary {
     pub calibration_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_gpu_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_gpu_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_gpu_ordinal: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

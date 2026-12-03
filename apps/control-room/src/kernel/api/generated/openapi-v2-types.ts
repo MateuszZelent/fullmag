@@ -788,6 +788,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/platform/gpus": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["platform_get_platform_gpus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/gpus/recommend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["platform_post_platform_gpus_recommend"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/platform/health": {
         parameters: {
             query?: never;
@@ -3055,6 +3087,22 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/gpu-reservation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sessions_get_sessions_current_gpu_reservation"];
+        put: operations["sessions_put_sessions_current_gpu_reservation"];
+        post?: never;
+        delete: operations["sessions_delete_sessions_current_gpu_reservation"];
         options?: never;
         head?: never;
         patch?: never;
@@ -7706,12 +7754,14 @@ export interface components {
         CreateSessionRequest: {
             backend: components["schemas"]["ScratchSessionBackend"];
             device: components["schemas"]["ScratchSessionDevice"];
+            gpu_selection?: null | components["schemas"]["GpuSelectionRequestSchema"];
             name: string;
             output_storage?: null | components["schemas"]["OutputStorageSettingsSchema"];
             precision: components["schemas"]["ScratchSessionPrecision"];
             replace_current?: boolean;
         };
         CreateSessionResponse: {
+            gpu_reservation?: null | components["schemas"]["GpuReservationResource"];
             revisions: components["schemas"]["ScratchSessionRevisionsResource"];
             scene_document: components["schemas"]["ScratchSceneDocumentResource"];
             session_id: string;
@@ -9961,10 +10011,69 @@ export interface components {
             scene_revision: number;
             status: string;
         };
+        /** @enum {string} */
+        GpuAllocationModeSchema: "on_compute" | "session_reserved";
+        GpuCandidateEvaluationResource: {
+            compute_capability: string;
+            /** Format: int32 */
+            cuda_ordinal?: number | null;
+            eligibility: components["schemas"]["GpuEligibilityStatusSchema"];
+            eligible: boolean;
+            /** Format: int32 */
+            host_index: number;
+            name: string;
+            reason: string;
+            /** Format: double */
+            score: number;
+            uuid: string;
+        };
+        /** @enum {string} */
+        GpuEligibilityStatusSchema: "available" | "reserved_by_current_owner" | "reserved_by_other" | "busy_active_compute" | "incompatible_architecture" | "excluded_by_policy" | "masked_by_environment" | "insufficient_vram";
+        GpuRecommendationRequest: {
+            device_uuids?: string[];
+            /** Format: int64 */
+            min_vram_bytes?: number | null;
+            owner_id?: string | null;
+            selection_policy?: null | components["schemas"]["GpuSelectionPolicySchema"];
+            selector?: null | components["schemas"]["GpuSelectorSchema"];
+        };
+        GpuRecommendationResource: {
+            candidates: components["schemas"]["GpuCandidateEvaluationResource"][];
+            eligible: boolean;
+            error_code?: string | null;
+            error_message?: string | null;
+            /** Format: int32 */
+            recommended_cuda_ordinal?: number | null;
+            recommended_gpu_name?: string | null;
+            recommended_gpu_uuid?: string | null;
+            schema_version: string;
+            selection_reason?: string | null;
+        };
+        /** @enum {string} */
+        GpuReservationOwnerKindSchema: "session" | "compute_run" | "python_script";
+        GpuReservationResource: {
+            api_instance_id?: string | null;
+            /** Format: int64 */
+            created_at_unix_ms: number;
+            /** Format: int64 */
+            expires_at_unix_ms: number;
+            gpu_name: string;
+            /** Format: int32 */
+            gpu_ordinal_hint?: number | null;
+            gpu_uuid: string;
+            /** Format: int64 */
+            heartbeat_at_unix_ms: number;
+            owner_id: string;
+            owner_kind: components["schemas"]["GpuReservationOwnerKindSchema"];
+            owner_label: string;
+            reservation_id: string;
+        };
         GpuResourcesPreviewSchema: {
+            allocation_mode?: components["schemas"]["GpuAllocationModeSchema"];
             device_uuids: string[];
             /** Format: int64 */
             devices_per_task: number;
+            selection_policy?: components["schemas"]["GpuSelectionPolicySchema"];
             selector: components["schemas"]["GpuSelectorSchema"];
             /** Format: int64 */
             vram_per_device_bytes?: number;
@@ -9974,10 +10083,27 @@ export interface components {
          *     containing property is separately nullable to represent an explicit reset.
          */
         GpuResourcesSchema: {
+            allocation_mode?: components["schemas"]["GpuAllocationModeSchema"];
             device_uuids?: string[];
             /** Format: int64 */
             devices_per_task?: number;
+            selection_policy?: components["schemas"]["GpuSelectionPolicySchema"];
             selector?: components["schemas"]["GpuSelectorSchema"];
+            /** Format: int64 */
+            vram_per_device_bytes?: number | null;
+        };
+        /** @enum {string} */
+        GpuSelectionPolicySchema: "auto" | "most_free_vram" | "least_utilized" | "highest_compute_capability";
+        /**
+         * @description Canonical GPU selection request shared across `POST /v2/sessions`,
+         *     `GET/PATCH /v2/sessions/current/model/study`, and `gpu_override` on
+         *     compute commands.
+         */
+        GpuSelectionRequestSchema: {
+            allocation_mode?: null | components["schemas"]["GpuAllocationModeSchema"];
+            device_uuids?: string[];
+            selection_policy?: null | components["schemas"]["GpuSelectionPolicySchema"];
+            selector?: null | components["schemas"]["GpuSelectorSchema"];
             /** Format: int64 */
             vram_per_device_bytes?: number | null;
         };
@@ -10873,6 +10999,7 @@ export interface components {
             domain: components["schemas"]["DomainSummary"];
             /** @description Thin latest energy summary for status surfaces. Energy samples/history are owned by `simulation/solver/energies/*`. */
             energies: components["schemas"]["EnergySummary"];
+            gpu_reservation?: null | components["schemas"]["SessionGpuReservationSummary"];
             /**
              * @description Independent solver, session-resource, connectivity, and commandability
              *     state. Consumers must not derive commandability from solver state.
@@ -13459,6 +13586,53 @@ export interface components {
             /** Format: double */
             opacity: number;
         };
+        PlatformGpuDeviceResource: {
+            arch_compatibility_reason?: string | null;
+            arch_compatible: boolean;
+            compute_capability: string;
+            /** Format: int32 */
+            compute_capability_major: number;
+            /** Format: int32 */
+            compute_capability_minor: number;
+            /** Format: int32 */
+            cuda_ordinal?: number | null;
+            eligibility: components["schemas"]["GpuEligibilityStatusSchema"];
+            eligibility_reason: string;
+            /** Format: int32 */
+            host_index: number;
+            /** Format: int64 */
+            memory_free_bytes: number;
+            /** Format: int64 */
+            memory_total_bytes: number;
+            /** Format: int64 */
+            memory_used_bytes: number;
+            name: string;
+            pci_bus_id: string;
+            policy_allowed: boolean;
+            reservation?: null | components["schemas"]["GpuReservationResource"];
+            /** Format: double */
+            score: number;
+            /** Format: double */
+            temperature_c?: number | null;
+            /** Format: double */
+            utilization_gpu_percent: number;
+            /** Format: double */
+            utilization_memory_percent: number;
+            uuid: string;
+        };
+        PlatformGpuInventoryResource: {
+            active_reservations: components["schemas"]["GpuReservationResource"][];
+            compiled_cuda_architectures: string[];
+            cuda_visible_devices_mask?: string | null;
+            devices: components["schemas"]["PlatformGpuDeviceResource"][];
+            reason?: string | null;
+            recommendation_reason?: string | null;
+            recommended_gpu_uuid?: string | null;
+            /** Format: int64 */
+            sample_time_unix_ms: number;
+            schema_version: string;
+            status: string;
+        };
         PositiveThreadCountSchema: number;
         /** @description Published data identity a definition refers to; never array indices. */
         PostprocessingDataRef: {
@@ -14778,6 +14952,10 @@ export interface components {
             calibration_id?: string | null;
             requested_device: string;
             resolved_device: string;
+            resolved_gpu_name?: string | null;
+            /** Format: int32 */
+            resolved_gpu_ordinal?: number | null;
+            resolved_gpu_uuid?: string | null;
             run_id: string;
             /** Format: double */
             selection_confidence?: number | null;
@@ -16058,7 +16236,7 @@ export interface components {
         /** @enum {string} */
         ScratchSessionBackend: "fdm" | "fem";
         /** @enum {string} */
-        ScratchSessionDevice: "cpu" | "gpu";
+        ScratchSessionDevice: "auto" | "cpu" | "gpu";
         /** @enum {string} */
         ScratchSessionPrecision: "double" | "single";
         ScratchSessionRevisionsResource: {
@@ -16543,6 +16721,37 @@ export interface components {
             saved_path?: string | null;
             session_id: string;
             size_bytes: number;
+        };
+        SessionGpuReservationRequest: {
+            device_uuids?: string[];
+            label?: string | null;
+            /** Format: int64 */
+            min_vram_bytes?: number | null;
+            selection_policy?: null | components["schemas"]["GpuSelectionPolicySchema"];
+            selector?: null | components["schemas"]["GpuSelectorSchema"];
+            /** Format: int64 */
+            ttl_ms?: number | null;
+        };
+        /**
+         * @description Full session GPU reservation resource returned by
+         *     `GET/PUT/DELETE /v2/sessions/current/gpu-reservation`.
+         */
+        SessionGpuReservationResource: {
+            allocation_mode: components["schemas"]["GpuAllocationModeSchema"];
+            reservation?: null | components["schemas"]["GpuReservationResource"];
+            selection_reason?: string | null;
+            session_id: string;
+        };
+        /** @description Thin reservation summary embedded on `GET /v2/sessions/current/status`. */
+        SessionGpuReservationSummary: {
+            allocation_mode: components["schemas"]["GpuAllocationModeSchema"];
+            /** Format: int64 */
+            expires_at_unix_ms?: number | null;
+            gpu_name?: string | null;
+            /** Format: int32 */
+            gpu_ordinal_hint?: number | null;
+            gpu_uuid?: string | null;
+            reservation_id?: string | null;
         };
         SessionImportCommitRequest: {
             /** @description Base64-encoded `.fms` file content. */
@@ -17704,6 +17913,7 @@ export interface components {
         StructuredCommandRequest: (components["schemas"]["RuntimeCommandIntent"] & {
             /** Format: double */
             fixed_timestep?: number | null;
+            gpu_override?: null | components["schemas"]["GpuSelectionRequestSchema"];
             integrator?: string | null;
             /** Format: int64 */
             max_steps?: number | null;
@@ -17723,6 +17933,7 @@ export interface components {
             energy_tolerance_j?: number | null;
             /** Format: double */
             fixed_timestep?: number | null;
+            gpu_override?: null | components["schemas"]["GpuSelectionRequestSchema"];
             /** Format: double */
             max_error?: number | null;
             /** Format: double */
@@ -17760,6 +17971,8 @@ export interface components {
             /** @enum {string} */
             kind: "save_vtk";
         }) | (components["schemas"]["RuntimeCommandIntent"] & {
+            gpu_override?: null | components["schemas"]["GpuSelectionRequestSchema"];
+        } & {
             /** @enum {string} */
             kind: "solve";
         }) | (components["schemas"]["RuntimeCommandIntent"] & {
@@ -17896,6 +18109,7 @@ export interface components {
             topology_fingerprint: string;
         };
         StudyRuntimePatchRequest: {
+            gpu_selection?: null | components["schemas"]["GpuSelectionRequestSchema"];
             parallel_execution?: null | components["schemas"]["ParallelExecutionResource"];
             requested_backend?: string | null;
             requested_cpu_threads?: null | components["schemas"]["NullableU32PatchValue"];
@@ -17905,6 +18119,7 @@ export interface components {
         };
         StudyRuntimeResource: {
             backend?: string | null;
+            gpu_selection?: null | components["schemas"]["GpuSelectionRequestSchema"];
             parallel_execution: components["schemas"]["ParallelExecutionResource"];
             requested_backend: string;
             /** Format: int32 */
@@ -21730,6 +21945,57 @@ export interface operations {
         responses: {
             /** @description Human-readable landing page for the realtime AsyncAPI draft */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    platform_get_platform_gpus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live physical host GPU inventory, compiled CUDA compatibility, active reservations, and smart recommendation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlatformGpuInventoryResource"];
+                };
+            };
+        };
+    };
+    platform_post_platform_gpus_recommend: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GpuRecommendationRequest"];
+            };
+        };
+        responses: {
+            /** @description Stateless deterministic GPU placement recommendation and per-GPU eligibility breakdown */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GpuRecommendationResource"];
+                };
+            };
+            /** @description Invalid GPU recommendation request */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -29126,6 +29392,114 @@ export interface operations {
                 content?: never;
             };
             /** @description No active workspace */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_get_sessions_current_gpu_reservation: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current session GPU reservation state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionGpuReservationResource"];
+                };
+            };
+            /** @description No active session */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_put_sessions_current_gpu_reservation: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionGpuReservationRequest"];
+            };
+        };
+        responses: {
+            /** @description Acquired or updated exclusive GPU reservation for the current session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionGpuReservationResource"];
+                };
+            };
+            /** @description Invalid GPU selection or incompatible CUDA architecture */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Requested GPU is already reserved by another session or run */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_delete_sessions_current_gpu_reservation: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Released current session GPU reservation and returned to on_compute mode */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionGpuReservationResource"];
+                };
+            };
+            /** @description No active session */
             404: {
                 headers: {
                     [name: string]: unknown;

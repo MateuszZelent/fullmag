@@ -727,7 +727,12 @@ fn run_scheduler(
                 peak_backpressured_run_count =
                     peak_backpressured_run_count.max(queue.backpressured_run_count);
                 let mut pending_workers = Vec::<PendingWorker>::new();
-                for resource in &current_resources {
+                let ordered_resources = if let Some(host) = host_admission.as_ref() {
+                    prioritize_multi_gpu_offers(&current_resources, host)
+                } else {
+                    current_resources.clone()
+                };
+                for resource in &ordered_resources {
                     if draining || shutdown_requested.load(Ordering::Acquire) {
                         break;
                     }
@@ -1588,6 +1593,69 @@ fn recover_exited_worker_tasks(
         }
     }
     Ok(recovered)
+}
+
+/// On multi-GPU hosts, order GPU offers dynamically by live telemetry score
+/// (most free VRAM / lowest utilization first, skipping incompatible or
+/// reserved GPUs) while keeping CPU offers in their configured order (ADR 0090).
+fn prioritize_multi_gpu_offers(
+    resources: &[SchedulerResourceOffer],
+    host: &fullmag_runtime_control::host_runtime::HostRuntimeAdmission,
+) -> Vec<SchedulerResourceOffer> {
+    let mut gpu_indices = Vec::new();
+    let mut gpu_offers = Vec::new();
+    for (idx, offer) in resources.iter().enumerate() {
+        if offer.kind == ResourceKind::Gpu {
+            gpu_indices.push(idx);
+            gpu_offers.push(offer.clone());
+        }
+    }
+    if gpu_offers.len() < 2 {
+        return resources.to_vec();
+    }
+    let registry = fullmag_runner::gpu_reservations::GpuReservationRegistry::open_default();
+    let snapshot = fullmag_runner::gpu_inventory::discover_host_gpus(
+        &registry,
+        &fullmag_runner::gpu_inventory::GpuInventoryOptions::default(),
+    );
+    let evaluations = fullmag_runner::gpu_selector::evaluate_gpu_candidates(
+        &snapshot,
+        &fullmag_runner::gpu_selector::GpuSelectionRequest::default(),
+    );
+    let score_by_uuid: std::collections::BTreeMap<String, (bool, f64)> = evaluations
+        .into_iter()
+        .map(|eval| (eval.uuid, (eval.eligible, eval.score)))
+        .collect();
+
+    let score_for = |offer: &SchedulerResourceOffer| -> (bool, f64) {
+        let Some(placement) = host.solver_placement(&offer.resource_id).ok() else {
+            return (false, f64::NEG_INFINITY);
+        };
+        let Some(uuid) = placement.gpu_uuid.as_deref() else {
+            return (false, f64::NEG_INFINITY);
+        };
+        let normalized = fullmag_runner::gpu_reservations::normalize_gpu_uuid(uuid)
+            .unwrap_or_else(|| uuid.to_string());
+        score_by_uuid
+            .get(&normalized)
+            .copied()
+            .unwrap_or((false, f64::NEG_INFINITY))
+    };
+
+    gpu_offers.sort_by(|a, b| {
+        let (a_elig, a_score) = score_for(a);
+        let (b_elig, b_score) = score_for(b);
+        b_elig
+            .cmp(&a_elig)
+            .then_with(|| b_score.total_cmp(&a_score))
+            .then_with(|| a.resource_id.cmp(&b.resource_id))
+    });
+
+    let mut ordered = resources.to_vec();
+    for (slot, offer) in gpu_indices.into_iter().zip(gpu_offers) {
+        ordered[slot] = offer;
+    }
+    ordered
 }
 
 fn sibling_worker_executable() -> Result<PathBuf> {

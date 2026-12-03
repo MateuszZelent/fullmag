@@ -215,6 +215,7 @@ mod tests {
                 integrator_resolution: None,
                 fem_eigen_execution_resolution: None,
                 physics_graph: None,
+                gpu_selection: None,
             },
         };
         let mut scene = fullmag_authoring::SceneDocument::default();

@@ -5218,6 +5218,7 @@ fn execution_plan_ir_serializes() {
             integrator_resolution: None,
             fem_eigen_execution_resolution: None,
             physics_graph: None,
+            gpu_selection: None,
         },
     };
 

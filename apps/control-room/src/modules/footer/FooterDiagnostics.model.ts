@@ -5,6 +5,7 @@ import type {
   RunPerformanceResource,
   SolverProfileResource,
 } from "@/kernel/api/apiTypes";
+import type { GpuInventoryView } from "@/shared/compute/gpuSelectionModel";
 
 import {
   buildAutomaticPerformancePanelModel,
@@ -838,6 +839,9 @@ export interface CpuHardwareCardModel {
 }
 
 export interface GpuDeviceCardModel {
+  archCompatible?: boolean;
+  archCompatibilityReason?: string | null;
+  archLabel?: string | null;
   index: number;
   memoryCompactLabel: string;
   memoryControllerLabel: string | null;
@@ -846,6 +850,7 @@ export interface GpuDeviceCardModel {
   memoryPercent: number;
   memoryTone: HardwareMeterTone;
   name: string;
+  reservationLabel?: string | null;
   temperatureC: number | null;
   temperatureLabel: string | null;
   utilizationLabel: string;
@@ -980,9 +985,13 @@ export function buildCpuHardwareCardModel(
 
 export function buildGpuHardwareCardModel(
   gpu: GpuTelemetryResource | null | undefined,
+  platformGpus?: GpuInventoryView | null,
 ): GpuHardwareCardModel {
   const status = gpu?.status ?? "pending";
   const rawDevices = gpu?.devices ?? [];
+  const invByIndex = new Map(
+    (platformGpus?.devices ?? []).map((item) => [item.host_index, item]),
+  );
   const devices: GpuDeviceCardModel[] = rawDevices.map((device) => {
     const utilizationPercent = clampMeterPercent(device.utilization_gpu_percent);
     const memoryPercent = computeRatioPercent(
@@ -998,8 +1007,21 @@ export function buildGpuHardwareCardModel(
       typeof device.temperature_c === "number" && Number.isFinite(device.temperature_c)
         ? Math.round(device.temperature_c)
         : null;
+    const inv = invByIndex.get(device.index);
 
     return {
+      ...(inv
+        ? {
+            archCompatible: inv.arch_compatible,
+            archCompatibilityReason: inv.arch_compatibility_reason ?? null,
+            archLabel: `sm_${inv.compute_capability_major}${inv.compute_capability_minor}`,
+            reservationLabel: inv.reservation
+              ? inv.reservation.owner_kind === "compute_run"
+                ? `Busy · ${inv.reservation.owner_label}`
+                : `Reserved · ${inv.reservation.owner_label}`
+              : null,
+          }
+        : {}),
       index: device.index,
       memoryCompactLabel: formatMemoryPairCompact(
         device.memory_used_mb,

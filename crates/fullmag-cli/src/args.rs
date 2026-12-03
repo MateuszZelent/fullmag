@@ -30,6 +30,20 @@ pub(crate) struct ScriptCli {
     pub interactive: bool,
     #[arg(long, value_enum)]
     pub backend: Option<BackendArg>,
+    #[arg(long, value_enum, help = "Override execution device (auto, cpu, gpu).")]
+    pub device: Option<DeviceArg>,
+    #[arg(
+        long,
+        value_name = "TARGET",
+        help = "Override GPU selection: auto, GPU-<uuid>, comma-separated UUID pool, or CUDA ordinal."
+    )]
+    pub gpu: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        help = "Smart GPU selection policy (auto, most_free_vram, least_utilized, highest_compute_capability)."
+    )]
+    pub gpu_policy: Option<GpuPolicyArg>,
     #[arg(long, value_enum)]
     pub mode: Option<ModeArg>,
     #[arg(long, value_enum)]
@@ -396,6 +410,20 @@ pub(crate) struct UiCli {
     pub script: Option<PathBuf>,
     #[arg(long, value_enum)]
     pub backend: Option<BackendArg>,
+    #[arg(long, value_enum, help = "Override execution device (auto, cpu, gpu).")]
+    pub device: Option<DeviceArg>,
+    #[arg(
+        long,
+        value_name = "TARGET",
+        help = "Override GPU selection: auto, GPU-<uuid>, comma-separated UUID pool, or CUDA ordinal."
+    )]
+    pub gpu: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        help = "Smart GPU selection policy (auto, most_free_vram, least_utilized, highest_compute_capability)."
+    )]
+    pub gpu_policy: Option<GpuPolicyArg>,
     #[arg(long, value_enum)]
     pub mode: Option<ModeArg>,
     #[arg(long, value_enum)]
@@ -610,6 +638,39 @@ pub(crate) enum RuntimeCommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// List physical GPUs, compiled CUDA architecture compatibility, reservations, and smart recommendation
+    Gpus {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DeviceArg {
+    Auto,
+    Cpu,
+    Gpu,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GpuPolicyArg {
+    Auto,
+    MostFreeVram,
+    LeastUtilized,
+    HighestComputeCapability,
+}
+
+impl From<GpuPolicyArg> for fullmag_ir::GpuSelectionPolicyIR {
+    fn from(value: GpuPolicyArg) -> Self {
+        match value {
+            GpuPolicyArg::Auto => Self::Auto,
+            GpuPolicyArg::MostFreeVram => Self::MostFreeVram,
+            GpuPolicyArg::LeastUtilized => Self::LeastUtilized,
+            GpuPolicyArg::HighestComputeCapability => Self::HighestComputeCapability,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, ValueEnum)]
@@ -753,5 +814,29 @@ mod tests {
         .expect("checkpoint-only arguments should parse");
         assert!(parsed.headless);
         assert!(parsed.checkpoint_only);
+    }
+
+    #[test]
+    fn script_mode_accepts_device_gpu_and_gpu_policy_flags() {
+        let parsed = ScriptCli::try_parse_from([
+            "fullmag",
+            "--device",
+            "gpu",
+            "--gpu",
+            "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f",
+            "--gpu-policy",
+            "most-free-vram",
+            "examples/exchange_relax.py",
+        ])
+        .expect("GPU flags should parse");
+        assert!(matches!(parsed.device, Some(DeviceArg::Gpu)));
+        assert_eq!(
+            parsed.gpu.as_deref(),
+            Some("GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f")
+        );
+        assert!(matches!(
+            parsed.gpu_policy,
+            Some(GpuPolicyArg::MostFreeVram)
+        ));
     }
 }

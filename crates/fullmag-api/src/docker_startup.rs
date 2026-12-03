@@ -3881,6 +3881,7 @@ mod tests {
                     precision: "double".to_string(),
                     replace_current: true,
                     output_storage: None,
+                    gpu_selection: None,
                 }),
             )
             .await
