@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type JSX } from "react";
+import { useEffect, useState, type JSX } from "react";
 import { Atom, Download, GitCompare, Layers } from "lucide-react";
 
 import {
@@ -37,7 +37,7 @@ function ModeStiffnessToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
         <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Mode &amp; Stiffness</strong>
         <Badge variant={allowClientStiffnessEstimate ? "warning" : "secondary"}>
-          {allowClientStiffnessEstimate ? "APPROXIMATE (Client)" : "SOLVER ONLY"}
+          {allowClientStiffnessEstimate ? "SHAPE DIAGNOSTICS" : "SOLVER ONLY"}
         </Badge>
       </div>
 
@@ -52,7 +52,7 @@ function ModeStiffnessToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
       />
 
       <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
-        <span>Allow APPROXIMATE (Client) stiffness</span>
+        <span>Show dimensionless shape diagnostics</span>
         <Switch
           checked={allowClientStiffnessEstimate}
           onCheckedChange={(v) => eigensolveModuleStore.patchState({ allowClientStiffnessEstimate: v })}
@@ -115,11 +115,13 @@ function OverlapCompareToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
   const maxBytesCap = useEigensolveSelector((s) => s.maxBytesCap);
   const comparePairIds = useEigensolveSelector((s) => s.comparePairIds);
+  const [, setStatsRev] = useState(0);
+  useEffect(() => eigensolveBulkModeLoader.subscribe(() => setStatsRev((n) => n + 1)), []);
   const stats = eigensolveBulkModeLoader.stats();
 
   return (
     <div style={{ display: "grid", gap: "var(--fm-space-3)", padding: "var(--fm-space-3)", minInlineSize: 0 }}>
-      <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Overlap &amp; A/B (Call E LRU)</strong>
+      <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Mode Overlap &amp; A/B Cache</strong>
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
         <label style={{ display: "grid", gap: 4 }}>
@@ -184,6 +186,7 @@ function OverlapCompareToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
 
 function EigensolveModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const activeField = useAnalysisContextSelector((s) => s.activeResultFieldRef);
+  const spatialViz = useAnalysisContextSelector((s) => s.spatialVisualization);
   const splitMode = useAnalysisContextSelector((s) => s.splitMode);
 
   return (
@@ -225,27 +228,30 @@ function EigensolveModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
               { label: "XZ", value: "xz" },
               { label: "YZ", value: "yz" },
             ]}
-            value={activeField.plane}
-            onValueChange={(plane) =>
-              analysisContextStore.setActiveResultFieldRef({ ...activeField, plane })
-            }
+            value={spatialViz.plane}
+            onValueChange={(plane) => {
+              analysisContextStore.patchSpatialVisualization({ plane });
+              analysisContextStore.setActiveResultFieldRef({ ...activeField, plane });
+            }}
           />
           <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <span>Nodal lines</span>
             <Switch
-              checked={activeField.showNodes}
-              onCheckedChange={(showNodes) =>
-                analysisContextStore.setActiveResultFieldRef({ ...activeField, showNodes })
-              }
+              checked={spatialViz.showContours}
+              onCheckedChange={(showNodes) => {
+                analysisContextStore.patchSpatialVisualization({ showContours: showNodes });
+                analysisContextStore.setActiveResultFieldRef({ ...activeField, showNodes });
+              }}
             />
           </label>
           <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <span>Precession arrows</span>
             <Switch
-              checked={activeField.showArrows}
-              onCheckedChange={(showArrows) =>
-                analysisContextStore.setActiveResultFieldRef({ ...activeField, showArrows })
-              }
+              checked={spatialViz.showArrows}
+              onCheckedChange={(showArrows) => {
+                analysisContextStore.patchSpatialVisualization({ showArrows });
+                analysisContextStore.setActiveResultFieldRef({ ...activeField, showArrows });
+              }}
             />
           </label>
         </div>
@@ -267,7 +273,11 @@ function EigensolveExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element
   const material = useEigensolveSelector((s) => s.material);
   const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
   const maxBytesCap = useEigensolveSelector((s) => s.maxBytesCap);
+  const nativeModes = useEigensolveSelector((s) => s.nativeModes);
   const [copied, setCopied] = useState(false);
+
+  const scopedNativeModes =
+    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.modes : undefined;
 
   const bundle = resolveEigensolveBundle({
     activeSource,
@@ -278,6 +288,9 @@ function EigensolveExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element
     selectedModeId,
     allowClientStiffnessEstimate,
     material,
+    ...(scopedNativeModes && scopedNativeModes.length > 0
+      ? { explicitModes: scopedNativeModes }
+      : {}),
   });
 
   const snippet = generateEigensolvePythonSnippet(

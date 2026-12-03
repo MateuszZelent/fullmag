@@ -241,9 +241,11 @@ export function FolderBatchRunnerPanel({
 
           return {
             animation: false,
-            grid: { left: 54, right: 20, top: 28, bottom: 32 },
+            grid: { left: 54, right: 20, top: 44, bottom: 32 },
             legend: {
-              top: 2,
+              top: 4,
+              right: 12,
+              type: "scroll",
               itemWidth: 8,
               itemHeight: 8,
               icon: "roundRect",
@@ -310,7 +312,7 @@ export function FolderBatchRunnerPanel({
     >
       <div className="flex flex-wrap items-center justify-between gap-fm-2 min-w-0">
         <div className="flex items-center gap-fm-2 min-w-0">
-          <Layers size={14} className="shrink-0 text-fm-stale-text" aria-hidden="true" />
+          <Layers size={14} className="shrink-0 text-fm-analyze-accent-text" aria-hidden="true" />
           <h3 className="truncate text-fm-sm font-semibold text-fm-primary">
             Folder Batch Recipe Runner
           </h3>

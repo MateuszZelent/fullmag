@@ -2424,10 +2424,13 @@ fn analyze_time_axis(times: &[f64], dt_attr: Option<f64>) -> (f64, bool) {
         return (dt_attr.unwrap_or(DEFAULT_DT_S), true);
     }
     let mut diffs = Vec::with_capacity(times.len() - 1);
+    let mut strictly_increasing = true;
     for pair in times.windows(2) {
         let dt = pair[1] - pair[0];
         if dt.is_finite() && dt > 0.0 {
             diffs.push(dt);
+        } else {
+            strictly_increasing = false;
         }
     }
     if diffs.is_empty() {
@@ -2438,8 +2441,13 @@ fn analyze_time_axis(times: &[f64], dt_attr: Option<f64>) -> (f64, bool) {
         .iter()
         .map(|&d| (d - mean_dt).abs())
         .fold(0.0f64, f64::max);
-    let uniform = diffs.len() == times.len() - 1 && max_dev <= mean_dt * 1.0e-3;
-    (dt_attr.unwrap_or(mean_dt), uniform)
+    let uniform = strictly_increasing
+        && diffs.len() == times.len() - 1
+        && mean_dt.is_finite()
+        && mean_dt > 0.0
+        && max_dev <= mean_dt * 1.0e-3;
+    // Always prefer the measured time_s axis step over a potentially stale dt_s attribute!
+    (mean_dt, uniform)
 }
 
 fn compute_k_max(layout: SpatialLayout, cell_size_m: [f64; 3]) -> f64 {
@@ -3229,15 +3237,16 @@ fn run_hdf5_pipeline(
     })?;
     let shape = ds.shape();
     let layout = SpatialLayout::from_shape_and_attrs(&shape, &Map::new())?;
-    let times: Vec<f64> = if let Ok(t_ds) = file.dataset("time_s") {
+    let (times, dt_s): (Vec<f64>, f64) = if let Ok(t_ds) = file.dataset("time_s") {
         let vals = t_ds.read_raw::<f64>().unwrap_or_default();
         if vals.len() == layout.nt {
-            vals
+            let (measured_dt, _) = analyze_time_axis(&vals, Some(inspect.dt_s));
+            (vals, measured_dt)
         } else {
-            (0..layout.nt).map(|i| i as f64 * inspect.dt_s).collect()
+            ((0..layout.nt).map(|i| i as f64 * inspect.dt_s).collect(), inspect.dt_s)
         }
     } else {
-        (0..layout.nt).map(|i| i as f64 * inspect.dt_s).collect()
+        ((0..layout.nt).map(|i| i as f64 * inspect.dt_s).collect(), inspect.dt_s)
     };
     let raw = ds
         .read_raw::<f64>()
@@ -3253,7 +3262,7 @@ fn run_hdf5_pipeline(
         &inspect.selected_array,
         layout,
         &times,
-        inspect.dt_s,
+        dt_s,
         inspect.cell_size_m,
         None,
         spec,
@@ -3318,6 +3327,31 @@ fn execute_transform_pipeline(
         ));
     }
 
+    // Validate strict monotonicity & uniform sampling on the active time window before any FFT!
+    let window_times = &times[t_idx_start..t_idx_end];
+    let strictly_increasing = window_times
+        .windows(2)
+        .all(|pair| pair[0].is_finite() && pair[1].is_finite() && pair[1] > pair[0]);
+    let (measured_dt_s, window_uniform) = analyze_time_axis(window_times, Some(dt_s));
+    let requires_uniform_fft = !matches!(spec.operation, TrajectoryOperation::CoreTracking);
+    if requires_uniform_fft {
+        if !strictly_increasing {
+            return Err(ApiError::bad_request(
+                "trajectory time_s axis must be strictly increasing and finite for spectral FFT",
+            ));
+        }
+        if !window_uniform {
+            return Err(ApiError::bad_request(
+                "trajectory time_s axis has non-uniform sampling (>0.1% step deviation); resample onto a uniform time grid before spectral FFT",
+            ));
+        }
+    }
+    let eff_dt_s = if strictly_increasing && measured_dt_s.is_finite() && measured_dt_s > 0.0 {
+        measured_dt_s
+    } else {
+        dt_s
+    };
+
     let roi = compute_spatial_roi(
         layout,
         spec.roi_crop_absorber,
@@ -3335,7 +3369,7 @@ fn execute_transform_pipeline(
         format,
         array_name,
         spec,
-        dt_s,
+        eff_dt_s,
         cell_size_m,
         times[t_idx_start],
         times[t_idx_end - 1],
@@ -3350,7 +3384,7 @@ fn execute_transform_pipeline(
             basis,
             t_idx_start,
             n_t,
-            dt_s,
+            eff_dt_s,
             spec,
             cache_key,
             python_script,
@@ -3363,7 +3397,7 @@ fn execute_transform_pipeline(
             basis,
             t_idx_start,
             n_t,
-            dt_s,
+            eff_dt_s,
             cell_size_m,
             spec,
             cache_key,
@@ -3377,7 +3411,7 @@ fn execute_transform_pipeline(
             basis,
             t_idx_start,
             n_t,
-            dt_s,
+            eff_dt_s,
             cell_size_m,
             spec,
             cache_key,
@@ -3392,7 +3426,7 @@ fn execute_transform_pipeline(
             times,
             t_idx_start,
             n_t,
-            dt_s,
+            eff_dt_s,
             spec,
             cache_key,
             python_script,
@@ -3411,7 +3445,7 @@ fn execute_transform_pipeline(
                 times,
                 t_idx_start,
                 n_t,
-                dt_s,
+                eff_dt_s,
                 cell_size_m,
                 spec,
                 cache_key,
@@ -3671,6 +3705,23 @@ fn fft_1d_forward_padded(signal: &[f64], window: &[f64], n_fft: usize) -> Vec<Co
     buf
 }
 
+fn fft_1d_complex_forward_padded(
+    signal_re: &[f64],
+    signal_im: &[f64],
+    window: &[f64],
+    n_fft: usize,
+) -> Vec<Complex<f64>> {
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(n_fft);
+    let mut buf = vec![Complex::new(0.0, 0.0); n_fft];
+    let len = signal_re.len().min(signal_im.len()).min(window.len());
+    for i in 0..len {
+        buf[i] = Complex::new(signal_re[i] * window[i], signal_im[i] * window[i]);
+    }
+    fft.process(&mut buf);
+    buf
+}
+
 fn apply_baseline_1d(trace: &mut [f64], baseline: TrajectoryBaseline) {
     if trace.is_empty() {
         return;
@@ -3746,33 +3797,54 @@ fn run_temporal_fft(
     let n_fft = n_t * spec.zero_pad_factor as usize;
     let df_hz = 1.0 / (n_fft as f64 * dt_s);
     let n_freq = n_fft / 2 + 1;
+    let has_nyquist = n_fft % 2 == 0;
 
-    let spec1 = fft_1d_forward_padded(&trace1, &window, n_fft);
-    let spec2 = trace2
-        .as_ref()
-        .map(|t2| fft_1d_forward_padded(t2, &window, n_fft));
-
-    let norm_scale = 1.0 / (n_t as f64 * w_power).sqrt();
     let mut frequencies_hz = Vec::with_capacity(n_freq);
     let mut psd = Vec::with_capacity(n_freq);
+    let mut power_spectrum = Vec::with_capacity(n_freq);
+    let mut amplitude_spectrum = Vec::with_capacity(n_freq);
     let mut chi_real = Vec::with_capacity(n_freq);
     let mut chi_imag = Vec::with_capacity(n_freq);
 
-    for k in 0..n_freq {
-        frequencies_hz.push(k as f64 * df_hz);
-        let one_sided = if k == 0 || (n_fft % 2 == 0 && k == n_freq - 1) {
-            1.0
-        } else {
-            2.0
-        };
-        let mut power = spec1[k].norm_sqr();
-        if let Some(s2) = spec2.as_ref() {
-            power += s2[k].norm_sqr();
+    if let Some(t2) = trace2.as_ref() {
+        // Right-handed complex transverse signal z(t) = (dm·e1) + i*(dm·e2) perpendicular to m0.
+        let spec_z = fft_1d_complex_forward_padded(&trace1, t2, &window, n_fft);
+        for k in 0..n_freq {
+            frequencies_hz.push(k as f64 * df_hz);
+            let is_edge = k == 0 || (has_nyquist && k == n_freq - 1);
+            let one_sided = if is_edge { 1.0 } else { 2.0 };
+            let neg_idx = (n_fft - k) % n_fft;
+            let p_sq = if is_edge {
+                spec_z[k].norm_sqr()
+            } else {
+                spec_z[k].norm_sqr() + spec_z[neg_idx].norm_sqr()
+            };
+            // Exact one-sided total transverse PSD [1/Hz] = dt * (|Z[k]|^2 + |Z[N-k]|^2) / sum(w^2)
+            let p_hz = dt_s * p_sq / w_power;
+            psd.push(p_hz);
+            power_spectrum.push(p_hz * df_hz);
+            amplitude_spectrum.push(p_sq.sqrt() / w_sum);
+            // Primary tangent uncalibrated Fourier magnetization m_tilde(f) under exp(+i*omega*t):
+            let x1 = (spec_z[k] + spec_z[neg_idx].conj()) * 0.5;
+            chi_real.push(x1.re * (one_sided / w_sum));
+            chi_imag.push(-x1.im * (one_sided / w_sum));
         }
-        psd.push(one_sided * power / (n_t as f64 * w_power));
-        // Causal susceptibility convention exp(+i*omega*t) = conj(forward FFT):
-        chi_real.push(spec1[k].re * norm_scale);
-        chi_imag.push(-spec1[k].im * norm_scale);
+    } else {
+        let spec1 = fft_1d_forward_padded(&trace1, &window, n_fft);
+        for k in 0..n_freq {
+            frequencies_hz.push(k as f64 * df_hz);
+            let is_edge = k == 0 || (has_nyquist && k == n_freq - 1);
+            let one_sided = if is_edge { 1.0 } else { 2.0 };
+            let p_sq = spec1[k].norm_sqr();
+            // Exact one-sided PSD [1/Hz] = s_k * dt * |X_k|^2 / sum(w^2)
+            let p_hz = one_sided * dt_s * p_sq / w_power;
+            psd.push(p_hz);
+            power_spectrum.push(p_hz * df_hz);
+            amplitude_spectrum.push(one_sided * p_sq.sqrt() / w_sum);
+            // Uncalibrated Fourier magnetization spectrum m_tilde(f) under exp(+i*omega*t):
+            chi_real.push(spec1[k].re * (one_sided / w_sum));
+            chi_imag.push(-spec1[k].im * (one_sided / w_sum));
+        }
     }
 
     let peaks = detect_spectral_peaks(&frequencies_hz, &psd);
@@ -3854,6 +3926,13 @@ fn run_temporal_fft(
         core_trajectory: None,
         python_script,
         persisted_artifact_path: None,
+        dt_s_effective: Some(dt_s),
+        n_fft: Some(n_fft),
+        psd_unit: Some("1/Hz".to_string()),
+        amplitude_spectrum: Some(amplitude_spectrum),
+        power_spectrum: Some(power_spectrum),
+        spectrum_quantity: Some("magnetization_fft_uncalibrated".to_string()),
+        time_sampling_method: Some("uniform_measured".to_string()),
     })
 }
 
@@ -4121,7 +4200,8 @@ fn run_dispersion_1d(
     let ifft_t = planner.plan_fft_inverse(n_fft);
     let mut heatmap = vec![0.0f64; n_freq * n_k];
     let mut psd = vec![0.0f64; n_freq];
-    let norm = 1.0 / ((n_k as f64) * (n_t as f64) * w_power).max(1.0e-30);
+    let norm_base = dt_s / (((n_k * n_k) as f64) * w_power).max(1.0e-30);
+    let has_nyquist = n_fft % 2 == 0;
 
     let mut t_buf = vec![Complex::new(0.0, 0.0); n_fft];
     for ik in 0..n_k {
@@ -4133,9 +4213,14 @@ fn run_dispersion_1d(
         }
         ifft_t.process(&mut t_buf);
         for f_idx in 0..n_freq {
-            let p = t_buf[f_idx].norm_sqr() * norm;
+            let one_sided = if f_idx == 0 || (has_nyquist && f_idx == n_freq - 1) {
+                1.0
+            } else {
+                2.0
+            };
+            let p = one_sided * t_buf[f_idx].norm_sqr() * norm_base;
             heatmap[f_idx * n_k + ik] = p;
-            psd[f_idx] += p;
+            psd[f_idx] += p / (n_k.max(1) as f64);
         }
     }
 
@@ -4161,6 +4246,13 @@ fn run_dispersion_1d(
         core_trajectory: None,
         python_script,
         persisted_artifact_path: None,
+        dt_s_effective: Some(dt_s),
+        n_fft: Some(n_fft),
+        psd_unit: Some("1/Hz".to_string()),
+        amplitude_spectrum: None,
+        power_spectrum: None,
+        spectrum_quantity: Some("magnetization_fft_uncalibrated".to_string()),
+        time_sampling_method: Some("uniform_measured".to_string()),
     })
 }
 
@@ -4246,7 +4338,8 @@ fn run_dispersion_3d(
     let mut psd = vec![0.0f64; n_freq];
     let mut ridge_freq_hz = vec![0.0f64; nkx * nky];
     let mut spectra_power = vec![vec![0.0f64; n_freq]; nkx * nky];
-    let norm = 1.0 / (((nx * ny) as f64) * (n_t as f64) * w_power).max(1.0e-30);
+    let norm_base = dt_s / (((nx * ny) as f64).powi(2) * w_power).max(1.0e-30);
+    let has_nyquist = n_fft % 2 == 0;
 
     let mut t_buf = vec![Complex::new(0.0, 0.0); n_fft];
     for cell in 0..(nkx * nky) {
@@ -4261,9 +4354,14 @@ fn run_dispersion_3d(
         let mut best_f_idx = if n_freq > 1 { 1 } else { 0 };
         let mut best_p = -1.0f64;
         for f_idx in 0..n_freq {
-            let p = t_buf[f_idx].norm_sqr() * norm;
+            let one_sided = if f_idx == 0 || (has_nyquist && f_idx == n_freq - 1) {
+                1.0
+            } else {
+                2.0
+            };
+            let p = one_sided * t_buf[f_idx].norm_sqr() * norm_base;
             spectra_power[cell][f_idx] = p;
-            psd[f_idx] += p;
+            psd[f_idx] += p / ((nkx * nky).max(1) as f64);
             if (f_idx > 0 || n_freq == 1) && p > best_p {
                 best_p = p;
                 best_f_idx = f_idx;
@@ -4321,6 +4419,13 @@ fn run_dispersion_3d(
         core_trajectory: None,
         python_script,
         persisted_artifact_path: None,
+        dt_s_effective: Some(dt_s),
+        n_fft: Some(n_fft),
+        psd_unit: Some("1/Hz".to_string()),
+        amplitude_spectrum: None,
+        power_spectrum: None,
+        spectrum_quantity: Some("magnetization_fft_uncalibrated".to_string()),
+        time_sampling_method: Some("uniform_measured".to_string()),
     })
 }
 
@@ -4355,6 +4460,8 @@ fn run_stft(
     let n_xy = roi.nx() * roi.ny();
     let inv_xy = 1.0 / (n_xy.max(1) as f64);
     let mut trace = Vec::with_capacity(n_t);
+    let mut trace2 = matches!(spec.component, TrajectoryComponent::Transverse)
+        .then(|| Vec::with_capacity(n_t));
     for step in 0..n_t {
         let frame_owned;
         let frame_ref = if step == 0 {
@@ -4363,10 +4470,16 @@ fn run_stft(
             frame_owned = provider.read_frame(t_idx_start + step)?;
             &frame_owned
         };
-        let (p1, _) = extract_roi_2d_scalar(frame_ref, layout, roi, spec.component, basis);
+        let (p1, p2) = extract_roi_2d_scalar(frame_ref, layout, roi, spec.component, basis);
         trace.push(p1.iter().sum::<f64>() * inv_xy);
+        if let (Some(t2), Some(s2)) = (trace2.as_mut(), p2) {
+            t2.push(s2.iter().sum::<f64>() * inv_xy);
+        }
     }
     apply_baseline_1d(&mut trace, spec.baseline);
+    if let Some(t2) = trace2.as_mut() {
+        apply_baseline_1d(t2, spec.baseline);
+    }
 
     let seg_len = spec
         .stft_window_samples
@@ -4381,6 +4494,7 @@ fn run_stft(
     let seg_fft = seg_len * spec.zero_pad_factor as usize;
     let df_hz = 1.0 / (seg_fft as f64 * dt_s);
     let n_freq = seg_fft / 2 + 1;
+    let has_nyquist = seg_fft % 2 == 0;
     let frequencies_hz: Vec<f64> = (0..n_freq).map(|i| i as f64 * df_hz).collect();
 
     let mut starts = Vec::new();
@@ -4401,16 +4515,33 @@ fn run_stft(
         let center_t = times[t_idx_start + start] + 0.5 * (seg_len as f64) * dt_s;
         stft_times_s.push(center_t);
         let seg = &trace[start..start + seg_len];
-        let spectrum = fft_1d_forward_padded(seg, &window, seg_fft);
-        for f_idx in 0..n_freq {
-            let one_sided = if f_idx == 0 || (seg_fft % 2 == 0 && f_idx == n_freq - 1) {
-                1.0
-            } else {
-                2.0
-            };
-            let p = one_sided * spectrum[f_idx].norm_sqr() / (seg_len as f64 * w_power);
-            heatmap[f_idx * n_windows + w_idx] = p;
-            psd[f_idx] += p / (n_windows as f64);
+        if let Some(t2) = trace2.as_ref() {
+            let seg2 = &t2[start..start + seg_len];
+            let spec_z = fft_1d_complex_forward_padded(seg, seg2, &window, seg_fft);
+            for f_idx in 0..n_freq {
+                let is_edge = f_idx == 0 || (has_nyquist && f_idx == n_freq - 1);
+                let neg_idx = (seg_fft - f_idx) % seg_fft;
+                let p_sq = if is_edge {
+                    spec_z[f_idx].norm_sqr()
+                } else {
+                    spec_z[f_idx].norm_sqr() + spec_z[neg_idx].norm_sqr()
+                };
+                let p = dt_s * p_sq / w_power;
+                heatmap[f_idx * n_windows + w_idx] = p;
+                psd[f_idx] += p / (n_windows as f64);
+            }
+        } else {
+            let spectrum = fft_1d_forward_padded(seg, &window, seg_fft);
+            for f_idx in 0..n_freq {
+                let one_sided = if f_idx == 0 || (has_nyquist && f_idx == n_freq - 1) {
+                    1.0
+                } else {
+                    2.0
+                };
+                let p = one_sided * dt_s * spectrum[f_idx].norm_sqr() / w_power;
+                heatmap[f_idx * n_windows + w_idx] = p;
+                psd[f_idx] += p / (n_windows as f64);
+            }
         }
     }
 
@@ -4436,6 +4567,13 @@ fn run_stft(
         core_trajectory: None,
         python_script,
         persisted_artifact_path: None,
+        dt_s_effective: Some(dt_s),
+        n_fft: Some(seg_fft),
+        psd_unit: Some("1/Hz".to_string()),
+        amplitude_spectrum: None,
+        power_spectrum: None,
+        spectrum_quantity: Some("magnetization_fft_uncalibrated".to_string()),
+        time_sampling_method: Some("uniform_measured".to_string()),
     })
 }
 
@@ -4588,7 +4726,7 @@ fn run_core_tracking(
         } else {
             2.0
         };
-        psd.push(one_sided * (sx[k].norm_sqr() + sy[k].norm_sqr()) / (n_t as f64 * w_power));
+        psd.push(one_sided * dt_s * (sx[k].norm_sqr() + sy[k].norm_sqr()) / w_power);
     }
     let peaks = detect_spectral_peaks(&frequencies_hz, &psd);
     let gyrotropic_frequency_hz = peaks.first().map(|p| p.frequency_hz);
@@ -4617,6 +4755,13 @@ fn run_core_tracking(
         }),
         python_script,
         persisted_artifact_path: None,
+        dt_s_effective: Some(dt_s),
+        n_fft: Some(n_fft),
+        psd_unit: Some("m^2/Hz".to_string()),
+        amplitude_spectrum: None,
+        power_spectrum: None,
+        spectrum_quantity: Some("core_orbit_psd".to_string()),
+        time_sampling_method: Some("uniform_measured".to_string()),
     })
 }
 
@@ -4690,7 +4835,7 @@ fn generate_python_script(
         TrajectoryComponent::My => "sig = roi[..., 1]",
         TrajectoryComponent::Mz => "sig = roi[..., 2]",
         TrajectoryComponent::Transverse => {
-            "m0 = roi[0].mean(axis=tuple(range(roi[0].ndim - 1)))\nm0 = m0 / max(np.linalg.norm(m0), 1e-12)\nref = np.array([0.0, 0.0, 1.0]) if abs(m0[2]) < 0.9 else np.array([1.0, 0.0, 0.0])\ne1 = np.cross(ref, m0); e1 /= np.linalg.norm(e1)\nsig = np.tensordot(roi, e1, axes=([-1], [0]))"
+            "m0 = roi[0].mean(axis=tuple(range(roi[0].ndim - 1)))\nm0_norm = float(np.linalg.norm(m0))\nm0 = m0 / m0_norm if m0_norm > 1e-12 else np.array([0.0, 0.0, 1.0])\nref = np.array([0.0, 0.0, 1.0]) if abs(m0[2]) < 0.9 else np.array([1.0, 0.0, 0.0])\ne1 = np.cross(ref, m0); e1 /= max(float(np.linalg.norm(e1)), 1e-15)\ne2 = np.cross(m0, e1); e2 /= max(float(np.linalg.norm(e2)), 1e-15)\nsig = np.tensordot(roi, e1, axes=([-1], [0])) + 1j * np.tensordot(roi, e2, axes=([-1], [0]))"
         }
     };
 
@@ -4701,30 +4846,59 @@ fn generate_python_script(
     };
 
     let win_expr = match spec.window {
-        TrajectoryWindow::Hann => "win = np.hanning(n_t)",
-        TrajectoryWindow::BlackmanHarris => "win = signal.windows.blackmanharris(n_t)",
-        TrajectoryWindow::Kaiser => "win = np.kaiser(n_t, 6.0)",
-        TrajectoryWindow::Rect => "win = np.ones(n_t)",
+        TrajectoryWindow::Hann => "win = signal.windows.hann(n_t, sym=True)",
+        TrajectoryWindow::BlackmanHarris => "win = signal.windows.blackmanharris(n_t, sym=True)",
+        TrajectoryWindow::Kaiser => "win = signal.windows.kaiser(n_t, beta=6.0, sym=True)",
+        TrajectoryWindow::Rect => "win = np.ones(n_t, dtype=np.float64)",
     };
 
+    let is_complex = matches!(spec.component, TrajectoryComponent::Transverse);
     let op_block = match spec.operation {
-        TrajectoryOperation::TemporalFft => format!(
-            "trace = sig.mean(axis=tuple(range(1, sig.ndim)))\nn_fft = n_t * {pad}\nfreq_hz = np.fft.rfftfreq(n_fft, d=DT_S)\nspec_c = np.fft.rfft(trace * win, n=n_fft)\npsd = (np.abs(spec_c) ** 2) / (n_t * np.sum(win ** 2))\nplt.figure(figsize=(7, 4))\nplt.semilogy(freq_hz * 1e-9, psd)\nplt.xlabel(\"Frequency (GHz)\")\nplt.ylabel(\"PSD (arb. u.)\")\nplt.title(\"Fullmag Temporal FFT\")\nplt.tight_layout()\nplt.show()",
-            pad = spec.zero_pad_factor
-        ),
+        TrajectoryOperation::TemporalFft => {
+            if is_complex {
+                format!(
+                    "trace = sig.mean(axis=tuple(range(1, sig.ndim)))\nn_fft = n_t * {pad}\ndf_hz = 1.0 / (n_fft * dt_eff)\nw_sum = max(float(np.sum(win)), 1e-30)\nw_sq = max(float(np.sum(win ** 2)), 1e-30)\nspec_c = np.fft.fft(trace * win, n=n_fft)\nn_freq = n_fft // 2 + 1\nfreq_hz = np.arange(n_freq, dtype=np.float64) * df_hz\np_sq = np.abs(spec_c[:n_freq]) ** 2\ninterior_end = n_freq - 1 if (n_fft % 2 == 0) else n_freq\np_sq[1:interior_end] += np.abs(spec_c[n_fft - np.arange(1, interior_end)]) ** 2\npsd = dt_eff * p_sq / w_sq  # [1/Hz]\npower = psd * df_hz         # [m^2]\namplitude = np.sqrt(p_sq) / w_sum",
+                    pad = spec.zero_pad_factor
+                )
+            } else {
+                format!(
+                    "trace = sig.mean(axis=tuple(range(1, sig.ndim)))\nn_fft = n_t * {pad}\ndf_hz = 1.0 / (n_fft * dt_eff)\nw_sum = max(float(np.sum(win)), 1e-30)\nw_sq = max(float(np.sum(win ** 2)), 1e-30)\nfreq_hz = np.fft.rfftfreq(n_fft, d=dt_eff)\nspec_c = np.fft.rfft(trace * win, n=n_fft)\none_sided = np.full(len(freq_hz), 2.0, dtype=np.float64)\none_sided[0] = 1.0\nif n_fft % 2 == 0:\n    one_sided[-1] = 1.0\npsd = one_sided * dt_eff * (np.abs(spec_c) ** 2) / w_sq  # [1/Hz]\npower = psd * df_hz                                      # [m^2]\namplitude = one_sided * np.abs(spec_c) / w_sum\nm_tilde_real = np.real(spec_c) * (one_sided / w_sum)\nm_tilde_imag = -np.imag(spec_c) * (one_sided / w_sum)",
+                    pad = spec.zero_pad_factor
+                )
+            }
+        }
         TrajectoryOperation::Dispersion1d => format!(
-            "prof = sig.mean(axis=2) if sig.ndim >= 3 else sig\nn_fft = n_t * {pad}\nfreq_hz = np.fft.rfftfreq(n_fft, d=DT_S)\nk_rad_m = np.fft.fftshift(2.0 * np.pi * np.fft.fftfreq(prof.shape[1], d=CELL_SIZE_M[0]))\nk_t = np.fft.fftshift(np.fft.fft(prof, axis=1), axes=1)\ns_kf = np.abs(np.fft.ifft(k_t * win[:, None], n=n_fft, axis=0)[:len(freq_hz)]) ** 2\nplt.figure(figsize=(7, 4))\nplt.imshow(np.log10(s_kf + 1e-30), aspect=\"auto\", origin=\"lower\", extent=[k_rad_m[0]*1e-6, k_rad_m[-1]*1e-6, freq_hz[0]*1e-9, freq_hz[-1]*1e-9])\nplt.xlabel(\"k (rad/um)\")\nplt.ylabel(\"Frequency (GHz)\")\nplt.title(\"Fullmag 1D Dispersion S(k, f)\")\nplt.colorbar(label=\"log10 S\")\nplt.tight_layout()\nplt.show()",
+            "prof = sig.mean(axis=2) if sig.ndim >= 3 else sig\nn_fft = n_t * {pad}\nn_k = prof.shape[1]\nn_freq = n_fft // 2 + 1\nw_sq = max(float(np.sum(win ** 2)), 1e-30)\nfreq_hz = np.arange(n_freq, dtype=np.float64) / (n_fft * dt_eff)\nk_rad_m = np.fft.fftshift(2.0 * np.pi * np.fft.fftfreq(n_k, d=CELL_SIZE_M[0]))\nk_t = np.fft.fftshift(np.fft.fft(prof, axis=1), axes=1)\nspec_kf = np.fft.ifft(k_t * win[:, None], n=n_fft, axis=0) * n_fft\none_sided = np.full((n_freq, 1), 2.0, dtype=np.float64)\none_sided[0, 0] = 1.0\nif n_fft % 2 == 0:\n    one_sided[-1, 0] = 1.0\ns_kf = one_sided * dt_eff * (np.abs(spec_kf[:n_freq]) ** 2) / max((n_k * n_k) * w_sq, 1e-30)",
             pad = spec.zero_pad_factor
         ),
         TrajectoryOperation::Dispersion3d => format!(
-            "n_fft = n_t * {pad}\nfreq_hz = np.fft.rfftfreq(n_fft, d=DT_S)\nk2_t = np.fft.fftshift(np.fft.fft2(sig, axes=(1, 2)), axes=(1, 2))\ns_kkf = np.abs(np.fft.ifft(k2_t * win[:, None, None], n=n_fft, axis=0)[:len(freq_hz)]) ** 2\nridge_ghz = freq_hz[1 + np.argmax(s_kkf[1:], axis=0)] * 1e-9\nplt.figure(figsize=(6, 5))\nplt.imshow(ridge_ghz.T, origin=\"lower\")\nplt.title(\"Fullmag 3D Dispersion Ridge f(kx, ky) [GHz]\")\nplt.colorbar(label=\"f (GHz)\")\nplt.tight_layout()\nplt.show()",
+            "n_fft = n_t * {pad}\nnkx, nky = sig.shape[1], sig.shape[2]\nn_freq = n_fft // 2 + 1\nw_sq = max(float(np.sum(win ** 2)), 1e-30)\nfreq_hz = np.arange(n_freq, dtype=np.float64) / (n_fft * dt_eff)\nk2_t = np.fft.fftshift(np.fft.fft2(sig, axes=(1, 2)), axes=(1, 2))\nspec_kkf = np.fft.ifft(k2_t * win[:, None, None], n=n_fft, axis=0) * n_fft\none_sided = np.full((n_freq, 1, 1), 2.0, dtype=np.float64)\none_sided[0, 0, 0] = 1.0\nif n_fft % 2 == 0:\n    one_sided[-1, 0, 0] = 1.0\ns_kkf = one_sided * dt_eff * (np.abs(spec_kkf[:n_freq]) ** 2) / max(((nkx * nky) ** 2) * w_sq, 1e-30)\nridge_ghz = freq_hz[1 + np.argmax(s_kkf[1:], axis=0)] * 1e-9",
             pad = spec.zero_pad_factor
         ),
         TrajectoryOperation::Stft => {
-            "trace = sig.mean(axis=tuple(range(1, sig.ndim)))\nf_stft, t_stft, zxx = signal.stft(trace, fs=1.0 / DT_S, nperseg=min(64, max(8, n_t // 4)))\nplt.figure(figsize=(7, 4))\nplt.pcolormesh(t_stft * 1e9, f_stft * 1e-9, np.abs(zxx) ** 2, shading=\"gouraud\")\nplt.xlabel(\"Time (ns)\")\nplt.ylabel(\"Frequency (GHz)\")\nplt.title(\"Fullmag STFT Spectrogram\")\nplt.tight_layout()\nplt.show()".to_string()
+            let win_arg = match spec.window {
+                TrajectoryWindow::Rect => "\"boxcar\"",
+                TrajectoryWindow::BlackmanHarris => "\"blackmanharris\"",
+                TrajectoryWindow::Kaiser => "(\"kaiser\", 6.0)",
+                TrajectoryWindow::Hann => "\"hann\"",
+            };
+            let nperseg_expr = match spec.stft_window_samples {
+                Some(v) => format!("min({v}, n_t)"),
+                None => "min(128, max(8, n_t // 4))".to_string(),
+            };
+            let hop_expr = match spec.stft_hop_samples {
+                Some(v) => format!("max(1, {v})"),
+                None => "max(1, seg_len // 4)".to_string(),
+            };
+            format!(
+                "trace = sig.mean(axis=tuple(range(1, sig.ndim)))\nseg_len = {nperseg_expr}\nseg_hop = {hop_expr}\nseg_fft = seg_len * {pad}\nf_stft, t_stft, zxx = signal.stft(trace, fs=1.0 / dt_eff, window={win_arg}, nperseg=seg_len, noverlap=max(0, seg_len - seg_hop), nfft=seg_fft, detrend=False, boundary=None, padded=False, scaling=\"psd\", return_onesided={onesided})\none_sided = np.full((len(f_stft), 1), 2.0, dtype=np.float64)\none_sided[0, 0] = 1.0\nif seg_fft % 2 == 0:\n    one_sided[-1, 0] = 1.0\nstft_psd = (np.abs(zxx) ** 2) if {is_c} else one_sided * (np.abs(zxx) ** 2)",
+                pad = spec.zero_pad_factor,
+                onesided = if is_complex { "False" } else { "True" },
+                is_c = if is_complex { "True" } else { "False" },
+            )
         }
         TrajectoryOperation::CoreTracking => {
-            "# Berg-Luscher topological charge Q(t) and core orbit (x_c, y_c)\ndef berg_luscher_q(m2d):\n    s00, s10, s11, s01 = m2d[:-1, :-1], m2d[1:, :-1], m2d[1:, 1:], m2d[:-1, 1:]\n    def tri(a, b, c):\n        num = np.einsum(\"ijk,ijk->ij\", a, np.cross(b, c))\n        den = 1.0 + np.einsum(\"ijk,ijk->ij\", a, b) + np.einsum(\"ijk,ijk->ij\", b, c) + np.einsum(\"ijk,ijk->ij\", c, a)\n        return np.arctan2(num, den) / (2.0 * np.pi)\n    return tri(s00, s10, s11) + tri(s00, s11, s01)\nqs = [berg_luscher_q(frame).sum() for frame in roi]\nplt.figure(figsize=(7, 4))\nplt.plot(t_win * 1e9, qs)\nplt.xlabel(\"Time (ns)\")\nplt.ylabel(\"Topological Charge Q\")\nplt.title(\"Fullmag Core / Skyrmion Tracking\")\nplt.tight_layout()\nplt.show()".to_string()
+            "# Berg-Luscher topological charge Q(t) and core orbit (x_c, y_c)\ndef berg_luscher_q(m2d):\n    s00, s10, s11, s01 = m2d[:-1, :-1], m2d[1:, :-1], m2d[1:, 1:], m2d[:-1, 1:]\n    def tri(a, b, c):\n        num = np.einsum(\"ijk,ijk->ij\", a, np.cross(b, c))\n        den = 1.0 + np.einsum(\"ijk,ijk->ij\", a, b) + np.einsum(\"ijk,ijk->ij\", b, c) + np.einsum(\"ijk,ijk->ij\", c, a)\n        return np.arctan2(num, den) / (2.0 * np.pi)\n    return tri(s00, s10, s11) + tri(s00, s11, s01)\nqs = np.array([berg_luscher_q(frame).sum() for frame in roi])".to_string()
         }
     };
 
@@ -4738,7 +4912,6 @@ fn generate_python_script(
 """Reproducible Fullmag trajectory postprocessing script."""
 import numpy as np
 from scipy import signal
-import matplotlib.pyplot as plt
 
 PATH = "{escaped_path}"
 DT_S = {dt_s:.6e}
@@ -4750,8 +4923,15 @@ ROI_BOX = {roi_box_py}
 
 {loader_block}
 
-mask = (time_s >= T_START_S) & (time_s <= T_END_S)
+mask = (time_s >= T_START_S - 1e-18) & (time_s <= T_END_S + 1e-18)
 t_win = time_s[mask]
+if len(t_win) >= 2:
+    _dts = np.diff(t_win)
+    if not np.all(np.isfinite(_dts)) or np.any(_dts <= 0.0):
+        raise ValueError("trajectory time_s axis must be strictly increasing and finite")
+    dt_eff = float(np.mean(_dts))
+else:
+    dt_eff = DT_S
 roi = data[mask]
 if roi.ndim == 5:
     roi = roi.mean(axis=3)  # average over thickness Nz
@@ -5527,5 +5707,150 @@ mod tests {
         let err = read_trajectory_frame_on_disk(&store, None, nt, None)
             .expect_err("out-of-bounds frame_index must fail");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn time_axis_prefers_measured_dt_over_stale_attr_and_rejects_nonuniform_fft() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("stale_dt.zarr");
+        let nt = 64usize;
+        let true_dt_s = 1.0e-12;
+        let stale_attr_dt_s = 2.0e-12;
+        let f_hz = 125.0e9; // exact bin 8 at true_dt_s = 1 ps
+        write_zarr_v2_store(
+            &store,
+            [nt, 2, 2, 1, 3],
+            [nt, 2, 2, 1, 3],
+            stale_attr_dt_s,
+            [5.0e-9, 5.0e-9, 5.0e-9],
+            false,
+            |t, _x, _y, _z| [1.0, 0.0, (2.0 * PI * f_hz * (t as f64 * true_dt_s)).cos() as f32],
+        );
+        // Write explicit uniform 1 ps time_s array conflicting with stale 2 ps attr
+        fs::create_dir_all(store.join("time_s")).unwrap();
+        fs::write(
+            store.join("time_s/.zarray"),
+            serde_json::to_vec(&json!({
+                "zarr_format": 2,
+                "shape": [nt],
+                "chunks": [nt],
+                "dtype": "<f8",
+                "compressor": null,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": null,
+                "dimension_separator": "."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut t_bytes = Vec::with_capacity(nt * 8);
+        for i in 0..nt {
+            t_bytes.extend_from_slice(&(i as f64 * true_dt_s).to_le_bytes());
+        }
+        fs::write(store.join("time_s/0"), &t_bytes).unwrap();
+
+        let inspected = inspect_trajectory_on_disk(&store, None).unwrap();
+        assert!((inspected.dt_s - true_dt_s).abs() < 1.0e-18);
+        assert!(inspected.uniform_sampling);
+
+        let mut spec = base_spec(&store, TrajectoryOperation::TemporalFft);
+        spec.window = TrajectoryWindow::Rect;
+        spec.zero_pad_factor = 1;
+        let res = run_trajectory_pipeline_on_disk(&store, &spec, None).unwrap();
+        assert!((res.dt_s_effective.unwrap() - true_dt_s).abs() < 1.0e-18);
+        assert!((res.peaks[0].frequency_hz - f_hz).abs() < 1.0e7);
+        assert_eq!(res.psd_unit.as_deref(), Some("1/Hz"));
+        assert_eq!(
+            res.spectrum_quantity.as_deref(),
+            Some("magnetization_fft_uncalibrated")
+        );
+        // Exact unit cosine at bin 8 with Rect window: amplitude=1.0, power=0.5, psd=0.5/df
+        let amps = res.amplitude_spectrum.as_ref().unwrap();
+        let powers = res.power_spectrum.as_ref().unwrap();
+        assert!((amps[8] - 1.0).abs() < 1.0e-5, "amp[8]={}", amps[8]);
+        assert!((powers[8] - 0.5).abs() < 1.0e-5, "power[8]={}", powers[8]);
+
+        // Now write non-uniform time_s and verify spectral FFT returns 400 Bad Request
+        let store_nu = tmp.path().join("nonuniform.zarr");
+        write_zarr_v2_store(
+            &store_nu,
+            [16, 2, 2, 1, 3],
+            [16, 2, 2, 1, 3],
+            true_dt_s,
+            [5.0e-9, 5.0e-9, 5.0e-9],
+            false,
+            |t, _x, _y, _z| [1.0, 0.0, (t as f32) * 0.05],
+        );
+        fs::create_dir_all(store_nu.join("time_s")).unwrap();
+        fs::write(
+            store_nu.join("time_s/.zarray"),
+            serde_json::to_vec(&json!({
+                "zarr_format": 2,
+                "shape": [16],
+                "chunks": [16],
+                "dtype": "<f8",
+                "compressor": null,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": null,
+                "dimension_separator": "."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut nu_bytes = Vec::with_capacity(16 * 8);
+        for i in 0..16 {
+            let t = (i as f64) * true_dt_s + if i >= 8 { 5.0e-12 } else { 0.0 };
+            nu_bytes.extend_from_slice(&t.to_le_bytes());
+        }
+        fs::write(store_nu.join("time_s/0"), &nu_bytes).unwrap();
+        let nu_spec = base_spec(&store_nu, TrajectoryOperation::TemporalFft);
+        let err = run_trajectory_pipeline_on_disk(&store_nu, &nu_spec, None)
+            .expect_err("non-uniform time_s must be rejected for FFT");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn transverse_tangent_basis_is_rotationally_invariant_across_x_y_z_equilibria() {
+        let tmp = TempDir::new().unwrap();
+        let nt = 130usize;
+        let dt_s = 2.0e-12;
+        let f0 = 25.0e9;
+
+        let run_for_orientation = |name: &str, gen: fn(f64) -> [f32; 3]| {
+            let store = tmp.path().join(format!("{name}.zarr"));
+            write_zarr_v2_store(
+                &store,
+                [nt, 2, 2, 1, 3],
+                [nt, 2, 2, 1, 3],
+                dt_s,
+                [5.0e-9, 5.0e-9, 5.0e-9],
+                false,
+                |t, _x, _y, _z| gen(2.0 * PI * f0 * (t as f64 * dt_s)),
+            );
+            let mut spec = base_spec(&store, TrajectoryOperation::TemporalFft);
+            spec.component = TrajectoryComponent::Transverse;
+            spec.window = TrajectoryWindow::Hann;
+            spec.zero_pad_factor = 2; // exact NFFT = 260
+            run_trajectory_pipeline_on_disk(&store, &spec, None).unwrap()
+        };
+
+        let res_x = run_for_orientation("eq_x", |ph| [1.0, 0.1 * ph.cos() as f32, 0.1 * ph.sin() as f32]);
+        let res_y = run_for_orientation("eq_y", |ph| [0.1 * ph.sin() as f32, 1.0, 0.1 * ph.cos() as f32]);
+        let res_z = run_for_orientation("eq_z", |ph| [0.1 * ph.cos() as f32, 0.1 * ph.sin() as f32, 1.0]);
+
+        assert_eq!(res_x.n_fft, Some(260));
+        assert_eq!(res_x.frequencies_hz.len(), 131);
+        for k in 0..res_x.psd.len() {
+            let px = res_x.psd[k];
+            let py = res_y.psd[k];
+            let pz = res_z.psd[k];
+            let scale = px.abs().max(1.0e-20);
+            assert!(
+                (px - py).abs() / scale < 1.0e-5 && (px - pz).abs() / scale < 1.0e-5,
+                "bin {k}: transverse PSD mismatch across m0=x,y,z: {px} vs {py} vs {pz}"
+            );
+        }
     }
 }

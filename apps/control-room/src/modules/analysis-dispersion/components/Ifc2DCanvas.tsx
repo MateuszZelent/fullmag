@@ -1,10 +1,17 @@
 "use client";
 
-import { useEffect, useRef, useState, type JSX, type MouseEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type JSX,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 
 import { analysisContextStore } from "@/kernel/analysis";
 import { resolveScientificChartPalette } from "@/shared/charts/ScientificEChart";
-import { evalDispersionGradAndVg } from "@/shared/domain/analysis/magnonicsPhysics";
+import { evalGridGradAndVg } from "@/shared/domain/analysis/magnonicsPhysics";
 import { Badge } from "@/shared/ui/Badge";
 import { Switch } from "@/shared/ui/Switch";
 import {
@@ -50,13 +57,15 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
     return () => observer.disconnect();
   }, []);
 
-  const pad = { left: 46, right: 16, top: 16, bottom: 34 };
+  const pad = { left: 54, right: 16, top: 16, bottom: 34 };
   const plotW = Math.max(40, size.w - pad.left - pad.right);
   const plotH = Math.max(40, size.h - pad.top - pad.bottom);
 
   const grid = bundle.ifcGrid;
   const kzSpan = Math.max(1e-6, grid.kzMaxRadPerUm - grid.kzMinRadPerUm);
   const kySpan = Math.max(1e-6, grid.kyMaxRadPerUm - grid.kyMinRadPerUm);
+  const scaleX = plotW / kzSpan;
+  const scaleY = plotH / kySpan;
 
   useEffect(() => {
     const toCanvasX = (kz: number) =>
@@ -94,6 +103,12 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
     ctx.strokeStyle = palette.borderSubtle;
     ctx.lineWidth = 1;
     ctx.strokeRect(pad.left, pad.top, plotW, plotH);
+
+    // Clip contours, v_g arrows, caustic cones, and markers cleanly inside plot frame
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(pad.left, pad.top, plotW, plotH);
+    ctx.clip();
 
     const zeroX = toCanvasX(0);
     const zeroY = toCanvasY(0);
@@ -148,7 +163,9 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
     }
     ctx.stroke();
 
-    // 4. Group velocity v_g arrows sampled along active f_0 contour (evalDispersionGradAndVg)
+    // 4. Group velocity v_g arrows sampled along active f_0 contour:
+    // Project normal to the displayed IFC contour (vgZ/scaleX, -vgY/scaleY) so arrows remain
+    // geometrically orthogonal to iso-frequency curves even when kzSpan != kySpan.
     if (showVgArrows && bundle.activeF0Contour.segments.length > 0) {
       const segs = bundle.activeF0Contour.segments;
       const stride = Math.max(1, Math.floor(segs.length / 18));
@@ -159,10 +176,14 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
         const seg = segs[i]!;
         const kz = 0.5 * (seg.a[0] + seg.b[0]);
         const ky = 0.5 * (seg.a[1] + seg.b[1]);
-        const grad = evalDispersionGradAndVg(kz, ky, grid.params, bundle.physicsRegime, 0);
-        if (grad.vgMagKmPerS < 0.05) continue;
-        const ux = grad.vgZKmPerS / grad.vgMagKmPerS;
-        const uy = -grad.vgYKmPerS / grad.vgMagKmPerS;
+        const grad = evalGridGradAndVg(grid, kz, ky);
+        if (!Number.isFinite(grad.vgMagKmPerS) || grad.vgMagKmPerS < 0.05) continue;
+        const nx = grad.vgZKmPerS / scaleX;
+        const ny = -grad.vgYKmPerS / scaleY;
+        const nMag = Math.hypot(nx, ny);
+        if (nMag < 1e-12) continue;
+        const ux = nx / nMag;
+        const uy = ny / nMag;
         const len = Math.min(22, 10 + grad.vgMagKmPerS * 1.4);
         const sx = toCanvasX(kz);
         const sy = toCanvasY(ky);
@@ -184,18 +205,21 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
       }
     }
 
-    // 5. Automatic caustic loci (kappa_IFC = 0) & +/- theta_c ray cone
+    // 5. Automatic caustic loci (kappa_IFC = 0) & +/- theta_c ray cone (aspect-projected)
     if (showCaustics && !bundle.caustics.isIsotropic && bundle.caustics.inflections.length > 0) {
       if (bundle.caustics.meanConeHalfAngleDeg != null) {
         const thetaRad = (bundle.caustics.meanConeHalfAngleDeg * Math.PI) / 180;
-        const rayLen = Math.min(plotW, plotH) * 0.45;
+        const rayLen = Math.hypot(plotW, plotH) * 0.45;
         ctx.strokeStyle = peachTone;
         ctx.globalAlpha = 0.48;
         ctx.setLineDash([4, 4]);
         ctx.lineWidth = 1.2;
         for (const sign of [-1, 1]) {
-          const dx = Math.cos(sign * thetaRad) * rayLen;
-          const dy = -Math.sin(sign * thetaRad) * rayLen;
+          const rx = Math.cos(sign * thetaRad) / scaleX;
+          const ry = -Math.sin(sign * thetaRad) / scaleY;
+          const rMag = Math.hypot(rx, ry) || 1;
+          const dx = (rx / rMag) * rayLen;
+          const dy = (ry / rMag) * rayLen;
           ctx.beginPath();
           ctx.moveTo(zeroX - dx, zeroY - dy);
           ctx.lineTo(zeroX + dx, zeroY + dy);
@@ -233,6 +257,8 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
       }
     }
 
+    ctx.restore();
+
     // Axis tick labels
     ctx.fillStyle = palette.textMuted;
     ctx.font = `11px ${palette.fontFamily}`;
@@ -243,22 +269,70 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
     ctx.font = `italic 11px ${palette.symbolFontFamily}`;
     ctx.fillText("k_z (rad/μm)", pad.left + plotW * 0.5, size.h - 3);
 
+    // Rotated Y-axis label k_y (rad/μm)
+    ctx.save();
+    ctx.translate(12, pad.top + plotH * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = "center";
+    ctx.font = `italic 11px ${palette.symbolFontFamily}`;
+    ctx.fillStyle = palette.textMuted;
+    ctx.fillText("k_y (rad/μm)", 0, 0);
+    ctx.restore();
+
     ctx.textAlign = "right";
     ctx.font = `11px ${palette.fontFamily}`;
     ctx.fillText(formatScientificNumber(grid.kyMaxRadPerUm, 1), pad.left - 5, pad.top + 8);
     ctx.fillText("0", pad.left - 5, zeroY + 4);
     ctx.fillText(formatScientificNumber(grid.kyMinRadPerUm, 1), pad.left - 5, pad.top + plotH);
-  }, [bundle, grid, kySpan, kzSpan, pad.bottom, pad.left, pad.right, pad.top, plotH, plotW, selectedPoint, showCaustics, showDmiGhost, showVgArrows, size.h, size.w]);
+  }, [bundle, grid, kySpan, kzSpan, pad.bottom, pad.left, pad.right, pad.top, plotH, plotW, scaleX, scaleY, selectedPoint, showCaustics, showDmiGhost, showVgArrows, size.h, size.w]);
 
   const handleClick = (event: MouseEvent<HTMLCanvasElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
     const px = event.clientX - rect.left;
     const py = event.clientY - rect.top;
+    if (px < pad.left || px > pad.left + plotW || py < pad.top || py > pad.top + plotH) {
+      return;
+    }
     const u = Math.max(0, Math.min(1, (px - pad.left) / plotW));
     const v = Math.max(0, Math.min(1, 1 - (py - pad.top) / plotH));
     const kz = grid.kzMinRadPerUm + u * kzSpan;
     const ky = grid.kyMinRadPerUm + v * kySpan;
     const picked = handleDispersionPointPick(kz, ky, bundle, analysisContextStore);
+    dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLCanvasElement>) => {
+    const stepDiv = event.shiftKey ? 5 : 20;
+    const stepKz = kzSpan / stepDiv;
+    const stepKy = kySpan / stepDiv;
+    const curKz = selectedPoint?.kzRadPerUm ?? 0.5 * (grid.kzMinRadPerUm + grid.kzMaxRadPerUm);
+    const curKy = selectedPoint?.kyRadPerUm ?? 0.5 * (grid.kyMinRadPerUm + grid.kyMaxRadPerUm);
+    let nextKz = curKz;
+    let nextKy = curKy;
+
+    if (event.key === "ArrowRight") {
+      nextKz = Math.min(grid.kzMaxRadPerUm, curKz + stepKz);
+    } else if (event.key === "ArrowLeft") {
+      nextKz = Math.max(grid.kzMinRadPerUm, curKz - stepKz);
+    } else if (event.key === "ArrowUp") {
+      nextKy = Math.min(grid.kyMaxRadPerUm, curKy + stepKy);
+    } else if (event.key === "ArrowDown") {
+      nextKy = Math.max(grid.kyMinRadPerUm, curKy - stepKy);
+    } else if (event.key === "Home") {
+      nextKz = 0;
+      nextKy = 0;
+    } else if (event.key === "Enter" || event.key === " ") {
+      // Pick current cursor position
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      dispersionModuleStore.setSelectedPoint(null);
+      return;
+    } else {
+      return;
+    }
+
+    event.preventDefault();
+    const picked = handleDispersionPointPick(nextKz, nextKy, bundle, analysisContextStore);
     dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
   };
 
@@ -307,9 +381,13 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
       >
         <canvas
           ref={canvasRef}
+          tabIndex={0}
+          role="application"
+          aria-roledescription="interactive 2D iso-frequency contour map"
           onClick={handleClick}
+          onKeyDown={handleKeyDown}
           style={{ width: "100%", height: "100%", display: "block", cursor: "crosshair" }}
-          aria-label="Interactive 2D iso-frequency contour canvas"
+          aria-label="Interactive 2D iso-frequency contour canvas (use Arrow keys to pick wavevector k_z, k_y, Home to center, Escape to clear)"
         />
       </div>
 

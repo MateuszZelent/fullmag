@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, type JSX } from "react";
+import { useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { Atom } from "lucide-react";
 
 import {
@@ -15,8 +15,15 @@ import { EIGENSOLVE_RIGHT_TOOL_PANELS } from "./components/EigensolveRightToolPa
 import { ModeThumbnailStrip } from "./components/ModeThumbnailStrip";
 import { OverlapMatrixCard } from "./components/OverlapMatrixCard";
 import { SignedStiffnessCard } from "./components/SignedStiffnessCard";
-import { resolveEigensolveBundle } from "./eigensolveModel";
-import { eigensolveModuleStore, useEigensolveSelector } from "./eigensolveStore";
+import {
+  loadNativeEigenModesForSource,
+  resolveEigensolveBundle,
+} from "./eigensolveModel";
+import {
+  eigensolveModuleStore,
+  INITIAL_NATIVE_EIGEN_MODES_STATE,
+  useEigensolveSelector,
+} from "./eigensolveStore";
 
 function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
@@ -32,10 +39,82 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     };
   }, []);
 
+  const prevSourceIdRef = useRef<string | null>(activeSource?.id ?? null);
+  useEffect(() => {
+    const nextId = activeSource?.id ?? null;
+    if (prevSourceIdRef.current !== nextId) {
+      prevSourceIdRef.current = nextId;
+      eigensolveModuleStore.patchState({
+        selectedModeId: null,
+        comparePairIds: null,
+      });
+    }
+  }, [activeSource?.id]);
+
+  // Load native eigen_spectrum manifest/items whenever a saved-run or active-study is active
+  // so opening a persisted eigensolve run works even when derivedDatasetRegistry is empty.
+  useEffect(() => {
+    if (!activeSource || (activeSource.kind !== "saved-run" && activeSource.kind !== "active-study")) {
+      eigensolveModuleStore.patchState({ nativeModes: INITIAL_NATIVE_EIGEN_MODES_STATE });
+      return;
+    }
+    const pinnedSourceId = activeSource.id;
+    const controller = new AbortController();
+    let alive = true;
+
+    eigensolveModuleStore.patchState({
+      nativeModes: {
+        sourceId: pinnedSourceId,
+        status: "loading",
+        modes: [],
+        error: null,
+      },
+    });
+
+    void loadNativeEigenModesForSource(activeSource, {}, controller.signal)
+      .then((loaded) => {
+        if (!alive || controller.signal.aborted) return;
+        eigensolveModuleStore.patchState({
+          nativeModes: {
+            sourceId: pinnedSourceId,
+            status: "ready",
+            modes: loaded.modes,
+            error: null,
+          },
+        });
+      })
+      .catch((err) => {
+        if (!alive || controller.signal.aborted) return;
+        const message =
+          err instanceof Error ? err.message : "Failed to load eigenmode spectrum manifest.";
+        eigensolveModuleStore.patchState({
+          nativeModes: {
+            sourceId: pinnedSourceId,
+            status: "error",
+            modes: [],
+            error: message,
+          },
+        });
+      });
+
+    return () => {
+      alive = false;
+      controller.abort();
+    };
+  }, [activeSource]);
+
   const sortBy = useEigensolveSelector((s) => s.sortBy);
   const selectedModeId = useEigensolveSelector((s) => s.selectedModeId);
   const allowClientStiffnessEstimate = useEigensolveSelector((s) => s.allowClientStiffnessEstimate);
   const material = useEigensolveSelector((s) => s.material);
+  const nativeModes = useEigensolveSelector((s) => s.nativeModes);
+
+  const scopedNativeModes =
+    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.modes : undefined;
+  const nativeStatus =
+    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.status : "idle";
+  const nativeError =
+    activeSource && nativeModes.sourceId === activeSource.id ? nativeModes.error : null;
 
   const bundle = useMemo(() => {
     void rev;
@@ -48,6 +127,9 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       selectedModeId,
       allowClientStiffnessEstimate,
       material,
+      ...(scopedNativeModes && scopedNativeModes.length > 0
+        ? { explicitModes: scopedNativeModes }
+        : {}),
     });
   }, [
     activeDerivedDatasetId,
@@ -55,6 +137,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     allowClientStiffnessEstimate,
     material,
     rev,
+    scopedNativeModes,
     selectedModeId,
     sortBy,
   ]);
@@ -71,6 +154,37 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         overscrollBehavior: "contain",
       }}
     >
+      {nativeStatus === "loading" && !bundle.hasRealModes && (
+        <div
+          role="status"
+          style={{
+            padding: "var(--fm-space-2) var(--fm-space-3)",
+            border: "1px solid var(--fm-border-default)",
+            borderRadius: "var(--fm-radius-md)",
+            background: "var(--fm-bg-surface)",
+            fontSize: "var(--fm-font-size-xs)",
+            color: "var(--fm-text-secondary)",
+          }}
+        >
+          Loading saved eigenmode spectrum manifest for {activeSource?.label}…
+        </div>
+      )}
+      {nativeStatus === "error" && !bundle.hasRealModes && nativeError && (
+        <div
+          role="alert"
+          style={{
+            padding: "var(--fm-space-2) var(--fm-space-3)",
+            border: "1px solid var(--fm-danger)",
+            borderRadius: "var(--fm-radius-md)",
+            background: "var(--fm-bg-surface)",
+            fontSize: "var(--fm-font-size-xs)",
+            color: "var(--fm-danger-text)",
+          }}
+        >
+          Could not load eigenmode spectrum: {nativeError}
+        </div>
+      )}
+
       <ModeThumbnailStrip
         modes={bundle.sortedModes}
         selectedModeId={bundle.selectedMode?.id ?? null}
@@ -115,7 +229,8 @@ export const eigensolveAnalysisPlugin: AnalyzeModulePlugin = {
   commands: [
     {
       id: "analysis.eigensolve.evict-lru",
-      title: "Clear Eigenmode Vector LRU Cache",
+      title: "Clear Eigenmode Vector Cache",
+      shortTitle: "Clear Cache",
       group: "analysis.eigensolve",
       category: "Analyze",
       scope: "workspace",

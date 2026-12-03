@@ -22,21 +22,31 @@ import {
   createDispersionGrid2DFromData,
   DEFAULT_GAMMA_GHZ_PER_T,
   DEFAULT_PERMALLOY_PARAMS,
+  DEFAULT_SAF_PARAMS,
   detectCaustics,
-  evalDispersionGradAndVg,
-  evalKalinikosSlavinFreqGHz,
+  evalDispersionFreqGHz,
+  evalGridGradAndVg,
   extractDispersionPath1D,
   extractIsoFrequencyContours,
+  getDispersionModelMetadata,
   getDispersionRegimeConfig,
+  solveSafEquilibriumAngles,
+  solveSmitBeljersEquilibrium,
   type CausticDetectionResult,
   type DispersionGradAndVg,
   type DispersionGrid2D,
+  type DispersionModelId,
+  type DispersionModelMetadata,
   type DispersionPath1DResult,
   type DispersionPathKind,
   type DispersionRegime,
   type IsoFrequencyContourLevel,
   type MagnonicsMaterialParams,
   type NonReciprocityShiftResult,
+  type SafBilayerParams,
+  type SafEquilibriumState,
+  type SmitBeljersEquilibrium,
+  type SurfacePinningMode,
 } from "@/shared/domain/analysis/magnonicsPhysics";
 import type {
   TrajectoryModeSlice2D,
@@ -44,17 +54,117 @@ import type {
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
 export type DispersionUiRegime = "dipolar_de_bv" | "exchange_wide" | "oop_fvmsw";
+export type DispersionMaterialPresetId = "permalloy" | "yig" | "cofeb" | "saf_cofeb_ru";
 
 export interface DispersionMaterialConfig extends MagnonicsMaterialParams {
+  model: DispersionModelId;
   /** External field polar angle from film plane in degrees (0 = in-plane, 90 = out-of-plane). */
   theta_H_deg: number;
+  Hk_inplane_mT: number;
+  Ku_perp_kJpm3: number;
+  D_bulk_mJpm2: number;
+  pinningMode: SurfacePinningMode;
+  Ks_surf_mJpm2: number;
+  subbandIndex: number;
+  matrixModeCount: number;
+  saf: SafBilayerParams;
 }
 
 export const DEFAULT_DISPERSION_MATERIAL: Readonly<DispersionMaterialConfig> = Object.freeze({
   ...DEFAULT_PERMALLOY_PARAMS,
+  model: "ks_diagonal",
   gamma: DEFAULT_GAMMA_GHZ_PER_T,
   theta_H_deg: 0,
+  Hk_inplane_mT: 0,
+  Ku_perp_kJpm3: 0,
+  D_bulk_mJpm2: 0,
+  pinningMode: "unpinned",
+  Ks_surf_mJpm2: 0,
+  subbandIndex: 0,
+  matrixModeCount: 4,
+  saf: { ...DEFAULT_SAF_PARAMS },
 });
+
+export interface DispersionMaterialPreset {
+  readonly id: DispersionMaterialPresetId;
+  readonly label: string;
+  readonly description: string;
+  readonly patch: Partial<DispersionMaterialConfig>;
+}
+
+export const DISPERSION_MATERIAL_PRESETS: readonly DispersionMaterialPreset[] = Object.freeze([
+  {
+    id: "permalloy",
+    label: "Permalloy (Ni₈₀Fe₂₀) — 50 nm",
+    description: "Standard metallic thin film: M_s=800 kA/m, A_ex=13 pJ/m, α=0.008",
+    patch: {
+      Ms: 800e3,
+      Aex: 13e-12,
+      gamma: DEFAULT_GAMMA_GHZ_PER_T,
+      H0_mT: 220,
+      d_nm: 50,
+      D_int_mJpm2: 0,
+      D_bulk_mJpm2: 0,
+      Hk_inplane_mT: 0,
+      Ku_perp_kJpm3: 0,
+      alpha: 0.008,
+    },
+  },
+  {
+    id: "yig",
+    label: "YIG (Y₃Fe₅O₁₂) — 100 nm",
+    description: "Ultra-low damping ferrimagnet: M_s=140 kA/m, A_ex=3.7 pJ/m, α=0.0002",
+    patch: {
+      Ms: 140e3,
+      Aex: 3.7e-12,
+      gamma: 28.0,
+      H0_mT: 150,
+      d_nm: 100,
+      D_int_mJpm2: 0,
+      D_bulk_mJpm2: 0,
+      Hk_inplane_mT: 0,
+      Ku_perp_kJpm3: 0,
+      alpha: 0.0002,
+    },
+  },
+  {
+    id: "cofeb",
+    label: "Pt/CoFeB — 20 nm (Chiral DMI + PMA)",
+    description: "Heavy-metal interface with Néel DMI: M_s=1200 kA/m, D_int=1.2 mJ/m², K_u=350 kJ/m³",
+    patch: {
+      Ms: 1200e3,
+      Aex: 15e-12,
+      gamma: 29.0,
+      H0_mT: 200,
+      d_nm: 20,
+      D_int_mJpm2: 1.2,
+      D_bulk_mJpm2: 0,
+      Hk_inplane_mT: 0,
+      Ku_perp_kJpm3: 350,
+      alpha: 0.006,
+    },
+  },
+  {
+    id: "saf_cofeb_ru",
+    label: "CoFeB(15 nm)/Ru(1 nm)/CoFeB(15 nm) SAF",
+    description: "Gallardo (2019) antiferromagnetic bilayer: J₁=−1.5 mJ/m², giant dipolar nonreciprocity",
+    patch: {
+      model: "saf_bilayer",
+      Ms: 1200e3,
+      Aex: 15e-12,
+      gamma: DEFAULT_GAMMA_GHZ_PER_T,
+      H0_mT: 0,
+      theta_H_deg: 0,
+      d_nm: 15,
+      D_int_mJpm2: 0,
+      D_bulk_mJpm2: 0,
+      Hk_inplane_mT: 5,
+      Ku_perp_kJpm3: 0,
+      alpha: 0.005,
+      saf: { ...DEFAULT_SAF_PARAMS },
+    },
+  },
+]);
 
 export interface Dispersion1DSimulatedPoint {
   readonly kCoordRadPerUm: number;
@@ -85,6 +195,10 @@ export interface DispersionSelectedPoint {
 export interface ResolvedDispersionBundle {
   readonly uiRegime: DispersionUiRegime;
   readonly physicsRegime: DispersionRegime;
+  readonly modelMeta: DispersionModelMetadata;
+  readonly equilibrium: SmitBeljersEquilibrium;
+  readonly safEquilibrium: SafEquilibriumState | null;
+  readonly secondaryBranchLabel: string;
   readonly surfaceGrid: DispersionGrid2D;
   readonly ifcGrid: DispersionGrid2D;
   readonly isAnalyticModel: boolean;
@@ -128,7 +242,9 @@ export function toPhysicsDispersionRegime(
   uiRegime: DispersionUiRegime,
   thetaHDeg = 0,
 ): DispersionRegime {
-  if (uiRegime === "oop_fvmsw" || thetaHDeg >= 75) {
+  // Continuous Smit–Beljers tilt handles oblique 0° < theta_H < 89.5° without artificial jumps;
+  // pure OOP FVMSW activates when explicitly selected or at theta_H >= 89.5°.
+  if (uiRegime === "oop_fvmsw" || thetaHDeg >= 89.5) {
     return "oop_fvmsw";
   }
   if (uiRegime === "exchange_wide") {
@@ -348,6 +464,12 @@ export interface ResolveDispersionBundleInput {
   readonly ifcGridSize?: number;
 }
 
+function isSyntheticPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") return false;
+  const rec = payload as { synthetic_fallback?: unknown; isSynthetic?: unknown };
+  return rec.synthetic_fallback === true || rec.isSynthetic === true;
+}
+
 /**
  * Resolves the active 3D surface grid, zoomed 2D IFC grid, caustics, non-reciprocity,
  * 1D cut path, and Decision 2B `ANALYTIC MODEL` provenance for `analysis.dispersion`.
@@ -356,20 +478,30 @@ export function resolveDispersionBundle(
   input: ResolveDispersionBundleInput,
 ): ResolvedDispersionBundle {
   const physicsRegime = toPhysicsDispersionRegime(input.uiRegime, input.material.theta_H_deg);
-  const availableDerivedDatasets = input.registry.listForModule(
-    "analysis.dispersion",
-    input.activeSource?.id,
-  );
-  // Also allow source-independent derived datasets if activeSource has none directly
-  const allDispersionDerived =
-    availableDerivedDatasets.length > 0
-      ? availableDerivedDatasets
+  const activeSourceId = input.activeSource?.id;
+  // Strictly enforce source ownership whenever an activeSource is selected, and never admit synthetic fallback previews as SIMULATED.
+  const rawModuleDatasets =
+    activeSourceId !== undefined
+      ? input.registry.listForModule("analysis.dispersion", activeSourceId)
       : input.registry.listForModule("analysis.dispersion");
+  const allDispersionDerived = rawModuleDatasets.filter((d) => {
+    if (d.isSynthetic === true) return false;
+    const payload = input.registry.getPayload(d.payloadLeaseId);
+    return !isSyntheticPayload(payload);
+  });
 
   let activeDerivedDataset: DerivedDataset | null = null;
   if (input.activeDerivedDatasetId) {
     const direct = input.registry.get(input.activeDerivedDatasetId);
-    if (direct && direct.compatibleModules.includes("analysis.dispersion")) {
+    const matchesSource =
+      activeSourceId === undefined || direct?.parentSourceId === activeSourceId;
+    if (
+      direct &&
+      matchesSource &&
+      direct.isSynthetic !== true &&
+      direct.compatibleModules.includes("analysis.dispersion") &&
+      !isSyntheticPayload(input.registry.getPayload(direct.payloadLeaseId))
+    ) {
       activeDerivedDataset = direct;
     }
   }
@@ -414,12 +546,47 @@ export function resolveDispersionBundle(
   const isAnalyticModel = !hasSimulated2DGrid;
   const analyticVisible = isAnalyticModel ? input.analyticOverlayEnabled : input.analyticOverlayEnabled;
 
-  const fKittelGHz = evalKalinikosSlavinFreqGHz(0, 0, input.material, 0, physicsRegime);
+  const modelMeta = getDispersionModelMetadata(input.material.model);
+  const effectiveThetaH = physicsRegime === "oop_fvmsw" ? 90 : input.material.theta_H_deg;
+  const equilibrium = solveSmitBeljersEquilibrium(
+    input.material.H0_mT,
+    effectiveThetaH,
+    input.material.Ms,
+    input.material.Ku_perp_kJpm3 ?? 0,
+    input.material.Hk_inplane_mT ?? 0,
+  );
+  const safParams = { ...DEFAULT_SAF_PARAMS, ...(input.material.saf ?? {}) };
+  const safEquilibrium =
+    input.material.model === "saf_bilayer"
+      ? solveSafEquilibriumAngles(
+          input.material.H0_mT,
+          input.material.Ms,
+          input.material.d_nm,
+          safParams.Ms2,
+          safParams.d2_nm,
+          safParams.J1_mJpm2,
+          safParams.J2_mJpm2,
+          input.material.Hk_inplane_mT ?? 0,
+          safParams.Hk2_mT,
+        )
+      : null;
+
+  const baseN = Math.max(0, Math.round(input.material.subbandIndex ?? 0));
+  const secondaryBranchLabel =
+    input.material.model === "saf_bilayer"
+      ? safParams.branch === "optical"
+        ? "Acoustic Branch"
+        : "Optical Branch"
+      : input.material.model === "ks_matrix"
+        ? `Hybridized n=${baseN + 1}`
+        : `PSSW n=${baseN + 1}`;
+
+  const fKittelGHz = evalDispersionFreqGHz(0, 0, input.material, 0, physicsRegime);
   const defaultF0GHz =
     hasSimulated2DGrid
       ? 0.5 * (surfaceGrid.fMinGHz + surfaceGrid.fMaxGHz)
       : physicsRegime === "dipolar_saddle"
-        ? fKittelGHz + 0.35
+        ? Math.min(surfaceGrid.fMaxGHz - 0.05, Math.max(surfaceGrid.fMinGHz + 0.05, fKittelGHz + 0.35))
         : fKittelGHz + 0.25 * Math.max(0.5, surfaceGrid.fMaxGHz - surfaceGrid.fMinGHz);
 
   const clampedF0 =
@@ -457,12 +624,16 @@ export function resolveDispersionBundle(
   const provenanceSummary = hasSimulated2DGrid
     ? `2D simulated dispersion grid (${activeDerivedDataset?.label ?? "derived"})`
     : parsed.points1D.length > 0
-      ? `Kalinikos–Slavin + DMI analytic surface with ${parsed.points1D.length} projected 1D simulated points`
-      : "Kalinikos–Slavin + DMI analytic dispersion model from known material parameters";
+      ? `${modelMeta.name} analytic surface with ${parsed.points1D.length} projected 1D simulated points`
+      : `${modelMeta.name} analytic dispersion model`;
 
   return {
     uiRegime: input.uiRegime,
     physicsRegime,
+    modelMeta,
+    equilibrium,
+    safEquilibrium,
+    secondaryBranchLabel,
     surfaceGrid,
     ifcGrid,
     isAnalyticModel,
@@ -508,13 +679,7 @@ export function handleDispersionPointPick(
   bundle: ResolvedDispersionBundle,
   store: AnalysisContextStore,
 ): HandleDispersionPointPickResult {
-  const grad = evalDispersionGradAndVg(
-    kzRadPerUm,
-    kyRadPerUm,
-    bundle.ifcGrid.params,
-    bundle.physicsRegime,
-    0,
-  );
+  const grad = evalGridGradAndVg(bundle.ifcGrid, kzRadPerUm, kyRadPerUm);
   const freqGHz = Number.isFinite(grad.freqGHz) ? grad.freqGHz : bundle.defaultF0GHz;
 
   store.patchFocus({
@@ -846,7 +1011,7 @@ export function buildDispersion3DScene(
   };
 }
 
-/** Generates a reproducible Python script for the active Kalinikos–Slavin + DMI configuration. */
+/** Generates a complete, runnable NumPy Python script matching ALL 6 spin-wave dispersion models & parameters. */
 export function generateDispersionPythonSnippet(
   material: DispersionMaterialConfig,
   uiRegime: DispersionUiRegime,
@@ -854,37 +1019,361 @@ export function generateDispersionPythonSnippet(
   pathKind: DispersionPathKind,
 ): string {
   const gamma = material.gamma ?? DEFAULT_GAMMA_GHZ_PER_T;
-  return [
-    "# Fullmag Analyze Studio — Kalinikos-Slavin + DMI Dispersion Reproduction",
+  const meta = getDispersionModelMetadata(material.model);
+  const physRegime = toPhysicsDispersionRegime(uiRegime, material.theta_H_deg);
+  const cfg = getDispersionRegimeConfig(physRegime);
+  const effectiveThetaHDeg = physRegime === "oop_fvmsw" ? 90 : material.theta_H_deg;
+  const eq = solveSmitBeljersEquilibrium(
+    material.H0_mT,
+    effectiveThetaHDeg,
+    material.Ms,
+    material.Ku_perp_kJpm3,
+    material.Hk_inplane_mT,
+  );
+
+  const header = [
+    `# Fullmag Analyze Studio — ${meta.name}`,
+    `# Reference: ${meta.citation}`,
     "import numpy as np",
     "",
+    `model = "${material.model}"`,
     `Ms = ${material.Ms}  # A/m`,
     `Aex = ${material.Aex}  # J/m`,
     `H0_mT = ${material.H0_mT}  # mT`,
+    `Hk_inplane_mT = ${material.Hk_inplane_mT}  # mT`,
+    `Ku_perp_kJpm3 = ${material.Ku_perp_kJpm3}  # kJ/m^3`,
     `d_nm = ${material.d_nm}  # nm`,
-    `D_int_mJpm2 = ${material.D_int_mJpm2}  # mJ/m^2`,
+    `D_int_mJpm2 = ${material.D_int_mJpm2}  # mJ/m^2 (Neel DMI)`,
+    `D_bulk_mJpm2 = ${material.D_bulk_mJpm2}  # mJ/m^2 (Bloch DMI)`,
+    `pinning = "${material.pinningMode}"`,
+    `Ks_surf_mJpm2 = ${material.Ks_surf_mJpm2}  # mJ/m^2`,
+    `subband_n = ${material.subbandIndex}`,
+    `matrix_modes = ${material.matrixModeCount}`,
     `alpha = ${material.alpha}`,
     `gamma_GHz_T = ${gamma}`,
-    `theta_H_deg = ${material.theta_H_deg}`,
+    `theta_H_deg = ${effectiveThetaHDeg}`,
+    `theta_M_deg = ${eq.thetaMDeg.toFixed(6)}  # Smit-Beljers equilibrium`,
+    `h_theta_T = ${eq.hTheta_T.toFixed(9)}  # Tangent polar Hessian curvature`,
+    `h_phi_T = ${eq.hPhi_T.toFixed(9)}  # Tangent azimuthal Hessian curvature`,
+    `mu0Meff_T = ${eq.mu0Meff_T.toFixed(9)}`,
     `regime = "${uiRegime}"`,
     `f0_GHz = ${f0GHz.toFixed(4)}`,
     `cut_path = "${pathKind}"`,
     "",
     "mu0 = 4e-7 * np.pi",
-    "wM = gamma_GHz_T * mu0 * Ms",
-    "alpha_ex = 2 * Aex / (mu0 * Ms**2)",
     "d_m = d_nm * 1e-9",
-    "kz = np.linspace(-30.0, 30.0, 121) * 1e6",
-    "ky = np.linspace(-4.5, 4.5, 121) * 1e6",
+    "wM = gamma_GHz_T * mu0 * Ms",
+    "alpha_ex = 2.0 * Aex / (mu0 * Ms**2)",
+    "cos_M, sin_M = np.cos(np.deg2rad(theta_M_deg)), np.sin(np.deg2rad(theta_M_deg))",
+    `kz = np.linspace(${(-cfg.kzMaxRadPerUm).toFixed(1)}, ${cfg.kzMaxRadPerUm.toFixed(1)}, 41) * 1e6`,
+    `ky = np.linspace(${(-cfg.kyMaxRadPerUm).toFixed(1)}, ${cfg.kyMaxRadPerUm.toFixed(1)}, 41) * 1e6`,
     "KZ, KY = np.meshgrid(kz, ky)",
     "K = np.hypot(KZ, KY)",
-    "KD = K * d_m",
-    "P00 = np.where(KD < 1e-5, 0.5 * KD, 1.0 - (1.0 - np.exp(-KD)) / np.maximum(KD, 1e-12))",
-    "Om = gamma_GHz_T * (H0_mT * 1e-3) + wM * alpha_ex * K**2",
-    "cos2 = np.where(K > 0, (KZ / np.maximum(K, 1e-12))**2, 0.0)",
-    "sin2 = np.where(K > 0, (KY / np.maximum(K, 1e-12))**2, 0.0)",
-    "f_GHz = np.sqrt(np.maximum(1e-4, Om * (Om + wM * (1.0 - P00 * cos2)) + 0.25 * wM**2 * (1.0 - np.exp(-2 * KD)) * sin2))",
-    "f_GHz = f_GHz + (gamma_GHz_T * 2.0 * (D_int_mJpm2 * 1e-3) / Ms) * KY",
-    'print(f"Kittel f(0) = {f_GHz[60, 60]:.3f} GHz, max = {f_GHz.max():.3f} GHz")',
+  ];
+
+  const rwHelper = [
+    "",
+    "def rado_weertman_mode(k_m, n):",
+    "    kd = k_m * d_m",
+    "    if pinning == 'unpinned' or (pinning == 'partial' and abs(Ks_surf_mJpm2) < 1e-6):",
+    "        kap = n * np.pi / d_m",
+    "        if n == 0:",
+    "            p = 0.5 * kd if kd < 1e-5 else 1.0 - (1.0 - np.exp(-kd)) / kd",
+    "        else:",
+    "            frac = (k_m**2) / max(1e-30, k_m**2 + kap**2)",
+    "            sgn = 1.0 if n % 2 == 0 else -1.0",
+    "            surf = 0.0 if kd < 1e-5 else (2.0 * frac / kd) * (1.0 - sgn * np.exp(-kd))",
+    "            p = max(0.0, min(1.0, frac * (1.0 - surf)))",
+    "        return kap**2, p",
+    "    if pinning == 'pinned':",
+    "        m = n + 1",
+    "        kap = m * np.pi / d_m",
+    "        k2, kt2 = k_m**2, k_m**2 + kap**2",
+    "        sgn = 1.0 if m % 2 == 0 else -1.0",
+    "        t2 = 0.0 if kd < 1e-9 else (2.0 * k_m * kap**2 / (d_m * kt2**2)) * (1.0 - sgn * np.exp(-kd))",
+    "        return kap**2, max(0.0, min(1.0, k2 / kt2 + t2))",
+    "    xi = 0.5 * ((Ks_surf_mJpm2 * 1e-3) / max(1e-15, Aex)) * d_m",
+    "    is_even = (n % 2 == 0)",
+    "    if (n == 0 and xi < 0) or (n == 1 and xi < -1.0):",
+    "        lo, hi = 1e-9, max(20.0, abs(xi) + 5.0)",
+    "        for _ in range(64):",
+    "            mid = 0.5 * (lo + hi)",
+    "            val = (mid * np.tanh(mid) + xi) if is_even else (mid / np.tanh(mid) + xi)",
+    "            if val < 0: lo = mid",
+    "            else: hi = mid",
+    "        v = 0.5 * (lo + hi)",
+    "        kap = 2.0 * v / d_m",
+    "        s = 1.0 if is_even else -1.0",
+    "        e2v = np.exp(-2.0 * v)",
+    "        n2 = 0.25 * ((1.0 - e2v**2) / kap + 2.0 * s * d_m * e2v)",
+    "        phi1 = lambda z: (1.0 - 0.5*z + z*z/6.0) if abs(z) < 1e-5 else (1.0 - np.exp(-z)) / z",
+    "        jtri = lambda z: (0.5 - z/6.0 + z*z/24.0) if abs(z) < 1e-4 else (1.0 - phi1(z)) / z",
+    "        if kd < 1e-7:",
+    "            p = 0.5 * k_m * (((1.0 - e2v) / kap)**2 / n2) if is_even else 0.0",
+    "        else:",
+    "            if abs(k_m - kap) * d_m > 1e-4:",
+    "                i_same = k_m * d_m * (phi1(2*kap*d_m) - phi1((kap + k_m)*d_m)) / (k_m - kap)",
+    "            else:",
+    "                z = 2.0 * kap * d_m",
+    "                j1 = d_m**2 * (1.0 - (1.0 + z) * np.exp(-z)) / (z**2)",
+    "                j2 = d_m**3 * (2.0 - (2.0 + 2.0*z + z**2) * np.exp(-z)) / (z**3)",
+    "                i_same = k_m * (j1 - 0.5 * (k_m - kap) * j2)",
+    "            i_opp = 0.5 * k_m * d_m**2 * np.exp(-kap * d_m) * (jtri((k_m + kap)*d_m) + jtri((k_m - kap)*d_m))",
+    "            p = max(0.0, min(1.0, 0.25 * (2.0 * i_same + 2.0 * s * i_opp) / n2))",
+    "        return -(kap**2), p",
+    "    lo = ((n if xi >= 0 else n - 1) * 0.5 * np.pi) + 1e-9",
+    "    hi = (((n + 1) if xi >= 0 else n) * 0.5 * np.pi) - 1e-9",
+    "    for _ in range(54):",
+    "        mid = 0.5 * (lo + hi)",
+    "        val = (mid * np.tan(mid) - xi) if is_even else (-mid / np.tan(mid) - xi)",
+    "        if val < 0: lo = mid",
+    "        else: hi = mid",
+    "    u = 0.5 * (lo + hi)",
+    "    kap = 2.0 * u / d_m",
+    "    sinc2u = 1.0 if abs(2*u) < 1e-7 else np.sin(2*u) / (2*u)",
+    "    nd = 1.0 + (sinc2u if is_even else -sinc2u)",
+    "    kt2 = max(1e-30, k_m**2 + kap**2)",
+    "    if kd < 1e-7:",
+    "        p = 0.5 * k_m * (2.0 * d_m * np.sin(u)**2 / max(1e-12, u*u*nd)) if is_even else 0.0",
+    "    else:",
+    "        cu, su, em = np.cos(u), np.sin(u), np.exp(-kd)",
+    "        cp = (k_m * cu - kap * su) if is_even else (k_m * su + kap * cu)",
+    "        bp = (k_m * cu + kap * su - cp * em) if is_even else (k_m * su - kap * cu + cp * em)",
+    "        p = max(0.0, min(1.0, k_m**2 / kt2 - (2.0 * k_m * cp * bp) / (d_m * nd * kt2**2)))",
+    "    return kap**2, p",
+  ];
+
+  if (material.model === "herring_kittel") {
+    return [
+      ...header,
+      "Om = gamma_GHz_T * max(0.0, h_phi_T) + wM * alpha_ex * K**2",
+      "sin2_tk = np.where(K > 0, 1.0 - (KZ * cos_M / np.maximum(K, 1e-12))**2, 1.0)",
+      "f_GHz = np.sqrt(np.maximum(0.0, Om * (Om + wM * sin2_tk)))",
+      "f_GHz = np.maximum(0.0, f_GHz + (gamma_GHz_T * 2.0 / Ms) * ((D_int_mJpm2 * 1e-3) * KY + (D_bulk_mJpm2 * 1e-3) * KZ) * cos_M)",
+      'print(f"Herring-Kittel f(0) = {f_GHz[20, 20]:.4f} GHz, max = {f_GHz.max():.4f} GHz")',
+    ].join("\n");
+  }
+
+  if (material.model === "exchange_only") {
+    return [
+      ...header,
+      ...rwHelper,
+      "f0 = gamma_GHz_T * np.sqrt(max(0.0, h_theta_T * h_phi_T))",
+      "kap_sq, _ = rado_weertman_mode(0.0, subband_n)",
+      "Dex = gamma_GHz_T * (2.0 * Aex / Ms)",
+      "f_GHz = f0 + Dex * (K**2 + kap_sq)",
+      "f_GHz = np.maximum(0.0, f_GHz + (gamma_GHz_T * 2.0 / Ms) * ((D_int_mJpm2 * 1e-3) * KY + (D_bulk_mJpm2 * 1e-3) * KZ) * cos_M)",
+      'print(f"Exchange-only f(0) = {f_GHz[20, 20]:.4f} GHz, max = {f_GHz.max():.4f} GHz")',
+    ].join("\n");
+  }
+
+  if (material.model === "damon_eshbach") {
+    return [
+      ...header,
+      "",
+      "def eval_damon_eshbach_point(kz_m, ky_m, n=subband_n):",
+      "    k = np.hypot(kz_m, ky_m)",
+      "    kd = k * d_m",
+      "    if abs(theta_M_deg - 90.0) < 0.1:",
+      "        wH = gamma_GHz_T * max(0.0, h_phi_T)",
+      "        wTop = np.sqrt(max(wH*wH, wH*(wH + wM)))",
+      "        if kd < 1e-9: return wH",
+      "        lo, hi = 1e-11, 0.5*np.pi - 1e-11",
+      "        for _ in range(54):",
+      "            mid = 0.5 * (lo + hi)",
+      "            u = mid + n * 0.5 * np.pi",
+      "            if np.tan(mid) < kd / (2.0 * u): lo = mid",
+      "            else: hi = mid",
+      "        u = 0.5 * (lo + hi) + n * 0.5 * np.pi",
+      "        neg_mu = (2.0 * u / kd)**2",
+      "        return float(np.sqrt((wTop**2 + neg_mu * wH**2) / (1.0 + neg_mu)))",
+      "    wH = max(1e-6, gamma_GHz_T * max(0.0, h_phi_T))",
+      "    w02 = max(wH**2, gamma_GHz_T**2 * max(0.0, h_theta_T * h_phi_T))",
+      "    w0 = np.sqrt(w02)",
+      "    wMeff = max(0.0, w02 / wH - wH)",
+      "    if k < 1e-12 or wMeff < 1e-12: return float(w0)",
+      "    abs_sin = abs(ky_m) / k",
+      "    sin2, cos2 = (ky_m / k)**2, (kz_m / k)**2",
+      "    sin_c = np.sqrt(wH / (wH + wMeff))",
+      "    if n == 0 and abs_sin > sin_c + 1e-12:",
+      "        if cos2 < 1e-14:",
+      "            return float(np.sqrt(w02 + 0.25 * wMeff**2 * (1.0 - np.exp(-2.0 * kd))))",
+      "        wMax = 0.5 * (wH / abs_sin + (wH + wMeff) * abs_sin)",
+      "        def res(w):",
+      "            den = wH**2 - w**2",
+      "            mu = (w02 - w**2) / den",
+      "            nu = (w * wMeff) / den",
+      "            p = np.sqrt(sin2 + cos2 / mu)",
+      "            return (1.0 - nu**2 * sin2 + mu**2 * (p**2)) * np.tanh(p * kd) + 2.0 * mu * p",
+      "        lo, hi = w0 * (1.0 + 1e-12), wMax",
+      "        flo = res(lo)",
+      "        for _ in range(60):",
+      "            mid = 0.5 * (lo + hi)",
+      "            fmid = res(mid)",
+      "            if (flo <= 0 and fmid <= 0) or (flo >= 0 and fmid >= 0): lo, flo = mid, fmid",
+      "            else: hi = mid",
+      "        return float(0.5 * (lo + hi))",
+      "    vol_n = (n - 1) if (n > 0 and abs_sin > sin_c + 1e-12) else n",
+      "    wB = np.sqrt(wH * (wH + wMeff * sin2))",
+      "    def phase(w):",
+      "        den = wH**2 - w**2",
+      "        mu = (w02 - w**2) / den",
+      "        nu = (w * wMeff) / den",
+      "        q = np.sqrt(max(0.0, -(sin2 + cos2 / mu)))",
+      "        return q * kd - np.arctan2(-2.0 * mu * q, 1.0 - nu**2 * sin2 - mu**2 * q**2) - vol_n * np.pi",
+      "    span = w0 - wB",
+      "    lo, hi = wB + 1e-12 * span, w0 - 1e-12 * span",
+      "    for _ in range(64):",
+      "        mid = 0.5 * (lo + hi)",
+      "        if phase(mid) < 0: lo = mid",
+      "        else: hi = mid",
+      "    return float(0.5 * (lo + hi))",
+      "",
+      "f_GHz = np.vectorize(eval_damon_eshbach_point)(KZ, KY)",
+      'print(f"Damon-Eshbach f(0) = {f_GHz[20, 20]:.4f} GHz, max = {f_GHz.max():.4f} GHz")',
+    ].join("\n");
+  }
+
+  if (material.model === "ks_matrix") {
+    return [
+      ...header,
+      "",
+      "def eval_ks_matrix_branches(kz_m, ky_m, N=matrix_modes):",
+      "    k2 = kz_m**2 + ky_m**2",
+      "    k = np.sqrt(k2)",
+      "    kd = k * d_m",
+      "    kappa = np.arange(N) * np.pi / d_m",
+      "    dmi = (gamma_GHz_T * 2.0 / Ms) * ((D_int_mJpm2 * 1e-3) * ky_m + (D_bulk_mJpm2 * 1e-3) * kz_m) * cos_M",
+      "    if k < 1e-12:",
+      "        ex = wM * alpha_ex * kappa**2",
+      "        f = np.sqrt(np.maximum(0.0, (gamma_GHz_T * h_theta_T + ex) * (gamma_GHz_T * h_phi_T + ex)))",
+      "        return np.sort(np.maximum(0.0, f + dmi))",
+      "    cos_p, sin_p = kz_m / k, ky_m / k",
+      "    P = np.zeros((N, N))",
+      "    Q = np.zeros((N, N))",
+      "    for n in range(N):",
+      "        cn = 1.0 if n == 0 else np.sqrt(2.0)",
+      "        kn, sgn = kappa[n], (1.0 if n % 2 == 0 else -1.0)",
+      "        for m in range(N):",
+      "            cm, km = (1.0 if m == 0 else np.sqrt(2.0)), kappa[m]",
+      "            if n == m:",
+      "                if n == 0: P[n, m] = 0.5 * kd if kd < 1e-5 else 1.0 - (1.0 - np.exp(-kd)) / kd",
+      "                else:",
+      "                    fr = k2 / (k2 + kn**2)",
+      "                    P[n, m] = fr * (1.0 - (0.0 if kd < 1e-5 else (2.0 * fr / kd) * (1.0 - sgn * np.exp(-kd))))",
+      "            elif (n + m) % 2 == 0 and kd >= 1e-5:",
+      "                P[n, m] = -(k2/(k2+kn**2)) * (k2/(k2+km**2)) * (cn * cm / kd) * (1.0 - sgn * np.exp(-kd))",
+      "            elif (n + m) % 2 == 1 and kd >= 1e-7:",
+      "                t1 = 2.0 * k * kn**2 / (d_m * (k2 + kn**2) * (kn**2 - km**2))",
+      "                t2 = k * k2 * (1.0 + sgn * np.exp(-kd)) / (d_m * (k2 + kn**2) * (k2 + km**2))",
+      "                Q[n, m] = cn * cm * (t1 - t2)",
+      "    ex = wM * alpha_ex * (k2 + kappa**2)",
+      "    A = np.diag(gamma_GHz_T * h_theta_T + ex) + wM * P * (sin_M**2 * cos_p**2 - cos_M**2) - 1j * wM * np.sin(2*np.deg2rad(theta_M_deg)) * cos_p * Q",
+      "    B = np.diag(gamma_GHz_T * h_phi_T + ex) + wM * P * sin_p**2",
+      "    C = -wM * P * sin_M * sin_p * cos_p + 1j * wM * cos_M * sin_p * Q",
+      "    H = np.block([[A, C], [C.conj().T, B]])",
+      "    L = np.linalg.cholesky(H)",
+      "    Sigma = np.block([[np.zeros((N, N)), -1j * np.eye(N)], [1j * np.eye(N), np.zeros((N, N))]])",
+      "    eigs = np.linalg.eigvalsh(L.conj().T @ Sigma @ L)",
+      "    return np.sort(np.maximum(0.0, eigs[eigs > 0] + dmi))",
+      "",
+      "idx = min(matrix_modes - 1, subband_n)",
+      "f_GHz = np.array([[eval_ks_matrix_branches(KZ[j, i], KY[j, i])[idx] for i in range(KZ.shape[1])] for j in range(KZ.shape[0])])",
+      'print(f"KS-Matrix (N={matrix_modes}) f(0) = {f_GHz[20, 20]:.4f} GHz, max = {f_GHz.max():.4f} GHz")',
+    ].join("\n");
+  }
+
+  if (material.model === "saf_bilayer") {
+    const saf = material.saf;
+    const safEq = solveSafEquilibriumAngles(
+      material.H0_mT,
+      material.Ms,
+      material.d_nm,
+      saf.Ms2,
+      saf.d2_nm,
+      saf.J1_mJpm2,
+      saf.J2_mJpm2,
+      material.Hk_inplane_mT,
+      saf.Hk2_mT,
+    );
+    return [
+      ...header,
+      `Ms2 = ${saf.Ms2}  # A/m`,
+      `Aex2 = ${saf.Aex2}  # J/m`,
+      `d2_nm = ${saf.d2_nm}  # nm`,
+      `ts_nm = ${saf.ts_nm}  # nm (spacer)`,
+      `J1_mJpm2 = ${saf.J1_mJpm2}  # mJ/m^2 (bilinear IEC)`,
+      `J2_mJpm2 = ${saf.J2_mJpm2}  # mJ/m^2 (biquadratic IEC)`,
+      `Hk2_mT = ${saf.Hk2_mT}  # mT`,
+      `branch = "${saf.branch}"  # Equilibrium: ${safEq.stateLabel}, H_sat_local=${safEq.Hsat_mT.toFixed(2)} mT`,
+      `phi1, phi2 = np.deg2rad(${safEq.phi1Deg.toFixed(6)}), np.deg2rad(${safEq.phi2Deg.toFixed(6)})`,
+      "",
+      "d1, d2, ts = d_nm * 1e-9, d2_nm * 1e-9, ts_nm * 1e-9",
+      "J1, J2 = J1_mJpm2 * 1e-3, J2_mJpm2 * 1e-3",
+      "H0_T, Bk1, Bk2 = H0_mT * 1e-3, Hk_inplane_mT * 1e-3, Hk2_mT * 1e-3",
+      "dphi = phi1 - phi2",
+      "cosD, cos2D = np.cos(dphi), np.cos(2.0 * dphi)",
+      "sNorm = np.sqrt(Ms * d1 * Ms2 * d2)",
+      "BiecX1, BiecX2 = (J1 * cosD + 2.0 * J2 * cosD**2) / (Ms * d1), (J1 * cosD + 2.0 * J2 * cosD**2) / (Ms2 * d2)",
+      "BiecY1, BiecY2 = (J1 * cosD + 2.0 * J2 * cos2D) / (Ms * d1), (J1 * cosD + 2.0 * J2 * cos2D) / (Ms2 * d2)",
+      "Ku1 = Ku_perp_kJpm3 * 1e3",
+      "wEff1, wEff2 = gamma_GHz_T * (mu0 * Ms - 2.0 * Ku1 / Ms), gamma_GHz_T * (mu0 * Ms2 - 2.0 * Ku1 / Ms2)",
+      "wM1, wM2 = gamma_GHz_T * mu0 * Ms, gamma_GHz_T * mu0 * Ms2",
+      "wExXX = -gamma_GHz_T * (J1 + 2.0 * J2 * cosD) / sNorm",
+      "wExYY = -gamma_GHz_T * (J1 * cosD + 2.0 * J2 * cos2D) / sNorm",
+      "J2_sym = np.array([[0,0,1,0],[0,0,0,1],[1,0,0,0],[0,1,0,0]], dtype=float)",
+      "",
+      "def eval_saf_point(kz_m, ky_m):",
+      "    k = np.hypot(kz_m, ky_m)",
+      "    k2 = k**2",
+      "    phiK = np.arctan2(ky_m, kz_m)",
+      "    sin1 = np.sin(phiK - phi1) if k > 1e-12 else 0.0",
+      "    sin2 = np.sin(phiK - phi2) if k > 1e-12 else 0.0",
+      "    P1 = 0.5*k*d1 if k*d1 < 1e-5 else 1.0 - (1.0 - np.exp(-k*d1)) / (k*d1)",
+      "    P2 = 0.5*k*d2 if k*d2 < 1e-5 else 1.0 - (1.0 - np.exp(-k*d2)) / (k*d2)",
+      "    g = (((1.0 - np.exp(-k*d1)) * (1.0 - np.exp(-k*d2))) / (2.0 * k)) * np.exp(-k * ts) if k > 1e-12 else 0.0",
+      "    wDip12 = gamma_GHz_T * mu0 * (Ms * Ms2 * g) / sNorm",
+      "    Om1x = gamma_GHz_T * (H0_T * np.cos(phi1) + Bk1 * np.cos(phi1)**2 + BiecX1 + (2.0 * Aex / Ms) * k2)",
+      "    Om2x = gamma_GHz_T * (H0_T * np.cos(phi2) + Bk2 * np.cos(phi2)**2 + BiecX2 + (2.0 * Aex2 / Ms2) * k2)",
+      "    Om1y = gamma_GHz_T * (H0_T * np.cos(phi1) + Bk1 * np.cos(2.0 * phi1) + BiecY1 + (2.0 * Aex / Ms) * k2)",
+      "    Om2y = gamma_GHz_T * (H0_T * np.cos(phi2) + Bk2 * np.cos(2.0 * phi2) + BiecY2 + (2.0 * Aex2 / Ms2) * k2)",
+      "    H = np.array([",
+      "        [Om1x + wEff1 - wM1 * P1, wExXX - wDip12, 0.0, -wDip12 * sin2],",
+      "        [wExXX - wDip12, Om2x + wEff2 - wM2 * P2, wDip12 * sin1, 0.0],",
+      "        [0.0, wDip12 * sin1, Om1y + wM1 * P1 * sin1**2, wExYY + wDip12 * sin1 * sin2],",
+      "        [-wDip12 * sin2, 0.0, wExYY + wDip12 * sin1 * sin2, Om2y + wM2 * P2 * sin2**2],",
+      "    ], dtype=float)",
+      "    try: L = np.linalg.cholesky(H)",
+      "    except np.linalg.LinAlgError: L = np.linalg.cholesky(H + 1e-4 * np.eye(4))",
+      "    pos = np.sort(np.linalg.eigvalsh(L.T @ J2_sym @ L))[2:]",
+      "    dmi = (gamma_GHz_T * 2.0 * (D_int_mJpm2 * 1e-3) / (0.5 * (Ms + Ms2))) * (0.5 * (np.cos(phi1) + np.cos(phi2))) * ky_m",
+      "    return float(max(0.0, (pos[1] if branch == 'optical' else pos[0]) + dmi))",
+      "",
+      "f_GHz = np.vectorize(eval_saf_point)(KZ, KY)",
+      `print(f"SAF ({branch}, H_sat=${safEq.Hsat_mT.toFixed(2)} mT) f(0) = {f_GHz[20, 20]:.4f} GHz, max = {f_GHz.max():.4f} GHz")`,
+    ].join("\n");
+  }
+
+  // Default: ks_diagonal with full Smit-Beljers tangent Hessian + exact Rado-Weertman pinning
+  return [
+    ...header,
+    ...rwHelper,
+    "",
+    "def eval_ks_diagonal_point(kz_m, ky_m, n=subband_n):",
+    "    k2 = kz_m**2 + ky_m**2",
+    "    k = np.sqrt(k2)",
+    "    kap_sq, pnn = rado_weertman_mode(k, n)",
+    "    ex = wM * alpha_ex * (k2 + kap_sq)",
+    "    cos_p = kz_m / k if k > 1e-12 else 1.0",
+    "    sin_p = ky_m / k if k > 1e-12 else 0.0",
+    "    Ftt = gamma_GHz_T * h_theta_T + ex + wM * pnn * (sin_M**2 * cos_p**2 - cos_M**2)",
+    "    Fpp = gamma_GHz_T * h_phi_T + ex + wM * pnn * sin_p**2",
+    "    Ftp = -wM * pnn * sin_M * sin_p * cos_p",
+    "    f = np.sqrt(max(0.0, Ftt * Fpp - Ftp**2))",
+    "    dmi = (gamma_GHz_T * 2.0 / Ms) * ((D_int_mJpm2 * 1e-3) * ky_m + (D_bulk_mJpm2 * 1e-3) * kz_m) * cos_M",
+    "    return float(max(0.0, f + dmi))",
+    "",
+    "f_GHz = np.vectorize(eval_ks_diagonal_point)(KZ, KY)",
+    'print(f"KS-Diagonal f(0) = {f_GHz[20, 20]:.4f} GHz, max = {f_GHz.max():.4f} GHz")',
   ].join("\n");
 }

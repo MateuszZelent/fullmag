@@ -171,7 +171,7 @@ export function PostprocessLeftPanel({
                     className={cn(
                       "flex min-w-0 items-center justify-between gap-fm-2 rounded-fm-sm border px-fm-2 py-1 text-left text-fm-xs transition-colors",
                       isSelected
-                        ? "border-fm-stale bg-fm-raised text-fm-primary"
+                        ? "border-fm-analyze-accent bg-fm-raised text-fm-primary"
                         : "border-transparent bg-transparent text-fm-secondary hover:bg-fm-hover hover:text-fm-primary",
                     )}
                     onClick={() => void controller.inspectTrajectoryPath(memberPath)}
@@ -199,7 +199,7 @@ export function PostprocessLeftPanel({
                   className={cn(
                     "flex min-w-0 items-center justify-between gap-fm-2 rounded-fm-sm border px-fm-2 py-1 text-left text-fm-xs transition-colors",
                     isSelected
-                      ? "border-fm-stale bg-fm-raised text-fm-primary"
+                      ? "border-fm-analyze-accent bg-fm-raised text-fm-primary"
                       : "border-transparent bg-transparent text-fm-secondary hover:bg-fm-hover hover:text-fm-primary",
                   )}
                   onClick={() => void controller.inspectTrajectoryPath(item.path)}
@@ -252,7 +252,7 @@ export function PostprocessLeftPanel({
                   className={cn(
                     "flex min-w-0 flex-col gap-fm-1 rounded-fm-field border p-fm-2",
                     isSelected
-                      ? "border-fm-stale bg-fm-raised"
+                      ? "border-fm-analyze-accent bg-fm-raised"
                       : "border-fm-subtle bg-fm-app",
                   )}
                 >
